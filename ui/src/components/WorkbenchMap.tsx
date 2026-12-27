@@ -3540,18 +3540,29 @@ function WorkbenchMapComponent({
     for (const geeLayer of geeLayerSnap.layers) {
       const isVector = Boolean(geeLayer.vectorGeoJson);
       const resolvedSourceKind = resolveSourceKindFromLegacy(geeLayer);
-      const layerOrigin = resolvedSourceKind === "local_file"
-        ? "local"
-        : resolvedSourceKind === "geo_compute"
-          ? "geo_compute"
-          : "gee";
+      const layerOrigin =
+        resolvedSourceKind === "insar_deck"
+          ? "insar"
+          : resolvedSourceKind === "local_file"
+            ? "local"
+            : resolvedSourceKind === "geo_compute"
+              ? "geo_compute"
+              : "gee";
+      const layerKind =
+        resolvedSourceKind === "insar_deck"
+          ? "insar_deck"
+          : resolvedSourceKind === "local_file"
+            ? (isVector ? "local_vector" : "local_raster")
+            : resolvedSourceKind === "geo_compute"
+              ? (isVector ? "external_vector" : "external_raster")
+              : (isVector ? "gee_vector" : "gee_raster");
       inputs.push({
           id: `gee:${geeLayer.id}`,
-          kind: isVector ? "gee_vector" : "gee_raster",
+          kind: layerKind,
           group: isVector ? "vector" : "overlay",
           origin: layerOrigin,
           title: geeLayer.title,
-          subtitle: geeLayer.datasetId,
+          subtitle: geeLayer.subtitle || geeLayer.datasetId,
           persistence: "ephemeral",
           visible: geeLayer.visible,
           opacity: geeLayer.opacity,

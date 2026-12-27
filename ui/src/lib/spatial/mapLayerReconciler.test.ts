@@ -620,13 +620,31 @@ describe("hillshade_mdow terrain basemap (Slice I2-A R1 P2-2)", () => {
         zFactor: 1.5,
       },
     };
-    reconciler.reconcile(map, [record]);
+    const normalRaster = makeRasterRecord("deform-1", 1);
+    reconciler.reconcile(map, [record, normalRaster]);
     assert.ok(map.sources.has(makeReconcilerSourceId("mdow-1")), "MDOW image source must mount");
     assert.ok(
       map.layers.some((item) => item.id === makeReconcilerBaseLayerId("mdow-1")),
       "MDOW raster layer must mount",
     );
+
+    // P2-1: computeOrderedRasterLayerIds must exclude hillshade_mdow so
+    // orderRasterLayers never pulls MDOW out of ANCHOR_RASTER_BOTTOM up to ANCHOR_RASTER_TOP
+    const orderedIds = computeOrderedRasterLayerIds([], [record, normalRaster]);
+    assert.equal(orderedIds.includes(makeReconcilerBaseLayerId("mdow-1")), false);
+    assert.equal(orderedIds.includes(makeReconcilerBaseLayerId("deform-1")), true);
+    for (const id of orderedIds) {
+      if (map.getLayer(id)) map.moveLayer(id, ANCHOR_RASTER_TOP);
+    }
+
     const ids = map.layerIds();
-    assert.ok(ids.indexOf(makeReconcilerBaseLayerId("mdow-1")) < ids.indexOf(ANCHOR_RASTER_TOP));
+    assert.ok(
+      ids.indexOf(makeReconcilerBaseLayerId("mdow-1")) < ids.indexOf(ANCHOR_RASTER_BOTTOM),
+      "MDOW hillshade must remain strictly below ANCHOR_RASTER_BOTTOM",
+    );
+    assert.ok(
+      ids.indexOf(ANCHOR_RASTER_BOTTOM) < ids.indexOf(makeReconcilerBaseLayerId("deform-1")),
+      "normal raster must remain above ANCHOR_RASTER_BOTTOM",
+    );
   });
 });

@@ -168,9 +168,26 @@ const SOURCE_KIND_GROUP_ORDER: readonly LayerManagerGroupKey[] = [
   "geo_catalog",
 ];
 
+function registrySourceKindToGroupKey(sourceKind: MapLayerSourceKind): LayerManagerGroupKey {
+  switch (sourceKind) {
+    case "insar_deck":
+      return "insar_deck";
+    case "local_file":
+      return "local_file";
+    case "gee_cloud":
+      return "gee_cloud";
+    case "geo_compute":
+    case "catalog_overlay":
+      return "geo_catalog";
+  }
+}
+
 function resolveLayerSourceKindGroup(layer: MapLayerRecord): LayerManagerGroupKey {
   if (layer.origin === "aoi" || layer.kind === "aoi") {
     return "study_area_vector";
+  }
+  if (layer.origin === "insar" || layer.kind === "insar_deck") {
+    return "insar_deck";
   }
   if (layer.origin === "local" || layer.kind === "local_artifact") {
     return "local_file";
@@ -1148,16 +1165,39 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
     [registrySnapshot, props.workspaceId],
   );
+  // Enrich store rows backed by a Registry record so canonical group, badge,
+  // kind, and subtitle always reflect the authoritative Registry truth.
+  const enrichedOrderedLayers = useMemo(() => {
+    return orderedLayers.map((layer) => {
+      const regId = resolveRegistryBackingId(layer);
+      const regRec = regId ? registryBucket.layersById[regId] : undefined;
+      if (!regRec) return layer;
+      const adapted = registryRecordToPanelRow(regRec);
+      return {
+        ...layer,
+        kind: adapted.kind,
+        origin: adapted.origin,
+        subtitle: regRec.subtitle ?? layer.subtitle,
+      };
+    });
+  }, [orderedLayers, registryBucket.layersById]);
+
   const registryAdaptedRows = useMemo(() => {
     // Store rows that already render a cloud-backed registry record (via
     // source.geeLayerId) must not be duplicated by their native twin.
     const backingRowByRegistryId = new Map<string, string>();
-    for (const layer of orderedLayers) {
+    const groupByRowId = new Map<string, LayerManagerGroupKey>();
+    for (const layer of enrichedOrderedLayers) {
       const registryId = resolveRegistryBackingId(layer);
-      if (registryId) backingRowByRegistryId.set(registryId, layer.id);
+      if (registryId) {
+        backingRowByRegistryId.set(registryId, layer.id);
+        const regRec = registryBucket.layersById[registryId];
+        if (regRec) {
+          groupByRowId.set(layer.id, registrySourceKindToGroupKey(regRec.sourceKind));
+        }
+      }
     }
     const rows: MapLayerRecord[] = [];
-    const groupByRowId = new Map<string, LayerManagerGroupKey>();
     for (const group of registryGroups) {
       for (const record of group.layers) {
         if (backingRowByRegistryId.has(record.id)) continue;
@@ -1168,12 +1208,23 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       }
     }
     return { rows, groupByRowId };
-  }, [registryGroups, orderedLayers]);
+  }, [registryGroups, enrichedOrderedLayers, registryBucket.layersById]);
 
   /** True when the row lives natively in MapLayerRegistry (no store row). */
   const isRegistryNativeRow = useCallback(
     (layer: MapLayerRecord) => !workspace.layersById[layer.id],
     [workspace.layersById],
+  );
+
+  /** Resolves the Registry record ID for either a native row or a store-backed row. */
+  const getRegistryIdForRow = useCallback(
+    (layer: MapLayerRecord): string | null => {
+      const backing = resolveRegistryBackingId(layer);
+      if (backing && registryBucket.layersById[backing]) return backing;
+      if (registryBucket.layersById[layer.id]) return layer.id;
+      return null;
+    },
+    [registryBucket.layersById],
   );
 
   /** Authoritative section key for any rendered row. */
@@ -1184,23 +1235,28 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   );
 
   // Merged full stack in real z-order: registry truth where a row has a
-  // registry counterpart, unified-store order otherwise (store-only rows keep
-  // their relative order after registry-ranked rows).
+  // registry counterpart (including native rows), unified-store order otherwise.
   const mergedRows = useMemo(() => {
     const registryOrder = registryBucket.order;
+    const storeIndexById = new Map(enrichedOrderedLayers.map((item, idx) => [item.id, idx]));
     const rankOf = (layer: MapLayerRecord): number => {
-      const registryId = resolveRegistryBackingId(layer);
+      const registryId = getRegistryIdForRow(layer);
       if (registryId) {
         const idx = registryOrder.indexOf(registryId);
         if (idx >= 0) return idx;
       }
-      const storeIdx = orderedLayers.findIndex((item) => item.id === layer.id);
-      return registryOrder.length + (storeIdx >= 0 ? storeIdx : registryOrder.length);
+      const storeIdx = storeIndexById.get(layer.id);
+      return registryOrder.length + (storeIdx !== undefined ? storeIdx : registryOrder.length);
     };
-    return [...orderedLayers, ...registryAdaptedRows.rows].slice().sort(
+    return [...enrichedOrderedLayers, ...registryAdaptedRows.rows].slice().sort(
       (a, b) => rankOf(a) - rankOf(b),
     );
-  }, [orderedLayers, registryAdaptedRows.rows, registryBucket.order]);
+  }, [enrichedOrderedLayers, registryAdaptedRows.rows, registryBucket.order, getRegistryIdForRow]);
+
+  const mergedRowsById = useMemo(
+    () => new Map(mergedRows.map((r) => [r.id, r])),
+    [mergedRows],
+  );
 
   // Multiply blend mode is registry-owned: eligible raster / InSAR deck rows
   // resolve to a registry raster record; the toggle writes setBlendMode there.
@@ -1344,6 +1400,42 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     (layer) => layer.persistence === "ephemeral" && !layer.pinned,
   ).length;
 
+  const canReorderRows = useCallback(
+    (src: MapLayerRecord | undefined, dst: MapLayerRecord | undefined): boolean => {
+      if (!src || !dst || src.id === dst.id) return false;
+      if (!src.reorderable || !dst.reorderable) return false;
+      if (sectionKeyOfRow(src) !== sectionKeyOfRow(dst)) return false;
+      const srcRegId = getRegistryIdForRow(src);
+      const dstRegId = getRegistryIdForRow(dst);
+      if (srcRegId && dstRegId) return true;
+      if (!srcRegId && !dstRegId && workspace.layersById[src.id] && workspace.layersById[dst.id]) {
+        return true;
+      }
+      return false;
+    },
+    [sectionKeyOfRow, getRegistryIdForRow, workspace.layersById],
+  );
+
+  const executeReorderRows = useCallback(
+    (src: MapLayerRecord, dst: MapLayerRecord) => {
+      if (!canReorderRows(src, dst)) return;
+      const srcRegId = getRegistryIdForRow(src);
+      const dstRegId = getRegistryIdForRow(dst);
+      if (srcRegId && dstRegId) {
+        if (workspace.layersById[src.id] && workspace.layersById[dst.id]) {
+          reorderLayer(props.workspaceId, src.id, dst.id);
+        } else {
+          reorderRegistryLayer(props.workspaceId, srcRegId, dstRegId);
+        }
+        return;
+      }
+      if (workspace.layersById[src.id] && workspace.layersById[dst.id]) {
+        reorderLayer(props.workspaceId, src.id, dst.id);
+      }
+    },
+    [canReorderRows, getRegistryIdForRow, workspace.layersById, props.workspaceId],
+  );
+
   const handleMoveLayer = (
     layer: MapLayerRecord,
     groupLayers: MapLayerRecord[],
@@ -1353,13 +1445,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const neighborInGroup =
       idxInGroup >= 0 ? groupLayers[idxInGroup + delta] : undefined;
-    if (neighborInGroup?.reorderable) {
-      if (isRegistryNativeRow(layer)) {
-        // Registry-native rows reorder inside MapLayerRegistry directly.
-        reorderRegistryLayer(props.workspaceId, layer.id, neighborInGroup.id);
-      } else {
-        reorderLayer(props.workspaceId, layer.id, neighborInGroup.id);
-      }
+    if (neighborInGroup && canReorderRows(layer, neighborInGroup)) {
+      executeReorderRows(layer, neighborInGroup);
     }
   };
 
@@ -1374,14 +1461,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const isLeft = workspace.swipe.leftLayerId === layer.id;
     const isRight = workspace.swipe.rightLayerId === layer.id;
     const canMoveUp =
-      layer.reorderable &&
-      idxInGroup > 0 &&
-      Boolean(groupLayers[idxInGroup - 1]?.reorderable);
+      idxInGroup > 0 && canReorderRows(layer, groupLayers[idxInGroup - 1]);
     const canMoveDown =
-      layer.reorderable &&
       idxInGroup >= 0 &&
       idxInGroup < groupLayers.length - 1 &&
-      Boolean(groupLayers[idxInGroup + 1]?.reorderable);
+      canReorderRows(layer, groupLayers[idxInGroup + 1]);
     const rowSourceKind = sectionSourceKind;
     const geeLayer = layer.source.geeLayerId
       ? cloudLayersById.get(layer.source.geeLayerId) ?? null
@@ -1430,7 +1514,10 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         }}
         onDragStart={(event) => {
           if (!layer.reorderable) return;
-          const target = event.target instanceof Element ? event.target : null;
+          const target =
+            event.target && typeof (event.target as Element).closest === "function"
+              ? (event.target as Element)
+              : null;
           if (target?.closest("input, textarea, select, [data-no-drag='true']")) {
             event.preventDefault();
             return;
@@ -1441,12 +1528,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         }}
         onDragOver={(event) => {
           if (!dragId || dragId === layer.id || !layer.reorderable) return;
-          const draggedLayer = workspace.layersById[dragId];
-          if (
-            !draggedLayer ||
-            !draggedLayer.reorderable ||
-            sectionKeyOfRow(draggedLayer) !== rowSourceKind
-          ) {
+          const draggedLayer = mergedRowsById.get(dragId);
+          if (!canReorderRows(draggedLayer, layer)) {
             return;
           }
           event.preventDefault();
@@ -1462,17 +1545,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           setDragId(null);
           setDragOverId(null);
           if (sourceId && sourceId !== layer.id && layer.reorderable) {
-            const sourceLayer = workspace.layersById[sourceId];
-            if (
-              sourceLayer &&
-              sourceLayer.reorderable &&
-              sectionKeyOfRow(sourceLayer) === rowSourceKind
-            ) {
-              if (isRegistryNativeRow(sourceLayer)) {
-                reorderRegistryLayer(props.workspaceId, sourceId, layer.id);
-              } else {
-                reorderLayer(props.workspaceId, sourceId, layer.id);
-              }
+            const sourceLayer = mergedRowsById.get(sourceId);
+            if (sourceLayer && canReorderRows(sourceLayer, layer)) {
+              executeReorderRows(sourceLayer, layer);
             }
           }
         }}

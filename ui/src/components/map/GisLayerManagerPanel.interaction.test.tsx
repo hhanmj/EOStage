@@ -1746,3 +1746,202 @@ test("Slice I2-A R1 P1-2: native local_file keeps honest identity labels; bare i
   const badge = view.getByTestId("gis-layer-origin-badge-los-1");
   assert.equal(badge.textContent?.trim(), "InSAR 成果");
 });
+
+test("Slice I2-A R2 P1-1: native-row HTML5 drag-and-drop and mixed Store/Registry reordering work cleanly while incompatible boundaries stay disabled", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  // Register two native Registry rows in local_file
+  registerLayer("manual", {
+    id: "native-a",
+    title: "alpha.tif",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/alpha.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/alpha.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+  registerLayer("manual", {
+    id: "native-b",
+    title: "beta.tif",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/beta.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/beta.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+
+  // 1. Pure native HTML5 drag-and-drop (dragStart -> dragOver -> drop)
+  const makeDt = () => ({
+    effectAllowed: "",
+    dropEffect: "",
+    data: {} as Record<string, string>,
+    setData(k: string, v: string) {
+      this.data[k] = v;
+    },
+    getData(k: string) {
+      return this.data[k] ?? "";
+    },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const initialOrder = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((r) => r.id);
+  assert.deepEqual(initialOrder, ["native-b", "native-a"]);
+
+  const rowA = view.getByTestId("gis-layer-row-native-a");
+  const rowB = view.getByTestId("gis-layer-row-native-b");
+  const dt = makeDt();
+  fireEvent.dragStart(rowA, { dataTransfer: dt });
+  fireEvent.dragOver(rowB, { dataTransfer: dt });
+  fireEvent.drop(rowB, { dataTransfer: dt });
+
+  const afterDragOrder = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((r) => r.id);
+  assert.deepEqual(afterDragOrder, ["native-a", "native-b"]);
+
+  // 2. Mixed Registry-backed gee: row + native Registry row in local_file reorder cleanly via up/down buttons
+  cleanup();
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+  pushWorkspaceCloudLayer(
+    {
+      id: "cloud-local-1",
+      title: "cloud_local.tif",
+      datasetId: "local_raster",
+      operation: "local_raster",
+      sourceKind: "local_raster",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      tileUrlTemplate: "/tiles/cl1/{z}/{x}/{y}.png",
+      visMin: 0,
+      visMax: 1,
+      palette: ["#000000", "#ffffff"],
+      unit: "",
+    },
+    false,
+    "manual",
+  );
+  registerLayer("manual", {
+    id: "native-local-2",
+    title: "native_local.tif",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/nl2.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/nl2.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:cloud-local-1",
+      kind: "local_artifact",
+      group: "overlay",
+      origin: "local",
+      title: "cloud_local.tif",
+      subtitle: "local_raster",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "cloud-local-1" },
+    },
+    // Store-only local PMTiles row (incompatible with Registry storage boundary)
+    {
+      id: "local:pmtiles",
+      kind: "local_artifact",
+      group: "vector",
+      origin: "local",
+      title: "local_tiles.pmtiles",
+      subtitle: "local_vector",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX },
+    },
+  ]);
+
+  const mixedView = render(<GisLayerManagerPanel workspaceId="manual" />);
+  // Registry order starts ["native-local-2", "cloud-local-1"] -> gee:cloud-local-1 is below native-local-2
+  const mixedRow = mixedView.getByTestId("gis-layer-row-gee:cloud-local-1");
+  fireEvent.click(mixedRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const upBtn = mixedView.getByTestId("gis-layer-up-gee:cloud-local-1") as HTMLButtonElement;
+  assert.equal(upBtn.disabled, false, "Registry-backed gee: row can move up across native Registry sibling");
+  fireEvent.click(upBtn);
+  assert.deepEqual(
+    selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((r) => r.id),
+    ["cloud-local-1", "native-local-2"],
+  );
+
+  // Store-only local:pmtiles cannot cross into Registry-backed rows: its move-up button is disabled
+  const pmtilesRow = mixedView.getByTestId("gis-layer-row-local:pmtiles");
+  fireEvent.click(pmtilesRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const pmtilesUp = mixedView.getByTestId("gis-layer-up-local:pmtiles") as HTMLButtonElement;
+  assert.equal(pmtilesUp.disabled, true, "store-only row cannot move across incompatible Registry boundary");
+});
+
+test("Slice I2-A R2 P1-2: gee:-mirrored insar_deck raster is enriched from authoritative Registry record and stays in insar_deck", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  registerLayer("manual", {
+    id: "los-mirrored",
+    title: "MintPy LOS Velocity",
+    subtitle: "Ascending Track 40 (mm/yr)",
+    sourceKind: "insar_deck",
+    renderKind: "raster_image",
+    insarProjectId: "p1",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/los.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+  // Even if derived store input carries stale gee defaults, panel enriches from Registry
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:los-mirrored",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "MintPy LOS Velocity",
+      subtitle: "gee_cloud",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "los-mirrored" },
+    },
+  ]);
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const insarGroup = view.getByTestId("gis-layer-group-insar_deck");
+  const row = view.getByTestId("gis-layer-row-gee:los-mirrored");
+  assert.ok(insarGroup.contains(row), "mirrored insar_deck raster must stay in insar_deck group");
+  assert.equal(view.queryByTestId("gis-layer-group-gee_cloud"), null, "must not leak into gee_cloud");
+  assert.equal(view.getByTestId("gis-layer-origin-badge-gee:los-mirrored").textContent?.trim(), "InSAR 成果");
+  fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(
+    view.getByTestId("gis-layer-subtitle-gee:los-mirrored").textContent?.trim(),
+    "Ascending Track 40 (mm/yr)",
+  );
+});

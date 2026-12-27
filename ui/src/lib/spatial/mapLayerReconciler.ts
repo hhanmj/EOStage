@@ -125,8 +125,7 @@ export function computeOrderedRasterLayerIds(
       const record = registryLayers[i]!;
       if (
         record.renderKind !== "raster_tiles" &&
-        record.renderKind !== "raster_image" &&
-        record.renderKind !== "hillshade_mdow"
+        record.renderKind !== "raster_image"
       ) {
         continue;
       }

@@ -1134,3 +1134,156 @@ test("P1-3: setWorkspaceCloudSwipePair zoom nonce continues the shared focus seq
   );
   assert.equal(getWorkspaceCloudSnapshot("manual").zoomTarget?.nonce, seqBefore + 1);
 });
+
+test("R2 P0-1: transactional runRegistryBatch emits ONCE with fresh snapshot for swipe state, swipe pair autoZoom, native remove, and native clearEphemeral", () => {
+  const mk = (id: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31] as [number, number, number, number],
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+  pushWorkspaceCloudLayer(mk("b1"), false, "manual");
+  pushWorkspaceCloudLayer(mk("b2"), false, "manual");
+
+  // 1. setWorkspaceCloudSwipeState emits ONCE with the new swipe (never a stale first emission)
+  const swipeEvents: Array<{ enabled: boolean; left: string | null; right: string | null; pct: number }> = [];
+  const unsub1 = subscribeMapLayerStore(() => {
+    const sw = getWorkspaceCloudSnapshot("manual").swipe;
+    swipeEvents.push({
+      enabled: sw.enabled,
+      left: sw.leftLayerId,
+      right: sw.rightLayerId,
+      pct: sw.positionPct,
+    });
+  });
+  setWorkspaceCloudSwipeState(
+    { enabled: true, leftLayerId: "b1", rightLayerId: "b2", positionPct: 63 },
+    "manual",
+  );
+  unsub1();
+  assert.equal(swipeEvents.length, 1, "setWorkspaceCloudSwipeState must emit exactly once");
+  assert.deepEqual(swipeEvents[0], { enabled: true, left: "b1", right: "b2", pct: 63 });
+
+  // 2. setWorkspaceCloudSwipePair(..., autoZoom = true) emits ONCE with non-null zoomTarget
+  const pairEvents: Array<{ enabled: boolean; zoomBbox: readonly number[] | null }> = [];
+  const unsub2 = subscribeMapLayerStore(() => {
+    const snap = getWorkspaceCloudSnapshot("manual");
+    pairEvents.push({
+      enabled: snap.swipe.enabled,
+      zoomBbox: snap.zoomTarget ? [...snap.zoomTarget.bbox] : null,
+    });
+  });
+  setWorkspaceCloudSwipePair(
+    mk("pair-l"),
+    mk("pair-r"),
+    [121, 31, 122, 32],
+    "manual",
+    true,
+  );
+  unsub2();
+  assert.equal(pairEvents.length, 1, "setWorkspaceCloudSwipePair must emit exactly once");
+  assert.equal(pairEvents[0]?.enabled, true);
+  assert.deepEqual(pairEvents[0]?.zoomBbox, [121, 31, 122, 32]);
+
+  // 3. removeLayer(ws, nativeId) on pure native Registry layer emits 1 notification
+  resetMapLayerStoreForTest();
+  registerLayer("manual", {
+    id: "native-only-1",
+    title: "Native Only 1",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/n1.tif",
+    pinned: false,
+    bbox: [116, 31, 117, 32],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/n1.png", bounds: [116, 31, 117, 32] },
+  });
+  registerLayer("manual", {
+    id: "native-only-2",
+    title: "Native Only 2",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/n2.tif",
+    pinned: false,
+    bbox: [116, 31, 117, 32],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/n2.png", bounds: [116, 31, 117, 32] },
+  });
+  const removeEvents: number[] = [];
+  const unsub3 = subscribeMapLayerStore(() => {
+    removeEvents.push(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length);
+  });
+  assert.equal(removeLayer("manual", "native-only-1"), true);
+  unsub3();
+  assert.deepEqual(removeEvents, [1], "removeLayer on pure native Registry layer must emit exactly once with fresh count");
+
+  // 4. clearEphemeralLayers(ws) on pure native Registry layers (0 store ephemeral rows) emits 1 notification & returns removed IDs
+  const clearEvents: number[] = [];
+  const unsub4 = subscribeMapLayerStore(() => {
+    clearEvents.push(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length);
+  });
+  const removedIds = clearEphemeralLayers("manual");
+  unsub4();
+  assert.deepEqual(removedIds, ["native-only-2"]);
+  assert.deepEqual(clearEvents, [0], "clearEphemeralLayers on pure native Registry layers must emit exactly once");
+});
+
+test("R2 P1-2: insar_deck sourceKind & subtitle survive cloud facade, and standard registerLayer rasters work in swipe & updateWorkspaceCloudLayer", () => {
+  registerLayer("manual", {
+    id: "insar-vel-1",
+    title: "MintPy LOS Velocity",
+    subtitle: "Ascending Track 40 (mm/yr)",
+    sourceKind: "insar_deck",
+    renderKind: "raster_image",
+    insarProjectId: "proj-1",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    legend: { continuous: { min: -30, max: 30, unit: "mm/yr", palette: ["#b91c1c", "#f8fafc", "#1d4ed8"] } },
+    renderSpec: { renderKind: "raster_image", imageUrl: "/mock/insar-vel.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+  registerLayer("manual", {
+    id: "local-dem-1",
+    title: "Local DEM",
+    subtitle: "GLO-30 Clip",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/dem.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    legend: { continuous: { min: 0, max: 2500, unit: "m", palette: ["#1e293b", "#f8fafc"] } },
+    renderSpec: { renderKind: "raster_image", imageUrl: "/mock/dem.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+
+  // Cloud facade preserves insar_deck sourceKind and subtitle (never defaults to "gee")
+  const snap = getWorkspaceCloudSnapshot("manual");
+  const insarItem = snap.layers.find((l) => l.id === "insar-vel-1");
+  assert.ok(insarItem);
+  assert.equal(insarItem.sourceKind, "insar_deck");
+  assert.equal(insarItem.subtitle, "Ascending Track 40 (mm/yr)");
+
+  // Standard registerLayer rasters succeed in setWorkspaceCloudSwipeState({ enabled: true })
+  setWorkspaceCloudSwipeState({ enabled: true }, "manual");
+  const swipe = getWorkspaceCloudSnapshot("manual").swipe;
+  assert.equal(swipe.enabled, true);
+  assert.ok(swipe.leftLayerId !== null && swipe.rightLayerId !== null);
+  assert.notEqual(swipe.leftLayerId, swipe.rightLayerId);
+
+  // updateWorkspaceCloudLayer preserves unit & bounds on standard registerLayer rasters
+  updateWorkspaceCloudLayer("insar-vel-1", { opacity: 0.55, visMin: -20, visMax: 20 }, "manual");
+  const updatedRecord = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual")
+    .find((r) => r.id === "insar-vel-1");
+  assert.ok(updatedRecord);
+  assert.equal(updatedRecord.opacity, 0.55);
+  assert.equal(updatedRecord.legend.continuous?.min, -20);
+  assert.equal(updatedRecord.legend.continuous?.max, 20);
+  assert.equal(updatedRecord.legend.continuous?.unit, "mm/yr");
+  assert.equal(updatedRecord.renderSpec.renderKind, "raster_image");
+  if (updatedRecord.renderSpec.renderKind === "raster_image") {
+    assert.deepEqual(updatedRecord.renderSpec.bounds, [116.8, 31.5, 117.6, 32.1]);
+  }
+});
