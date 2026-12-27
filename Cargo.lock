@@ -1115,10 +1115,12 @@ dependencies = [
  "base64 0.22.1",
  "cfb",
  "chrono",
+ "crc32fast",
  "flate2",
  "insar-agent",
  "insar-agent-model",
  "insar-application-service",
+ "insar-burst-l2",
  "insar-core",
  "insar-download",
  "insar-gis",
@@ -1142,6 +1144,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "thiserror 2.0.18",
+ "tokio",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
@@ -2405,6 +2408,22 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "insar-burst-l2"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "insar-s1-safe",
+ "num-complex",
+ "png 0.17.16",
+ "quick-xml",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

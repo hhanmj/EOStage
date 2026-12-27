@@ -17,9 +17,11 @@ pub mod geo_vector;
 pub mod lbs;
 pub mod mapgis;
 pub mod optical_clip;
+pub mod process_tree;
 mod raster;
 mod runtime;
 pub mod runtime_roots;
+pub mod safe_preflight;
 pub mod stream_ops;
 mod vector;
 pub mod vector_ops;
@@ -46,6 +48,7 @@ pub use optical_clip::{
     OpticalSceneFailureRecord, OpticalSceneInput, OpticalSourceKind, TestGeoTiffReadU16,
     OPTICAL_MOSAIC_MAX_SCENES,
 };
+pub use process_tree::{run_command_in_process_tree, ProcessTreeController, ProcessTreeOutcome};
 #[cfg(not(unix))]
 pub use stream_ops::NonUnixDirPublishLockGuard;
 pub use stream_ops::{

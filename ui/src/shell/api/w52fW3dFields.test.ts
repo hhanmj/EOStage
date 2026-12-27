@@ -178,6 +178,23 @@ test("W5-2f R5 D1: W3d 字段接线与工具目录纯逻辑套件", async (suite
 
     assert.strictEqual(resolveAgentToolDisplayName("ask_user_question"), "向用户确认参数");
     assert.strictEqual(resolveAgentToolDisplayName("map_workspace_action"), "同步地图工作区");
+    const hyp3Tools = {
+      hyp3_account_status: "hyp3AccountStatus",
+      hyp3_plan_jobs: "hyp3PlanJobs",
+      hyp3_submit_jobs: "hyp3SubmitJobs",
+      hyp3_list_jobs: "hyp3ListJobs",
+      hyp3_download_job: "hyp3DownloadJob",
+    } as const;
+    for (const [toolId, key] of Object.entries(hyp3Tools)) {
+      for (const locale of ["zh-CN", "en", "ja"] as const) {
+        const value = MESSAGES[locale].agent.tools[key];
+        assert.ok(typeof value === "string" && value.length > 0, `${locale}.${key}`);
+      }
+      assert.ok(source.includes(`agent.tools.${key}`), `${toolId} localized display name`);
+    }
+    for (const locale of ["zh-CN", "en", "ja"] as const) {
+      assert.ok(MESSAGES[locale].shared.agentWork.hyp3Toolset.length > 0);
+    }
   });
 
   // 3. projectToolGroup 每行投影 timeZh、durationZh、resultCountZh、summaryZh

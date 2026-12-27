@@ -28,6 +28,7 @@ import {
   MapPin,
   BookOpen,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { useI18n, type MessageKey } from "@/i18n";
 import { modShortcut } from "@/lib/platformShortcuts";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
@@ -126,6 +127,7 @@ interface PaletteCommandItem {
   keywords: string;
   icon:
     | "workbench"
+    | "insar"
     | "dem"
     | "gee"
     | "download"
@@ -210,6 +212,8 @@ function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
   switch (kind) {
     case "workbench":
       return <MapIcon className={cls} strokeWidth={1.75} />;
+    case "insar":
+      return <InsarFringesIcon className={cls} strokeWidth={1.75} />;
     case "dem":
       return <Compass className={cls} strokeWidth={1.75} />;
     case "gee":
@@ -505,6 +509,17 @@ export function GlobalCommandPalette({
           if (onOpenScientificMode) onOpenScientificMode("sar");
           onNavigate?.("workbench");
         },
+      },
+      {
+        id: "cmd-insar-cloud",
+        group: "workbench",
+        groupLabel: "功能与工作台",
+        title: t("shell.nav.insar"),
+        subtitle: "ASF HyP3 → MintPy",
+        badge: "Beta",
+        keywords: "insar hyp3 mintpy sentinel-1 sar 云处理 干涉 时序 大气校正",
+        icon: "insar",
+        onSelect: () => onNavigate?.("insar"),
       },
       {
         id: "cmd-dem-convert",

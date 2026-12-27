@@ -41,6 +41,7 @@ const GEO_CONDA_PACKAGES: &[&str] = &[
     "fiona",
     "rioxarray",
     "pygmtsar",
+    "burst2safe",
 ];
 
 /// Static isolated Conda/Python scientific runner executed via `python -I -c`
@@ -66,6 +67,7 @@ def probe_packages():
         ("scipy", "scipy"),
         ("numpy", "numpy"),
         ("fiona", "fiona"),
+        ("burst2safe", "burst2safe"),
     ]
     for label, mod_name in targets:
         try:
@@ -1021,7 +1023,7 @@ fn component_candidate_dirs(
     dirs
 }
 
-fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Option<&Path>) {
+pub(crate) fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Option<&Path>) {
     cmd.env_clear();
     #[cfg(unix)]
     const SAFE_KEYS: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
@@ -1914,7 +1916,7 @@ fn probe_conda_python_version(
         .map(redact_sensitive_text)
 }
 
-fn prepend_conda_env_path(cmd: &mut Command, env_prefix: &Path) {
+pub(crate) fn prepend_conda_env_path(cmd: &mut Command, env_prefix: &Path) {
     let mut new_paths: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
@@ -1935,7 +1937,7 @@ fn prepend_conda_env_path(cmd: &mut Command, env_prefix: &Path) {
     cmd.env("CONDA_PREFIX", env_prefix);
 }
 
-fn discover_conda_environments(
+pub(crate) fn discover_conda_environments(
     prefs: &ExternalGisPrefs,
     app_data_dir: &Path,
     probe_versions: bool,

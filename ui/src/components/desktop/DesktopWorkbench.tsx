@@ -28,6 +28,7 @@ import {
 } from "./DesktopGuidedTour";
 import { recordSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
 import {
+  computeXyzTileCoverageBbox,
   estimateXyzTilesForBbox,
   getXyzSourceMaxZoom,
   normalizeXyzZooms,
@@ -95,7 +96,7 @@ import {
   shellStorage,
   type ShellRoute,
 } from "@/shell/api/shellRoutes";
-import { DesktopAgentDrawer, type AgentSpatialArtifact } from "./DesktopAgentDrawer";
+import type { AgentSpatialArtifact } from "./DesktopAgentDrawer";
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import {
@@ -117,6 +118,29 @@ const AgentHistoryPage = lazyWithRetry(() =>
   importAgentHistoryPage().then((m) => ({ default: m.AgentHistoryPage })),
 );
 import { ManualWorkbench } from "./ManualWorkbench";
+import { InsarProcessingPage } from "./InsarProcessingPage";
+import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
+import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
+import {
+  buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
+  type InsarMapInspectMode,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
+import { inspectLocalGisFile, pushLocalGisResultToMapLayer } from "@/lib/localGisDrop";
+import {
+  insarMintpyApplyCorrections,
+  insarMintpyQueryPixel,
+  insarMintpyQueryResult,
+} from "@/shell/api/insarMintpy";
+import { extractHyp3ErrorMessage } from "@/shell/api/hyp3";
+import type {
+  MintpyOverviewData,
+  MintpyPixelData,
+} from "./InsarMintpyResultPanel";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
@@ -158,11 +182,14 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import {
+  beginOptimisticLastDownloadDir,
   hydrateLastDownloadDirFromDesktop,
   readLastDownloadDir,
   rememberLastDownloadDir,
   resolvePreferredDownloadDir,
+  rollbackLastDownloadDirIfEpoch,
   subscribeLastDownloadDirChange,
+  type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import {
   buildDetachedWorkbenchHandoffPatch,
@@ -333,6 +360,7 @@ import {
   canInstallInApp,
   computeNextUpdateCheckDelayMs,
   createUpdateAttemptId,
+  formatVersionDisplay,
   isUpdateCancelledError,
   isVersionSkipped,
   resolveAppUpdateErrorDisplay,
@@ -694,6 +722,7 @@ import { Loader2, KeyRound,
   Blocks,
   Layers,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import {
   buildUnifiedSearchRequest,
   buildStorageSavePayload,
@@ -838,6 +867,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const hash = typeof window !== "undefined" ? window.location.hash : "";
     return resolveInitialRoute(hash, readLastRoute(shellStorage));
   });
+  const [insarVisited, setInsarVisited] = useState(route === "insar");
+  const [insarStagedScenes, setInsarStagedScenes] = useState<SceneRow[]>([]);
+  const [insarStagedAllMatching, setInsarStagedAllMatching] = useState(false);
+  const [insarStagedDefaultName, setInsarStagedDefaultName] = useState<string | null>(null);
+  const [insarFocusTabRequest, setInsarFocusTabRequest] = useState<{
+    tab: "compose" | "inversion";
+    composeView?: "plan" | "jobs";
+    batchName?: string | null;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (route === "insar") setInsarVisited(true);
+  }, [route]);
 
   const initialHashSyncedRef = useRef(false);
   useEffect(() => {
@@ -943,8 +986,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return true;
   };
   const preferredSidebarExpandedRef = useRef<boolean>(readSavedSidebarExpanded());
+  // Routes whose workspace needs the full horizontal budget get the 52px icon-only
+  // rail on entry: the map workbench and the InSAR processing workbench both stack
+  // their own left rail/inspector, so auto-collapsing the shell rail frees ~188px.
+  const isAutoCollapsedSidebarRoute = (target: ShellRoute) =>
+    target === "workbench" || target === "insar";
   const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() =>
-    route === "workbench" ? false : preferredSidebarExpandedRef.current
+    isAutoCollapsedSidebarRoute(route) ? false : preferredSidebarExpandedRef.current
   );
   const prevSidebarRouteRef = useRef<ShellRoute>(route);
   const routeRefForSidebar = useRef<ShellRoute>(route);
@@ -954,12 +1002,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const prev = prevSidebarRouteRef.current;
     if (prev === route) return;
     prevSidebarRouteRef.current = route;
-    if (route === "workbench") {
+    if (isAutoCollapsedSidebarRoute(route)) {
       setSidebarExpanded(false);
     } else if (route === "settings") {
       // 设置页左栏承载分组名称（通用设置/模型设置等），进入时确保展开避免 52px 切片遮字
       setSidebarExpanded(true);
-    } else if (prev === "workbench" || prev === "settings") {
+    } else if (isAutoCollapsedSidebarRoute(prev) || prev === "settings") {
       setSidebarExpanded(preferredSidebarExpandedRef.current);
     }
   }, [route]);
@@ -967,7 +1015,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const toggleSidebarExpanded = useCallback(() => {
     setSidebarExpanded((prev) => {
       const next = !prev;
-      if (routeRefForSidebar.current !== "workbench" && routeRefForSidebar.current !== "settings") {
+      const currentRoute = routeRefForSidebar.current;
+      if (
+        !isAutoCollapsedSidebarRoute(currentRoute) &&
+        currentRoute !== "settings"
+      ) {
         preferredSidebarExpandedRef.current = next;
         try {
           window.localStorage.setItem(SIDEBAR_EXPANDED_KEY, next ? "1" : "0");
@@ -1230,6 +1282,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     readAutoCheckEnabled()
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [dismissedUpdateToastVersion, setDismissedUpdateToastVersion] = useState<string | null>(null);
+  const [hasOpenedUpdateDialogForVersion, setHasOpenedUpdateDialogForVersion] = useState<string | null>(null);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
   const [updateDownloadProgress, setUpdateDownloadProgress] =
     useState<AppUpdateDownloadProgress | null>(null);
@@ -1240,6 +1294,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const inFlightUpdateCheckPromiseRef =
     useRef<Promise<CoordinatedUpdateCheckOutcome> | null>(null);
   const consecutiveUpdateFailuresRef = useRef(0);
+  const coldStartUpdateCheckDoneRef = useRef(false);
   const updateInstallInFlightRef = useRef(false);
   const updateInstallBusyVersionRef = useRef<string | null>(null);
   const updateInstallAttemptIdRef = useRef<string | null>(null);
@@ -1564,6 +1619,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return latestUpdateResult;
   }, [latestUpdateResult, skippedUpdateVersion]);
 
+  const availableUpdateNormVersion = useMemo(
+    () => normalizeVersionTag(availableTitlebarUpdate?.latest_version),
+    [availableTitlebarUpdate?.latest_version]
+  );
+
+  useEffect(() => {
+    if (updateDialogOpen && availableUpdateNormVersion) {
+      setHasOpenedUpdateDialogForVersion(availableUpdateNormVersion);
+    }
+  }, [updateDialogOpen, availableUpdateNormVersion]);
+
   const hasUnreadUpdateNotice = useMemo(() => {
     if (!availableTitlebarUpdate?.has_update || !availableTitlebarUpdate.latest_version) {
       return false;
@@ -1611,13 +1677,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       );
       nextTimer = window.setTimeout(() => {
         nextTimer = null;
-        void runBackgroundCheck();
+        void runBackgroundCheck(false);
       }, delayMs);
     };
 
-    const runBackgroundCheck = async () => {
+    const runBackgroundCheck = async (bypassCooldown = false) => {
       if (cancelled) return;
-      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+      if (!bypassCooldown && !shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
         scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
         return;
       }
@@ -1638,7 +1704,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       clearScheduledTimer();
-      void runBackgroundCheck();
+      void runBackgroundCheck(false);
     };
 
     const onOnline = () => {
@@ -1646,8 +1712,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       triggerIfDue();
     };
 
-    // Dynamically schedule next check from `lastCheckAt + 6h - now` instead of a blind 6h interval.
-    scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+    // On desktop cold start (once per process/window mount), run one background check after
+    // UPDATE_CHECK_STARTUP_DELAY_MS even if lastUpdateCheckAt is inside the 6-hour cooldown,
+    // while preserving the 6-hour cooldown for subsequent focus and periodic timer checks.
+    if (!coldStartUpdateCheckDoneRef.current) {
+      nextTimer = window.setTimeout(() => {
+        nextTimer = null;
+        coldStartUpdateCheckDoneRef.current = true;
+        void runBackgroundCheck(true);
+      }, UPDATE_CHECK_STARTUP_DELAY_MS);
+    } else {
+      scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+    }
     window.addEventListener("focus", triggerIfDue);
     window.addEventListener("online", onOnline);
     return () => {
@@ -1735,7 +1811,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setSidebarExpanded(false);
       } else if (!compact && wasCompactAgentSplitRef.current) {
         wasCompactAgentSplitRef.current = false;
-        if (route !== "workbench") {
+        if (!isAutoCollapsedSidebarRoute(route)) {
           setSidebarExpanded(route === "settings" ? true : preferredSidebarExpandedRef.current);
         }
       }
@@ -1998,7 +2074,59 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     localPmTilesGenRef.current += 1;
     setActiveLocalPmTiles(next);
   }, []);
+  const [insarMapOverlay, setInsarMapOverlay] = useState<InsarMapOverlayLayer | null>(null);
+  const [insarMapInspectMode, setInsarMapInspectMode] = useState<InsarMapInspectMode>("off");
+  const [insarMapPixelData, setInsarMapPixelData] = useState<MintpyPixelData | null>(null);
+  const [insarMapQueryingPixel, setInsarMapQueryingPixel] = useState<boolean>(false);
+  const [insarMapInspectError, setInsarMapInspectError] = useState<string | null>(null);
+  const [insarMapCompareRefLalo, setInsarMapCompareRefLalo] = useState<string | null>(null);
+  const [insarMapFitModel, setInsarMapFitModel] = useState<"linear" | "linear_seasonal">("linear");
+  const [insarMapApplyingRef, setInsarMapApplyingRef] = useState<boolean>(false);
+  const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
+  const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
+  const insarMapDisplayGenRef = useRef(0);
+  const requestedMapDisplayRef = useRef<{
+    colormap: InsarVelocityColormap;
+    minSpatialCoh: number;
+    maxVelocityStdMmYr: number;
+    vabsOverrideMmYr: number | null;
+  } | null>(null);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
+  const xyzTileCoverageBbox = useMemo(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1" || !workingAoi) return null;
+    const opts = getWorkbenchToolOptions();
+    const isWayback = opts.xyzTileSource === "esri_wayback";
+    const xyzDraft = opticalDrafts["auxiliary.xyz-tiles.v1"] as
+      | (SearchFilterDraft & { xyz_zooms?: unknown; xyz_zoom?: unknown })
+      | undefined;
+    const rawDraftZooms = xyzDraft?.xyz_zooms;
+    const rawDraftSingle = Number(xyzDraft?.xyz_zoom);
+    let zooms: number[];
+    if (Array.isArray(rawDraftZooms)) {
+      zooms = rawDraftZooms
+        .map((z) => Math.round(Number(z)))
+        .filter((z) => Number.isFinite(z));
+    } else if (Number.isFinite(rawDraftSingle) && rawDraftSingle >= 1) {
+      zooms = [Math.round(rawDraftSingle)];
+    } else if (Array.isArray(opts.xyzTileZooms)) {
+      zooms = opts.xyzTileZooms
+        .map((z) => Math.round(Number(z)))
+        .filter((z) => Number.isFinite(z));
+    } else if (typeof opts.xyzTileZoom === "number" && Number.isFinite(opts.xyzTileZoom)) {
+      zooms = [Math.round(opts.xyzTileZoom)];
+    } else {
+      zooms = [];
+    }
+    return (
+      computeXyzTileCoverageBbox(workingAoi, zooms, {
+        source: opts.xyzTileSource,
+        maxZoomOverride: isWayback ? opts.xyzWaybackProbedMaxZoom : undefined,
+        aoiGeometry: workingGeometry,
+        clipToAoi: opts.xyzTileClipToAoi,
+      })?.bbox ?? null
+    );
+  }, [activeResourceId, workingAoi, workingGeometry, opticalDrafts, toolOptionsNonce]);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
     return subscribeWorkbenchToolOptions(() => {
@@ -4543,6 +4671,486 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     },
     []
   );
+
+  const handleSendScenesToInsar = useCallback(
+    (
+      nextScenes: readonly SceneRow[],
+      options?: {
+        allMatching?: boolean;
+        defaultName?: string | null;
+        tab?: "compose" | "inversion";
+      },
+    ) => {
+      const deduped: SceneRow[] = [];
+      const seen = new Set<string>();
+      for (const scene of nextScenes) {
+        if (!seen.has(scene.scene_id)) {
+          seen.add(scene.scene_id);
+          deduped.push(scene);
+        }
+      }
+      setInsarStagedScenes(deduped);
+      setInsarStagedAllMatching(Boolean(options?.allMatching));
+      setInsarStagedDefaultName(options?.defaultName ?? aoiLabel ?? null);
+      setInsarFocusTabRequest({
+        tab: options?.tab ?? "compose",
+        nonce: Date.now(),
+      });
+      setDownloadDrawerOpen(false);
+      navigate("insar");
+    },
+    [aoiLabel, navigate],
+  );
+
+  const handleOpenInsarFromWorkbench = useCallback(() => {
+    handleSendScenesToInsar(checkedScenes, {
+      allMatching: allMatchingSelected,
+      defaultName: aoiLabel,
+    });
+  }, [allMatchingSelected, aoiLabel, checkedScenes, handleSendScenesToInsar]);
+
+  const handleGoToWorkbenchFromInsar = useCallback(
+    (suggestedSource?: "burst" | "slc") => {
+      setDownloadDrawerOpen(false);
+      navigate("workbench");
+      if (suggestedSource === "burst") {
+        void handleSelectSource("science.sentinel-1.slc-burst.v1").catch(() => {});
+      } else if (suggestedSource === "slc") {
+        void handleSelectSource("science.sentinel-1.standard.v1").catch(() => {});
+      }
+    },
+    [handleSelectSource, navigate],
+  );
+
+  const queryInsarMapPixel = useCallback(
+    async (
+      layer: InsarMapOverlayLayer,
+      lat: number,
+      lon: number,
+      fitOverride?: "linear" | "linear_seasonal",
+      compareRefOverride?: string | null,
+    ) => {
+      if (
+        layer.provenance.sourceKind === "rust_local" ||
+        layer.provenance.sourceKind === "local_burst_dinsar" ||
+        layer.unit === "mm"
+      ) {
+        return null;
+      }
+      const token = insarMapGenTrackerRef.current.beginPixelQuery();
+      setInsarMapQueryingPixel(true);
+      setInsarMapInspectError(null);
+      const effectiveRef =
+        compareRefOverride !== undefined ? compareRefOverride : insarMapCompareRefLalo;
+      try {
+        const px = (await insarMintpyQueryPixel({
+          workspace_dir: layer.workspaceDir,
+          conda_env_path: layer.condaEnvPath,
+          lat,
+          lon,
+          fit_model: fitOverride ?? insarMapFitModel,
+          compare_reference_lalo: effectiveRef,
+        })) as unknown as MintpyPixelData;
+        if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
+        setInsarMapPixelData(px);
+        return px;
+      } catch (err) {
+        if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
+        setInsarMapInspectError(extractHyp3ErrorMessage(err));
+        return null;
+      } finally {
+        if (insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) {
+          setInsarMapQueryingPixel(false);
+        }
+      }
+    },
+    [insarMapCompareRefLalo, insarMapFitModel],
+  );
+
+  const handlePreviewInsarExportOnMap = useCallback(
+    async (filePath: string) => {
+      const trimmed = filePath.trim();
+      if (!trimmed) return;
+      try {
+        const inspected = await inspectLocalGisFile(trimmed, { renderPreview: true });
+        const pushed = pushLocalGisResultToMapLayer(inspected, "manual");
+        if (!pushed.ok) {
+          emitTopToast({
+            tone: "danger",
+            text: pushed.error,
+          });
+          return;
+        }
+        const [west, south, east, north] = pushed.layer.bbox;
+        if ([west, south, east, north].every((v) => Number.isFinite(v))) {
+          setInsarMapFocusRequest((prev) => ({
+            bbox: { west, south, east, north, crs: "EPSG:4326" },
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }
+        setDownloadDrawerOpen(false);
+        navigate("workbench");
+        emitTopToast({
+          tone: "success",
+          text: translate("panels.hyp3.pushToMapDoneToast", { name: pushed.layer.title }),
+        });
+      } catch (err) {
+        console.warn("[insar] preview exported output on map failed:", err);
+        emitTopToast({
+          tone: "danger",
+          text: extractHyp3ErrorMessage(err),
+        });
+      }
+    },
+    [navigate, translate],
+  );
+
+  const handlePushInsarToMap = useCallback(
+    (layer: InsarMapOverlayLayer) => {
+      const isSinglePairLocal =
+        layer.provenance.sourceKind === "rust_local" ||
+        layer.provenance.sourceKind === "local_burst_dinsar" ||
+        layer.unit === "mm";
+      insarMapGenTrackerRef.current.resetOverlay();
+      insarMapDisplayGenRef.current += 1;
+      requestedMapDisplayRef.current = {
+        colormap: normalizeVelocityColormap(layer.colormap),
+        minSpatialCoh: layer.minSpatialCoh ?? 0.4,
+        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
+        vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
+      };
+      setInsarMapOverlay(layer);
+      setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
+      setInsarMapPixelData(null);
+      setInsarMapInspectError(null);
+      setInsarMapCompareRefLalo(null);
+      setInsarMapQueryingPixel(false);
+      setInsarMapApplyingRef(false);
+      setInsarMapFocusRequest((prev) => ({
+        bbox: layer.boundsWgs84,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      setInsarMapStageNonce((n) => n + 1);
+      setDownloadDrawerOpen(false);
+      navigate("workbench");
+      emitTopToast({
+        tone: "success",
+        text: translate(
+          isSinglePairLocal
+            ? "panels.hyp3.pushToMapDoneToastLocal"
+            : "panels.hyp3.pushToMapDoneToast",
+          { name: layer.title },
+        ),
+      });
+    },
+    [navigate, translate],
+  );
+
+  const handleInsarMapInspectClick = useCallback(
+    async (wgsLat: number, wgsLon: number) => {
+      if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
+      if (insarMapInspectMode === "pick_reference") {
+        const candRef = `${wgsLat.toFixed(6)},${wgsLon.toFixed(6)}`;
+        const px = await queryInsarMapPixel(
+          insarMapOverlay,
+          wgsLat,
+          wgsLon,
+          insarMapFitModel,
+          candRef,
+        );
+        if (px && px.status === "ok") {
+          setInsarMapCompareRefLalo(candRef);
+          setInsarMapInspectMode("query");
+        }
+        return;
+      }
+      await queryInsarMapPixel(insarMapOverlay, wgsLat, wgsLon);
+    },
+    [insarMapFitModel, insarMapInspectMode, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapSetCompareRef = useCallback(
+    (lat: number, lon: number) => {
+      if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
+      const nextRef = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      setInsarMapCompareRefLalo(nextRef);
+      void queryInsarMapPixel(insarMapOverlay, lat, lon, insarMapFitModel, nextRef);
+    },
+    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapResetRef = useCallback(() => {
+    setInsarMapCompareRefLalo(null);
+    if (
+      insarMapOverlay &&
+      insarMapPixelData?.lat != null &&
+      insarMapPixelData?.lon != null
+    ) {
+      void queryInsarMapPixel(
+        insarMapOverlay,
+        insarMapPixelData.lat,
+        insarMapPixelData.lon,
+        insarMapFitModel,
+        null,
+      );
+    }
+  }, [insarMapFitModel, insarMapOverlay, insarMapPixelData, queryInsarMapPixel]);
+
+  const handleInsarMapApplyFullRef = useCallback(
+    async (lat: number, lon: number) => {
+      if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
+      const refToken = insarMapGenTrackerRef.current.beginRefApply();
+      const snapshotLayer = insarMapOverlay;
+      const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      setInsarMapApplyingRef(true);
+      setInsarMapInspectError(null);
+      try {
+        await insarMintpyApplyCorrections({
+          workspace_dir: snapshotLayer.workspaceDir,
+          conda_env_path: snapshotLayer.condaEnvPath,
+          reference_lalo: refStr,
+          deramp: snapshotLayer.provenance.deramp || "linear",
+          troposphere: snapshotLayer.provenance.troposphere || "no",
+          topographic_residual:
+            snapshotLayer.provenance.topographicResidual !== "false",
+        });
+        if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
+        // Codex R3-1: always rebuild post-correction raster using the latest requested display
+        // options and a fresh display generation so concurrent colormap/filter clicks never
+        // leave pre-correction velocities rendered.
+        const latestOpts = requestedMapDisplayRef.current ?? {
+          colormap: normalizeVelocityColormap(snapshotLayer.colormap),
+          minSpatialCoh: snapshotLayer.minSpatialCoh ?? 0.4,
+          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
+          vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
+        };
+        const postGen = ++insarMapDisplayGenRef.current;
+        const ov = (await insarMintpyQueryResult({
+          workspace_dir: snapshotLayer.workspaceDir,
+          conda_env_path: snapshotLayer.condaEnvPath,
+          colormap: latestOpts.colormap,
+          min_spatial_coh: latestOpts.minSpatialCoh,
+          max_velocity_std_mm_yr: latestOpts.maxVelocityStdMmYr,
+          vabs_override_mm_yr: latestOpts.vabsOverrideMmYr,
+        })) as MintpyOverviewData;
+        if (
+          !insarMapGenTrackerRef.current.isRefApplyCurrent(refToken) ||
+          insarMapDisplayGenRef.current !== postGen
+        ) {
+          return;
+        }
+        const rebuilt = buildInsarMapOverlayFromResult({
+          overview: ov,
+          workspaceDir: snapshotLayer.workspaceDir,
+          condaEnvPath: snapshotLayer.condaEnvPath,
+          stackId: snapshotLayer.stackId,
+          stackName: snapshotLayer.title,
+          sourceKind: snapshotLayer.provenance.sourceKind,
+          deramp: snapshotLayer.provenance.deramp,
+          troposphere: snapshotLayer.provenance.troposphere,
+          topographicResidual:
+            snapshotLayer.provenance.topographicResidual !== "false",
+        });
+        if (rebuilt) {
+          setInsarMapOverlay((prev) =>
+            prev
+              ? {
+                  ...rebuilt,
+                  visible: prev.visible,
+                  opacity: prev.opacity,
+                }
+              : null,
+          );
+        }
+        setInsarMapCompareRefLalo(null);
+        await queryInsarMapPixel(
+          rebuilt ?? snapshotLayer,
+          lat,
+          lon,
+          insarMapFitModel,
+          null,
+        );
+      } catch (err) {
+        if (insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) {
+          setInsarMapInspectError(extractHyp3ErrorMessage(err));
+        }
+      } finally {
+        if (insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) {
+          setInsarMapApplyingRef(false);
+        }
+      }
+    },
+    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapDisplayOptions = useCallback(
+    async (patch: {
+      colormap?: InsarVelocityColormap;
+      minSpatialCoh?: number;
+      vabsOverrideMmYr?: number | null;
+    }) => {
+      if (!insarMapOverlay) return;
+      const snapshot = insarMapOverlay;
+      const baseReq = requestedMapDisplayRef.current ?? {
+        colormap: normalizeVelocityColormap(snapshot.colormap),
+        minSpatialCoh: snapshot.minSpatialCoh ?? 0.4,
+        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 15.0,
+        vabsOverrideMmYr: snapshot.vabsOverrideMmYr ?? null,
+      };
+      const nextColormap = patch.colormap ?? baseReq.colormap;
+      const nextMinCoh =
+        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+      const nextMaxStd = baseReq.maxVelocityStdMmYr;
+      const nextVabsOverride =
+        patch.vabsOverrideMmYr !== undefined
+          ? patch.vabsOverrideMmYr
+          : baseReq.vabsOverrideMmYr;
+      requestedMapDisplayRef.current = {
+        colormap: nextColormap,
+        minSpatialCoh: nextMinCoh,
+        maxVelocityStdMmYr: nextMaxStd,
+        vabsOverrideMmYr: nextVabsOverride,
+      };
+      const gen = ++insarMapDisplayGenRef.current;
+      // Carbon Major-1 / Codex M3: NEVER mutate rendered legend/colormap before the
+      // replacement PNG returns from the worker; keep legend locked to rendered PNG.
+      try {
+        const ov = (await insarMintpyQueryResult({
+          workspace_dir: snapshot.workspaceDir,
+          conda_env_path: snapshot.condaEnvPath,
+          colormap: nextColormap,
+          min_spatial_coh: nextMinCoh,
+          max_velocity_std_mm_yr: nextMaxStd,
+          vabs_override_mm_yr: nextVabsOverride,
+        })) as MintpyOverviewData;
+        if (insarMapDisplayGenRef.current !== gen) return;
+        const rebuilt = buildInsarMapOverlayFromResult({
+          overview: ov,
+          workspaceDir: snapshot.workspaceDir,
+          condaEnvPath: snapshot.condaEnvPath,
+          stackId: snapshot.stackId,
+          stackName: snapshot.title,
+          sourceKind: snapshot.provenance.sourceKind,
+          deramp: snapshot.provenance.deramp,
+          troposphere: snapshot.provenance.troposphere,
+          topographicResidual: snapshot.provenance.topographicResidual === "true",
+        });
+        if (!rebuilt) return;
+        setInsarMapOverlay((prev) =>
+          prev && prev.id === snapshot.id
+            ? {
+                ...rebuilt,
+                id: prev.id,
+                visible: prev.visible,
+                opacity: prev.opacity,
+                provenance: prev.provenance,
+              }
+            : prev,
+        );
+      } catch {
+        // Keep previous rendered overlay & legend in lockstep on worker failure.
+      }
+    },
+    [insarMapOverlay],
+  );
+
+  const insarMapBinding = useMemo<InsarMapOverlayBinding | null>(() => {
+    if (!insarMapOverlay) return null;
+    return {
+      layer: insarMapOverlay,
+      inspectMode: insarMapInspectMode,
+      pixelData: insarMapPixelData,
+      queryingPixel: insarMapQueryingPixel,
+      inspectError: insarMapInspectError,
+      compareReferenceLalo: insarMapCompareRefLalo,
+      fitModel: insarMapFitModel,
+      applyingFullRef: insarMapApplyingRef,
+      onMapInspectClick: (lat, lon) => void handleInsarMapInspectClick(lat, lon),
+      onToggleVisibility: () =>
+        setInsarMapOverlay((prev) =>
+          prev ? { ...prev, visible: !prev.visible } : null,
+        ),
+      onChangeOpacity: (opacity) =>
+        setInsarMapOverlay((prev) => (prev ? { ...prev, opacity } : null)),
+      onChangeInspectMode: setInsarMapInspectMode,
+      onLocateLayer: () => {
+        setInsarMapFocusRequest((prev) => ({
+          bbox: insarMapOverlay.boundsWgs84,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      },
+      onRemoveLayer: () => {
+        insarMapGenTrackerRef.current.resetOverlay();
+        setInsarMapOverlay(null);
+        setInsarMapInspectMode("off");
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapCompareRefLalo(null);
+        setInsarMapQueryingPixel(false);
+        setInsarMapApplyingRef(false);
+      },
+      onChangeFitModel: (m) => {
+        setInsarMapFitModel(m);
+        if (
+          insarMapPixelData?.lat != null &&
+          insarMapPixelData?.lon != null
+        ) {
+          void queryInsarMapPixel(
+            insarMapOverlay,
+            insarMapPixelData.lat,
+            insarMapPixelData.lon,
+            m,
+          );
+        }
+      },
+      onChangeDisplayOptions: (patch) => void handleInsarMapDisplayOptions(patch),
+      onSetCompareReference: handleInsarMapSetCompareRef,
+      onApplyReferenceToFullMap: (lat, lon) => void handleInsarMapApplyFullRef(lat, lon),
+      onResetReference: handleInsarMapResetRef,
+      onCloseInspector: () => {
+        insarMapGenTrackerRef.current.cancelPixelQuery();
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapQueryingPixel(false);
+      },
+    };
+  }, [
+    handleInsarMapApplyFullRef,
+    handleInsarMapDisplayOptions,
+    handleInsarMapInspectClick,
+    handleInsarMapResetRef,
+    handleInsarMapSetCompareRef,
+    insarMapApplyingRef,
+    insarMapCompareRefLalo,
+    insarMapFitModel,
+    insarMapInspectError,
+    insarMapInspectMode,
+    insarMapOverlay,
+    insarMapPixelData,
+    insarMapQueryingPixel,
+    queryInsarMapPixel,
+  ]);
 
   const handleSelectAgentBatchFilter = useCallback((filter: "all" | string) => {
     const sid = activeAgentSessionIdRef.current;
@@ -9671,48 +10279,65 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [abandonPendingNisarMultiLevelSubmission]);
 
-  const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
-    const alreadyConfirmed =
-      nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
-    let outcome: NisarSubsetSubmissionOutcome | null = null;
-    if (!alreadyConfirmed) {
-      const confirmed = await confirmNisarSubsetBatchTaskV2(request);
-      if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
-      if (nisarMultiLevelSubmittedTaskRef.current?.taskId === request.task_id) {
-        nisarMultiLevelSubmittedTaskRef.current.confirmedRequest = request;
+  const handleConfirmNisarSubsetBatch = useCallback(async (
+    request: DesktopNisarConfirmSubsetBatchTaskV2Request,
+    callerOptimisticToken?: OptimisticLastDownloadDirToken | null,
+  ) => {
+    const ownsOptimisticToken = callerOptimisticToken === undefined;
+    const optimisticDirToken =
+      ownsOptimisticToken && request.output_root?.trim()
+        ? beginOptimisticLastDownloadDir(request.output_root.trim())
+        : null;
+    let taskCommitted = false;
+    try {
+      const alreadyConfirmed =
+        nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
+      let outcome: NisarSubsetSubmissionOutcome | null = null;
+      if (!alreadyConfirmed) {
+        const confirmed = await confirmNisarSubsetBatchTaskV2(request);
+        if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
+        if (nisarMultiLevelSubmittedTaskRef.current?.taskId === request.task_id) {
+          nisarMultiLevelSubmittedTaskRef.current.confirmedRequest = request;
+        }
+      } else {
+        outcome = await reconcileConfirmedNisarSubmissionBeforeStart({
+          taskId: request.task_id,
+          expectedOutputRoot: request.output_root,
+          minSelectedCount: request.items.length,
+          maxSelectedCount: request.items.length,
+          readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+        });
       }
-    } else {
-      outcome = await reconcileConfirmedNisarSubmissionBeforeStart({
-        taskId: request.task_id,
-        expectedOutputRoot: request.output_root,
-        minSelectedCount: request.items.length,
-        maxSelectedCount: request.items.length,
-        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
-      });
-    }
-    if (!outcome?.ready) {
-      const started = await startNewlyConfirmedTask(request.task_id);
-      if (!started.ok) throw new Error(formatBridgeError(started));
-      outcome = await verifyNisarSubsetTaskEnteredQueue({
-        snapshot: started,
-        taskId: request.task_id,
-        expectedOutputRoot: request.output_root,
-        minSelectedCount: request.items.length,
-        maxSelectedCount: request.items.length,
-        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
-      });
-      if (!outcome.ready) {
-        throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+      if (!outcome?.ready) {
+        const started = await startNewlyConfirmedTask(request.task_id);
+        if (!started.ok) throw new Error(formatBridgeError(started));
+        outcome = await verifyNisarSubsetTaskEnteredQueue({
+          snapshot: started,
+          taskId: request.task_id,
+          expectedOutputRoot: request.output_root,
+          minSelectedCount: request.items.length,
+          maxSelectedCount: request.items.length,
+          readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+        });
+        if (!outcome.ready) {
+          throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+        }
       }
+      taskCommitted = true;
+      nisarMultiLevelSubmittedTaskRef.current = null;
+      rememberLastDownloadDir(request.output_root);
+      setNisarSubsetConfirmation(null);
+      setNisarSubsetWorkspaceSession(null);
+      setNisarSubsetPrepareError(null);
+      setDownloadDrawerOpen(true);
+      setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
+      await taskOverviewSource.refreshNow();
+    } catch (err) {
+      if (!taskCommitted && optimisticDirToken) {
+        rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+      }
+      throw err;
     }
-    nisarMultiLevelSubmittedTaskRef.current = null;
-    rememberLastDownloadDir(request.output_root);
-    setNisarSubsetConfirmation(null);
-    setNisarSubsetWorkspaceSession(null);
-    setNisarSubsetPrepareError(null);
-    setDownloadDrawerOpen(true);
-    setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
-    await taskOverviewSource.refreshNow();
   }, [taskOverviewSource]);
 
   const handleSyncGeeResults = useCallback((payload: GeeSyncedResultsPayload) => {
@@ -11855,6 +12480,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
+        insarMapGenTrackerRef.current.resetOverlay();
+        setInsarMapOverlay(null);
+        setInsarMapInspectMode("off");
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapCompareRefLalo(null);
+        setInsarMapQueryingPixel(false);
+        setInsarMapApplyingRef(false);
         setAoiErrorResetRevision((revision) => revision + 1);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
@@ -12815,6 +13448,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       } else if (key === "5") {
         e.preventDefault();
         handleRailNavigate("plugins");
+      } else if (key === "6") {
+        e.preventDefault();
+        handleRailNavigate("insar");
       }
     };
     window.addEventListener("keydown", onGlobalShortcut);
@@ -13071,6 +13707,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     if (route === "workbench") {
       return activeWorkbenchSourceLabel;
+    }
+    if (route === "insar") {
+      return translate("shell.titlebar.routes.insar");
     }
     if (route === "downloads") {
       return groupedC1Tasks.length > 0
@@ -13880,6 +14519,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     () => onboardingResolved && !welcomeOnboardingOpen
   );
 
+  const showAvailableUpdateToast = Boolean(
+    availableTitlebarUpdate?.has_update &&
+      availableUpdateNormVersion &&
+      !updateDialogOpen &&
+      !welcomeOnboardingOpen &&
+      (onboardingResolved || !isTauriDesktopHost()) &&
+      dismissedUpdateToastVersion !== availableUpdateNormVersion &&
+      hasOpenedUpdateDialogForVersion !== availableUpdateNormVersion
+  );
+
   useEffect(() => {
     if (onboardingResolved && !welcomeOnboardingOpen && !workbenchMountReady) {
       setWorkbenchMountReady(true);
@@ -14542,6 +15191,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return <History className="h-4 w-4 text-sp-text-secondary" />;
       case "workbench":
         return <MapIcon className="h-4 w-4 text-sp-text-secondary" />;
+      case "insar":
+        return <InsarFringesIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "downloads":
         return <DownloadIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "plugins":
@@ -15389,6 +16040,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               canBatchOpticalAoiClip
               opticalAoiClipDisabledReason={opticalAoiClipDisabledReason}
               onOpenBatchOpticalAoiClip={handleOpenBatchOpticalAoiClip}
+              onOpenHyp3Processing={handleOpenInsarFromWorkbench}
               canRowOpticalAoiClip={canRowOpticalAoiClip}
               onOpenRowOpticalAoiClip={handleOpenRowOpticalAoiClip}
               drawMode={drawMode}
@@ -15410,14 +16062,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
-              focusBoundsRequest={manualFocusBoundsRequest}
+              focusBoundsRequest={
+                insarMapFocusRequest &&
+                (!manualFocusBoundsRequest ||
+                  insarMapFocusRequest.nonce >= manualFocusBoundsRequest.nonce)
+                  ? insarMapFocusRequest
+                  : manualFocusBoundsRequest
+              }
               mapWorkspaceId="manual"
               onClearGeodataOverlay={() => setGeodataRasterOverlay(null)}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
               onSendToAgent={handleSendManualWorkbenchToAgent}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
+              xyzTileCoverageBbox={xyzTileCoverageBbox}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
+              insarMapStageNonce={insarMapStageNonce}
+              insarMapBinding={insarMapBinding}
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
@@ -15483,6 +16144,68 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
+            </div>
+          )}
+
+          {workbenchMountReady && insarVisited && (
+            <div
+              className={cn(
+                "flex-1 min-w-0 h-full overflow-hidden",
+                effectivePageRoute === "insar" && route !== "settings" ? "flex" : "hidden",
+              )}
+            >
+              <InsarProcessingPage
+                scenes={insarStagedScenes}
+                active={effectivePageRoute === "insar" && route !== "settings"}
+                initialViewMode="workbench"
+                allMatchingSelected={insarStagedAllMatching}
+                defaultJobName={insarStagedDefaultName}
+                workbenchCheckedCount={checkedScenes.length}
+                focusTabRequest={insarFocusTabRequest}
+                onGoToWorkbench={handleGoToWorkbenchFromInsar}
+                onGoToAgent={() => navigate("agent")}
+                onSyncWorkbenchChecked={() => {
+                  if (checkedScenes.length > 0) {
+                    setInsarStagedScenes(checkedScenes);
+                    setInsarStagedAllMatching(allMatchingSelected);
+                  }
+                }}
+                onRemoveStagedScene={(sceneId) => {
+                  setInsarStagedScenes((previous) => previous.filter((scene) => scene.scene_id !== sceneId));
+                }}
+                onClearStagedScenes={() => {
+                  setInsarStagedScenes([]);
+                  setInsarStagedAllMatching(false);
+                }}
+                onOpenAccountSettings={() => {
+                  setSettingsCategory("auth");
+                  navigate("settings");
+                }}
+                onOpenRuntimeSettings={() => {
+                  setSettingsCategory("runtime_tools");
+                  navigate("settings");
+                }}
+                onOpenModelSettings={() => {
+                  setSettingsCategory("models");
+                  navigate("settings");
+                }}
+                onOpenFullAgent={(sid) => {
+                  notifySessionsChanged();
+                  if (sid) {
+                    handleOpenSessionFromNav(sid);
+                  } else {
+                    handleStartNewChat();
+                  }
+                }}
+                onOpenGacosRequest={() => {
+                  navigate("workbench");
+                  void handleSelectSource("atmospheric.gacos.ztd.v1").catch(() => {});
+                }}
+                onPushToMap={handlePushInsarToMap}
+                onPreviewExportOnMap={handlePreviewInsarExportOnMap}
+                onSubmitted={() => void taskOverviewSource.refreshNow()}
+                onDownloadCompleted={() => void taskOverviewSource.refreshNow()}
+              />
             </div>
           )}
 
@@ -15559,6 +16282,73 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               navigate("settings");
             }}
           />
+
+          {showAvailableUpdateToast && availableTitlebarUpdate && (
+            <div
+              role="status"
+              aria-live="polite"
+              aria-label={translate("shell.appUpdate.toastAria")}
+              data-testid="app-update-available-toast"
+              className="fixed top-14 right-4 z-[2450] flex max-w-[340px] flex-col gap-2.5 rounded-card border border-sp-line bg-sp-surface p-3.5 text-sp-text shadow-overlay"
+            >
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-semibold leading-snug text-sp-text truncate">
+                    {translate("shell.appUpdate.foundTitle", {
+                      version: formatVersionDisplay(availableTitlebarUpdate.latest_version),
+                    })}
+                  </div>
+                  <div className="mt-0.5 text-xs leading-snug text-sp-text-muted">
+                    {translate("shell.appUpdate.notificationDetail")}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="app-update-toast-dismiss-btn"
+                  aria-label={translate("shell.appUpdate.toastDismissAria")}
+                  onClick={() => setDismissedUpdateToastVersion(availableUpdateNormVersion)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  data-testid="app-update-toast-skip-btn"
+                  onClick={() => {
+                    const targetVer = availableTitlebarUpdate.latest_version;
+                    if (!targetVer) return;
+                    if (
+                      updateInstallBusyVersionRef.current &&
+                      normalizeVersionTag(targetVer) === updateInstallBusyVersionRef.current
+                    ) {
+                      void cancelAppUpdateInstall(targetVer, { silent: true });
+                    }
+                    writeSkippedUpdateVersion(targetVer);
+                    setSkippedUpdateVersion(targetVer);
+                  }}
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+                >
+                  {translate("shell.appUpdate.toastSkipVersionBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="app-update-toast-view-btn"
+                  onClick={() => {
+                    setHasOpenedUpdateDialogForVersion(availableUpdateNormVersion);
+                    if (availableTitlebarUpdate.latest_version) {
+                      markUpdateNotificationRead(availableTitlebarUpdate.latest_version);
+                    }
+                    setUpdateDialogOpen(true);
+                  }}
+                  className="inline-flex h-7 items-center rounded-sp-sm bg-[#18181b] px-3 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
+                >
+                  {translate("shell.appUpdate.toastViewUpdateBtn")}
+                </button>
+              </div>
+            </div>
+          )}
 
           <AppUpdateDialog
             open={updateDialogOpen}
@@ -15877,6 +16667,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : "";
               const targetIds = [...confirmed.selectedProductIds];
               const cleanOut = confirmed.outputRoot.trim();
+              const dedicatedOptimisticDirToken = cleanOut
+                ? beginOptimisticLastDownloadDir(cleanOut)
+                : null;
               if (cleanOut) {
                 if (dedicatedAction === "xyz_tiles") {
                   updateWorkbenchToolOptions({ xyzTileOutputDir: cleanOut });
@@ -15909,7 +16702,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   activeResourceIdRef.current;
                 const prepId = `prep-xyz-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
                 const xyzCount = multiXyzSnaps?.length || targetIds.length || 1;
+                let xyzAttemptCount = 0;
                 const runXyzPreparation = async () => {
+                  const attemptDirToken =
+                    xyzAttemptCount++ === 0
+                      ? dedicatedOptimisticDirToken
+                      : cleanOut
+                        ? beginOptimisticLastDownloadDir(cleanOut)
+                        : null;
                   let prepSettledAsFailed = false;
                   const xyzBaselineTaskIds = snapshotBaselineTaskIds();
                   const xyzPreparation: DesktopPendingDownloadPreparation = {
@@ -15965,15 +16765,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       }));
                       anyProducedOutput = lastXyzProducedOutputRef.current;
                     }
-                    if (!isMountedRef.current) return;
+                    if (!isMountedRef.current) {
+                      if (!anySucceeded && !anyProducedOutput && attemptDirToken) {
+                        rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                      }
+                      return;
+                    }
                     if (
                       sourceSwitchGenerationRef.current !== reqSourceGen ||
                       modeSwitchGenerationRef.current !== reqModeGen
                     ) {
+                      if (!anySucceeded && !anyProducedOutput && attemptDirToken) {
+                        rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                      }
                       setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                       return;
                     }
                     if (!anySucceeded && !anyProducedOutput) {
+                      if (attemptDirToken) {
+                        rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                      }
                       const errMsg =
                         lastTriggerErrorRef.current || translate("mapWorkbench.desktop.actionFailed");
                       const accountAction = resolveAccountActionFromError(errMsg, xyzResourceId);
@@ -15992,6 +16803,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                     void taskOverviewSource.refreshNow().catch(() => {});
                   } catch (cause) {
+                    if (!anySucceeded && !anyProducedOutput && attemptDirToken) {
+                      rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                    }
                     const message = cause instanceof Error && cause.message.trim()
                       ? cause.message
                       : formatBridgeErrorValue(cause);
@@ -16050,8 +16864,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }));
                   if (dedicatedOk) {
                     rememberLastDownloadDir(cleanOut);
+                  } else if (dedicatedOptimisticDirToken) {
+                    rollbackLastDownloadDirIfEpoch(
+                      dedicatedOptimisticDirToken.epoch,
+                      dedicatedOptimisticDirToken.previousDir,
+                    );
                   }
                   void taskOverviewSource.refreshNow().catch(() => {});
+                } catch (err) {
+                  if (dedicatedOptimisticDirToken) {
+                    rollbackLastDownloadDirIfEpoch(
+                      dedicatedOptimisticDirToken.epoch,
+                      dedicatedOptimisticDirToken.previousDir,
+                    );
+                  }
+                  throw err;
                 } finally {
                   setDownloadBusy(false);
                 }
@@ -16066,6 +16893,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   .map(asfFullSceneTaskItemFromScene)
                   .filter((item): item is NonNullable<typeof item> => Boolean(item));
                 if (items.length !== targetIds.length) {
+                  if (dedicatedOptimisticDirToken) {
+                    rollbackLastDownloadDirIfEpoch(
+                      dedicatedOptimisticDirToken.epoch,
+                      dedicatedOptimisticDirToken.previousDir,
+                    );
+                  }
                   setTaskOutcomeNotice({
                     tone: "danger",
                     text: translate("mapWorkbench.desktop.selectionMetadataUnavailable"),
@@ -16088,7 +16921,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 };
                 const frozenResourceId = request.resource_id;
                 const preparationSourceGeneration = sourceSwitchGenerationRef.current;
+                let asfAttemptCount = 0;
                 const runAsfFullScenePreparation = async () => {
+                  const attemptDirToken =
+                    asfAttemptCount++ === 0
+                      ? dedicatedOptimisticDirToken
+                      : cleanOut
+                        ? beginOptimisticLastDownloadDir(cleanOut)
+                        : null;
                   let prepSettledAsFailed = false;
                   const asfBaselineTaskIds = snapshotBaselineTaskIds();
                   const asfPreparation: DesktopPendingDownloadPreparation = {
@@ -16126,6 +16966,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       });
                     }
                   } catch (cause) {
+                    if (attemptDirToken) {
+                      rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                    }
                     const message = formatBridgeErrorValue(cause);
                     const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
                     prepSettledAsFailed = true;
@@ -16155,7 +16998,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 void runAsfFullScenePreparation();
                 return;
               }
-              if (targetIds.length === 0) return;
+              if (targetIds.length === 0) {
+                if (dedicatedOptimisticDirToken) {
+                  rollbackLastDownloadDirIfEpoch(
+                    dedicatedOptimisticDirToken.epoch,
+                    dedicatedOptimisticDirToken.previousDir,
+                  );
+                }
+                return;
+              }
               const prepId = `prep-geodata-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
               const confirmSearchToken = searchRunTokenRef.current;
               const batchSourceGen = sourceSwitchGenerationRef.current;
@@ -16169,7 +17020,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const frozenSelectedScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
                 ? [...downloadConfirmationDraft.frozenSelectedScenes]
                 : [];
+              let geodataAttemptCount = 0;
               const runGeodataPreparation = async () => {
+                const attemptDirToken =
+                  geodataAttemptCount++ === 0
+                    ? dedicatedOptimisticDirToken
+                    : cleanOut
+                      ? beginOptimisticLastDownloadDir(cleanOut)
+                      : null;
                 let prepSettledAsFailed = false;
                 const geodataBaselineTaskIds = snapshotBaselineTaskIds();
                 const geodataPreparation: DesktopPendingDownloadPreparation = {
@@ -16191,6 +17049,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 );
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
+                let anyGeodataSucceeded = false;
                 try {
                   const batchDataset = OPEN_GEODATA_RESOURCE_TO_DATASET[frozenResourceId];
                   let handledByBackgroundBatch = false;
@@ -16229,6 +17088,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     if (batchRes !== null) {
                       handledByBackgroundBatch = true;
                       if (batchRes.ok) {
+                        anyGeodataSucceeded = true;
                         rememberLastDownloadDir(cleanOut);
                         if (
                           searchRunTokenRef.current === confirmSearchToken &&
@@ -16246,6 +17106,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         );
                         void taskOverviewSource.refreshNow().catch(() => {});
                       } else {
+                        if (attemptDirToken) {
+                          rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                        }
                         const errMsg =
                           typeof batchRes.error === "string" && batchRes.error.trim()
                             ? batchRes.error.trim()
@@ -16286,7 +17149,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       }
                     }
                     if (succeededIds.length > 0) {
+                      anyGeodataSucceeded = true;
                       rememberLastDownloadDir(cleanOut);
+                    } else if (attemptDirToken) {
+                      rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
                     }
                     if (
                       searchRunTokenRef.current === confirmSearchToken &&
@@ -16320,6 +17186,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     void taskOverviewSource.refreshNow().catch(() => {});
                   }
                 } catch (cause) {
+                  if (!anyGeodataSucceeded && attemptDirToken) {
+                    rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                  }
                   const message = cause instanceof Error && cause.message.trim()
                     ? cause.message
                     : formatBridgeErrorValue(cause);
@@ -16502,7 +17371,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : (candidateProductIds.length || 1);
             const initialCreatedAtMs = Date.now();
             const initialDeferredBaselineIds = snapshotBaselineTaskIds();
+            let deferredOptimisticDirToken: OptimisticLastDownloadDirToken | null = null;
+            let deferredAttemptCount = 0;
             const runDeferredConfirm = async () => {
+              const attemptDirToken =
+                deferredAttemptCount++ === 0
+                  ? deferredOptimisticDirToken
+                  : !agentConfirmBatchMatch && confirmed.outputRoot.trim()
+                    ? beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())
+                    : null;
               let prepSettledAsFailed = false;
               const attemptBaselineIds = snapshotBaselineTaskIds();
               const attemptCreatedAtMs = Date.now();
@@ -16571,6 +17448,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     current?.batch_id !== confirmed.sourceBatchId ||
                     current.revision !== confirmed.sourceBatchRevision)
                 ) {
+                  if (attemptDirToken) {
+                    rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                  }
                   const expiredMsg = translate("mapWorkbench.desktop.rowSelectionExpired");
                   prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
@@ -16582,6 +17462,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   return;
                 }
                 if (confirmed.selectionScope === "exact_item" && !itemIds[0]) {
+                  if (attemptDirToken) {
+                    rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                  }
                   const expiredMsg = translate("mapWorkbench.desktop.rowSelectionExpired");
                   prepSettledAsFailed = true;
                   setPendingDownloadPreparations((prev) =>
@@ -16627,13 +17510,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });
-                if (!execResult.ok && !("needsAccount" in execResult && execResult.needsAccount)) {
-                  prepSettledAsFailed = true;
+                if (!execResult.ok) {
+                  if (attemptDirToken) {
+                    rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                  }
+                  if (!("needsAccount" in execResult && execResult.needsAccount)) {
+                    prepSettledAsFailed = true;
+                  }
                 }
                 if (execResult.ok && !agentConfirmBatchMatch) {
                   rememberLastDownloadDir(confirmed.outputRoot);
                 }
               } catch (cause) {
+                if (attemptDirToken) {
+                  rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                }
                 const message = cause instanceof Error && cause.message.trim()
                   ? cause.message
                   : formatBridgeErrorValue(cause);
@@ -16655,7 +17546,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               }
             };
-            // Non-blocking handoff: close modal and open Download Center BEFORE any await (<100ms).
+            // Non-blocking handoff: persist chosen directory, close modal and open Download Center BEFORE any await (<100ms).
+            if (!agentConfirmBatchMatch && confirmed.outputRoot.trim()) {
+              deferredOptimisticDirToken = beginOptimisticLastDownloadDir(confirmed.outputRoot.trim());
+            }
             opticalDraftRequestSeqRef.current += 1;
             setConfirmedDownloadSettings(nextConfirmedSettings);
             setPendingDownloadPreparations((prev) => [
@@ -16735,6 +17629,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }}
             onClose={() => setLandsatDownloadRequest((current) => (current === req ? null : current))}
             onDeferToDownloadCenter={(confirmed, execute, _requestId, preassignedTaskId) => {
+              const initialLandsatDirToken =
+                !req.isAgentSessionBatch && confirmed.outputRoot.trim()
+                  ? beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())
+                  : null;
               const prepId = `prep-landsat-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
               const deliveryForm = String(
                 confirmed.acquisition.frozenParameters?.delivery_form ?? "complete_asset_set"
@@ -16744,7 +17642,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ? "Landsat C2 L2 · 官方原始归档 (.tar)"
                   : "Landsat C2 L2 · 完整产品（展开文件集）";
               const landsatCount = confirmed.selectedProductIds.length || req.itemIds.length || 1;
+              let landsatAttemptCount = 0;
               const runLandsatPreparation = async () => {
+                const attemptDirToken =
+                  landsatAttemptCount++ === 0
+                    ? initialLandsatDirToken
+                    : !req.isAgentSessionBatch && confirmed.outputRoot.trim()
+                      ? beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())
+                      : null;
                 let prepSettledAsFailed = false;
                 const landsatBaselineTaskIds = snapshotBaselineTaskIds();
                 const landsatPreparation: DesktopPendingDownloadPreparation = {
@@ -16774,6 +17679,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   removePendingPreparation(prepId, preassignedTaskId);
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } catch (cause) {
+                  if (attemptDirToken) {
+                    rollbackLastDownloadDirIfEpoch(attemptDirToken.epoch, attemptDirToken.previousDir);
+                  }
                   const message =
                     cause instanceof Error && cause.message.trim()
                       ? cause.message
@@ -16865,10 +17773,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              const optimisticDirToken = request.output_root?.trim()
+                ? beginOptimisticLastDownloadDir(request.output_root.trim())
+                : null;
               let res;
               try {
                 res = await startOpticalDerivedClipOrMosaicTask(request);
               } catch (submitErr) {
+                if (optimisticDirToken) {
+                  rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+                }
                 const missing = detectMissingComponentsFromError(submitErr);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
@@ -16885,6 +17799,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 throw submitErr;
               }
               if (!res.ok) {
+                if (optimisticDirToken) {
+                  rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+                }
                 const missing = detectMissingComponentsFromError(res);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
@@ -17072,181 +17989,211 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : undefined
           }
           onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds, concatAdjacentFrames }) => {
-            const session = nisarMultiLevelModalSession;
-            if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
-            const confirmSearchToken = searchRunTokenRef.current;
-            const confirmSourceGen = sourceSwitchGenerationRef.current;
-            const confirmModeGen = modeSwitchGenerationRef.current;
-            const submitKey = JSON.stringify({
-              batchId: session.batchId ?? null,
-              batchRevision: session.batchRevision ?? null,
-              targetSceneIds,
-              frequencies: subFreqs ?? ["A"],
-              polarizations: [...subPols],
-              outputRoot: cleanOut,
-              aoiGeometry,
-            });
-            let submission = nisarMultiLevelSubmittedTaskRef.current;
-            if (!submission || submission.sessionKey !== submitKey) {
-              if (submission?.confirmedRequest || submission?.mayHavePersistedTask) {
-                const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
-                if (abandoned.outcome === "cancel_failed") {
-                  setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
-                  throw new Error(abandoned.errorText);
-                }
-                if (abandoned.outcome === "already_active") {
-                  nisarMultiLevelSubmittedTaskRef.current = null;
-                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
-                  throw new Error(abandoned.noticeText);
-                }
-                if (abandoned.outcome === "cancelled") {
-                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
-                }
-              }
-              submission = {
-                sessionKey: submitKey,
-                taskId: `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-                createdAt: new Date().toISOString(),
-                confirmedRequest: null,
-              };
-              nisarMultiLevelSubmittedTaskRef.current = submission;
-            }
-            const { taskId, createdAt } = submission;
-            if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
-              recordSubsetSizeEstimate({
-                taskId,
-                totalEstimatedBytes: estimatedSubsetBytes,
+            const optimisticDirToken = cleanOut?.trim()
+              ? beginOptimisticLastDownloadDir(cleanOut.trim())
+              : null;
+            let rslcSubmitted = false;
+            try {
+              const session = nisarMultiLevelModalSession;
+              if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
+              const confirmSearchToken = searchRunTokenRef.current;
+              const confirmSourceGen = sourceSwitchGenerationRef.current;
+              const confirmModeGen = modeSwitchGenerationRef.current;
+              const submitKey = JSON.stringify({
+                batchId: session.batchId ?? null,
+                batchRevision: session.batchRevision ?? null,
+                targetSceneIds,
+                frequencies: subFreqs ?? ["A"],
+                polarizations: [...subPols],
+                outputRoot: cleanOut,
+                aoiGeometry,
               });
-            }
-            if (session.batchId && typeof session.batchRevision === "number") {
-              if (submission.confirmedRequest) {
-                await handleConfirmNisarSubsetBatch(submission.confirmedRequest);
-              } else {
-                const preparedResult = await prepareNisarSubsetBatchV2({
-                  source_batch_id: session.batchId,
-                  source_item_ids: targetSceneIds,
-                  expected_workbench_revision: session.batchRevision,
-                  subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                  selected_frequency: subFreqs?.[0] ?? "A",
-                  selected_frequencies: subFreqs ?? ["A"],
-                  selected_polarizations: [...subPols],
-                  concat_adjacent_rslc_frames: concatAdjacentFrames === true,
+              let submission = nisarMultiLevelSubmittedTaskRef.current;
+              if (!submission || submission.sessionKey !== submitKey) {
+                if (submission?.confirmedRequest || submission?.mayHavePersistedTask) {
+                  const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
+                  if (abandoned.outcome === "cancel_failed") {
+                    setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
+                    throw new Error(abandoned.errorText);
+                  }
+                  if (abandoned.outcome === "already_active") {
+                    nisarMultiLevelSubmittedTaskRef.current = null;
+                    setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                    throw new Error(abandoned.noticeText);
+                  }
+                  if (abandoned.outcome === "cancelled") {
+                    setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                  }
+                }
+                submission = {
+                  sessionKey: submitKey,
+                  taskId: `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+                  createdAt: new Date().toISOString(),
+                  confirmedRequest: null,
+                };
+                nisarMultiLevelSubmittedTaskRef.current = submission;
+              }
+              const { taskId, createdAt } = submission;
+              if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
+                recordSubsetSizeEstimate({
+                  taskId,
+                  totalEstimatedBytes: estimatedSubsetBytes,
                 });
-                if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
-                await handleConfirmNisarSubsetBatch({
-                  source_batch_id: preparedResult.prepared.source_batch_id,
-                  expected_workbench_revision: preparedResult.prepared.workbench_revision,
-                  items: preparedResult.prepared.intents.map((item) => ({
-                    source_item_id: item.source_item_id,
-                    prepared_intent: structuredClone(item.intent),
-                  })),
+              }
+              if (session.batchId && typeof session.batchRevision === "number") {
+                if (submission.confirmedRequest) {
+                  await handleConfirmNisarSubsetBatch(submission.confirmedRequest, optimisticDirToken);
+                } else {
+                  const preparedResult = await prepareNisarSubsetBatchV2({
+                    source_batch_id: session.batchId,
+                    source_item_ids: targetSceneIds,
+                    expected_workbench_revision: session.batchRevision,
+                    subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
+                    selected_frequency: subFreqs?.[0] ?? "A",
+                    selected_frequencies: subFreqs ?? ["A"],
+                    selected_polarizations: [...subPols],
+                    concat_adjacent_rslc_frames: concatAdjacentFrames === true,
+                  });
+                  if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+                  await handleConfirmNisarSubsetBatch(
+                    {
+                      source_batch_id: preparedResult.prepared.source_batch_id,
+                      expected_workbench_revision: preparedResult.prepared.workbench_revision,
+                      items: preparedResult.prepared.intents.map((item) => ({
+                        source_item_id: item.source_item_id,
+                        prepared_intent: structuredClone(item.intent),
+                      })),
+                      task_id: taskId,
+                      output_root: cleanOut,
+                      layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+                      concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
+                      created_at: createdAt,
+                      concat_adjacent_rslc_frames: concatAdjacentFrames === true,
+                    },
+                    optimisticDirToken,
+                  );
+                }
+              } else {
+                const items = session.scenes
+                  .map(nisarSubsetSceneSourceFromScene)
+                  .filter((item): item is NonNullable<typeof item> => Boolean(item));
+                if (items.length !== targetSceneIds.length) {
+                  throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
+                }
+                submission.mayHavePersistedTask = true;
+                const snapshot = await createNisarSubsetTaskFromScenesV2({
                   task_id: taskId,
+                  resource_id: session.resourceId ?? activeResourceIdRef.current,
+                  aoi_name: session.aoiName ?? aoiLabel ?? "当前研究区",
+                  aoi_geojson: session.aoiGeojson ?? (aoiGeometry as Record<string, unknown>),
                   output_root: cleanOut,
                   layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
                   concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
                   created_at: createdAt,
+                  subset_draft_geometry: aoiGeometry as Record<string, unknown>,
+                  selected_frequency: subFreqs?.[0] ?? "A",
+                  selected_frequencies: subFreqs ?? ["A"],
+                  selected_polarizations: [...subPols],
+                  items,
                   concat_adjacent_rslc_frames: concatAdjacentFrames === true,
                 });
+                if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
+                const outcome = await verifyNisarSubsetTaskEnteredQueue({
+                  snapshot,
+                  taskId,
+                  expectedOutputRoot: cleanOut,
+                  minSelectedCount: 1,
+                  maxSelectedCount: targetSceneIds.length,
+                  readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+                });
+                if (!outcome.ready) {
+                  throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+                }
+                nisarMultiLevelSubmittedTaskRef.current = null;
+                rememberLastDownloadDir(cleanOut);
+                setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
+                await taskOverviewSource.refreshNow();
               }
-            } else {
-              const items = session.scenes
-                .map(nisarSubsetSceneSourceFromScene)
-                .filter((item): item is NonNullable<typeof item> => Boolean(item));
-              if (items.length !== targetSceneIds.length) {
-                throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
+              rslcSubmitted = true;
+              if (
+                concatAdjacentFrames !== true
+                && groupSamePassAdjacentFrames(
+                  session.scenes
+                    .filter((sc) => targetSceneIds.includes(sc.scene_id))
+                    .map((sc) => resolveCanonicalNisarGranuleId(sc))
+                    .filter((id) => id.length > 0),
+                ).length > 0
+              ) {
+                void writeNisarMultiframeManifest({
+                  output_dir: cleanOut,
+                  product_level: session.productLevel,
+                  band: session.band,
+                  bbox_wgs84: [
+                    (aoiGeometry as any)?.bbox?.[0] ?? workingAoi?.west ?? 0,
+                    (aoiGeometry as any)?.bbox?.[1] ?? workingAoi?.south ?? 0,
+                    (aoiGeometry as any)?.bbox?.[2] ?? workingAoi?.east ?? 0,
+                    (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
+                  ],
+                  granule_ids: targetSceneIds,
+                }).catch(() => undefined);
               }
-              submission.mayHavePersistedTask = true;
-              const snapshot = await createNisarSubsetTaskFromScenesV2({
-                task_id: taskId,
-                resource_id: session.resourceId ?? activeResourceIdRef.current,
-                aoi_name: session.aoiName ?? aoiLabel ?? "当前研究区",
-                aoi_geojson: session.aoiGeojson ?? (aoiGeometry as Record<string, unknown>),
-                output_root: cleanOut,
-                layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
-                concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                created_at: createdAt,
-                subset_draft_geometry: aoiGeometry as Record<string, unknown>,
-                selected_frequency: subFreqs?.[0] ?? "A",
-                selected_frequencies: subFreqs ?? ["A"],
-                selected_polarizations: [...subPols],
-                items,
-                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
-              });
-              if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
-              const outcome = await verifyNisarSubsetTaskEnteredQueue({
-                snapshot,
-                taskId,
-                expectedOutputRoot: cleanOut,
-                minSelectedCount: 1,
-                maxSelectedCount: targetSceneIds.length,
-                readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
-              });
-              if (!outcome.ready) {
-                throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+              if (
+                searchRunTokenRef.current === confirmSearchToken &&
+                sourceSwitchGenerationRef.current === confirmSourceGen &&
+                modeSwitchGenerationRef.current === confirmModeGen
+              ) {
+                setCheckedSceneIds((previous) => {
+                  const next = new Set(previous);
+                  for (const id of targetSceneIds) next.delete(id);
+                  return next;
+                });
               }
-              nisarMultiLevelSubmittedTaskRef.current = null;
-              rememberLastDownloadDir(cleanOut);
-              setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
-              await taskOverviewSource.refreshNow();
-            }
-            if (
-              concatAdjacentFrames !== true
-              && groupSamePassAdjacentFrames(
-                session.scenes
-                  .filter((sc) => targetSceneIds.includes(sc.scene_id))
-                  .map((sc) => resolveCanonicalNisarGranuleId(sc))
-                  .filter((id) => id.length > 0),
-              ).length > 0
-            ) {
-              void writeNisarMultiframeManifest({
-                output_dir: cleanOut,
-                product_level: session.productLevel,
-                band: session.band,
-                bbox_wgs84: [
-                  (aoiGeometry as any)?.bbox?.[0] ?? workingAoi?.west ?? 0,
-                  (aoiGeometry as any)?.bbox?.[1] ?? workingAoi?.south ?? 0,
-                  (aoiGeometry as any)?.bbox?.[2] ?? workingAoi?.east ?? 0,
-                  (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
-                ],
-                granule_ids: targetSceneIds,
-              }).catch(() => undefined);
-            }
-            if (
-              searchRunTokenRef.current === confirmSearchToken &&
-              sourceSwitchGenerationRef.current === confirmSourceGen &&
-              modeSwitchGenerationRef.current === confirmModeGen
-            ) {
-              setCheckedSceneIds((previous) => {
-                const next = new Set(previous);
-                for (const id of targetSceneIds) next.delete(id);
-                return next;
-              });
+            } catch (err) {
+              if (!rslcSubmitted && optimisticDirToken) {
+                rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+              }
+              throw err;
             }
           }}
           onSubmitBackgroundBatchSubset={async ({ requests, mosaicAdjacentFrames }) => {
-            const res = (await submitNisarSubsetDownloadBatch(
-              requests.map((req) => ({
-                url: req.url,
-                granule_id: req.scene.scene_id,
-                canonical_scene_id: req.canonicalSceneId || undefined,
-                product_level: req.productLevel,
-                band: req.band,
-                bbox_wgs84: [req.bbox.west, req.bbox.south, req.bbox.east, req.bbox.north],
-                output_dir: req.outputDir,
-                frequencies: req.frequencies,
-                estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
-                datasets: req.datasets,
-              })),
-              {
-                mosaic_adjacent_frames: mosaicAdjacentFrames === true,
-                concat_adjacent_rslc_frames: false,
-              },
-            )) as Record<string, any> | null;
-            if (!res || res.ok !== true || res.queued !== true) {
-              return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };
+            const optimisticDirToken = requests[0]?.outputDir?.trim()
+              ? beginOptimisticLastDownloadDir(requests[0].outputDir.trim())
+              : null;
+            let queued = false;
+            try {
+              const res = (await submitNisarSubsetDownloadBatch(
+                requests.map((req) => ({
+                  url: req.url,
+                  granule_id: req.scene.scene_id,
+                  canonical_scene_id: req.canonicalSceneId || undefined,
+                  product_level: req.productLevel,
+                  band: req.band,
+                  bbox_wgs84: [req.bbox.west, req.bbox.south, req.bbox.east, req.bbox.north],
+                  output_dir: req.outputDir,
+                  frequencies: req.frequencies,
+                  estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
+                  datasets: req.datasets,
+                })),
+                {
+                  mosaic_adjacent_frames: mosaicAdjacentFrames === true,
+                  concat_adjacent_rslc_frames: false,
+                },
+              )) as Record<string, any> | null;
+              if (!res || res.ok !== true || res.queued !== true) {
+                if (optimisticDirToken) {
+                  rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+                }
+                return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };
+              }
+              queued = true;
+              rememberLastDownloadDir(requests[0]?.outputDir);
+              return { ok: true, queued: true };
+            } catch (err) {
+              if (!queued && optimisticDirToken) {
+                rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+              }
+              throw err;
             }
-            rememberLastDownloadDir(requests[0]?.outputDir);
-            return { ok: true, queued: true };
           }}
           onClose={handleCloseNisarMultiLevelModal}
           onSubmitted={async () => {

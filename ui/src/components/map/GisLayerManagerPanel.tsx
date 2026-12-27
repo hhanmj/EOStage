@@ -1145,6 +1145,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const canSetAsAoi =
       Boolean(props.onSetLayerAsAoi) &&
       layer.kind !== "aoi" &&
+      layer.persistence !== "system" &&
+      layer.id !== "xyz:tile-coverage-extent" &&
       hasValidLayerBbox(layer.source.bbox);
 
     return (

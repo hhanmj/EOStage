@@ -1177,3 +1177,231 @@ test("AppUpdateDialog displays structured error message, collapsible diagnostics
     }
   }
 });
+
+test("AppUpdateDialog shows visible clickable & copyable GitHub/GitCode Release URLs on error and handles clipboard errors safely", async () => {
+  const copiedPayloads: string[] = [];
+  const openedUrls: string[] = [];
+  let shouldFailClipboard = false;
+  const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        if (shouldFailClipboard) {
+          throw new Error("clipboard denied");
+        }
+        copiedPayloads.push(text);
+      },
+    },
+  });
+
+  try {
+    const expectedGithubUrl = ["https:/", "github.com", "hhanmj", "EOStage", "releases", "tag", "v0.2.0"].join("/");
+    const expectedGitcodeUrl = ["https:/", "gitcode.com", "hhanmj", "EOStage", "releases", "tag", "v0.2.0"].join("/");
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        openExternalUrl: async (url: string) => {
+          openedUrls.push(url);
+          return { ok: true, url };
+        },
+      },
+    });
+
+    const view = render(
+      <I18nProvider>
+        <AppUpdateDialog
+          open={true}
+          update={sampleUpdate({ latest_version: "v0.2.0" })}
+          statusMessage={{
+            kind: "error",
+            version: "0.2.0",
+            text: "下载连接超时，请检查网络后重试，或前往发布页手动下载。",
+          }}
+          onStartDownload={() => {}}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+      </I18nProvider>
+    );
+
+    const ghLink = view.getByTestId("update-dialog-release-url-github");
+    const gcLink = view.getByTestId("update-dialog-release-url-gitcode");
+    assert.equal(ghLink.textContent, expectedGithubUrl);
+    assert.equal(gcLink.textContent, expectedGitcodeUrl);
+
+    // Clicking either monospace URL opens the external release page
+    fireEvent.click(ghLink);
+    fireEvent.click(gcLink);
+    assert.deepEqual(openedUrls, [expectedGithubUrl, expectedGitcodeUrl]);
+
+    // One-click copy writes exact URL and shows brief copied feedback
+    const ghCopyBtn = view.getByTestId("update-dialog-copy-url-github");
+    const gcCopyBtn = view.getByTestId("update-dialog-copy-url-gitcode");
+    fireEvent.click(ghCopyBtn);
+    await waitFor(() => assert.equal(copiedPayloads.length, 1));
+    assert.equal(copiedPayloads[0], expectedGithubUrl);
+    assert.match(ghCopyBtn.textContent ?? "", /已复制/);
+
+    fireEvent.click(gcCopyBtn);
+    await waitFor(() => assert.equal(copiedPayloads.length, 2));
+    assert.equal(copiedPayloads[1], expectedGitcodeUrl);
+    assert.match(gcCopyBtn.textContent ?? "", /已复制/);
+
+    // Clipboard failure never throws and never shows a false copied state
+    shouldFailClipboard = true;
+    fireEvent.click(ghCopyBtn);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(copiedPayloads.length, 2);
+  } finally {
+    if (prevClipboard) {
+      Object.defineProperty(navigator, "clipboard", prevClipboard);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  }
+});
+
+test("AppUpdateDialog reveals slow-connect manual download escape hatch after threshold and clears it when downloading starts", async () => {
+  const openedUrls: string[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+
+  function SlowConnectHarness() {
+    const [phase, setPhase] = useState<"connecting" | "downloading">("connecting");
+    return (
+      <I18nProvider>
+        <AppUpdateDialog
+          open={true}
+          update={sampleUpdate({ latest_version: "v0.2.0" })}
+          downloading={true}
+          downloadingVersion="0.2.0"
+          slowConnectThresholdMs={40}
+          downloadProgress={{
+            version: "0.2.0",
+            phase,
+            mirror: "gitcode",
+            downloaded_bytes: phase === "downloading" ? 1_048_576 : 0,
+            total_bytes: 10_485_760,
+            bytes_per_second: phase === "downloading" ? 524_288 : null,
+          }}
+          onStartDownload={() => {}}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+        <button
+          type="button"
+          data-testid="switch-to-downloading"
+          onClick={() => setPhase("downloading")}
+        >
+          downloading
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<SlowConnectHarness />);
+  // Not visible immediately on mount
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Appears after slowConnectThresholdMs in connecting phase
+  const strip = await waitFor(() => view.getByTestId("update-dialog-slow-connect-manual"), {
+    timeout: 1000,
+  });
+  assert.ok(strip.textContent?.includes("连接较慢"));
+  fireEvent.click(view.getByTestId("update-dialog-slow-connect-github"));
+  fireEvent.click(view.getByTestId("update-dialog-slow-connect-gitcode"));
+  assert.equal(openedUrls.length, 2);
+
+  // Clears immediately once downloading bytes start flowing
+  fireEvent.click(view.getByTestId("switch-to-downloading"));
+  await waitFor(() => assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null));
+});
+
+test("AppUpdateDialog resets slow-connect escape timer on mirror failover and attempt switch", async () => {
+  function FailoverResetHarness() {
+    const [mirror, setMirror] = useState<"gitcode" | "github">("gitcode");
+    const [switchingFrom, setSwitchingFrom] = useState<"gitcode" | null>(null);
+    const [attemptId, setAttemptId] = useState("att-1");
+    return (
+      <I18nProvider>
+        <AppUpdateDialog
+          open={true}
+          update={sampleUpdate({ latest_version: "v0.2.0" })}
+          downloading={true}
+          downloadingVersion="0.2.0"
+          slowConnectThresholdMs={80}
+          downloadProgress={{
+            version: "0.2.0",
+            attempt_id: attemptId,
+            phase: "connecting",
+            mirror,
+            switching_from: switchingFrom,
+            downloaded_bytes: 0,
+            total_bytes: 10_485_760,
+            bytes_per_second: null,
+          }}
+          onStartDownload={() => {}}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+        <button
+          type="button"
+          data-testid="failover-to-github"
+          onClick={() => {
+            setMirror("github");
+            setSwitchingFrom("gitcode");
+          }}
+        >
+          failover
+        </button>
+        <button
+          type="button"
+          data-testid="new-attempt"
+          onClick={() => setAttemptId("att-2")}
+        >
+          new-attempt
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<FailoverResetHarness />);
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Wait for slow-connect strip on primary gitcode mirror
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+
+  // Mirror failover gitcode -> github while staying in "connecting" must immediately hide strip
+  fireEvent.click(view.getByTestId("failover-to-github"));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Must remain hidden before the fresh 80ms window elapses
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Reappears once the fresh threshold elapses on github
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+
+  // Switching attempt_id while still in "connecting" also resets the timer cleanly
+  fireEvent.click(view.getByTestId("new-attempt"));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+});

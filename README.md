@@ -7,7 +7,7 @@
 
 <p>
   <strong>Earth observation data, all on one map.</strong><br />
-  A native desktop workbench built with Rust + Tauri: global satellites in one view, AOI-clipped downloads that resume cleanly, and GeoAgent working right beside you. Free and open source.
+  A native desktop workbench built with Rust + Tauri: unified 2D/3D MapLibre GL globe, AOI-clipped transfers that resume cleanly, and GeoAgent working right beside you. Free and open source.
 </p>
 
 <p>
@@ -24,7 +24,8 @@
 
 <p>
   <a href="https://eostage.org"><b>Website</b></a> ·
-  <a href="https://github.com/hhanmj/EOStage/releases"><b>Releases</b></a> ·
+  <a href="https://github.com/hhanmj/EOStage/releases"><b>GitHub Releases</b></a> ·
+  <a href="https://gitcode.com/hhanmj/EOStage/releases"><b>GitCode Mirror</b></a> ·
   <a href="https://earth.eostage.org"><b>3D Earth Atlas</b></a> ·
   <a href="#features">Features</a> ·
   <a href="#data-sources">Data Sources</a> ·
@@ -37,47 +38,59 @@
 
 <p align="center">
   <a href="docs/assets/workbench.webp">
-    <img src="docs/assets/workbench.webp" alt="EOStage unified map workbench showing AOI selection, Sentinel-1 SLC Burst footprints, parameter filters, and synchronized candidate results" width="100%" />
+    <img src="docs/assets/workbench.webp" alt="EOStage unified 2D/3D MapLibre GL workbench showing hollow AOI overlay, Sentinel-1 SLC Burst scene extents, sensor filters, and synchronized candidate results" width="100%" />
   </a>
 </p>
 <p align="center">
-  <em>EOStage map workbench: AOI selection, Sentinel-1 SLC Burst footprints, sensor filters, and synchronized results.</em>
+  <em>EOStage unified 2D/3D MapLibre GL workbench: hollow AOI overlay, scene extents, Flat/Frame/Track grouping, and synchronized results.</em>
 </p>
 
 > [!NOTE]
-> EOStage is in **beta** and evolving quickly. If you hit a bug or want to suggest a dataset, please [open an issue](https://github.com/hhanmj/EOStage/issues).
+> EOStage **v0.1.4** is in **beta** and evolving quickly. If you hit a bug or want to suggest a dataset, please [open an issue](https://github.com/hhanmj/EOStage/issues).
 
 ## Why EOStage
 
-**🗺️ One map instead of a dozen portals.**  
-SAR, optical, elevation, 60 years of historical imagery, and Google Earth Engine catalogs live in one workspace. Filters adapt automatically to each dataset, and every search freezes its own AOI and results so new queries never overwrite earlier batches.
+**🗺️ One unified 2D/3D map instead of a dozen portals.**<br />
+SAR, optical, SWOT L2 hydrology, elevation, 60 years of historical imagery, and Google Earth Engine catalogs live in one open-source **MapLibre GL** workspace. Filters adapt automatically to each dataset, and every search freezes its own AOI and results so new queries never overwrite earlier batches.
 
-**✂️ Download only what you need — and keep it on disk.**  
-Choose between native archives, expanded assets, or AOI-clipped subsets before transferring gigabytes. Interrupted downloads resume cleanly with integrity checks before promotion. Zero telemetry by default, and all accounts and API keys stay strictly on your machine.
+**✂️ Download only what you need — faster and verified on disk.**<br />
+Choose between native archives, expanded assets, or AOI-clipped remote subsets before transferring gigabytes. Accelerated HTTP Range streaming for NISAR V2 and multi-connection Byte-Range DEM downloads resume cleanly with SHA-256 integrity checks before atomic promotion. Zero telemetry by default, and all accounts stay strictly on your machine.
 
-**✨ Talk to your map with GeoAgent.**  
-Skip complex menus when you want: describe your region and goal in plain language, and GeoAgent searches datasets, orchestrates skills and tools, runs local spatial analysis, and highlights results directly on the map.
+**✨ Talk to your map with GeoAgent.**<br />
+Describe your region and goal in plain language: GeoAgent searches datasets, orchestrates skills and tools, runs local spatial analysis, and renders results on an isolated split map without polluting your manual workbench.
 
 ## Features
 
-### Map, AOI & Historical Imagery
+### Unified 2D/3D MapLibre GL Engine & Offline Local Layers
 
-- Define an AOI by administrative region lookup, interactive drawing, or local vector import (with multi-feature selection).
-- Browse **Esri Wayback historical imagery timelines** alongside **USGS Declassified KeyHole (CORONA / KH-7 / KH-9)** archives in one map view.
-- Freeze each completed search batch with its AOI, parameters, and candidates so previous work never shifts underneath you.
-
-### AOI Clipping & Offline PMTiles
-
-- Choose explicitly per task: **Native Archive** (`.zip` / `.tar`), **Expanded Asset Sets** (individual bands and metadata), or **Remote Spatial Subsets**.
-- Clip **NISAR** scenes by AOI, frequency, and polarization, or clip optical imagery and global satellite tiles to your AOI polygon, reproject (such as CGCS2000 or auto UTM), and export **GeoTIFF** or streaming single-file offline **PMTiles** (up to 2M tiles with resume support) for instant map preview.
+- Switch seamlessly between a **2D flat map** and an interactive **3D globe** inside a single open-source **MapLibre GL** engine, with automatic North-Up bearing/pitch reset when returning to 2D, a conditional 3D compass, and a high-contrast hollow AOI overlay layered above raster previews and below scene extents.
+- Define an AOI via administrative region lookup (including fast local Chinese administrative lookup and hardened >2,048-vertex topology validation), interactive drawing, or local vector import with multi-feature selection.
+- **Offline local vector & raster drag-and-drop:** Drop `GeoJSON`, `KML`, `KMZ`, `Shapefile (.shp/.zip)`, `GeoTIFF`, and `PMTiles` directly onto the map canvas for zero-upload local rendering, unified layer stacking, AOI binding, or GeoAgent reference cards.
+- Browse **Esri Wayback historical imagery timelines** alongside **USGS Declassified KeyHole (CORONA / KH-7 / KH-9)** archives, and organize results by **Flat / Frame / Track** with group-level map visibility toggles.
 
 <p align="center">
-  <a href="docs/assets/nisar-subset.webp">
-    <img src="docs/assets/nisar-subset.webp" alt="NISAR AOI subset configuration showing frequency, polarization, and pre-download size estimates" width="880" />
+  <a href="docs/assets/workbench-swot-3d.webp">
+    <img src="docs/assets/workbench-swot-3d.webp" alt="EOStage unified MapLibre GL 3D globe mode showing NASA SWOT L2 High-Rate Hydrology search results (LakeSP, RiverSP, Raster) and hollow AOI overlay" width="880" />
   </a>
 </p>
 <p align="center">
-  <em>NISAR spatial subsetting: pick AOI bounds, frequency, and polarization with pre-transfer size estimates.</em>
+  <em>Unified MapLibre GL 3D globe: NASA SWOT L2 High-Rate Hydrology (LakeSP, RiverSP, 100m/250m Raster) with keyless CMR spatial search.</em>
+</p>
+
+### AOI Clipping, SWOT L2 Hydrology & Offline Archives
+
+- Choose explicitly per task: **Native Archive** (`.zip` / `.tar`), **Expanded Asset Sets** (individual bands and metadata), or **Remote Spatial Subsets**.
+- Clip **NISAR** scenes (both Validated and Provisional L-band via ASF/Earthdata and S-band via Bhoonidhi) across all 16/16 official product types by AOI, frequency, and polarization — with along-track L1 `RSLC` concatenation, seamless L2 mosaicking, and ExFAT sparse-staging resilience.
+- Search and verify **NASA SWOT L2 High-Rate Hydrology** (`LakeSP` & `RiverSP` Shapefile `.zip` vectors and 100m/250m `Raster` water-surface elevation NetCDF-4 `.nc` via NASA PO.DAAC) with keyless CMR spatial queries and one-click local map overlay.
+- Clip optical imagery and global satellite tiles to your AOI polygon, reproject (such as CGCS2000 or auto UTM), and export **GeoTIFF**, **MBTiles**, or streaming single-file offline **PMTiles** (up to 2M tiles with resume support).
+
+<p align="center">
+  <a href="docs/assets/nisar-subset.webp">
+    <img src="docs/assets/nisar-subset.webp" alt="NISAR V2 remote spatial subsetting configuration showing frequency, polarization, cross-frame options, and pre-download size estimates" width="880" />
+  </a>
+</p>
+<p align="center">
+  <em>NISAR V2 spatial subsetting: pick AOI bounds, frequency, and polarization with pre-transfer size estimates.</em>
 </p>
 
 <p align="center">
@@ -89,28 +102,40 @@ Skip complex menus when you want: describe your region and goal in plain languag
   <em>Optical AOI clipping: choose target bands, output CRS/grid, and check per-scene coverage before downloading.</em>
 </p>
 
-### Resumable Transfers & Companion Data
+### Download Acceleration 2.0 & Companion Workflows
 
-- Track isolated tasks through a six-state lifecycle (`Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled`) with pause, resume, retry, cancel, and atomic verified promotion to disk.
-- Switch across Sentinel-1, DEMs, USGS earthquakes, GNSS stations, and optical imagery on the same AOI, bundling companion `POEORB` orbits, reference DEMs, and GACOS delays alongside primary data.
+- **Accelerated concurrent streaming:** Faster HTTP Range concurrency and post-metadata science data streaming for **NISAR V2** online spatial subsetting, **multi-connection Byte-Range DEM downloads** (Copernicus GLO-30/90, NISAR Ref DEM, FABDEM, GEM-15), and multi-segment Range acceleration with HTTP 202 prewarming for **Sentinel-1 `SLC-BURST`**.
+- **Pure-Rust `SLC-BURST` to ESA `.SAFE`:** Reconstruct downloaded Sentinel-1 `SLC-BURST` directories into standard ESA `.SAFE` structures directly inside the workbench or GeoAgent, with automatic TOPS ESD neighbor completion.
+- Track isolated multi-scene task cards through a six-state lifecycle (`Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled`) with resumable SHA-256 verification, atomic disk promotion, and bundled companion `POEORB` orbits, reference DEMs, and GACOS atmospheric delays.
 
 <p align="center">
   <a href="docs/assets/download-drawer.webp">
-    <img src="docs/assets/download-drawer.webp" alt="Live download drawer alongside the map workbench for monitoring, pausing, and resuming transfer tasks" width="880" />
+    <img src="docs/assets/download-drawer.webp" alt="Live Download Center drawer showing unified multi-scene task cards, streaming throughput, pause/resume controls, and SHA-256 verification status" width="880" />
   </a>
 </p>
 <p align="center">
-  <em>Live download drawer docked beside the map for progress tracking, pause/resume, and file verification.</em>
+  <em>Download Center drawer: unified multi-scene task cards, live streaming throughput, pause/resume, and SHA-256 verification.</em>
 </p>
 
 ### DEM Datum Conversion
 
-- Discover Copernicus DEM (GLO-30 / GLO-90), NASADEM, SRTM, ALOS World 3D, FABDEM, and ASTER GDEM in one place.
-- Convert orthometric heights (`EGM96` / `EGM2008`) to WGS84 ellipsoidal heights when an audited native GDAL/PROJ runtime and vertical grids are staged locally.
+- Discover Copernicus DEM (GLO-30 / GLO-90), NASADEM, SRTM, ALOS World 3D, FABDEM, ASTER GDEM v3, GEM-15 (15m DTM/DSM), and NISAR Ref DEM in one place.
+- Convert orthometric heights (`EGM96` / `EGM2008`) to WGS84 ellipsoidal heights using the audited native GDAL/PROJ runtime and vertical grids staged locally.
 
 ### GeoAgent & Extension Hub
 
-- Work in natural language directly beside the map (or use `#aoi`, `@dataset`, and `/skill` shortcuts) to find scenes, run local spatial analysis, and project vector results onto the canvas.
+- **Cleaner reasoning & citations:** Multi-step thoughts and tool calls collapse into a structured reasoning trace tree, while web citations condense into compact `SourceLedger` pills backed by controlled `web_search` / `web_fetch` with pre-DNS IP pinning SSRF protection.
+- **Split-map workspace isolation:** GeoAgent search results, GEE cloud layers, swipe comparisons, and turn rollbacks stay strictly isolated from your manual Map Workbench, with explicit one-click sync when you want to hand results over.
+
+<p align="center">
+  <a href="docs/assets/agent-split.webp">
+    <img src="docs/assets/agent-split.webp" alt="GeoAgent isolated split-map workspace showing natural-language prompts, quick scientific workflows, and synchronized scene extents beside the conversation" width="880" />
+  </a>
+</p>
+<p align="center">
+  <em>GeoAgent split-map workspace: natural-language workflows and isolated map preview with one-click handoff to the manual workbench.</em>
+</p>
+
 - Extension Hub keeps local programs clearly separated from prompts and external services:
 
 | Entity | Role in EOStage | Requirements & Boundaries |
@@ -122,66 +147,67 @@ Skip complex menus when you want: describe your region and goal in plain languag
 
 <p align="center">
   <a href="docs/assets/extensions.webp">
-    <img src="docs/assets/extensions.webp" alt="Plugins and Skills manager showing geoscience skill packages, plugins, and MCP connectors" width="880" />
+    <img src="docs/assets/extensions.webp" alt="Extension Hub showing geoscience skill packages, .zip plugins, MCP connectors, and local native GIS runtime components" width="880" />
   </a>
 </p>
 <p align="center">
   <em>Extension Hub: manage geoscience skill packages, `.zip` plugins, MCP connectors, and local runtimes in one view.</em>
 </p>
 
-### Private by Default
+### Native In-App Auto-Updates & Privacy by Default
 
+- **Built-in auto-updates:** Automatic update checks with SHA-256 package verification and one-click in-app updates on macOS and Windows.
 - **Zero telemetry:** No install IDs, device fingerprints, startup pings, or background usage tracking.
-- **Local-only credentials:** Provider accounts and API tokens stay on your computer (`Windows Credential Manager` with SHA-256 chunk manifests on Windows; `0600` private vault on macOS) and never pass through EOStage servers.
-- **Direct traffic:** Requests go only to your chosen data providers, GEE endpoints, or your own configured LLM API.
+- **Local-only credentials:** Provider accounts and API tokens stay strictly on your machine (`Windows Credential Manager` with SHA-256 chunk manifests on Windows; `0600` private vault on macOS) and never pass through EOStage servers.
+- **Direct traffic:** Requests go only to your chosen data providers, GEE endpoints, or your own configured LLM API, with per-channel proxy routing and one-click proxy retry.
 
 ## Data Sources
 
-EOStage integrates **60+ Earth observation datasets** across SAR, optical, elevation, thematic, geodesy, atmosphere, and GEE catalogs — many available with no account required.
+EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydrology, elevation, thematic, geodesy, atmosphere, and GEE catalogs — many available with no account required.
 
 | Family | Representative Datasets | Delivery & Access | Credentials |
 | --- | --- | --- | --- |
-| **SAR** | Sentinel-1 (Standard & SLC Burst), NISAR (L/S), ALOS-2, ALOS PALSAR, OPERA DISP-S1/CSLC, COMET-LiCSAR, ERS, JERS-1, RADARSAT-1, SEASAT | Native archives, single-burst SLC, HTTP Range AOI subsets (client-derived HDF5 for supported NISAR levels), standard InSAR products | Earthdata / ASF or Bhoonidhi (NISAR S-band); COMET-LiCSAR open |
-| **Optical** | Sentinel-2 (L2A / L1C), Landsat 4–9 C2-L2, HLS (L30 / S30), Sentinel-3, EMIT, ECOSTRESS | Native archives (`.zip` / `.tar`), expanded COG asset sets, AOI-clipped per-scene/mosaic outputs | MPC open for supported Landsat/S2/HLS; CDSE / USGS M2M / Earthdata as needed |
-| **DEM & Elevation** | Copernicus GLO-30 / GLO-90, NASADEM, ALOS World 3D, SRTM GL1/GL3, FABDEM, ASTER GDEM v3, GEM-15, NISAR Ref DEM | Direct tiles, AOI subsets, optional EGM96/EGM2008 to WGS84 conversion | Copernicus AWS keyless; OpenTopography key or Earthdata where required |
-| **Thematic & Historical** | USGS KeyHole (CORONA / KH-7 / KH-9), Esri Wayback, ESA WorldCover, JRC Global Surface Water, WHU CLCD, ALOS Mosaic, MODIS NDVI, Overture Maps | Historical archives, online AOI clips, cloud-native mosaics, web tiles | Mostly open / keyless public endpoints |
-| **Orbits, Geodesy & Atmosphere** | Sentinel-1 POEORB/RESORB, NISAR OE, Copernicus POD, GACOS, ERA5, IGS/CODE IONEX, NGL GNSS, USGS Earthquakes | Matched ephemeris, atmospheric delay requests, event & GNSS catalogs | POD/CDSE, Earthdata, CDS, or GACOS portal per provider |
-| **Google Earth Engine** | S2 SR, S1 GRD, Landsat 8/9, Dynamic World, WorldCover, GSW, ERA5-Land, Sentinel-5P, DEMs | Public catalog browsing, cloud preflight, AOI GeoTIFF export | Public catalog browsable; cloud compute & export require your GEE account |
+| **SAR** | Sentinel-1 (Standard & SLC Burst), NISAR (L/S), OPERA DISP-S1/CSLC/RTC-S1, MPC S1 RTC, COMET-LiCSAR, ALOS-2, ALOS PALSAR, EOS-04, ERS, JERS-1, RADARSAT-1, SEASAT | Native archives, single-burst SLC & pure-Rust `.SAFE` reconstruction, HTTP Range AOI subsets (NISAR L/S 16/16), standard InSAR products | Earthdata / ASF or Bhoonidhi (NISAR S-band); COMET-LiCSAR & MPC S1 RTC open |
+| **Optical** | Sentinel-2 (L2A / L1C), Landsat 4–9 C2-L2, HLS (L30 / S30), Sentinel-3, EMIT, ECOSTRESS, ResourceSat LISS-4 | Native archives (`.zip` / `.tar`), expanded COG asset sets, AOI-clipped per-scene/mosaic outputs | MPC / Earth Search open for supported Landsat/S2/HLS; CDSE / USGS M2M / Earthdata / Bhoonidhi as needed |
+| **DEM & Elevation** | Copernicus GLO-30 / GLO-90, NASADEM, ALOS World 3D, SRTM GL1/GL3, FABDEM, ASTER GDEM v3, GEM-15 (DTM/DSM), NISAR Ref DEM | Multi-connection Byte-Range tiles, AOI subsets, optional EGM96/EGM2008 to WGS84 conversion | Copernicus AWS, FABDEM & GEM-15 keyless; OpenTopography key or Earthdata where required |
+| **Hydrology, Thematic & Historical** | **SWOT L2 High-Rate Hydrology** (`LakeSP` / `RiverSP` / 100m & 250m `Raster`), USGS KeyHole (CORONA / KH-7 / KH-9), Esri Wayback, ESA WorldCover, JRC GSW, WHU CLCD, ALOS Mosaic, MODIS NDVI, Overture Maps | Keyless CMR/STAC search, verified `.zip`/`.nc` downloads with map overlay, historical archives, online AOI clips, offline PMTiles/MBTiles | Mostly open / keyless; SWOT downloads via NASA Earthdata (PO.DAAC) |
+| **Orbits, Geodesy & Atmosphere** | Sentinel-1 POEORB/RESORB, NISAR OE, Copernicus POD, GACOS, ERA5, IGS/CODE IONEX, NGL GNSS, USGS Earthquakes, GEM Active Faults | Matched ephemeris, atmospheric delay requests, fault vectors, event & GNSS catalogs | POD/CDSE, Earthdata, CDS, or GACOS per provider; GEM Active Faults, NGL & USGS open |
+| **Google Earth Engine** | S2 SR, S1 GRD, Landsat 8/9, Dynamic World, WorldCover, GSW, ERA5-Land, Sentinel-5P, GEM-15 & DEMs | Public catalog browsing, pixel cloud masking, cloud pixel probe, dynamic restyling, AOI GeoTIFF export & reproducible scripts | Public catalog browsable; cloud compute & export require your GEE account |
 
-- **NISAR L-band vs. S-band:** L-band supports **9** product levels (`RSLC`, `GSLC`, `GCOV`, `GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`, `SME2`); S-band supports **8** (excludes `SME2`). `SME2` is full-product only; client-side subsets write client-derived HDF5 files, and S-band preserves slant-range coordinates.
+- **NISAR L-band vs. S-band:** L-band supports **9** product levels across Validated (P05036) and Provisional collections (`RSLC`, `GSLC`, `GCOV`, `GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`, `SME2`); S-band supports **8** via ISRO Bhoonidhi (excludes `SME2`). `SME2` is full-product only; client-side subsets write canonical `*_SUBSET.h5` files (plus `*_CONCAT_SUBSET.h5` / `*_MOSAIC_SUBSET.h5` for multi-frame runs), and S-band preserves slant-range coordinates.
 - **Sentinel-1 Orbits:** Requests **`POEORB`** precise orbits by default; **`RESORB`** rapid orbits require explicit selection and never silently fall back.
 
 ## Roadmap
 
-- [x] **Unified map & AOI workbench:** administrative lookup, drawing, vector import, and frozen search batches
-- [x] **60+ Earth observation datasets:** Sentinel-1, NISAR, Landsat, Sentinel-2, multi-source DEMs, precise orbits, earthquakes, and GNSS
+- [x] **Unified 2D/3D MapLibre GL workbench:** seamless 2D/3D globe with automatic North-Up reset, hollow AOI overlay, Flat/Frame/Track grouping, offline local vector/raster drag-and-drop, and frozen search batches
+- [x] **60+ Earth observation datasets:** Sentinel-1, NISAR (Validated + Provisional L-band & Bhoonidhi S-band), SWOT L2 Hydrology, Landsat, Sentinel-2, multi-source DEMs, precise orbits, earthquakes, active faults, and GNSS
 - [x] **60-year historical imagery:** Esri Wayback timeline and USGS KeyHole (CORONA / KH-7 / KH-9) declassified archives
-- [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets across all 16/16 L-band & S-band product types (`RSLC`, `GSLC`, `GCOV`, `GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`) preserving canonical `_SUBSET.h5` naming and standard HDF5/metadata layouts (verified with `isce3`, `GMTSAR`, `GDAL`, `MintPy` L-band `GUNW`, and `GAMMA` within each tool's NISAR support boundaries), optical/tile polygon clipping, GeoTIFF and streaming offline PMTiles (up to 2M tiles)
-- [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, unified NISAR taxonomy, and companion orbit/DEM coordination
-- [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via optional staged native GDAL/PROJ runtime
-- [x] **GeoAgent & extensions:** plain-language search, controlled web search/fetch with SSRF protection (pre-DNS IP pinning on direct and user-supplied URLs) and `SourceLedger` citations, and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
+- [x] **AOI clipping, cross-frame stitching & offline export:** NISAR V2 remote HTTP Range subsets across all 16/16 L/S-band product types (with L1 RSLC concatenation, L2 mosaicking, and `isce3` / `GMTSAR` / `GDAL` / `MintPy` / `GAMMA` compatibility), optical/tile polygon clipping, GeoTIFF, MBTiles, and streaming offline PMTiles (up to 2M tiles)
+- [x] **Download Acceleration 2.0:** accelerated NISAR V2 streaming, multi-connection Byte-Range DEM downloads, Sentinel-1 `SLC-BURST` multi-segment Range + pure-Rust `.SAFE` reconstruction, unified multi-scene task cards, and SHA-256 verification
+- [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via staged native GDAL/PROJ runtime
+- [x] **GeoAgent & Extension Hub:** collapsible reasoning trace tree, compact `SourceLedger` citation pills, split-map workspace isolation, controlled web search/fetch with SSRF protection, GEE cloud workflows, skills, MCP connectors, and `.zip` plugins
+- [x] **In-app auto-updates** with SHA-256 verification on macOS and Windows
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
-- [ ] **Cloud InSAR processing & deformation viewer:** ASF HyP3 on-demand interferometry and MintPy velocity / point time-series map overlay *(in progress)*
-- [ ] **3D Earth & satellite orbit situational stage:** live orbit tracks, solar terminator, and historical footprint timeline *(in progress; 2D/3D basemap toggle with free terrain, smooth decoupled 3D zoom, and free bearing shipped)*
-- [x] **In-app auto-updates** with SHA-256 checksum verification of downloaded packages
-- [x] **New data sources:** OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
-- [ ] **Remaining next-generation data sources:** SWOT, ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
+- [x] **New data sources:** SWOT L2 Hydrology (NASA PO.DAAC), OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
+- [ ] **Remaining next-generation data sources:** ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
+- [ ] **InSAR processing & deformation viewer:** cloud ASF HyP3 on-demand interferometry and local MintPy velocity / point time-series map overlay *(in progress)*
+- [ ] **3D satellite orbit situational stage:** live orbit tracks, solar terminator, and historical extent timeline *(in progress; unified 2D/3D MapLibre GL globe with terrain and North-Up reset shipped)*
 - [ ] **Local asset library & reproducible bundles:** AOI-based local inventory with STAC / RO-Crate provenance export
 - [ ] **Linux desktop support** and prebuilt packages
 
 ## Quick Start
 
-| Platform | Architecture | Releases |
-| --- | --- | --- |
-| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases](https://github.com/hhanmj/EOStage/releases) |
-| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases](https://github.com/hhanmj/EOStage/releases) |
+| Platform | Architecture | GitHub Releases | China Mirror (GitCode) |
+| --- | --- | --- | --- |
+| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
 
 > If no prebuilt binary is posted for the latest commit, follow [Build from Source](#build-from-source) below.
 
-1. Open **Settings → Accounts** to add credentials you need (Earthdata/ASF, Copernicus CDSE, USGS M2M, OpenTopography, or GEE); keyless sources work immediately.
-2. Pick a dataset in the **Data Source Catalog** and bind an **AOI** (region lookup, drawing, or vector file).
-3. Run **Search** to inspect footprints, orbit direction, and available delivery modes.
-4. Choose **Native Archive**, **Expanded Asset Set**, or **Remote Spatial Subset** and track progress in the **Download Drawer**.
+1. Open **Settings → Accounts** to add credentials you need (Earthdata/ASF, Copernicus CDSE, USGS M2M, Bhoonidhi, OpenTopography, or GEE); keyless sources work immediately.
+2. Pick a dataset in the **Data Source Catalog** and bind an **AOI** (region lookup, drawing, or drag-and-drop local vector/raster file).
+3. Run **Search** to inspect scene extents, orbit direction, Flat/Frame/Track grouping, and available delivery modes.
+4. Choose **Native Archive**, **Expanded Asset Set**, or **Remote Spatial Subset** and track progress in the **Download Center**.
 
 ## Build from Source
 
