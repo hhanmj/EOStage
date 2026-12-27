@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    LazyLock, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, LazyLock, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1089,6 +1089,35 @@ pub fn execute_approved_gee_script(
     aoi_bbox: [f64; 4],
     proxy_url: Option<&str>,
 ) -> Result<Value, String> {
+    execute_approved_gee_script_with_options(
+        app_data_dir,
+        approval_id,
+        script,
+        project_id,
+        access_token,
+        aoi_bbox,
+        proxy_url,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Execute an approved GEE Python script with optional cooperative cancellation,
+/// custom timeout, and real-time streaming log sink.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_approved_gee_script_with_options(
+    app_data_dir: &Path,
+    approval_id: &str,
+    script: &str,
+    project_id: &str,
+    access_token: &str,
+    aoi_bbox: [f64; 4],
+    proxy_url: Option<&str>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    timeout_secs: Option<u64>,
+    log_sink: Option<crate::compute_local::StreamLogSink>,
+) -> Result<Value, String> {
     // 1. Re-run pure static inspection (without inserting an unconsumed token) so tampered payloads never slip past
     let candidate_report = validate_gee_python_script_static(app_data_dir, script);
     if candidate_report.blocked {
@@ -1122,10 +1151,24 @@ pub fn execute_approved_gee_script(
                 proxy_url,
                 &py,
                 &report,
+                cancel_flag.as_ref(),
+                timeout_secs,
+                log_sink.as_ref(),
             )
         })?;
     out["healing_log"] = serde_json::to_value(&healing_log).unwrap_or_else(|_| json!([]));
     Ok(out)
+}
+
+fn scrub_gee_token(raw: &str, token: &str) -> String {
+    let s = if token.is_empty() {
+        raw.to_owned()
+    } else {
+        raw.replace(token, "<redacted-token>")
+    };
+    crate::external_gis_bridge::redact_sensitive_text(
+        &s.replace("EOSTAGE_GEE_ACCESS_TOKEN", "<redacted-env>"),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,6 +1182,9 @@ fn run_approved_gee_script_once(
     proxy_url: Option<&str>,
     py: &Path,
     report: &ScriptInspectionReport,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    timeout_secs: Option<u64>,
+    log_sink: Option<&crate::compute_local::StreamLogSink>,
 ) -> Result<Value, String> {
     // Prepare isolated working directory
     let attempt_seq = APPROVAL_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1350,52 +1396,82 @@ if __name__ == "__main__":
         cmd.env("HTTP_PROXY", px);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("GEE_SCRIPT_SPAWN_FAILED: {e}"))?;
+    let stdout_handle = child.stdout.take().map(|o| {
+        crate::compute_local::spawn_pipe_reader_with_sink(
+            o,
+            256 * 1024,
+            "stdout",
+            log_sink.cloned(),
+        )
+    });
+    let stderr_handle = child.stderr.take().map(|e| {
+        crate::compute_local::spawn_pipe_reader_with_sink(
+            e,
+            256 * 1024,
+            "stderr",
+            log_sink.cloned(),
+        )
+    });
+
     let start = Instant::now();
-    let timeout = Duration::from_secs(SCRIPT_TIMEOUT_SECS);
-    loop {
+    let secs = timeout_secs.unwrap_or(SCRIPT_TIMEOUT_SECS).clamp(5, 600);
+    let exit_status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "GEE_SCRIPT_TIMEOUT: 脚本运行超过 {} 秒安全时限已终止",
-                        SCRIPT_TIMEOUT_SECS
-                    ));
+                let cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
+                if cancelled || start.elapsed() > Duration::from_secs(secs) {
+                    crate::compute_local::terminate_child_with_grace(
+                        &mut child,
+                        Duration::from_millis(500),
+                    );
+                    let _ = fs::remove_file(&runner_script_path);
+                    return Err(if cancelled {
+                        "GEE_SCRIPT_CANCELLED: 用户已取消脚本执行".into()
+                    } else {
+                        format!("GEE_SCRIPT_TIMEOUT: 脚本运行超过 {secs} 秒安全时限已终止")
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(format!("GEE_SCRIPT_WAIT_ERROR: {e}")),
         }
-    }
+    };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("GEE_SCRIPT_OUTPUT_ERROR: {e}"))?;
-    let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-
+    let (raw_out, _) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (raw_err, _) = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (stdout_str, stderr_str) = (
+        scrub_gee_token(raw_out.trim(), access_token),
+        scrub_gee_token(raw_err.trim(), access_token),
+    );
     let parsed_res: Value = if result_json_path.is_file() {
         fs::read_to_string(&result_json_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({"ok": false, "error": "结果 JSON 解析失败"}))
     } else {
-        json!({
-            "ok": output.status.success(),
-            "error": if stderr_str.is_empty() { "脚本未返回结构化结果" } else { &stderr_str }
-        })
+        json!({"ok": exit_status.success(), "error": if stderr_str.is_empty() { "脚本未返回结构化结果" } else { &stderr_str }})
     };
-
     if parsed_res["ok"].as_bool() != Some(true) {
-        let err_msg = parsed_res["error"]
-            .as_str()
-            .unwrap_or("自定义 GEE 脚本执行失败");
-        return Err(format!("GEE_SCRIPT_RUNTIME_ERROR: {err_msg}"));
+        let msg = scrub_gee_token(
+            parsed_res["error"]
+                .as_str()
+                .unwrap_or("自定义 GEE 脚本执行失败"),
+            access_token,
+        );
+        return Err(format!("GEE_SCRIPT_RUNTIME_ERROR: {msg}"));
     }
 
     let script_wall_secs = start.elapsed().as_secs_f64();

@@ -6,6 +6,8 @@ mod app_update;
 pub mod app_update_trust;
 mod application;
 mod cli_console;
+pub mod code_runner_commands;
+pub mod code_runner_store;
 mod commands;
 mod compat_worker;
 pub mod compute_commands;
@@ -2199,7 +2201,8 @@ fn run_desktop_with_application_service(
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
         .manage(file_actions::FileThumbnailCache::default())
-        .manage(mcp_apps::McpAppHostState::default());
+        .manage(mcp_apps::McpAppHostState::default())
+        .manage(code_runner_commands::ActiveCodeRunRegistry::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2541,6 +2544,12 @@ fn run_desktop_with_application_service(
                         .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
                     {
                         burst_safe_state.cancel_all_runs();
+                    }
+                    if let Some(cr_state) = window
+                        .app_handle()
+                        .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                    {
+                        cr_state.cancel_all();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2897,6 +2906,13 @@ fn run_desktop_with_application_service(
             compute_commands::compute_read_quicklook_data_url,
             compute_commands::compute_export_repro_script,
             compute_commands::compute_save_repro_script,
+            code_runner_commands::code_runner_list_scripts,
+            code_runner_commands::code_runner_get_script,
+            code_runner_commands::code_runner_inspect_script,
+            code_runner_commands::code_runner_execute,
+            code_runner_commands::code_runner_cancel,
+            code_runner_commands::code_runner_get_version_diff,
+            code_runner_commands::code_runner_rollback,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

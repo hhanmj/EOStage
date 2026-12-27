@@ -1130,6 +1130,7 @@ mod tests {
             duration_ms: 42,
             outputs: vec![],
             prev_entry_sha256: String::new(),
+            code_runner_meta: None,
         };
         append_lineage_entry(&lineage_path, make_entry("lin-1", "run-1")).unwrap();
         append_lineage_entry(&lineage_path, make_entry("lin-2", "run-2")).unwrap();
@@ -1276,6 +1277,7 @@ mod tests {
             duration_ms: 120,
             outputs: vec![],
             prev_entry_sha256: String::new(),
+            code_runner_meta: None,
         };
         append_lineage_entry(&lineage_path, entry).unwrap();
 

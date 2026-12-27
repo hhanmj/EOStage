@@ -31,6 +31,7 @@ pub mod permission;
 pub mod physics_guard;
 pub mod plan;
 pub mod run;
+pub mod script_artifact;
 pub mod session;
 pub mod steer;
 pub mod subagent_verify;
