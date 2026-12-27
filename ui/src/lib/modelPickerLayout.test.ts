@@ -15,33 +15,59 @@ const cssPath = path.resolve(
 const source = fs.readFileSync(componentPath, "utf8");
 const indexCss = fs.readFileSync(cssPath, "utf8");
 
-test("model picker is 100% click-only with zero hover handlers and zero separate channel subpage", () => {
+test("model picker is 100% click-only with zero hover handlers anywhere", () => {
   assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must be removed");
   assert.doesNotMatch(source, /\bhoverOpenTimerRef\b|\bhoverArmedRef\b|\bcancelHoverOpen\b/, "hover timers must be removed");
-  assert.doesNotMatch(source, /\bonMouseEnter\b|\bonMouseLeave\b/, "neither trigger, groups, nor model rows may react to hover");
-  assert.doesNotMatch(source, /\bpickerView\b|model-picker-channels-pane|model-picker-active-channel-header/, "separate channel subpage must be removed");
+  assert.doesNotMatch(
+    source,
+    /\bonMouseEnter\b|\bonMouseLeave\b|\bonPointerEnter\b|\bonPointerLeave\b/,
+    "neither trigger, channel toggle, channel rows, nor model rows may react to hover",
+  );
+  assert.match(
+    source,
+    /useState\(false\);\s*\n\s*const \[channelsPaneOpen, setChannelsPaneOpen\] = useState\(false\);/,
+    "channels pane must default to collapsed (false) on open",
+  );
+  assert.match(source, /data-testid="model-picker-active-channel-header"/, "clickable channel switcher header must exist");
+  assert.match(source, /data-testid="model-picker-channels-pane"/, "click-expanded channels pane must exist");
+  assert.match(source, /data-testid="model-picker-back-to-models-btn"/, "narrow in-place back button must exist");
 });
 
-test("model picker uses a single w-[312px] grouped card with content-fitting max-h-[280px] list and visible scrollbar", () => {
+test("model picker uses w-[312px] models card, w-[224px] channel card, and content-fitting max-h-[216px] lists without blank void", () => {
   assert.match(
     source,
-    /const SINGLE_CARD_WIDTH = 312;/,
-    "single popover card nominal width must be 312px",
+    /const MODELS_CARD_WIDTH = 312;/,
+    "models card nominal width must be 312px",
   );
   assert.match(
     source,
-    /const MIN_CARD_WIDTH = 276;/,
-    "single popover card minimum width must be 276px",
+    /const MIN_MODELS_CARD_WIDTH = 276;/,
+    "models card minimum width must be 276px",
   );
   assert.match(
     source,
-    /data-testid="model-picker-card"[\s\S]*?w-\[312px\]/,
-    "single popover card must default to w-[312px]",
+    /const CHANNEL_CARD_WIDTH = 224;/,
+    "channel switcher card width must be 224px",
   );
   assert.match(
     source,
-    /data-testid="model-picker-models-list"\s+className="[^"]*\beo-visible-scrollbar\b[^"]*\bmax-h-\[280px\][^"]*\bmin-h-0\b[^"]*\bflex-1\b[^"]*\boverflow-y-auto\b/,
-    "model list must use eo-visible-scrollbar with content-fitting max-h-[280px] min-h-0 flex-1 overflow-y-auto",
+    /const DUAL_CARD_TOTAL_WIDTH = MODELS_CARD_WIDTH \+ DUAL_CARD_GAP \+ CHANNEL_CARD_WIDTH;/,
+    "wide dual-card threshold must be 312 + 8 + 224 = 544px",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-card"[\s\S]*?w-\[312px\] min-w-\[276px\]/,
+    "models card must default to w-[312px] min-w-[276px]",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-models-list"\s+className="[^"]*\beo-visible-scrollbar\b[^"]*\bmax-h-\[216px\][^"]*\bmin-h-0\b[^"]*\bflex-1\b[^"]*\boverflow-y-auto\b[^"]*\boverflow-x-hidden\b/,
+    "model list must use eo-visible-scrollbar with content-fitting max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-channels-list"\s+className="[^"]*\beo-visible-scrollbar\b[^"]*\bmax-h-\[216px\][^"]*\bmin-h-0\b[^"]*\bflex-1\b[^"]*\boverflow-y-auto\b[^"]*\boverflow-x-hidden\b/,
+    "channel list must use eo-visible-scrollbar with content-fitting max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden",
   );
   assert.doesNotMatch(
     source,
@@ -50,8 +76,8 @@ test("model picker uses a single w-[312px] grouped card with content-fitting max
   );
   assert.doesNotMatch(
     source,
-    /data-testid="model-picker-models-list"\s+className="[^"]*\bshrink-0\b/,
-    "list container must not use shrink-0 or it clips the footer when clamped by viewport maxHeight",
+    /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bshrink-0\b/,
+    "list containers must not use shrink-0 or they clip the footer when clamped by viewport maxHeight",
   );
   assert.match(
     source,

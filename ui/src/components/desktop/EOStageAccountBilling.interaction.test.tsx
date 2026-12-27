@@ -409,20 +409,22 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const list = await waitFor(() => view.getByTestId("model-picker-models-list"));
+  await waitFor(() => view.getByTestId("model-picker-models-list"));
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
   assert.equal(view.queryByTestId("model-picker-default-option"), null);
 
-  const groupHeaders = Array.from(
-    list.querySelectorAll("[data-testid^='model-picker-group-']")
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const channelsList = await waitFor(() => view.getByTestId("model-picker-channels-list"));
+  const channelIds = Array.from(
+    channelsList.querySelectorAll("[data-testid^='model-picker-channel-']")
   ).map((el) => el.getAttribute("data-testid"));
-  assert.deepEqual(groupHeaders, [
-    "model-picker-group-eostage-official",
-    "model-picker-group-custom-openai",
+  assert.deepEqual(channelIds, [
+    "model-picker-channel-eostage-official",
+    "model-picker-channel-custom-openai",
   ]);
-  const officialHeader = view.getByTestId("model-picker-group-eostage-official");
-  assert.ok(officialHeader.textContent?.includes("EOStage 官方"));
-  const duplicateBadgeSpans = Array.from(officialHeader.querySelectorAll("span")).filter(
+  const officialRow = view.getByTestId("model-picker-channel-eostage-official");
+  assert.ok(officialRow.textContent?.includes("EOStage 官方"));
+  const duplicateBadgeSpans = Array.from(officialRow.querySelectorAll("span")).filter(
     (el) => el.textContent?.trim() === "官方"
   );
   assert.equal(duplicateBadgeSpans.length, 0);
@@ -603,7 +605,7 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     assert.equal(customOnlyView.queryByTestId("model-picker-sync-official-btn"), null);
     cleanup();
 
-    // Mixed catalog -> sync button renders ONLY in the official group header
+    // Mixed catalog -> sync button renders ONLY when viewing the official channel
     const view = render(
       <AgentModelPicker
         channels={[CUSTOM_DEFAULT_CHANNEL, OFFICIAL_CHANNEL]}
@@ -614,16 +616,13 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
     await waitFor(() => view.getByTestId("model-picker-models-pane"));
+    assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
 
-    const officialGroup = view.getByTestId("model-picker-group-eostage-official");
-    const customGroup = view.getByTestId("model-picker-group-custom-openai");
-    assert.equal(
-      customGroup.querySelector("[data-testid='model-picker-sync-official-btn']"),
-      null
-    );
-    const syncBtn = officialGroup.querySelector(
-      "[data-testid='model-picker-sync-official-btn']"
-    ) as HTMLButtonElement | null;
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-eostage-official")));
+    const syncBtn = (await waitFor(() =>
+      view.getByTestId("model-picker-sync-official-btn")
+    )) as HTMLButtonElement;
     assert.ok(syncBtn);
     assert.equal(syncBtn.getAttribute("role"), null);
 
@@ -648,7 +647,7 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     assert.ok(statusErr.textContent?.includes("失效"));
 
     // Closing popover clears sync status
-    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
     await waitFor(() =>
       assert.equal(view.queryByTestId("agent-model-picker-popover"), null)
     );

@@ -91,7 +91,7 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("single grouped card keeps vertical anchor stable with zero jumping and ignores hover", async () => {
+test("click-only channel switcher keeps vertical anchor stable with zero jumping and ignores hover", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
@@ -116,18 +116,25 @@ test("single grouped card keeps vertical anchor stable with zero jumping and ign
 
   const anchorBefore = verticalAnchor();
   assert.ok(anchorBefore.length > 0, "picker opens with a fixed vertical anchor");
-  assert.ok(view.getByTestId("model-picker-models-pane"), "picker opens in single grouped list view");
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "no separate channels pane exists");
+  assert.ok(view.getByTestId("model-picker-models-pane"), "picker opens with single models card");
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channels pane is collapsed by default");
   const modelsList = view.getByTestId("model-picker-models-list");
-  assert.ok(modelsList.className.includes("max-h-[280px]"));
+  assert.ok(modelsList.className.includes("max-h-[216px]"));
   assert.ok(modelsList.className.includes("overflow-y-auto"));
   assert.ok(modelsList.className.includes("eo-visible-scrollbar"));
   assert.equal(modelsList.className.includes("h-[240px]"), false);
   assert.equal(modelsList.className.includes("h-[276px]"), false);
 
-  const customGroup = view.getByTestId("model-picker-group-custom-provider");
-  fireEvent.mouseEnter(customGroup);
-  assert.ok(view.getByTestId("model-picker-models-pane"), "hovering a group never closes or switches views");
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  const customChannelBtn = view.getByTestId("model-picker-channel-custom-provider");
+  fireEvent.mouseEnter(customChannelBtn);
+  assert.ok(view.getByTestId("model-picker-model-free-model"), "hovering another channel never switches models");
+  assert.equal(view.queryByTestId("model-picker-model-custom-model"), null);
+
+  fireEvent.click(customChannelBtn);
+  assert.ok(view.getByTestId("model-picker-model-custom-model"), "clicking another channel switches models");
+  assert.equal(verticalAnchor(), anchorBefore, "switching channels must keep bottom anchor locked");
 
   const search = view.getByTestId("model-picker-search-input");
   fireEvent.change(search, { target: { value: "custom" } });
@@ -177,14 +184,19 @@ test("one provider and two models render in a compact content-hugging single car
 
   assert.ok(card.className.includes("w-[312px]"));
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  assert.ok(modelsList.className.includes("max-h-[280px]"));
+  assert.ok(modelsList.className.includes("max-h-[216px]"));
   assert.ok(modelsList.className.includes("overflow-y-auto"));
   assert.ok(modelsList.className.includes("eo-visible-scrollbar"));
   assert.equal(modelsList.className.includes("h-[240px]"), false);
   assert.equal(modelsList.className.includes("h-[276px]"), false);
-  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
+  assert.ok(view.getByTestId("model-picker-active-channel-header"));
   assert.equal(modelsList.querySelectorAll("[role='menuitemradio']").length, 2);
   assert.ok(view.getByTestId("reasoning-intensity-slider"));
+
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const channelsList = await waitFor(() => view.getByTestId("model-picker-channels-list"));
+  assert.ok(channelsList.className.includes("max-h-[216px]"));
+  assert.ok(channelsList.className.includes("eo-visible-scrollbar"));
   assert.ok(view.getByTestId("model-picker-manage-btn"));
 });
 
@@ -244,7 +256,7 @@ test("content-hugging panes still respect the available viewport height at both 
   }
 });
 
-test("provider group headers deduplicate official badge and keep custom auth badge tight beside truncated name", async () => {
+test("channel header and switcher deduplicate official badge and keep custom auth badge tight beside truncated name", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
@@ -258,22 +270,26 @@ test("provider group headers deduplicate official badge and keep custom auth bad
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
-  const officialGroup = view.getByTestId("model-picker-group-eostage-official");
-  const redundantOfficialBadges = Array.from(officialGroup.querySelectorAll("span")).filter(
+  const activeHeader = view.getByTestId("model-picker-active-channel-header");
+  const redundantOfficialBadges = Array.from(activeHeader.querySelectorAll("span")).filter(
     (el) => el.textContent?.trim() === "官方",
   );
   assert.equal(redundantOfficialBadges.length, 0, "EOStage 官方 header must not repeat 官方 badge");
-  assert.ok(officialGroup.querySelector("[data-testid='model-picker-sync-official-btn']"));
+  assert.ok(view.getByTestId("model-picker-sync-official-btn"));
 
-  const customGroup = view.getByTestId("model-picker-group-custom-provider");
-  const name = customGroup.querySelector("span.truncate") as HTMLElement | null;
-  const badge = Array.from(customGroup.querySelectorAll("span")).find(
+  fireEvent.click(activeHeader);
+  const customRow = await waitFor(() => view.getByTestId("model-picker-channel-custom-provider"));
+  const name = customRow.querySelector("span.truncate") as HTMLElement | null;
+  const badge = Array.from(customRow.querySelectorAll("span")).find(
     (el) => el.textContent?.trim() === "API",
   ) as HTMLElement | undefined;
-  assert.ok(name, "custom provider group header renders truncated name");
-  assert.ok(badge, "custom provider group header renders API badge");
+  assert.ok(name, "custom provider channel row renders truncated name");
+  assert.ok(badge, "custom provider channel row renders API badge");
   assert.equal(badge.previousElementSibling, name, "badge stays tight to the provider name");
   assert.ok(badge.className.includes("shrink-0"));
+
+  fireEvent.click(customRow);
+  assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
 });
 
 test("the provider row checkmark matches the model actually being sent, including vision routing", async () => {
@@ -561,8 +577,10 @@ test("switching back to an old conversation restores its model instead of the la
 
     await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
 
-    // In the old conversation, switch to the tokenh provider model directly in the grouped list.
+    // In the old conversation, open the channel switcher, pick tokenh, and choose its model.
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-tokenh")));
     const tokenhModel = await waitFor(() => view.getByTestId("model-picker-model-neohorse-1.5-flash-preview"));
     fireEvent.click(tokenhModel);
     await waitFor(() =>
@@ -581,8 +599,10 @@ test("switching back to an old conversation restores its model instead of the la
       ),
     );
 
-    // In the new conversation, switch to a different model directly in the grouped list.
+    // In the new conversation, switch back to openai-codex-oauth and pick a different model.
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-openai-codex-oauth")));
     const astraModel = await waitFor(() => view.getByTestId("model-picker-model-gpt-6.2-astra"));
     fireEvent.click(astraModel);
     await waitFor(() =>
@@ -885,7 +905,7 @@ test("a disabled remembered free model blocks send until the user switches", asy
   }
 });
 
-test("hovering another provider group never takes over the reasoning slider or Ctrl+T", async () => {
+test("viewing another channel never takes over the reasoning slider or Ctrl+T", async () => {
   saveSessionModelSelection("slider-session", {
     channel_id: "chan-a",
     model_id: "a1",
@@ -898,8 +918,11 @@ test("hovering another provider group never takes over the reasoning slider or C
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  fireEvent.mouseEnter(view.getByTestId("model-picker-group-chan-b"));
-  fireEvent.mouseEnter(view.getByTestId("model-picker-model-b1"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const chanBBtn = await waitFor(() => view.getByTestId("model-picker-channel-chan-b"));
+  fireEvent.mouseEnter(chanBBtn);
+  assert.equal(view.queryByTestId("model-picker-model-b1"), null, "hovering chan-b does not switch");
+  fireEvent.click(chanBBtn);
   assert.ok(view.getByTestId("model-picker-model-b1"));
   assert.equal(view.getByTestId("reasoning-intensity-label").textContent, "高", "the slider stays on the selected model");
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · high");
@@ -974,10 +997,17 @@ test("hover/focus never opens the popover, closeNonce closes it, and Escape clos
   );
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "closeNonce must close an open picker");
 
-  // Single Escape closes the unified grouped list immediately and restores focus to trigger.
+  // Two-step Escape: first closes the expanded channel pane and focuses the channel header; second closes the popover and restores focus to trigger.
   fireEvent.click(trigger);
   assert.ok(view.getByTestId("model-picker-models-pane"));
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  const channelHeader = view.getByTestId("model-picker-active-channel-header");
+  fireEvent.click(channelHeader);
+  assert.ok(view.getByTestId("model-picker-channels-pane"));
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  assert.ok(view.getByTestId("agent-model-picker-popover"));
+  assert.equal(document.activeElement, channelHeader);
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
   assert.equal(document.activeElement, trigger);
@@ -1012,6 +1042,14 @@ test("a narrow right-side chat pane keeps the single-card picker inside the view
     `picker must fit inside the viewport (left=${left}, card=${cardWidth})`,
   );
   assert.ok(cardWidth >= 276 && cardWidth <= 312, `single card keeps usable width, got ${cardWidth}`);
+
+  // Narrow split pane switches channels in-place instead of overflowing side-by-side.
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  await waitFor(() => view.getByTestId("model-picker-back-to-models-btn"));
+  assert.equal(popover.getAttribute("data-channels-mode"), "in-place");
+  fireEvent.click(view.getByTestId("model-picker-channel-chan-b"));
+  assert.ok(view.getByTestId("model-picker-model-b1"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
 });
 
 test("a pane narrower than the minimum picker shifts viewport-bound instead of overflowing", async () => {
@@ -1055,7 +1093,7 @@ test("filtering inside the grouped card preserves identical 312px card width wit
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
 
   const search = view.getByTestId("model-picker-search-input");
-  fireEvent.change(search, { target: { value: "b1" } });
+  fireEvent.change(search, { target: { value: "a1" } });
   const filteredWidth = parseInt(view.getByTestId("model-picker-card").style.width, 10);
   assert.equal(filteredWidth, initialWidth, "filtering must keep exact same card width");
   fireEvent.change(search, { target: { value: "" } });

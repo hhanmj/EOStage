@@ -61,7 +61,7 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("hovering trigger button, group headers, or model rows never opens or switches anything (100% click-only)", async () => {
+test("hovering trigger, channel switcher header, channel rows, or model rows never opens or switches anything (100% click-only)", async () => {
   const selections: Array<AgentModelSelection | null> = [];
   const view = render(
     <AgentModelPicker
@@ -80,22 +80,36 @@ test("hovering trigger button, group headers, or model rows never opens or switc
 
   fireEvent.click(trigger);
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channel pane must stay collapsed on open");
 
-  fireEvent.mouseEnter(view.getByTestId("model-picker-group-custom-provider"));
-  fireEvent.mouseLeave(view.getByTestId("model-picker-group-custom-provider"));
-  fireEvent.mouseEnter(view.getByTestId("model-picker-model-custom-model"));
-  fireEvent.mouseLeave(view.getByTestId("model-picker-model-custom-model"));
+  // Hovering the active channel header must never auto-expand the channel pane
+  const headerBtn = view.getByTestId("model-picker-active-channel-header");
+  fireEvent.mouseEnter(headerBtn);
+  fireEvent.mouseLeave(headerBtn);
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "hovering channel header must not open channels pane");
 
+  // Click header to open channel pane; hovering a channel row must NEVER switch the active channel
+  fireEvent.click(headerBtn);
+  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  const customChannelRow = view.getByTestId("model-picker-channel-custom-provider");
+  fireEvent.mouseEnter(customChannelRow);
+  fireEvent.mouseLeave(customChannelRow);
+  assert.equal(view.queryByTestId("model-picker-model-custom-model"), null, "hovering another channel must not switch models list");
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+
+  // Hovering a model row never selects it
+  fireEvent.mouseEnter(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  fireEvent.mouseLeave(view.getByTestId(`model-picker-model-${longFreeModelId}`));
   assert.deepEqual(selections, []);
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, longFreeModelId);
   assert.ok(view.getByTestId("agent-model-picker-popover"));
 });
 
-test("clicking trigger opens a single grouped card with all enabled providers, content-fitting max-h-[280px], and no separate channel subpage", async () => {
+test("default open shows only the right-hand Models Card; clicking channel header expands the left Channel Card with content-fitting max-h-[216px] lists", async () => {
   const view = render(
     <AgentModelPicker
       channels={[officialChannel, customChannel]}
-      sessionId="single-grouped-card"
+      sessionId="click-expanded-channel-card"
       ready={true}
     />,
   );
@@ -105,27 +119,46 @@ test("clicking trigger opens a single grouped card with all enabled providers, c
 
   assert.ok(view.getByTestId("model-picker-card"));
   assert.ok(view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channels subpage/sidecar must not exist");
-  assert.equal(view.queryByTestId("model-picker-active-channel-header"), null, "separate channel switcher header must not exist");
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channel switcher must be collapsed by default");
 
-  const list = view.getByTestId("model-picker-models-list");
-  assert.ok(list.className.includes("max-h-[280px]"));
-  assert.ok(list.className.includes("overflow-y-auto"));
-  assert.ok(list.className.includes("eo-visible-scrollbar"));
-  assert.equal(list.className.includes("h-[240px]"), false);
-  assert.equal(list.className.includes("h-[276px]"), false);
+  const headerBtn = view.getByTestId("model-picker-active-channel-header");
+  assert.equal(headerBtn.getAttribute("aria-expanded"), "false");
 
-  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
-  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
+  const modelsList = view.getByTestId("model-picker-models-list");
+  assert.ok(modelsList.className.includes("max-h-[216px]"));
+  assert.ok(modelsList.className.includes("overflow-y-auto"));
+  assert.ok(modelsList.className.includes("overflow-x-hidden"));
+  assert.ok(modelsList.className.includes("eo-visible-scrollbar"));
+  assert.equal(modelsList.className.includes("h-[240px]"), false);
+  assert.equal(modelsList.className.includes("h-[276px]"), false);
+
+  // Only active channel's models are shown initially
   assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
-  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+  assert.ok(view.getByTestId("model-picker-model-short-free-model"));
+  assert.equal(view.queryByTestId("model-picker-model-custom-model"), null);
+
+  // Clicking channel header opens the left Channel Switcher card
+  fireEvent.click(headerBtn);
+  assert.equal(headerBtn.getAttribute("aria-expanded"), "true");
+  const channelsPane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  assert.ok(channelsPane.className.includes("w-[224px]"));
+  const channelsList = view.getByTestId("model-picker-channels-list");
+  assert.ok(channelsList.className.includes("max-h-[216px]"));
+  assert.ok(channelsList.className.includes("overflow-y-auto"));
+  assert.ok(channelsList.className.includes("overflow-x-hidden"));
+  assert.ok(channelsList.className.includes("eo-visible-scrollbar"));
+  assert.equal(channelsList.className.includes("h-[240px]"), false);
+  assert.equal(channelsList.className.includes("h-[276px]"), false);
+  assert.ok(view.getByTestId("model-picker-channel-eostage-official"));
+  assert.ok(view.getByTestId("model-picker-channel-custom-provider"));
+  assert.ok(view.getByTestId("model-picker-manage-btn"));
 });
 
-test("search filters across model IDs, model names, and provider display names across all enabled groups", async () => {
+test("clicking a channel switches models list, resets search, and search filters active channel models by ID or name", async () => {
   const view = render(
     <AgentModelPicker
       channels={[officialChannel, customChannel, thirdChannel]}
-      sessionId="cross-provider-search"
+      sessionId="per-channel-search"
       ready={true}
     />,
   );
@@ -133,35 +166,35 @@ test("search filters across model IDs, model names, and provider display names a
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   const search = await waitFor(() => view.getByTestId("model-picker-search-input") as HTMLInputElement);
 
-  // Match by model ID across non-default provider
-  fireEvent.change(search, { target: { value: "third-model" } });
-  assert.ok(view.getByTestId("model-picker-group-custom-provider-two"));
-  assert.ok(view.getByTestId("model-picker-model-third-model"));
-  assert.equal(view.queryByTestId("model-picker-group-eostage-official"), null);
-  assert.equal(view.queryByTestId("model-picker-group-custom-provider"), null);
-
-  // Match by model display name
-  fireEvent.change(search, { target: { value: "Reasoning Model" } });
-  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
-  assert.ok(view.getByTestId("model-picker-model-custom-model"));
-  assert.equal(view.queryByTestId("model-picker-group-eostage-official"), null);
-
-  // Match by provider display name includes all models of that provider
-  fireEvent.change(search, { target: { value: "EOStage" } });
-  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
-  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  // Search inside official channel by model ID
+  fireEvent.change(search, { target: { value: "short-free" } });
   assert.ok(view.getByTestId("model-picker-model-short-free-model"));
-  assert.equal(view.queryByTestId("model-picker-group-custom-provider"), null);
+  assert.equal(view.queryByTestId(`model-picker-model-${longFreeModelId}`), null);
 
-  // Clear button restores all groups
+  // Search by model display name
+  fireEvent.change(search, { target: { value: "Official Long" } });
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  assert.equal(view.queryByTestId("model-picker-model-short-free-model"), null);
+
+  // Clear button restores all models in active channel
   fireEvent.click(view.getByRole("button", { name: "清空搜索" }));
   assert.equal(search.value, "");
-  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
-  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
-  assert.ok(view.getByTestId("model-picker-group-custom-provider-two"));
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  assert.ok(view.getByTestId("model-picker-model-short-free-model"));
+
+  // Expand channels pane, type a query, then click another channel -> query resets & new channel models appear
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  fireEvent.change(search, { target: { value: "short" } });
+  fireEvent.click(view.getByTestId("model-picker-channel-custom-provider"));
+  assert.equal(search.value, "");
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+  assert.equal(view.queryByTestId("model-picker-model-short-free-model"), null);
+  // In wide mode, both cards remain open so the user can immediately click a model
+  assert.ok(view.getByTestId("model-picker-channels-pane"));
+  assert.ok(view.getByTestId("model-picker-models-pane"));
 });
 
-test("duplicate model IDs across two providers render and select cleanly without key collision", async () => {
+test("duplicate model IDs across two providers switch cleanly via channel card and persist distinct channel_id", async () => {
   const sharedModelId = "gpt-5.4";
   const providerA: AgentChannelView = {
     id: "provider-a",
@@ -195,26 +228,30 @@ test("duplicate model IDs across two providers render and select cleanly without
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
-  const rows = view.getAllByTestId(`model-picker-model-${sharedModelId}`);
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0].getAttribute("data-channel-id"), "provider-a");
-  assert.equal(rows[1].getAttribute("data-channel-id"), "provider-b");
-  assert.equal(rows[0].getAttribute("aria-checked"), "true");
-  assert.equal(rows[1].getAttribute("aria-checked"), "false");
+  const rowA = view.getByTestId(`model-picker-model-${sharedModelId}`);
+  assert.equal(rowA.getAttribute("data-channel-id"), "provider-a");
+  assert.equal(rowA.getAttribute("aria-checked"), "true");
+
+  // Switch to provider-b via channel switcher
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  fireEvent.click(view.getByTestId("model-picker-channel-provider-b"));
+  const rowB = view.getByTestId(`model-picker-model-${sharedModelId}`);
+  assert.equal(rowB.getAttribute("data-channel-id"), "provider-b");
+  assert.equal(rowB.getAttribute("aria-checked"), "false");
 
   // Select the duplicate model under provider-b
-  fireEvent.click(rows[1]);
+  fireEvent.click(rowB);
   assert.deepEqual(selections, [{ channel_id: "provider-b", model_id: sharedModelId }]);
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
 
-  // Reopen and verify provider-b's row is now checked while provider-a's is unchecked
+  // Reopen and verify provider-b is now active and checked
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const reopenedRows = await waitFor(() => view.getAllByTestId(`model-picker-model-${sharedModelId}`));
-  assert.equal(reopenedRows[0].getAttribute("aria-checked"), "false");
-  assert.equal(reopenedRows[1].getAttribute("aria-checked"), "true");
+  const reopenedRow = await waitFor(() => view.getByTestId(`model-picker-model-${sharedModelId}`));
+  assert.equal(reopenedRow.getAttribute("data-channel-id"), "provider-b");
+  assert.equal(reopenedRow.getAttribute("aria-checked"), "true");
 });
 
-test("official group header omits redundant 官方 badge when name already contains it and retains compact sync button", async () => {
+test("official channel header omits redundant 官方 badge and retains compact sync button; custom channel shows API badge without sync", async () => {
   const view = render(
     <AgentModelPicker
       channels={[officialChannel, customChannel]}
@@ -224,21 +261,29 @@ test("official group header omits redundant 官方 badge when name already conta
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const officialGroup = await waitFor(() => view.getByTestId("model-picker-group-eostage-official"));
-  const customGroup = view.getByTestId("model-picker-group-custom-provider");
+  const officialHeader = await waitFor(() => view.getByTestId("model-picker-active-channel-header"));
 
-  const officialHeader = officialGroup.firstElementChild as HTMLElement;
   assert.ok(officialHeader.textContent?.includes("EOStage 官方"));
   const officialBadgeSpans = Array.from(officialHeader.querySelectorAll("span")).filter(
     (span) => span.textContent?.trim() === "官方",
   );
   assert.equal(officialBadgeSpans.length, 0, "EOStage 官方 must not repeat a redundant [官方] badge");
-  assert.ok(officialHeader.querySelector('[data-testid="model-picker-sync-official-btn"]'));
+  assert.ok(view.getByTestId("model-picker-sync-official-btn"));
 
-  const customHeader = customGroup.firstElementChild as HTMLElement;
+  // Open channel switcher: official row also omits redundant [官方] badge
+  fireEvent.click(officialHeader);
+  const officialChannelRow = view.getByTestId("model-picker-channel-eostage-official");
+  const officialRowBadges = Array.from(officialChannelRow.querySelectorAll("span")).filter(
+    (span) => span.textContent?.trim() === "官方",
+  );
+  assert.equal(officialRowBadges.length, 0, "EOStage 官方 row must not repeat [官方]");
+
+  // Switch to custom channel
+  fireEvent.click(view.getByTestId("model-picker-channel-custom-provider"));
+  const customHeader = view.getByTestId("model-picker-active-channel-header");
   assert.ok(customHeader.textContent?.includes("custom-provider"));
   assert.ok(customHeader.textContent?.includes("API"));
-  assert.equal(customHeader.querySelector('[data-testid="model-picker-sync-official-btn"]'), null);
+  assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
 });
 
 test("compact picker keeps the Free badge inline inside the truncated name group, separate from the selected checkmark", async () => {
@@ -281,7 +326,7 @@ test("compact picker keeps the Free badge inline inside the truncated name group
   assert.equal(view.getByTestId("model-picker-model-short-free-model").getAttribute("aria-checked"), "false");
 });
 
-test("keyboard navigation moves across grouped models, Enter selects, and Escape closes and returns focus to trigger", async () => {
+test("keyboard navigation works in both model and channel lists, and two-step Escape closes channel pane first then popover", async () => {
   const selections: Array<AgentModelSelection | null> = [];
   const user = setupUser();
   const view = render(
@@ -302,23 +347,35 @@ test("keyboard navigation moves across grouped models, Enter selects, and Escape
   assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
 
   fireEvent.keyDown(document, { key: "End" });
-  assert.equal(document.activeElement, view.getByTestId("model-picker-model-third-model"));
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-short-free-model"));
 
-  fireEvent.keyDown(document, { key: "ArrowUp" });
-  assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
+  // Open channel pane and navigate channel rows
+  const headerBtn = view.getByTestId("model-picker-active-channel-header");
+  fireEvent.click(headerBtn);
+  const firstChannel = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+  act(() => firstChannel.focus());
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId("model-picker-channel-custom-provider"));
 
-  // Escape closes popover immediately and restores focus to trigger
+  // First Escape closes ONLY the channel pane and returns focus to channel header
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  assert.ok(view.getByTestId("agent-model-picker-popover"));
+  assert.equal(document.activeElement, headerBtn);
+
+  // Second Escape closes the popover and restores focus to trigger
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
   assert.equal(document.activeElement, trigger);
   assert.deepEqual(selections, []);
 
-  // Reopen, navigate to custom-model, and select with Enter
+  // Reopen, switch to custom-provider, and select with Enter
   fireEvent.click(trigger);
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  fireEvent.click(view.getByTestId("model-picker-channel-custom-provider"));
   act(() => trigger.focus());
-  fireEvent.keyDown(document, { key: "End" });
-  fireEvent.keyDown(document, { key: "ArrowUp" });
+  fireEvent.keyDown(document, { key: "ArrowDown" });
   assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
   await user.keyboard("{Enter}");
   await waitFor(() =>
@@ -328,7 +385,7 @@ test("keyboard navigation moves across grouped models, Enter selects, and Escape
   assert.equal(document.activeElement, trigger);
 });
 
-test("eostage:agent-open-model-picker opens the grouped picker and focuses trigger for immediate ArrowDown navigation", async () => {
+test("eostage:agent-open-model-picker opens the models card and focuses trigger for immediate ArrowDown navigation", async () => {
   const view = render(
     <div>
       <button type="button" data-testid="external-switch-model-btn">
@@ -449,7 +506,7 @@ test("typing in search input then ArrowDown -> Enter selects first filtered mode
 
   act(() => search.focus());
   assert.equal(document.activeElement, search);
-  fireEvent.change(search, { target: { value: "custom" } });
+  fireEvent.change(search, { target: { value: "free" } });
 
   // Home and End must remain owned by the search input cursor
   fireEvent.keyDown(document, { key: "Home" });
@@ -459,15 +516,15 @@ test("typing in search input then ArrowDown -> Enter selects first filtered mode
 
   // ArrowUp from search input jumps to the last filtered model
   fireEvent.keyDown(document, { key: "ArrowUp" });
-  assert.equal(document.activeElement, view.getByTestId("model-picker-model-third-model"));
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-short-free-model"));
 
   // Focus back to search input, then ArrowDown -> Enter selects the first filtered model
   act(() => search.focus());
   fireEvent.keyDown(document, { key: "ArrowDown" });
-  assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
+  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
   await user.keyboard("{Enter}");
   await waitFor(() =>
-    assert.deepEqual(selections, [{ channel_id: "custom-provider", model_id: "custom-model" }]),
+    assert.deepEqual(selections, [{ channel_id: "eostage-official", model_id: longFreeModelId }]),
   );
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
   assert.equal(document.activeElement, trigger);
@@ -515,9 +572,8 @@ test("legacy eostage-plan channel is treated as official and never renders a red
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const group = await waitFor(() => view.getByTestId("model-picker-group-eostage-plan"));
-  const header = group.firstElementChild as HTMLElement;
-  assert.ok(header.querySelector('[data-testid="model-picker-sync-official-btn"]'));
+  const header = await waitFor(() => view.getByTestId("model-picker-active-channel-header"));
+  assert.ok(view.getByTestId("model-picker-sync-official-btn"));
   const apiBadges = Array.from(header.querySelectorAll("span")).filter(
     (span) => span.textContent?.trim() === "API",
   );
@@ -534,8 +590,8 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
 
   let viewportHeight = 800;
   let triggerTop = 310; // spaceAbove = 310 - 52 - 8 = 250; spaceBelow = 800 - 336 - 12 - 8 = 444
-  let cardHeight = 420;
-  let listHeight = 280;
+  let cardHeight = 356;
+  let listHeight = 216;
   let listScrollHeight = 460;
 
   const makeRect = (top: number, height: number, left = 700, width = 60): DOMRect =>
@@ -590,7 +646,7 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
     );
     const trigger = view.getByTestId("agent-model-picker-trigger");
 
-    // 1. Opens "down" when spaceAbove (250) < desiredHeight (420) < spaceBelow (444)
+    // 1. Opens "down" when spaceAbove (250) < desiredHeight (356) < spaceBelow (444)
     fireEvent.click(trigger);
     await waitFor(() =>
       assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "down"),
@@ -599,7 +655,7 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
 
     // 2. Typing a search narrows the list height to 220 (< spaceAbove 250), but resizing must preserve "down"
     const search = view.getByTestId("model-picker-search-input");
-    fireEvent.change(search, { target: { value: "third" } });
+    fireEvent.change(search, { target: { value: "short" } });
     cardHeight = 220;
     listHeight = 80;
     listScrollHeight = 80;
@@ -629,13 +685,13 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
       assert.equal(parseInt(view.getByTestId("model-picker-card").style.maxHeight, 10), 240),
     );
 
-    // Close resets popoverLayout; enlarging viewport and reopening must pick "down" (460px) using unclamped desiredHeight (420px)
+    // Close resets popoverLayout; enlarging viewport and reopening must pick "down" (440px) using unclamped desiredHeight (356px)
     fireEvent.click(trigger);
     assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
 
     viewportHeight = 806;
     triggerTop = 320; // spaceAbove = 260, spaceBelow = 806 - 346 - 20 = 440
-    // Keep cardHeight = 240, listHeight = 100, listScrollHeight = 460 so desiredHeight = (240 - 100) + 280 = 420
+    // Keep cardHeight = 240, listHeight = 100, listScrollHeight = 460 so desiredHeight = (240 - 100) + 216 = 356
     fireEvent.click(trigger);
     await waitFor(() =>
       assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "down"),
@@ -660,7 +716,7 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
       assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "up"),
     );
 
-    // Official sync populates more models -> listScrollHeight grows to 460 -> desiredHeight = 140 + 280 = 420 > 280 -> recalculates to "down"
+    // Official sync populates more models -> listScrollHeight grows to 460 -> desiredHeight = 140 + 216 = 356 > 280 -> recalculates to "down"
     listScrollHeight = 460;
     view.rerender(
       <AgentModelPicker

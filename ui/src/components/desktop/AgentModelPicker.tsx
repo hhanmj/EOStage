@@ -1,9 +1,14 @@
 /**
  * AgentModelPicker.tsx
- * Single-column, 100% click-only grouped Channel + Model picker with top
- * cross-provider search, content-fitting max-height scrollable model list,
- * visible thin scrollbar, and bottom horizontal stepped Reasoning Intensity
- * Slider (`思考强度 <label> [Ctrl+T]`).
+ * 100% click-only channel-switching Model Picker:
+ * - Default open state renders only the right-hand Models Card (`w-[312px]`)
+ *   with a clickable channel header, per-channel model search, content-fitting
+ *   `max-h-[216px]` scrollable model list, and bottom Reasoning Intensity Slider.
+ * - Clicking the channel header expands the Channel Switcher card (`w-[224px]`)
+ *   to the left on wide layouts, or switches in-place inside the `w-[312px]`
+ *   card on narrow split panes to prevent clipping.
+ * - Zero hover handlers anywhere; two-step Escape closes the channel switcher
+ *   first, then closes the popover and restores trigger focus.
  * Styled natively for both EOStage Light and Dark themes.
  *
  * State ownership:
@@ -15,7 +20,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Box, Check, RefreshCw, Search, X } from "lucide-react";
+import { Box, Check, ChevronLeft, RefreshCw, Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -62,9 +67,13 @@ const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 /** Fallback only for choosing an opening side before the portal can be measured. */
 const ESTIMATED_POPOVER_HEIGHT = 400;
-const MODELS_LIST_MAX_HEIGHT = 280;
-const SINGLE_CARD_WIDTH = 312;
-const MIN_CARD_WIDTH = 276;
+const MODELS_LIST_MAX_HEIGHT = 216;
+const CHANNELS_LIST_MAX_HEIGHT = 216;
+const MODELS_CARD_WIDTH = 312;
+const MIN_MODELS_CARD_WIDTH = 276;
+const CHANNEL_CARD_WIDTH = 224;
+const DUAL_CARD_GAP = 8;
+const DUAL_CARD_TOTAL_WIDTH = MODELS_CARD_WIDTH + DUAL_CARD_GAP + CHANNEL_CARD_WIDTH;
 
 interface PopoverLayoutState {
   fixed: boolean;
@@ -75,6 +84,7 @@ interface PopoverLayoutState {
   maxHeight: number;
   clampedShift: number;
   paneWidth: number;
+  dualSideBySide: boolean;
 }
 
 const INITIAL_POPOVER_LAYOUT: PopoverLayoutState = {
@@ -86,6 +96,7 @@ const INITIAL_POPOVER_LAYOUT: PopoverLayoutState = {
   maxHeight: 480,
   clampedShift: 0,
   paneWidth: 0,
+  dualSideBySide: true,
 };
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
@@ -132,6 +143,8 @@ export function AgentModelPicker({
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [channelsPaneOpen, setChannelsPaneOpen] = useState(false);
+  const [activeChannelIdState, setActiveChannelIdState] = useState<string | null>(null);
   const [authMetaMap, setAuthMetaMap] = useState<Record<string, ChannelAuthMeta>>({});
 
   useEffect(() => {
@@ -168,19 +181,29 @@ export function AgentModelPicker({
   const memoryRef = useRef(memory);
   const openRef = useRef(open);
   openRef.current = open;
+  const channelsPaneOpenRef = useRef(channelsPaneOpen);
+  channelsPaneOpenRef.current = channelsPaneOpen;
   const modelSearchRef = useRef(modelSearch);
   modelSearchRef.current = modelSearch;
   const prevOpenRef = useRef(false);
+  const pendingFocusChannelSwitcherRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const channelSwitcherRef = useRef<HTMLButtonElement>(null);
   const prevCloseNonceRef = useRef(closeNonce);
   const sessionKey = sessionId || GLOBAL_SESSION;
   const prevSessionKeyRef = useRef(sessionKey);
   const mountedRef = useRef(true);
   const syncSeqRef = useRef(0);
   const syncStatusTimerRef = useRef<number | null>(null);
+
+  const canShowSideBySide = popoverLayout.fixed
+    ? popoverLayout.dualSideBySide
+    : typeof window === "undefined" || (window.innerWidth || 1280) >= DUAL_CARD_TOTAL_WIDTH + 24;
+  const canShowSideBySideRef = useRef(canShowSideBySide);
+  canShowSideBySideRef.current = canShowSideBySide;
 
   const clearSyncStatusTimer = useCallback(() => {
     if (syncStatusTimerRef.current !== null && typeof window !== "undefined") {
@@ -250,43 +273,86 @@ export function AgentModelPicker({
     const chatPaneLeft = chatPane ? Math.round(chatPane.getBoundingClientRect().left) : 0;
     const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
-    const nominalWidth = SINGLE_CARD_WIDTH;
-    const minPickerWidth = MIN_CARD_WIDTH;
-    const popoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
-    const naturalLeft = rect.right - popoverWidth;
-    // Prefer staying inside the chat pane. When the pane cannot hold even the
-    // minimum picker, position viewport-bound: shift left into the viewport
-    // instead of overflowing the right edge or squeezing the card below minimum.
-    const availableInChat = chatPaneRight - safeLeft;
-    const chatFitsMinimum = availableInChat >= minPickerWidth;
-    const maxLeft = chatFitsMinimum
-      ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
-      : Math.max(safeMargin, vw - safeMargin - popoverWidth);
-    const lowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
-    const clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
-    const clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
-    const paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
+
+    const chatAvailableWidth = chatPane
+      ? Math.max(0, Math.min(chatPaneRight - 8, vw - safeMargin) - safeLeft)
+      : vw - safeMargin * 2;
+    const dualSideBySide =
+      chatAvailableWidth >= DUAL_CARD_TOTAL_WIDTH && vw - safeMargin * 2 >= DUAL_CARD_TOTAL_WIDTH;
+
+    let clampedLeft: number;
+    let clampedShift: number;
+    let paneWidth: number;
+
+    if (channelsPaneOpenRef.current && dualSideBySide) {
+      const popoverWidth = DUAL_CARD_TOTAL_WIDTH;
+      const naturalLeft = rect.right - popoverWidth;
+      const maxLeft = chatPane
+        ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
+        : Math.max(safeMargin, vw - safeMargin - popoverWidth);
+      const lowerLeft = chatPane ? safeLeft : safeMargin;
+      clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
+      clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
+      paneWidth = MODELS_CARD_WIDTH;
+    } else {
+      const nominalWidth = MODELS_CARD_WIDTH;
+      const minPickerWidth = MIN_MODELS_CARD_WIDTH;
+      const popoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
+      const naturalLeft = rect.right - popoverWidth;
+      // Prefer staying inside the chat pane. When the pane cannot hold even the
+      // minimum picker, position viewport-bound: shift left into the viewport
+      // instead of overflowing the right edge or squeezing the card below minimum.
+      const availableInChat = chatPaneRight - safeLeft;
+      const chatFitsMinimum = availableInChat >= minPickerWidth;
+      const maxLeft = chatFitsMinimum
+        ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
+        : Math.max(safeMargin, vw - safeMargin - popoverWidth);
+      const lowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
+      clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
+      clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
+      paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
+    }
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
+
+    const measureCardDesiredHeight = (
+      cardEl: HTMLElement | null,
+      listSelector: string,
+      listCap: number,
+    ): number => {
+      if (!cardEl) return 0;
+      const listEl = cardEl.querySelector<HTMLElement>(listSelector);
+      const cardRect = cardEl.getBoundingClientRect();
+      if (listEl) {
+        const listRect = listEl.getBoundingClientRect();
+        const desiredListHeight = Math.min(
+          listCap,
+          listEl.scrollHeight > 0 ? listEl.scrollHeight : listRect.height,
+        );
+        const candidate = Math.max(0, cardRect.height - listRect.height) + desiredListHeight;
+        if (candidate > 0) return candidate;
+      }
+      return cardRect.height > 0 ? cardRect.height : 0;
+    };
 
     let measuredDesiredHeight = 0;
     const menuEl = menuRef.current;
     if (menuEl) {
       const cardEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-card"]');
-      const listEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-models-list"]');
-      if (cardEl && listEl) {
-        const cardRect = cardEl.getBoundingClientRect();
-        const listRect = listEl.getBoundingClientRect();
-        const desiredListHeight = Math.min(
-          MODELS_LIST_MAX_HEIGHT,
-          listEl.scrollHeight > 0 ? listEl.scrollHeight : listRect.height
-        );
-        const candidate = Math.max(0, cardRect.height - listRect.height) + desiredListHeight;
-        if (candidate > 0) {
-          measuredDesiredHeight = candidate;
-        }
-      }
+      const modelsCardDesired =
+        measureCardDesiredHeight(cardEl, '[data-testid="model-picker-models-list"]', MODELS_LIST_MAX_HEIGHT) ||
+        measureCardDesiredHeight(cardEl, '[data-testid="model-picker-channels-list"]', CHANNELS_LIST_MAX_HEIGHT);
+      const channelsCardEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-channels-pane"]');
+      const channelsCardDesired =
+        channelsCardEl && channelsCardEl !== cardEl && !(cardEl && cardEl.contains(channelsCardEl))
+          ? measureCardDesiredHeight(
+              channelsCardEl,
+              '[data-testid="model-picker-channels-list"]',
+              CHANNELS_LIST_MAX_HEIGHT,
+            )
+          : 0;
+      measuredDesiredHeight = Math.max(modelsCardDesired, channelsCardDesired);
       if (measuredDesiredHeight === 0) {
         const menuHeight = menuEl.getBoundingClientRect().height;
         if (menuHeight > 0) {
@@ -321,6 +387,7 @@ export function AgentModelPicker({
         maxHeight,
         clampedShift,
         paneWidth,
+        dualSideBySide,
       };
       if (
         prev.fixed === next.fixed &&
@@ -330,7 +397,8 @@ export function AgentModelPicker({
         prev.bottom === next.bottom &&
         prev.maxHeight === next.maxHeight &&
         prev.clampedShift === next.clampedShift &&
-        prev.paneWidth === next.paneWidth
+        prev.paneWidth === next.paneWidth &&
+        prev.dualSideBySide === next.dualSideBySide
       ) {
         return prev;
       }
@@ -460,6 +528,21 @@ export function AgentModelPicker({
         )
       : null);
 
+  const resolvedChannelId = useMemo(() => {
+    if (activeChannelIdState && groups.some((g) => g.channel.id === activeChannelIdState)) {
+      return activeChannelIdState;
+    }
+    if (displaySelection?.channel_id && groups.some((g) => g.channel.id === displaySelection.channel_id)) {
+      return displaySelection.channel_id;
+    }
+    return effectiveDefaultGroup?.channel.id ?? groups[0]?.channel.id ?? null;
+  }, [activeChannelIdState, displaySelection?.channel_id, effectiveDefaultGroup?.channel.id, groups]);
+
+  const activeGroup = useMemo(
+    () => (resolvedChannelId ? groups.find((g) => g.channel.id === resolvedChannelId) ?? null : null),
+    [groups, resolvedChannelId]
+  );
+
   const fullLabel = useMemo(() => {
     if (health.status === "stale") {
       // Preserve the conversation's stale identity verbatim; never relabel it
@@ -484,28 +567,19 @@ export function AgentModelPicker({
     [enabledChannels, displaySelection, health, preferVision, ready],
   );
 
-  const filteredGroups = useMemo(() => {
+  const filteredModels = useMemo(() => {
+    if (!activeGroup) return [];
     const q = modelSearch.trim().toLowerCase();
-    if (!q) return groups;
-    return groups
-      .map((group) => {
-        const providerName = channelDisplayName(group.channel).toLowerCase();
-        if (providerName.includes(q)) {
-          return group;
-        }
-        const matchedModels = group.models.filter((m) => {
-          const name = (m.name || "").toLowerCase();
-          return m.id.toLowerCase().includes(q) || name.includes(q);
-        });
-        if (matchedModels.length === 0) return null;
-        return { ...group, models: matchedModels };
-      })
-      .filter((group): group is (typeof groups)[number] => group !== null);
-  }, [groups, modelSearch]);
+    if (!q) return activeGroup.models;
+    return activeGroup.models.filter((m) => {
+      const name = (m.name || "").toLowerCase();
+      return m.id.toLowerCase().includes(q) || name.includes(q);
+    });
+  }, [activeGroup, modelSearch]);
 
   // Resolve the model controlled by the bottom Reasoning Intensity Slider from
-  // the selected provider/model only so hovering or browsing other providers
-  // never takes over the slider or the Ctrl+T shortcut.
+  // the selected provider/model only so viewing another channel never takes
+  // over the slider or the Ctrl+T shortcut.
   const sliderTargetGroup = useMemo(
     () =>
       health.status === "stale" || !displaySelection
@@ -535,6 +609,7 @@ export function AgentModelPicker({
     (next: AgentModelSelection | null, shouldClose: boolean = true) => {
       remember(next);
       if (shouldClose) {
+        setChannelsPaneOpen(false);
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -542,6 +617,14 @@ export function AgentModelPicker({
     },
     [onChange, remember]
   );
+
+  const selectViewedChannel = useCallback((channelId: string) => {
+    setActiveChannelIdState(channelId);
+    setModelSearch("");
+    if (!canShowSideBySideRef.current) {
+      setChannelsPaneOpen(false);
+    }
+  }, []);
 
   // Vision routing may upgrade a valid text-only free choice to the model
   // Rust will send for image turns; persist and announce that resolution. A
@@ -585,12 +668,14 @@ export function AgentModelPicker({
 
   const openModelPicker = useCallback(() => {
     setModelSearch("");
+    setChannelsPaneOpen(false);
+    setActiveChannelIdState(null);
     setOpen(true);
     triggerRef.current?.focus();
   }, []);
 
   // The composer recovery banner asks the user to switch models: open the
-  // single-column grouped picker directly from that prompt.
+  // models card directly from that prompt.
   const openModelPickerRef = useRef<() => void>(() => {});
   useEffect(() => {
     openModelPickerRef.current = () => {
@@ -662,6 +747,7 @@ export function AgentModelPicker({
   }, [enabledChannels.length, groups, handleCycleReasoningLevel, ready, sliderTargetGroup, sliderTargetModel]);
 
   const close = useCallback(() => {
+    setChannelsPaneOpen(false);
     setOpen(false);
   }, []);
 
@@ -680,8 +766,12 @@ export function AgentModelPicker({
     ) {
       triggerRef.current?.focus();
     }
+    if (pendingFocusChannelSwitcherRef.current && !channelsPaneOpen) {
+      pendingFocusChannelSwitcherRef.current = false;
+      channelSwitcherRef.current?.focus();
+    }
     updatePopoverPosition();
-  }, [open, groups, health.status, updatePopoverPosition]);
+  }, [open, groups, health.status, channelsPaneOpen, resolvedChannelId, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -700,6 +790,12 @@ export function AgentModelPicker({
       if (event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        if (channelsPaneOpenRef.current) {
+          pendingFocusChannelSwitcherRef.current = true;
+          setChannelsPaneOpen(false);
+          channelSwitcherRef.current?.focus();
+          return;
+        }
         close();
         triggerRef.current?.focus();
         return;
@@ -714,11 +810,19 @@ export function AgentModelPicker({
           document.activeElement === triggerRef.current)
       ) {
         event.preventDefault();
-        const items = Array.from(
-          menuRef.current.querySelectorAll<HTMLElement>(
-            "[data-testid='model-picker-models-list'] [role^='menuitem']"
-          )
+        const channelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list']"
         );
+        const modelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-models-list']"
+        );
+        const focusInChannels =
+          Boolean(channelsListEl && channelsListEl.contains(document.activeElement)) ||
+          (Boolean(channelsListEl) && !modelsListEl);
+        const targetSelector = focusInChannels
+          ? "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          : "[data-testid='model-picker-models-list'] [role^='menuitem']";
+        const items = Array.from(menuRef.current.querySelectorAll<HTMLElement>(targetSelector));
         if (items.length === 0) return;
         const index = items.indexOf(document.activeElement as HTMLElement);
         const next =
@@ -761,6 +865,9 @@ export function AgentModelPicker({
       clearSyncStatusTimer();
       setOfficialSyncStatus(null);
       setSyncingOfficial(false);
+      setChannelsPaneOpen(false);
+      setActiveChannelIdState(null);
+      pendingFocusChannelSwitcherRef.current = false;
     }
   }, [clearSyncStatusTimer, open]);
 
@@ -796,6 +903,80 @@ export function AgentModelPicker({
     groups.length === 0 &&
     channels.some((channel) => isOfficialChannelId(channel.id) && !channel.key_ready);
 
+  const showDualSideBySide = channelsPaneOpen && canShowSideBySide && groups.length > 0;
+  const showChannelsInPlace = channelsPaneOpen && !canShowSideBySide && groups.length > 0;
+
+  const renderChannelListAndFooter = () => (
+    <>
+      <div
+        data-testid="model-picker-channels-list"
+        className="eo-visible-scrollbar max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-0.5"
+      >
+        {groups.map((group) => {
+          const label = channelDisplayName(group.channel);
+          const isOfficial = isOfficialChannelId(group.channel.id);
+          const pill = channelAuthBadgeText(group.channel);
+          const showBadge =
+            !isOfficial &&
+            Boolean(pill) &&
+            !label.toLowerCase().includes(pill.toLowerCase());
+          const isViewing = group.channel.id === activeGroup?.channel.id;
+          return (
+            <button
+              key={group.channel.id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={isViewing}
+              aria-current={isViewing ? "true" : undefined}
+              data-testid={`model-picker-channel-${group.channel.id}`}
+              onClick={() => selectViewedChannel(group.channel.id)}
+              className={cn(
+                "flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                isViewing && "bg-sp-selected font-medium"
+              )}
+            >
+              <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="min-w-0 truncate" title={label}>
+                  {label}
+                </span>
+                {showBadge && (
+                  <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
+                    {pill}
+                  </span>
+                )}
+              </span>
+              {isViewing && (
+                <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex h-9 shrink-0 items-center border-t border-sp-divider px-1.5">
+        <button
+          type="button"
+          data-testid="model-picker-manage-btn"
+          onClick={() => {
+            close();
+            onGoSettings?.();
+          }}
+          className="flex h-7 w-full cursor-pointer items-center rounded-[7px] px-2.5 text-left text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+        >
+          {t("agent.modelPicker.manageModels")}
+        </button>
+      </div>
+    </>
+  );
+
+  const activeLabel = activeGroup ? channelDisplayName(activeGroup.channel) : "";
+  const activeIsOfficial = activeGroup ? isOfficialChannelId(activeGroup.channel.id) : false;
+  const activePill = activeGroup ? channelAuthBadgeText(activeGroup.channel) : "";
+  const showActiveBadge =
+    !activeIsOfficial &&
+    Boolean(activePill) &&
+    !activeLabel.toLowerCase().includes(activePill.toLowerCase());
+
   const popoverNode = open ? (
     <div
       ref={menuRef}
@@ -804,6 +985,9 @@ export function AgentModelPicker({
       data-testid="agent-model-picker-popover"
       data-clamped-shift={popoverLayout.clampedShift}
       data-placement={popoverLayout.side}
+      data-channels-mode={
+        showDualSideBySide ? "side-by-side" : showChannelsInPlace ? "in-place" : "closed"
+      }
       style={
         popoverLayout.fixed
           ? {
@@ -818,7 +1002,8 @@ export function AgentModelPicker({
             }
       }
       className={cn(
-        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
+        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none flex-row gap-2",
+        popoverLayout.side === "up" ? "items-end" : "items-start",
         !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50"
       )}
     >
@@ -830,7 +1015,7 @@ export function AgentModelPicker({
             width: cardWidth ? `${cardWidth}px` : undefined,
             maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
           }}
-          className="flex w-[312px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface p-4 shadow-overlay dark:bg-sp-card"
+          className="flex w-[312px] min-w-[276px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface p-4 shadow-overlay dark:bg-sp-card"
         >
           <EmptyState
             kind="no-access"
@@ -847,257 +1032,298 @@ export function AgentModelPicker({
           />
         </div>
       ) : (
-        /* Single compact grouped card: search + content-fitting scrollable provider groups + footer */
-        <div
-          data-testid="model-picker-card"
-          style={{
-            width: cardWidth ? `${cardWidth}px` : undefined,
-            maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
-          }}
-          className="flex w-[312px] min-w-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
-        >
-          {/* Stale recovery prompt: the remembered model is unavailable; the user must switch. */}
-          {health.status === "stale" && (
+        <>
+          {/* Click-expanded left Channel Switcher card (wide mode) */}
+          {showDualSideBySide && (
             <div
-              data-testid="model-picker-model-stale-banner"
-              role="alert"
-              className="flex shrink-0 items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
+              data-testid="model-picker-channels-pane"
+              style={{
+                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+              }}
+              className="flex w-[224px] shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
             >
-              <span className="min-w-0 truncate">
-                {t("agent.modelPicker.staleBanner", { model: health.staleIdentity.model_id })}
-              </span>
+              {renderChannelListAndFooter()}
             </div>
           )}
 
-          {groups.length > 0 ? (
-            <div
-              data-testid="model-picker-models-pane"
-              style={{
-                width: cardWidth ? `${cardWidth}px` : undefined,
-              }}
-              className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-            >
-              {/* Top Search Row (h-9) across all enabled providers & models */}
-              <div className="flex h-9 shrink-0 items-center gap-2 border-b border-sp-divider px-3">
-                <Search className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={modelSearch}
-                  onChange={(e) => setModelSearch(e.target.value)}
-                  placeholder={t("agent.modelPicker.searchPlaceholder")}
-                  aria-label={t("agent.modelPicker.searchAria")}
-                  data-testid="model-picker-search-input"
-                  className="min-w-0 flex-1 bg-transparent text-xs text-sp-text placeholder:text-sp-text-muted outline-none"
-                />
-                {modelSearch && (
-                  <button
-                    type="button"
-                    aria-label={t("agent.modelPicker.clearSearchAria")}
-                    onClick={() => setModelSearch("")}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:text-sp-text cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-
-              {/* Content-fitting grouped scrollable list (caps at 280px, zero blank void) */}
+          {/* Right-hand Models Card (or single card with narrow in-place channel switcher) */}
+          <div
+            data-testid="model-picker-card"
+            style={{
+              width: cardWidth ? `${cardWidth}px` : undefined,
+              maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+            }}
+            className="flex w-[312px] min-w-[276px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
+          >
+            {/* Stale recovery prompt: the remembered model is unavailable; the user must switch. */}
+            {health.status === "stale" && (
               <div
-                data-testid="model-picker-models-list"
-                className="eo-visible-scrollbar max-h-[280px] min-h-0 flex-1 overflow-y-auto p-1.5"
+                data-testid="model-picker-model-stale-banner"
+                role="alert"
+                className="flex shrink-0 items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
               >
-                {filteredGroups.length === 0 ? (
-                  <EmptyState
-                    kind="no-results"
-                    size="menu"
-                    title={
-                      modelSearch.trim()
-                        ? t("agent.modelPicker.noMatchQuery", { query: modelSearch.trim() })
-                        : t("agent.modelPicker.noMatch")
-                    }
-                    className="py-4"
-                  />
-                ) : (
-                  filteredGroups.map((group, groupIndex) => {
-                    const label = channelDisplayName(group.channel);
-                    const isOfficial = isOfficialChannelId(group.channel.id);
-                    const pill = channelAuthBadgeText(group.channel);
-                    const showBadge =
-                      !isOfficial &&
-                      Boolean(pill) &&
-                      !label.toLowerCase().includes(pill.toLowerCase());
+                <span className="min-w-0 truncate">
+                  {t("agent.modelPicker.staleBanner", { model: health.staleIdentity.model_id })}
+                </span>
+              </div>
+            )}
 
-                    return (
-                      <div
-                        key={group.channel.id}
-                        data-testid={`model-picker-group-${group.channel.id}`}
+            {groups.length > 0 && activeGroup ? (
+              showChannelsInPlace ? (
+                /* Narrow split-pane fallback: render Channel Switcher in-place */
+                <div
+                  data-testid="model-picker-channels-pane"
+                  className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                >
+                  <div className="flex h-10 shrink-0 items-center border-b border-sp-divider px-2">
+                    <button
+                      type="button"
+                      data-testid="model-picker-back-to-models-btn"
+                      onClick={() => {
+                        pendingFocusChannelSwitcherRef.current = true;
+                        setChannelsPaneOpen(false);
+                      }}
+                      className="flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("agent.modelPicker.backToModels")}</span>
+                    </button>
+                  </div>
+                  {renderChannelListAndFooter()}
+                </div>
+              ) : (
+                <>
+                  <div
+                    data-testid="model-picker-models-pane"
+                    style={{
+                      width: cardWidth ? `${cardWidth}px` : undefined,
+                    }}
+                    className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                  >
+                    {/* Top Row (h-10): clickable channel switcher header + optional official sync */}
+                    <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sp-divider px-2">
+                      <button
+                        ref={channelSwitcherRef}
+                        type="button"
+                        data-testid="model-picker-active-channel-header"
+                        aria-expanded={channelsPaneOpen}
+                        aria-label={
+                          channelsPaneOpen
+                            ? t("agent.modelPicker.collapseChannels")
+                            : t("agent.modelPicker.switchChannel")
+                        }
+                        title={
+                          channelsPaneOpen
+                            ? t("agent.modelPicker.collapseChannels")
+                            : t("agent.modelPicker.switchChannel")
+                        }
+                        onClick={() => setChannelsPaneOpen((prev) => !prev)}
                         className={cn(
-                          groupIndex > 0 && "mt-1 border-t border-sp-divider/60"
+                          "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-left transition-colors duration-fast ease-sp hover:bg-sp-hover outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                          channelsPaneOpen && "bg-sp-hover/70"
                         )}
                       >
-                        <div
-                          className={cn(
-                            "flex items-center justify-between gap-2 px-2.5 pb-1",
-                            groupIndex === 0 ? "pt-1" : "pt-2"
-                          )}
+                        <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
+                        <span
+                          className="min-w-0 truncate text-xs font-medium text-sp-text"
+                          title={activeLabel}
                         >
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <Box className="h-3 w-3 shrink-0 text-sp-text-muted stroke-[1.6]" />
-                            <span
-                              className="min-w-0 truncate text-xs font-medium text-sp-text-muted"
-                              title={label}
-                            >
-                              {label}
-                            </span>
-                            {showBadge && (
-                              <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
-                                {pill}
-                              </span>
-                            )}
-                          </div>
-                          {isOfficial && (
-                            <button
-                              type="button"
-                              data-testid="model-picker-sync-official-btn"
-                              aria-label={t("agent.modelPicker.syncOfficialTitle")}
-                              title={t("agent.modelPicker.syncOfficialTitle")}
-                              disabled={syncingOfficial}
-                              onClick={() => void handleSyncOfficialModels()}
-                              className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border border-sp-line/60 bg-sp-surface-muted/80 px-1.5 text-xs font-medium text-sp-text-secondary transition-colors duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text disabled:cursor-not-allowed disabled:opacity-60 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
-                            >
-                              <RefreshCw
-                                className={cn(
-                                  "h-3 w-3 shrink-0 stroke-[1.6]",
-                                  syncingOfficial && "animate-spin"
-                                )}
-                              />
-                              <span>
-                                {syncingOfficial
-                                  ? t("agent.modelPicker.syncing")
-                                  : t("agent.modelPicker.sync")}
-                              </span>
-                            </button>
+                          {activeLabel}
+                        </span>
+                        {showActiveBadge && (
+                          <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
+                            {activePill}
+                          </span>
+                        )}
+                        <ChevronLeft
+                          className={cn(
+                            "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-transform duration-fast ease-sp",
+                            channelsPaneOpen && "rotate-180 text-sp-text"
                           )}
-                        </div>
-                        <div className="space-y-0.5">
-                          {group.models.map((model) => {
-                            const modelActive =
-                              displaySelection?.channel_id === group.channel.id &&
-                              displaySelection?.model_id === model.id;
-                            const preservedLevel =
-                              modelActive &&
-                              selection?.reasoning_level &&
-                              model.reasoning_levels?.some((l) => l.level === selection.reasoning_level)
-                                ? selection.reasoning_level
-                                : null;
-                            const modelSelection = buildModelSelection(
-                              enabledChannels,
-                              group.channel.id,
-                              model.id,
-                              preservedLevel
-                            );
-                            const activateModel = () => {
-                              choose(modelSelection, true);
-                            };
-                            return (
-                              <div
-                                key={`${group.channel.id}::${model.id}`}
-                                role="menuitemradio"
-                                aria-checked={modelActive}
-                                data-testid={`model-picker-model-${model.id}`}
-                                data-channel-id={group.channel.id}
-                                tabIndex={0}
-                                onClick={activateModel}
-                                onKeyDown={(event) => {
-                                  if (event.key === "Enter" || event.key === " ") {
-                                    event.preventDefault();
-                                    activateModel();
-                                  }
-                                }}
-                                className={cn(
-                                  "flex h-8 cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
-                                  modelActive && "bg-sp-selected font-medium"
-                                )}
-                              >
-                                <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                  <span className="min-w-0 truncate" title={model.id}>
-                                    {model.id}
-                                  </span>
-                                  {isOfficial && model.is_free === true && (
-                                    <span
-                                      data-testid={`model-picker-free-badge-${model.id}`}
-                                      className="eo-settings-badge eo-settings-badge-free shrink-0"
-                                    >
-                                      Free
-                                    </span>
-                                  )}
+                        />
+                      </button>
+
+                      {activeIsOfficial && (
+                        <button
+                          type="button"
+                          data-testid="model-picker-sync-official-btn"
+                          aria-label={t("agent.modelPicker.syncOfficialTitle")}
+                          title={t("agent.modelPicker.syncOfficialTitle")}
+                          disabled={syncingOfficial}
+                          onClick={() => void handleSyncOfficialModels()}
+                          className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border border-sp-line/60 bg-sp-surface-muted/80 px-1.5 text-xs font-medium text-sp-text-secondary transition-colors duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text disabled:cursor-not-allowed disabled:opacity-60 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "h-3 w-3 shrink-0 stroke-[1.6]",
+                              syncingOfficial && "animate-spin"
+                            )}
+                          />
+                          <span>
+                            {syncingOfficial
+                              ? t("agent.modelPicker.syncing")
+                              : t("agent.modelPicker.sync")}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Search Row (h-9) filtering models inside activeGroup */}
+                    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-sp-divider px-3">
+                      <Search className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder={t("agent.modelPicker.searchPlaceholder")}
+                        aria-label={t("agent.modelPicker.searchAria")}
+                        data-testid="model-picker-search-input"
+                        className="min-w-0 flex-1 bg-transparent text-xs text-sp-text placeholder:text-sp-text-muted outline-none"
+                      />
+                      {modelSearch && (
+                        <button
+                          type="button"
+                          aria-label={t("agent.modelPicker.clearSearchAria")}
+                          onClick={() => setModelSearch("")}
+                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:text-sp-text cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Content-fitting scrollable models list (caps at 216px, zero blank void) */}
+                    <div
+                      data-testid="model-picker-models-list"
+                      className="eo-visible-scrollbar max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-0.5"
+                    >
+                      {filteredModels.length === 0 ? (
+                        <EmptyState
+                          kind="no-results"
+                          size="menu"
+                          title={
+                            modelSearch.trim()
+                              ? t("agent.modelPicker.noMatchQuery", { query: modelSearch.trim() })
+                              : t("agent.modelPicker.noMatch")
+                          }
+                          className="py-4"
+                        />
+                      ) : (
+                        filteredModels.map((model) => {
+                          const modelActive =
+                            displaySelection?.channel_id === activeGroup.channel.id &&
+                            displaySelection?.model_id === model.id;
+                          const preservedLevel =
+                            modelActive &&
+                            selection?.reasoning_level &&
+                            model.reasoning_levels?.some((l) => l.level === selection.reasoning_level)
+                              ? selection.reasoning_level
+                              : null;
+                          const modelSelection = buildModelSelection(
+                            enabledChannels,
+                            activeGroup.channel.id,
+                            model.id,
+                            preservedLevel
+                          );
+                          const activateModel = () => {
+                            choose(modelSelection, true);
+                          };
+                          return (
+                            <div
+                              key={`${activeGroup.channel.id}::${model.id}`}
+                              role="menuitemradio"
+                              aria-checked={modelActive}
+                              data-testid={`model-picker-model-${model.id}`}
+                              data-channel-id={activeGroup.channel.id}
+                              tabIndex={0}
+                              onClick={activateModel}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" || event.key === " ") {
+                                  event.preventDefault();
+                                  activateModel();
+                                }
+                              }}
+                              className={cn(
+                                "flex h-8 cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                                modelActive && "bg-sp-selected font-medium"
+                              )}
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className="min-w-0 truncate" title={model.id}>
+                                  {model.id}
                                 </span>
-                                {modelActive && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                                {activeIsOfficial && model.is_free === true && (
+                                  <span
+                                    data-testid={`model-picker-free-badge-${model.id}`}
+                                    className="eo-settings-badge eo-settings-badge-free shrink-0"
+                                  >
+                                    Free
+                                  </span>
                                 )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+                              </span>
+                              {modelActive && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
 
-              {officialSyncStatus && (
-                <p
-                  data-testid="model-picker-sync-status"
-                  role={officialSyncStatus.kind === "err" ? "alert" : "status"}
-                  className={cn(
-                    "shrink-0 border-t border-sp-divider bg-sp-surface-muted/70 px-2.5 py-1.5 text-xs leading-tight",
-                    officialSyncStatus.kind === "err"
-                      ? "text-sp-text"
-                      : "text-sp-text-secondary"
+                    {officialSyncStatus && (
+                      <p
+                        data-testid="model-picker-sync-status"
+                        role={officialSyncStatus.kind === "err" ? "alert" : "status"}
+                        className={cn(
+                          "shrink-0 border-t border-sp-divider bg-sp-surface-muted/70 px-2.5 py-1.5 text-xs leading-tight",
+                          officialSyncStatus.kind === "err"
+                            ? "text-sp-text"
+                            : "text-sp-text-secondary"
+                        )}
+                      >
+                        {officialSyncStatus.text}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Bottom Footer: Reasoning Intensity Slider (driven strictly by selected model) */}
+                  {sliderTargetModel && sliderTargetGroup && (
+                    <ReasoningIntensitySlider
+                      modelDisplayName={sliderTargetModel.id}
+                      levels={sliderTargetModel.reasoning_levels ?? []}
+                      activeLevel={activeSliderLevel}
+                      onSelectLevel={(level) =>
+                        handleSelectReasoningLevel(sliderTargetGroup.channel.id, sliderTargetModel, level)
+                      }
+                      onCycle={handleCycleReasoningLevel}
+                    />
                   )}
-                >
-                  {officialSyncStatus.text}
-                </p>
-              )}
-            </div>
-          ) : (
-            <div className="flex shrink-0 items-center justify-center p-4">
-              <EmptyState
-                kind="no-results"
-                size="menu"
-                title={t("agent.modelPicker.noChannel")}
-                className="py-4"
-              />
-            </div>
-          )}
-
-          {/* Bottom Footer: Reasoning Intensity Slider + Manage Models */}
-          {sliderTargetModel && sliderTargetGroup && (
-            <ReasoningIntensitySlider
-              modelDisplayName={sliderTargetModel.id}
-              levels={sliderTargetModel.reasoning_levels ?? []}
-              activeLevel={activeSliderLevel}
-              onSelectLevel={(level) =>
-                handleSelectReasoningLevel(sliderTargetGroup.channel.id, sliderTargetModel, level)
-              }
-              onCycle={handleCycleReasoningLevel}
-            />
-          )}
-          <div className="flex h-9 shrink-0 items-center border-t border-sp-divider px-1.5">
-            <button
-              type="button"
-              data-testid="model-picker-manage-btn"
-              onClick={() => {
-                close();
-                onGoSettings?.();
-              }}
-              className="flex h-7 w-full cursor-pointer items-center rounded-[7px] px-2.5 text-left text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp"
-            >
-              {t("agent.modelPicker.manageModels")}
-            </button>
+                </>
+              )
+            ) : (
+              <div className="flex shrink-0 items-center justify-center p-4">
+                <EmptyState
+                  kind="no-results"
+                  size="menu"
+                  title={t("agent.modelPicker.noChannel")}
+                  primaryAction={
+                    onGoSettings
+                      ? {
+                          label: t("agent.modelPicker.manageModels"),
+                          onClick: () => {
+                            close();
+                            onGoSettings();
+                          },
+                        }
+                      : undefined
+                  }
+                  className="py-4"
+                />
+              </div>
+            )}
           </div>
-        </div>
+        </>
       )}
     </div>
   ) : null;
