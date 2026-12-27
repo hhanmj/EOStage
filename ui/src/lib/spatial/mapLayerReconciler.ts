@@ -38,6 +38,16 @@ export interface MapReconcilerTarget {
   setLayoutProperty(layerId: string, name: string, value: unknown): void;
 }
 
+export interface MultiplyCompositeResult {
+  url?: string;
+  image?: unknown;
+}
+
+export type MultiplyImageCompositor = (params: {
+  foregroundUrl: string;
+  hillshadeUrl: string;
+}) => Promise<MultiplyCompositeResult | null>;
+
 interface OwnedLayerEntry {
   recordId: string;
   renderKind: MapLayerRenderKind;
@@ -46,6 +56,44 @@ interface OwnedLayerEntry {
   anchorId: MapLayerAnchorId;
   sourceSignature: string;
   geojsonDataRef?: Record<string, unknown>;
+  blendKey?: string;
+}
+
+/**
+ * Pixel-level Multiply compositing for foreground RGBA over hillshade RGBA:
+ * `out_rgb = Math.round((fg_rgb * hillshade_gray) / 255)`, preserving foreground alpha.
+ */
+export function multiplyPixelBuffers(
+  fgRgba: Uint8ClampedArray,
+  hillshadeRgba: Uint8ClampedArray,
+): Uint8ClampedArray {
+  const len = Math.min(fgRgba.length, hillshadeRgba.length);
+  const out = new Uint8ClampedArray(len);
+  for (let i = 0; i + 3 < len; i += 4) {
+    const hr = hillshadeRgba[i]!;
+    const hg = hillshadeRgba[i + 1]!;
+    const hb = hillshadeRgba[i + 2]!;
+    const gray = hr === hg && hg === hb ? hr : Math.round(0.299 * hr + 0.587 * hg + 0.114 * hb);
+    out[i] = Math.round((fgRgba[i]! * gray) / 255);
+    out[i + 1] = Math.round((fgRgba[i + 1]! * gray) / 255);
+    out[i + 2] = Math.round((fgRgba[i + 2]! * gray) / 255);
+    out[i + 3] = fgRgba[i + 3]!;
+  }
+  return out;
+}
+
+function loadBrowserImage(url: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === "undefined") {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
+    img.src = url;
+  });
 }
 
 const SOURCE_PREFIX = "eostage-reg-src-";
@@ -249,6 +297,7 @@ export class MapLayerReconciler {
   private owned = new Map<string, OwnedLayerEntry>();
   private deckBridge: DeckOverlayBridge;
   private imageLoader: ((url: string) => Promise<unknown>) | null;
+  private multiplyCompositor: MultiplyImageCompositor | null;
   private styleEpoch = 0;
   private nextImageToken = 0;
   private imageLoadTokens = new Map<string, number>();
@@ -256,9 +305,11 @@ export class MapLayerReconciler {
   constructor(options?: {
     deckSink?: DeckOverlaySink | null;
     loadImage?: ((url: string) => Promise<unknown>) | null;
+    compositeMultiplyImage?: MultiplyImageCompositor | null;
   }) {
     this.deckBridge = new DeckOverlayBridge(options?.deckSink ?? null);
     this.imageLoader = options?.loadImage ?? null;
+    this.multiplyCompositor = options?.compositeMultiplyImage ?? null;
   }
 
   setDeckSink(sink: DeckOverlaySink | null): void {
@@ -267,6 +318,10 @@ export class MapLayerReconciler {
 
   setImageLoader(loader: ((url: string) => Promise<unknown>) | null): void {
     this.imageLoader = loader;
+  }
+
+  setMultiplyCompositor(compositor: MultiplyImageCompositor | null): void {
+    this.multiplyCompositor = compositor;
   }
 
   getOwnedSourceIds(): string[] {
@@ -331,6 +386,20 @@ export class MapLayerReconciler {
 
     const desiredIds = new Set(mapLibreRecords.map((r) => r.id));
 
+    // Find the topmost visible MDOW hillshade layer for pixel-level Multiply compositing.
+    let activeHillshadeUrl: string | null = null;
+    for (let i = mapLibreRecords.length - 1; i >= 0; i -= 1) {
+      const rec = mapLibreRecords[i]!;
+      if (
+        rec.renderSpec.renderKind === "hillshade_mdow" &&
+        rec.visible &&
+        Boolean(rec.renderSpec.imageUrl)
+      ) {
+        activeHillshadeUrl = rec.renderSpec.imageUrl;
+        break;
+      }
+    }
+
     // 1. Remove stale entries no longer in desired set
     for (const [recordId, entry] of Array.from(this.owned.entries())) {
       if (!desiredIds.has(recordId)) {
@@ -357,13 +426,13 @@ export class MapLayerReconciler {
         existing.sourceSignature === nextSig &&
         existing.anchorId === nextAnchor
       ) {
-        this.updateExistingEntry(map, existing, record);
+        this.updateExistingEntry(map, existing, record, activeHillshadeUrl);
       } else {
         if (existing) {
           this.teardownEntry(map, existing);
           this.owned.delete(record.id);
         }
-        const mounted = this.mountEntry(map, record, nextAnchor, nextSig);
+        const mounted = this.mountEntry(map, record, nextAnchor, nextSig, activeHillshadeUrl);
         if (mounted) {
           this.owned.set(record.id, mounted);
         }
@@ -399,6 +468,7 @@ export class MapLayerReconciler {
     record: MapLayerRecord,
     anchorId: MapLayerAnchorId,
     sourceSignature: string,
+    activeHillshadeUrl: string | null,
   ): OwnedLayerEntry | null {
     const sourceId = makeReconcilerSourceId(record.id);
     const baseLayerId = makeReconcilerBaseLayerId(record.id);
@@ -454,8 +524,13 @@ export class MapLayerReconciler {
       const imageUrl = record.renderSpec.imageUrl;
       const coordinates =
         record.renderSpec.coordinates ?? bboxToImageCoordinates(record.renderSpec.bounds);
+      const shouldMultiply =
+        record.renderSpec.renderKind === "raster_image" &&
+        record.style.blendMode === "multiply" &&
+        activeHillshadeUrl !== null;
+      const blendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
       if (!map.getSource(sourceId)) {
-        if (this.imageLoader) {
+        if (this.imageLoader && !shouldMultiply) {
           map.addSource(sourceId, {
             type: "image",
             coordinates,
@@ -500,14 +575,19 @@ export class MapLayerReconciler {
           beforeId,
         );
       }
-      return {
+      const entry: OwnedLayerEntry = {
         recordId: record.id,
         renderKind: record.renderKind,
         sourceId,
         layerIds: [baseLayerId],
         anchorId,
         sourceSignature,
+        blendKey,
       };
+      if (shouldMultiply && activeHillshadeUrl) {
+        this.applyMultiplyComposite(map, entry, record, coordinates, activeHillshadeUrl);
+      }
+      return entry;
     }
 
     if (record.renderSpec.renderKind === "vector_geojson") {
@@ -596,6 +676,7 @@ export class MapLayerReconciler {
     map: MapReconcilerTarget,
     entry: OwnedLayerEntry,
     record: MapLayerRecord,
+    activeHillshadeUrl: string | null,
   ): void {
     const visibility = record.visible ? "visible" : "none";
     const opacity = Math.max(0, Math.min(1, record.opacity));
@@ -608,6 +689,21 @@ export class MapLayerReconciler {
       const layerId = entry.layerIds[0];
       map.setLayoutProperty(layerId, "visibility", visibility);
       map.setPaintProperty(layerId, "raster-opacity", opacity);
+      if (record.renderSpec.renderKind === "raster_image") {
+        const shouldMultiply =
+          record.style.blendMode === "multiply" && activeHillshadeUrl !== null;
+        const nextBlendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
+        if ((entry.blendKey ?? "normal") !== nextBlendKey) {
+          entry.blendKey = nextBlendKey;
+          const coordinates =
+            record.renderSpec.coordinates ?? bboxToImageCoordinates(record.renderSpec.bounds);
+          if (shouldMultiply && activeHillshadeUrl) {
+            this.applyMultiplyComposite(map, entry, record, coordinates, activeHillshadeUrl);
+          } else {
+            this.restoreOriginalRasterImage(map, entry, record, coordinates);
+          }
+        }
+      }
       return;
     }
 
@@ -636,6 +732,189 @@ export class MapLayerReconciler {
       map.setPaintProperty(pointId, "circle-stroke-color", strokeColor);
       map.setPaintProperty(pointId, "circle-opacity", opacity);
       map.setPaintProperty(pointId, "circle-stroke-opacity", opacity);
+    }
+  }
+
+  private applyImageSourceUpdate(
+    map: MapReconcilerTarget,
+    entry: OwnedLayerEntry,
+    record: MapLayerRecord,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+    update: MultiplyCompositeResult,
+  ): void {
+    const liveSource = map.getSource(entry.sourceId) as
+      | { updateImage?: (opts: { url?: string; image?: unknown; coordinates?: unknown }) => void }
+      | undefined;
+    if (liveSource?.updateImage) {
+      liveSource.updateImage({
+        ...(update.url !== undefined ? { url: update.url } : {}),
+        ...(update.image !== undefined ? { image: update.image } : {}),
+        coordinates,
+      });
+      return;
+    }
+    if (update.url === undefined) return;
+    const baseLayerId = entry.layerIds[0];
+    const visibility = record.visible ? "visible" : "none";
+    const opacity = Math.max(0, Math.min(1, record.opacity));
+    const beforeId = map.getLayer(entry.anchorId) ? entry.anchorId : undefined;
+    try {
+      if (baseLayerId && map.getLayer(baseLayerId)) {
+        map.removeLayer(baseLayerId);
+      }
+      if (map.getSource(entry.sourceId)) {
+        map.removeSource(entry.sourceId);
+      }
+      map.addSource(entry.sourceId, {
+        type: "image",
+        url: update.url,
+        coordinates,
+      });
+      if (baseLayerId) {
+        map.addLayer(
+          {
+            id: baseLayerId,
+            type: "raster",
+            source: entry.sourceId,
+            layout: { visibility },
+            paint: {
+              "raster-opacity": opacity,
+              "raster-fade-duration": 0,
+            },
+          },
+          beforeId,
+        );
+      }
+    } catch {
+      // Ignore style teardown race errors.
+    }
+  }
+
+  private restoreOriginalRasterImage(
+    map: MapReconcilerTarget,
+    entry: OwnedLayerEntry,
+    record: MapLayerRecord,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+  ): void {
+    if (record.renderSpec.renderKind !== "raster_image") return;
+    const imageUrl = record.renderSpec.imageUrl;
+    const epoch = this.styleEpoch;
+    this.nextImageToken += 1;
+    const token = this.nextImageToken;
+    this.imageLoadTokens.set(record.id, token);
+    if (this.imageLoader) {
+      void this.imageLoader(imageUrl)
+        .then((loaded) => {
+          if (
+            epoch !== this.styleEpoch ||
+            this.imageLoadTokens.get(record.id) !== token ||
+            !this.owned.has(record.id)
+          ) {
+            return;
+          }
+          this.applyImageSourceUpdate(map, entry, record, coordinates, { image: loaded });
+        })
+        .catch(() => {
+          // Ignore failed restore decode.
+        });
+      return;
+    }
+    this.applyImageSourceUpdate(map, entry, record, coordinates, { url: imageUrl });
+  }
+
+  private applyMultiplyComposite(
+    map: MapReconcilerTarget,
+    entry: OwnedLayerEntry,
+    record: MapLayerRecord,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+    hillshadeUrl: string,
+  ): void {
+    if (record.renderSpec.renderKind !== "raster_image") return;
+    const foregroundUrl = record.renderSpec.imageUrl;
+    const epoch = this.styleEpoch;
+    this.nextImageToken += 1;
+    const token = this.nextImageToken;
+    this.imageLoadTokens.set(record.id, token);
+    const compositor =
+      this.multiplyCompositor ?? ((params) => this.defaultCompositeMultiplyImage(params));
+    void compositor({ foregroundUrl, hillshadeUrl })
+      .then((result) => {
+        if (
+          !result ||
+          epoch !== this.styleEpoch ||
+          this.imageLoadTokens.get(record.id) !== token ||
+          !this.owned.has(record.id)
+        ) {
+          return;
+        }
+        this.applyImageSourceUpdate(map, entry, record, coordinates, result);
+      })
+      .catch(() => {
+        // Safe fallback: leave original image source intact.
+      });
+  }
+
+  private async defaultCompositeMultiplyImage(params: {
+    foregroundUrl: string;
+    hillshadeUrl: string;
+  }): Promise<MultiplyCompositeResult | null> {
+    try {
+      const load = this.imageLoader ?? loadBrowserImage;
+      const [fgImg, hsImg] = await Promise.all([
+        load(params.foregroundUrl),
+        load(params.hillshadeUrl),
+      ]);
+      if (!fgImg || !hsImg) return null;
+      const fg = fgImg as { naturalWidth?: number; naturalHeight?: number; width?: number; height?: number };
+      const width = fg.naturalWidth || fg.width || 0;
+      const height = fg.naturalHeight || fg.height || 0;
+      if (width <= 0 || height <= 0) return null;
+
+      let canvas: any = null;
+      let isHtmlCanvas = false;
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        isHtmlCanvas = true;
+      } else if (typeof OffscreenCanvas !== "undefined") {
+        canvas = new OffscreenCanvas(width, height);
+      } else {
+        return null;
+      }
+
+      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      if (!ctx || typeof ctx.getImageData !== "function" || typeof ctx.putImageData !== "function") {
+        return null;
+      }
+
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(fgImg, 0, 0, width, height);
+      const fgData = ctx.getImageData(0, 0, width, height);
+
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(hsImg, 0, 0, width, height);
+      const hsData = ctx.getImageData(0, 0, width, height);
+
+      const blended = multiplyPixelBuffers(fgData.data, hsData.data);
+      const outImageData =
+        typeof ctx.createImageData === "function"
+          ? ctx.createImageData(width, height)
+          : { data: blended, width, height };
+      if (outImageData.data && outImageData.data !== blended) {
+        outImageData.data.set(blended);
+      }
+      ctx.putImageData(outImageData, 0, 0);
+
+      if (isHtmlCanvas && typeof canvas.toDataURL === "function") {
+        return { url: canvas.toDataURL("image/png") };
+      }
+      if (typeof canvas.transferToImageBitmap === "function") {
+        return { image: canvas.transferToImageBitmap() };
+      }
+      return { image: canvas };
+    } catch {
+      return null;
     }
   }
 

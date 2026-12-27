@@ -7,6 +7,7 @@ import {
   copyWorkspaceCloudLayersToManual,
   getMapLayerStoreSnapshot,
   getWorkspaceCloudSnapshot,
+  migrateWorkspaceCloudLayers,
   moveLayerByDelta,
   pushWorkspaceCloudLayer,
   registerExternalMapLayer,
@@ -1286,4 +1287,55 @@ test("R2 P1-2: insar_deck sourceKind & subtitle survive cloud facade, and standa
   if (updatedRecord.renderSpec.renderKind === "raster_image") {
     assert.deepEqual(updatedRecord.renderSpec.bounds, [116.8, 31.5, 117.6, 32.1]);
   }
+});
+
+test("Codex P2: partial swipe update after migrateWorkspaceCloudLayers preserves migrated slots from MapLayerRegistry", () => {
+  const mkLayer = (id: string, operation: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation,
+    bbox: [116.0, 31.0, 117.0, 32.0] as [number, number, number, number],
+    visible: true,
+    opacity: 0.9,
+    pinned: true,
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+
+  setWorkspaceCloudSwipePair(
+    mkLayer("draft-before", "before"),
+    mkLayer("draft-after", "after"),
+    [116.0, 31.0, 117.0, 32.0],
+    "agent:draft",
+    false,
+  );
+  assert.equal(getWorkspaceCloudSnapshot("agent:draft").swipe.enabled, true);
+
+  const targetWs = "agent:session-migrated";
+  migrateWorkspaceCloudLayers("agent:draft", targetWs);
+
+  // Target workspace legacy store swipe is initially empty before divider drag,
+  // while MapLayerRegistry already holds the migrated active swipe pair.
+  assert.equal(getWorkspaceCloudSnapshot(targetWs).swipe.enabled, true);
+  assert.equal(getWorkspaceCloudSnapshot(targetWs).swipe.leftLayerId, "draft-before");
+  assert.equal(getWorkspaceCloudSnapshot(targetWs).swipe.rightLayerId, "draft-after");
+
+  // Dragging the divider calls setGeeSwipeState({ positionPct: 62 }, targetWs) -> setWorkspaceCloudSwipeState
+  setWorkspaceCloudSwipeState({ positionPct: 62 }, targetWs);
+
+  const afterDrag = getWorkspaceCloudSnapshot(targetWs).swipe;
+  assert.equal(afterDrag.enabled, true);
+  assert.equal(afterDrag.leftLayerId, "draft-before");
+  assert.equal(afterDrag.rightLayerId, "draft-after");
+  assert.equal(afterDrag.positionPct, 62);
+
+  const wsState = selectWorkspaceState(getMapLayerStoreSnapshot(), targetWs);
+  assert.equal(wsState.swipe.enabled, true);
+  assert.equal(wsState.swipe.leftLayerId, "gee:draft-before");
+  assert.equal(wsState.swipe.rightLayerId, "gee:draft-after");
+  assert.equal(wsState.swipe.positionPct, 62);
 });

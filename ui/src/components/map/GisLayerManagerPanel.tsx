@@ -1283,7 +1283,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     // MDOW hillshade basemap is actually mounted in this workspace.
     const hasMdowBasemap = registryBucket.order.some((id) => {
       const record = registryBucket.layersById[id];
-      return record?.renderSpec.renderKind === "hillshade_mdow";
+      return record?.renderSpec.renderKind === "hillshade_mdow" && record.visible;
     });
     return { modes, eligibleIds, hasMdowBasemap };
   }, [registryBucket, orderedLayers]);
@@ -1830,7 +1830,14 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   {t("panels.map.layerManagerBlendMultiply")}
                 </button>
                 {blendMode === "multiply" && (
-                  <span className="text-xs text-sp-text-muted">
+                  <span
+                    className="text-xs text-sp-text-muted"
+                    title={
+                      blendState.hasMdowBasemap
+                        ? undefined
+                        : t("panels.map.layerManagerBlendReadyHint")
+                    }
+                  >
                     {blendState.hasMdowBasemap
                       ? t("panels.map.layerManagerBlendActive")
                       : t("panels.map.layerManagerBlendReady")}

@@ -434,7 +434,20 @@ export function registerLayer(
     const nextOrder = existing
       ? placeOnTop
         ? [storedId, ...bucket.order.filter((id) => id !== storedId && id !== rawId)]
-        : bucket.order.filter((id) => id !== rawId)
+        : (() => {
+            const seen = new Set<string>();
+            const out: string[] = [];
+            for (const id of bucket.order) {
+              const mapped = id === rawId ? storedId : id;
+              if (seen.has(mapped)) continue;
+              seen.add(mapped);
+              out.push(mapped);
+            }
+            if (!seen.has(storedId)) {
+              out.unshift(storedId);
+            }
+            return out;
+          })()
       : [storedId, ...bucket.order.filter((id) => id !== rawId)];
     const mergedLayersById = recomputeZIndices(nextOrder, nextLayersById);
     stored = mergedLayersById[storedId];

@@ -18,6 +18,7 @@ import {
   selectWorkspaceBucket,
   setOpacity,
   setPinned,
+  setProbeLayer,
   setSwipeState,
   setBlendMode,
   setVisibility,
@@ -978,5 +979,50 @@ describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
     assert.equal(bucket.swipe.rightLayerId, "b");
     assert.equal(bucket.layersById["gee:a"], undefined);
     assert.equal(bucket.layersById["a"]?.title, "a-migrated");
+  });
+
+  it("re-registering an existing bare-ID layer with placeOnTop: false preserves layer, order, and swipe/probe refs", () => {
+    const mk = (id: string, title = id) => ({
+      id,
+      title,
+      sourceKind: "gee_cloud" as const,
+      renderKind: "raster_tiles" as const,
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      unit: "",
+      bbox: [116.8, 31.5, 117.6, 32.1] as [number, number, number, number],
+      renderSpec: {
+        renderKind: "raster_tiles" as const,
+        tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+      },
+    });
+    registerLayer("manual", mk("a"));
+    registerLayer("manual", mk("b"));
+    registerLayer("manual", mk("c"));
+    // Top-down order is ["c", "b", "a"]
+    setSwipeState("manual", {
+      enabled: true,
+      leftLayerId: "b",
+      rightLayerId: "c",
+      positionPct: 48,
+    });
+    setProbeLayer("manual", "b");
+
+    // Re-register bare-ID layer "b" with placeOnTop: false
+    registerLayer("manual", mk("b", "b-updated"), { placeOnTop: false });
+
+    const snap = getMapLayerRegistrySnapshot();
+    const bucket = selectWorkspaceBucket(snap, "manual");
+    assert.deepEqual(
+      selectRegistryOrderedLayers(snap, "manual").map((r) => r.id),
+      ["c", "b", "a"],
+      "existing bare-ID layer must keep its exact order position",
+    );
+    assert.equal(bucket.layersById["b"]?.title, "b-updated");
+    assert.equal(bucket.swipe.enabled, true);
+    assert.equal(bucket.swipe.leftLayerId, "b");
+    assert.equal(bucket.swipe.rightLayerId, "c");
+    assert.equal(bucket.swipe.positionPct, 48);
+    assert.equal(bucket.probeLayerId, "b");
   });
 });

@@ -377,6 +377,29 @@ function mirrorSwipeToRegistry(workspaceId: MapWorkspaceId, swipe: MapSwipeState
   });
 }
 
+/**
+ * Derives the latest swipe baseline from MapLayerRegistry when the registry
+ * holds an active or partially assigned cloud swipe state (e.g. immediately
+ * after `migrateWorkspaceCloudLayers`), falling back to `currentSwipe` for
+ * non-cloud swipe pairs.
+ */
+function resolveSwipeMergeBaseline(
+  workspaceId: MapWorkspaceId,
+  currentSwipe: MapSwipeState,
+): MapSwipeState {
+  const regSwipe = selectRegistryBucket(getMapLayerRegistrySnapshot(), workspaceId).swipe;
+  const hasRegistrySwipe = Boolean(
+    regSwipe.enabled || regSwipe.leftLayerId || regSwipe.rightLayerId,
+  );
+  if (!hasRegistrySwipe) return currentSwipe;
+  return {
+    enabled: regSwipe.enabled,
+    leftLayerId: mapLayerIdFromCloudId(regSwipe.leftLayerId),
+    rightLayerId: mapLayerIdFromCloudId(regSwipe.rightLayerId),
+    positionPct: regSwipe.positionPct,
+  };
+}
+
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
@@ -1122,21 +1145,26 @@ export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: numbe
   const clamped = clamp(positionPct, 2, 98);
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
-    if (current.swipe.positionPct === clamped) return;
-    const nextSwipe = { ...current.swipe, positionPct: clamped };
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    if (baseSwipe.positionPct === clamped && sameMapSwipe(current.swipe, baseSwipe)) return;
+    const nextSwipe = { ...baseSwipe, positionPct: clamped };
     mirrorSwipeToRegistry(workspaceId, nextSwipe);
-    updateWorkspace(workspaceId, (cur) => ({ ...cur, swipe: nextSwipe }));
+    updateWorkspace(workspaceId, (cur) =>
+      sameMapSwipe(cur.swipe, nextSwipe) ? null : { ...cur, swipe: nextSwipe },
+    );
   });
 }
 
 export function clearSwipe(workspaceId: MapWorkspaceId): void {
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
     if (
-      !current.swipe.enabled &&
-      current.swipe.leftLayerId === null &&
-      current.swipe.rightLayerId === null &&
-      current.swipe.positionPct === 50
+      !baseSwipe.enabled &&
+      baseSwipe.leftLayerId === null &&
+      baseSwipe.rightLayerId === null &&
+      baseSwipe.positionPct === 50 &&
+      sameMapSwipe(current.swipe, baseSwipe)
     ) {
       return;
     }
@@ -1147,7 +1175,9 @@ export function clearSwipe(workspaceId: MapWorkspaceId): void {
       positionPct: 50,
     };
     mirrorSwipeToRegistry(workspaceId, nextSwipe);
-    updateWorkspace(workspaceId, (cur) => ({ ...cur, swipe: nextSwipe }));
+    updateWorkspace(workspaceId, (cur) =>
+      sameMapSwipe(cur.swipe, nextSwipe) ? null : { ...cur, swipe: nextSwipe },
+    );
   });
 }
 
@@ -1375,6 +1405,7 @@ export function setWorkspaceCloudSwipeState(
 ): void {
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
     const regSnap = getMapLayerRegistrySnapshot();
     const rasterCloudSlots = selectRegistryOrderedLayers(regSnap, workspaceId)
       .filter(
@@ -1384,20 +1415,20 @@ export function setWorkspaceCloudSwipeState(
       .filter((record) => record.renderKind === "raster_tiles" || record.renderKind === "raster_image")
       .map((record) => `gee:${record.id}`);
     const merged: MapSwipeState = {
-      ...current.swipe,
-      enabled: patch.enabled ?? current.swipe.enabled,
+      ...baseSwipe,
+      enabled: patch.enabled ?? baseSwipe.enabled,
       leftLayerId:
         patch.leftLayerId === undefined
-          ? current.swipe.leftLayerId
+          ? baseSwipe.leftLayerId
           : mapLayerIdFromCloudId(patch.leftLayerId),
       rightLayerId:
         patch.rightLayerId === undefined
-          ? current.swipe.rightLayerId
+          ? baseSwipe.rightLayerId
           : mapLayerIdFromCloudId(patch.rightLayerId),
       positionPct:
         typeof patch.positionPct === "number"
           ? clamp(patch.positionPct, 2, 98)
-          : current.swipe.positionPct,
+          : baseSwipe.positionPct,
     };
     // Auto-hydrate the L/R pair from raster cloud layers when enabling without
     // explicit slots (mirrors the previous cloud-side auto-fill behavior).
