@@ -388,6 +388,36 @@ def _detect_nisar_sar_group(h5: Any) -> tuple[str, str]:
     )
 
 
+def _parse_nisar_pair_dates_from_name(name: str) -> tuple[str, str] | None:
+    """Parse (ref_date, sec_date) from a 4-timestamp official or 2-date legacy NISAR GUNW filename."""
+    timestamps = re.findall(r"(?<!\d)((?:19|20)\d{6})T\d{6}(?!\d)", name)
+    if len(timestamps) >= 4:
+        ref_date, sec_date = timestamps[0], timestamps[2]
+        if (
+            _is_valid_yyyymmdd(ref_date)
+            and _is_valid_yyyymmdd(sec_date)
+            and ref_date != sec_date
+        ):
+            return ref_date, sec_date
+        return None
+    if len(timestamps) >= 2:
+        distinct_ts: list[str] = []
+        for d in timestamps:
+            if _is_valid_yyyymmdd(d) and (not distinct_ts or distinct_ts[-1] != d):
+                distinct_ts.append(d)
+        if len(distinct_ts) >= 2 and distinct_ts[0] != distinct_ts[1]:
+            return distinct_ts[0], distinct_ts[1]
+        return None
+    dates = re.findall(r"(?<!\d)((?:19|20)\d{6})(?!\d)", name)
+    distinct_dates: list[str] = []
+    for d in dates:
+        if _is_valid_yyyymmdd(d) and (not distinct_dates or distinct_dates[-1] != d):
+            distinct_dates.append(d)
+    if len(distinct_dates) >= 2 and distinct_dates[0] != distinct_dates[1]:
+        return distinct_dates[0], distinct_dates[1]
+    return None
+
+
 def _read_nisar_dates(h5: Any, sar_group: str, filename: str) -> tuple[str | None, str | None]:
     id_grp = h5.get(f"science/{sar_group}/identification")
     d1: str | None = None
@@ -410,10 +440,12 @@ def _read_nisar_dates(h5: Any, sar_group: str, filename: str) -> tuple[str | Non
                         d2 = f"{m.group(1)}{m.group(2)}{m.group(3)}"
                         break
     if d1 is None or d2 is None:
-        parsed = parse_pair_dates_from_name(filename)
+        parsed = _parse_nisar_pair_dates_from_name(filename)
         if parsed:
             d1 = d1 or parsed[0]
             d2 = d2 or parsed[1]
+    if d1 is not None and d2 is not None and d1 == d2:
+        return None, None
     return d1, d2
 
 
@@ -794,10 +826,14 @@ def _validate_nisar_stack_probes(
         )
 
     for p in probes:
-        if not _is_valid_yyyymmdd(p.get("date1")) or not _is_valid_yyyymmdd(p.get("date2")):
+        if (
+            not _is_valid_yyyymmdd(p.get("date1"))
+            or not _is_valid_yyyymmdd(p.get("date2"))
+            or p.get("date1") == p.get("date2")
+        ):
             raise WorkerError(
                 "NISAR_GUNW_INVALID_PAIR_DATES",
-                f"文件 `{p['filename']}` 缺少合法的参考/辅助采集日期 (YYYYMMDD)。",
+                f"文件 `{p['filename']}` 缺少合法的参考/辅助采集日期 (YYYYMMDD) 或参考/辅助日期相同。",
             )
 
     for p in probes:
@@ -1096,6 +1132,7 @@ def _reproject_array_to_grid(
     dst_w: int,
     dst_h: int,
     nearest: bool = False,
+    dst_epsg: int | None = None,
 ) -> Any:
     """Warps a Float32 array from `src_gt` onto `(dst_gt, dst_w, dst_h)` using GDAL MEM."""
     import numpy as np
@@ -1104,37 +1141,56 @@ def _reproject_array_to_grid(
     gdal.UseExceptions()
     data = np.asarray(src_arr, dtype=np.float32)
     sh, sw = data.shape
+    target_epsg = epsg if dst_epsg is None else dst_epsg
+    crs_matches = epsg == target_epsg
+    dst_dx = abs(float(dst_gt[1]))
+    dst_dy = abs(float(dst_gt[5]))
     if (
-        sw == dst_w
+        crs_matches
+        and sw == dst_w
         and sh == dst_h
-        and all(abs(src_gt[i] - dst_gt[i]) <= 1e-6 * max(1.0, abs(dst_gt[i])) for i in range(6))
+        and dst_dx > 0.0
+        and dst_dy > 0.0
+        and abs(float(src_gt[0]) - float(dst_gt[0])) <= 1e-3 * dst_dx
+        and abs(float(src_gt[3]) - float(dst_gt[3])) <= 1e-3 * dst_dy
+        and abs(float(src_gt[1]) - float(dst_gt[1])) <= 1e-6 * max(1.0, dst_dx)
+        and abs(float(src_gt[5]) - float(dst_gt[5])) <= 1e-6 * max(1.0, dst_dy)
+        and abs(float(src_gt[2])) <= 1e-9
+        and abs(float(dst_gt[2])) <= 1e-9
+        and abs(float(src_gt[4])) <= 1e-9
+        and abs(float(dst_gt[4])) <= 1e-9
     ):
         return data
 
     mem_drv = gdal.GetDriverByName("MEM")
     src_ds = mem_drv.Create("", sw, sh, 1, gdal.GDT_Float32)
     src_ds.SetGeoTransform(src_gt)
-    wkt = ""
+    src_wkt = ""
     if epsg is not None:
         srs = osr.SpatialReference()
         srs.ImportFromEPSG(int(epsg))
-        wkt = srs.ExportToWkt()
-        src_ds.SetProjection(wkt)
+        src_wkt = srs.ExportToWkt()
+        src_ds.SetProjection(src_wkt)
     sband = src_ds.GetRasterBand(1)
     sband.SetNoDataValue(float("nan"))
     sband.WriteArray(data)
 
     dst_ds = mem_drv.Create("", dst_w, dst_h, 1, gdal.GDT_Float32)
     dst_ds.SetGeoTransform(dst_gt)
-    if wkt:
-        dst_ds.SetProjection(wkt)
+    dst_wkt = src_wkt
+    if target_epsg is not None and target_epsg != epsg:
+        dst_srs = osr.SpatialReference()
+        dst_srs.ImportFromEPSG(int(target_epsg))
+        dst_wkt = dst_srs.ExportToWkt()
+    if dst_wkt:
+        dst_ds.SetProjection(dst_wkt)
     dband = dst_ds.GetRasterBand(1)
     dband.SetNoDataValue(float("nan"))
     dband.Fill(float("nan"))
 
     alg = gdal.GRA_NearestNeighbour if nearest else gdal.GRA_Bilinear
     try:
-        gdal.ReprojectImage(src_ds, dst_ds, wkt, wkt, alg)
+        gdal.ReprojectImage(src_ds, dst_ds, src_wkt, dst_wkt, alg)
         out = dst_ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
         return out
     finally:
@@ -1793,10 +1849,10 @@ def build_mintpy_inputs_from_nisar_adapted(
         pdir = adapted_dir / stem
         d1 = str(rec.get("date1") or "").strip()
         d2 = str(rec.get("date2") or "").strip()
-        if not _is_valid_yyyymmdd(d1) or not _is_valid_yyyymmdd(d2):
+        if not _is_valid_yyyymmdd(d1) or not _is_valid_yyyymmdd(d2) or d1 == d2:
             raise WorkerError(
                 "NISAR_GUNW_INVALID_PAIR_DATES",
-                f"干涉对 `{stem}` 缺少合法的 8 位采集日期 (date1={d1!r}, date2={d2!r})。",
+                f"干涉对 `{stem}` 缺少合法的 8 位采集日期或参考/辅助日期相同 (date1={d1!r}, date2={d2!r})。",
             )
         dates[i, 0] = d1.encode("ascii")
         dates[i, 1] = d2.encode("ascii")

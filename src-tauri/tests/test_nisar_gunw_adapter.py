@@ -641,6 +641,79 @@ class TestNisarGunwAdapter(unittest.TestCase):
             probe = WORKER._read_nisar_granule_probe(p1, "A")
             self.assertAlmostEqual(float(probe["center_line_utc"]), 5.0, places=3)
 
+    def test_four_timestamp_filename_fallback_and_same_epoch_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "four_ts"
+            in_dir.mkdir()
+            official = (
+                in_dir
+                / "NISAR_L2_PR_GUNW_037_163_D_073_2005_DHDH_A_20261206T120000_20261206T120035_20261218T120000_20261218T120035_D00344_N_F_J_001.h5"
+            )
+            _write_synthetic_nisar_gunw(
+                official,
+                date1=None,
+                date1_end=None,
+                date2=None,
+            )
+            probe = WORKER._read_nisar_granule_probe(official, "A")
+            self.assertEqual((probe["date1"], probe["date2"]), ("20261206", "20261218"))
+
+            same_epoch_name = (
+                in_dir
+                / "NISAR_L2_PR_GUNW_037_163_D_073_2005_DHDH_A_20261206T120000_20261206T120035_20261206T120000_20261206T120035_D00344_N_F_J_001.h5"
+            )
+            _write_synthetic_nisar_gunw(
+                same_epoch_name,
+                date1=None,
+                date1_end=None,
+                date2=None,
+            )
+            self.assertIsNone(WORKER._parse_nisar_pair_dates_from_name(same_epoch_name.name))
+            bad_probe = WORKER._read_nisar_granule_probe(same_epoch_name, "A")
+            self.assertEqual((bad_probe["date1"], bad_probe["date2"]), (None, None))
+            with self.assertRaises(WORKER.WorkerError) as ctx:
+                WORKER._validate_nisar_stack_probes([bad_probe], "A", None, True)
+            self.assertEqual(ctx.exception.code, "NISAR_GUNW_INVALID_PAIR_DATES")
+
+            same_epoch_meta = in_dir / "NISAR_L2_PR_GUNW_037_163_D_073_20261206_20261218_001.h5"
+            _write_synthetic_nisar_gunw(
+                same_epoch_meta,
+                date1="2026-12-06T12:00:00Z",
+                date1_end="2026-12-06T12:00:35Z",
+                date2="2026-12-06T12:00:35Z",
+            )
+            meta_bad_probe = WORKER._read_nisar_granule_probe(same_epoch_meta, "A")
+            self.assertEqual((meta_bad_probe["date1"], meta_bad_probe["date2"]), (None, None))
+
+    def test_reproject_array_to_grid_pixel_scale_origin_tolerance(self) -> None:
+        # North-south linear ramp: row r has value float(r).
+        src = np.repeat(np.arange(8, dtype=np.float32)[:, None], 8, axis=1)
+        dst_gt = [500_000.0, 80.0, 0.0, 3_300_000.0, 0.0, -80.0]
+
+        # 3.0 m UTM northing shift at y0 = 3_300_000.0 exceeds 1e-3 * 80.0 = 0.08 m:
+        # must NOT take the identity shortcut and must bilinearly resample.
+        shifted_gt = [500_000.0, 80.0, 0.0, 3_300_003.0, 0.0, -80.0]
+        out_shifted = WORKER._reproject_array_to_grid(
+            src, shifted_gt, 32649, dst_gt, 8, 8, nearest=False
+        )
+        self.assertIsNot(out_shifted, src)
+        self.assertFalse(
+            np.allclose(out_shifted[1:-1, 1:-1], src[1:-1, 1:-1], atol=1e-4),
+            "3.0 m origin shift at 80 m pixel spacing must trigger reprojection, not identity fast-path",
+        )
+        # Moving src origin 3 m north means dst row r samples src at row r + 3/80 = r + 0.0375.
+        self.assertAlmostEqual(float(out_shifted[3, 3]), 3.0 + 3.0 / 80.0, places=3)
+
+        # 0.05 m UTM northing shift is within 1e-3 * 80.0 = 0.08 m:
+        # MUST take the identity shortcut.
+        within_tol_gt = [500_000.0, 80.0, 0.0, 3_300_000.05, 0.0, -80.0]
+        out_fast = WORKER._reproject_array_to_grid(
+            src, within_tol_gt, 32649, dst_gt, 8, 8, nearest=False
+        )
+        self.assertIs(out_fast, src)
+        self.assertTrue(np.array_equal(out_fast, src))
+
 
 if __name__ == "__main__":
     unittest.main()
