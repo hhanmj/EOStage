@@ -145,6 +145,13 @@ import {
 } from "./desktop/GeeLayerStackAndSwipe";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
+import {
+  buildInsarOverlayMarkerGeoJson,
+  INSAR_MARKER_LABEL_STYLE,
+  INSAR_MARKER_POINT_STYLES,
+  InsarMapHudAndInspector,
+  type InsarMapOverlayBinding,
+} from "./desktop/InsarMapOverlay";
 import { GlobeCompassButton } from "./map/GlobeCompassButton";
 import {
   buildGlobeLayers,
@@ -152,6 +159,7 @@ import {
   isSafeQuicklookOverlayBbox,
   rasterSourceId,
   unwrapDatelineGeometry,
+  type GlobeExternalVectorLayer,
   type GlobeRasterOverlay,
 } from "@/lib/spatial/globeLayers";
 import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
@@ -266,7 +274,7 @@ import {
 
 export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
-export type { MapSwipeLayerSpec };
+export type { MapSwipeLayerSpec, InsarMapOverlayBinding };
 
 export type WorkbenchDrawMode = "rect" | "polygon" | "point";
 export type MapLayerKey = MapProviderKey;
@@ -1703,6 +1711,8 @@ export interface WorkbenchMapProps {
   aoiKind?: string;
   /** Rectangle-only DEM acquisition extent derived from the authoritative AOI bbox. */
   demEnvelopeBbox?: Bbox | null;
+  /** Web Mercator tile-grid envelope covering the active AOI in XYZ/Wayback mode. */
+  xyzTileCoverageBbox?: Bbox | null;
   /** Native-derived render-only authority for the persisted AOI, when available. */
   aoiDisplayAuthority?: CoreAoiDisplayAuthorityProjection | null;
   sceneBbox?: Bbox | null;
@@ -1827,6 +1837,8 @@ export interface WorkbenchMapProps {
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
+  insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Optional key that resets ephemeral map state and camera fit lock on Agent session switch. */
@@ -1956,6 +1968,7 @@ function WorkbenchMapComponent({
   aoiName = translateNow("panels.map.customAoi"),
   aoiKind = translateNow("panels.map.customAoi"),
   demEnvelopeBbox = null,
+  xyzTileCoverageBbox = null,
   aoiDisplayAuthority = null,
   sceneBbox,
   candidateBboxes = [],
@@ -2035,6 +2048,7 @@ function WorkbenchMapComponent({
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
+  insarMapBinding = null,
   mapWorkspaceId = "manual",
   sessionResetKey,
   onToggleAgentLayer,
@@ -2544,6 +2558,19 @@ function WorkbenchMapComponent({
       ? projectBboxForMapProvider(displayDemEnvelopeBbox, providerCrs)
       : null,
     [displayDemEnvelopeBbox, providerCrs],
+  );
+  const displayXyzTileCoverageBbox = useMemo(() => {
+    if (!isValidBbox(xyzTileCoverageBbox)) return null;
+    const shifted = aoiEnvelope
+      ? shiftBboxToDisplayDomain(xyzTileCoverageBbox, aoiEnvelope)
+      : xyzTileCoverageBbox;
+    return isLocalDisplayBbox(shifted) ? shifted : null;
+  }, [aoiEnvelope, xyzTileCoverageBbox]);
+  const renderedXyzTileCoverageBbox = useMemo(
+    () => displayXyzTileCoverageBbox
+      ? projectBboxForMapProvider(displayXyzTileCoverageBbox, providerCrs)
+      : null,
+    [displayXyzTileCoverageBbox, providerCrs],
   );
   const displayCandidateFocusBbox = useMemo(
     () => candidateViewBbox(displayCandidateBboxes),
@@ -3445,6 +3472,26 @@ function WorkbenchMapComponent({
         source: { bbox: aoiBbox, geojson: aoiGeometry ?? null },
       });
     }
+    if (isValidBbox(xyzTileCoverageBbox)) {
+      inputs.push({
+        id: "xyz:tile-coverage-extent",
+        kind: "external_vector",
+        group: "vector",
+        origin: "workbench",
+        title: t("panels.map.legendXyzTileCoverageExtent"),
+        persistence: "system",
+        visible: true,
+        opacity: 1,
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: { items: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: "#38bdf8" }] },
+        source: { bbox: xyzTileCoverageBbox },
+      });
+    }
     if (scenes.length > 0) {
       const footprintBboxes = scenes
         .map((scene) => scene.footprint_bbox)
@@ -3705,7 +3752,7 @@ function WorkbenchMapComponent({
     return inputs;
   }, [
     mapWorkspaceId,
-    aoiBbox, aoiGeometry, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
+    aoiBbox, aoiGeometry, aoiName, aoiKind, xyzTileCoverageBbox, scenes, sceneBbox, orbitLabels, pinnedPreviews,
     geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
     effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
     effectiveLayerKey, effectiveAnnotations, hasTiandituToken, terrainEnabled, t,
@@ -4036,6 +4083,16 @@ function WorkbenchMapComponent({
       });
     }
 
+    if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
+      items.push({
+        key: "xyz-tile-coverage",
+        dot: (
+          <span className="w-2.5 h-2 rounded-[2px] border border-dashed border-sky-400 bg-transparent shrink-0" />
+        ),
+        label: t("panels.map.legendXyzTileCoverageExtent"),
+      });
+    }
+
     if (footprintCount > 0) {
       let hasAsc = false;
       let hasDesc = false;
@@ -4109,6 +4166,8 @@ function WorkbenchMapComponent({
     declutter,
     aoiOverlayRendered,
     renderedDemEnvelopeBbox,
+    renderedXyzTileCoverageBbox,
+    gisEffectiveVisible,
     footprintCount,
     visibleScenes,
     hasOrbitDirection,
@@ -4665,7 +4724,7 @@ function WorkbenchMapComponent({
     // Store-ordered 3D overlays: external rasters, geodata and previews follow
     // the live mapLayerStore z-order instead of a hardcoded array.
     const images: GlobeRasterOverlay[] = [];
-    const externalVectors: { id: string; title?: string; geojson: unknown; opacity: number }[] = [];
+    const externalVectors: GlobeExternalVectorLayer[] = [];
     const storeOverlayIds = new Set<string>();
     for (const layer of gisRenderable) {
       if (layer.kind === "external_raster") {
@@ -4747,6 +4806,32 @@ function WorkbenchMapComponent({
           opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
         });
       }
+    }
+    const insarLayer = insarMapBinding?.layer ?? null;
+    if (insarLayer && insarLayer.visible && insarLayer.pngDataUrl && isValidBbox(insarLayer.boundsWgs84)) {
+      images.push({
+        id: `insar-velocity-${insarLayer.id}`,
+        bbox: insarLayer.boundsWgs84,
+        url: insarLayer.pngDataUrl,
+        opacity: insarLayer.opacity,
+      });
+      const insarMarkers = buildInsarOverlayMarkerGeoJson(insarLayer, insarMapBinding?.pixelData ?? null);
+      if (insarMarkers) {
+        externalVectors.push({
+          id: `insar-markers-${insarLayer.id}`,
+          geojson: insarMarkers,
+          opacity: 1,
+          points: INSAR_MARKER_POINT_STYLES,
+          label: INSAR_MARKER_LABEL_STYLE,
+        });
+      }
+    }
+    if (adminPreviewGeometry) {
+      externalVectors.push({
+        id: "admin-boundary-preview",
+        geojson: adminPreviewGeometry,
+        opacity: 0.9,
+      });
     }
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
@@ -4845,6 +4930,9 @@ function WorkbenchMapComponent({
       fillOpacity: number;
       lineWidth?: number;
       dashArray?: number[];
+      casingColor?: string;
+      casingWidth?: number;
+      casingOpacity?: number;
       opacity?: number;
     }> = [];
     const bboxToGeom = (b: Bbox) => ({
@@ -4863,6 +4951,28 @@ function WorkbenchMapComponent({
         fillOpacity: 0.08,
         lineWidth: 3,
         dashArray: [6, 4],
+      });
+    }
+    if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
+      extraVectorLayers.push({
+        id: "xyz-tile-coverage-extent",
+        geojson: {
+          type: "FeatureCollection",
+          features: [{
+            type: "Feature",
+            properties: { kind: "xyz-tile-coverage-extent" },
+            geometry: bboxToGeom(renderedXyzTileCoverageBbox),
+          }],
+        },
+        strokeColor: "#38bdf8",
+        fillColor: "#38bdf8",
+        fillOpacity: 0,
+        lineWidth: 2,
+        dashArray: [4, 3],
+        casingColor: "#0f172a",
+        casingWidth: 3.5,
+        casingOpacity: 0.55,
+        opacity: gisLayerOpacity("xyz:tile-coverage-extent", 1),
       });
     }
     if (renderedCandidateBboxes.length > 0) {
@@ -5089,9 +5199,12 @@ function WorkbenchMapComponent({
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
-    renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
+    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
-    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer]);
+    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
+    insarMapBinding?.layer,
+    insarMapBinding?.pixelData,
+  ]);
 
   const registryRenderLayers = useMemo<RegistryMapLayerRecord[]>(() => {
     const activeSwipeLeftId = swipeLeftLayer?.id ?? (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.leftLayerId : null);
@@ -5275,6 +5388,14 @@ function WorkbenchMapComponent({
             : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50)
         }
         onSceneSelect={handleSceneSelect}
+        onMapClick={
+          insarMapBinding &&
+          insarMapBinding.inspectMode !== "off" &&
+          !drawActive &&
+          insarMapBinding.onMapInspectClick
+            ? insarMapBinding.onMapInspectClick
+            : undefined
+        }
         onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
           setLocalHoveredSceneId(sceneId);
@@ -5358,6 +5479,13 @@ function WorkbenchMapComponent({
         loadImage={globeImageLoader}
         resizeSuspended={resizeSuspended}
         focusBoundsRequest={effectiveFocusBoundsRequest}
+        focusPadding={
+          insarMapBinding
+            ? { top: 200, bottom: 72, left: 96, right: 96 }
+            : undefined
+        }
+        focusMaxZoom={insarMapBinding ? 11 : undefined}
+        focusDurationMs={insarMapBinding ? 500 : undefined}
       />
 
 
@@ -5404,6 +5532,31 @@ function WorkbenchMapComponent({
           declutter ? (geodataOverlayToggleChip || topControls ? 120 : 84) : 36,
         )}
       />
+      )}
+
+      {insarMapBinding && (
+        <InsarMapHudAndInspector
+          layer={insarMapBinding.layer}
+          providerCrs={providerCrs}
+          inspectMode={insarMapBinding.inspectMode}
+          pixelData={insarMapBinding.pixelData}
+          queryingPixel={insarMapBinding.queryingPixel}
+          inspectError={insarMapBinding.inspectError}
+          compareReferenceLalo={insarMapBinding.compareReferenceLalo}
+          fitModel={insarMapBinding.fitModel}
+          applyingFullRef={insarMapBinding.applyingFullRef}
+          onLocateLayer={insarMapBinding.onLocateLayer}
+          onToggleVisibility={insarMapBinding.onToggleVisibility}
+          onChangeOpacity={insarMapBinding.onChangeOpacity}
+          onChangeInspectMode={insarMapBinding.onChangeInspectMode}
+          onRemoveLayer={insarMapBinding.onRemoveLayer}
+          onChangeFitModel={insarMapBinding.onChangeFitModel}
+          onChangeDisplayOptions={insarMapBinding.onChangeDisplayOptions}
+          onSetCompareReference={insarMapBinding.onSetCompareReference}
+          onApplyReferenceToFullMap={insarMapBinding.onApplyReferenceToFullMap}
+          onResetReference={insarMapBinding.onResetReference}
+          onCloseInspector={insarMapBinding.onCloseInspector}
+        />
       )}
 
       {rasterLegendEntries.length > 0 && (
@@ -5915,6 +6068,15 @@ function WorkbenchMapComponent({
               <span className="hidden shrink-0 items-center gap-1 text-amber-700 md:inline-flex dark:text-amber-300">
                 <span className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-1 ring-amber-700/60" />
                 {t("panels.map.legendDemExtent")}
+              </span>
+            )}
+            {renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent") && (
+              <span
+                data-testid="legend-xyz-tile-coverage-extent"
+                className="hidden shrink-0 items-center gap-1 text-sky-600 md:inline-flex dark:text-sky-300"
+              >
+                <span className="h-2.5 w-3 rounded-[2px] border border-dashed border-sky-400 bg-transparent" />
+                {t("panels.map.legendXyzTileCoverageExtent")}
               </span>
             )}
             <button

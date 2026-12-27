@@ -14,6 +14,7 @@ export type DesktopHostEventName =
   | "workbench:aoi-changed"
   | "workbench:search-updated"
   | "workbench:file-drop"
+  | "insar:pipeline-event"
   | "app-update:download-progress"
   | "download:rate-limit-cooldown"
   | "nisar:subset-mosaic-done"

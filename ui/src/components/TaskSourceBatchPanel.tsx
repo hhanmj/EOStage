@@ -45,9 +45,12 @@ import {
   pickDirectory,
 } from "@/lib/bridge";
 import {
+  beginOptimisticLastDownloadDir,
   readLastDownloadDir,
   rememberLastDownloadDir,
   resolvePreferredDownloadDir,
+  rollbackLastDownloadDirIfEpoch,
+  type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import {
   createDownloadAcquisitionDraft,
@@ -541,10 +544,15 @@ export function TaskSourceBatchPanel({
     if (!acquireSourceMutationInFlight(taskId)) {
       throw new Error(t("downloads.sourceBatch.guardUnavailable"));
     }
+    let optimisticDirToken: OptimisticLastDownloadDirToken | null = null;
+    let successorPersisted = false;
     try {
       setMutationBusy(true);
       setMutationError(null);
       setMutationNotice(null);
+      if (confirmed.outputRoot.trim()) {
+        optimisticDirToken = beginOptimisticLastDownloadDir(confirmed.outputRoot.trim());
+      }
       const currentGen = ++mutationGeneration.current;
       const initialTaskId = taskId;
       const newTaskId = uniqueId("download-task");
@@ -613,6 +621,9 @@ export function TaskSourceBatchPanel({
         // Late response protection: if user switched task or component unmounted,
         // retain gate in unconfirmed state and never touch new task UI.
         if (currentGen !== mutationGeneration.current || initialTaskId !== activeTaskIdRef.current) {
+          if (!isDirectOk && optimisticDirToken) {
+            rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+          }
           finishSourceMutation(
             gate,
             false,
@@ -624,6 +635,7 @@ export function TaskSourceBatchPanel({
         if (isDirectOk && membershipFound) {
           const finished = finishSourceMutation(gate, true);
           if (!finished) throw new Error(t("downloads.sourceBatch.guardUnavailable"));
+          successorPersisted = true;
           if (confirmed.outputRoot.trim()) {
             rememberLastDownloadDir(confirmed.outputRoot.trim());
           }
@@ -652,6 +664,9 @@ export function TaskSourceBatchPanel({
         }
       }
     } catch (lockError) {
+      if (!successorPersisted && optimisticDirToken) {
+        rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+      }
       if (activeTaskIdRef.current === taskId) {
         setMutationBusy(false);
         setMutationError(formatBridgeError(lockError));

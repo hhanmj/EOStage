@@ -287,6 +287,30 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.geeScriptInspect");
     case "gee_quota_status":
       return t("agent.tools.geeQuotaStatus");
+    case "hyp3_account_status":
+      return t("agent.tools.hyp3AccountStatus");
+    case "hyp3_plan_jobs":
+      return t("agent.tools.hyp3PlanJobs");
+    case "hyp3_submit_jobs":
+      return t("agent.tools.hyp3SubmitJobs");
+    case "hyp3_list_jobs":
+      return t("agent.tools.hyp3ListJobs");
+    case "hyp3_download_job":
+      return t("agent.tools.hyp3DownloadJob");
+    case "insar_project_inspect_qc":
+      return t("agent.tools.insarProjectInspectQc");
+    case "insar_preflight_local_dinsar":
+      return t("agent.tools.insarPreflightLocalDinsar");
+    case "insar_preflight_local_sbas":
+      return t("agent.tools.insarPreflightLocalSbas");
+    case "insar_project_create_or_configure":
+      return t("agent.tools.insarProjectCreateOrConfigure");
+    case "insar_run_local_dinsar":
+      return t("agent.tools.insarRunLocalDinsar");
+    case "insar_run_local_sbas_and_mintpy":
+      return t("agent.tools.insarRunLocalSbasAndMintpy");
+    case "insar_push_result_to_map":
+      return t("agent.tools.insarPushResultToMap");
     case "gis_toolchains_status":
       return t("agent.tools.gisToolchainsStatus");
     case "gis_local_process":

@@ -190,7 +190,7 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 - [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
 - [x] **新数据源：** SWOT L2 陆地水文（NASA PO.DAAC）、OPERA RTC-S1、MPC S1 RTC、GEM 活动断层与 Bhoonidhi
 - [ ] **其余前沿观测数据源：** ICESat-2 / GEDI、UAVSAR 与 ALOS-4 / ESA Biomass
-- [ ] **云端 InSAR 处理与形变查看**：接入 ASF HyP3 按需干涉处理与 MintPy 形变速率/单点时序上地图（推进中）
+- [ ] **InSAR 处理与形变查看**：接入云端 ASF HyP3 按需干涉处理与本地 MintPy 形变速率/单点时序上地图（推进中）
 - [ ] **三维卫星过境态势台**：卫星轨道追踪、晨昏线与历史影像范围联动视图（推进中；已交付统一 2D/3D MapLibre GL 地球、免费地形与自动回北）
 - [ ] **本地数据资产库与复现包导出**：按研究区管理已落盘数据，导出带血缘清单的可复现数据包（STAC / RO-Crate）
 - [ ] **Linux 桌面端适配与安装包**

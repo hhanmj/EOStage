@@ -1,4 +1,9 @@
 import { taskOutputDir } from "@/shell/api/taskLogic";
+import {
+  beginOptimisticLastDownloadDir,
+  rollbackLastDownloadDirIfEpoch,
+  type OptimisticLastDownloadDirToken,
+} from "@/lib/lastDownloadDir";
 import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
@@ -4718,7 +4723,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
               (e.payload as any)?.run_id === activeRunId
           );
           if (terminalEvent) {
-            const sessionKey = activeSessionId || "__global__";
             const currentSel = resolveEffectiveModelSelection(
               channels,
               readSessionModelSelection(activeSessionId) ?? modelSelectionRef.current
@@ -7163,8 +7167,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (!bridge?.agent) return;
+    let optimisticDirToken: OptimisticLastDownloadDirToken | null = null;
+    let planApproved = false;
     try {
       setActionError(null);
+      if (typeof outputDir === "string" && outputDir.trim()) {
+        optimisticDirToken = beginOptimisticLastDownloadDir(outputDir.trim());
+      }
       const rawSnapshot =
         typeof options?.nisarSubset === "boolean" &&
         baseSnapshot &&
@@ -7173,6 +7182,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : baseSnapshot;
       // 底层对应 agent_plan_approve (必须原样回传 snapshot)
       await bridge.agent.planApprove(planId, rawSnapshot, outputDir);
+      planApproved = true;
       rememberApprovedOutputDir(planId, outputDir);
       rememberApprovedNisarSubset(planId, options?.nisarSubset);
       // 主动触发一次拉取最新 progress_card 事件
@@ -7204,6 +7214,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
     } catch (err: any) {
+      if (!planApproved && optimisticDirToken) {
+        rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+      }
       setActionError(explainActionError(err, t("agent.workbench.approveFailed")));
     }
   };

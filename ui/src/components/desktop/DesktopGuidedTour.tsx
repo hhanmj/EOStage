@@ -18,9 +18,9 @@ import {
   KeyRound,
   MapPin,
   MessageSquare,
-  Radar,
   X,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { SourceDescriptor } from "@/shell/api/types";
@@ -260,7 +260,7 @@ function StepIcon({
     case "mapPin":
       return <MapPin className={className} />;
     case "radar":
-      return <Radar className={className} />;
+      return <InsarFringesIcon className={className} />;
     case "database":
       return <Database className={className} />;
     case "download":

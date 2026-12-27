@@ -190,7 +190,7 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydro
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
 - [x] **New data sources:** SWOT L2 Hydrology (NASA PO.DAAC), OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
 - [ ] **Remaining next-generation data sources:** ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
-- [ ] **Cloud InSAR processing & deformation viewer:** ASF HyP3 on-demand interferometry and MintPy velocity / point time-series map overlay *(in progress)*
+- [ ] **InSAR processing & deformation viewer:** cloud ASF HyP3 on-demand interferometry and local MintPy velocity / point time-series map overlay *(in progress)*
 - [ ] **3D satellite orbit situational stage:** live orbit tracks, solar terminator, and historical extent timeline *(in progress; unified 2D/3D MapLibre GL globe with terrain and North-Up reset shipped)*
 - [ ] **Local asset library & reproducible bundles:** AOI-based local inventory with STAC / RO-Crate provenance export
 - [ ] **Linux desktop support** and prebuilt packages

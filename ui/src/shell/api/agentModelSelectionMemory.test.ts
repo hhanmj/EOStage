@@ -42,6 +42,15 @@ test("changing the current conversation keeps the global default for new convers
   assert.deepEqual(readSessionModelSelection(null), { ...selectionB, reasoning_level: null });
 });
 
+test("updateGlobal: false writes only that conversation and keeps the global draft default", () => {
+  saveSessionModelSelection(null, { ...selectionB, reasoning_level: null });
+  saveSessionModelSelection("session-1", { ...selectionA, reasoning_level: null }, { updateGlobal: false });
+
+  assert.deepEqual(readSessionModelSelection("session-1"), { ...selectionA, reasoning_level: null });
+  assert.deepEqual(readSessionModelSelection(null), { ...selectionB, reasoning_level: null });
+  assert.deepEqual(readSessionModelSelection("session-2"), null);
+});
+
 test("selections survive an app restart through persisted storage", () => {
   saveSessionModelSelection("session-1", { ...selectionA, reasoning_level: null });
   saveSessionModelSelection("session-2", { ...selectionB, reasoning_level: null });
