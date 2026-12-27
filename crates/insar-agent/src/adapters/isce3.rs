@@ -19,6 +19,8 @@ use crate::insar_engine_adapter::{
 use crate::remote_transport::RemoteTransportExecutor as Tx;
 
 pub const EARTHSCOPE_IONO_UNCERTAINTY_THRESHOLD_RAD: f64 = 1.5;
+const COMPASS_MINTPY_BLOCK: &str = "COMPASS s1_cslc.py produces L2 coregistered CSLC stacks \
+     (not unwrapped interferograms); chain outputs into OperaDolphin before running MintPy L3.";
 
 type Res<T> = Result<T, Err>;
 type Flag = Arc<AtomicBool>;
@@ -66,7 +68,15 @@ impl Isce3Params {
             }
         }
         if let Some(iono) = p.ionosphere_method.as_deref() {
-            if !matches!(iono, "split_main_band" | "split_side_band" | "none") {
+            if !matches!(
+                iono,
+                "split_main_band"
+                    | "main_diff_low_high_subband"
+                    | "split_side_band"
+                    | "main_side_band"
+                    | "main_diff_ms_band"
+                    | "none"
+            ) {
                 return Err(Err::InvalidEngineParams(format!(
                     "invalid ionosphere_method '{iono}'"
                 )));
@@ -90,18 +100,26 @@ impl Isce3Params {
         }
     }
 
-    fn iono(&self) -> &str {
-        self.ionosphere_method
+    /// Maps user-facing ionosphere mode to official ISCE3 `insar.yaml` schema values.
+    fn iono_schema(&self) -> (bool, &'static str) {
+        let raw = self
+            .ionosphere_method
             .as_deref()
             .unwrap_or(match self.workflow {
-                Isce3WorkflowKind::NisarInsar => "split_main_band",
+                Isce3WorkflowKind::NisarInsar => "main_diff_low_high_subband",
                 Isce3WorkflowKind::CompassS1Cslc => "none",
-            })
+            });
+        match raw {
+            "none" => (false, "main_diff_low_high_subband"),
+            "split_side_band" | "main_side_band" => (true, "main_side_band"),
+            "main_diff_ms_band" => (true, "main_diff_ms_band"),
+            _ => (true, "main_diff_low_high_subband"),
+        }
     }
 }
 
 /// Strictly double-quotes a YAML scalar, escaping backslashes, quotes,
-/// newlines, carriage returns, tabs, and control characters against injection.
+/// newlines, carriage returns, tabs, control chars, and YAML 1.1 line separators.
 pub(crate) fn yaml_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -112,7 +130,9 @@ pub(crate) fn yaml_quote(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}') => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -129,8 +149,7 @@ impl Isce3Adapter {
     }
 
     fn render_runconfig_yaml(s: &Spec, p: &Isce3Params, use_gpu: bool, work_dir: &str) -> String {
-        let (slc_q, dem_q, scratch_q, out_q) = (
-            yaml_quote(&s.zone_r_slc_dir),
+        let (dem_q, scratch_q, out_q) = (
             yaml_quote(&s.zone_r_dem_path),
             yaml_quote(work_dir),
             yaml_quote(&format!("{}/outputs", s.zone_w_run_dir)),
@@ -144,72 +163,74 @@ impl Isce3Adapter {
         let gpu = if use_gpu { "true" } else { "false" };
         match p.workflow {
             Isce3WorkflowKind::NisarInsar => {
-                let (freq, iono) = (p.freq(), p.iono());
-                let iono_on = if iono == "none" { "false" } else { "true" };
-                let gunw_q = yaml_quote(&format!("{}/outputs/NISAR_L2_GUNW.h5", s.zone_w_run_dir));
-                let orb = s.zone_r_orbit_dir.as_deref().map_or(String::new(), |o| {
-                    format!("      orbit_files: {}\n", yaml_quote(o))
-                });
+                let (iono_on, spec_div) = p.iono_schema();
+                let orb_block = if s.zone_r_orbit_dir.is_some() {
+                    "      orbit_files:\n        reference_orbit_file: \"__EOSTAGE_REF_ORBIT__\"\n        secondary_orbit_file: \"__EOSTAGE_SEC_ORBIT__\"\n"
+                } else {
+                    ""
+                };
                 format!(
                     "runconfig:\n  name: nisar_insar_runconfig\n  groups:\n\
-                     \x20   pge_name_group:\n      pge_name: INSAR_L2_PGE\n\
-                     \x20   input_file_group:\n      reference_rslc_dir: {slc_q}\n      secondary_rslc_dir: {slc_q}\n{orb}\
-                     \x20   dynamic_ancillary_file_group:\n      dem_file: {dem_q}\n\
-                     \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n      sas_output_file: {gunw_q}\n\
-                     \x20   processing:\n      input_subset:\n        list_of_frequencies:\n          {freq}: [{pols_yaml}]\n\
+                     \x20   pge_name_group:\n      pge_name: INSAR_L_PGE\n\
+                     \x20   primary_executable:\n      product_type: RIFG_RUNW_GUNW\n\
+                     \x20   input_file_group:\n      reference_rslc_file: \"__EOSTAGE_REF_RSLC__\"\n      secondary_rslc_file: \"__EOSTAGE_SEC_RSLC__\"\n\
+                     \x20   dynamic_ancillary_file_group:\n      dem_file: {dem_q}\n{orb_block}\
+                     \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n      sas_output_file: \"__EOSTAGE_SAS_OUT__\"\n\
+                     \x20   processing:\n      input_subset:\n        list_of_frequencies:\n          {}: [{pols_yaml}]\n\
                      \x20     ionosphere_phase_correction:\n        enabled: {iono_on}\n        spectral_diversity: {}\n\
                      \x20   worker:\n      gpu_enabled: {gpu}\n",
-                    yaml_quote(iono)
+                    p.freq(),
+                    yaml_quote(spec_div)
                 )
             }
             Isce3WorkflowKind::CompassS1Cslc => {
                 let pol_q = yaml_quote(p.pols().first().copied().unwrap_or("VV"));
-                let orb_q = yaml_quote(s.zone_r_orbit_dir.as_deref().unwrap_or(&s.zone_r_slc_dir));
                 format!(
                     "runconfig:\n  name: compass_s1_cslc_runconfig\n  groups:\n\
                      \x20   pge_name_group:\n      pge_name: CSLC_S1_PGE\n\
-                     \x20   input_file_group:\n      safe_file_path: [{slc_q}]\n      orbit_file_path: [{orb_q}]\n\
+                     \x20   input_file_group:\n      safe_file_path: [\"__EOSTAGE_SAFE_FILE__\"]\n      orbit_file_path: [\"__EOSTAGE_ORBIT_FILE__\"]\n\
                      \x20   dynamic_ancillary_file_group:\n      dem_file: {dem_q}\n\
                      \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n\
-                     \x20   processing:\n      polarization: {pol_q}\n      polarizations: [{pols_yaml}]\n\
+                     \x20   processing:\n      polarization: {pol_q}\n\
                      \x20   worker:\n      gpu_enabled: {gpu}\n"
                 )
             }
         }
     }
 
-    fn render_mintpy_cfg(p: &Isce3Params, zw: &str) -> (&'static str, String) {
+    fn render_mintpy_cfg(
+        s: &Spec,
+        p: &Isce3Params,
+        zw: &str,
+    ) -> (&'static str, String, Vec<String>) {
         match p.workflow {
             Isce3WorkflowKind::NisarInsar => {
-                let (freq, pol) = (p.freq(), p.pols().first().copied().unwrap_or("HH"));
                 let mut cfg = format!(
                     "mintpy.load.processor         = nisar\n\
                      mintpy.load.unwFile           = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.corFile           = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.connCompFile      = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.demFile           = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.incAngleFile      = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.azAngleFile       = {zw}/outputs/*GUNW*.h5\n\
-                     mintpy.load.frequency         = {freq}\n\
-                     mintpy.load.polarization      = {pol}\n"
+                     mintpy.load.corFile           = auto\n\
+                     mintpy.load.connCompFile      = auto\n\
+                     mintpy.load.demFile           = {}\n\
+                     mintpy.load.incAngleFile      = auto\n\
+                     mintpy.load.azAngleFile       = auto\n\
+                     mintpy.load.waterMaskFile     = auto\n\
+                     mintpy.load.frequency         = {}\n",
+                    s.zone_r_dem_path,
+                    p.freq()
                 );
-                if p.iono() != "none" {
-                    cfg.push_str(
-                        "mintpy.ionosphericDelay.method = split_spectrum\n\
-                         mintpy.load.ionUnwFile        = auto\n",
-                    );
+                if p.iono_schema().0 {
+                    cfg.push_str("mintpy.ionosphericDelay.method = split_spectrum\n");
                 }
-                ("nisar", cfg)
+                ("nisar", cfg, vec![])
             }
             Isce3WorkflowKind::CompassS1Cslc => (
-                "compass",
+                "none",
                 format!(
-                    "mintpy.load.processor         = compass\n\
-                     mintpy.load.slcFile           = {zw}/outputs/*CSLC*.h5\n\
-                     mintpy.load.demFile           = {zw}/outputs/*STATIC*.h5\n\
-                     mintpy.load.polarization      = {}\n",
-                    p.pols().first().copied().unwrap_or("VV")
+                    "# COMPASS s1_cslc.py produces L2 coregistered CSLC stacks under {zw}/outputs.\n\
+                     # Upstream MintPy does not ingest raw L2 CSLC stacks directly.\n\
+                     # Next step: run OperaDolphin on {zw}/outputs/*CSLC*.h5 before MintPy L3.\n"
                 ),
+                vec![COMPASS_MINTPY_BLOCK.to_owned()],
             ),
         }
     }
@@ -237,19 +258,33 @@ impl InsarEngineAdapter for Isce3Adapter {
         };
         if let Some(v) = probe_python_pkg(tx, pkg, c)? {
             det.insert(pkg.into(), format!("python:{pkg}:{v}"));
-        } else {
-            w.push(format!(
-                "python package '{pkg}' probe empty; relying on '{cli}'"
-            ));
         }
         probe_bins(tx, c, &[cli], &mut det)?;
-        if !det.contains_key(cli) {
-            blk.push(format!("{cli} not found in remote PATH"));
+        match p.workflow {
+            Isce3WorkflowKind::NisarInsar => {
+                if !det.contains_key("insar.py") && !det.contains_key("nisar") {
+                    blk.push("neither insar.py nor python package 'nisar' found remotely".into());
+                } else if !det.contains_key("insar.py") {
+                    w.push(
+                        "insar.py not in PATH; will invoke 'python3 -m nisar.workflows.insar'"
+                            .into(),
+                    );
+                }
+            }
+            Isce3WorkflowKind::CompassS1Cslc => {
+                if !det.contains_key("s1_cslc.py") {
+                    blk.push("s1_cslc.py not found in remote PATH".into());
+                }
+            }
         }
         if s.run_remote_mintpy {
-            probe_bins(tx, c, &["smallbaselineApp.py"], &mut det)?;
-            if !det.contains_key("smallbaselineApp.py") {
-                blk.push("smallbaselineApp.py not found in remote PATH".into());
+            if p.workflow == Isce3WorkflowKind::CompassS1Cslc {
+                blk.push(COMPASS_MINTPY_BLOCK.to_owned());
+            } else {
+                probe_bins(tx, c, &["smallbaselineApp.py"], &mut det)?;
+                if !det.contains_key("smallbaselineApp.py") {
+                    blk.push("smallbaselineApp.py not found in remote PATH".into());
+                }
             }
         }
         let want_gpu = (s.gpus > 0 || p.gpu_enabled == Some(true)) && p.gpu_enabled != Some(false);
@@ -269,6 +304,9 @@ impl InsarEngineAdapter for Isce3Adapter {
             return Err(Err::PreflightBlocked(pre.blockers.clone()));
         }
         let p = Isce3Params::from_spec(s)?;
+        if p.workflow == Isce3WorkflowKind::CompassS1Cslc && s.run_remote_mintpy {
+            return Err(Err::InvalidSpec(COMPASS_MINTPY_BLOCK.to_owned()));
+        }
         let want_gpu = (s.gpus > 0 || p.gpu_enabled == Some(true)) && p.gpu_enabled != Some(false);
         let use_gpu = want_gpu && pre.gpu_available;
         let mut warnings = pre.warnings.clone();
@@ -278,15 +316,22 @@ impl InsarEngineAdapter for Isce3Adapter {
                     .into(),
             );
         }
-        let (rc_name, cli) = match p.workflow {
-            Isce3WorkflowKind::NisarInsar => ("nisar_insar_runconfig.yaml", "insar.py"),
+        let (rc_name, runner) = match p.workflow {
+            Isce3WorkflowKind::NisarInsar => (
+                "nisar_insar_runconfig.yaml",
+                if pre.detected_binaries.contains_key("insar.py") {
+                    "insar.py"
+                } else {
+                    "python3 -m nisar.workflows.insar"
+                },
+            ),
             Isce3WorkflowKind::CompassS1Cslc => ("compass_cslc_runconfig.yaml", "s1_cslc.py"),
         };
+        let (iono_on, spec_div) = p.iono_schema();
         let mut guardrails = vec![format!(
-            "ISCE3 {cli} freq={} pols={:?} iono={} gpu={use_gpu}",
+            "ISCE3 {runner} freq={} pols={:?} iono={iono_on}/{spec_div} gpu={use_gpu}",
             p.freq(),
-            p.pols(),
-            p.iono()
+            p.pols()
         )];
         if p.workflow == Isce3WorkflowKind::NisarInsar {
             guardrails.push(
@@ -310,7 +355,7 @@ impl InsarEngineAdapter for Isce3Adapter {
             let mcfg = format!("{zw}/scripts/smallbaselineApp.cfg");
             files.push(GeneratedScriptFile::new(
                 mcfg.clone(),
-                Self::render_mintpy_cfg(&p, zw).1,
+                Self::render_mintpy_cfg(s, &p, zw).1,
                 0o640,
             ));
             (
@@ -350,10 +395,51 @@ impl InsarEngineAdapter for Isce3Adapter {
             &format!("eo_{}", s.run_id),
             "isce3",
         )?;
+        let (slc_q, orb_q, out_q) = (
+            q(&s.zone_r_slc_dir),
+            q(s.zone_r_orbit_dir.as_deref().unwrap_or(&s.zone_r_slc_dir)),
+            q(&format!("{zw}/outputs")),
+        );
+        let run_block = match p.workflow {
+            Isce3WorkflowKind::NisarInsar => format!(
+                "SLC_RO_DIR={slc_q}\nORBIT_RO_DIR={orb_q}\nOUT_DIR={out_q}\nTPL_RC={}\n\
+                 mkdir -p -- \"$OUT_DIR\" {work_rc}\n\
+                 mapfile -t rslcs < <(find \"$SLC_RO_DIR\" -maxdepth 2 -type f -name '*.h5' | LC_ALL=C sort)\n\
+                 if [ \"${{#rslcs[@]}}\" -lt 2 ]; then echo \"Expected >= 2 NISAR RSLC .h5 files\" >&2; exit 1; fi\n\
+                 REF_H5=\"${{rslcs[0]}}\"; D1=$(basename \"$REF_H5\" | grep -oE '[0-9]{{8}}' | head -n 1 || echo 'ref')\n\
+                 for ((i=1; i<${{#rslcs[@]}}; i++)); do\n\
+                   SEC_H5=\"${{rslcs[$i]}}\"; D2=$(basename \"$SEC_H5\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 'sec%02d' \"$i\")\n\
+                   PAIR_RC={work_rc_prefix}/nisar_${{D1}}_${{D2}}.yaml\n\
+                   SAS_OUT=\"$OUT_DIR/NISAR_L2_GUNW_${{D1}}_${{D2}}.h5\"\n\
+                   REF_ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f \\( -name \"*${{D1}}*.xml\" -o -name \"*${{D1}}*.EOF\" \\) | LC_ALL=C sort | head -n 1 || true)\n\
+                   SEC_ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f \\( -name \"*${{D2}}*.xml\" -o -name \"*${{D2}}*.EOF\" \\) | LC_ALL=C sort | head -n 1 || true)\n\
+                   python3 -c 'import json,pathlib,sys; t=pathlib.Path(sys.argv[1]).read_text(); t=t.replace(\"\\\"__EOSTAGE_REF_RSLC__\\\"\",json.dumps(sys.argv[2])).replace(\"\\\"__EOSTAGE_SEC_RSLC__\\\"\",json.dumps(sys.argv[3])).replace(\"\\\"__EOSTAGE_SAS_OUT__\\\"\",json.dumps(sys.argv[4])).replace(\"\\\"__EOSTAGE_REF_ORBIT__\\\"\",json.dumps(sys.argv[5])).replace(\"\\\"__EOSTAGE_SEC_ORBIT__\\\"\",json.dumps(sys.argv[6])); pathlib.Path(sys.argv[7]).write_text(t)' \"$TPL_RC\" \"$REF_H5\" \"$SEC_H5\" \"$SAS_OUT\" \"$REF_ORB\" \"$SEC_ORB\" \"$PAIR_RC\"\n\
+                   {runner} \"$PAIR_RC\"\n\
+                 done\n",
+                q(&rc_path),
+                work_rc = q(&format!("{work}/runconfigs")),
+                work_rc_prefix = q(&format!("{work}/runconfigs")),
+            ),
+            Isce3WorkflowKind::CompassS1Cslc => format!(
+                "SLC_RO_DIR={slc_q}\nORBIT_RO_DIR={orb_q}\nTPL_RC={}\n\
+                 mkdir -p -- {out_q} {work_rc}\n\
+                 mapfile -t scenes < <(find \"$SLC_RO_DIR\" -maxdepth 2 \\( -type f -name '*.zip' -o -type d -name '*.SAFE' \\) | LC_ALL=C sort)\n\
+                 if [ \"${{#scenes[@]}}\" -lt 1 ]; then echo \"Expected >= 1 S1 .zip or .SAFE input\" >&2; exit 1; fi\n\
+                 for ((i=0; i<${{#scenes[@]}}; i++)); do\n\
+                   SC=\"${{scenes[$i]}}\"; DT=$(basename \"$SC\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 's%02d' \"$i\")\n\
+                   ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f -name \"*${{DT}}*.EOF\" | LC_ALL=C sort | head -n 1 || find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f -name '*.EOF' | LC_ALL=C sort | head -n 1 || true)\n\
+                   SCENE_RC={work_rc_prefix}/compass_${{DT}}_${{i}}.yaml\n\
+                   python3 -c 'import json,pathlib,sys; t=pathlib.Path(sys.argv[1]).read_text(); t=t.replace(\"\\\"__EOSTAGE_SAFE_FILE__\\\"\",json.dumps(sys.argv[2])).replace(\"\\\"__EOSTAGE_ORBIT_FILE__\\\"\",json.dumps(sys.argv[3])); pathlib.Path(sys.argv[4]).write_text(t)' \"$TPL_RC\" \"$SC\" \"$ORB\" \"$SCENE_RC\"\n\
+                   s1_cslc.py --grid geo \"$SCENE_RC\"\n\
+                 done\n",
+                q(&rc_path),
+                work_rc = q(&format!("{work}/runconfigs")),
+                work_rc_prefix = q(&format!("{work}/runconfigs")),
+            ),
+        };
         let batch = format!(
-            "{preamble}\ncd -- {}\n{cli} {}\n{mintpy_block}python3 {}\n",
+            "{preamble}\ncd -- {}\n{run_block}{mintpy_block}python3 {}\n",
             q(&work),
-            q(&rc_path),
             q(&post_qc_path)
         );
         files.push(GeneratedScriptFile::new(entry.clone(), batch, 0o750));
@@ -369,9 +455,9 @@ impl InsarEngineAdapter for Isce3Adapter {
         c: &Flag,
     ) -> Res<Bridge> {
         let p = Isce3Params::from_spec(s)?;
-        let (proc_name, cfg) = Self::render_mintpy_cfg(&p, &h.zone_w_run_dir);
+        let (proc_name, cfg, init_w) = Self::render_mintpy_cfg(s, &p, &h.zone_w_run_dir);
         let mut br =
-            finalize_mintpy_bridge(self.engine_id(), h, s, tx, d, c, (proc_name, cfg, vec![]))?;
+            finalize_mintpy_bridge(self.engine_id(), h, s, tx, d, c, (proc_name, cfg, init_w))?;
         if let Some(u) = br
             .qc_metrics
             .get("median_ionosphere_uncertainty_rad")
@@ -411,8 +497,16 @@ mod tests {
     };
     use Kind::Isce3CompassNisar as I3;
 
+    fn push_zones(mock: &crate::remote_transport::MockSshTransport) {
+        for _ in 0..4 {
+            push_outs(mock, &[""]);
+            push_fail(mock);
+        }
+        push_outs(mock, &["", "", "FS 1024-blocks Used Available Cap Mounted\n/dev/gpfs 1000000000 1000 524288000 1% /gpfs\n"]);
+    }
+
     #[test]
-    fn isce3_preflight_gpu_degrades_gracefully_to_cpu_without_blocking() {
+    fn isce3_preflight_gpu_degrades_to_cpu_and_nisar_allows_python_module_fallback() {
         let (_dir, mock, _ctrl) = setup_mock_ctrl("isce3_gpu_cpu");
         let c = Arc::new(AtomicBool::new(false));
         let ad = Isce3Adapter::new();
@@ -423,20 +517,10 @@ mod tests {
         );
         spec.gpus = 1;
         spec.run_remote_mintpy = true;
-        push_outs(
-            &mock,
-            &[
-                "0.23.0\n",
-                "0.14.0\n",
-                "/opt/mamba/envs/isce3/bin/insar.py\n",
-                "/opt/mamba/envs/mintpy/bin/smallbaselineApp.py\n",
-            ],
-        );
-        for _ in 0..4 {
-            push_outs(&mock, &[""]);
-            push_fail(&mock);
-        }
-        push_outs(&mock, &["", "", "FS 1024-blocks Used Available Cap Mounted\n/dev/gpfs 1000000000 1000 524288000 1% /gpfs\n"]);
+        push_outs(&mock, &["0.23.0\n", "0.14.0\n"]);
+        push_fail(&mock); // insar.py not in PATH -> falls back to python3 -m nisar.workflows.insar
+        push_outs(&mock, &["/opt/mamba/envs/mintpy/bin/smallbaselineApp.py\n"]);
+        push_zones(&mock);
         push_fail(&mock); // nvidia-smi unavailable
         let pre = ad.preflight(&spec, mock.as_ref(), &c).unwrap();
         assert!(
@@ -450,12 +534,16 @@ mod tests {
             .find(|f| f.remote_abs_path == plan.entry_sbatch_path)
             .unwrap();
         assert!(!entry.content.contains("#SBATCH --gres=gpu:"));
-        assert_has(&entry.content, &[
-            "#SBATCH --export=NONE",
-            "insar.py '/gpfs/scratch/proj_insar/run_01/scripts/nisar_insar_runconfig.yaml'",
-            "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
-            "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
-        ]);
+        assert_has(
+            &entry.content,
+            &[
+                "#SBATCH --export=NONE",
+                "python3 -m nisar.workflows.insar \"$PAIR_RC\"",
+                "NISAR_L2_GUNW_${D1}_${D2}.h5",
+                "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
+                "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
+            ],
+        );
         let yaml = plan
             .files_to_upload
             .iter()
@@ -464,16 +552,38 @@ mod tests {
         assert_has(
             &yaml.content,
             &[
+                "pge_name: INSAR_L_PGE",
+                "product_type: RIFG_RUNW_GUNW",
+                "reference_rslc_file:",
+                "secondary_rslc_file:",
+                "orbit_files:",
                 "gpu_enabled: false",
                 "A: [\"HH\"]",
-                "spectral_diversity: \"split_main_band\"",
+                "spectral_diversity: \"main_diff_low_high_subband\"",
             ],
         );
     }
 
     #[test]
-    fn isce3_compass_vs_nisar_golden_scripts_and_yaml_injection_escaping() {
+    fn isce3_compass_blocks_remote_mintpy_uses_grid_geo_and_yaml_quote_escapes_yaml11() {
+        let (dir, mock, ctrl) = setup_mock_ctrl("isce3_compass_r1");
+        let c = Arc::new(AtomicBool::new(false));
         let ad = Isce3Adapter::new();
+        let mut s_bad = spec_with(
+            I3,
+            "S1",
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV"]}"#,
+        );
+        s_bad.run_remote_mintpy = true;
+        push_outs(
+            &mock,
+            &["0.23.0\n", "0.5.4\n", "/opt/compass/bin/s1_cslc.py\n"],
+        );
+        push_zones(&mock);
+        push_outs(&mock, &["NVIDIA A100, 81920 MiB\n"]);
+        let pre_bad = ad.preflight(&s_bad, mock.as_ref(), &c).unwrap();
+        assert!(!pre_bad.passed && pre_bad.blockers.iter().any(|b| b.contains("OperaDolphin")));
+
         let pre_c = preflight_ok(
             I3,
             &[
@@ -483,7 +593,17 @@ mod tests {
             ],
             true,
         );
-        let p_comp = ad.plan_and_generate_scripts(&spec_with(I3, "S1", r#"{"workflow":"compass_s1_cslc","polarizations":["VV"],"conda_env_dir":"/opt/mamba/envs/compass"}"#), &pre_c).unwrap();
+        assert!(matches!(
+            ad.plan_and_generate_scripts(&s_bad, &pre_c),
+            Err(Err::InvalidSpec(_))
+        ));
+
+        let s_ok = spec_with(
+            I3,
+            "S1",
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV"],"conda_env_dir":"/opt/mamba/envs/compass"}"#,
+        );
+        let p_comp = ad.plan_and_generate_scripts(&s_ok, &pre_c).unwrap();
         let entry = p_comp
             .files_to_upload
             .iter()
@@ -493,7 +613,7 @@ mod tests {
             &entry.content,
             &[
                 "#SBATCH --gres=gpu:1",
-                "s1_cslc.py '/gpfs/scratch/proj_insar/run_01/scripts/compass_cslc_runconfig.yaml'",
+                "s1_cslc.py --grid geo \"$SCENE_RC\"",
             ],
         );
         let yaml = p_comp
@@ -509,11 +629,24 @@ mod tests {
                 "gpu_enabled: true",
             ],
         );
+        assert!(!yaml.content.contains("polarizations:"));
 
-        let escaped = yaml_quote("safe: value\ninjected: \"evil\"\r\t\x07");
+        push_outs(&mock, &["", "940002\n"]);
+        let h = ad.submit(&s_ok, &p_comp, mock.as_ref(), &ctrl, &c).unwrap();
+        seed_pullback_qc(&mock, &s_ok.zone_w_run_dir, br#"{"status":"ok"}"#);
+        let br = ad
+            .collect_mintpy_compatible_outputs(&h, &s_ok, mock.as_ref(), &dir, &c)
+            .unwrap();
+        assert_eq!(br.mintpy_load_processor, "none");
+        assert!(!br
+            .recommended_mintpy_cfg
+            .contains("processor         = compass"));
+        assert!(br.qc_warnings.iter().any(|w| w.contains("OperaDolphin")));
+
+        let escaped = yaml_quote("safe: value\ninjected: \"evil\"\r\t\x07\u{2028}\u{2029}\u{FEFF}");
         assert_eq!(
             escaped,
-            "\"safe: value\\ninjected: \\\"evil\\\"\\r\\t\\u0007\""
+            "\"safe: value\\ninjected: \\\"evil\\\"\\r\\t\\u0007\\u2028\\u2029\\uFEFF\""
         );
         assert_sec(ad.plan_and_generate_scripts(
             &spec_with(I3, "NISAR", r#"{"polarizations":["HH;id"]}"#),
@@ -523,10 +656,11 @@ mod tests {
             ad.plan_and_generate_scripts(&spec_with(I3, "NISAR", r#"{"frequency":"C"}"#), &pre_c),
             Err(Err::InvalidEngineParams(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn isce3_collect_outputs_triggers_earthscope_iono_uncertainty_and_banding_warnings() {
+    fn isce3_collect_outputs_nisar_prep_contract_and_earthscope_warnings() {
         let (dir, mock, ctrl) = setup_mock_ctrl("isce3_qc_warn");
         let c = Arc::new(AtomicBool::new(false));
         let ad = Isce3Adapter::new();
@@ -556,10 +690,17 @@ mod tests {
             &br.recommended_mintpy_cfg,
             &[
                 "mintpy.load.processor         = nisar",
+                "mintpy.load.corFile           = auto",
+                "mintpy.load.connCompFile      = auto",
+                "mintpy.load.demFile           = /gpfs/dem/cop30_wgs84.dem",
+                "mintpy.load.waterMaskFile     = auto",
                 "mintpy.load.frequency         = A",
                 "mintpy.ionosphericDelay.method = split_spectrum",
             ],
         );
+        assert!(!br
+            .recommended_mintpy_cfg
+            .contains("mintpy.load.polarization"));
         assert!(br
             .qc_warnings
             .iter()
@@ -573,7 +714,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn isce3_post_qc_script_parses_gunw_and_flags_high_iono_uncertainty_and_banding() {
+    fn isce3_post_qc_masks_fill_values_ignores_non_gunw_and_detects_bidirectional_banding() {
         let root = std::env::temp_dir().join(format!("eostage_isce3_qc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (zw, work, outputs, fake_py) = (
@@ -585,9 +726,20 @@ mod tests {
         for d in [&work, &outputs, &fake_py] {
             std::fs::create_dir_all(d).unwrap();
         }
-        std::fs::write(outputs.join("NISAR_L2_GUNW_mock.h5"), b"mock_h5").unwrap();
-        std::fs::write(fake_py.join("h5py.py"), "class _D:\n def __init__(s,d): s._d=d\n def __getitem__(s,_): return s._d\nclass File:\n def __init__(s,*a):\n  p=[[0.0,5.0,0.0,5.0]]*6\n  g={'unwrappedPhase':_D(p),'coherenceMagnitude':_D([[0.8]*4]*4),'connectedComponents':_D([[1]*4]*4),'ionospherePhaseScreen':_D(p),'ionospherePhaseScreenUncertainty':_D([[2.1,2.2,2.3,2.4]]*4)}\n  s._m={'science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram':{'HH':g}}\n def __enter__(s): return s\n def __exit__(s,*a): return False\n def __contains__(s,k): return k in s._m\n def __getitem__(s,k): return s._m[k]\n").unwrap();
-        std::fs::write(fake_py.join("numpy.py"), "import math,statistics\nclass _A:\n def __init__(s,d): s.d=d; s.ndim=2 if d and isinstance(d[0],list) else 1; s.shape=(len(d),len(d[0])) if s.ndim==2 else (len(d),); s.f=[float(x) for r in d for x in r] if s.ndim==2 else [float(x) for x in d]; s.size=len(s.f)\n def __gt__(s,v): return [x>v for x in s.f]\n def __getitem__(s,m): return _A([x for x,k in zip(s.f,m) if k])\nclass _M(list):\n def __and__(s,o): return [a and b for a,b in zip(s,o)]\ndef asarray(x,dtype=float): return _A(x)\ndef isfinite(x): return _M([math.isfinite(v) for v in x.f]) if isinstance(x,_A) else math.isfinite(float(x))\ndef median(x): return statistics.median(x.f if isinstance(x,_A) else x)\ndef nanmedian(a,axis=0): return [statistics.median([a.d[r][c] for r in range(a.shape[0])]) for c in range(a.shape[1])] if axis==0 else [statistics.median(r) for r in a.d]\ndef nanstd(v): return statistics.pstdev(v)\ndef max(v): return __builtins__['max'](v) if isinstance(__builtins__,dict) else __builtins__.max(v)\n").unwrap();
+        // Non-GUNW intermediate files must NOT be counted in nisar_gunw_h5_count.
+        std::fs::write(work.join("RIFG.h5"), b"rifg").unwrap();
+        std::fs::write(work.join("ifgramStack.h5"), b"stack").unwrap();
+        std::fs::write(outputs.join("NISAR_L2_GUNW_mock.h5"), b"gunw").unwrap();
+        std::fs::write(
+            fake_py.join("h5py.py"),
+            "class _D:\n def __init__(s,d,fv=None): s._d=d; s.attrs={'_FillValue':fv} if fv is not None else {}\n def __getitem__(s,_): return s._d\nclass File:\n def __init__(s,p,*a):\n  if 'GUNW' not in str(p): s._m={}; return\n  fv=9.969209968386869e36\n  # Row-wise alternating banding (range-elongated) + fill/cc=0 pixels\n  p_arr=[[0.0,0.0,0.0,0.0],[5.0,5.0,5.0,5.0],[0.0,0.0,0.0,0.0],[5.0,5.0,5.0,5.0]]\n  unc=[[fv,fv,0.4,0.6],[fv,fv,0.5,0.7],[fv,fv,0.4,0.6],[fv,fv,0.5,0.7]]\n  cc=[[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1]]\n  g={'unwrappedPhase':_D(p_arr,fv),'coherenceMagnitude':_D([[0.8]*4]*4),'connectedComponents':_D(cc),'ionospherePhaseScreen':_D(p_arr,fv),'ionospherePhaseScreenUncertainty':_D(unc,fv)}\n  s._m={'science/LSAR/GUNW':True,'science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram':{'HH':g}}\n def __enter__(s): return s\n def __exit__(s,*a): return False\n def __contains__(s,k): return k in s._m\n def __getitem__(s,k): return s._m[k]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fake_py.join("numpy.py"),
+            "import math,statistics\nnan=float('nan')\nclass _M(list):\n def __and__(s,o): return _M([a and b for a,b in zip(s,o)])\n def __or__(s,o): return _M([a or b for a,b in zip(s,o)])\n def __invert__(s): return _M([not a for a in s])\nclass _A:\n def __init__(s,d):\n  if isinstance(d,_A): d=[list(r) for r in d.d] if d.ndim==2 else list(d.f)\n  s.ndim=2 if d and isinstance(d[0],list) else 1\n  s.d=[[float(x) for x in r] for r in d] if s.ndim==2 else None\n  s.f=[float(x) for r in d for x in r] if s.ndim==2 else [float(x) for x in d]\n  s.shape=(len(d),len(d[0])) if s.ndim==2 else (len(d),); s.size=len(s.f)\n def __eq__(s,v): return _M([x==v for x in s.f])\n def __gt__(s,v): return _M([x>v for x in s.f])\n def __lt__(s,v): return _M([x<v for x in s.f])\n def __getitem__(s,m): return _A([x for x,k in zip(s.f,m) if k])\n def __setitem__(s,m,v):\n  s.f=[v if k else x for x,k in zip(s.f,m)]\n  if s.ndim==2:\n   cols=s.shape[1]\n   s.d=[s.f[i*cols:(i+1)*cols] for i in range(s.shape[0])]\ndef array(x,dtype=float,copy=True): return _A(x)\ndef asarray(x,dtype=float): return _A(x)\ndef abs(x): return _A([__builtins__['abs'](v) if isinstance(__builtins__,dict) else __builtins__.abs(v) for v in x.f])\ndef isfinite(x): return _M([math.isfinite(v) for v in x.f]) if isinstance(x,_A) else math.isfinite(float(x))\ndef median(x): return statistics.median(x.f if isinstance(x,_A) else x)\ndef nanmedian(a,axis=0):\n if axis==0:\n  out=[]\n  for c in range(a.shape[1]):\n   vs=[a.d[r][c] for r in range(a.shape[0]) if math.isfinite(a.d[r][c])]\n   out.append(statistics.median(vs) if vs else nan)\n  return out\n return [statistics.median([v for v in r if math.isfinite(v)]) if any(math.isfinite(v) for v in r) else nan for r in a.d]\ndef nanstd(v):\n vs=[x for x in v if math.isfinite(x)]\n return statistics.pstdev(vs) if vs else nan\ndef max(v): return __builtins__['max'](v) if isinstance(__builtins__,dict) else __builtins__.max(v)\n",
+        )
+        .unwrap();
 
         let mut spec = spec_with(
             I3,
@@ -627,11 +779,13 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(zw.join("qc/qc_metrics.json")).unwrap())
                 .unwrap();
         assert_eq!(metrics["nisar_gunw_h5_count"], 1);
-        assert_eq!(metrics["earthscope_iono_uncertainty_warning"], true);
-        assert_eq!(metrics["range_banding_detected"], true);
+        // Fill values (9.969e36) and cc=0 masked out -> median is ~0.55 rad (no false warning!).
+        assert_eq!(metrics["earthscope_iono_uncertainty_warning"], false);
         assert!(metrics["median_ionosphere_uncertainty_rad"]
             .as_f64()
-            .is_some_and(|v| (v - 2.25).abs() < 1e-6));
+            .is_some_and(|v| (v - 0.55).abs() < 1e-6));
+        // Row-wise alternating banding detected by bidirectional anisotropy ratio!
+        assert_eq!(metrics["range_banding_detected"], true);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1545,6 +1545,28 @@ def export_dolphin_pairs(args: argparse.Namespace) -> tuple[int, str, list[str],
     return paired, dem_mode, similarity_files, geom
 
 
+def _read_masked_gunw_array(ds, np, cc_zero=None):
+    arr = np.array(ds[()], dtype=float, copy=True)
+    fv = None
+    if hasattr(ds, "attrs") and "_FillValue" in ds.attrs:
+        fv = ds.attrs["_FillValue"]
+    if fv is not None:
+        try:
+            if hasattr(fv, "flat"):
+                fv = fv.flat[0]
+            elif isinstance(fv, (list, tuple)) and fv:
+                fv = fv[0]
+            fv_f = float(fv)
+            if np.isfinite(fv_f):
+                arr[arr == fv_f] = np.nan
+        except Exception:
+            pass
+    arr[~np.isfinite(arr) | (np.abs(arr) > 1e10)] = np.nan
+    if cc_zero is not None and getattr(cc_zero, "shape", None) == getattr(arr, "shape", None):
+        arr[cc_zero] = np.nan
+    return arr
+
+
 def inspect_nisar_gunw_qc(freq: str) -> dict:
     result = {{
         "nisar_gunw_h5_count": 0,
@@ -1556,16 +1578,18 @@ def inspect_nisar_gunw_qc(freq: str) -> dict:
         "range_banding_score": None,
         "range_banding_detected": False,
     }}
-    candidates = [
-        p for p in sorted(WORK_DIR.rglob("*.h5"))
-        if p.is_file() and not p.is_symlink() and p.name.lower() not in DERIVED_H5_ALLOWLIST
-    ]
-    outputs_dir = ZONE_W / "outputs"
-    if outputs_dir.is_dir():
-        for p in sorted(outputs_dir.rglob("*.h5")):
-            if p.is_file() and not p.is_symlink() and p.name.lower() not in DERIVED_H5_ALLOWLIST:
+    candidates = []
+    seen_files = set()
+    for base_dir in (WORK_DIR, ZONE_W / "outputs"):
+        if not base_dir.is_dir():
+            continue
+        for p in sorted(base_dir.rglob("*.h5")):
+            if not p.is_file() or p.is_symlink() or p.name.lower() in DERIVED_H5_ALLOWLIST:
+                continue
+            key = str(p.resolve())
+            if key not in seen_files:
+                seen_files.add(key)
                 candidates.append(p)
-    result["nisar_gunw_h5_count"] = len(candidates)
     if not candidates:
         return result
     try:
@@ -1585,44 +1609,71 @@ def inspect_nisar_gunw_qc(freq: str) -> dict:
     unc_medians = []
     banding_scores = []
     freq_group = f"frequency{{freq}}"
+    gunw_count = 0
     for h5_path in candidates:
         try:
             with h5py.File(h5_path, "r") as h5:
-                base_paths = [
-                    f"science/LSAR/GUNW/grids/{{freq_group}}/unwrappedInterferogram",
-                    f"science/LSAR/GUNW/grids/{{freq_group}}",
-                    freq_group,
+                bands = [
+                    b for b in ("LSAR", "SSAR")
+                    if f"science/{{b}}/GUNW" in h5 or f"/science/{{b}}/GUNW" in h5
                 ]
+                if not bands:
+                    continue
+                gunw_count += 1
+                seen_groups = set()
                 search_groups = []
-                for bp in base_paths:
-                    if bp in h5:
-                        grp = h5[bp]
-                        search_groups.append(grp)
-                        if hasattr(grp, "keys"):
-                            for sub_k in sorted(grp.keys()):
-                                sub_obj = grp[sub_k]
-                                if hasattr(sub_obj, "keys"):
-                                    search_groups.append(sub_obj)
+                for band in bands:
+                    ui_path = f"science/{{band}}/GUNW/grids/{{freq_group}}/unwrappedInterferogram"
+                    if ui_path not in h5:
+                        continue
+                    ui_grp = h5[ui_path]
+                    added_pol = False
+                    if hasattr(ui_grp, "keys"):
+                        for pol in sorted(ui_grp.keys()):
+                            sub = ui_grp[pol]
+                            if hasattr(sub, "keys"):
+                                gkey = f"{{ui_path}}/{{pol}}"
+                                if gkey not in seen_groups:
+                                    seen_groups.add(gkey)
+                                    search_groups.append(sub)
+                                    added_pol = True
+                    if not added_pol and ui_path not in seen_groups:
+                        seen_groups.add(ui_path)
+                        search_groups.append(ui_grp)
                 for grp in search_groups:
+                    cc_zero = None
+                    if "connectedComponents" in grp:
+                        layers_found["connectedComponents"] = True
+                        try:
+                            cc_arr = np.asarray(grp["connectedComponents"][()], dtype=float)
+                            cc_zero = cc_arr == 0.0
+                        except Exception:
+                            cc_zero = None
                     for lname in layer_names:
-                        if lname in grp:
-                            layers_found[lname] = True
-                            if lname == "ionospherePhaseScreenUncertainty":
-                                arr = np.asarray(grp[lname][()], dtype=float)
-                                valid = arr[np.isfinite(arr) & (arr > 0.0)]
-                                if valid.size > 0:
-                                    unc_medians.append(float(np.median(valid)))
-                            elif lname in ("ionospherePhaseScreen", "unwrappedPhase"):
-                                arr = np.asarray(grp[lname][()], dtype=float)
-                                if arr.ndim == 2 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
-                                    col_med = np.nanmedian(arr, axis=0)
-                                    row_med = np.nanmedian(arr, axis=1)
-                                    col_std = float(np.nanstd(col_med))
-                                    row_std = float(np.nanstd(row_med))
-                                    if np.isfinite(col_std) and np.isfinite(row_std) and col_std > 1e-6:
-                                        banding_scores.append(col_std / max(row_std, 1e-3))
+                        if lname not in grp:
+                            continue
+                        layers_found[lname] = True
+                        if lname == "ionospherePhaseScreenUncertainty":
+                            arr = _read_masked_gunw_array(grp[lname], np, cc_zero)
+                            valid = arr[np.isfinite(arr) & (arr > 0.0) & (arr < 1e6)]
+                            if valid.size > 0:
+                                unc_medians.append(float(np.median(valid)))
+                        elif lname in ("ionospherePhaseScreen", "unwrappedPhase"):
+                            arr = _read_masked_gunw_array(grp[lname], np, cc_zero)
+                            if arr.ndim == 2 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
+                                col_med = np.nanmedian(arr, axis=0)
+                                row_med = np.nanmedian(arr, axis=1)
+                                col_std = float(np.nanstd(col_med))
+                                row_std = float(np.nanstd(row_med))
+                                if np.isfinite(col_std) and np.isfinite(row_std) and (col_std > 1e-6 or row_std > 1e-6):
+                                    score = max(
+                                        col_std / max(row_std, 1e-3),
+                                        row_std / max(col_std, 1e-3),
+                                    )
+                                    banding_scores.append(score)
         except Exception:
             continue
+    result["nisar_gunw_h5_count"] = gunw_count
     result["nisar_gunw_layers_present"] = layers_found
     if unc_medians:
         med_unc = float(np.median(unc_medians))

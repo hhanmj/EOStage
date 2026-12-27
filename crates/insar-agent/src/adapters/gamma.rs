@@ -17,7 +17,7 @@ use crate::insar_engine_adapter::{
     InsarStackJobSpec as Spec, LicenseProbeStatus, MintpyBridgeOutput as Bridge,
     SubmittedJobHandle as Hdl,
 };
-use crate::remote_transport::RemoteTransportExecutor as Tx;
+use crate::remote_transport::{is_untrusted_temp_posix_path, RemoteTransportExecutor as Tx};
 
 pub const REQUIRED_GAMMA_BINARIES: &[&str] = &[
     "ScanSAR_burst_tab",
@@ -30,8 +30,14 @@ pub const REQUIRED_GAMMA_BINARIES: &[&str] = &[
     "rascc_mask",
     "mcf",
     "gc_map",
+    "geocode",
     "geocode_back",
+    "create_offset",
+    "phase_sim_orb",
+    "SLC_diff_intf",
+    "create_diff_par",
 ];
+pub const MINTPY_GAMMA_BINARIES: &[&str] = &["base_orbit", "base_perp", "SLC_corners"];
 const GAMMA_BIN_SUBDIRS: &[&str] = &["ISP/bin", "DIFF/bin", "DISP/bin", "LAT/bin", "bin"];
 const LICENSE_ERR_MARKERS: &[&str] = &[
     "license expired",
@@ -44,6 +50,15 @@ const LICENSE_ERR_MARKERS: &[&str] = &[
     "unlicensed",
     "flexlm",
     "hasp",
+    "expired",
+    "sentinel",
+    "codemeter",
+    "wibu",
+    "dongle",
+    "shared libraries",
+    "cannot open shared object",
+    "command not found",
+    "segmentation fault",
 ];
 const BRIDGING_WARN: &str = "GAMMA mcf does not emit SNAPHU connected components (conncomp); \
      mintpy.unwrapError.method='bridging' is unsupported and downgraded to 'phase_closure'.";
@@ -98,6 +113,11 @@ impl GammaParams {
         }
         if let Some(gh) = p.gamma_home.as_deref() {
             vpath(gh, "gamma_home").map_err(|e| Err::SecurityRejected(e.to_string()))?;
+            if is_untrusted_temp_posix_path(gh) {
+                return Err(Err::SecurityRejected(
+                    "gamma_home disallowed under /tmp, /var/tmp, or /dev/shm".into(),
+                ));
+            }
             if paths_overlap(&s.zone_w_run_dir, gh) {
                 return Err(Err::SecurityRejected("zone_w overlaps gamma_home".into()));
             }
@@ -132,18 +152,56 @@ fn infer_gamma_home(explicit: Option<&str>, det: &BTreeMap<String, String>) -> O
     }
 }
 
+/// Fail-closed GAMMA license probe verifier: rejects known error/missing-library
+/// strings AND requires a positive GAMMA `multi_look` banner/usage fingerprint.
 fn detect_license_failure(exit_code: i32, stdout: &str, stderr: &str) -> Option<String> {
     let combined = format!("{stdout}\n{stderr}");
     let lower = combined.to_ascii_lowercase();
     if let Some(m) = LICENSE_ERR_MARKERS.iter().find(|m| lower.contains(*m)) {
         return Some(format!("GAMMA license probe failed (detected '{m}')"));
     }
-    if exit_code == 126 || exit_code == 127 || (exit_code != 0 && combined.trim().is_empty()) {
+    if exit_code == 126 || exit_code == 127 || combined.trim().is_empty() {
         return Some(format!(
             "GAMMA multi_look license probe failed (exit={exit_code})"
         ));
     }
+    let has_banner = (lower.contains("multi_look") || lower.contains("multi-look"))
+        && (lower.contains("usage:")
+            || lower.contains("gamma remote sensing")
+            || lower.contains("mli"));
+    if !has_banner {
+        return Some(format!(
+            "GAMMA multi_look probe output missing expected GAMMA banner/usage (exit={exit_code})"
+        ));
+    }
     None
+}
+
+fn probe_gamma_home_fallbacks(
+    tx: &dyn Tx,
+    c: &Flag,
+    gamma_home: &str,
+    bins: &[&str],
+    det: &mut BTreeMap<String, String>,
+) -> Res<bool> {
+    let root = gamma_home.trim_end_matches('/');
+    let mut ml_from_gh = false;
+    for &bin in bins {
+        if det.contains_key(bin) {
+            continue;
+        }
+        for sub in GAMMA_BIN_SUBDIRS {
+            let cand = format!("{root}/{sub}/{bin}");
+            if run_probe(tx, &["test", "-x", &cand], c)?.exit_code == 0 {
+                det.insert(bin.to_owned(), cand);
+                if bin == "multi_look" {
+                    ml_from_gh = true;
+                }
+                break;
+            }
+        }
+    }
+    Ok(ml_from_gh)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -155,6 +213,7 @@ impl GammaAdapter {
     }
 
     fn render_mintpy_cfg(p: &GammaParams, work_dir: &str) -> (String, Vec<String>) {
+        let rlks = p.rlks.unwrap_or(10);
         let (uw, downgraded) = p.effective_unwrap_error();
         let qc_w = downgraded
             .then(|| BRIDGING_WARN.to_owned())
@@ -162,11 +221,11 @@ impl GammaAdapter {
             .collect();
         let cfg = format!(
             "mintpy.load.processor         = gamma\n\
-             mintpy.load.unwFile           = {work_dir}/interferograms/*/*.diff.unw\n\
-             mintpy.load.corFile           = {work_dir}/interferograms/*/*.cc\n\
-             mintpy.load.demFile           = {work_dir}/geom_reference/sim_*.rdc.dem\n\
-             mintpy.load.lookupYFile       = {work_dir}/geom_reference/sim_*.lt_fine\n\
-             mintpy.load.lookupXFile       = {work_dir}/geom_reference/sim_*.lt_fine\n\
+             mintpy.load.unwFile           = {work_dir}/interferograms/*/diff_*_{rlks}rlks.unw\n\
+             mintpy.load.corFile           = {work_dir}/interferograms/*/filt_*_{rlks}rlks.cor\n\
+             mintpy.load.demFile           = {work_dir}/geom_reference/sim_*_{rlks}rlks.rdc.dem\n\
+             mintpy.load.lookupYFile       = {work_dir}/geom_reference/sim_*_{rlks}rlks.UTM_TO_RDC\n\
+             mintpy.load.lookupXFile       = {work_dir}/geom_reference/sim_*_{rlks}rlks.UTM_TO_RDC\n\
              mintpy.unwrapError.method     = {uw}\n"
         );
         (cfg, qc_w)
@@ -187,20 +246,9 @@ impl InsarEngineAdapter for GammaAdapter {
             w.push(BRIDGING_WARN.to_owned());
         }
         probe_bins(tx, c, REQUIRED_GAMMA_BINARIES, &mut det)?;
+        let mut ml_from_gh = false;
         if let Some(gh) = p.gamma_home.as_deref() {
-            let root = gh.trim_end_matches('/');
-            for &bin in REQUIRED_GAMMA_BINARIES {
-                if det.contains_key(bin) {
-                    continue;
-                }
-                for sub in GAMMA_BIN_SUBDIRS {
-                    let cand = format!("{root}/{sub}/{bin}");
-                    if run_probe(tx, &["test", "-x", &cand], c)?.exit_code == 0 {
-                        det.insert(bin.to_owned(), cand);
-                        break;
-                    }
-                }
-            }
+            ml_from_gh = probe_gamma_home_fallbacks(tx, c, gh, REQUIRED_GAMMA_BINARIES, &mut det)?;
         }
         let missing: Vec<&str> = REQUIRED_GAMMA_BINARIES
             .iter()
@@ -214,32 +262,74 @@ impl InsarEngineAdapter for GammaAdapter {
             ));
         }
         let (lic_status, ver) = if let Some(ml) = det.get("multi_look").cloned() {
-            let cmd = if ml.ends_with("/multi_look") && vpath(&ml, "ml").is_ok() {
-                ml.as_str()
-            } else {
-                "multi_look"
-            };
-            let out = run_probe(tx, &[cmd], c)?;
-            if let Some(reason) = detect_license_failure(out.exit_code, &out.stdout, &out.stderr) {
-                blk.push(reason);
+            let mut blocked_path = false;
+            if ml.starts_with('/')
+                && (is_untrusted_temp_posix_path(&ml) || paths_overlap(&s.zone_w_run_dir, &ml))
+            {
+                blk.push(format!(
+                    "refusing to execute untrusted multi_look candidate '{ml}'"
+                ));
+                blocked_path = true;
+            } else if ml_from_gh {
+                let bin_w = run_probe(tx, &["test", "-w", &ml], c)?.exit_code == 0;
+                let dir_w = posix_dirname(&ml)
+                    .map(|d| run_probe(tx, &["test", "-w", d], c).map(|o| o.exit_code == 0))
+                    .transpose()?
+                    .unwrap_or(false);
+                if bin_w || dir_w {
+                    blk.push(format!(
+                        "refusing to execute writable gamma_home multi_look candidate '{ml}'"
+                    ));
+                    blocked_path = true;
+                }
+            }
+            if blocked_path {
                 (LicenseProbeStatus::MissingOrExpired, None)
-            } else if !missing.is_empty() {
-                (LicenseProbeStatus::MissingOrExpired, None)
             } else {
-                let v = out
-                    .stdout
-                    .lines()
-                    .chain(out.stderr.lines())
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .map(str::to_owned);
-                (LicenseProbeStatus::ValidExternal, v)
+                let cmd = if ml.ends_with("/multi_look") && vpath(&ml, "ml").is_ok() {
+                    ml.as_str()
+                } else {
+                    "multi_look"
+                };
+                let out = run_probe(tx, &[cmd], c)?;
+                if let Some(reason) =
+                    detect_license_failure(out.exit_code, &out.stdout, &out.stderr)
+                {
+                    blk.push(reason);
+                    (LicenseProbeStatus::MissingOrExpired, None)
+                } else if !missing.is_empty() {
+                    (LicenseProbeStatus::MissingOrExpired, None)
+                } else {
+                    let v = out
+                        .stdout
+                        .lines()
+                        .chain(out.stderr.lines())
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_owned);
+                    (LicenseProbeStatus::ValidExternal, v)
+                }
             }
         } else {
             blk.push("GAMMA license cannot be verified because multi_look is missing".into());
             (LicenseProbeStatus::MissingOrExpired, None)
         };
         if s.run_remote_mintpy {
+            probe_bins(tx, c, MINTPY_GAMMA_BINARIES, &mut det)?;
+            if let Some(gh) = p.gamma_home.as_deref() {
+                let _ = probe_gamma_home_fallbacks(tx, c, gh, MINTPY_GAMMA_BINARIES, &mut det)?;
+            }
+            let miss_mp: Vec<&str> = MINTPY_GAMMA_BINARIES
+                .iter()
+                .copied()
+                .filter(|b| !det.contains_key(*b))
+                .collect();
+            if !miss_mp.is_empty() {
+                blk.push(format!(
+                    "missing GAMMA binaries required by MintPy prep_gamma: {}",
+                    miss_mp.join(", ")
+                ));
+            }
             probe_bins(tx, c, &["smallbaselineApp.py"], &mut det)?;
             if !det.contains_key("smallbaselineApp.py") {
                 blk.push("smallbaselineApp.py not found in remote PATH".into());
@@ -268,9 +358,11 @@ impl InsarEngineAdapter for GammaAdapter {
             p.adf_overlap.unwrap_or(0.75),
         );
         let (bx, by) = (p.cc_bx.unwrap_or(5), p.cc_by.unwrap_or(5));
+        let cc_win: u32 = 5;
+        let adf_step: u32 = ((nfft as f64) * (1.0 - ov)).round().max(1.0) as u32;
         let (uw, downgraded) = p.effective_unwrap_error();
         let mut guardrails = vec![
-            format!("GAMMA CLI chain {rlks}rlks_{azlks}alks adf={alpha:.2}/{nfft}"),
+            format!("GAMMA CLI chain {rlks}rlks_{azlks}alks adf={alpha:.2}/{nfft}/win{cc_win}/step{adf_step}"),
             format!("GAMMA MintPy unwrapError.method={uw} (no SNAPHU conncomp)"),
         ];
         let mut warnings = pre.warnings.clone();
@@ -291,13 +383,15 @@ impl InsarEngineAdapter for GammaAdapter {
                 Self::render_mintpy_cfg(&p, &work).0,
                 0o640,
             ));
-            let b = format!(
-                "\nmkdir -p -- {}\ncd -- {}\nsmallbaselineApp.py {}\n",
-                q(&mdir),
-                q(&mdir),
-                q(&mcfg)
-            );
-            (b, Some(mdir))
+            (
+                format!(
+                    "\nmkdir -p -- {}\ncd -- {}\nsmallbaselineApp.py {}\n",
+                    q(&mdir),
+                    q(&mdir),
+                    q(&mcfg)
+                ),
+                Some(mdir),
+            )
         } else {
             (String::new(), None)
         };
@@ -312,16 +406,26 @@ impl InsarEngineAdapter for GammaAdapter {
             ),
             0o750,
         ));
+        let mut pre_env = pre.clone();
         let extra_env = match infer_gamma_home(p.gamma_home.as_deref(), &pre.detected_binaries) {
-            Some(gh) if vpath(&gh, "gamma_home").is_ok() => {
+            Some(gh) if vpath(&gh, "gamma_home").is_ok() && !is_untrusted_temp_posix_path(&gh) => {
                 guardrails.push(format!("GAMMA_HOME={gh}"));
-                format!("export GAMMA_HOME={}\n", q(&gh))
+                for (i, sub) in GAMMA_BIN_SUBDIRS.iter().enumerate() {
+                    pre_env
+                        .detected_binaries
+                        .insert(format!("_gamma_dir_{i}"), format!("{gh}/{sub}/_dir"));
+                }
+                let lib_q = q(&format!("{gh}/lib"));
+                format!(
+                    "export GAMMA_HOME={}\nexport LD_LIBRARY_PATH={lib_q}\"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n",
+                    q(&gh)
+                )
             }
             _ => String::new(),
         };
         let preamble = render_sbatch_preamble(
             s,
-            pre,
+            &pre_env,
             p.conda_env_dir.as_deref(),
             &extra_env,
             &format!("eo_{}", s.run_id),
@@ -335,32 +439,61 @@ impl InsarEngineAdapter for GammaAdapter {
         );
         let body = format!(
             "{preamble}\nWORK_DIR={work_q}\nSLC_RO_DIR={slc_q}\nDEM_RO_PATH={dem_q}\nAOI_SNWE={bbox_q}\n\
+             read -r AOI_S AOI_N AOI_W AOI_E <<< \"$AOI_SNWE\"\n\
              mkdir -p -- \"$WORK_DIR/slc\" \"$WORK_DIR/rslc\" \"$WORK_DIR/interferograms\" \"$WORK_DIR/geom_reference\"\n\
              cd -- \"$WORK_DIR\"\n\
              mapfile -t zip_files < <(find \"$SLC_RO_DIR\" -maxdepth 2 -type f -name '*.zip' | LC_ALL=C sort)\n\
              if [ \"${{#zip_files[@]}}\" -lt 2 ]; then echo \"Expected >= 2 S1 .zip SLCs\" >&2; exit 1; fi\n\
-             dates=()\n\
+             raw_dates=()\n\
              for zf in \"${{zip_files[@]}}\"; do\n\
                base=$(basename \"$zf\" .zip)\n\
                dt=$(printf '%s' \"$base\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf '%s' \"$base\")\n\
-               dates+=(\"$dt\"); mkdir -p -- \"$WORK_DIR/slc/$dt\"\n\
-               ScanSAR_burst_tab \"$zf\" \"$WORK_DIR/slc/$dt/burst_tab\" $AOI_SNWE\n\
+               raw_dates+=(\"$dt\"); mkdir -p -- \"$WORK_DIR/slc/$dt\"\n\
+               ScanSAR_burst_tab \"$zf\" \"$WORK_DIR/slc/$dt/burst_tab\" \"$AOI_S\" \"$AOI_N\" \"$AOI_W\" \"$AOI_E\"\n\
                S1_import_SLC_from_zip \"$zf\" \"$WORK_DIR/slc/$dt/$dt\" 0 1 \"$WORK_DIR/slc/$dt/burst_tab\"\n\
-               SLC_mosaic_S1_TOPS \"$WORK_DIR/slc/$dt/slc_tab\" \"$WORK_DIR/slc/$dt/$dt.slc\" \"$WORK_DIR/slc/$dt/$dt.slc.par\" {rlks} {azlks}\n\
+             done\n\
+             mapfile -t dates < <(printf '%s\\n' \"${{raw_dates[@]}}\" | LC_ALL=C sort -u)\n\
+             if [ \"${{#dates[@]}}\" -lt 2 ]; then echo \"Expected >= 2 unique acquisition dates\" >&2; exit 1; fi\n\
+             for dt in \"${{dates[@]}}\"; do\n\
+               SLCTAB=\"$WORK_DIR/slc/$dt/slc_tab\"; : > \"$SLCTAB\"\n\
+               while IFS= read -r sw; do\n\
+                 printf '%s %s.par %s.tops_par\\n' \"$sw\" \"$sw\" \"$sw\" >> \"$SLCTAB\"\n\
+               done < <(find \"$WORK_DIR/slc/$dt\" -maxdepth 1 -type f -name \"${{dt}}*.iw*.slc\" | LC_ALL=C sort)\n\
+               if [ ! -s \"$SLCTAB\" ]; then printf '%s %s.par %s.tops_par\\n' \"$WORK_DIR/slc/$dt/$dt.slc\" \"$WORK_DIR/slc/$dt/$dt.slc\" \"$WORK_DIR/slc/$dt/$dt.slc\" > \"$SLCTAB\"; fi\n\
+               SLC_mosaic_S1_TOPS \"$SLCTAB\" \"$WORK_DIR/slc/$dt/$dt.slc\" \"$WORK_DIR/slc/$dt/$dt.slc.par\" {rlks} {azlks}\n\
              done\n\
              REF_DATE=\"${{dates[0]}}\"\n\
-             multi_look \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc\" \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" \"$WORK_DIR/rslc/$REF_DATE.mli\" \"$WORK_DIR/rslc/$REF_DATE.mli.par\" {rlks} {azlks}\n\
-             gc_map \"$WORK_DIR/rslc/$REF_DATE.mli.par\" - \"$DEM_RO_PATH\" \"$WORK_DIR/geom_reference/dem.par\" \"$WORK_DIR/geom_reference/sim_${{REF_DATE}}.dem\" \"$WORK_DIR/geom_reference/sim_${{REF_DATE}}.lt_fine\" 1 1 \"$WORK_DIR/geom_reference/sim_${{REF_DATE}}.rdc.dem\"\n\
+             REF_MLI=\"$WORK_DIR/rslc/${{REF_DATE}}_{rlks}rlks.mli\"\n\
+             REF_MLI_PAR=\"${{REF_MLI}}.par\"\n\
+             multi_look \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc\" \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" \"$REF_MLI\" \"$REF_MLI_PAR\" {rlks} {azlks}\n\
+             if [ -r \"${{DEM_RO_PATH}}.par\" ]; then\n\
+               DEM_IN=\"$DEM_RO_PATH\"; DEM_PAR_IN=\"${{DEM_RO_PATH}}.par\"\n\
+             else\n\
+               DEM_IN=\"$WORK_DIR/geom_reference/input.dem\"; DEM_PAR_IN=\"$WORK_DIR/geom_reference/input.dem.par\"\n\
+               if command -v dem_import >/dev/null 2>&1; then dem_import \"$DEM_RO_PATH\" \"$DEM_IN\" \"$DEM_PAR_IN\"; else srtm2dem \"$DEM_RO_PATH\" \"$DEM_IN\" \"$DEM_PAR_IN\"; fi\n\
+             fi\n\
+             GEOM_PFX=\"$WORK_DIR/geom_reference/sim_${{REF_DATE}}_{rlks}rlks\"\n\
+             gc_map \"$REF_MLI_PAR\" - \"$DEM_PAR_IN\" \"$DEM_IN\" \"${{GEOM_PFX}}.utm.dem.par\" \"${{GEOM_PFX}}.utm.dem\" \"${{GEOM_PFX}}.UTM_TO_RDC\" 1 1\n\
+             DEM_WIDTH=$(awk '/^width:/ {{print $2}}' \"${{GEOM_PFX}}.utm.dem.par\")\n\
+             MLI_WIDTH=$(awk '/^range_samples:/ {{print $2}}' \"$REF_MLI_PAR\")\n\
+             MLI_NLINES=$(awk '/^azimuth_lines:/ {{print $2}}' \"$REF_MLI_PAR\")\n\
+             create_diff_par \"$REF_MLI_PAR\" - \"${{GEOM_PFX}}.diff_par\" 1 0\n\
+             geocode \"${{GEOM_PFX}}.UTM_TO_RDC\" \"${{GEOM_PFX}}.utm.dem\" \"$DEM_WIDTH\" \"${{GEOM_PFX}}.rdc.dem\" \"$MLI_WIDTH\" \"$MLI_NLINES\" 2 0\n\
              for ((i=1; i<${{#dates[@]}}; i++)); do\n\
-               SEC_DATE=\"${{dates[$i]}}\"; PAIR_DIR=\"$WORK_DIR/interferograms/${{REF_DATE}}_${{SEC_DATE}}\"; mkdir -p -- \"$PAIR_DIR\"\n\
-               S1_coreg_TOPS \"$WORK_DIR/slc/$REF_DATE/slc_tab\" \"$REF_DATE\" \"$WORK_DIR/slc/$SEC_DATE/slc_tab\" \"$SEC_DATE\" \"$WORK_DIR/rslc/$SEC_DATE.rslc_tab\" \"$WORK_DIR/geom_reference/sim_${{REF_DATE}}.rdc.dem\" {rlks} {azlks}\n\
-               multi_look \"$WORK_DIR/rslc/$SEC_DATE.rslc\" \"$WORK_DIR/rslc/$SEC_DATE.rslc.par\" \"$WORK_DIR/rslc/$SEC_DATE.mli\" \"$WORK_DIR/rslc/$SEC_DATE.mli.par\" {rlks} {azlks}\n\
-               WIDTH=$(awk '/^range_samples:/ {{print $2}}' \"$WORK_DIR/rslc/$REF_DATE.mli.par\")\n\
-               cc_wave \"$PAIR_DIR/pair.int\" \"$WORK_DIR/rslc/$REF_DATE.mli\" \"$WORK_DIR/rslc/$SEC_DATE.mli\" \"$PAIR_DIR/pair.cc\" \"$WIDTH\" {bx} {by} 0\n\
-               adf \"$PAIR_DIR/pair.int\" \"$PAIR_DIR/pair.adf.int\" \"$PAIR_DIR/pair.cc\" \"$WIDTH\" {alpha:.2} {nfft} {ov:.2}\n\
-               rascc_mask \"$PAIR_DIR/pair.cc\" \"$WORK_DIR/rslc/$REF_DATE.mli\" \"$WIDTH\" 1 1 0 1 1 0.25 0.0 0.1 0.9 1.0 0.35 1 \"$PAIR_DIR/pair.mask.bmp\"\n\
-               mcf \"$PAIR_DIR/pair.adf.int\" \"$PAIR_DIR/pair.cc\" \"$PAIR_DIR/pair.mask.bmp\" \"$PAIR_DIR/pair.diff.unw\" \"$WIDTH\" 1\n\
-               geocode_back \"$PAIR_DIR/pair.diff.unw\" \"$WIDTH\" \"$WORK_DIR/geom_reference/sim_${{REF_DATE}}.lt_fine\" \"$PAIR_DIR/pair.geo.unw\" \"$WIDTH\" 0 0 0\n\
+               SEC_DATE=\"${{dates[$i]}}\"; PAIR=\"${{REF_DATE}}_${{SEC_DATE}}\"; PAIR_DIR=\"$WORK_DIR/interferograms/$PAIR\"; mkdir -p -- \"$PAIR_DIR\"\n\
+               (cd -- \"$WORK_DIR/rslc\" && S1_coreg_TOPS \"$WORK_DIR/slc/$REF_DATE/slc_tab\" \"$REF_DATE\" \"$WORK_DIR/slc/$SEC_DATE/slc_tab\" \"$SEC_DATE\" \"$WORK_DIR/rslc/$SEC_DATE.rslc_tab\" \"${{GEOM_PFX}}.rdc.dem\" {rlks} {azlks})\n\
+               SEC_MLI=\"$WORK_DIR/rslc/${{SEC_DATE}}_{rlks}rlks.mli\"; SEC_MLI_PAR=\"${{SEC_MLI}}.par\"\n\
+               multi_look \"$WORK_DIR/rslc/$SEC_DATE.rslc\" \"$WORK_DIR/rslc/$SEC_DATE.rslc.par\" \"$SEC_MLI\" \"$SEC_MLI_PAR\" {rlks} {azlks}\n\
+               ln -sf \"$REF_MLI_PAR\" \"$PAIR_DIR/${{REF_DATE}}_{rlks}rlks.mli.par\"\n\
+               ln -sf \"$SEC_MLI_PAR\" \"$PAIR_DIR/${{SEC_DATE}}_{rlks}rlks.mli.par\"\n\
+               create_offset \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" \"$WORK_DIR/rslc/$SEC_DATE.rslc.par\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.off\" 1 {rlks} {azlks} 0\n\
+               phase_sim_orb \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" \"$WORK_DIR/rslc/$SEC_DATE.rslc.par\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.off\" \"${{GEOM_PFX}}.rdc.dem\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.sim_unw\" \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" - - 1 1\n\
+               SLC_diff_intf \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc\" \"$WORK_DIR/rslc/$SEC_DATE.rslc\" \"$WORK_DIR/slc/$REF_DATE/$REF_DATE.slc.par\" \"$WORK_DIR/rslc/$SEC_DATE.rslc.par\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.off\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.sim_unw\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.int\" {rlks} {azlks} 0 0 0.2 1 1\n\
+               cc_wave \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.int\" \"$REF_MLI\" \"$SEC_MLI\" \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.cor\" \"$MLI_WIDTH\" {bx} {by} 0\n\
+               adf \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.int\" \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.int\" \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.cor\" \"$MLI_WIDTH\" {alpha:.2} {nfft} {cc_win} {adf_step}\n\
+               rascc_mask \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.cor\" \"$REF_MLI\" \"$MLI_WIDTH\" 1 1 0 1 1 0.25 0.0 0.1 0.9 1.0 0.35 1 \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.mask.bmp\"\n\
+               mcf \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.int\" \"$PAIR_DIR/filt_${{PAIR}}_{rlks}rlks.cor\" \"$PAIR_DIR/${{PAIR}}_{rlks}rlks.mask.bmp\" \"$PAIR_DIR/diff_${{PAIR}}_{rlks}rlks.unw\" \"$MLI_WIDTH\" 1\n\
+               geocode_back \"$PAIR_DIR/diff_${{PAIR}}_{rlks}rlks.unw\" \"$MLI_WIDTH\" \"${{GEOM_PFX}}.UTM_TO_RDC\" \"$PAIR_DIR/geo_${{PAIR}}_{rlks}rlks.unw\" \"$DEM_WIDTH\" 0 0 0\n\
              done\n{mintpy_block}python3 {}\n",
             q(&post_qc_path)
         );
@@ -395,6 +528,7 @@ mod tests {
     fn gamma_pre_ok() -> Pre {
         let mut bins: BTreeMap<String, String> = REQUIRED_GAMMA_BINARIES
             .iter()
+            .chain(MINTPY_GAMMA_BINARIES.iter())
             .map(|b| ((*b).to_owned(), format!("/opt/gamma/ISP/bin/{b}")))
             .collect();
         bins.insert(
@@ -424,9 +558,19 @@ mod tests {
         push_outs(mock, &["", "", "FS 1024-blocks Used Available Cap Mounted\n/dev/gpfs 1000000000 1000 524288000 1% /gpfs\n"]);
     }
 
+    fn out_with(code: i32, stdout: &str, stderr: &str) -> RemoteCommandOutput {
+        RemoteCommandOutput {
+            exit_code: code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            duration_ms: 2,
+            transport_used: ComputeTargetKind::SlurmHpc,
+        }
+    }
+
     #[test]
-    fn gamma_preflight_valid_vs_expired_license_and_missing_binary_blocks_submit() {
-        let (_d1, mock, _c1) = setup_mock_ctrl("gamma_ok");
+    fn gamma_preflight_valid_exit_255_vs_fail_closed_missing_lib_or_banner_and_writable_guard() {
+        let (_d1, mock, _c1) = setup_mock_ctrl("gamma_ok_255");
         let c = Arc::new(AtomicBool::new(false));
         let ad = GammaAdapter::new();
         let mut spec = spec_with(G, "S1", r#"{"gamma_home":"/opt/gamma"}"#);
@@ -434,46 +578,98 @@ mod tests {
         for b in REQUIRED_GAMMA_BINARIES {
             mock.push_exec_stdout(format!("/opt/gamma/ISP/bin/{b}\n"));
         }
-        mock.push_exec_stdout("*** Multi-look processing (GAMMA v20240620) ***\n");
+        // Real GAMMA multi_look prints usage banner and exits -1 (255).
+        mock.push_exec_result(Ok(out_with(
+            255,
+            "*** Multi-look processing (GAMMA Remote Sensing v20240620) ***\nusage: multi_look <SLC> <SLC_par> <MLI> <MLI_par> <rlks> <azlks>\n",
+            "",
+        )));
+        for b in MINTPY_GAMMA_BINARIES {
+            mock.push_exec_stdout(format!("/opt/gamma/ISP/bin/{b}\n"));
+        }
         mock.push_exec_stdout("/opt/mamba/envs/mintpy/bin/smallbaselineApp.py\n");
         push_zones(&mock);
         let pre = ad.preflight(&spec, mock.as_ref(), &c).unwrap();
         assert!(pre.passed && pre.license_status == LicenseProbeStatus::ValidExternal);
+        assert!(pre.detected_binaries.contains_key("base_perp"));
         assert!(pre.detected_binaries.contains_key("smallbaselineApp.py"));
 
-        // Expired license -> MissingOrExpired & blocks plan_and_generate_scripts.
-        let (_d2, mock_exp, _c2) = setup_mock_ctrl("gamma_exp");
-        let s_exp = spec_with(G, "S1", "{}");
-        for b in REQUIRED_GAMMA_BINARIES {
-            mock_exp.push_exec_stdout(format!("/opt/gamma/ISP/bin/{b}\n"));
+        // Fail-closed: exit 1 with missing shared library or missing banner -> MissingOrExpired.
+        for (tag, code, stdout, stderr) in [
+            (
+                "gamma_lib",
+                1,
+                "",
+                "multi_look: error while loading shared libraries: libfftw3f.so.3: cannot open shared object file\n",
+            ),
+            (
+                "gamma_nobanner",
+                1,
+                "ERROR: protection key check failed\n",
+                "",
+            ),
+            (
+                "gamma_exp",
+                1,
+                "",
+                "ERROR: GAMMA software evaluation expired\n",
+            ),
+        ] {
+            let (_d, m, _c) = setup_mock_ctrl(tag);
+            let s = spec_with(G, "S1", "{}");
+            for b in REQUIRED_GAMMA_BINARIES {
+                m.push_exec_stdout(format!("/opt/gamma/ISP/bin/{b}\n"));
+            }
+            m.push_exec_result(Ok(out_with(code, stdout, stderr)));
+            push_zones(&m);
+            let p = ad.preflight(&s, m.as_ref(), &c).unwrap();
+            assert!(
+                !p.passed && p.license_status == LicenseProbeStatus::MissingOrExpired,
+                "case {tag} must fail closed"
+            );
+            assert!(matches!(
+                ad.plan_and_generate_scripts(&s, &p),
+                Err(Err::PreflightBlocked(_))
+            ));
         }
-        mock_exp.push_exec_result(Ok(RemoteCommandOutput {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "ERROR: GAMMA license expired on 2025-12-31\n".into(),
-            duration_ms: 2,
-            transport_used: ComputeTargetKind::SlurmHpc,
-        }));
-        push_zones(&mock_exp);
-        let pre_exp = ad.preflight(&s_exp, mock_exp.as_ref(), &c).unwrap();
-        assert!(!pre_exp.passed && pre_exp.license_status == LicenseProbeStatus::MissingOrExpired);
-        assert!(matches!(
-            ad.plan_and_generate_scripts(&s_exp, &pre_exp),
-            Err(Err::PreflightBlocked(_))
-        ));
 
-        // Missing binaries -> MissingOrExpired.
-        let (_d3, mock_m, _c3) = setup_mock_ctrl("gamma_miss");
-        for _ in REQUIRED_GAMMA_BINARIES {
-            push_fail(&mock_m);
+        // P1-1: gamma_home under /tmp, /var/tmp, /dev/shm rejected immediately.
+        for bad_gh in ["/tmp/evil_gamma", "/var/tmp/gamma", "/dev/shm/gamma"] {
+            assert_sec(ad.preflight(
+                &spec_with(G, "S1", &format!(r#"{{"gamma_home":"{bad_gh}"}}"#)),
+                mock.as_ref(),
+                &c,
+            ));
         }
-        push_zones(&mock_m);
-        let pre_m = ad.preflight(&s_exp, mock_m.as_ref(), &c).unwrap();
-        assert!(!pre_m.passed && pre_m.license_status == LicenseProbeStatus::MissingOrExpired);
+
+        // P1-1: writable gamma_home multi_look candidate is blocked before execution.
+        let (_dw, mw, _cw) = setup_mock_ctrl("gamma_writable");
+        let sw = spec_with(G, "S1", r#"{"gamma_home":"/opt/untrusted_gamma"}"#);
+        for b in REQUIRED_GAMMA_BINARIES {
+            if *b == "multi_look" {
+                push_fail(&mw); // not in PATH -> falls back to gamma_home
+            } else {
+                mw.push_exec_stdout(format!("/opt/gamma/ISP/bin/{b}\n"));
+            }
+        }
+        mw.push_exec_stdout(""); // test -x /opt/untrusted_gamma/ISP/bin/multi_look -> ok
+        mw.push_exec_stdout(""); // test -w multi_look -> writable!
+        push_fail(&mw); // test -w parent dir -> not writable
+        push_zones(&mw);
+        let pw = ad.preflight(&sw, mw.as_ref(), &c).unwrap();
+        assert!(!pw.passed && pw.license_status == LicenseProbeStatus::MissingOrExpired);
+        assert!(pw
+            .blockers
+            .iter()
+            .any(|b| b.contains("writable gamma_home")));
+        assert!(!mw.recorded_calls().iter().any(|call| call
+            .argv
+            .first()
+            .is_some_and(|a| a.ends_with("/multi_look"))));
     }
 
     #[test]
-    fn gamma_golden_10_step_script_forbids_bridging_and_builds_mintpy_bridge() {
+    fn gamma_golden_10_step_script_prep_gamma_contract_and_forbids_bridging() {
         let (dir, mock, ctrl) = setup_mock_ctrl("gamma_gold");
         let c = Arc::new(AtomicBool::new(false));
         let ad = GammaAdapter::new();
@@ -494,20 +690,30 @@ mod tests {
             &entry.content,
             &[
                 "#SBATCH --export=NONE",
-                "export PATH='/opt/gamma/ISP/bin:/opt/mamba/envs/mintpy/bin:/usr/local/bin:/usr/bin:/bin'",
+                "/opt/gamma/ISP/bin",
+                "/opt/gamma/DIFF/bin",
+                "/opt/gamma/DISP/bin",
+                "/opt/gamma/LAT/bin",
                 "export GAMMA_HOME='/opt/gamma'",
+                "export LD_LIBRARY_PATH='/opt/gamma/lib'",
                 "test -r '/gpfs/sar/slc'",
+                "LC_ALL=C sort -u",
                 "ScanSAR_burst_tab",
                 "S1_import_SLC_from_zip",
                 "SLC_mosaic_S1_TOPS",
-                "S1_coreg_TOPS",
-                "multi_look",
-                "cc_wave",
-                "adf",
+                "dem_import",
+                "gc_map \"$REF_MLI_PAR\" - \"$DEM_PAR_IN\" \"$DEM_IN\" \"${GEOM_PFX}.utm.dem.par\" \"${GEOM_PFX}.utm.dem\" \"${GEOM_PFX}.UTM_TO_RDC\" 1 1",
+                "create_diff_par \"$REF_MLI_PAR\" - \"${GEOM_PFX}.diff_par\" 1 0",
+                "geocode \"${GEOM_PFX}.UTM_TO_RDC\" \"${GEOM_PFX}.utm.dem\" \"$DEM_WIDTH\" \"${GEOM_PFX}.rdc.dem\" \"$MLI_WIDTH\" \"$MLI_NLINES\" 2 0",
+                "cd -- \"$WORK_DIR/rslc\" && S1_coreg_TOPS",
+                "create_offset",
+                "phase_sim_orb",
+                "SLC_diff_intf",
+                "cc_wave \"$PAIR_DIR/${PAIR}_12rlks.int\"",
+                "adf \"$PAIR_DIR/${PAIR}_12rlks.int\" \"$PAIR_DIR/filt_${PAIR}_12rlks.int\" \"$PAIR_DIR/filt_${PAIR}_12rlks.cor\" \"$MLI_WIDTH\" 0.60 64 5 16",
                 "rascc_mask",
-                "mcf",
-                "gc_map",
-                "geocode_back",
+                "mcf \"$PAIR_DIR/filt_${PAIR}_12rlks.int\" \"$PAIR_DIR/filt_${PAIR}_12rlks.cor\" \"$PAIR_DIR/${PAIR}_12rlks.mask.bmp\" \"$PAIR_DIR/diff_${PAIR}_12rlks.unw\"",
+                "geocode_back \"$PAIR_DIR/diff_${PAIR}_12rlks.unw\" \"$MLI_WIDTH\" \"${GEOM_PFX}.UTM_TO_RDC\" \"$PAIR_DIR/geo_${PAIR}_12rlks.unw\" \"$DEM_WIDTH\" 0 0 0",
                 "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
                 "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
             ],
@@ -528,11 +734,10 @@ mod tests {
             &br.recommended_mintpy_cfg,
             &[
                 "mintpy.load.processor         = gamma",
-                "mintpy.load.unwFile",
-                "mintpy.load.corFile",
-                "mintpy.load.demFile",
-                "mintpy.load.lookupYFile",
-                "mintpy.load.lookupXFile",
+                "interferograms/*/diff_*_12rlks.unw",
+                "interferograms/*/filt_*_12rlks.cor",
+                "geom_reference/sim_*_12rlks.rdc.dem",
+                "geom_reference/sim_*_12rlks.UTM_TO_RDC",
                 "mintpy.unwrapError.method     = phase_closure",
             ],
         );
@@ -545,10 +750,6 @@ mod tests {
         ));
         assert!(matches!(
             ad.plan_and_generate_scripts(&spec_with(G, "S1", r#"{"adf_alpha":0.95}"#), &pre),
-            Err(Err::InvalidEngineParams(_))
-        ));
-        assert!(matches!(
-            ad.plan_and_generate_scripts(&spec_with(G, "S1", r#"{"adf_nfft":128}"#), &pre),
             Err(Err::InvalidEngineParams(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
