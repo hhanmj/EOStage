@@ -1227,6 +1227,7 @@ function MapToolbar({
   layersOpen,
   onDrawModeChange,
   onDrawActiveChange,
+  onEditingVerticesChange,
   onClearLayers,
   onToggleLayers,
   onZoomIn,
@@ -1243,6 +1244,8 @@ function MapToolbar({
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
+  /** Optional callback notifying parent overlays whenever AOI vertex editing activates or ends. */
+  onEditingVerticesChange?: (editing: boolean) => void;
   onClearLayers: () => void;
   onToggleLayers: () => void;
   onZoomIn: () => void;
@@ -1743,6 +1746,8 @@ export interface WorkbenchMapProps {
   onSceneSelect?: (sceneId: string) => void;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
+  /** Optional callback notifying parent overlays whenever AOI vertex editing activates or ends. */
+  onEditingVerticesChange?: (editing: boolean) => void;
   onClearLayers: () => void;
   onRectDraw: (bbox: Bbox) => void;
   onPolygonDraw: (ring: [number, number][]) => void;
@@ -1981,6 +1986,7 @@ function WorkbenchMapComponent({
   onSceneSelect,
   onDrawModeChange,
   onDrawActiveChange,
+  onEditingVerticesChange,
   onClearLayers,
   onRectDraw,
   onPolygonDraw,
@@ -2746,6 +2752,17 @@ function WorkbenchMapComponent({
   // PR2 unified MapLibre engine supports all 17 basemaps (including GCJ-02 via gcj02://) in 2D and 3D.
   const globeBasemapFallback = false;
   const [editingVertices, setEditingVertices] = useState(false);
+  const onEditingVerticesChangeRef = useRef(onEditingVerticesChange);
+  onEditingVerticesChangeRef.current = onEditingVerticesChange;
+  const effectiveEditingVertices = editingVertices && !drawDisabled;
+  useEffect(() => {
+    onEditingVerticesChange?.(effectiveEditingVertices);
+  }, [effectiveEditingVertices, onEditingVerticesChange]);
+  useEffect(() => {
+    return () => {
+      onEditingVerticesChangeRef.current?.(false);
+    };
+  }, []);
   const aoiRingBeforeEditRef = useRef<[number, number][] | null>(null);
   const vertexEditDirtyRef = useRef(false);
   const [layersOpen, setLayersOpen] = useState(false);

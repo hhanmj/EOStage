@@ -1,10 +1,21 @@
 import "../../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "../../../lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import { clearAgentSessionWorkspaceCache } from "../../../shell/api/agentSessionWorkspace";
+import type { Bbox, SceneRow } from "../../../lib/bridge";
 import { AgentConfirmCard } from "../AgentConfirmCard";
 import { AgentConclusionCard } from "../AgentConclusionCard";
 import { AgentComposer } from "../AgentComposer";
@@ -29,6 +40,46 @@ import {
 import { findTerminalProgressForPlan } from "../../../shell/api/agentConversationLogic";
 import type { ApplicationTask } from "../../../shell/api/types";
 import type { AgentChannelView, AgentStreamEvent } from "../../../lib/generated/v3-contracts";
+
+if (typeof window !== "undefined") {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  if (typeof window.requestAnimationFrame === "undefined") {
+    window.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 16) as any;
+  }
+  if (typeof window.cancelAnimationFrame === "undefined") {
+    window.cancelAnimationFrame = (id) => clearTimeout(id as any);
+  }
+}
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+
+const desktopModuleHooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (
+      url.endsWith("/DesktopAgentWorkbench.tsx") ||
+      url.endsWith("/WorkbenchMap.tsx")
+    ) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { DesktopAgentWorkbench } = await import("../DesktopAgentWorkbench");
+const { WorkbenchMap } = await import("../../WorkbenchMap");
+desktopModuleHooks.deregister();
 
 test.afterEach(() => {
   cleanup();
@@ -431,19 +482,31 @@ test("(f) compact-only HUD removes pro mode + Settings toggle, coerces legacy lo
   assert.equal(composerView.queryByTestId("pulse-pill-usage"), null);
 });
 
-test("(g) split-map bottom dock capsule sits in non-overlapping safe slot above coordinate/scale bars without redundant downloading text", () => {
+test("(g) split-map bottom dock capsule uses asymmetric legend/globe clearance, hides during AOI vertex editing, and drops redundant downloading text", () => {
   const src = readWorkbenchSource();
+  const mapSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/WorkbenchMap.tsx"),
+    "utf8"
+  );
 
-  // Safe non-overlapping slot sits cleanly above bottom-3 (h-7 = 40px) with >= 8px clearance (bottom-12 = 48px)
-  // and horizontal safe insets (px-24) clearing bottom-left legend & bottom-right camera dock
+  // Safe non-overlapping slot sits cleanly above bottom-3 (h-7 = 40px) with >= 8px clearance (bottom-12 = 48px),
+  // asymmetric left clearance (pl-[176px] clearing closed map-dock-legend up to 168px + 8px gap),
+  // and mode-aware right clearance (pr-4 in 2D, pr-14 in 3D clearing globe-camera-dock)
   assert.match(
     src,
-    /data-testid="agent-map-bottom-dock-slot"[\s\S]*?pointer-events-none absolute inset-x-0 bottom-12 z-\[635\] flex justify-center px-24/
+    /effectiveScenes\.length > 0 && dockMode === "collapsed" && !splitMapEditingVertices[\s\S]*?data-testid="agent-map-bottom-dock-slot"[\s\S]*?pointer-events-none absolute inset-x-0 bottom-12 z-\[635\] flex justify-center pl-\[176px\][\s\S]*?splitMapGlobeMode \? "pr-14" : "pr-4"/
+  );
+  assert.equal(
+    /data-testid="agent-map-bottom-dock-slot"[\s\S]{0,200}\bpx-24\b/.test(src),
+    false,
+    "agent-map-bottom-dock-slot must not use symmetric px-24 which collides with map-dock-legend on narrow splits"
   );
   assert.match(
     src,
-    /data-testid="agent-map-bottom-dock"[\s\S]*?pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface\/95/
+    /data-testid="agent-map-bottom-dock"[\s\S]*?pointer-events-auto flex min-w-0 max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface\/95/
   );
+  assert.match(src, /onEditingVerticesChange=\{setSplitMapEditingVertices\}/);
+  assert.match(mapSrc, /onEditingVerticesChange\?: \(editing: boolean\) => void;/);
   // Old overlapping bottom-8 anchor & redundant downloading pill are gone
   assert.equal(
     /data-testid="agent-map-bottom-dock"[\s\S]{0,160}bottom-8/.test(src),
@@ -459,4 +522,152 @@ test("(g) split-map bottom dock capsule sits in non-overlapping safe slot above 
     MESSAGES["zh-CN"].agent.multiBatch.expandSplitList,
     "展开清单"
   );
+});
+
+test("(h) split-map bottom dock switches 2D/3D right inset dynamically, hides while AOI vertex editing is active, and cleans up editing state on unmount", async () => {
+  clearAgentSessionWorkspaceCache();
+  registerTestDesktopShellBridge(createWorkbenchTestDesktopShellBridge());
+
+  const testAoi: Bbox = {
+    west: 117.0,
+    south: 31.5,
+    east: 117.6,
+    north: 32.1,
+    crs: "EPSG:4326",
+  };
+  const testScenes: SceneRow[] = [
+    {
+      scene_id: "S1A_IW_SLC__1SDV_20260101T000000_OVERLAY_TEST",
+      source: "asf",
+      product_type: "SLC",
+      acquisition_time: "2026-01-01T00:00:00Z",
+      bbox: testAoi,
+    } as SceneRow,
+  ];
+
+  try {
+    // 1. Controlled 2D -> 3D -> 2D clearance switch + real AOI vertex editing suppression
+    const view = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench
+          openSessionId="sess-overlay-dock-clearance"
+          workbenchAoi={testAoi}
+          aoiLabel="Test AOI"
+          scenes={testScenes}
+          batchTotalCount={1}
+          panelOpen={true}
+          mapGlobeMode={false}
+        />
+      </I18nProvider>
+    );
+
+    const slot2d = await waitFor(() => view.getByTestId("agent-map-bottom-dock-slot"));
+    assert.ok(slot2d.className.includes("pl-[176px]"));
+    assert.ok(slot2d.className.includes("pr-4"));
+    assert.equal(slot2d.className.includes("pr-14"), false);
+    assert.equal(slot2d.className.includes("px-24"), false);
+    const capsule = view.getByTestId("agent-map-bottom-dock");
+    assert.ok(capsule.className.includes("min-w-0"));
+    assert.ok(capsule.className.includes("max-w-full"));
+
+    // Switch split map into 3D globe mode -> right inset widens to pr-14 clearing globe-camera-dock
+    view.rerender(
+      <I18nProvider>
+        <DesktopAgentWorkbench
+          openSessionId="sess-overlay-dock-clearance"
+          workbenchAoi={testAoi}
+          aoiLabel="Test AOI"
+          scenes={testScenes}
+          batchTotalCount={1}
+          panelOpen={true}
+          mapGlobeMode={true}
+        />
+      </I18nProvider>
+    );
+    const slot3d = await waitFor(() => view.getByTestId("agent-map-bottom-dock-slot"));
+    assert.ok(slot3d.className.includes("pl-[176px]"));
+    assert.ok(slot3d.className.includes("pr-14"));
+    assert.equal(slot3d.className.includes("pr-4"), false);
+    assert.ok(view.getByTestId("globe-camera-dock"));
+
+    // Enter AOI vertex editing via layer panel -> aoi-vertex-edit-bar appears and bottom dock slot hides
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
+      assert.equal(view.queryByTestId("agent-map-bottom-dock-slot"), null);
+    });
+
+    // Finish vertex editing -> edit bar closes and bottom dock slot reappears cleanly
+    fireEvent.click(view.getByTestId("aoi-vertex-edit-done-btn"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null);
+      assert.ok(view.getByTestId("agent-map-bottom-dock-slot"));
+    });
+    cleanup();
+
+    // 2. Uncontrolled 2D/3D toggle inside DesktopAgentWorkbench updates slot right clearance
+    const uncontrolledView = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench
+          openSessionId="sess-overlay-dock-uncontrolled"
+          workbenchAoi={testAoi}
+          aoiLabel="Test AOI"
+          scenes={testScenes}
+          batchTotalCount={1}
+          panelOpen={true}
+        />
+      </I18nProvider>
+    );
+    const initialSlot = await waitFor(() =>
+      uncontrolledView.getByTestId("agent-map-bottom-dock-slot")
+    );
+    assert.ok(initialSlot.className.includes("pr-4"));
+    fireEvent.click(uncontrolledView.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => {
+      const toggledSlot = uncontrolledView.getByTestId("agent-map-bottom-dock-slot");
+      assert.ok(toggledSlot.className.includes("pr-14"));
+      assert.equal(toggledSlot.className.includes("pr-4"), false);
+    });
+    cleanup();
+
+    // 3. WorkbenchMap invokes onEditingVerticesChange(false) on unmount while editing is active
+    const editingHistory: boolean[] = [];
+    const mapView = render(
+      <I18nProvider>
+        <WorkbenchMap
+          declutter
+          chrome="panel"
+          aoiBbox={testAoi}
+          aoiName="Test AOI"
+          layerKey="osm"
+          drawMode="rect"
+          drawActive={false}
+          onLayerChange={() => {}}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onEditingVerticesChange={(editing) => editingHistory.push(editing)}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(mapView.getByTestId("map-tool-btn-layers"));
+    fireEvent.click(await mapView.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+    await waitFor(() => {
+      assert.equal(editingHistory.at(-1), true);
+    });
+    mapView.unmount();
+    assert.equal(
+      editingHistory.at(-1),
+      false,
+      "unmounting WorkbenchMap during active vertex editing must reset parent state via onEditingVerticesChange(false)"
+    );
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+    clearAgentSessionWorkspaceCache();
+  }
 });

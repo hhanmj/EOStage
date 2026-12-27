@@ -1895,6 +1895,18 @@ export function DesktopAgentWorkbench({
   });
   const [dockSplitRatio, setDockSplitRatio] = useState<number>(0.45);
   const [isDraggingDockSeparator, setIsDraggingDockSeparator] = useState(false);
+  const [splitMapEditingVertices, setSplitMapEditingVertices] = useState(false);
+  const [uncontrolledSplitGlobeMode, setUncontrolledSplitGlobeMode] = useState(false);
+  const splitMapGlobeMode = mapGlobeMode ?? uncontrolledSplitGlobeMode;
+  const handleSplitMapGlobeModeChange = useCallback(
+    (enabled: boolean) => {
+      if (mapGlobeMode === undefined) {
+        setUncontrolledSplitGlobeMode(enabled);
+      }
+      onMapGlobeModeChange?.(enabled);
+    },
+    [mapGlobeMode, onMapGlobeModeChange]
+  );
   const splitContainerColumnRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveRawBatches =
@@ -7586,6 +7598,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   drawActive={drawActive}
                   onDrawModeChange={onDrawModeChange || (() => {})}
                   onDrawActiveChange={onDrawActiveChange || (() => {})}
+                  onEditingVerticesChange={setSplitMapEditingVertices}
                   onClearLayers={onClearLayers || (() => {})}
                   onRectDraw={onRectDraw || (() => {})}
                   onPolygonDraw={onPolygonDraw || (() => {})}
@@ -7600,8 +7613,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
                   globeToggleEnabled
-                  globeMode={mapGlobeMode}
-                  onGlobeModeChange={onMapGlobeModeChange}
+                  globeMode={splitMapGlobeMode}
+                  onGlobeModeChange={handleSplitMapGlobeModeChange}
                   terrainEnabled={mapTerrainEnabled}
                   onTerrainEnabledChange={onMapTerrainEnabledChange}
                   placeLabelMode={mapPlaceLabelMode}
@@ -7705,14 +7718,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
 
                 {/* 地图底部统一数据坞收拢胶囊（位于底栏坐标/比例尺上方安全区，点击展开同屏/全屏数据坞） */}
-                {effectiveScenes.length > 0 && dockMode === "collapsed" && (
+                {effectiveScenes.length > 0 && dockMode === "collapsed" && !splitMapEditingVertices && (
                   <div
                     data-testid="agent-map-bottom-dock-slot"
-                    className="pointer-events-none absolute inset-x-0 bottom-12 z-[635] flex justify-center px-24"
+                    className={cn(
+                      "pointer-events-none absolute inset-x-0 bottom-12 z-[635] flex justify-center pl-[176px]",
+                      splitMapGlobeMode ? "pr-14" : "pr-4"
+                    )}
                   >
                     <div
                       data-testid="agent-map-bottom-dock"
-                      className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md"
+                      className="pointer-events-auto flex min-w-0 max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md"
                     >
                       <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
                       <span className="min-w-0 truncate font-medium tabular-nums">
