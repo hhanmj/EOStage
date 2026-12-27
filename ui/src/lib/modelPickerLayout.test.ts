@@ -10,57 +10,53 @@ const componentPath = path.resolve(
 );
 const source = fs.readFileSync(componentPath, "utf8");
 
-test("model picker is 100% click-only with zero hover auto-open or hover channel switching", () => {
+test("model picker is 100% click-only with zero hover handlers and zero separate channel subpage", () => {
   assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must be removed");
   assert.doesNotMatch(source, /\bhoverOpenTimerRef\b|\bhoverArmedRef\b|\bcancelHoverOpen\b/, "hover timers must be removed");
-  assert.doesNotMatch(source, /\bonMouseEnter\b/, "neither trigger nor channel rows may react to mouseEnter");
+  assert.doesNotMatch(source, /\bonMouseEnter\b|\bonMouseLeave\b/, "neither trigger, groups, nor model rows may react to hover");
+  assert.doesNotMatch(source, /\bpickerView\b|model-picker-channels-pane|model-picker-active-channel-header/, "separate channel subpage must be removed");
 });
 
-test("model picker uses a single w-[320px] card with strict fixed heights and zero max-h jumping", () => {
+test("model picker uses a single w-[312px] grouped card with content-fitting max-h-[280px] list and visible scrollbar", () => {
   assert.match(
     source,
-    /data-testid="model-picker-card"[\s\S]*?w-\[320px\]/,
-    "single popover card must be fixed at w-[320px]",
+    /const SINGLE_CARD_WIDTH = 312;/,
+    "single popover card nominal width must be 312px",
   );
   assert.match(
     source,
-    /data-testid="model-picker-models-list"\s+className="[^"]*(?<=["\s])h-\[240px\](?=["\s])[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-y-auto\b/,
-    "model list must use strict fixed height h-[240px] with min-h-0 shrink and overflow-y-auto",
+    /const MIN_CARD_WIDTH = 276;/,
+    "single popover card minimum width must be 276px",
   );
   assert.match(
     source,
-    /data-testid="model-picker-channels-list"\s+className="[^"]*(?<=["\s])h-\[276px\](?=["\s])[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-y-auto\b/,
-    "channel list must use strict fixed height h-[276px] with min-h-0 shrink and overflow-y-auto",
+    /data-testid="model-picker-card"[\s\S]*?w-\[312px\]/,
+    "single popover card must default to w-[312px]",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-models-list"\s+className="[^"]*\beo-visible-scrollbar\b[^"]*\bmax-h-\[280px\][^"]*\bmin-h-0\b[^"]*\bflex-1\b[^"]*\boverflow-y-auto\b/,
+    "model list must use eo-visible-scrollbar with content-fitting max-h-[280px] min-h-0 flex-1 overflow-y-auto",
   );
   assert.doesNotMatch(
     source,
-    /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bshrink-0\b/,
-    "list containers must not use shrink-0 or they clip the footer when clamped by viewport maxHeight",
+    /\bh-\[(?:240|276|316)px\]/,
+    "model picker must not lock list height to fixed h-[240px]/h-[276px]/h-[316px] blank-void containers",
   );
   assert.doesNotMatch(
     source,
-    /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bmax-h-\[/,
-    "model and channel lists must never use dynamic max-h that causes vertical jumping",
+    /data-testid="model-picker-models-list"\s+className="[^"]*\bshrink-0\b/,
+    "list container must not use shrink-0 or it clips the footer when clamped by viewport maxHeight",
   );
   assert.match(
     source,
-    /data-testid="model-picker-channels-pane"[\s\S]{0,200}?className="[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-hidden\b/,
-    "channels pane must allow flex shrinking under outer card maxHeight",
-  );
-  assert.match(
-    source,
-    /data-testid="model-picker-models-pane"[\s\S]{0,200}?className="[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-hidden\b/,
+    /data-testid="model-picker-models-pane"[\s\S]{0,200}?className="[^"]*\bmin-h-0\b[^"]*\bflex-1\b[^"]*\boverflow-hidden\b/,
     "models pane must allow flex shrinking under outer card maxHeight",
   );
-  assert.match(
+  assert.doesNotMatch(
     source,
-    /className="relative flex min-h-0 shrink flex-col"/,
-    "model list wrapper must allow flex shrinking under outer card maxHeight",
-  );
-  assert.match(
-    source,
-    /className="flex h-\[316px\] min-h-0 shrink items-center justify-center p-4"/,
-    "empty channel fallback must allow flex shrinking under outer card maxHeight",
+    /\btext-\[(?:9|10)px\]/,
+    "model picker must obey the >= 12px typography floor",
   );
 });
 

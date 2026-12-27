@@ -805,7 +805,7 @@ export const agent: Messages["agent"] = {
     syncing: "同期中",
     sync: "同期",
     modelLabel: "モデル",
-    searchPlaceholder: "モデルを検索...",
+    searchPlaceholder: "モデルやプロバイダを検索...",
     searchAria: "モデルを検索",
     clearSearchAria: "検索をクリア",
     noMatchQuery: "「{query}」に一致するモデルが見つかりません",

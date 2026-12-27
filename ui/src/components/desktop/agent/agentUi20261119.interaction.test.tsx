@@ -315,7 +315,7 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
   );
 
   await suite.test(
-    "Item 7d: EOStage 单卡片原地切换渠道+模型选择器、模型实时搜索、底部思考强度滑块与 Ctrl+T 循环切换",
+    "Item 7d: EOStage 单列分组模型选择器、跨渠道实时搜索、底部思考强度滑块与 Ctrl+T 循环切换",
     async () => {
       const changes: Array<AgentModelSelection | null> = [];
       let settingsOpened = 0;
@@ -341,34 +341,28 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
       assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
       assert.ok(view.getByTestId("model-picker-manage-btn").textContent?.includes("管理模型"));
 
-      // 模型搜索框实时过滤模型
+      // 分组头部同时展示 AGY (API) 与 openai-codex-oauth (订阅，无 OAuth)
+      const agyGroup = view.getByTestId("model-picker-group-AGY");
+      const oauthGroup = view.getByTestId("model-picker-group-openai-codex-oauth");
+      assert.ok(agyGroup.textContent?.includes("API"));
+      assert.ok(oauthGroup.textContent?.includes("订阅"));
+      assert.equal(oauthGroup.textContent?.includes("OAuth"), false);
+      assert.ok(view.getByTestId("model-picker-model-gpt-5.4"));
+
+      // 模型搜索框跨渠道实时过滤模型与渠道名
       const searchInput = view.getByTestId("model-picker-search-input");
       fireEvent.change(searchInput, { target: { value: "argon" } });
       assert.ok(view.getByTestId("model-picker-model-gemini-4-argon"));
       assert.equal(view.queryByTestId("model-picker-model-claude-sonnet-4-6"), null);
+      assert.equal(view.queryByTestId("model-picker-group-openai-codex-oauth"), null);
+
+      fireEvent.change(searchInput, { target: { value: "codex" } });
+      assert.ok(view.getByTestId("model-picker-group-openai-codex-oauth"));
+      assert.ok(view.getByTestId("model-picker-model-gpt-5.4"));
+      assert.equal(view.queryByTestId("model-picker-group-AGY"), null);
       fireEvent.change(searchInput, { target: { value: "" } });
 
-      // 点击顶部渠道切换按钮进入原地渠道视图：展示 API 与 订阅 胶囊
-      fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-      assert.ok(view.getByTestId("model-picker-channels-pane"));
-      assert.equal(view.queryByTestId("model-picker-models-pane"), null);
-      const agyBtn = view.getByTestId("model-picker-channel-AGY");
-      const oauthBtn = view.getByTestId("model-picker-channel-openai-codex-oauth");
-      assert.ok(agyBtn.textContent?.includes("API"));
-      assert.ok(oauthBtn.textContent?.includes("订阅"));
-      assert.equal(oauthBtn.textContent?.includes("OAuth"), false);
-
-      // 切换渠道到 OAuth -> 返回模型视图，头部与模型列表即时切换
-      fireEvent.click(oauthBtn);
-      assert.ok(view.getByTestId("model-picker-models-pane"));
-      assert.ok(
-        view.getByTestId("model-picker-active-channel-header").textContent?.includes("openai-codex-oauth")
-      );
-      assert.ok(view.getByTestId("model-picker-model-gpt-5.4"));
-
-      // 切回 AGY 并测试底部思考强度滑块点击 + Ctrl+T
-      fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-      fireEvent.click(view.getByTestId("model-picker-channel-AGY"));
+      // 底部思考强度滑块点击 + Ctrl+T（始终作用于当前选中模型 gemini-4-carbon）
       const slider = view.getByTestId("reasoning-intensity-slider");
       assert.equal(slider.getAttribute("data-disabled"), "false");
 

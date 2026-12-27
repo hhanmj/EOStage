@@ -234,11 +234,8 @@ test("Native macOS 2026-11-19 independent audit 6 fixes verification", async (su
         assert.equal(view.getByTestId("agent-model-picker-trigger").hasAttribute("disabled"), false)
       );
 
-      // Inside old session, switch model to tokenh / neohorse-1.5-flash-preview
+      // Inside old session, switch model to tokenh / neohorse-1.5-flash-preview directly from grouped list
       fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-      fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
-      await waitFor(() => assert.ok(view.getByTestId("model-picker-channel-tokenh")));
-      fireEvent.click(view.getByTestId("model-picker-channel-tokenh"));
       await waitFor(() =>
         assert.ok(view.getByTestId("model-picker-model-neohorse-1.5-flash-preview"))
       );

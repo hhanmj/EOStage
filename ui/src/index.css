@@ -1021,6 +1021,47 @@ select optgroup {
   display: none;
 }
 
+/* Scoped visible thin scrollbar for compact scrollable menus (e.g., model picker) */
+.eo-visible-scrollbar {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sp-scrollbar-thumb) transparent;
+}
+
+.eo-visible-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.eo-visible-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.eo-visible-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--sp-scrollbar-thumb);
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+
+.eo-visible-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--sp-scrollbar-thumb-hover);
+  background-clip: content-box;
+}
+
+.dark .eo-visible-scrollbar::-webkit-scrollbar-thumb,
+[data-theme="dark"] .eo-visible-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--sp-scrollbar-thumb);
+  background-clip: content-box;
+}
+
+.dark .eo-visible-scrollbar::-webkit-scrollbar-thumb:hover,
+[data-theme="dark"] .eo-visible-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--sp-scrollbar-thumb-hover);
+  background-clip: content-box;
+}
+
 
 .scene-footprint:focus {
   outline: none;

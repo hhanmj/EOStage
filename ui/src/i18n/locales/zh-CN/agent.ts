@@ -803,7 +803,7 @@ export const agent = {
     syncing: "同步中",
     sync: "同步",
     modelLabel: "模型",
-    searchPlaceholder: "搜索模型...",
+    searchPlaceholder: "搜索模型或渠道...",
     searchAria: "搜索模型",
     clearSearchAria: "清空搜索",
     noMatchQuery: "未找到匹配「{query}」的模型",

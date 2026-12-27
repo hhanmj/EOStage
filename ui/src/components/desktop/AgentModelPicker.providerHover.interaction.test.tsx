@@ -16,11 +16,18 @@ const officialChannel: AgentChannelView = {
   models: [
     {
       id: longFreeModelId,
+      name: "Official Long Free Model",
       input_types: ["text"],
       reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }],
       is_free: true,
     },
-    { id: "short-free-model", input_types: ["text"], reasoning_levels: [], is_free: true },
+    {
+      id: "short-free-model",
+      name: "Short Free",
+      input_types: ["text"],
+      reasoning_levels: [],
+      is_free: true,
+    },
   ],
   key_ready: true,
   is_default: true,
@@ -30,11 +37,14 @@ const customChannel: AgentChannelView = {
   protocol: "chat_completions",
   base_url: "https://provider.example.invalid/v1",
   model: "custom-model",
-  models: [{
-    id: "custom-model",
-    input_types: ["text"],
-    reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }],
-  }],
+  models: [
+    {
+      id: "custom-model",
+      name: "Custom Reasoning Model",
+      input_types: ["text"],
+      reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }],
+    },
+  ],
   key_ready: true,
   is_default: false,
 };
@@ -42,7 +52,7 @@ const thirdChannel: AgentChannelView = {
   ...customChannel,
   id: "custom-provider-two",
   model: "third-model",
-  models: [{ id: "third-model", input_types: ["text"], reasoning_levels: [] }],
+  models: [{ id: "third-model", name: "Third Model", input_types: ["text"], reasoning_levels: [] }],
 };
 
 test.afterEach(() => {
@@ -51,12 +61,14 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("hovering trigger button never opens the popover even after 600ms", async () => {
+test("hovering trigger button, group headers, or model rows never opens or switches anything (100% click-only)", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
   const view = render(
     <AgentModelPicker
       channels={[officialChannel, customChannel]}
       sessionId="no-hover-open"
       ready={true}
+      onChange={(sel) => selections.push(sel)}
     />,
   );
 
@@ -65,66 +77,168 @@ test("hovering trigger button never opens the popover even after 600ms", async (
   act(() => trigger.focus());
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "hover/focus must never auto-open the picker");
+
+  fireEvent.click(trigger);
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+
+  fireEvent.mouseEnter(view.getByTestId("model-picker-group-custom-provider"));
+  fireEvent.mouseLeave(view.getByTestId("model-picker-group-custom-provider"));
+  fireEvent.mouseEnter(view.getByTestId("model-picker-model-custom-model"));
+  fireEvent.mouseLeave(view.getByTestId("model-picker-model-custom-model"));
+
+  assert.deepEqual(selections, []);
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, longFreeModelId);
+  assert.ok(view.getByTestId("agent-model-picker-popover"));
 });
 
-test("clicking trigger opens a single card in models view with no dual side-by-side channel pane", async () => {
+test("clicking trigger opens a single grouped card with all enabled providers, content-fitting max-h-[280px], and no separate channel subpage", async () => {
   const view = render(
     <AgentModelPicker
       channels={[officialChannel, customChannel]}
-      sessionId="single-card-default"
+      sessionId="single-grouped-card"
       ready={true}
     />,
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
-  assert.equal(popover.getAttribute("data-picker-view"), "models");
+  await waitFor(() => view.getByTestId("agent-model-picker-popover"));
+
   assert.ok(view.getByTestId("model-picker-card"));
   assert.ok(view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channels pane must not auto-open side by side");
-  assert.ok(view.getByTestId("model-picker-models-list").className.includes("h-[240px]"));
-  assert.equal(view.getByTestId("model-picker-models-list").className.includes("max-h-["), false);
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channels subpage/sidecar must not exist");
+  assert.equal(view.queryByTestId("model-picker-active-channel-header"), null, "separate channel switcher header must not exist");
+
+  const list = view.getByTestId("model-picker-models-list");
+  assert.ok(list.className.includes("max-h-[280px]"));
+  assert.ok(list.className.includes("overflow-y-auto"));
+  assert.ok(list.className.includes("eo-visible-scrollbar"));
+  assert.equal(list.className.includes("h-[240px]"), false);
+  assert.equal(list.className.includes("h-[276px]"), false);
+
+  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
+  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
 });
 
-test("clicking header channel button switches in-place to channels view; hovering channels never switches; clicking channel returns to models view", async () => {
+test("search filters across model IDs, model names, and provider display names across all enabled groups", async () => {
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel, customChannel, thirdChannel]}
+      sessionId="cross-provider-search"
+      ready={true}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const search = await waitFor(() => view.getByTestId("model-picker-search-input") as HTMLInputElement);
+
+  // Match by model ID across non-default provider
+  fireEvent.change(search, { target: { value: "third-model" } });
+  assert.ok(view.getByTestId("model-picker-group-custom-provider-two"));
+  assert.ok(view.getByTestId("model-picker-model-third-model"));
+  assert.equal(view.queryByTestId("model-picker-group-eostage-official"), null);
+  assert.equal(view.queryByTestId("model-picker-group-custom-provider"), null);
+
+  // Match by model display name
+  fireEvent.change(search, { target: { value: "Reasoning Model" } });
+  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+  assert.equal(view.queryByTestId("model-picker-group-eostage-official"), null);
+
+  // Match by provider display name includes all models of that provider
+  fireEvent.change(search, { target: { value: "EOStage" } });
+  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  assert.ok(view.getByTestId("model-picker-model-short-free-model"));
+  assert.equal(view.queryByTestId("model-picker-group-custom-provider"), null);
+
+  // Clear button restores all groups
+  fireEvent.click(view.getByRole("button", { name: "清空搜索" }));
+  assert.equal(search.value, "");
+  assert.ok(view.getByTestId("model-picker-group-eostage-official"));
+  assert.ok(view.getByTestId("model-picker-group-custom-provider"));
+  assert.ok(view.getByTestId("model-picker-group-custom-provider-two"));
+});
+
+test("duplicate model IDs across two providers render and select cleanly without key collision", async () => {
+  const sharedModelId = "gpt-5.4";
+  const providerA: AgentChannelView = {
+    id: "provider-a",
+    protocol: "responses",
+    base_url: "https://a.example.invalid/v1",
+    model: sharedModelId,
+    models: [{ id: sharedModelId, input_types: ["text"], reasoning_levels: [] }],
+    key_ready: true,
+    is_default: true,
+  };
+  const providerB: AgentChannelView = {
+    id: "provider-b",
+    protocol: "responses",
+    base_url: "https://b.example.invalid/v1",
+    model: sharedModelId,
+    models: [{ id: sharedModelId, input_types: ["text"], reasoning_levels: [] }],
+    key_ready: true,
+    is_default: false,
+  };
+
   const selections: Array<AgentModelSelection | null> = [];
   const view = render(
     <AgentModelPicker
-      channels={[officialChannel, customChannel]}
-      sessionId="in-place-channel-switch"
+      channels={[providerA, providerB]}
+      sessionId="duplicate-model-ids"
       ready={true}
-      onChange={(selection) => selections.push(selection)}
+      onChange={(sel) => selections.push(sel)}
     />,
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
-  assert.equal(view.queryByTestId("model-picker-model-custom-model"), null);
 
-  // Explicit click on header channel switcher switches in-place to channels view
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-  assert.ok(view.getByTestId("model-picker-channels-pane"));
-  assert.equal(view.queryByTestId("model-picker-models-pane"), null);
-  assert.ok(view.getByTestId("model-picker-channels-list").className.includes("h-[276px]"));
-  assert.equal(view.getByTestId("model-picker-channels-list").className.includes("max-h-["), false);
+  const rows = view.getAllByTestId(`model-picker-model-${sharedModelId}`);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].getAttribute("data-channel-id"), "provider-a");
+  assert.equal(rows[1].getAttribute("data-channel-id"), "provider-b");
+  assert.equal(rows[0].getAttribute("aria-checked"), "true");
+  assert.equal(rows[1].getAttribute("aria-checked"), "false");
 
-  // Hovering a channel never switches channels or leaves channels view
-  const customButton = view.getByTestId("model-picker-channel-custom-provider");
-  fireEvent.mouseEnter(customButton);
-  assert.ok(view.getByTestId("model-picker-channels-pane"));
-  assert.equal(view.queryByTestId("model-picker-models-pane"), null);
-  assert.equal(customButton.getAttribute("aria-current"), null);
-  assert.deepEqual(selections, []);
+  // Select the duplicate model under provider-b
+  fireEvent.click(rows[1]);
+  assert.deepEqual(selections, [{ channel_id: "provider-b", model_id: sharedModelId }]);
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
 
-  // Clicking a channel updates the viewed channel and switches back to models view
-  fireEvent.click(customButton);
-  assert.ok(view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  assert.ok(view.getByTestId("model-picker-model-custom-model"));
-  assert.equal(view.queryByTestId(`model-picker-model-${longFreeModelId}`), null);
-  assert.equal(view.getByTestId("agent-model-picker-label").textContent, longFreeModelId);
-  assert.deepEqual(selections, []);
+  // Reopen and verify provider-b's row is now checked while provider-a's is unchecked
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const reopenedRows = await waitFor(() => view.getAllByTestId(`model-picker-model-${sharedModelId}`));
+  assert.equal(reopenedRows[0].getAttribute("aria-checked"), "false");
+  assert.equal(reopenedRows[1].getAttribute("aria-checked"), "true");
+});
+
+test("official group header omits redundant 官方 badge when name already contains it and retains compact sync button", async () => {
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel, customChannel]}
+      sessionId="official-badge-dedup"
+      ready={true}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const officialGroup = await waitFor(() => view.getByTestId("model-picker-group-eostage-official"));
+  const customGroup = view.getByTestId("model-picker-group-custom-provider");
+
+  const officialHeader = officialGroup.firstElementChild as HTMLElement;
+  assert.ok(officialHeader.textContent?.includes("EOStage 官方"));
+  const officialBadgeSpans = Array.from(officialHeader.querySelectorAll("span")).filter(
+    (span) => span.textContent?.trim() === "官方",
+  );
+  assert.equal(officialBadgeSpans.length, 0, "EOStage 官方 must not repeat a redundant [官方] badge");
+  assert.ok(officialHeader.querySelector('[data-testid="model-picker-sync-official-btn"]'));
+
+  const customHeader = customGroup.firstElementChild as HTMLElement;
+  assert.ok(customHeader.textContent?.includes("custom-provider"));
+  assert.ok(customHeader.textContent?.includes("API"));
+  assert.equal(customHeader.querySelector('[data-testid="model-picker-sync-official-btn"]'), null);
 });
 
 test("compact picker keeps the Free badge inline inside the truncated name group, separate from the selected checkmark", async () => {
@@ -167,7 +281,7 @@ test("compact picker keeps the Free badge inline inside the truncated name group
   assert.equal(view.getByTestId("model-picker-model-short-free-model").getAttribute("aria-checked"), "false");
 });
 
-test("keyboard navigation supports roving channel focus, Enter selection, Escape back to models, and model selection", async () => {
+test("keyboard navigation moves across grouped models, Enter selects, and Escape closes and returns focus to trigger", async () => {
   const selections: Array<AgentModelSelection | null> = [];
   const user = setupUser();
   const view = render(
@@ -179,112 +293,42 @@ test("keyboard navigation supports roving channel focus, Enter selection, Escape
     />,
   );
 
-  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  fireEvent.click(trigger);
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
-  // Open channels view
-  await user.click(view.getByTestId("model-picker-active-channel-header"));
-  const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
-  const customButton = view.getByTestId("model-picker-channel-custom-provider");
-  const thirdButton = view.getByTestId("model-picker-channel-custom-provider-two");
+  act(() => trigger.focus());
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
 
-  assert.equal(officialButton.tabIndex, 0);
-  assert.equal(customButton.tabIndex, -1);
-  assert.equal(thirdButton.tabIndex, -1);
-  act(() => officialButton.focus());
+  fireEvent.keyDown(document, { key: "End" });
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-third-model"));
 
-  // Arrow navigation moves focus without switching channels
-  fireEvent.keyDown(officialButton, { key: "ArrowDown" });
-  assert.equal(document.activeElement, customButton);
-  assert.ok(view.getByTestId("model-picker-channels-pane"));
+  fireEvent.keyDown(document, { key: "ArrowUp" });
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
 
-  fireEvent.keyDown(customButton, { key: "End" });
-  assert.equal(document.activeElement, thirdButton);
-
-  fireEvent.keyDown(thirdButton, { key: "ArrowUp" });
-  assert.equal(document.activeElement, customButton);
-
-  // Escape in channels view returns to models view without closing popover
+  // Escape closes popover immediately and restores focus to trigger
   fireEvent.keyDown(document, { key: "Escape" });
-  assert.ok(view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
-
-  // Re-open channels view, select custom channel with Enter
-  await user.click(view.getByTestId("model-picker-active-channel-header"));
-  const customButton2 = await waitFor(() => view.getByTestId("model-picker-channel-custom-provider"));
-  act(() => customButton2.focus());
-  await user.keyboard("{Enter}");
-  assert.ok(view.getByTestId("model-picker-model-custom-model"));
-  assert.ok(view.getByTestId("agent-model-picker-popover"));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+  assert.equal(document.activeElement, trigger);
   assert.deepEqual(selections, []);
 
-  // ArrowDown + Enter in models view selects the model and closes popover
-  fireEvent.keyDown(document, { key: "ArrowDown" });
+  // Reopen, navigate to custom-model, and select with Enter
+  fireEvent.click(trigger);
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  act(() => trigger.focus());
+  fireEvent.keyDown(document, { key: "End" });
+  fireEvent.keyDown(document, { key: "ArrowUp" });
   assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
   await user.keyboard("{Enter}");
-  await waitFor(() => assert.deepEqual(selections, [{
-    channel_id: "custom-provider",
-    model_id: "custom-model",
-  }]));
-  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
-});
-
-test("closed-popover Ctrl+T ignores a dismissed viewed channel and cycles the selected model", async () => {
-  const selections: Array<AgentModelSelection | null> = [];
-  const view = render(
-    <AgentModelPicker
-      channels={[officialChannel, customChannel]}
-      sessionId="dismissed-channel-shortcut"
-      ready={true}
-      onChange={(selection) => selections.push(selection)}
-    />,
+  await waitFor(() =>
+    assert.deepEqual(selections, [{ channel_id: "custom-provider", model_id: "custom-model" }]),
   );
-
-  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-  fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-custom-provider")));
-  assert.ok(view.getByTestId("model-picker-model-custom-model"));
-
-  fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
-  fireEvent.keyDown(document, { key: "t", ctrlKey: true });
-
-  await waitFor(() => assert.deepEqual(selections, [{
-    channel_id: "eostage-official",
-    model_id: longFreeModelId,
-    reasoning_level: "low",
-  }]));
-  assert.equal(view.getByTestId("agent-model-picker-label").textContent, `${longFreeModelId} · low`);
+  assert.equal(document.activeElement, trigger);
 });
 
-test("clicking the already-viewed channel returns to models view preserving search and official sync status", async () => {
-  __setEOStageAccountTestAdapter({ syncModels: async () => [] });
-  const user = setupUser();
-  const view = render(
-    <AgentModelPicker
-      channels={[officialChannel]}
-      sessionId="viewed-provider-no-op"
-      ready={true}
-    />,
-  );
-
-  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  await user.click(view.getByTestId("model-picker-sync-official-btn"));
-  await waitFor(() => assert.ok(view.getByTestId("model-picker-sync-status")));
-  const search = view.getByTestId("model-picker-search-input");
-  fireEvent.change(search, { target: { value: "free" } });
-
-  await user.click(view.getByTestId("model-picker-active-channel-header"));
-  const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
-  await user.click(officialButton);
-
-  assert.equal((view.getByTestId("model-picker-search-input") as HTMLInputElement).value, "free");
-  assert.ok(view.getByTestId("model-picker-sync-status"));
-});
-
-test("eostage:agent-open-model-picker resets open channels view to models and focuses trigger for immediate ArrowDown navigation", async () => {
+test("eostage:agent-open-model-picker opens the grouped picker and focuses trigger for immediate ArrowDown navigation", async () => {
   const view = render(
     <div>
       <button type="button" data-testid="external-switch-model-btn">
@@ -301,9 +345,6 @@ test("eostage:agent-open-model-picker resets open channels view to models and fo
   const trigger = view.getByTestId("agent-model-picker-trigger");
   const externalBtn = view.getByTestId("external-switch-model-btn");
 
-  // 1) When closed and focus sits on an external button (e.g. composer-switch-model-btn),
-  //    dispatching the open event opens in models view, moves focus to triggerRef,
-  //    and ArrowDown immediately focuses the first model item.
   act(() => externalBtn.focus());
   assert.equal(document.activeElement, externalBtn);
   act(() => {
@@ -311,23 +352,6 @@ test("eostage:agent-open-model-picker resets open channels view to models and fo
   });
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
   assert.equal(document.activeElement, trigger);
-  fireEvent.keyDown(document, { key: "ArrowDown" });
-  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
-
-  // 2) Switch into channels view, blur focus back to external button, then dispatch again:
-  //    must reset in-place to models view and focus triggerRef so ArrowDown works immediately.
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
-  act(() => externalBtn.focus());
-  assert.equal(document.activeElement, externalBtn);
-
-  act(() => {
-    window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
-  });
-  await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  assert.equal(document.activeElement, trigger);
-
   fireEvent.keyDown(document, { key: "ArrowDown" });
   assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
 });
@@ -383,8 +407,6 @@ test("ancestor scroll recalculates portaled popover position while internal list
     const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
     assert.equal(popover.style.bottom, `${800 - 580 + 8}px`);
 
-    // Simulate trigger moving while an internal list inside menuRef scrolls:
-    // internal scroll must be ignored and must not trigger repositioning.
     currentTriggerTop = 500;
     const modelsList = view.getByTestId("model-picker-models-list");
     fireEvent.scroll(modelsList);
@@ -394,7 +416,6 @@ test("ancestor scroll recalculates portaled popover position while internal list
       "internal scroll inside menuRef must not reposition the popover",
     );
 
-    // Ancestor scroll container scrolling must recalculate fixed coordinates.
     const ancestorHost = view.getByTestId("ancestor-scroll-host");
     fireEvent.scroll(ancestorHost);
     await waitFor(() =>

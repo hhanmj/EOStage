@@ -812,7 +812,7 @@ export const agent: Messages["agent"] = {
     syncing: "Syncing",
     sync: "Sync",
     modelLabel: "Model",
-    searchPlaceholder: "Search models...",
+    searchPlaceholder: "Search models or providers...",
     searchAria: "Search models",
     clearSearchAria: "Clear search",
     noMatchQuery: "No models match \"{query}\"",
