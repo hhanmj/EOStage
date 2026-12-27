@@ -617,3 +617,111 @@ test("rollbackLastDownloadDirIfEpoch never clobbers a newer concurrent confirmat
     env.restore();
   }
 });
+
+test("rollbackLastDownloadDirIfEpoch skips failed overlapping optimistic predecessors and restores non-failed ancestor", async () => {
+  const env = installMemoryLocalStorage();
+  const persisted: string[] = [];
+  let diskPref: string | null = "/data/original";
+  const writer = async (dir: string) => {
+    persisted.push(dir);
+    diskPref = dir.trim() ? dir.trim() : null;
+    return diskPref;
+  };
+  try {
+    // Case 1: Starting from /data/original, A (/data/A) and B (/data/B) overlap;
+    // A fails first, then B fails -> MUST restore /data/original (NEVER /data/A).
+    writeLastDownloadDir("/data/original");
+    const tokenA = beginOptimisticLastDownloadDir("/data/A", writer);
+    const tokenB = beginOptimisticLastDownloadDir("/data/B", writer);
+    assert.ok(tokenA && tokenB);
+    assert.equal(tokenA.previousDir, "/data/original");
+    assert.equal(tokenB.previousDir, "/data/A");
+    assert.equal(readLastDownloadDir(), "/data/B");
+
+    // A fails while B is active -> leaves B active, marks A failed.
+    assert.equal(
+      rollbackLastDownloadDirIfEpoch(tokenA.epoch, tokenA.previousDir, writer),
+      false,
+    );
+    assert.equal(readLastDownloadDir(), "/data/B");
+
+    // B then fails -> skips failed A and restores /data/original!
+    assert.equal(
+      rollbackLastDownloadDirIfEpoch(tokenB.epoch, tokenB.previousDir, writer),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/original");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/original");
+    assert.equal(diskPref, "/data/original");
+
+    // Case 2: If A succeeds (not rolled back) and B fails -> restores /data/A.
+    resetLastDownloadDirCacheForTests();
+    persisted.length = 0;
+    diskPref = "/data/original";
+    writeLastDownloadDir("/data/original");
+    const tokenA2 = beginOptimisticLastDownloadDir("/data/A", writer);
+    const tokenB2 = beginOptimisticLastDownloadDir("/data/B", writer);
+    assert.ok(tokenA2 && tokenB2);
+
+    assert.equal(
+      rollbackLastDownloadDirIfEpoch(tokenB2.epoch, tokenB2.previousDir, writer),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/A");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/A");
+    assert.equal(diskPref, "/data/A");
+
+    // Case 3: Reverse failure order (B fails restoring A, then A also fails) -> restores /data/original.
+    assert.equal(
+      rollbackLastDownloadDirIfEpoch(tokenA2.epoch, tokenA2.previousDir, writer),
+      true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/original");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/original");
+    assert.equal(diskPref, "/data/original");
+  } finally {
+    env.restore();
+  }
+});
+
+test("rollbackLastDownloadDirIfEpoch synchronous disk clear never overtakes a subsequent synchronous write", async () => {
+  const env = installMemoryLocalStorage();
+  const recordedWrites: string[] = [];
+  let diskPref: string | null = null;
+  const writer = async (dir: string) => {
+    recordedWrites.push(dir);
+    diskPref = dir.trim() ? dir.trim() : null;
+    return diskPref;
+  };
+  try {
+    // Exact Codex P2 #2 scenario: begin A -> rollback A to "" -> begin B synchronously.
+    // Must NEVER produce [A, B, ""] leaving disk empty while memory holds B.
+    const tokenA = beginOptimisticLastDownloadDir("/data/A", writer);
+    assert.ok(tokenA);
+    assert.equal(tokenA.previousDir, "");
+
+    const rolledBack = rollbackLastDownloadDirIfEpoch(
+      tokenA.epoch,
+      tokenA.previousDir,
+      writer,
+    );
+    assert.equal(rolledBack, true);
+
+    const tokenB = beginOptimisticLastDownloadDir("/data/B", writer);
+    assert.ok(tokenB);
+
+    // Flush microtasks and timers to ensure no deferred "" write overtakes B.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.deepEqual(recordedWrites, ["/data/A", "", "/data/B"]);
+    assert.equal(recordedWrites[recordedWrites.length - 1], "/data/B");
+    assert.equal(readLastDownloadDir(), "/data/B");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/B");
+    assert.equal(diskPref, "/data/B");
+  } finally {
+    env.restore();
+  }
+});
