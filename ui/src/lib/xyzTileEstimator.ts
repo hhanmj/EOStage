@@ -884,6 +884,189 @@ export function estimateXyzTilesForBbox(
   };
 }
 
+export interface XyzTileCoverageEnvelope {
+  bbox: Bbox;
+  zoom: number;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  cols: number;
+  rows: number;
+  tileCount: number;
+}
+
+const MERCATOR_MAX_LAT = 85.051129;
+
+/**
+ * Computes the union Web Mercator tile-grid bounding polygon envelope covering
+ * `bbox` (and optional polygon `aoiGeometry` when `clipToAoi` is enabled) across
+ * all normalized zoom levels, clamped to valid WGS84 coordinates.
+ *
+ * In Web Mercator slippy-tile grids, coarser zooms enclose finer zooms
+ * (`Envelope(z_min) >= Envelope(z_max)`), so `zoom` records the coarsest
+ * outermost zoom (`zooms[0]`) while `bbox` computes the explicit union across
+ * every zoom in `zooms`. Returns `null` when the AOI or zoom selection is
+ * empty/invalid.
+ */
+export function computeXyzTileCoverageBbox(
+  bbox: EstimatorBboxInput | null | undefined,
+  zoomsInput: readonly number[] | null | undefined,
+  options: {
+    source?: string | null;
+    maxZoomOverride?: number | null;
+    aoiGeometry?: Record<string, unknown> | null;
+    clipToAoi?: boolean;
+  } = {},
+): XyzTileCoverageEnvelope | null {
+  if (!bbox) return null;
+  let rawWest: number;
+  let rawSouth: number;
+  let rawEast: number;
+  let rawNorth: number;
+  if (Array.isArray(bbox)) {
+    if (bbox.length !== 4) return null;
+    [rawWest, rawSouth, rawEast, rawNorth] = bbox;
+  } else {
+    const obj = bbox as Bbox;
+    rawWest = obj.west;
+    rawSouth = obj.south;
+    rawEast = obj.east;
+    rawNorth = obj.north;
+  }
+  if (
+    ![rawWest, rawSouth, rawEast, rawNorth].every(
+      (v) => typeof v === "number" && Number.isFinite(v),
+    )
+  ) {
+    return null;
+  }
+  if (rawWest >= rawEast || rawSouth >= rawNorth) {
+    return null;
+  }
+  const normalizedBbox: Bbox = {
+    west: rawWest,
+    south: rawSouth,
+    east: rawEast,
+    north: rawNorth,
+  };
+  const sourceMaxZoom = getXyzSourceMaxZoom(options.source);
+  const effectiveMaxZoom =
+    typeof options.maxZoomOverride === "number" && Number.isFinite(options.maxZoomOverride)
+      ? Math.min(sourceMaxZoom, Math.max(1, Math.round(options.maxZoomOverride)))
+      : sourceMaxZoom;
+  const zooms = normalizeXyzZooms(zoomsInput, null, effectiveMaxZoom);
+  if (zooms.length === 0) return null;
+
+  const indexedPolygons =
+    options.clipToAoi && options.aoiGeometry
+      ? extractIndexedPolygons(options.aoiGeometry, false)
+      : null;
+
+  let unionWest = Infinity;
+  let unionSouth = Infinity;
+  let unionEast = -Infinity;
+  let unionNorth = -Infinity;
+  let coarsestMetrics: {
+    zoom: number;
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+    cols: number;
+    rows: number;
+    tileCount: number;
+  } | null = null;
+
+  for (const zoom of zooms) {
+    const x0 = lon2tile(normalizedBbox.west, zoom);
+    const x1 = lon2tile(normalizedBbox.east, zoom);
+    const y0 = lat2tile(normalizedBbox.north, zoom);
+    const y1 = lat2tile(normalizedBbox.south, zoom);
+    const rectXMin = Math.min(x0, x1);
+    const rectXMax = Math.max(x0, x1);
+    const rectYMin = Math.min(y0, y1);
+    const rectYMax = Math.max(y0, y1);
+
+    let xMin = rectXMin;
+    let xMax = rectXMax;
+    let yMin = rectYMin;
+    let yMax = rectYMax;
+    let tileCount = (rectXMax - rectXMin + 1) * (rectYMax - rectYMin + 1);
+
+    if (indexedPolygons && indexedPolygons.length > 0) {
+      const polyCount = countPolygonTilesAtZoom(
+        indexedPolygons,
+        zoom,
+        rectXMin,
+        rectXMax,
+        rectYMin,
+        rectYMax,
+      );
+      if (polyCount && polyCount.tileCount > 0) {
+        xMin = polyCount.xMin;
+        xMax = polyCount.xMax;
+        yMin = polyCount.yMin;
+        yMax = polyCount.yMax;
+        tileCount = polyCount.tileCount;
+      }
+    }
+
+    const n = Math.pow(2, zoom);
+    const zWest = Math.max(-180, Math.min(180, tileXToLon(xMin, n)));
+    const zEast = Math.max(-180, Math.min(180, tileXToLon(xMax + 1, n)));
+    const zNorth = Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, tileYToLat(yMin, n)));
+    const zSouth = Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, tileYToLat(yMax + 1, n)));
+    if (zWest < zEast && zSouth < zNorth) {
+      if (zWest < unionWest) unionWest = zWest;
+      if (zSouth < unionSouth) unionSouth = zSouth;
+      if (zEast > unionEast) unionEast = zEast;
+      if (zNorth > unionNorth) unionNorth = zNorth;
+    }
+    if (!coarsestMetrics) {
+      coarsestMetrics = {
+        zoom,
+        xMin,
+        xMax,
+        yMin,
+        yMax,
+        cols: xMax - xMin + 1,
+        rows: yMax - yMin + 1,
+        tileCount,
+      };
+    }
+  }
+
+  if (
+    !coarsestMetrics ||
+    !Number.isFinite(unionWest) ||
+    !Number.isFinite(unionSouth) ||
+    !Number.isFinite(unionEast) ||
+    !Number.isFinite(unionNorth) ||
+    unionWest >= unionEast ||
+    unionSouth >= unionNorth
+  ) {
+    return null;
+  }
+
+  return {
+    bbox: {
+      west: unionWest,
+      south: unionSouth,
+      east: unionEast,
+      north: unionNorth,
+    },
+    zoom: coarsestMetrics.zoom,
+    xMin: coarsestMetrics.xMin,
+    xMax: coarsestMetrics.xMax,
+    yMin: coarsestMetrics.yMin,
+    yMax: coarsestMetrics.yMax,
+    cols: coarsestMetrics.cols,
+    rows: coarsestMetrics.rows,
+    tileCount: coarsestMetrics.tileCount,
+  };
+}
+
 export function formatTileCount(count: number): string {
   return count.toLocaleString("en-US");
 }

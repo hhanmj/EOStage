@@ -208,9 +208,9 @@ test("R1 P1-4, P1-5 & P2-1: WorkbenchGlobeMap draw/probe precedence, vector-over
   // Bare scene click clears vector inspector
   assert.match(globeSrc, /onVectorFeatureClickRef\.current\(null\);/);
 
-  // P2-1: globe-aoi-fill-outline suppressed (line-opacity: 0) and globe-aoi-top-outline in aoiLayers
-  assert.match(globeSrc, /const baseOutlineOpacity = layerId === "globe-aoi-fill" \? 0 : effectiveLineOpacity;/);
-  assert.match(globeSrc, /const aoiLayers = \["globe-aoi-fill", "globe-aoi-fill-outline", "globe-aoi-top-outline"\]/);
+  // AOI renders white outer casing beneath yellow outline (both below search footprints)
+  assert.match(globeSrc, /const casingId = `\$\{layerId\}-casing`;/);
+  assert.match(globeSrc, /const aoiLayers = \["globe-aoi-fill", "globe-aoi-fill-casing", "globe-aoi-fill-outline"\]/);
 
   // P2-1: handleBeforeStyleReload sets styleReadyRef.current = false
   assert.match(globeSrc, /const handleBeforeStyleReload = useCallback\(\(\) => \{\s*styleReadyRef\.current = false;/);
