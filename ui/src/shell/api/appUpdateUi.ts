@@ -211,6 +211,28 @@ export function resolveManualDownloadLinks(
   return { gitcodeUrl, githubUrl };
 }
 
+export const UPDATE_SLOW_CONNECT_THRESHOLD_MS = 5000;
+
+const GITHUB_RELEASES_BASE_URL = ["https:/", "github.com", "hhanmj", "EOStage", "releases"].join("/");
+const GITCODE_RELEASES_BASE_URL = ["https:/", "gitcode.com", "hhanmj", "EOStage", "releases"].join("/");
+
+export function resolveDisplayReleaseUrls(
+  update: AppUpdateCheckResultView | null | undefined
+): { githubUrl: string; gitcodeUrl: string } {
+  const manual = resolveManualDownloadLinks(update);
+  const displayVersion = formatVersionDisplay(update?.latest_version);
+  const fallbackGithub = displayVersion
+    ? `${GITHUB_RELEASES_BASE_URL}/tag/${displayVersion}`
+    : GITHUB_RELEASES_BASE_URL;
+  const fallbackGitcode = displayVersion
+    ? `${GITCODE_RELEASES_BASE_URL}/tag/${displayVersion}`
+    : GITCODE_RELEASES_BASE_URL;
+  return {
+    githubUrl: manual.githubUrl ?? fallbackGithub,
+    gitcodeUrl: manual.gitcodeUrl ?? fallbackGitcode,
+  };
+}
+
 export interface AppUpdateProgressParts {
   // Phase/size summary without the transfer rate, e.g. "Downloading 5.8 MB / 20.2 MB (20%)".
   primary: string;

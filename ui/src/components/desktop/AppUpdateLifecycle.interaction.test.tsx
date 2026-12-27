@@ -384,3 +384,74 @@ test("Update progress rejects stale attempts and sequences and formats live spee
   assert.equal(speed(512 * 1024), "progress · 512 KB/s");
   assert.equal(speed(0), "progress");
 });
+
+test("DesktopWorkbench runs one cold-start check inside 6h cooldown, preserves focus cooldown, and renders a non-blocking update toast without auto-opening modal", async () => {
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  window.localStorage.clear();
+  // Seed lastUpdateCheckAt inside the 6-hour cooldown (only 10 minutes ago)
+  writeLastUpdateCheckAt(Date.now() - 10 * 60 * 1000);
+
+  let checkCalls = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      checkAppUpdate: async () => {
+        checkCalls += 1;
+        return sampleUpdate({ latest_version: "v0.2.0" });
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>,
+  );
+
+  try {
+    // 1. Cold-start check runs once after startup delay even inside the 6h cooldown
+    await waitFor(() => assert.equal(checkCalls, 1), { timeout: 5000 });
+
+    // 2. Non-blocking bottom-right toast appears; modal MUST NOT auto-open
+    const toast = await waitFor(() => view.getByTestId("app-update-available-toast"));
+    assert.ok(toast.textContent?.includes("发现新版本 v0.2.0"));
+    assert.equal(view.queryByTestId("app-update-dialog"), null);
+
+    // 3. Subsequent window focus within 6h cooldown still respects cooldown and does not spam API
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    assert.equal(checkCalls, 1);
+
+    // 4. Clicking 查看更新 opens AppUpdateDialog and hides the toast permanently for this session
+    fireEvent.click(view.getByTestId("app-update-toast-view-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("app-update-dialog")));
+    assert.equal(view.queryByTestId("app-update-available-toast"), null);
+
+    // Closing the modal does NOT re-show the toast in the same session
+    fireEvent.click(view.getByTestId("update-dialog-close-btn"));
+    await waitFor(() => assert.equal(view.queryByTestId("app-update-dialog"), null));
+    assert.equal(view.queryByTestId("app-update-available-toast"), null);
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});
