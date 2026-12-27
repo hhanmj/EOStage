@@ -65,7 +65,7 @@ Describe your region and goal in plain language: GeoAgent searches datasets, orc
 
 - Switch seamlessly between a **2D flat map** and an interactive **3D globe** inside a single open-source **MapLibre GL** engine, with automatic North-Up bearing/pitch reset when returning to 2D, a conditional 3D compass, and a high-contrast hollow AOI overlay layered above raster previews and below scene extents.
 - Define an AOI via administrative region lookup (including fast local Chinese administrative lookup and hardened >2,048-vertex topology validation), interactive drawing, or local vector import with multi-feature selection.
-- **Offline local vector & raster drag-and-drop:** Drop `GeoJSON`, `KML`, `KMZ`, `Shapefile (.shp/.zip)`, `GeoTIFF`, `PMTiles`, and `MBTiles` directly onto the map canvas for zero-upload local rendering, unified layer stacking, AOI binding, or GeoAgent reference cards.
+- **Offline local vector & raster drag-and-drop:** Drop `GeoJSON`, `KML`, `KMZ`, `Shapefile (.shp/.zip)`, `GeoTIFF`, and `PMTiles` directly onto the map canvas for zero-upload local rendering, unified layer stacking, AOI binding, or GeoAgent reference cards.
 - Browse **Esri Wayback historical imagery timelines** alongside **USGS Declassified KeyHole (CORONA / KH-7 / KH-9)** archives, and organize results by **Flat / Frame / Track** with group-level map visibility toggles.
 
 <p align="center">
