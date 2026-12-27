@@ -22,6 +22,49 @@ pub const EARTHSCOPE_IONO_UNCERTAINTY_THRESHOLD_RAD: f64 = 1.5;
 const COMPASS_MINTPY_BLOCK: &str = "COMPASS s1_cslc.py produces L2 coregistered CSLC stacks \
      (not unwrapped interferograms); chain outputs into OperaDolphin before running MintPy L3.";
 
+// Must remain free of single quotes so it embeds verbatim inside bash `python3 -c '...'`.
+const ORBIT_MATCH_PY_FN: &str = r#"import json,os,pathlib,re,sys
+def find_orb(odir,dt,exts,sat=""):
+ if not odir or not os.path.isdir(odir): return None
+ cands=[]; bd=odir.rstrip(os.sep).count(os.sep)
+ for r,dirs,files in os.walk(odir):
+  if r.rstrip(os.sep).count(os.sep)-bd>=1: dirs[:]=[]
+  else: dirs.sort()
+  for fn in sorted(files):
+   if fn.lower().endswith(exts): cands.append(os.path.join(r,fn))
+ for p in sorted(cands):
+  fn=os.path.basename(p)
+  if sat and not fn.upper().startswith(sat): continue
+  ws=re.findall(r"(?=V?(\d{8})T\d{6}_(\d{8})T\d{6})",fn)
+  if ws:
+   if ws[-1][0]<=dt<=ws[-1][1]: return p
+  elif dt and dt in fn: return p
+ return None
+"#;
+
+const NISAR_RC_TAIL_PY: &str = r#"t=pathlib.Path(sys.argv[1]).read_text()
+ro=find_orb(sys.argv[5],sys.argv[6],(".xml",".eof"))
+so=find_orb(sys.argv[5],sys.argv[7],(".xml",".eof"))
+t=(t.replace("\"__EOSTAGE_REF_RSLC__\"",json.dumps(sys.argv[2]))
+ .replace("\"__EOSTAGE_SEC_RSLC__\"",json.dumps(sys.argv[3]))
+ .replace("\"__EOSTAGE_SAS_OUT__\"",json.dumps(sys.argv[4]))
+ .replace("\"__EOSTAGE_REF_ORBIT__\"",json.dumps(ro or None))
+ .replace("\"__EOSTAGE_SEC_ORBIT__\"",json.dumps(so or None)))
+pathlib.Path(sys.argv[8]).write_text(t)"#;
+
+const COMPASS_RC_TAIL_PY: &str = r#"sc,odir,dt=sys.argv[2],sys.argv[3],sys.argv[4]
+m=re.match(r"^(S1[ABCD])(?:[^A-Z0-9]|$)",os.path.basename(sc).upper())
+sat=m.group(1) if m else ""
+orb=find_orb(odir,dt,(".eof",),sat)
+if not orb:
+ sat_lbl=sat or "any"
+ sys.stderr.write(f"ERROR: No covering Sentinel-1 .EOF orbit in {odir} for date={dt} sat={sat_lbl}\n")
+ sys.exit(1)
+t=pathlib.Path(sys.argv[1]).read_text()
+t=(t.replace("\"__EOSTAGE_SAFE_FILE__\"",json.dumps(sc))
+ .replace("\"__EOSTAGE_ORBIT_FILE__\"",json.dumps(orb)))
+pathlib.Path(sys.argv[5]).write_text(t)"#;
+
 type Res<T> = Result<T, Err>;
 type Flag = Arc<AtomicBool>;
 
@@ -395,9 +438,15 @@ impl InsarEngineAdapter for Isce3Adapter {
             &format!("eo_{}", s.run_id),
             "isce3",
         )?;
+        let orb_dir_raw = match p.workflow {
+            Isce3WorkflowKind::NisarInsar => s.zone_r_orbit_dir.as_deref().unwrap_or(""),
+            Isce3WorkflowKind::CompassS1Cslc => {
+                s.zone_r_orbit_dir.as_deref().unwrap_or(&s.zone_r_slc_dir)
+            }
+        };
         let (slc_q, orb_q, out_q) = (
             q(&s.zone_r_slc_dir),
-            q(s.zone_r_orbit_dir.as_deref().unwrap_or(&s.zone_r_slc_dir)),
+            q(orb_dir_raw),
             q(&format!("{zw}/outputs")),
         );
         let run_block = match p.workflow {
@@ -411,9 +460,7 @@ impl InsarEngineAdapter for Isce3Adapter {
                    SEC_H5=\"${{rslcs[$i]}}\"; D2=$(basename \"$SEC_H5\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 'sec%02d' \"$i\")\n\
                    PAIR_RC={work_rc_prefix}/nisar_${{D1}}_${{D2}}.yaml\n\
                    SAS_OUT=\"$OUT_DIR/NISAR_L2_GUNW_${{D1}}_${{D2}}.h5\"\n\
-                   REF_ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f \\( -name \"*${{D1}}*.xml\" -o -name \"*${{D1}}*.EOF\" \\) | LC_ALL=C sort | head -n 1 || true)\n\
-                   SEC_ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f \\( -name \"*${{D2}}*.xml\" -o -name \"*${{D2}}*.EOF\" \\) | LC_ALL=C sort | head -n 1 || true)\n\
-                   python3 -c 'import json,pathlib,sys; t=pathlib.Path(sys.argv[1]).read_text(); t=t.replace(\"\\\"__EOSTAGE_REF_RSLC__\\\"\",json.dumps(sys.argv[2])).replace(\"\\\"__EOSTAGE_SEC_RSLC__\\\"\",json.dumps(sys.argv[3])).replace(\"\\\"__EOSTAGE_SAS_OUT__\\\"\",json.dumps(sys.argv[4])).replace(\"\\\"__EOSTAGE_REF_ORBIT__\\\"\",json.dumps(sys.argv[5])).replace(\"\\\"__EOSTAGE_SEC_ORBIT__\\\"\",json.dumps(sys.argv[6])); pathlib.Path(sys.argv[7]).write_text(t)' \"$TPL_RC\" \"$REF_H5\" \"$SEC_H5\" \"$SAS_OUT\" \"$REF_ORB\" \"$SEC_ORB\" \"$PAIR_RC\"\n\
+                   python3 -c '{ORBIT_MATCH_PY_FN}{NISAR_RC_TAIL_PY}' \"$TPL_RC\" \"$REF_H5\" \"$SEC_H5\" \"$SAS_OUT\" \"$ORBIT_RO_DIR\" \"$D1\" \"$D2\" \"$PAIR_RC\"\n\
                    {runner} \"$PAIR_RC\"\n\
                  done\n",
                 q(&rc_path),
@@ -427,9 +474,8 @@ impl InsarEngineAdapter for Isce3Adapter {
                  if [ \"${{#scenes[@]}}\" -lt 1 ]; then echo \"Expected >= 1 S1 .zip or .SAFE input\" >&2; exit 1; fi\n\
                  for ((i=0; i<${{#scenes[@]}}; i++)); do\n\
                    SC=\"${{scenes[$i]}}\"; DT=$(basename \"$SC\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 's%02d' \"$i\")\n\
-                   ORB=$(find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f -name \"*${{DT}}*.EOF\" | LC_ALL=C sort | head -n 1 || find \"$ORBIT_RO_DIR\" -maxdepth 2 -type f -name '*.EOF' | LC_ALL=C sort | head -n 1 || true)\n\
                    SCENE_RC={work_rc_prefix}/compass_${{DT}}_${{i}}.yaml\n\
-                   python3 -c 'import json,pathlib,sys; t=pathlib.Path(sys.argv[1]).read_text(); t=t.replace(\"\\\"__EOSTAGE_SAFE_FILE__\\\"\",json.dumps(sys.argv[2])).replace(\"\\\"__EOSTAGE_ORBIT_FILE__\\\"\",json.dumps(sys.argv[3])); pathlib.Path(sys.argv[4]).write_text(t)' \"$TPL_RC\" \"$SC\" \"$ORB\" \"$SCENE_RC\"\n\
+                   python3 -c '{ORBIT_MATCH_PY_FN}{COMPASS_RC_TAIL_PY}' \"$TPL_RC\" \"$SC\" \"$ORBIT_RO_DIR\" \"$DT\" \"$SCENE_RC\"\n\
                    s1_cslc.py --grid geo \"$SCENE_RC\"\n\
                  done\n",
                 q(&rc_path),
@@ -786,6 +832,186 @@ mod tests {
             .is_some_and(|v| (v - 0.55).abs() < 1e-6));
         // Row-wise alternating banding detected by bidirectional anisotropy ratio!
         assert_eq!(metrics["range_banding_detected"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_p1_1_orbit_validity_window_matching_nisar_null_fallback_and_compass_fail_closed() {
+        let root = std::env::temp_dir().join(format!("eostage_isce3_orb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let s1_orbs = root.join("s1_orbs");
+        let nisar_orbs = root.join("nisar_orbs");
+        std::fs::create_dir_all(&s1_orbs).unwrap();
+        std::fs::create_dir_all(&nisar_orbs).unwrap();
+
+        // 1. Sentinel-1 cross-day validity window + satellite disambiguation (S1A vs S1B).
+        let s1a_eof =
+            "S1A_OPER_AUX_POEORB_OPOD_20230226T081812_V20230205T225942_20230207T005942.EOF";
+        let s1b_eof =
+            "S1B_OPER_AUX_POEORB_OPOD_20230226T081812_V20230205T225942_20230207T005942.EOF";
+        std::fs::write(s1_orbs.join(s1a_eof), b"eof_a").unwrap();
+        std::fs::write(s1_orbs.join(s1b_eof), b"eof_b").unwrap();
+
+        let pre_c = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("compass", "python:compass:0.5.4"),
+                ("s1_cslc.py", "/opt/mamba/envs/compass/bin/s1_cslc.py"),
+            ],
+            false,
+        );
+        let s_comp = spec_with(
+            I3,
+            "S1",
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV"]}"#,
+        );
+        let p_comp = Isce3Adapter::new()
+            .plan_and_generate_scripts(&s_comp, &pre_c)
+            .unwrap();
+        let comp_sb = p_comp
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == p_comp.entry_sbatch_path)
+            .unwrap();
+        assert!(!comp_sb.content.contains("ORB=$(find"));
+        assert!(comp_sb.content.contains(ORBIT_MATCH_PY_FN));
+        let comp_tpl = root.join("compass_tpl.yaml");
+        std::fs::write(
+            &comp_tpl,
+            &p_comp
+                .files_to_upload
+                .iter()
+                .find(|f| f.remote_abs_path.ends_with("compass_cslc_runconfig.yaml"))
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+
+        let comp_py = format!("{ORBIT_MATCH_PY_FN}{COMPASS_RC_TAIL_PY}");
+        assert!(!comp_py.contains('\''));
+        let comp_out_a = root.join("compass_s1a.yaml");
+        let run_a = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &comp_py,
+                comp_tpl.to_str().unwrap(),
+                "/gpfs/slc/S1A_IW_SLC__1SDV_20230206T033445.zip",
+                s1_orbs.to_str().unwrap(),
+                "20230206",
+                comp_out_a.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_a.status.success(),
+            "compass S1A render failed: {}",
+            String::from_utf8_lossy(&run_a.stderr)
+        );
+        let yaml_a = std::fs::read_to_string(&comp_out_a).unwrap();
+        assert!(yaml_a.contains(s1a_eof) && !yaml_a.contains(s1b_eof));
+
+        let comp_out_b = root.join("compass_s1b.yaml");
+        let run_b = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &comp_py,
+                comp_tpl.to_str().unwrap(),
+                "/gpfs/slc/S1B_IW_SLC__1SDV_20230206T033445.zip",
+                s1_orbs.to_str().unwrap(),
+                "20230206",
+                comp_out_b.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(run_b.status.success());
+        let yaml_b = std::fs::read_to_string(&comp_out_b).unwrap();
+        assert!(yaml_b.contains(s1b_eof) && !yaml_b.contains(s1a_eof));
+
+        // 2. COMPASS missing covering .EOF must fail closed and never emit orbit_file_path: [""].
+        let comp_out_miss = root.join("compass_miss.yaml");
+        let run_miss = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &comp_py,
+                comp_tpl.to_str().unwrap(),
+                "/gpfs/slc/S1A_IW_SLC__1SDV_20230226T033445.zip",
+                s1_orbs.to_str().unwrap(),
+                "20230226",
+                comp_out_miss.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!run_miss.status.success());
+        let miss_err = String::from_utf8_lossy(&run_miss.stderr);
+        assert!(miss_err.contains("No covering Sentinel-1 .EOF") && miss_err.contains("20230226"));
+        assert!(!comp_out_miss.exists());
+
+        // 3. NISAR cross-day validity window matches D1=20260617; uncovered D2=20260629 -> YAML null.
+        let nisar_poe = "NISAR_ANC_J_PR_POE_20260702T171304_20260616T205942_20260618T025942.xml";
+        std::fs::write(nisar_orbs.join(nisar_poe), b"<xml/>").unwrap();
+        let pre_n = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("insar.py", "/opt/isce3/bin/insar.py"),
+            ],
+            false,
+        );
+        let s_nisar = spec_with(
+            I3,
+            "NISAR",
+            r#"{"workflow":"nisar_insar","frequency":"A","polarizations":["HH"]}"#,
+        );
+        let p_nisar = Isce3Adapter::new()
+            .plan_and_generate_scripts(&s_nisar, &pre_n)
+            .unwrap();
+        let nisar_sb = p_nisar
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == p_nisar.entry_sbatch_path)
+            .unwrap();
+        assert!(!nisar_sb.content.contains("REF_ORB=$(find"));
+        assert!(nisar_sb.content.contains(ORBIT_MATCH_PY_FN));
+        let nisar_tpl = root.join("nisar_tpl.yaml");
+        std::fs::write(
+            &nisar_tpl,
+            &p_nisar
+                .files_to_upload
+                .iter()
+                .find(|f| f.remote_abs_path.ends_with("nisar_insar_runconfig.yaml"))
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        let nisar_py = format!("{ORBIT_MATCH_PY_FN}{NISAR_RC_TAIL_PY}");
+        assert!(!nisar_py.contains('\''));
+        let nisar_out = root.join("nisar_pair.yaml");
+        let run_n = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &nisar_py,
+                nisar_tpl.to_str().unwrap(),
+                "/gpfs/slc/NISAR_L1_PR_RSLC_20260617.h5",
+                "/gpfs/slc/NISAR_L1_PR_RSLC_20260629.h5",
+                "/gpfs/out/NISAR_L2_GUNW_20260617_20260629.h5",
+                nisar_orbs.to_str().unwrap(),
+                "20260617",
+                "20260629",
+                nisar_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_n.status.success(),
+            "nisar render failed: {}",
+            String::from_utf8_lossy(&run_n.stderr)
+        );
+        let yaml_n = std::fs::read_to_string(&nisar_out).unwrap();
+        assert!(yaml_n.contains(nisar_poe));
+        assert!(yaml_n.contains("secondary_orbit_file: null"));
+        assert!(!yaml_n.contains("secondary_orbit_file: \"\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
