@@ -1746,11 +1746,25 @@ pub fn execute_geo_compute_request_with_context(
         circuit_breaker,
         None,
         None,
+        None,
     )
 }
 
+fn validate_run_id_override(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    ok.then(|| trimmed.to_owned()).ok_or_else(|| {
+        "GEO_COMPUTE_INVALID_RUN_ID: run_id must match [A-Za-z0-9_-]{1,96}".to_owned()
+    })
+}
+
 /// Streaming-enabled `geo_compute` entrypoint that forwards real-time stdout/stderr
-/// lines to an optional `log_sink` and records optional `CodeRunnerLineageMeta`.
+/// lines to an optional `log_sink`, records optional `CodeRunnerLineageMeta`, and
+/// optionally preserves a caller-supplied `run_id_override`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_geo_compute_request_with_stream(
     app_data_dir: &Path,
@@ -1763,9 +1777,11 @@ pub fn execute_geo_compute_request_with_stream(
     mut circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
     log_sink: Option<StreamLogSink>,
     code_runner_meta: Option<insar_agent::script_artifact::CodeRunnerLineageMeta>,
+    run_id_override: Option<&str>,
 ) -> Result<GeoComputeOutput, String> {
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
+    let validated_run_id_override = run_id_override.map(validate_run_id_override).transpose()?;
 
     if input.readonly_verify && input.script_content.is_some() {
         return Err(
@@ -1784,7 +1800,9 @@ pub fn execute_geo_compute_request_with_stream(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let run_id = format!("gc_{}_{}", std::process::id(), nonce);
+        let run_id = validated_run_id_override
+            .clone()
+            .unwrap_or_else(|| format!("gc_{}_{}", std::process::id(), nonce));
 
         let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {
             mount_bindings.to_vec()
@@ -1908,7 +1926,9 @@ pub fn execute_geo_compute_request_with_stream(
             .map(|s| sha256_hex(s.as_bytes()))
             .unwrap_or_default();
         return Ok(GeoComputeOutput {
-            run_id: format!("gc_preflight_blocked_{}_{}", std::process::id(), nonce),
+            run_id: validated_run_id_override.clone().unwrap_or_else(|| {
+                format!("gc_preflight_blocked_{}_{}", std::process::id(), nonce)
+            }),
             workspace_id: input.workspace_id.clone(),
             target_id: "local".to_owned(),
             status: GeoComputeStatus::Failed,
@@ -1942,7 +1962,8 @@ pub fn execute_geo_compute_request_with_stream(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let run_id = format!("gc_{}_{}", std::process::id(), nonce);
+    let run_id =
+        validated_run_id_override.unwrap_or_else(|| format!("gc_{}_{}", std::process::id(), nonce));
 
     // Filter mounts by requested aliases when input_mounts is non-empty.
     let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {

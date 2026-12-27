@@ -140,6 +140,34 @@ impl Drop for RunGuard {
     }
 }
 
+struct RunRegistrationGuard<'a> {
+    registry: &'a ActiveCodeRunRegistry,
+    run_id: String,
+    disarmed: bool,
+}
+
+impl<'a> RunRegistrationGuard<'a> {
+    fn new(registry: &'a ActiveCodeRunRegistry, run_id: String) -> Self {
+        Self {
+            registry,
+            run_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for RunRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.registry.remove(&self.run_id);
+        }
+    }
+}
+
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     let mut idx = max_bytes.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
@@ -234,13 +262,14 @@ fn scrub_home_prefixes(input: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + 9 < bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && s[i + 3..].len() >= 6
-            && s[i + 3..i + 8].eq_ignore_ascii_case("Users")
-            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        if bytes.get(i).is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(i + 1) == Some(&b':')
+            && matches!(bytes.get(i + 2), Some(b'\\' | b'/'))
+            && bytes
+                .get(i + 3..i + 8)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"users"))
+            && matches!(bytes.get(i + 8), Some(b'\\' | b'/'))
+            && i + 9 < bytes.len()
         {
             let after = &s[i + 9..];
             let n = after
@@ -728,27 +757,43 @@ pub fn code_runner_cancel(
     }))
 }
 
+struct PreparedCodeExecution<'a> {
+    art: ExecutableScriptArtifact,
+    snap: ScriptRevisionSnapshot,
+    injected_code: String,
+    cli_args: Vec<String>,
+    effective_params: Vec<ScriptParameterBinding>,
+    run_id: String,
+    flag: Arc<AtomicBool>,
+    reg_guard: RunRegistrationGuard<'a>,
+}
+
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn code_runner_execute(
-    w: WebviewWindow,
-    app: AppHandle,
-    workspace_id: String,
-    script_id: String,
-    code: String,
+fn prepare_code_runner_execution<'a>(
+    registry: &'a ActiveCodeRunRegistry,
+    ws_root: &Path,
+    app_data_dir: &Path,
+    workspace_id: &str,
+    script_id: &str,
+    code: &str,
     parameters: Vec<ScriptParameterBinding>,
-    timeout_sec: Option<u32>,
-    approval_id: Option<String>,
-) -> Result<Value, ShellError> {
-    validate_application_window(&w)?;
-    let ctx = load_ws(&app, &workspace_id)?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(me("CODE_RUNNER_APP_DATA"))?;
-    let st = CodeRunnerStore::from_workspace_root(&ctx.root);
+    approval_id: Option<&str>,
+) -> Result<PreparedCodeExecution<'a>, ShellError> {
+    validate_script_id(script_id).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
+    let run_id = format!(
+        "cr-{}-{}",
+        std::process::id(),
+        RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    // Acquire the per-script active lock BEFORE reading/mutating revisions or workspace files.
+    let flag = registry
+        .try_register(workspace_id, script_id, &run_id)
+        .map_err(me("CODE_RUNNER_ALREADY_RUNNING"))?;
+    let reg_guard = RunRegistrationGuard::new(registry, run_id.clone());
+
+    let st = CodeRunnerStore::from_workspace_root(ws_root);
     let (mut art, cur_snap, _, _) = st
-        .get_script(&script_id, None)
+        .get_script(script_id, None)
         .map_err(me("CODE_RUNNER_NOT_FOUND"))?;
     if art.zone_w_output.workspace_id != workspace_id {
         return Err(err(
@@ -785,8 +830,8 @@ pub async fn code_runner_execute(
     } else {
         parameters
     };
-    let injected_code = inject_script_parameters(&code, &effective_params)
-        .map_err(me("CODE_RUNNER_PARAM_ERROR"))?;
+    let injected_code =
+        inject_script_parameters(code, &effective_params).map_err(me("CODE_RUNNER_PARAM_ERROR"))?;
     let cli_args = if matches!(
         art.target,
         ScriptComputeTarget::LocalPythonGeoCompute { .. }
@@ -797,14 +842,14 @@ pub async fn code_runner_execute(
     };
 
     if matches!(art.target, ScriptComputeTarget::CloudGee { .. }) {
-        let rep = gee_sr::validate_gee_python_script_static(&dir, &injected_code);
+        let rep = gee_sr::validate_gee_python_script_static(app_data_dir, &injected_code);
         if !rep.ok || rep.blocked {
             return Err(err(
                 "CODE_RUNNER_GEE_AUDIT_BLOCKED",
                 format!("{:?}", rep.blocked_reasons),
             ));
         }
-        if approval_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if approval_id.is_none_or(|s| s.trim().is_empty()) {
             return Err(err("CODE_RUNNER_APPROVAL_REQUIRED", "approval_id required"));
         }
     }
@@ -818,17 +863,73 @@ pub async fn code_runner_execute(
             .map_err(me("CODE_RUNNER_STORE_ERROR"))?
     };
 
-    let run_id = format!(
-        "cr-{}-{}",
-        std::process::id(),
-        RUN_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let reg = app
-        .try_state::<ActiveCodeRunRegistry>()
-        .ok_or_else(|| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
-    let flag = reg
-        .try_register(&workspace_id, &art.script_id, &run_id)
-        .map_err(me("CODE_RUNNER_ALREADY_RUNNING"))?;
+    Ok(PreparedCodeExecution {
+        art,
+        snap,
+        injected_code,
+        cli_args,
+        effective_params,
+        run_id,
+        flag,
+        reg_guard,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn code_runner_execute(
+    w: WebviewWindow,
+    app: AppHandle,
+    workspace_id: String,
+    script_id: String,
+    code: String,
+    parameters: Vec<ScriptParameterBinding>,
+    timeout_sec: Option<u32>,
+    approval_id: Option<String>,
+) -> Result<Value, ShellError> {
+    validate_application_window(&w)?;
+    let ctx = load_ws(&app, &workspace_id)?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(me("CODE_RUNNER_APP_DATA"))?;
+    let (art, snap, injected_code, cli_args, effective_params, run_id, flag) = {
+        let reg = app
+            .try_state::<ActiveCodeRunRegistry>()
+            .ok_or_else(|| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+        let mut prepared = prepare_code_runner_execution(
+            &reg,
+            &ctx.root,
+            &dir,
+            &workspace_id,
+            &script_id,
+            &code,
+            parameters,
+            approval_id.as_deref(),
+        )?;
+        // Disarm the preparation guard right as ownership hands off to run_in_background's RunGuard.
+        prepared.reg_guard.disarm();
+        let PreparedCodeExecution {
+            art,
+            snap,
+            injected_code,
+            cli_args,
+            effective_params,
+            run_id,
+            flag,
+            reg_guard,
+        } = prepared;
+        drop(reg_guard);
+        (
+            art,
+            snap,
+            injected_code,
+            cli_args,
+            effective_params,
+            run_id,
+            flag,
+        )
+    };
 
     let effective_timeout = timeout_sec
         .map(u64::from)
@@ -960,6 +1061,7 @@ fn run_in_background(
                 None,
                 Some(Arc::clone(&sink)),
                 Some(meta.clone()),
+                Some(run_id.as_str()),
             ) {
                 Ok(out) => {
                     let duration_ms = out.duration_ms.max(t0.elapsed().as_millis() as u64);
@@ -1288,10 +1390,29 @@ mod tests {
         ] {
             assert!(!s.contains(secret), "secret leaked: {secret}");
         }
-        let home_only = scrub_home_prefixes(&format!("{mac_home} {lin_home} {win_home}"));
+        let win_non_ascii_slash = "C:/数据/a.py";
+        let win_non_ascii_backslash = "D:\\资料\\模型\\test.py";
+        let win_utf8_user = format!(
+            "{}:{sep}Users{sep}张三{sep}project{sep}a.py",
+            'C',
+            sep = '\\'
+        );
+        let home_only = scrub_home_prefixes(&format!(
+            "{mac_home} {lin_home} {win_home} {win_non_ascii_slash} {win_non_ascii_backslash} {win_utf8_user}"
+        ));
         assert!(home_only.contains("/Users/<user>/ws/a.py"));
         assert!(home_only.contains("/home/<user>/b.py"));
         assert!(home_only.contains("<drive>:/Users/<user>\\c.py"));
+        assert!(home_only.contains(win_non_ascii_slash));
+        assert!(home_only.contains(win_non_ascii_backslash));
+        assert!(!home_only.contains("张三"));
+        assert!(home_only.contains("<drive>:/Users/<user>\\project\\a.py"));
+        // Full redactor must also never panic on non-ASCII Windows paths.
+        let red_non_ascii = redact_code_runner_log(
+            &format!("{win_non_ascii_slash} {win_non_ascii_backslash} {win_utf8_user}"),
+            None,
+        );
+        assert!(!red_non_ascii.contains("张三"));
 
         let multi_tb = "Traceback (most recent call last):\n  File \"_eostage_runner.py\", line 99, in main\n  File \"user_gee_script.py\", line 6, in <module>\n  File \"/opt/env/site-packages/ee/computedobject.py\", line 107, in getInfo\n  File \"/opt/env/site-packages/ee/data.py\", line 412, in computeValue\nEEException: bad band\n";
         assert_eq!(
@@ -1389,6 +1510,201 @@ mod tests {
             }
             reg.remove("cr-cancel-1");
             assert!(!reg.cancel("cr-cancel-1"));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_concurrent_execute_before_saving_revision_and_releases_lock_on_prep_error() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let app_data = tmp.join("app_data");
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(ws_root.join("scripts")).unwrap();
+
+        let st = CodeRunnerStore::from_workspace_root(&ws_root);
+        let art = ExecutableScriptArtifact {
+            script_id: "ndvi".into(),
+            title: "NDVI".into(),
+            session_id: "sess-1".into(),
+            target: ScriptComputeTarget::LocalPythonGeoCompute {
+                env_name: String::new(),
+                network_policy: NetworkPolicy::Deny,
+            },
+            script_rel_path: "scripts/ndvi.py".into(),
+            zone_w_output: ScriptOutputZoneW {
+                workspace_id: "ws-lock".into(),
+                output_rel_dir: "outputs/code_runs/ndvi".into(),
+                expected_layers: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let orig_code = "print('v1')\n";
+        st.save_revision(art, orig_code, ScriptRevisionSource::AgentGenerated, None)
+            .unwrap();
+
+        let reg = ActiveCodeRunRegistry::default();
+        let _active_flag = reg.try_register("ws-lock", "ndvi", "cr-active-1").unwrap();
+
+        // Concurrent attempt with edited code must fail WITHOUT creating v2 or mutating disk.
+        let err_res = prepare_code_runner_execution(
+            &reg,
+            &ws_root,
+            &app_data,
+            "ws-lock",
+            "ndvi",
+            "print('v2-should-not-write')\n",
+            Vec::new(),
+            None,
+        );
+        assert!(err_res.is_err());
+        let (after_art, after_snap, after_code, revs) = st.get_script("ndvi", None).unwrap();
+        assert_eq!(after_art.current_version, 1);
+        assert_eq!(after_snap.version, 1);
+        assert_eq!(revs.len(), 1);
+        assert_eq!(after_code, orig_code);
+        assert_eq!(
+            fs::read_to_string(ws_root.join("scripts/ndvi.py")).unwrap(),
+            orig_code
+        );
+
+        // Release active run; a preparation failure must auto-release via RunRegistrationGuard.
+        reg.remove("cr-active-1");
+        let bad_param_res = prepare_code_runner_execution(
+            &reg,
+            &ws_root,
+            &app_data,
+            "ws-lock",
+            "ndvi",
+            "print('v2')\n",
+            vec![ScriptParameterBinding {
+                key: "9invalid".into(),
+                label: "Bad".into(),
+                value_type: ParameterValueType::Integer,
+                value: json!(1),
+                default_value: json!(1),
+                unit: None,
+                min: None,
+                max: None,
+                bind_mode: ParameterBindMode::InlineConst,
+            }],
+            None,
+        );
+        assert!(bad_param_res.is_err());
+        // Lock must have been released so a valid retry succeeds.
+        let ok_res = prepare_code_runner_execution(
+            &reg,
+            &ws_root,
+            &app_data,
+            "ws-lock",
+            "ndvi",
+            "print('v2-ok')\n",
+            Vec::new(),
+            None,
+        );
+        assert!(ok_res.is_ok());
+        drop(ok_res);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_outer_code_runner_run_id_in_local_manifest_and_lineage() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-runid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let app_data = tmp.join("app_data");
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(ws_root.join("scripts")).unwrap();
+        fs::create_dir_all(ws_root.join("scratch/outputs")).unwrap();
+
+        let pol = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inp = GeoComputeInput {
+            workspace_id: "ws-runid".into(),
+            script_rel_path: "scripts/hello.py".into(),
+            script_content: Some("print('run-id-ok')\n".into()),
+            timeout_sec: 30,
+            auto_inspect: false,
+            ..Default::default()
+        };
+
+        // Traversal run_id_override must be rejected.
+        assert!(execute_geo_compute_request_with_stream(
+            &app_data,
+            &pol,
+            &[],
+            &inp,
+            Some("sess-1"),
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            Some("../escape"),
+        )
+        .is_err());
+
+        let envs = crate::compute_local::discover_python_environments(&app_data, Some(&ws_root));
+        if !envs.is_empty() {
+            let outer_run_id = "cr-test-preserve-42";
+            let meta = CodeRunnerLineageMeta {
+                script_id: "hello".into(),
+                script_version: 1,
+                compute_target: ScriptComputeTarget::default(),
+                source_kind: "geo_compute".into(),
+                approval_id: None,
+                parameter_overrides_sha256: None,
+            };
+            let out = execute_geo_compute_request_with_stream(
+                &app_data,
+                &pol,
+                &[],
+                &inp,
+                Some("sess-1"),
+                &cancel,
+                None,
+                None,
+                None,
+                Some(meta),
+                Some(outer_run_id),
+            )
+            .unwrap();
+            assert_eq!(out.run_id, outer_run_id);
+            if !out.logs.stderr.contains("sandbox_apply")
+                && !out.logs.stderr.contains("sandbox-exec")
+            {
+                assert_eq!(
+                    out.status,
+                    GeoComputeStatus::Succeeded,
+                    "stderr={}",
+                    out.logs.stderr
+                );
+            }
+
+            let manifest_path = pol
+                .scratch_dir
+                .join(".runs")
+                .join(outer_run_id)
+                .join("run_manifest.json");
+            assert!(manifest_path.is_file());
+            let manifest: Value =
+                serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert_eq!(manifest["run_id"].as_str(), Some(outer_run_id));
+
+            let lineage_text = fs::read_to_string(&pol.lineage_log).unwrap();
+            let last_entry: LineageEntry =
+                serde_json::from_str(lineage_text.lines().last().unwrap()).unwrap();
+            assert_eq!(last_entry.run_id, outer_run_id);
+            assert_eq!(
+                last_entry
+                    .code_runner_meta
+                    .as_ref()
+                    .map(|m| m.script_id.as_str()),
+                Some("hello")
+            );
         }
 
         let _ = fs::remove_dir_all(&tmp);
