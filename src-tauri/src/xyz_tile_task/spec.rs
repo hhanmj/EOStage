@@ -1118,6 +1118,22 @@ pub fn try_build_agent_xyz_tile_spec(
         if !explicit_zooms.is_empty() {
             parsed_zooms = explicit_zooms;
         }
+    } else if let Some(zs) = req
+        .gee_params
+        .as_ref()
+        .and_then(|g| g.get("xyz_zooms").or_else(|| g.get("zooms")))
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let gee_zooms: Vec<u32> = zs
+            .iter()
+            .filter_map(|item| item.as_i64())
+            .filter(|&z| (1..=XYZ_TILE_MAX_ZOOM_LIMIT as i64).contains(&z))
+            .map(|z| z as u32)
+            .collect();
+        if !gee_zooms.is_empty() {
+            parsed_zooms = gee_zooms;
+        }
     }
     if parsed_zooms.is_empty() {
         if let Some(y) = req.year {

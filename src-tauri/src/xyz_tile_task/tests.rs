@@ -2371,4 +2371,12 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
         clipped_spec.aoi_geojson.is_some(),
         "clip_to_aoi=true must forward aoi_geojson"
     );
+
+    // Codex P2: preserve gee_params.xyz_zooms / gee_params.zooms precedence when top-level zooms is absent
+    let mut gee_zooms_req = base_req("arcgis_satellite:13:nomosaic:pmtiles");
+    gee_zooms_req.gee_params = Some(serde_json::json!({ "xyz_zooms": [15, 16] }));
+    let gee_zooms_spec = try_build_agent_xyz_tile_spec(&gee_zooms_req)
+        .expect("should route")
+        .expect("valid");
+    assert_eq!(gee_zooms_spec.zoom_levels, vec![15, 16]);
 }

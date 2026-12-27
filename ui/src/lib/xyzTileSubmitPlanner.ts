@@ -144,7 +144,6 @@ function isGcj02PlannerSource(
 ): boolean {
   const crs = (coordSys || "").trim().toLowerCase();
   if (crs === "gcj02") return true;
-  if (crs === "wgs84") return false;
   const lower = sourceKey.trim().toLowerCase();
   if (
     lower === "gaode_satellite" ||
@@ -155,10 +154,13 @@ function isGcj02PlannerSource(
     return true;
   }
   const urlLower = customUrl.trim().toLowerCase();
+  // Keep URLs matching backend GCJ-02 auto-detection on legacy even when coordSys === "wgs84"
+  // so explicit `custom|wgs84` overrides are never silently re-interpreted as GCJ-02.
   if (
     urlLower.includes("autonavi.com") ||
     urlLower.includes("amap.com") ||
-    urlLower.includes("qq.com")
+    urlLower.includes("qq.com") ||
+    urlLower.includes("gtimg.com")
   ) {
     return true;
   }
@@ -205,6 +207,20 @@ function sanitizeOutputStem(raw: string): string {
     .replace(/[^a-zA-Z0-9._-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 80);
+}
+
+/** Deterministic 8-hex-char FNV-1a fingerprint so distinct AOIs / custom URLs never collide. */
+function shortContentFingerprint(parts: readonly string[]): string {
+  let hash = 0x811c9dc5;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i += 1) {
+      hash ^= part.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
 }
 
 function formatZoomTag(zoomList: number[]): string {
@@ -272,6 +288,10 @@ export function planXyzTileAsyncSubmission(
         : undefined;
     const resume = snap.toolOptions.xyzTileResume !== false;
 
+    const bboxKey = bbox.map((v) => v.toFixed(6)).join(",");
+    const aoiKey = aoiGeojson ? JSON.stringify(aoiGeojson) : "";
+    const zoomKey = zoomLevels.join(",");
+
     if (snap.isWayback) {
       if (snap.waybackPeriods.length === 0) {
         return { mode: "legacy", reason: "missing_wayback_periods" };
@@ -279,7 +299,8 @@ export function planXyzTileAsyncSubmission(
       for (const period of snap.waybackPeriods) {
         const releaseStr = String(period.releaseNum).trim();
         const dateTag = (period.dateLabel || period.releaseDate || "").trim() || `r${releaseStr}`;
-        const stem = sanitizeOutputStem(`wayback_${dateTag}_${releaseStr}_${zoomTag}`);
+        const fp = shortContentFingerprint([`wayback_${releaseStr}`, bboxKey, aoiKey, zoomKey]);
+        const stem = sanitizeOutputStem(`wayback_${dateTag}_${releaseStr}_${zoomTag}_${fp}`);
         const displayName = `Esri Wayback ${dateTag} · ${zoomTag}`;
         specs.push({
           source_key: `wayback_${releaseStr}`,
@@ -298,10 +319,12 @@ export function planXyzTileAsyncSubmission(
     } else {
       const sourceKey = snap.isCustom ? "custom_xyz" : snap.toolOptions.xyzTileSource;
       const sourceLabel = humanXyzSourceLabel(sourceKey);
-      const stem = sanitizeOutputStem(`${sourceKey}_${zoomTag}`);
+      const customUrlTrimmed = snap.isCustom ? snap.customUrl.trim() : "";
+      const fp = shortContentFingerprint([sourceKey, customUrlTrimmed, bboxKey, aoiKey, zoomKey]);
+      const stem = sanitizeOutputStem(`${sourceKey}_${zoomTag}_${fp}`);
       specs.push({
         source_key: sourceKey,
-        custom_url_template: snap.isCustom ? snap.customUrl.trim() : null,
+        custom_url_template: snap.isCustom ? customUrlTrimmed : null,
         bbox,
         aoi_geojson: aoiGeojson ?? null,
         zoom_levels: zoomLevels,

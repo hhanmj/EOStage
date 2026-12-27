@@ -199,3 +199,86 @@ test("humanXyzSourceLabel strips raw snake_case and XYZ Tiles (...) wrapper clea
   assert.equal(humanXyzSourceLabel("osm"), "OpenStreetMap");
   assert.equal(humanXyzSourceLabel("custom_xyz"), "Custom XYZ");
 });
+
+test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/custom URLs and preserves explicit WGS84 overrides on GCJ-02 hosts (Codex P1 & P2)", () => {
+  // Different AOIs with same source/zoom produce distinct deterministic output names
+  const planA = planXyzTileAsyncSubmission(
+    [makeSnap({ aoi: { west: 114.1, south: 30.4, east: 114.2, north: 30.5 } })],
+    "/tmp/out-tiles",
+  );
+  const planB = planXyzTileAsyncSubmission(
+    [makeSnap({ aoi: { west: 116.3, south: 39.8, east: 116.5, north: 40.0 } })],
+    "/tmp/out-tiles",
+  );
+  assert.equal(planA.mode, "async");
+  assert.equal(planB.mode, "async");
+  assert.notEqual(
+    planA.specs[0].output_name,
+    planB.specs[0].output_name,
+    "different AOIs must not collide on output_name",
+  );
+
+  // Different custom URLs produce distinct output names
+  const customA = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        isCustom: true,
+        customUrl: "https://a.example.org/{z}/{x}/{y}.png",
+        toolOptions: {
+          xyzTileSource: "custom",
+          xyzTileExportFormat: "mbtiles",
+          xyzTileStitchMosaic: false,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 16,
+          xyzTileResume: true,
+        },
+      }),
+    ],
+    "/tmp/out-tiles",
+  );
+  const customB = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        isCustom: true,
+        customUrl: "https://b.example.org/{z}/{x}/{y}.png",
+        toolOptions: {
+          xyzTileSource: "custom",
+          xyzTileExportFormat: "mbtiles",
+          xyzTileStitchMosaic: false,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 16,
+          xyzTileResume: true,
+        },
+      }),
+    ],
+    "/tmp/out-tiles",
+  );
+  assert.equal(customA.mode, "async");
+  assert.equal(customB.mode, "async");
+  assert.notEqual(
+    customA.specs[0].output_name,
+    customB.specs[0].output_name,
+    "distinct custom URLs must not collide on output_name",
+  );
+
+  // Custom GCJ-02 host with explicit WGS84 override stays on legacy path so backend GCJ-02 auto-detect never overrides custom|wgs84
+  assert.equal(
+    resolveNativeAsyncXyzExportFormat(
+      {
+        xyzTileSource: "custom",
+        xyzTileExportFormat: "pmtiles",
+        xyzTileStitchMosaic: false,
+        xyzTileClipToAoi: false,
+        xyzTileMaxQps: 16,
+        xyzTileResume: true,
+        xyzTileCoordSys: "wgs84",
+      },
+      "https://webst01.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}",
+    ),
+    null,
+  );
+});
