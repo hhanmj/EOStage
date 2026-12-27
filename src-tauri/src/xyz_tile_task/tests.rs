@@ -2316,14 +2316,59 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
     assert_eq!(mb_spec.zoom_levels, vec![13, 14]);
     assert_eq!(mb_spec.export_format, XyzExportFormat::Mbtiles);
 
-    // Raw folder nomosaic -> native async spec
-    let raw_req = base_req("osm:14:nomosaic");
+    // Raw folder explicit raw_folder -> native async spec
+    let raw_req = base_req("osm:14:nomosaic:raw_folder");
     let raw_spec = try_build_agent_xyz_tile_spec(&raw_req)
-        .expect("nomosaic should route to raw_folder async engine")
+        .expect("explicit raw_folder should route to raw_folder async engine")
         .expect("valid raw spec");
     assert_eq!(raw_spec.export_format, XyzExportFormat::RawFolder);
 
-    // Mosaic / GeoTIFF / ZIP -> None (stays on legacy path until Slice 3)
+    // Mosaic / GeoTIFF / ZIP / ENVI / GCJ-02 / bare nomosaic / search / preview / overlay -> None
     assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:mosaic:gtiff")).is_none());
     assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:zip")).is_none());
+    assert!(
+        try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:envi")).is_none()
+    );
+    assert!(
+        try_build_agent_xyz_tile_spec(&base_req("gaode_satellite:15:nomosaic:pmtiles")).is_none()
+    );
+    assert!(try_build_agent_xyz_tile_spec(&base_req("osm:14:nomosaic")).is_none());
+
+    // Read-only search/preview must NEVER trigger async download
+    let mut search_req = base_req("wayback_3692:15:nomosaic:pmtiles");
+    search_req.tool_name = Some("search".to_owned());
+    assert!(try_build_agent_xyz_tile_spec(&search_req).is_none());
+    search_req.tool_name = Some("preview".to_owned());
+    assert!(try_build_agent_xyz_tile_spec(&search_req).is_none());
+
+    // Overlay source falls back to Slice 3
+    let mut overlay_req = base_req("arcgis_satellite:15:nomosaic:pmtiles");
+    overlay_req.overlay_source = Some("esri_labels".to_owned());
+    assert!(try_build_agent_xyz_tile_spec(&overlay_req).is_none());
+
+    // zooms, max_qps, resume, clip_to_aoi forwarding
+    let mut rich_req = base_req("arcgis_satellite:13:nomosaic:pmtiles");
+    rich_req.zooms = Some(vec![14, 15]);
+    rich_req.max_qps = Some(10);
+    rich_req.resume = Some(false);
+    rich_req.clip_to_aoi = Some(false);
+    rich_req.aoi_geojson = Some(serde_json::json!({"type": "Polygon", "coordinates": []}));
+    let rich_spec = try_build_agent_xyz_tile_spec(&rich_req)
+        .expect("should route")
+        .expect("valid");
+    assert_eq!(rich_spec.zoom_levels, vec![14, 15]);
+    assert_eq!(rich_spec.max_qps, Some(10.0));
+    assert!(!rich_spec.resume);
+    assert!(
+        rich_spec.aoi_geojson.is_none(),
+        "clip_to_aoi=false must not forward aoi_geojson"
+    );
+    rich_req.clip_to_aoi = Some(true);
+    let clipped_spec = try_build_agent_xyz_tile_spec(&rich_req)
+        .expect("should route")
+        .expect("valid");
+    assert!(
+        clipped_spec.aoi_geojson.is_some(),
+        "clip_to_aoi=true must forward aoi_geojson"
+    );
 }

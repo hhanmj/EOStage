@@ -100,6 +100,71 @@ test("resolveNativeAsyncXyzExportFormat routes pmtiles/mbtiles/raw_folder to asy
     }),
     null,
   );
+  // Carbon R1 P1-2: GCJ-02 sources and unstitched gtiff/cog stay on legacy until Slice 3
+  assert.equal(
+    resolveNativeAsyncXyzExportFormat({
+      xyzTileSource: "gaode_satellite",
+      xyzTileExportFormat: "pmtiles",
+      xyzTileStitchMosaic: false,
+      xyzTileClipToAoi: false,
+      xyzTileMaxQps: 16,
+      xyzTileResume: true,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveNativeAsyncXyzExportFormat(
+      {
+        xyzTileSource: "custom",
+        xyzTileExportFormat: "pmtiles",
+        xyzTileStitchMosaic: false,
+        xyzTileClipToAoi: false,
+        xyzTileMaxQps: 16,
+        xyzTileResume: true,
+        xyzTileCoordSys: "gcj02",
+      },
+      "https://tiles.example.com/{z}/{x}/{y}.png",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveNativeAsyncXyzExportFormat({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "gtiff",
+      xyzTileStitchMosaic: false,
+      xyzTileClipToAoi: false,
+      xyzTileMaxQps: 16,
+      xyzTileResume: true,
+    }),
+    null,
+  );
+});
+
+test("planXyzTileAsyncSubmission accepts # comments and RFC 7230 custom headers via SSOT parser (Carbon R1 P2-2)", () => {
+  const plan = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        isCustom: true,
+        customUrl: "https://tiles.example.org/{z}/{x}/{y}.png",
+        toolOptions: {
+          xyzTileSource: "custom",
+          xyzTileExportFormat: "pmtiles",
+          xyzTileStitchMosaic: false,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 12,
+          xyzTileResume: true,
+          xyzTileCoordSys: "wgs84",
+          xyzTileCustomHeadersText: "# auth token\nX_Custom.Header: demo-value\n",
+        },
+      }),
+    ],
+    "/tmp/out-custom",
+  );
+  assert.equal(plan.mode, "async");
+  assert.equal(plan.specs.length, 1);
+  assert.equal(plan.specs[0].custom_headers?.["X_Custom.Header"], "demo-value");
 });
 
 test("planXyzTileAsyncSubmission expands multi-period Wayback into distinct async specs with clean titles", () => {

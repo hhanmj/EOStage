@@ -5,6 +5,7 @@
  */
 
 import type { XyzExportFormat, XyzTileTaskSpec } from "./xyzTileProgressStore.ts";
+import { parseCustomTileHeadersText } from "./ovitalTileTemplate.ts";
 
 export interface XyzPlannerBbox {
   west: number;
@@ -29,6 +30,7 @@ export interface XyzPlannerToolOptions {
   xyzTileResume: boolean;
   xyzTileCustomHeadersText?: string;
   xyzTileOverlaySource?: string;
+  xyzTileCoordSys?: string;
 }
 
 export interface XyzPlannerSnapshot {
@@ -99,13 +101,42 @@ export function humanXyzSourceLabel(sourceKey: string | null | undefined): strin
   return BUILTIN_XYZ_SOURCE_LABELS[lower] ?? raw;
 }
 
+function isGcj02PlannerSource(
+  sourceKey: string,
+  customUrl: string,
+  coordSys?: string,
+): boolean {
+  const crs = (coordSys || "").trim().toLowerCase();
+  if (crs === "gcj02") return true;
+  if (crs === "wgs84") return false;
+  const lower = sourceKey.trim().toLowerCase();
+  if (
+    lower === "gaode_satellite" ||
+    lower === "gaodesatellite" ||
+    lower === "gaode_map" ||
+    lower === "gaodemap"
+  ) {
+    return true;
+  }
+  const urlLower = customUrl.trim().toLowerCase();
+  if (
+    urlLower.includes("autonavi.com") ||
+    urlLower.includes("amap.com") ||
+    urlLower.includes("qq.com")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Resolve whether a snapshot's export settings map cleanly to the Slice 1 native
  * streaming async engine (`pmtiles`, `mbtiles`, `raw_folder`), or must fall back
- * to the legacy path (`gtiff` / `png` / `jpg` / `cog` / `vrt` / `zip` / overlay).
+ * to the legacy path (`gtiff` / `cog` / `vrt` / `zip` / overlay / GCJ-02 pixel warp).
  */
 export function resolveNativeAsyncXyzExportFormat(
   toolOptions: XyzPlannerToolOptions,
+  customUrl: string = "",
 ): XyzExportFormat | null {
   const fmt = (toolOptions.xyzTileExportFormat || "").trim().toLowerCase();
   // Road/label overlay compositing requires pixel blending (Slice 3 mosaic path).
@@ -116,10 +147,18 @@ export function resolveNativeAsyncXyzExportFormat(
   if (hasOverlay) {
     return null;
   }
+  // GCJ-02 sources require pixel-level WGS84 rectification (Slice 3).
+  if (isGcj02PlannerSource(toolOptions.xyzTileSource, customUrl, toolOptions.xyzTileCoordSys)) {
+    return null;
+  }
   if (fmt === "pmtiles") return "pmtiles";
   if (fmt === "mbtiles") return "mbtiles";
-  if (fmt === "zip" || fmt === "vrt") return null;
+  if (fmt === "zip" || fmt === "vrt" || fmt === "envi") return null;
+  // Unstitched GeoTIFF/COG promises .pgw/.jgw/.prj world files & .vrt sidecars (Slice 3).
   if (!toolOptions.xyzTileStitchMosaic) {
+    if (fmt === "gtiff" || fmt === "geotiff" || fmt === "tif" || fmt === "tiff" || fmt === "cog") {
+      return null;
+    }
     return "raw_folder";
   }
   return null;
@@ -143,29 +182,6 @@ function formatZoomTag(zoomList: number[]): string {
   return sorted.map((z) => `Z${z}`).join(",");
 }
 
-function parseSimpleCustomHeadersText(raw: string): {
-  headers: Record<string, string>;
-  error: string | null;
-} {
-  const headers: Record<string, string> = {};
-  const lines = raw.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx <= 0) {
-      return { headers: {}, error: "invalid_header_line" };
-    }
-    const name = trimmed.slice(0, colonIdx).trim();
-    const value = trimmed.slice(colonIdx + 1).trim();
-    if (!name || !/^[A-Za-z0-9-]+$/.test(name)) {
-      return { headers: {}, error: "invalid_header_name" };
-    }
-    headers[name] = value;
-  }
-  return { headers, error: null };
-}
-
 export function planXyzTileAsyncSubmission(
   snapshots: readonly XyzPlannerSnapshot[],
   outputDir: string,
@@ -178,13 +194,16 @@ export function planXyzTileAsyncSubmission(
   const specs: XyzTileTaskSpec[] = [];
 
   for (const snap of snapshots) {
-    const nativeFormat = resolveNativeAsyncXyzExportFormat(snap.toolOptions);
+    const nativeFormat = resolveNativeAsyncXyzExportFormat(
+      snap.toolOptions,
+      snap.isCustom ? snap.customUrl : "",
+    );
     if (!nativeFormat) {
       return { mode: "legacy", reason: "format_requires_slice3" };
     }
 
     const parsedHeaders = snap.isCustom
-      ? parseSimpleCustomHeadersText(snap.toolOptions.xyzTileCustomHeadersText || "")
+      ? parseCustomTileHeadersText(snap.toolOptions.xyzTileCustomHeadersText || "")
       : { headers: {}, error: null };
     if (parsedHeaders.error) {
       return { mode: "legacy", reason: "invalid_custom_headers" };

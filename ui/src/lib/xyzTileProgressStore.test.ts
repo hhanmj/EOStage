@@ -103,6 +103,21 @@ test("resolveTileProgressViewModel reconciles SQLite terminal status over stale 
   assert.equal(pausedVm.speedBps, 0);
   assert.equal(pausedVm.etaSeconds, null);
 
+  // Resume/Retry back to running/queued clears stale paused/failed phase (Carbon R1 P2-1)
+  const resumedVm = resolveTileProgressViewModel({ ...live, phase: "paused" }, "running");
+  assert.ok(resumedVm);
+  assert.equal(resumedVm.effectivePhase, "downloading");
+  const retriedVm = resolveTileProgressViewModel({ ...live, phase: "failed", failed_tiles: 5 }, "queued");
+  assert.ok(retriedVm);
+  assert.equal(retriedVm.effectivePhase, "planning");
+  assert.equal(retriedVm.failedTiles, 0);
+
+  // Late seedXyzTileProgress must never clobber fresher worker events backward to planning (Carbon R1 P2-1)
+  ingestXyzTileProgress({ ...live, task_id: "xyz-race-1", completed_tiles: 42, phase: "downloading" });
+  seedXyzTileProgress({ ...live, task_id: "xyz-race-1", completed_tiles: 0, phase: "planning" });
+  assert.equal(getXyzTileProgress("xyz-race-1")?.phase, "downloading");
+  assert.equal(getXyzTileProgress("xyz-race-1")?.completed_tiles, 42);
+
   // Packaging while running -> indeterminate bar so user knows archive is finalizing
   const packVm = resolveTileProgressViewModel({ ...live, completed_tiles: 900, phase: "packaging" }, "running");
   assert.ok(packVm);

@@ -149,6 +149,9 @@ export function ingestXyzTileProgress(progress: TileDownloadProgress): void {
 
 export function seedXyzTileProgress(progress: TileDownloadProgress | null | undefined): void {
   if (!progress || !isValidProgressPayload(progress)) return;
+  // Never overwrite fresher 2 Hz worker events backward to "planning" if the
+  // worker thread emitted before the submit IPC response resolved.
+  if (progressByTaskId.has(progress.task_id)) return;
   ingestXyzTileProgress(progress);
 }
 
@@ -261,6 +264,7 @@ export function resolveTileProgressViewModel(
     progress.completed_tiles + progress.skipped_tiles,
   );
   let effectivePhase: TileDownloadPhase = progress.phase;
+  let effectiveFailedTiles = progress.failed_tiles;
   if (taskStatus === "paused") {
     effectivePhase = "paused";
   } else if (taskStatus === "cancelled" || taskStatus === "interrupted") {
@@ -269,10 +273,23 @@ export function resolveTileProgressViewModel(
     effectivePhase = "completed";
   } else if (taskStatus === "failed") {
     effectivePhase = "failed";
+  } else if (
+    (taskStatus === "queued" || taskStatus === "running") &&
+    (progress.phase === "paused" || progress.phase === "failed" || progress.phase === "cancelled")
+  ) {
+    // Re-armed task after Resume or Retry: normalize stale previous-run phase
+    // until fresh 2 Hz worker telemetry arrives.
+    effectivePhase = taskStatus === "queued" ? "planning" : "downloading";
+    if (progress.phase === "failed") {
+      effectiveFailedTiles = 0;
+    }
   }
 
   const isPackaging = effectivePhase === "packaging" && taskStatus === "running";
-  const isPlanning = effectivePhase === "planning" && taskStatus === "running" && doneTiles === 0;
+  const isPlanning =
+    effectivePhase === "planning" &&
+    (taskStatus === "running" || taskStatus === "queued") &&
+    doneTiles === 0;
   const percent =
     effectivePhase === "completed"
       ? 100
@@ -286,7 +303,7 @@ export function resolveTileProgressViewModel(
     effectivePhase,
     doneTiles: effectivePhase === "completed" ? progress.total_tiles : doneTiles,
     totalTiles: progress.total_tiles,
-    failedTiles: progress.failed_tiles,
+    failedTiles: effectiveFailedTiles,
     percent,
     isIndeterminate: isPackaging || isPlanning,
     bytesDownloaded: progress.bytes_downloaded,

@@ -16747,20 +16747,30 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 if (asyncPlan.mode === "async" && typeof submitXyzTaskFn === "function") {
                   const submitFn = submitXyzTaskFn;
                   const runAsyncXyzSubmit = async (
+                    specsToSubmit: readonly import("@/lib/xyzTileProgressStore").XyzTileTaskSpec[],
                     dirToken: ReturnType<typeof beginOptimisticLastDownloadDir> | null,
+                    hadPriorSuccess: boolean = false,
                   ) => {
-                    let createdCount = 0;
+                    let remainingSpecs = [...specsToSubmit];
+                    let anyCreated = hadPriorSuccess;
+                    let createdInAttempt = 0;
                     setDownloadBusy(true);
                     try {
-                      for (const spec of asyncPlan.specs) {
+                      while (remainingSpecs.length > 0) {
+                        const spec = remainingSpecs[0]!;
                         const resp = await submitFn(spec);
-                        createdCount += 1;
+                        remainingSpecs = remainingSpecs.slice(1);
+                        createdInAttempt += 1;
+                        anyCreated = true;
                         seedXyzTileProgress(resp.progress);
                       }
                       rememberLastDownloadDir(cleanOut);
                       void taskOverviewSource.refreshNow().catch(() => {});
                     } catch (cause) {
-                      if (createdCount === 0 && dirToken) {
+                      if (anyCreated) {
+                        rememberLastDownloadDir(cleanOut);
+                        void taskOverviewSource.refreshNow().catch(() => {});
+                      } else if (dirToken) {
                         rollbackLastDownloadDirIfEpoch(dirToken.epoch, dirToken.previousDir);
                       }
                       const message =
@@ -16769,10 +16779,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                           : formatBridgeErrorValue(cause);
                       const accountAction = resolveAccountActionFromError(cause, xyzResourceId);
                       const errPrepId = `prep-xyz-err-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                      const pendingTail = [...remainingSpecs];
                       const failedPrep: DesktopPendingDownloadPreparation = {
                         id: errPrepId,
                         title: humanPreparationTitle(xyzResourceId),
-                        count: asyncPlan.specs.length,
+                        count: pendingTail.length > 0 ? pendingTail.length : specsToSubmit.length,
                         outputRoot: cleanOut,
                         status: "failed",
                         createdAtMs: Date.now(),
@@ -16785,10 +16796,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                           setPendingDownloadPreparations((prev) =>
                             prev.filter((item) => item.id !== errPrepId),
                           );
-                          const retryToken = cleanOut
-                            ? beginOptimisticLastDownloadDir(cleanOut)
-                            : null;
-                          void runAsyncXyzSubmit(retryToken);
+                          const retryToken =
+                            !anyCreated && cleanOut
+                              ? beginOptimisticLastDownloadDir(cleanOut)
+                              : null;
+                          void runAsyncXyzSubmit(
+                            pendingTail.length > 0 ? pendingTail : specsToSubmit,
+                            retryToken,
+                            anyCreated || createdInAttempt > 0,
+                          );
                         },
                       };
                       setPendingDownloadPreparations((prev) => [failedPrep, ...prev]);
@@ -16799,7 +16815,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   };
                   setDownloadConfirmationDraft(null);
                   setDownloadDrawerOpen(true);
-                  void runAsyncXyzSubmit(dedicatedOptimisticDirToken);
+                  void runAsyncXyzSubmit(asyncPlan.specs, dedicatedOptimisticDirToken, false);
                   return;
                 }
                 const prepId = `prep-xyz-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;

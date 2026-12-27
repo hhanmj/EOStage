@@ -2540,9 +2540,6 @@ export type DesktopUnifiedBridge = {
     request: import("../shell/api/types.ts").BatchAllMatchCreateTaskRequest,
   ): Promise<import("../shell/api/types.ts").BatchAllMatchTaskOutcome>;
   taskAction(taskId: string, revision: number, action: "pause" | "resume" | "retry" | "cancel" | "archive"): Promise<TaskRef>;
-  xyzTilesSubmitTask?(
-    spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
-  ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
   taskItemAction?(
     taskId: string,
     revision: number | null,

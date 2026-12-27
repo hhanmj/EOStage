@@ -1530,9 +1530,17 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         task.scene_ids?.[0] ||
         null
       : null;
-  const singleSceneName = rawSingleSceneName
+  const isXyzTileTask =
+    tileProgressVm !== null ||
+    (task.dataset || "").trim().toLowerCase() === "xyz_tiles" ||
+    (task.source_provider_id || "").trim().toLowerCase() === "open_geodata.xyz_tiles";
+  const formattedSingleSceneName = rawSingleSceneName
     ? formatReadableSceneId(rawSingleSceneName)
     : null;
+  const singleSceneName =
+    isXyzTileTask || (formattedSingleSceneName && formattedSingleSceneName === displayTitle)
+      ? null
+      : formattedSingleSceneName;
 
   const effectiveTotalBytes = !isNisarSubsetTask
     ? resolveTaskEffectiveTotalBytes(

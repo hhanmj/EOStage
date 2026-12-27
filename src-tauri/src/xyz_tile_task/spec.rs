@@ -973,6 +973,26 @@ pub fn human_xyz_provider_label(source_key: &str) -> String {
 pub fn try_build_agent_xyz_tile_spec(
     req: &crate::geodata_tools::OpenGeodataQueryRequest,
 ) -> Option<Result<XyzTileTaskSpec, String>> {
+    // Read-only search / preview queries must stay on the synchronous estimator path.
+    if req
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("search") || t.eq_ignore_ascii_case("preview"))
+    {
+        return None;
+    }
+
+    // Label/road overlay compositing requires Slice 3 pixel blending.
+    if req
+        .overlay_source
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        return None;
+    }
+
     let raw_spec = req
         .keyword
         .as_deref()
@@ -989,10 +1009,14 @@ pub fn try_build_agent_xyz_tile_spec(
         .trim()
         .to_ascii_lowercase();
 
+    // GCJ-02 tile sources require pixel-level WGS84 rectification (Slice 3).
+    if is_gcj02_tile_source(&source_key, "") {
+        return None;
+    }
+
     // Detect requested export format and mosaic flag from colon-separated tokens
     // (e.g. `wayback_3692:15:nomosaic:pmtiles` or `arcgis_satellite:14:nomosaic:raw_folder`).
     let mut explicit_format: Option<XyzExportFormat> = None;
-    let mut explicitly_nomosaic = false;
     let mut explicitly_mosaic = false;
     let mut parsed_zooms: Vec<u32> = Vec::new();
 
@@ -1001,11 +1025,11 @@ pub fn try_build_agent_xyz_tile_spec(
         if lower.is_empty() {
             continue;
         }
-        if lower == "nomosaic" || lower == "raw" || lower == "tiles" {
-            explicitly_nomosaic = true;
-            if lower == "raw" || lower == "tiles" {
-                explicit_format = Some(XyzExportFormat::RawFolder);
-            }
+        if lower == "nomosaic" {
+            continue;
+        }
+        if lower == "raw" || lower == "tiles" {
+            explicit_format = Some(XyzExportFormat::RawFolder);
             continue;
         }
         if lower == "mosaic" {
@@ -1026,7 +1050,17 @@ pub fn try_build_agent_xyz_tile_spec(
         }
         if matches!(
             lower.as_str(),
-            "gtiff" | "geotiff" | "tif" | "tiff" | "cog" | "png" | "jpg" | "jpeg" | "vrt" | "zip"
+            "gtiff"
+                | "geotiff"
+                | "tif"
+                | "tiff"
+                | "cog"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "vrt"
+                | "zip"
+                | "envi"
         ) {
             return None;
         }
@@ -1066,12 +1100,25 @@ pub fn try_build_agent_xyz_tile_spec(
         }
     }
 
+    if explicitly_mosaic {
+        return None;
+    }
+
     let export_format = match explicit_format {
         Some(fmt) if fmt.is_slice1_native() => fmt,
-        None if explicitly_nomosaic && !explicitly_mosaic => XyzExportFormat::RawFolder,
         _ => return None,
     };
 
+    if let Some(ref zooms_field) = req.zooms {
+        let explicit_zooms: Vec<u32> = zooms_field
+            .iter()
+            .map(|&z| u32::from(z))
+            .filter(|&z| (1..=XYZ_TILE_MAX_ZOOM_LIMIT).contains(&z))
+            .collect();
+        if !explicit_zooms.is_empty() {
+            parsed_zooms = explicit_zooms;
+        }
+    }
     if parsed_zooms.is_empty() {
         if let Some(y) = req.year {
             if (1..=XYZ_TILE_MAX_ZOOM_LIMIT).contains(&y) {
@@ -1082,6 +1129,8 @@ pub fn try_build_agent_xyz_tile_spec(
     if parsed_zooms.is_empty() {
         parsed_zooms.push(13);
     }
+    parsed_zooms.sort_unstable();
+    parsed_zooms.dedup();
 
     let bbox = match req.bbox {
         Some(b) => b,
@@ -1121,20 +1170,28 @@ pub fn try_build_agent_xyz_tile_spec(
         format!("{provider_name} · {zoom_tag}")
     };
 
+    let max_qps = req.max_qps.filter(|&q| q > 0).map(f64::from);
+    let resume = req.resume.unwrap_or(true);
+    let aoi_geojson = if req.clip_to_aoi == Some(true) {
+        req.aoi_geojson.clone()
+    } else {
+        None
+    };
+
     Some(Ok(XyzTileTaskSpec {
         source_key,
         wayback_release,
         custom_url_template: None,
         bbox,
         aoi_polygon_rings: None,
-        aoi_geojson: req.aoi_geojson.clone(),
+        aoi_geojson,
         zoom_levels: parsed_zooms,
         export_format,
         output_dir,
         output_name: None,
-        max_qps: None,
+        max_qps,
         concurrency: None,
-        resume: true,
+        resume,
         custom_headers: None,
         display_name: Some(display_name),
         allow_loopback_for_test: false,

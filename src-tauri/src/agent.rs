@@ -4875,10 +4875,14 @@ impl DesktopGeeAgentService {
             kw.split(['|', ',', ';'])
                 .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
         });
+        let is_read_only_tool_name =
+            req.tool_name.as_deref().map(str::trim).is_some_and(|t| {
+                t.eq_ignore_ascii_case("search") || t.eq_ignore_ascii_case("preview")
+            });
         let wants_download = if is_wayback_meta {
             false
         } else if is_xyz_tiles {
-            true
+            !is_read_only_tool_name
         } else {
             req.output_path
                 .as_deref()
@@ -5070,10 +5074,15 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
         kw.split(['|', ',', ';'])
             .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
     });
+    let is_read_only_tool_name = req
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("search") || t.eq_ignore_ascii_case("preview"));
     let wants_download = if is_wayback_meta {
         false
     } else if is_xyz_tiles {
-        true
+        !is_read_only_tool_name
     } else {
         req.output_path
             .as_deref()

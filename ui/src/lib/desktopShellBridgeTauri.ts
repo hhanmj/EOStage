@@ -4748,6 +4748,13 @@ export function createTauriDesktopShellBridge(
       openGeodataSubmitDownloadBatch: async (request: any): Promise<any> => {
         return dependencies.invoke("application_open_geodata_submit_download_batch", { request });
       },
+      xyzTilesSubmitTask: async (
+        spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+      ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> => {
+        return dependencies.invoke("application_xyz_tiles_submit_task", {
+          spec,
+        }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
+      },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_subset_submit_background", { request });
       },
@@ -5763,12 +5770,6 @@ export function createTauriDesktopShellBridge(
         },
         taskAction: (taskId: string, revision: number, action: "pause" | "resume" | "retry" | "cancel" | "archive") =>
           dependencies.invoke("application_task_action", { taskId, revision, action }) as Promise<TaskRef>,
-        xyzTilesSubmitTask: (
-          spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
-        ) =>
-          dependencies.invoke("application_xyz_tiles_submit_task", {
-            spec,
-          }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>,
         taskItemAction: (
           taskId: string,
           revision: number | null,
