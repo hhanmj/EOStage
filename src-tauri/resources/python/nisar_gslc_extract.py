@@ -872,9 +872,37 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def _normalize_cli_argv(argv: list[str]) -> list[str]:
+    """Attach negative WGS84 AOI values to --aoi-wgs84=... so argparse won't treat them as flags."""
+    normalized: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        token = argv[i]
+        if token == "--aoi-wgs84" and (i + 1) < n:
+            val = argv[i + 1]
+            if (
+                val.startswith("-")
+                and not val.startswith("--")
+                and len(val) > 1
+                and (val[1].isdigit() or val[1] == ".")
+            ):
+                normalized.append(f"--aoi-wgs84={val}")
+                i += 2
+                continue
+        normalized.append(token)
+        i += 1
+    return normalized
+
+
+def parse_cli_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_arg_parser()
-    args = parser.parse_args(argv)
+    return parser.parse_args(_normalize_cli_argv(raw_argv))
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_cli_args(argv)
     try:
         if args.mode == "extract" and not args.output_dir:
             raise NisarGslcError(

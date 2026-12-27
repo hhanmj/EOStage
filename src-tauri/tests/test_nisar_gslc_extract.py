@@ -175,6 +175,55 @@ class PureMathUtmAndGuardTests(unittest.TestCase):
                     mod._validate_input_path(bad)
                 self.assertEqual(ctx_bad.exception.code, "NISAR_GSLC_INVALID_AOI")
 
+    def test_parse_cli_args_accepts_negative_western_hemisphere_aoi(self) -> None:
+        mod = _load_extractor_module()
+        args_mexico = mod.parse_cli_args(
+            [
+                "--mode",
+                "inspect",
+                "--input",
+                "/tmp/a.h5",
+                "--frequency",
+                "A",
+                "--polarization",
+                "HH",
+                "--aoi-wgs84",
+                "-99.5,19.0,-98.5,20.0",
+            ]
+        )
+        self.assertEqual(args_mexico.aoi_wgs84, "-99.5,19.0,-98.5,20.0")
+
+        args_global_split = mod.parse_cli_args(
+            [
+                "--mode",
+                "inspect",
+                "--input",
+                "/tmp/a.h5",
+                "--frequency",
+                "A",
+                "--polarization",
+                "HH",
+                "--aoi-wgs84",
+                "-180,-80,180,80",
+            ]
+        )
+        self.assertEqual(args_global_split.aoi_wgs84, "-180,-80,180,80")
+
+        args_global_eq = mod.parse_cli_args(
+            [
+                "--mode",
+                "inspect",
+                "--input",
+                "/tmp/a.h5",
+                "--frequency",
+                "A",
+                "--polarization",
+                "HH",
+                "--aoi-wgs84=-180,-80,180,80",
+            ]
+        )
+        self.assertEqual(args_global_eq.aoi_wgs84, "-180,-80,180,80")
+
 
 @unittest.skipUnless(HAS_H5PY_NUMPY, "h5py and numpy are required for HDF5 tests")
 class NisarGslcExtractTests(unittest.TestCase):
