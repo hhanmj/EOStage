@@ -557,6 +557,20 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn verify_artifact_entry(path: &Path, expected_bytes: u64, expected_sha256: &str) -> bool {
+    let meta_ok = fs::symlink_metadata(path)
+        .map(|md| {
+            !md.file_type().is_symlink() && md.file_type().is_file() && md.len() == expected_bytes
+        })
+        .unwrap_or(false);
+    if !meta_ok {
+        return false;
+    }
+    compute_file_artifact(path, "")
+        .map(|a| a.bytes == expected_bytes && a.sha256 == expected_sha256)
+        .unwrap_or(false)
+}
+
 fn write_atomic_file(path: &Path, bytes: &[u8]) -> Res {
     let parent = path
         .parent()
@@ -1280,24 +1294,40 @@ pub fn run_nisar_gslc_sbas(
                 .and_then(|v| serde_json::from_str::<NisarGslcQcReport>(&v).ok());
             qc_opt.filter(|qc| {
                 let arts_ok = !qc.artifacts.is_empty()
-                    && qc
-                        .artifacts
-                        .iter()
-                        .all(|a| is_regular_non_symlink_file(&pdir.join(&a.rel_path)));
+                    && qc.artifacts.iter().all(|a| {
+                        verify_artifact_entry(&pdir.join(&a.rel_path), a.bytes, &a.sha256)
+                    });
                 let mp_ok = if mp_on {
                     let mp_dst = mp_root.join(&p.pair_stem);
                     let dir_ok = fs::symlink_metadata(&mp_dst)
                         .map(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
                         .unwrap_or(false);
+                    let req_mp_files = [
+                        format!("{}_unw_phase_clip.tif", p.pair_stem),
+                        format!("{}_unw_phase_clip.tif.rsc", p.pair_stem),
+                        format!("{}_corr_clip.tif", p.pair_stem),
+                        format!("{}_conncomp_clip.tif", p.pair_stem),
+                        format!("{}_dem_clip.tif", p.pair_stem),
+                        format!("{}_lv_theta_clip.tif", p.pair_stem),
+                        format!("{}_lv_phi_clip.tif", p.pair_stem),
+                        format!("{}_nisar_mintpy_meta.json", p.pair_stem),
+                        format!("{}.txt", p.pair_stem),
+                    ];
                     dir_ok
-                        && [
-                            format!("{}_unw_phase_clip.tif", p.pair_stem),
-                            format!("{}_unw_phase_clip.tif.rsc", p.pair_stem),
-                            format!("{}_dem_clip.tif", p.pair_stem),
-                            format!("{}.txt", p.pair_stem),
-                        ]
-                        .iter()
-                        .all(|f| is_regular_non_symlink_file(&mp_dst.join(f)))
+                        && req_mp_files.iter().all(|f| {
+                            let rel = format!("mintpy_compat/{}/{f}", p.pair_stem);
+                            qc.artifacts
+                                .iter()
+                                .find(|a| a.rel_path == rel)
+                                .is_some_and(|a| {
+                                    a.bytes > 0
+                                        && verify_artifact_entry(
+                                            &mp_dst.join(f),
+                                            a.bytes,
+                                            &a.sha256,
+                                        )
+                                })
+                        })
                 } else {
                     true
                 };
@@ -1471,10 +1501,19 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
             .checked_mul(8)
             .ok_or_else(|| BurstL2Error::ArithmeticOverflow("SBAS epoch bytes".into()))?;
         let bin_len = validate_complex_bin_file(&ep.complex_bin, exp as u64, "epoch complex_bin")?;
+        let bin_art = compute_file_artifact(&ep.complex_bin, "complex_bin")?;
+        if bin_art.bytes != bin_len {
+            return Err(inv(format!(
+                "epoch complex_bin '{}' size changed during hashing (expected {bin_len}, got {})",
+                ep.complex_bin.display(),
+                bin_art.bytes
+            )));
+        }
         let digest = Sha256::digest(raw_meta.as_bytes());
         let meta_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let epoch_fp = format!("{meta_sha}:{}", bin_art.sha256);
         let (date, _, secs, _) = parse_iso8601_utc(&m.acq_time_utc)?;
-        loaded.push((ep.clone(), m, secs, date, bin_len, meta_sha));
+        loaded.push((ep.clone(), m, secs, date, bin_len, epoch_fp));
     }
     loaded.sort_by_key(|e| e.2);
     for ep in loaded.iter().skip(1) {
@@ -2527,5 +2566,103 @@ mod tests {
                 NisarGslcErrorCode::PassOrFreqMismatch
             );
         }
+    }
+
+    fn make_two_epoch_sbas(tag: &str) -> (PathBuf, Vec<NisarGslcEpochInput>, NisarGslcSbasRequest) {
+        let tmp = tmp_dir(tag);
+        let (w, h) = (32usize, 32usize);
+        let dates = ["2026-01-12T01:00:00Z", "2026-01-24T01:00:00Z"];
+        let mut epochs = Vec::new();
+        for (i, d) in dates.iter().enumerate() {
+            let mut data = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    data.push(c32(-0.03 * i as f64 * (r + c) as f64));
+                }
+            }
+            epochs.push(stage(&tmp, &format!("ep_{i}"), &meta(w, h, d), &data));
+        }
+        let out = tmp.join("sbas");
+        let j = serde_json::json!({
+            "epochs": epochs, "output_dir": out, "max_temporal_baseline_days": 36.0, "k_nearest": 2,
+            "coherence_window": [3, 3], "export_mintpy_compat": true, "overwrite": false, "resume_skip_valid": true
+        });
+        let mut req: NisarGslcSbasRequest = serde_json::from_value(j).unwrap();
+        req.goldstein.enabled = false;
+        req.unwrap.coherence_threshold = 0.25;
+        req.unwrap.min_component_pixels = 16;
+        (tmp, epochs, req)
+    }
+
+    #[test]
+    fn sbas_resume_invalidates_when_complex_bin_content_changes_same_size() {
+        let (tmp, epochs, req) = make_two_epoch_sbas("sbas_bin_sha");
+        let r1 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (1, 0));
+        let r2 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r2.completed_pairs, r2.resumed_pairs), (0, 1));
+
+        // Replace secondary complex_f32.bin with same byte length and unchanged meta.json.
+        let (w, h) = (32usize, 32usize);
+        let mut alt = Vec::with_capacity(w * h * 8);
+        for r in 0..h {
+            for c in 0..w {
+                let v = c32(-0.06 * (r + c) as f64 + 0.5);
+                alt.extend_from_slice(&v.re.to_le_bytes());
+                alt.extend_from_slice(&v.im.to_le_bytes());
+            }
+        }
+        fs::write(&epochs[1].complex_bin, &alt).unwrap();
+        let r3 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r3.completed_pairs, r3.resumed_pairs), (1, 0));
+        assert!(!r3.pairs[0].resumed);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_resume_recomputes_when_recorded_artifact_is_tampered_or_truncated() {
+        let (tmp, _epochs, req) = make_two_epoch_sbas("sbas_art_sha");
+        let r1 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (1, 0));
+        let stem = &r1.pairs[0].pair_stem;
+        let unw_path = req.output_dir.join(stem).join("unwrapped_phase_utm.tif");
+        let orig_bytes = fs::read(&unw_path).unwrap();
+
+        // (a) Same-length byte tamper invalidates SHA-256 check and triggers recompute.
+        let mut tampered = orig_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        fs::write(&unw_path, &tampered).unwrap();
+        let r2 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r2.completed_pairs, r2.resumed_pairs), (1, 0));
+        assert_eq!(fs::read(&unw_path).unwrap(), orig_bytes);
+
+        // (b) Truncated artifact invalidates byte-length check and triggers recompute.
+        let coh_path = req.output_dir.join(stem).join("coherence_utm.tif");
+        let orig_coh = fs::read(&coh_path).unwrap();
+        fs::write(&coh_path, &orig_coh[..16]).unwrap();
+        let r3 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r3.completed_pairs, r3.resumed_pairs), (1, 0));
+        assert_eq!(fs::read(&coh_path).unwrap(), orig_coh);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_resume_recomputes_when_mintpy_ready_file_is_deleted() {
+        let (tmp, _epochs, req) = make_two_epoch_sbas("sbas_mp_del");
+        let r1 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (1, 0));
+        let stem = &r1.pairs[0].pair_stem;
+        let mp_pair = req.output_dir.join("mintpy_ready").join(stem);
+
+        for suf in ["corr_clip.tif", "conncomp_clip.tif"] {
+            let target = mp_pair.join(format!("{stem}_{suf}"));
+            assert!(target.is_file());
+            fs::remove_file(&target).unwrap();
+            let rr = run_nisar_gslc_sbas(&req, None).unwrap();
+            assert_eq!((rr.completed_pairs, rr.resumed_pairs), (1, 0));
+            assert!(target.is_file() && fs::metadata(&target).unwrap().len() > 0);
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
