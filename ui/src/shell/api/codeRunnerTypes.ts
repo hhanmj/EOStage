@@ -118,9 +118,16 @@ export function redactCodeRunnerDiagnosticText(raw: string): string {
     .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`]+/gi, "C:/Users/[USER]");
 }
 
-/** Formats a parameter value as a safe Python literal (preserving arrays for bbox/date_range). */
-export function formatInlineParamLiteral(param: ScriptParameterBinding, nextVal: unknown): string | null {
-  if (param.value_type === "boolean") return nextVal ? "True" : "False";
+/** Formats a parameter value as a safe Python or JavaScript literal (preserving arrays for bbox/date_range). */
+export function formatInlineParamLiteral(
+  param: ScriptParameterBinding,
+  nextVal: unknown,
+  language: GeeScriptLanguage = "python",
+): string | null {
+  if (param.value_type === "boolean") {
+    if (language === "javascript") return nextVal ? "true" : "false";
+    return nextVal ? "True" : "False";
+  }
   if (param.value_type === "number" || param.value_type === "integer") {
     if (typeof nextVal !== "number" || !Number.isFinite(nextVal)) return null;
     return param.value_type === "integer" ? String(Math.trunc(nextVal)) : String(nextVal);
@@ -143,18 +150,29 @@ export function formatInlineParamLiteral(param: ScriptParameterBinding, nextVal:
 }
 
 /**
- * Updates `# @param KEY = ...` and `KEY = ...` lines strictly on a single horizontal line
+ * Updates `# @param KEY = ...` / `// @param KEY = ...` and assignment lines strictly on a single horizontal line
  * using callback replacement (immune to cross-line `\s*` swallowing and `$&`/`$$`/`$1` corruption).
  */
 export function syncInlineParamInCode(
   code: string,
   param: ScriptParameterBinding,
   nextVal: unknown,
+  language: GeeScriptLanguage = "python",
 ): string {
   if (param.bind_mode !== "inline_const") return code;
-  const lit = formatInlineParamLiteral(param, nextVal);
+  const lit = formatInlineParamLiteral(param, nextVal, language);
   if (lit === null) return code;
   const escaped = param.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (language === "javascript") {
+    const jsCommentRe = new RegExp(`^([ \\t]*\\/\\/[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*)([^\\r\\n]*)$`, "m");
+    const jsAssignRe = new RegExp(
+      `^([ \\t]*(?:(?:var|let|const)[ \\t]+)?${escaped}[ \\t]*=[ \\t]*)([^;\\r\\n]*)(;?[ \\t]*)$`,
+      "m",
+    );
+    return code
+      .replace(jsCommentRe, (_, prefix: string) => `${prefix}${lit}`)
+      .replace(jsAssignRe, (_, prefix: string, _old: string, suffix: string) => `${prefix}${lit}${suffix}`);
+  }
   const commentRe = new RegExp(`^([ \\t]*#[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*)([^\\r\\n]*)$`, "m");
   const assignRe = new RegExp(`^([ \\t]*${escaped}[ \\t]*=[ \\t]*)([^\\r\\n]*)$`, "m");
   return code
@@ -166,13 +184,27 @@ export function syncInlineParamInCode(
 export function reconcileInlineParamsFromCode(
   code: string,
   parameters: ScriptParameterBinding[],
+  language: GeeScriptLanguage = "python",
 ): ScriptParameterBinding[] {
   return parameters.map((param) => {
     if (param.bind_mode !== "inline_const") return param;
     const escaped = param.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const assignMatch = code.match(new RegExp(`^[ \\t]*${escaped}[ \\t]*=[ \\t]*([^\\r\\n#]+)`, "m"));
-    const commentMatch = code.match(new RegExp(`^[ \\t]*#[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*([^\\r\\n]+)`, "m"));
-    const raw = (assignMatch?.[1] ?? commentMatch?.[1] ?? "").trim();
+    const raw = language === "javascript"
+      ? (() => {
+          const assignMatch = code.match(
+            new RegExp(`^[ \\t]*(?:(?:var|let|const)[ \\t]+)?${escaped}[ \\t]*=[ \\t]*([^;\\r\\n]+)`, "m"),
+          );
+          const commentMatch = code.match(
+            new RegExp(`^[ \\t]*\\/\\/[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*([^\\r\\n]+)`, "m"),
+          );
+          const assignVal = assignMatch?.[1]?.replace(/\/\/.*$/, "") ?? "";
+          return (assignVal || commentMatch?.[1] || "").trim();
+        })()
+      : (() => {
+          const assignMatch = code.match(new RegExp(`^[ \\t]*${escaped}[ \\t]*=[ \\t]*([^\\r\\n#]+)`, "m"));
+          const commentMatch = code.match(new RegExp(`^[ \\t]*#[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*([^\\r\\n]+)`, "m"));
+          return (assignMatch?.[1] ?? commentMatch?.[1] ?? "").trim();
+        })();
     if (!raw) return param;
     if (param.value_type === "boolean") {
       if (raw === "True" || raw === "true") return { ...param, value: true };

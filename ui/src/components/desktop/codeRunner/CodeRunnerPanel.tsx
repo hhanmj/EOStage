@@ -90,7 +90,9 @@ export function CodeRunnerPanel({
   const pendingRunStartRef = useRef<boolean>(false);
   const finishedRunIdsRef = useRef<Set<string>>(new Set());
   const previousRunIdsRef = useRef<Set<string>>(new Set());
-  const prevScriptIdRef = useRef<string>(artifact.script_id);
+  const prevScopeKeyRef = useRef<string>(`${workspaceId}::${artifact.script_id}`);
+  const activeScopeRef = useRef<{ workspaceId: string; scriptId: string }>({ workspaceId, scriptId: artifact.script_id });
+  activeScopeRef.current = { workspaceId, scriptId: artifact.script_id };
 
   const [code, setCode] = useState(initialCode);
   const [savedCode, setSavedCode] = useState(initialCode);
@@ -118,8 +120,9 @@ export function CodeRunnerPanel({
   const [lastArtifactEvent, setLastArtifactEvent] = useState<CodeRunnerArtifactUpdatedEvent | null>(null);
 
   useEffect(() => {
-    if (prevScriptIdRef.current !== artifact.script_id) {
-      prevScriptIdRef.current = artifact.script_id;
+    const scopeKey = `${workspaceId}::${artifact.script_id}`;
+    if (prevScopeKeyRef.current !== scopeKey) {
+      prevScopeKeyRef.current = scopeKey;
       runAttemptSeqRef.current += 1;
       pendingRunStartRef.current = false;
       activeRunIdRef.current = null;
@@ -139,8 +142,12 @@ export function CodeRunnerPanel({
       setLogsOpen(false);
       setLastArtifactEvent(null);
       setVersionMenuOpen(false);
+      setViewMode("edit");
+      setDiffHunks(null);
+      setDiffCompareVersion(null);
+      setDiffStats(null);
     }
-  }, [artifact.script_id]);
+  }, [workspaceId, artifact.script_id]);
 
   useEffect(() => {
     setCode(initialCode);
@@ -152,8 +159,9 @@ export function CodeRunnerPanel({
     setViewMode("edit");
     setDiffHunks(null);
     setDiffCompareVersion(null);
-  }, [artifact.script_id, artifact.current_version, initialCode]);
+  }, [workspaceId, artifact.script_id, artifact.current_version, initialCode]);
 
+  const language = resolveLanguage(artifact);
   const isDirty = code !== savedCode;
   const isBusy = runPhase === "inspecting" || runPhase === "running";
   const isCloudTarget = artifact.target.kind === "cloud_gee" || artifact.target.kind === "cloud_openeo";
@@ -245,7 +253,7 @@ export function CodeRunnerPanel({
 
     const attemptSeq = ++runAttemptSeqRef.current;
     pendingRunStartRef.current = false;
-    const reconciledParams = reconcileInlineParamsFromCode(code, parameters);
+    const reconciledParams = reconcileInlineParamsFromCode(code, parameters, language);
     setParameters(reconciledParams);
     setParamDrafts({});
 
@@ -275,7 +283,7 @@ export function CodeRunnerPanel({
       const msg = err instanceof Error ? err.message : String(err);
       setRunPhase("failed"); setErrorSummary(msg); setStderrText((p) => (p ? `${p}\n${msg}` : msg)); setLogsOpen(true);
     }
-  }, [isBusy, workspaceId, artifact.script_id, artifact.timeout_sec, code, parameters, onVersionChanged]);
+  }, [isBusy, workspaceId, artifact.script_id, artifact.timeout_sec, code, parameters, language, onVersionChanged]);
 
   const handleCancel = useCallback(async () => {
     if (!activeRunIdRef.current) return;
@@ -283,22 +291,48 @@ export function CodeRunnerPanel({
   }, []);
 
   const openDiffForVersion = useCallback(async (fromVersion: number) => {
+    const attemptSeq = runAttemptSeqRef.current;
+    const targetWorkspaceId = workspaceId;
+    const targetScriptId = artifact.script_id;
     try {
-      const res = await codeRunnerGetVersionDiff(workspaceId, artifact.script_id, fromVersion, currentVersion);
+      const res = await codeRunnerGetVersionDiff(targetWorkspaceId, targetScriptId, fromVersion, currentVersion);
+      if (
+        runAttemptSeqRef.current !== attemptSeq ||
+        activeScopeRef.current.workspaceId !== targetWorkspaceId ||
+        activeScopeRef.current.scriptId !== targetScriptId
+      ) return;
       setDiffCompareVersion(fromVersion); setDiffHunks(res.hunks ?? []);
       setDiffStats({ added: res.added_lines ?? 0, removed: res.removed_lines ?? 0 }); setViewMode("diff"); setVersionMenuOpen(false);
     } catch (err) {
+      if (
+        runAttemptSeqRef.current !== attemptSeq ||
+        activeScopeRef.current.workspaceId !== targetWorkspaceId ||
+        activeScopeRef.current.scriptId !== targetScriptId
+      ) return;
       setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
     }
   }, [workspaceId, artifact.script_id, currentVersion]);
 
   const handleRollback = useCallback(async (targetVersion: number) => {
+    const attemptSeq = runAttemptSeqRef.current;
+    const targetWorkspaceId = workspaceId;
+    const targetScriptId = artifact.script_id;
     try {
-      const res = await codeRunnerRollback(workspaceId, artifact.script_id, targetVersion);
+      const res = await codeRunnerRollback(targetWorkspaceId, targetScriptId, targetVersion);
+      if (
+        runAttemptSeqRef.current !== attemptSeq ||
+        activeScopeRef.current.workspaceId !== targetWorkspaceId ||
+        activeScopeRef.current.scriptId !== targetScriptId
+      ) return;
       setCode(res.code); setSavedCode(res.code); setCurrentVersion(res.new_version);
       setParamDrafts({});
       setViewMode("edit"); setVersionMenuOpen(false); onVersionChanged?.(res.new_version, res.code);
     } catch (err) {
+      if (
+        runAttemptSeqRef.current !== attemptSeq ||
+        activeScopeRef.current.workspaceId !== targetWorkspaceId ||
+        activeScopeRef.current.scriptId !== targetScriptId
+      ) return;
       setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
     }
   }, [workspaceId, artifact.script_id, onVersionChanged]);
@@ -307,7 +341,7 @@ export function CodeRunnerPanel({
     if (param.value_type === "boolean") {
       const nextBool = Boolean(rawVal);
       setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: nextBool } : p)));
-      setCode((prev) => syncInlineParamInCode(prev, param, nextBool));
+      setCode((prev) => syncInlineParamInCode(prev, param, nextBool, language));
       return;
     }
     const text = String(rawVal);
@@ -320,14 +354,14 @@ export function CodeRunnerPanel({
         const parsed = Number.parseInt(trimmed, 10);
         if (!Number.isSafeInteger(parsed)) return;
         setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-        setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+        setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
         return;
       }
       if (trimmed.endsWith(".") || /[eE][+-]?$/.test(trimmed)) return;
       const parsed = Number(trimmed);
       if (!Number.isFinite(parsed)) return;
       setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-      setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+      setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
       return;
     }
     if (param.value_type === "bbox" || param.value_type === "date_range") {
@@ -336,13 +370,13 @@ export function CodeRunnerPanel({
         const parsed: unknown = JSON.parse(text);
         if (Array.isArray(parsed)) {
           setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-          setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+          setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
         }
       } catch { /* keep draft until valid JSON array */ }
       return;
     }
     setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: text } : p)));
-    setCode((prev) => syncInlineParamInCode(prev, param, text));
+    setCode((prev) => syncInlineParamInCode(prev, param, text, language));
   };
 
   const handleSendToAgent = () => {
@@ -503,7 +537,7 @@ export function CodeRunnerPanel({
       )}
 
       <div className="min-h-0 flex-1 overflow-hidden">
-        <LiteCodeEditor ref={editorRef} value={code} onChange={setCode} language={resolveLanguage(artifact)} readOnly={isBusy} diagnosticLines={diagnosticLines} onRunShortcut={() => void handleRun()} viewMode={viewMode} diffHunks={diffHunks} ariaLabel={t("agent.codeRunner.editorAria", { file: artifact.script_rel_path })} emptyDiffText={t("agent.codeRunner.diffEmpty")} />
+        <LiteCodeEditor ref={editorRef} value={code} onChange={setCode} language={language} readOnly={isBusy} diagnosticLines={diagnosticLines} onRunShortcut={() => void handleRun()} viewMode={viewMode} diffHunks={diffHunks} ariaLabel={t("agent.codeRunner.editorAria", { file: artifact.script_rel_path })} emptyDiffText={t("agent.codeRunner.diffEmpty")} />
       </div>
 
       <div className="shrink-0 border-t border-sp-line bg-sp-surface-muted" data-testid="code-runner-log-drawer">

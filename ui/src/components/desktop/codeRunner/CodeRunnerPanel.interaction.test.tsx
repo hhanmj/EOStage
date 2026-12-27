@@ -246,3 +246,58 @@ test("version switcher uses fromVersion/toVersion, localizes sources, and handle
     assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v3"));
   });
 });
+
+test("stale rollback response is discarded when artifact.script_id switches mid-flight", async () => {
+  let resolveRollback: ((val: { new_version: number; code: string }) => void) | null = null;
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_rollback") {
+      return await new Promise<T>((resolve) => {
+        resolveRollback = (val) => resolve(val as T);
+      });
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  let versionChangedCalls = 0;
+  const view = render(
+    <CodeRunnerPanel
+      workspaceId="ws_1"
+      artifact={makeArtifact()}
+      initialCode={INITIAL_CODE}
+      revisions={REVISIONS}
+      onVersionChanged={() => { versionChangedCalls += 1; }}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  fireEvent.click(view.getByTestId("code-runner-rollback-v1"));
+  await waitFor(() => { assert.ok(resolveRollback); });
+
+  const nextArtifact = makeArtifact({
+    script_id: "scr_test_next",
+    script_rel_path: "scripts/gee/water_index.js",
+    target: { kind: "cloud_gee", language: "javascript", project_id: "demo-proj", bbox: [120, 30, 121, 31], scale_m: 10 },
+    current_version: 1,
+    parameters: [],
+  });
+  const nextCode = "var ENABLED = true;\nprint(ENABLED);";
+  view.rerender(
+    <CodeRunnerPanel
+      workspaceId="ws_1"
+      artifact={nextArtifact}
+      initialCode={nextCode}
+      revisions={[]}
+      onVersionChanged={() => { versionChangedCalls += 1; }}
+    />,
+  );
+
+  await act(async () => {
+    resolveRollback?.({ new_version: 99, code: "# STALE ROLLBACK CODE" });
+    await Promise.resolve();
+  });
+
+  const ta = view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement;
+  assert.equal(ta.value, nextCode);
+  assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v1"));
+  assert.equal(versionChangedCalls, 0);
+});

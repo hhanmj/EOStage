@@ -152,3 +152,22 @@ test("buildCompactUnifiedDiff summarizes line changes and respects byte cap", ()
   assert.ok(diff.includes("+L3: c = 3"));
   assert.equal(buildCompactUnifiedDiff("same", "same"), "");
 });
+
+test("syncInlineParamInCode and reconcileInlineParamsFromCode support JavaScript declarations, booleans, and semicolons", () => {
+  const boolParam: ScriptParameterBinding = {
+    key: "ENABLED", label: "ENABLED", value_type: "boolean", value: true, default_value: true, bind_mode: "inline_const",
+  };
+  const jsSrc = "// @param ENABLED = true\nvar ENABLED = true;\nMap.addLayer(img);";
+  const updated = syncInlineParamInCode(jsSrc, boolParam, false, "javascript");
+  assert.equal(updated, "// @param ENABLED = false\nvar ENABLED = false;\nMap.addLayer(img);");
+
+  const reconciled = reconcileInlineParamsFromCode(updated, [boolParam], "javascript");
+  assert.equal(reconciled[0].value, false);
+
+  const constNum: ScriptParameterBinding = {
+    key: "SCALE", label: "SCALE", value_type: "integer", value: 10, default_value: 10, bind_mode: "inline_const",
+  };
+  const updatedConst = syncInlineParamInCode("const SCALE = 10;\n", constNum, 30, "javascript");
+  assert.equal(updatedConst, "const SCALE = 30;\n");
+  assert.equal(reconcileInlineParamsFromCode(updatedConst, [constNum], "javascript")[0].value, 30);
+});
