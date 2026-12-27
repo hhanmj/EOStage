@@ -124,7 +124,7 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 
 ### GeoAgent 与扩展中心
 
-- **可折叠推理过程树与精简溯源：** 多步思考与工具调用统一收纳至可折叠工作过程树，网页引用精简为单行 `SourceLedger` 溯源胶囊；受控 `web_search` / `web_fetch` 配备预解析 DNS IP 钉扎与私网地址 SSRF 防护。
+- **可折叠推理过程树与精简溯源：** 多步思考与工具调用统一收纳至可折叠工作过程树，网页引用精简为单行溯源胶囊；受控联网检索自带私网地址安全隔离。
 - **分屏地图工作区隔离：** GeoAgent 的检索结果、GEE 云端图层、卷帘对比与回合回滚与手动地图工作台完全隔离，互不污染，需要接续操作时可一键同步至工作台。
 
 <p align="center">
@@ -156,7 +156,7 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 
 ### 原生应用内自动更新与隐私安全
 
-- **双平台应用内更新与镜像容灾：** 支持免限频更新检测与 **GitCode / GitHub 双源故障切换**、SHA-256 与安装容器结构校验、macOS `.app` 原位原子替换自更新支持，以及经代理/DNS/文件句柄加固的 Windows 安装包校验。
+- **应用内自动更新：** 支持自动检测新版本、SHA-256 完整性校验，以及 macOS 与 Windows 应用内一键更新。
 - **默认零遥测：** 不植入设备指纹、安装 ID 或后台活跃度上报。
 - **凭据只存本机：** 卫星账号、API Key 与模型令牌绝不上传至 EOStage 服务器（Windows 存入 **Windows 凭据管理器**，超长凭据带 SHA-256 清单分片校验；macOS 存入本机 `0600` 权限私有凭据库）。
 - **直连外部服务：** 网络请求仅发往你选择的遥感数据渠道、GEE 接口或你自己配置的模型服务，支持按渠道精细代理路由与一键切代理重试。
@@ -186,7 +186,7 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 - [x] **下载加速 2.0**：NISAR V2 加速流式传输、多连接 Byte-Range DEM 下载、Sentinel-1 `SLC-BURST` 多分段加速与纯 Rust `.SAFE` 重构、统一多景任务卡片与 SHA-256 校验落盘
 - [x] **高程基准转换**：搭配按需原生 GDAL/PROJ 组件，支持 EGM96 / EGM2008 转 WGS84 椭球高
 - [x] **GeoAgent 与扩展中心**：可折叠推理过程树、精简 `SourceLedger` 溯源胶囊、分屏地图工作区隔离、带 SSRF 防护的受控联网检索、GEE 云端工作流，以及技能包、MCP 连接器与 `.zip` 插件
-- [x] **原生应用内自动更新**：GitCode / GitHub 镜像容灾、SHA-256 与安装容器校验、macOS `.app` 原子替换支持与 Windows 安装更新加固
+- [x] **应用内自动更新**：支持 macOS 与 Windows 一键更新与 SHA-256 校验
 - [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
 - [x] **新数据源：** SWOT L2 陆地水文（NASA PO.DAAC）、OPERA RTC-S1、MPC S1 RTC、GEM 活动断层与 Bhoonidhi
 - [ ] **其余前沿观测数据源：** ICESat-2 / GEDI、UAVSAR 与 ALOS-4 / ESA Biomass

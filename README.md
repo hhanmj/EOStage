@@ -156,7 +156,7 @@ Describe your region and goal in plain language: GeoAgent searches datasets, orc
 
 ### Native In-App Auto-Updates & Privacy by Default
 
-- **Dual-platform auto-updater with mirror failover:** Automatic zero-quota update checks with **GitHub / GitCode mirror failover**, SHA-256 checksum & container verification, macOS atomic `.app` replacement support, and proxy/DNS-hardened Windows installer verification.
+- **Built-in auto-updates:** Automatic update checks with SHA-256 package verification and one-click in-app updates on macOS and Windows.
 - **Zero telemetry:** No install IDs, device fingerprints, startup pings, or background usage tracking.
 - **Local-only credentials:** Provider accounts and API tokens stay strictly on your machine (`Windows Credential Manager` with SHA-256 chunk manifests on Windows; `0600` private vault on macOS) and never pass through EOStage servers.
 - **Direct traffic:** Requests go only to your chosen data providers, GEE endpoints, or your own configured LLM API, with per-channel proxy routing and one-click proxy retry.
@@ -186,7 +186,7 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydro
 - [x] **Download Acceleration 2.0:** accelerated NISAR V2 streaming, multi-connection Byte-Range DEM downloads, Sentinel-1 `SLC-BURST` multi-segment Range + pure-Rust `.SAFE` reconstruction, unified multi-scene task cards, and SHA-256 verification
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via staged native GDAL/PROJ runtime
 - [x] **GeoAgent & Extension Hub:** collapsible reasoning trace tree, compact `SourceLedger` citation pills, split-map workspace isolation, controlled web search/fetch with SSRF protection, GEE cloud workflows, skills, MCP connectors, and `.zip` plugins
-- [x] **Native in-app auto-updates:** GitCode / GitHub failover, SHA-256 & container verification, macOS atomic `.app` replacement support, and hardened Windows installer updates
+- [x] **In-app auto-updates** with SHA-256 verification on macOS and Windows
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
 - [x] **New data sources:** SWOT L2 Hydrology (NASA PO.DAAC), OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
 - [ ] **Remaining next-generation data sources:** ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
