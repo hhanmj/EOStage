@@ -7855,6 +7855,26 @@ pub async fn application_open_geodata_submit_download_batch(
 }
 
 #[tauri::command]
+pub async fn application_xyz_tiles_submit_task(
+    window: tauri::WebviewWindow,
+    spec: crate::xyz_tile_task::spec::XyzTileTaskSpec,
+) -> Result<crate::xyz_tile_task::SubmitXyzTileTaskResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let state = app.state::<ApplicationServiceState>();
+    let service = state.agent_application().0;
+    let app_data_dir = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::xyz_tile_task::submit_xyz_tile_download_task_tauri(&app, service, app_data_dir, spec)
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_XYZ_TILES_SUBMIT_FAILED", err)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn geodata_fetch_preview_data_url(
     window: tauri::WebviewWindow,
     url: String,
