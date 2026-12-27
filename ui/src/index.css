@@ -298,6 +298,8 @@
   --sp-well-rim: rgba(255, 255, 255, 0.08);
   --sp-primary-rim: rgba(255, 255, 255, 0.72);
   --sp-primary-under: rgba(0, 0, 0, 0.28);
+  --sp-scrollbar-thumb: #3a3a3a;
+  --sp-scrollbar-thumb-hover: #525252;
   --sp-skeleton-base: rgba(255, 255, 255, 0.07);
   --sp-skeleton-band: rgba(255, 255, 255, 0.13);
   --sp-empty-ink: #9aa4b8;
@@ -1024,9 +1026,7 @@ select optgroup {
 /* Scoped visible thin scrollbar for compact scrollable menus (e.g., model picker) */
 .eo-visible-scrollbar {
   overflow-y: auto;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: var(--sp-scrollbar-thumb) transparent;
+  overflow-x: hidden;
 }
 
 .eo-visible-scrollbar::-webkit-scrollbar {
@@ -1052,13 +1052,13 @@ select optgroup {
 
 .dark .eo-visible-scrollbar::-webkit-scrollbar-thumb,
 [data-theme="dark"] .eo-visible-scrollbar::-webkit-scrollbar-thumb {
-  background: var(--sp-scrollbar-thumb);
+  background: rgba(255, 255, 255, 0.24);
   background-clip: content-box;
 }
 
 .dark .eo-visible-scrollbar::-webkit-scrollbar-thumb:hover,
 [data-theme="dark"] .eo-visible-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: var(--sp-scrollbar-thumb-hover);
+  background: rgba(255, 255, 255, 0.36);
   background-clip: content-box;
 }
 

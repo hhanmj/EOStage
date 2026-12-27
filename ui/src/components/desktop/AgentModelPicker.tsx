@@ -62,8 +62,31 @@ const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 /** Fallback only for choosing an opening side before the portal can be measured. */
 const ESTIMATED_POPOVER_HEIGHT = 400;
+const MODELS_LIST_MAX_HEIGHT = 280;
 const SINGLE_CARD_WIDTH = 312;
 const MIN_CARD_WIDTH = 276;
+
+interface PopoverLayoutState {
+  fixed: boolean;
+  side: "up" | "down";
+  left: number;
+  top: number | null;
+  bottom: number | null;
+  maxHeight: number;
+  clampedShift: number;
+  paneWidth: number;
+}
+
+const INITIAL_POPOVER_LAYOUT: PopoverLayoutState = {
+  fixed: false,
+  side: "up",
+  left: 0,
+  top: null,
+  bottom: null,
+  maxHeight: 480,
+  clampedShift: 0,
+  paneWidth: 0,
+};
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
 export function syncAgentModelSelection(
@@ -141,26 +164,13 @@ export function AgentModelPicker({
     kind: "ok" | "err";
     text: string;
   } | null>(null);
-  const [popoverLayout, setPopoverLayout] = useState<{
-    fixed: boolean;
-    side: "up" | "down";
-    left: number;
-    top: number | null;
-    bottom: number | null;
-    maxHeight: number;
-    clampedShift: number;
-    paneWidth: number;
-  }>({
-    fixed: false,
-    side: "up",
-    left: 0,
-    top: null,
-    bottom: null,
-    maxHeight: 480,
-    clampedShift: 0,
-    paneWidth: 0,
-  });
+  const [popoverLayout, setPopoverLayout] = useState<PopoverLayoutState>(INITIAL_POPOVER_LAYOUT);
   const memoryRef = useRef(memory);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const modelSearchRef = useRef(modelSearch);
+  modelSearchRef.current = modelSearch;
+  const prevOpenRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -224,30 +234,12 @@ export function AgentModelPicker({
   const updatePopoverPosition = useCallback(() => {
     const triggerEl = triggerRef.current;
     if (!triggerEl || typeof window === "undefined") {
-      setPopoverLayout({
-        fixed: false,
-        side: "up",
-        left: 0,
-        top: null,
-        bottom: null,
-        maxHeight: 480,
-        clampedShift: 0,
-        paneWidth: 0,
-      });
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
     }
     const rect = triggerEl.getBoundingClientRect();
     if (rect.width === 0 && rect.right === 0 && rect.top === 0 && rect.bottom === 0) {
-      setPopoverLayout({
-        fixed: false,
-        side: "up",
-        left: 0,
-        top: null,
-        bottom: null,
-        maxHeight: 480,
-        clampedShift: 0,
-        paneWidth: 0,
-      });
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
     }
     const vw = window.innerWidth || 1280;
@@ -277,21 +269,72 @@ export function AgentModelPicker({
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
-    const measuredHeight = menuRef.current?.getBoundingClientRect().height ?? 0;
-    const estimatedHeight = measuredHeight > 0 ? measuredHeight : ESTIMATED_POPOVER_HEIGHT;
-    const side: "up" | "down" =
-      spaceAbove >= estimatedHeight || spaceAbove >= spaceBelow ? "up" : "down";
-    const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
 
-    setPopoverLayout({
-      fixed: true,
-      side,
-      left: clampedLeft,
-      top: side === "down" ? Math.round(rect.bottom + 8) : null,
-      bottom: side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null,
-      maxHeight,
-      clampedShift,
-      paneWidth,
+    let measuredDesiredHeight = 0;
+    const menuEl = menuRef.current;
+    if (menuEl) {
+      const cardEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-card"]');
+      const listEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-models-list"]');
+      if (cardEl && listEl) {
+        const cardRect = cardEl.getBoundingClientRect();
+        const listRect = listEl.getBoundingClientRect();
+        const desiredListHeight = Math.min(
+          MODELS_LIST_MAX_HEIGHT,
+          listEl.scrollHeight > 0 ? listEl.scrollHeight : listRect.height
+        );
+        const candidate = Math.max(0, cardRect.height - listRect.height) + desiredListHeight;
+        if (candidate > 0) {
+          measuredDesiredHeight = candidate;
+        }
+      }
+      if (measuredDesiredHeight === 0) {
+        const menuHeight = menuEl.getBoundingClientRect().height;
+        if (menuHeight > 0) {
+          measuredDesiredHeight = menuHeight;
+        }
+      }
+    }
+    const desiredHeight =
+      measuredDesiredHeight > 0 ? measuredDesiredHeight : ESTIMATED_POPOVER_HEIGHT;
+
+    setPopoverLayout((prev) => {
+      const isSearching = openRef.current && modelSearchRef.current.trim().length > 0;
+      let side: "up" | "down";
+      if (prev.fixed && isSearching) {
+        const activeSpace = prev.side === "up" ? spaceAbove : spaceBelow;
+        const oppositeSpace = prev.side === "up" ? spaceBelow : spaceAbove;
+        if (activeSpace < desiredHeight && oppositeSpace > activeSpace) {
+          side = prev.side === "up" ? "down" : "up";
+        } else {
+          side = prev.side;
+        }
+      } else {
+        side = spaceAbove >= desiredHeight || spaceAbove >= spaceBelow ? "up" : "down";
+      }
+      const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
+      const next: PopoverLayoutState = {
+        fixed: true,
+        side,
+        left: clampedLeft,
+        top: side === "down" ? Math.round(rect.bottom + 8) : null,
+        bottom: side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null,
+        maxHeight,
+        clampedShift,
+        paneWidth,
+      };
+      if (
+        prev.fixed === next.fixed &&
+        prev.side === next.side &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.bottom === next.bottom &&
+        prev.maxHeight === next.maxHeight &&
+        prev.clampedShift === next.clampedShift &&
+        prev.paneWidth === next.paneWidth
+      ) {
+        return prev;
+      }
+      return next;
     });
   }, []);
 
@@ -543,6 +586,7 @@ export function AgentModelPicker({
   const openModelPicker = useCallback(() => {
     setModelSearch("");
     setOpen(true);
+    triggerRef.current?.focus();
   }, []);
 
   // The composer recovery banner asks the user to switch models: open the
@@ -622,9 +666,22 @@ export function AgentModelPicker({
   }, []);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) {
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
+      return;
+    }
+    if (
+      !wasOpen &&
+      typeof document !== "undefined" &&
+      document.activeElement !== triggerRef.current &&
+      !(menuRef.current && menuRef.current.contains(document.activeElement))
+    ) {
+      triggerRef.current?.focus();
+    }
     updatePopoverPosition();
-  }, [open, updatePopoverPosition]);
+  }, [open, groups, health.status, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -640,18 +697,21 @@ export function AgentModelPicker({
       }
     };
     const keydown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault();
         close();
         triggerRef.current?.focus();
         return;
       }
+      const isNavKey = ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
+      const isSearchFocused = document.activeElement === searchInputRef.current;
       if (
-        ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) &&
+        isNavKey &&
+        !(isSearchFocused && (event.key === "Home" || event.key === "End")) &&
         menuRef.current &&
         (menuRef.current.contains(document.activeElement) ||
-          document.activeElement === triggerRef.current) &&
-        document.activeElement !== searchInputRef.current
+          document.activeElement === triggerRef.current)
       ) {
         event.preventDefault();
         const items = Array.from(
@@ -861,10 +921,12 @@ export function AgentModelPicker({
                 ) : (
                   filteredGroups.map((group, groupIndex) => {
                     const label = channelDisplayName(group.channel);
+                    const isOfficial = isOfficialChannelId(group.channel.id);
                     const pill = channelAuthBadgeText(group.channel);
                     const showBadge =
-                      Boolean(pill) && !label.toLowerCase().includes(pill.toLowerCase());
-                    const isOfficial = isOfficialChannelId(group.channel.id);
+                      !isOfficial &&
+                      Boolean(pill) &&
+                      !label.toLowerCase().includes(pill.toLowerCase());
 
                     return (
                       <div

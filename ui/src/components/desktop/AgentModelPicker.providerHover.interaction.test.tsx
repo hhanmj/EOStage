@@ -430,3 +430,256 @@ test("ancestor scroll recalculates portaled popover position while internal list
     Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
   }
 });
+
+test("typing in search input then ArrowDown -> Enter selects first filtered model while Home/End stay in search input", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  const user = setupUser();
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel, customChannel, thirdChannel]}
+      sessionId="search-arrow-select"
+      ready={true}
+      onChange={(sel) => selections.push(sel)}
+    />,
+  );
+
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  fireEvent.click(trigger);
+  const search = await waitFor(() => view.getByTestId("model-picker-search-input") as HTMLInputElement);
+
+  act(() => search.focus());
+  assert.equal(document.activeElement, search);
+  fireEvent.change(search, { target: { value: "custom" } });
+
+  // Home and End must remain owned by the search input cursor
+  fireEvent.keyDown(document, { key: "Home" });
+  assert.equal(document.activeElement, search, "Home must stay inside search input");
+  fireEvent.keyDown(document, { key: "End" });
+  assert.equal(document.activeElement, search, "End must stay inside search input");
+
+  // ArrowUp from search input jumps to the last filtered model
+  fireEvent.keyDown(document, { key: "ArrowUp" });
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-third-model"));
+
+  // Focus back to search input, then ArrowDown -> Enter selects the first filtered model
+  act(() => search.focus());
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
+  await user.keyboard("{Enter}");
+  await waitFor(() =>
+    assert.deepEqual(selections, [{ channel_id: "custom-provider", model_id: "custom-model" }]),
+  );
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+  assert.equal(document.activeElement, trigger);
+});
+
+test("clicking the trigger focuses it automatically for immediate ArrowDown navigation without manual focus", async () => {
+  const view = render(
+    <div>
+      <button type="button" data-testid="other-control">
+        Other
+      </button>
+      <AgentModelPicker
+        channels={[officialChannel, customChannel]}
+        sessionId="click-immediate-arrowdown"
+        ready={true}
+      />
+    </div>,
+  );
+
+  const other = view.getByTestId("other-control");
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  act(() => other.focus());
+  assert.equal(document.activeElement, other);
+
+  // Mouse click (without manual trigger.focus(), matching macOS WKWebView behavior)
+  fireEvent.click(trigger);
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.equal(document.activeElement, trigger, "opening by click must focus trigger for keyboard navigation");
+
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
+});
+
+test("legacy eostage-plan channel is treated as official and never renders a redundant API badge", async () => {
+  const legacyOfficialChannel: AgentChannelView = {
+    ...officialChannel,
+    id: "eostage-plan",
+  };
+  const view = render(
+    <AgentModelPicker
+      channels={[legacyOfficialChannel]}
+      sessionId="legacy-official-badge"
+      ready={true}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const group = await waitFor(() => view.getByTestId("model-picker-group-eostage-plan"));
+  const header = group.firstElementChild as HTMLElement;
+  assert.ok(header.querySelector('[data-testid="model-picker-sync-official-btn"]'));
+  const apiBadges = Array.from(header.querySelectorAll("span")).filter(
+    (span) => span.textContent?.trim() === "API",
+  );
+  assert.equal(apiBadges.length, 0, "legacy eostage-plan must never render an [API] badge");
+});
+
+test("popover resets layout on close, uses unclamped desiredHeight on reopen/resize, preserves side during active search, and updates when groups grow", async () => {
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as unknown as {
+    getBoundingClientRect: () => DOMRect;
+  };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+  const originalScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+
+  let viewportHeight = 800;
+  let triggerTop = 310; // spaceAbove = 310 - 52 - 8 = 250; spaceBelow = 800 - 336 - 12 - 8 = 444
+  let cardHeight = 420;
+  let listHeight = 280;
+  let listScrollHeight = 460;
+
+  const makeRect = (top: number, height: number, left = 700, width = 60): DOMRect =>
+    ({
+      top,
+      bottom: top + height,
+      left,
+      right: left + width,
+      width,
+      height,
+      x: left,
+      y: top,
+      toJSON() {},
+    }) as DOMRect;
+
+  Object.defineProperty(window, "innerHeight", {
+    get: () => viewportHeight,
+    configurable: true,
+  });
+  Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+    get() {
+      if ((this as HTMLElement).dataset?.testid === "model-picker-models-list") {
+        return listScrollHeight;
+      }
+      return 0;
+    },
+    configurable: true,
+  });
+  proto.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.dataset.testid === "agent-model-picker-trigger") {
+      return makeRect(triggerTop, 26);
+    }
+    if (this.dataset.testid === "model-picker-card") {
+      return makeRect(0, cardHeight, 448, 312);
+    }
+    if (this.dataset.testid === "model-picker-models-list") {
+      return makeRect(40, listHeight, 448, 312);
+    }
+    if (this.dataset.testid === "agent-model-picker-popover") {
+      return makeRect(0, cardHeight, 448, 312);
+    }
+    return makeRect(0, 0, 0, 0);
+  };
+
+  try {
+    const view = render(
+      <AgentModelPicker
+        channels={[officialChannel, customChannel, thirdChannel]}
+        sessionId="dynamic-popover-layout"
+        ready={true}
+      />,
+    );
+    const trigger = view.getByTestId("agent-model-picker-trigger");
+
+    // 1. Opens "down" when spaceAbove (250) < desiredHeight (420) < spaceBelow (444)
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "down"),
+    );
+    assert.equal(parseInt(view.getByTestId("model-picker-card").style.maxHeight, 10), 444);
+
+    // 2. Typing a search narrows the list height to 220 (< spaceAbove 250), but resizing must preserve "down"
+    const search = view.getByTestId("model-picker-search-input");
+    fireEvent.change(search, { target: { value: "third" } });
+    cardHeight = 220;
+    listHeight = 80;
+    listScrollHeight = 80;
+    fireEvent(window, new Event("resize"));
+    assert.equal(
+      view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"),
+      "down",
+      "active search must preserve current popover side when active side still fits",
+    );
+
+    // 3. If active side can no longer fit during search and opposite side has strictly more space, flip to "up"
+    triggerTop = 640; // spaceAbove = 580, spaceBelow = 800 - 666 - 20 = 114 < 220
+    fireEvent(window, new Event("resize"));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "up"),
+    );
+
+    // 4. Simulate cramped short-viewport clamp, close, enlarge viewport, and reopen without stale self-clamping
+    fireEvent.change(search, { target: { value: "" } });
+    viewportHeight = 400;
+    triggerTop = 300; // spaceAbove = 240, spaceBelow = 400 - 326 - 20 = 54 -> clamped up at 240px
+    cardHeight = 240;
+    listHeight = 100;
+    listScrollHeight = 460;
+    fireEvent(window, new Event("resize"));
+    await waitFor(() =>
+      assert.equal(parseInt(view.getByTestId("model-picker-card").style.maxHeight, 10), 240),
+    );
+
+    // Close resets popoverLayout; enlarging viewport and reopening must pick "down" (460px) using unclamped desiredHeight (420px)
+    fireEvent.click(trigger);
+    assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+
+    viewportHeight = 806;
+    triggerTop = 320; // spaceAbove = 260, spaceBelow = 806 - 346 - 20 = 440
+    // Keep cardHeight = 240, listHeight = 100, listScrollHeight = 460 so desiredHeight = (240 - 100) + 280 = 420
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "down"),
+    );
+    assert.equal(parseInt(view.getByTestId("model-picker-card").style.maxHeight, 10), 440);
+
+    // 5. Async catalog growth (groups update while open): starts small fitting "up", then grows to need "down"
+    fireEvent.click(trigger);
+    triggerTop = 340; // spaceAbove = 280, spaceBelow = 806 - 366 - 20 = 420
+    cardHeight = 250;
+    listHeight = 110;
+    listScrollHeight = 110;
+    view.rerender(
+      <AgentModelPicker
+        channels={[officialChannel]}
+        sessionId="dynamic-popover-layout"
+        ready={true}
+      />,
+    );
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "up"),
+    );
+
+    // Official sync populates more models -> listScrollHeight grows to 460 -> desiredHeight = 140 + 280 = 420 > 280 -> recalculates to "down"
+    listScrollHeight = 460;
+    view.rerender(
+      <AgentModelPicker
+        channels={[officialChannel, customChannel, thirdChannel]}
+        sessionId="dynamic-popover-layout"
+        ready={true}
+      />,
+    );
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"), "down"),
+    );
+    assert.equal(parseInt(view.getByTestId("model-picker-card").style.maxHeight, 10), 420);
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    if (originalScrollHeightDesc) {
+      Object.defineProperty(HTMLElement.prototype, "scrollHeight", originalScrollHeightDesc);
+    } else {
+      delete (HTMLElement.prototype as unknown as { scrollHeight?: number }).scrollHeight;
+    }
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});

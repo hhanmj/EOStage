@@ -8,7 +8,12 @@ const componentPath = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../components/desktop/AgentModelPicker.tsx",
 );
+const cssPath = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../index.css",
+);
 const source = fs.readFileSync(componentPath, "utf8");
+const indexCss = fs.readFileSync(cssPath, "utf8");
 
 test("model picker is 100% click-only with zero hover handlers and zero separate channel subpage", () => {
   assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must be removed");
@@ -70,5 +75,69 @@ test("model picker preserves widened trigger label for long model names", () => 
     source,
     /data-testid="agent-model-picker-label"[\s\S]*?title=\{fullLabel\}/,
     "trigger label must keep full model title tooltip",
+  );
+});
+
+test(".eo-visible-scrollbar preserves WebKit/WebView2 custom pill scrollbar without dead gutter or dark-theme token gap", () => {
+  const baseBlockMatch = indexCss.match(/\.eo-visible-scrollbar\s*\{([^}]*)\}/);
+  assert.ok(baseBlockMatch, ".eo-visible-scrollbar base rule must exist in index.css");
+  const baseBlock = baseBlockMatch[1];
+
+  assert.match(baseBlock, /\boverflow-y:\s*auto;/, ".eo-visible-scrollbar must enable vertical scrolling");
+  assert.match(baseBlock, /\boverflow-x:\s*hidden;/, ".eo-visible-scrollbar must set overflow-x: hidden");
+  assert.doesNotMatch(
+    baseBlock,
+    /\bscrollbar-gutter:\s*stable\b/,
+    ".eo-visible-scrollbar must not reserve a permanent dead right gutter via scrollbar-gutter: stable",
+  );
+  assert.doesNotMatch(
+    baseBlock,
+    /\bscrollbar-width\s*:/,
+    ".eo-visible-scrollbar must not set scrollbar-width: thin (suppresses ::-webkit-scrollbar in WKWebView/WebView2)",
+  );
+  assert.doesNotMatch(
+    baseBlock,
+    /\bscrollbar-color\s*:/,
+    ".eo-visible-scrollbar must not set scrollbar-color (suppresses ::-webkit-scrollbar in WKWebView/WebView2)",
+  );
+
+  assert.match(
+    indexCss,
+    /\.eo-visible-scrollbar::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/,
+    ".eo-visible-scrollbar must keep a 6px ::-webkit-scrollbar width",
+  );
+  assert.match(
+    indexCss,
+    /\.eo-visible-scrollbar::-webkit-scrollbar-track\s*\{[^}]*background:\s*transparent;/,
+    ".eo-visible-scrollbar must keep a transparent ::-webkit-scrollbar-track",
+  );
+  assert.match(
+    indexCss,
+    /\.eo-visible-scrollbar::-webkit-scrollbar-thumb\s*\{[^}]*border-radius:\s*9999px;[^}]*border:\s*1px solid transparent;[^}]*background-clip:\s*content-box;/,
+    ".eo-visible-scrollbar must style a rounded pill ::-webkit-scrollbar-thumb with content-box clip",
+  );
+
+  const darkThemeBlockMatch = indexCss.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/);
+  assert.ok(darkThemeBlockMatch, "[data-theme=\"dark\"] token block must exist in index.css");
+  assert.match(
+    darkThemeBlockMatch[1],
+    /--sp-scrollbar-thumb\s*:/,
+    "[data-theme=\"dark\"] must define --sp-scrollbar-thumb",
+  );
+  assert.match(
+    darkThemeBlockMatch[1],
+    /--sp-scrollbar-thumb-hover\s*:/,
+    "[data-theme=\"dark\"] must define --sp-scrollbar-thumb-hover",
+  );
+
+  assert.match(
+    indexCss,
+    /\.dark\s+\.eo-visible-scrollbar::-webkit-scrollbar-thumb,\s*\[data-theme="dark"\]\s+\.eo-visible-scrollbar::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*rgba\(\s*255,\s*255,\s*255,\s*0\.(?:2[2-9]|[3-9]\d?)\s*\);/,
+    "dark-mode .eo-visible-scrollbar thumb must define high-contrast light-on-dark color for both .dark and [data-theme=\"dark\"]",
+  );
+  assert.match(
+    indexCss,
+    /\.dark\s+\.eo-visible-scrollbar::-webkit-scrollbar-thumb:hover,\s*\[data-theme="dark"\]\s+\.eo-visible-scrollbar::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*rgba\(\s*255,\s*255,\s*255,\s*0\.(?:3[4-9]|[4-9]\d?)\s*\);/,
+    "dark-mode .eo-visible-scrollbar thumb hover must define higher contrast for both .dark and [data-theme=\"dark\"]",
   );
 });
