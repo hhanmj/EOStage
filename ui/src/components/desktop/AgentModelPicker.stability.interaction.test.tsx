@@ -212,8 +212,13 @@ test("content-hugging panes still respect the available viewport height at both 
     assert.equal(topPopover.getAttribute("data-placement"), "down");
     assert.equal(parseInt(topPopover.style.top, 10), 104);
     assert.ok(
-      parseInt(topView.getByTestId("model-picker-models-pane").style.maxHeight, 10) <= 800 - 104 - 12,
-      "the model pane must fit below a trigger near the top edge",
+      parseInt(topView.getByTestId("model-picker-card").style.maxHeight, 10) <= 800 - 104 - 12,
+      "the picker card must fit below a trigger near the top edge",
+    );
+    assert.equal(
+      topView.getByTestId("model-picker-models-pane").style.maxHeight,
+      "",
+      "inner models pane must delegate maxHeight clamping to model-picker-card",
     );
     cleanup();
 
@@ -231,8 +236,13 @@ test("content-hugging panes still respect the available viewport height at both 
     const bottomPopover = bottomView.getByTestId("agent-model-picker-popover");
     assert.equal(bottomPopover.getAttribute("data-placement"), "up");
     assert.ok(
-      parseInt(bottomView.getByTestId("model-picker-models-pane").style.maxHeight, 10) <= 740 - 52 - 8,
-      "the model pane must fit above a trigger near the bottom edge",
+      parseInt(bottomView.getByTestId("model-picker-card").style.maxHeight, 10) <= 740 - 52 - 8,
+      "the picker card must fit above a trigger near the bottom edge",
+    );
+    assert.equal(
+      bottomView.getByTestId("model-picker-models-pane").style.maxHeight,
+      "",
+      "inner models pane must delegate maxHeight clamping to model-picker-card",
     );
   } finally {
     Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });

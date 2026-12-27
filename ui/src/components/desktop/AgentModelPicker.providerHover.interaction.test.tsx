@@ -283,3 +283,129 @@ test("clicking the already-viewed channel returns to models view preserving sear
   assert.equal((view.getByTestId("model-picker-search-input") as HTMLInputElement).value, "free");
   assert.ok(view.getByTestId("model-picker-sync-status"));
 });
+
+test("eostage:agent-open-model-picker resets open channels view to models and focuses trigger for immediate ArrowDown navigation", async () => {
+  const view = render(
+    <div>
+      <button type="button" data-testid="external-switch-model-btn">
+        Switch model
+      </button>
+      <AgentModelPicker
+        channels={[officialChannel, customChannel]}
+        sessionId="open-event-focus-handoff"
+        ready={true}
+      />
+    </div>,
+  );
+
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  const externalBtn = view.getByTestId("external-switch-model-btn");
+
+  // 1) When closed and focus sits on an external button (e.g. composer-switch-model-btn),
+  //    dispatching the open event opens in models view, moves focus to triggerRef,
+  //    and ArrowDown immediately focuses the first model item.
+  act(() => externalBtn.focus());
+  assert.equal(document.activeElement, externalBtn);
+  act(() => {
+    window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
+  });
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.equal(document.activeElement, trigger);
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
+
+  // 2) Switch into channels view, blur focus back to external button, then dispatch again:
+  //    must reset in-place to models view and focus triggerRef so ArrowDown works immediately.
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  act(() => externalBtn.focus());
+  assert.equal(document.activeElement, externalBtn);
+
+  act(() => {
+    window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
+  });
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  assert.equal(document.activeElement, trigger);
+
+  fireEvent.keyDown(document, { key: "ArrowDown" });
+  assert.equal(document.activeElement, view.getByTestId(`model-picker-model-${longFreeModelId}`));
+});
+
+test("ancestor scroll recalculates portaled popover position while internal list scroll is ignored", async () => {
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as unknown as {
+    getBoundingClientRect: () => DOMRect;
+  };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+  let currentTriggerTop = 580;
+
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  proto.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.dataset.testid === "agent-model-picker-trigger") {
+      return {
+        top: currentTriggerTop,
+        bottom: currentTriggerTop + 26,
+        left: 700,
+        right: 760,
+        width: 60,
+        height: 26,
+        x: 700,
+        y: currentTriggerTop,
+        toJSON() {},
+      } as DOMRect;
+    }
+    return {
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      width: 0,
+      height: 0,
+      x: 0,
+      y: 0,
+      toJSON() {},
+    } as DOMRect;
+  };
+
+  try {
+    const view = render(
+      <div data-testid="ancestor-scroll-host" className="overflow-auto">
+        <AgentModelPicker
+          channels={[officialChannel, customChannel]}
+          sessionId="ancestor-scroll-reposition"
+          ready={true}
+        />
+      </div>,
+    );
+
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
+    assert.equal(popover.style.bottom, `${800 - 580 + 8}px`);
+
+    // Simulate trigger moving while an internal list inside menuRef scrolls:
+    // internal scroll must be ignored and must not trigger repositioning.
+    currentTriggerTop = 500;
+    const modelsList = view.getByTestId("model-picker-models-list");
+    fireEvent.scroll(modelsList);
+    assert.equal(
+      view.getByTestId("agent-model-picker-popover").style.bottom,
+      `${800 - 580 + 8}px`,
+      "internal scroll inside menuRef must not reposition the popover",
+    );
+
+    // Ancestor scroll container scrolling must recalculate fixed coordinates.
+    const ancestorHost = view.getByTestId("ancestor-scroll-host");
+    fireEvent.scroll(ancestorHost);
+    await waitFor(() =>
+      assert.equal(
+        view.getByTestId("agent-model-picker-popover").style.bottom,
+        `${800 - 500 + 8}px`,
+        "ancestor scroll must recalculate popover fixed coordinates",
+      ),
+    );
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});

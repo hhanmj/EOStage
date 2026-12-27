@@ -24,18 +24,43 @@ test("model picker uses a single w-[320px] card with strict fixed heights and ze
   );
   assert.match(
     source,
-    /data-testid="model-picker-models-list"\s+className="[^"]*(?<=["\s])h-\[240px\](?=["\s])[^"]*\boverflow-y-auto\b/,
-    "model list must use strict fixed height h-[240px] with overflow-y-auto",
+    /data-testid="model-picker-models-list"\s+className="[^"]*(?<=["\s])h-\[240px\](?=["\s])[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-y-auto\b/,
+    "model list must use strict fixed height h-[240px] with min-h-0 shrink and overflow-y-auto",
   );
   assert.match(
     source,
-    /data-testid="model-picker-channels-list"\s+className="[^"]*(?<=["\s])h-\[276px\](?=["\s])[^"]*\boverflow-y-auto\b/,
-    "channel list must use strict fixed height h-[276px] matching h-9 search + h-[240px] models",
+    /data-testid="model-picker-channels-list"\s+className="[^"]*(?<=["\s])h-\[276px\](?=["\s])[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-y-auto\b/,
+    "channel list must use strict fixed height h-[276px] with min-h-0 shrink and overflow-y-auto",
+  );
+  assert.doesNotMatch(
+    source,
+    /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bshrink-0\b/,
+    "list containers must not use shrink-0 or they clip the footer when clamped by viewport maxHeight",
   );
   assert.doesNotMatch(
     source,
     /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bmax-h-\[/,
     "model and channel lists must never use dynamic max-h that causes vertical jumping",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-channels-pane"[\s\S]{0,200}?className="[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-hidden\b/,
+    "channels pane must allow flex shrinking under outer card maxHeight",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-models-pane"[\s\S]{0,200}?className="[^"]*\bmin-h-0\b[^"]*\bshrink\b(?![-\w])[^"]*\boverflow-hidden\b/,
+    "models pane must allow flex shrinking under outer card maxHeight",
+  );
+  assert.match(
+    source,
+    /className="relative flex min-h-0 shrink flex-col"/,
+    "model list wrapper must allow flex shrinking under outer card maxHeight",
+  );
+  assert.match(
+    source,
+    /className="flex h-\[316px\] min-h-0 shrink items-center justify-center p-4"/,
+    "empty channel fallback must allow flex shrinking under outer card maxHeight",
   );
 });
 

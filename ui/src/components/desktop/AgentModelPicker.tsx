@@ -172,6 +172,7 @@ export function AgentModelPicker({
   const channelButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
   const prevPickerViewRef = useRef<"models" | "channels">("models");
+  const focusTriggerOnModelsViewRef = useRef(false);
   const prevCloseNonceRef = useRef(closeNonce);
   const sessionKey = sessionId || GLOBAL_SESSION;
   const prevSessionKeyRef = useRef(sessionKey);
@@ -585,9 +586,15 @@ export function AgentModelPicker({
   const openModelPickerRef = useRef<() => void>(() => {});
   useEffect(() => {
     openModelPickerRef.current = () => {
-      if (!open) openModelPicker();
+      if (!open) {
+        openModelPicker();
+      } else if (pickerView !== "models") {
+        focusTriggerOnModelsViewRef.current = true;
+        setPickerView("models");
+      }
+      triggerRef.current?.focus();
     };
-  }, [open, openModelPicker]);
+  }, [open, openModelPicker, pickerView]);
   useEffect(() => {
     if (!ready) return;
     const onOpenPicker = () => openModelPickerRef.current();
@@ -656,6 +663,7 @@ export function AgentModelPicker({
 
   useEffect(() => {
     if (!open) {
+      focusTriggerOnModelsViewRef.current = false;
       setPickerView("models");
       setActiveChannelIdState(null);
     }
@@ -666,8 +674,14 @@ export function AgentModelPicker({
     prevPickerViewRef.current = pickerView;
     if (!open || prev === pickerView) return;
     if (pickerView === "models") {
-      channelSwitcherRef.current?.focus();
+      if (focusTriggerOnModelsViewRef.current) {
+        focusTriggerOnModelsViewRef.current = false;
+        triggerRef.current?.focus();
+      } else {
+        channelSwitcherRef.current?.focus();
+      }
     } else if (pickerView === "channels") {
+      focusTriggerOnModelsViewRef.current = false;
       const targetId = activeGroup?.channel.id ?? groups[0]?.channel.id;
       if (targetId) {
         channelButtonRefs.current[targetId]?.focus();
@@ -732,13 +746,21 @@ export function AgentModelPicker({
     const onResize = () => {
       updatePopoverPosition();
     };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) {
+        return;
+      }
+      updatePopoverPosition();
+    };
     document.addEventListener("mousedown", outside);
     document.addEventListener("keydown", keydown);
     window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
       document.removeEventListener("mousedown", outside);
       document.removeEventListener("keydown", keydown);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [close, open, pickerView, updatePopoverPosition]);
 
@@ -862,9 +884,8 @@ export function AgentModelPicker({
               data-testid="model-picker-channels-pane"
               style={{
                 width: cardWidth ? `${cardWidth}px` : undefined,
-                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
               }}
-              className="flex min-w-0 flex-col"
+              className="flex min-h-0 min-w-0 shrink flex-col overflow-hidden"
             >
               {/* Fixed Header Row (h-10): Back button + Select Channel title */}
               <div className="flex h-10 shrink-0 items-center gap-2 border-b border-sp-divider px-2">
@@ -885,7 +906,7 @@ export function AgentModelPicker({
               {/* Fixed-Height Channel List Body (h-[276px] === h-9 search + h-[240px] models) */}
               <div
                 data-testid="model-picker-channels-list"
-                className="h-[276px] shrink-0 overflow-y-auto p-1.5 space-y-0.5"
+                className="h-[276px] min-h-0 shrink overflow-y-auto p-1.5 space-y-0.5"
               >
                 {groups.length === 0 ? (
                   <EmptyState
@@ -953,9 +974,8 @@ export function AgentModelPicker({
               data-testid="model-picker-models-pane"
               style={{
                 width: cardWidth ? `${cardWidth}px` : undefined,
-                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
               }}
-              className="flex min-w-0 flex-col"
+              className="flex min-h-0 min-w-0 shrink flex-col overflow-hidden"
             >
               {/* Fixed Header Row (h-10): Clickable Channel Switcher + Optional Compact Official Sync */}
               <div className="flex h-10 shrink-0 items-center gap-1 border-b border-sp-divider px-2">
@@ -1023,10 +1043,10 @@ export function AgentModelPicker({
               </div>
 
               {/* Strict Fixed-Height Scrollable Model List (h-[240px]) */}
-              <div className="relative shrink-0">
+              <div className="relative flex min-h-0 shrink flex-col">
                 <div
                   data-testid="model-picker-models-list"
-                  className="h-[240px] shrink-0 overflow-y-auto p-1.5 space-y-0.5"
+                  className="h-[240px] min-h-0 shrink overflow-y-auto p-1.5 space-y-0.5"
                 >
                   {filteredModels.length === 0 ? (
                     <EmptyState
@@ -1117,7 +1137,7 @@ export function AgentModelPicker({
               </div>
             </div>
           ) : (
-            <div className="flex h-[316px] shrink-0 items-center justify-center p-4">
+            <div className="flex h-[316px] min-h-0 shrink items-center justify-center p-4">
               <EmptyState
                 kind="no-results"
                 size="menu"
