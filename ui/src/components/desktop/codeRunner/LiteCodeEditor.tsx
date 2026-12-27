@@ -42,6 +42,7 @@ export const LiteCodeEditor = forwardRef<LiteCodeEditorHandle, LiteCodeEditorPro
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const [focusedLine, setFocusedLine] = useState<number | null>(null);
+  const [viewport, setViewport] = useState<{ w: number; h: number } | null>(null);
 
   const isPlainFallback = useMemo(() => shouldDegradeToPlainText(value), [value]);
   const tokenizedLines = useMemo(
@@ -64,6 +65,23 @@ export const LiteCodeEditor = forwardRef<LiteCodeEditorHandle, LiteCodeEditorPro
       if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
     });
   }, [scheduleFrame]);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const measure = () => {
+      if (ta.clientWidth > 0 && ta.clientHeight > 0) {
+        setViewport((prev) => (prev && prev.w === ta.clientWidth && prev.h === ta.clientHeight ? prev : { w: ta.clientWidth, h: ta.clientHeight }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(measure);
+      ro.observe(ta);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [value, viewMode]);
 
   useEffect(() => () => {
     if (rafIdRef.current === null) return;
@@ -157,7 +175,7 @@ export const LiteCodeEditor = forwardRef<LiteCodeEditorHandle, LiteCodeEditorPro
 
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-sp-surface" data-testid="lite-code-editor" data-focused-line={focusedLine ?? ""} data-plain-fallback={isPlainFallback ? "true" : "false"}>
-      <div ref={gutterRef} aria-hidden="true" className="w-11 shrink-0 select-none overflow-hidden border-r border-sp-divider bg-sp-surface-muted py-2 text-right font-mono text-xs leading-[20px] text-sp-text-muted">
+      <div ref={gutterRef} aria-hidden="true" style={viewport ? { height: viewport.h } : undefined} className="w-11 shrink-0 select-none overflow-hidden border-r border-sp-divider bg-sp-surface-muted py-2 text-right font-mono text-xs leading-[20px] text-sp-text-muted">
         {Array.from({ length: lineCount }, (_, idx) => {
           const ln = idx + 1;
           const diag = diagnosticLines?.get(ln);
@@ -173,13 +191,13 @@ export const LiteCodeEditor = forwardRef<LiteCodeEditorHandle, LiteCodeEditorPro
       </div>
 
       <div className="relative min-w-0 flex-1 overflow-hidden">
-        <pre ref={preRef} aria-hidden="true" className={`pointer-events-none absolute inset-0 m-0 overflow-hidden px-3 py-2 text-sp-text ${SHARED_CODE_CLASS}`} style={CODE_FONT_STYLE}>
-          {isPlainFallback ? (value || " ") : tokenizedLines!.map((tokens, idx) => {
+        <pre ref={preRef} aria-hidden="true" className={`pointer-events-none absolute top-0 left-0 m-0 overflow-hidden px-3 py-2 text-sp-text ${SHARED_CODE_CLASS}`} style={viewport ? { ...CODE_FONT_STYLE, width: viewport.w, height: viewport.h } : { ...CODE_FONT_STYLE, inset: 0 }}>
+          {isPlainFallback ? (value ? (value.endsWith("\n") ? `${value}\u200b` : value) : " ") : tokenizedLines!.map((tokens, idx) => {
             const ln = idx + 1;
             const diag = diagnosticLines?.get(ln);
             const tint = diag === "error" ? "bg-sp-danger-bg/60" : diag === "warn" ? "bg-sp-warning-bg/60" : focusedLine === ln ? "bg-sp-selected/60" : "";
             return (
-              <span key={ln} className={`block min-h-[20px] ${tint}`}>
+              <span key={ln} className={`block min-h-[20px] min-w-full w-max ${tint}`}>
                 {tokens.length === 0 ? "\u200b" : tokens.map((tok, tIdx) => <span key={tIdx} style={TOKEN_COLOR[tok.kind]}>{tok.text}</span>)}
               </span>
             );

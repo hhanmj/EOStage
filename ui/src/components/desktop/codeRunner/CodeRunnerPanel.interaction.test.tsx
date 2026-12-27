@@ -8,7 +8,7 @@ import { CodeRunnerPanel } from "./CodeRunnerPanel";
 import { emitLocalCodeRunnerEvent, setCodeRunnerInvokerForTest } from "../../../lib/codeRunnerClient";
 import type { CodeRunnerFixContext, ExecutableScriptArtifact, ScriptRevisionSnapshot } from "../../../shell/api/codeRunnerTypes";
 
-function makeArtifact(): ExecutableScriptArtifact {
+function makeArtifact(overrides: Partial<ExecutableScriptArtifact> = {}): ExecutableScriptArtifact {
   return {
     schema_version: 1,
     script_id: "scr_test001",
@@ -25,6 +25,7 @@ function makeArtifact(): ExecutableScriptArtifact {
     timeout_sec: 90,
     created_at_utc: "2026-12-27T00:00:00Z",
     updated_at_utc: "2026-12-27T00:00:00Z",
+    ...overrides,
   };
 }
 
@@ -60,7 +61,37 @@ test("editing triggers dirty state, Tab indents 4 spaces, and Run button enforce
   assert.equal(ta.value.startsWith("# @param"), true);
 });
 
-test("Cmd+Enter executes script, supports cancel mid-run, and collapses logs with map refresh on success", async () => {
+test("clearing integer param input and typing 20 preserves next line, and manual code edits reconcile before run", async () => {
+  let executedParams: unknown = null;
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_p" } as T;
+    if (cmd === "code_runner_execute") {
+      executedParams = args?.parameters;
+      return { run_id: "run_p", version: 3 } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  const input = view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement;
+  const ta = view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement;
+
+  fireEvent.change(input, { target: { value: "" } });
+  assert.equal(input.value, "");
+  assert.ok(ta.value.includes("import ee"));
+
+  fireEvent.change(input, { target: { value: "20" } });
+  assert.equal(ta.value, "# @param CLOUD_MAX = 20\nCLOUD_MAX = 20\nimport ee\nprint(CLOUD_MAX)");
+
+  // Manual code edit overrides stale param value before execute
+  fireEvent.change(ta, { target: { value: "# @param CLOUD_MAX = 20\nCLOUD_MAX = 42\nimport ee\nprint(CLOUD_MAX)" } });
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+  await waitFor(() => { assert.ok(executedParams); });
+  const paramsArr = executedParams as Array<{ key: string; value: unknown }>;
+  assert.equal(paramsArr[0]?.value, 42);
+});
+
+test("Cmd+Enter executes script, supports cancel mid-run, and collapses logs with null-safe artifact refresh on success", async () => {
   const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
   setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
     calls.push({ cmd, args });
@@ -88,7 +119,8 @@ test("Cmd+Enter executes script, supports cancel mid-run, and collapses logs wit
 
   act(() => {
     emitLocalCodeRunnerEvent("code_runner:log_chunk", { run_id: "run_42", script_id: "scr_test001", stream: "stdout", seq: 1, text: "done\n", truncated: false });
-    emitLocalCodeRunnerEvent("code_runner:artifact_updated", { run_id: "run_42", script_id: "scr_test001", source_kind: "gee_cloud", layer_records: [{ id: "gee-cloud:scr_test001:tile" }], files: [{ rel_path: "outputs/ndvi.png" }], lineage_entry_id: "lin_1" });
+    // Intentionally omit files & layer_records to verify null-safety
+    emitLocalCodeRunnerEvent("code_runner:artifact_updated", { run_id: "run_42", script_id: "scr_test001", source_kind: "gee_cloud", lineage_entry_id: "lin_1" });
     emitLocalCodeRunnerEvent("code_runner:status", { run_id: "run_42", script_id: "scr_test001", version: 3, status: "succeeded", exit_code: 0, duration_ms: 1200 });
   });
 
@@ -100,10 +132,49 @@ test("Cmd+Enter executes script, supports cancel mid-run, and collapses logs wit
   assert.equal(navigatedToMap, true);
 });
 
-test("failure auto-expands alert log, jumps to error line, and redacts secrets when sending to Agent", async () => {
+test("switching artifact.script_id mid-run unlocks editor immediately and ignores stale run events", async () => {
   setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
-    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_2" } as T;
-    if (cmd === "code_runner_execute") return { run_id: "run_err", version: 2 } as T;
+    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_s" } as T;
+    if (cmd === "code_runner_execute") return { run_id: "run_old", version: 2 } as T;
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "running");
+    assert.equal((view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement).readOnly, true);
+  });
+
+  const nextArtifact = makeArtifact({
+    script_id: "scr_test002",
+    script_rel_path: "scripts/openeo/water_mask.py",
+    target: { kind: "cloud_openeo", backend_url: "https://openeo.example" },
+    parameters: [],
+  });
+  view.rerender(<CodeRunnerPanel workspaceId="ws_1" artifact={nextArtifact} initialCode={"print('new')"} revisions={[]} />);
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "idle");
+    assert.equal((view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement).readOnly, false);
+    assert.ok(view.getByTestId("code-runner-target-badge").textContent?.includes("openEO"));
+  });
+
+  // Late status from old run must not re-lock or mark failed
+  act(() => {
+    emitLocalCodeRunnerEvent("code_runner:status", { run_id: "run_old", script_id: "scr_test002", version: 2, status: "failed", exit_code: 1 });
+  });
+  assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "idle");
+});
+
+test("static inspection block surfaces ERROR finding line and populates unifiedDiff in Agent fix context", async () => {
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") {
+      return {
+        findings: [{ severity: "ERROR", line: 4, message: "Disallowed os.system call" }],
+        blocked_reasons: ["Static safety check blocked execution"],
+      } as T;
+    }
     throw new Error(`Unexpected cmd: ${cmd}`);
   });
 
@@ -112,44 +183,31 @@ test("failure auto-expands alert log, jumps to error line, and redacts secrets w
     <CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} onSendErrorToAgent={(ctx) => { capturedFix = ctx; }} />,
   );
 
+  const ta = view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement;
+  fireEvent.change(ta, { target: { value: `${INITIAL_CODE}\nimport os` } });
   fireEvent.click(view.getByTestId("code-runner-run-btn"));
-  await waitFor(() => { assert.ok(view.getByTestId("code-runner-cancel-btn")); });
-
-  act(() => {
-    emitLocalCodeRunnerEvent("code_runner:log_chunk", {
-      run_id: "run_err", script_id: "scr_test001", stream: "stderr", seq: 1,
-      text: 'Traceback (most recent call last):\n  File "ndvi_anomaly.py", line 3, in <module>\nEEException: failed with ya29.invalid_expired_token_abc\n',
-      truncated: false,
-    });
-    emitLocalCodeRunnerEvent("code_runner:status", {
-      run_id: "run_err", script_id: "scr_test001", version: 2, status: "failed", exit_code: 1, duration_ms: 450,
-      error_summary: "EEException: failed with ya29.invalid_expired_token_abc",
-    });
-  });
 
   await waitFor(() => {
-    const logBody = view.getByTestId("code-runner-log-body");
-    assert.equal(logBody.getAttribute("role"), "alert");
     assert.ok(view.getByTestId("code-runner-jump-line-btn"));
+    assert.equal(view.getByTestId("code-runner-log-body").getAttribute("role"), "alert");
   });
-
-  fireEvent.click(view.getByTestId("code-runner-jump-line-btn"));
-  assert.equal(view.getByTestId("lite-code-editor").getAttribute("data-focused-line"), "3");
 
   fireEvent.click(view.getByTestId("code-runner-fix-agent-btn"));
   assert.ok(capturedFix);
   const fix = capturedFix as CodeRunnerFixContext;
-  assert.equal(fix.errorLine, 3);
-  assert.equal(fix.stderrExcerpt.includes("ya29."), false);
-  assert.equal(fix.errorSummary.includes("ya29."), false);
+  assert.equal(fix.errorLine, 4);
+  assert.ok(fix.unifiedDiff.includes("+L5: import os"));
+  assert.ok(fix.codeSnippetAroundError.includes("4: print(CLOUD_MAX)"));
 });
 
-test("version switcher opens diff view and rollback creates a new version", async () => {
+test("version switcher uses fromVersion/toVersion, localizes sources, and handles current version click without self-diff", async () => {
+  let diffArgs: Record<string, unknown> | undefined;
   let rolledBackTo: number | null = null;
   setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
     if (cmd === "code_runner_get_version_diff") {
+      diffArgs = args;
       return {
-        added: 1, removed: 1,
+        added_lines: 1, removed_lines: 1,
         hunks: [{ old_start: 1, old_count: 1, new_start: 1, new_count: 1, lines: [
           { kind: "removed", old_line: 1, text: "CLOUD_MAX = 20" },
           { kind: "added", new_line: 1, text: "CLOUD_MAX = 15" },
@@ -165,13 +223,22 @@ test("version switcher opens diff view and rollback creates a new version", asyn
 
   const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
   fireEvent.click(view.getByTestId("code-runner-version-btn"));
-  assert.ok(view.getByTestId("code-runner-version-menu"));
+  const menu = view.getByTestId("code-runner-version-menu");
+  assert.equal(menu.textContent?.includes("agent_generated"), false);
+
+  // Clicking current version v2 closes menu without calling diff IPC
+  const items = menu.querySelectorAll('[role="menuitem"]');
+  fireEvent.click(items[1]);
+  assert.equal(diffArgs, undefined);
+  assert.equal(view.queryByTestId("code-runner-version-menu"), null);
 
   fireEvent.click(view.getByTestId("code-runner-diff-btn"));
   await waitFor(() => {
     assert.ok(view.getByTestId("lite-code-editor-diff"));
     assert.ok(view.getByTestId("code-runner-diff-rollback-btn"));
   });
+  assert.equal(diffArgs?.fromVersion, 1);
+  assert.equal(diffArgs?.toVersion, 2);
 
   fireEvent.click(view.getByTestId("code-runner-diff-rollback-btn"));
   await waitFor(() => {

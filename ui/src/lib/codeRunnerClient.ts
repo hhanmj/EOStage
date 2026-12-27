@@ -60,8 +60,8 @@ export const codeRunnerExecute = (
 export const codeRunnerCancel = (runId: string) =>
   invokeCodeRunner<CodeRunnerCancelResponse>("code_runner_cancel", { runId });
 
-export const codeRunnerGetVersionDiff = (workspaceId: string, scriptId: string, fromV: number, toV: number) =>
-  invokeCodeRunner<CodeRunnerVersionDiffResponse>("code_runner_get_version_diff", { workspaceId, scriptId, fromV, toV });
+export const codeRunnerGetVersionDiff = (workspaceId: string, scriptId: string, fromVersion: number, toVersion: number) =>
+  invokeCodeRunner<CodeRunnerVersionDiffResponse>("code_runner_get_version_diff", { workspaceId, scriptId, fromVersion, toVersion });
 
 export const codeRunnerRollback = (workspaceId: string, scriptId: string, targetVersion: number) =>
   invokeCodeRunner<CodeRunnerRollbackResponse>("code_runner_rollback", { workspaceId, scriptId, targetVersion });

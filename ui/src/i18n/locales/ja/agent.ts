@@ -1063,6 +1063,11 @@ export const agent: Messages["agent"] = {
   codeRunner: {
     targetLocalPython: "Local Python",
     targetCloudGee: "GEE Cloud",
+    targetCloudOpeneo: "openEO Cloud",
+    sourceAgentGenerated: "Agent 生成",
+    sourceUserEdited: "手動編集",
+    sourceAgentFix: "Agent 修正",
+    sourceRollback: "ロールバック",
     unsavedIndicator: "未実行の変更あり",
     versionSelectorAria: "バージョン切替・比較",
     diffBtn: "Diff",

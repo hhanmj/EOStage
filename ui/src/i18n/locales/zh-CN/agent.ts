@@ -1061,6 +1061,11 @@ export const agent = {
   codeRunner: {
     targetLocalPython: "Local Python",
     targetCloudGee: "GEE Cloud",
+    targetCloudOpeneo: "openEO Cloud",
+    sourceAgentGenerated: "Agent 生成",
+    sourceUserEdited: "手动微调",
+    sourceAgentFix: "Agent 修复",
+    sourceRollback: "版本回滚",
     unsavedIndicator: "有未运行的修改",
     versionSelectorAria: "切换或对比脚本版本",
     diffBtn: "Diff",

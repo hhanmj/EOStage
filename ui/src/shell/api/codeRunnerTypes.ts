@@ -65,7 +65,9 @@ export interface CodeRunnerInspectResponse {
 
 export interface CodeRunnerExecuteResponse { run_id: string; version: number; }
 export interface CodeRunnerCancelResponse { cancelled: boolean; }
-export interface CodeRunnerVersionDiffResponse { hunks: LineDiffHunk[]; added: number; removed: number; }
+export interface CodeRunnerVersionDiffResponse {
+  hunks: LineDiffHunk[]; added_lines: number; removed_lines: number; truncated?: boolean;
+}
 export interface CodeRunnerRollbackResponse { new_version: number; code: string; }
 
 export interface CodeRunnerLogChunkEvent {
@@ -79,14 +81,15 @@ export interface CodeRunnerStatusEvent {
 
 export interface CodeRunnerArtifactUpdatedEvent {
   run_id: string; script_id: string; source_kind: "geo_compute" | "gee_cloud";
-  layer_records: Array<Record<string, unknown>>;
-  files: Array<{ rel_path: string; kind?: string; title?: string }>;
+  layer_records?: Array<Record<string, unknown>>;
+  files?: Array<{ rel_path: string; kind?: string; title?: string }>;
   lineage_entry_id: string;
 }
 
 export interface CodeRunnerFixContext {
   scriptId: string; scriptRelPath: string; version: number; targetSummary: string;
-  errorLine: number | null; errorSummary: string; stderrExcerpt: string; codeSnippetAroundError: string;
+  errorLine: number | null; errorSummary: string; stderrExcerpt: string;
+  codeSnippetAroundError: string; unifiedDiff: string;
 }
 
 function sanitizeSegment(raw: string): string {
@@ -103,13 +106,117 @@ export function buildCodeRunnerLayerId(
   return `${prefix}:${sanitizeSegment(scriptId)}:${sanitizeSegment(layerKey)}`;
 }
 
-/** Redacts credentials and local home paths before handing diagnostics back to the Agent. */
+/** Redacts credentials (including dotted `ya29.c.*` and dict-formatted env tokens) and local home paths. */
 export function redactCodeRunnerDiagnosticText(raw: string): string {
   return raw
-    .replace(/EOSTAGE_GEE_ACCESS_TOKEN\s*=\s*\S+/gi, "EOSTAGE_GEE_ACCESS_TOKEN=[REDACTED]")
-    .replace(/\bya29\.[A-Za-z0-9\-_]+/g, "[REDACTED_TOKEN]")
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+    .replace(/(['"]?EOSTAGE_GEE_ACCESS_TOKEN['"]?[ \t]*[:=][ \t]*)(['"]?)[^\s'",}\]]+\2/gi, "$1[REDACTED]")
+    .replace(/\bya29\.[A-Za-z0-9\-._~+/]+=*/g, "[REDACTED_TOKEN]")
+    .replace(/\bBearer[ \t]+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
     .replace(/\bAIza[0-9A-Za-z\-_]{20,}/g, "[REDACTED_API_KEY]")
     .replace(/\/Users\/[^/\s"'`]+/g, "/Users/[USER]")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "C:\\Users\\[USER]");
+    .replace(/\/home\/[^/\s"'`]+/g, "/home/[USER]")
+    .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`]+/gi, "C:/Users/[USER]");
+}
+
+/** Formats a parameter value as a safe Python literal (preserving arrays for bbox/date_range). */
+export function formatInlineParamLiteral(param: ScriptParameterBinding, nextVal: unknown): string | null {
+  if (param.value_type === "boolean") return nextVal ? "True" : "False";
+  if (param.value_type === "number" || param.value_type === "integer") {
+    if (typeof nextVal !== "number" || !Number.isFinite(nextVal)) return null;
+    return param.value_type === "integer" ? String(Math.trunc(nextVal)) : String(nextVal);
+  }
+  if (param.value_type === "bbox" || param.value_type === "date_range") {
+    if (Array.isArray(nextVal) || (nextVal !== null && typeof nextVal === "object")) {
+      return JSON.stringify(nextVal);
+    }
+    if (typeof nextVal === "string") {
+      try {
+        const parsed = JSON.parse(nextVal);
+        if (Array.isArray(parsed)) return JSON.stringify(parsed);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  return JSON.stringify(String(nextVal ?? ""));
+}
+
+/**
+ * Updates `# @param KEY = ...` and `KEY = ...` lines strictly on a single horizontal line
+ * using callback replacement (immune to cross-line `\s*` swallowing and `$&`/`$$`/`$1` corruption).
+ */
+export function syncInlineParamInCode(
+  code: string,
+  param: ScriptParameterBinding,
+  nextVal: unknown,
+): string {
+  if (param.bind_mode !== "inline_const") return code;
+  const lit = formatInlineParamLiteral(param, nextVal);
+  if (lit === null) return code;
+  const escaped = param.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const commentRe = new RegExp(`^([ \\t]*#[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*)([^\\r\\n]*)$`, "m");
+  const assignRe = new RegExp(`^([ \\t]*${escaped}[ \\t]*=[ \\t]*)([^\\r\\n]*)$`, "m");
+  return code
+    .replace(commentRe, (_, prefix: string) => `${prefix}${lit}`)
+    .replace(assignRe, (_, prefix: string) => `${prefix}${lit}`);
+}
+
+/** Reads inline parameter literals from edited code so manual code edits are not overwritten on run. */
+export function reconcileInlineParamsFromCode(
+  code: string,
+  parameters: ScriptParameterBinding[],
+): ScriptParameterBinding[] {
+  return parameters.map((param) => {
+    if (param.bind_mode !== "inline_const") return param;
+    const escaped = param.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const assignMatch = code.match(new RegExp(`^[ \\t]*${escaped}[ \\t]*=[ \\t]*([^\\r\\n#]+)`, "m"));
+    const commentMatch = code.match(new RegExp(`^[ \\t]*#[ \\t]*@param[ \\t]+${escaped}[ \\t]*=[ \\t]*([^\\r\\n]+)`, "m"));
+    const raw = (assignMatch?.[1] ?? commentMatch?.[1] ?? "").trim();
+    if (!raw) return param;
+    if (param.value_type === "boolean") {
+      if (raw === "True" || raw === "true") return { ...param, value: true };
+      if (raw === "False" || raw === "false") return { ...param, value: false };
+      return param;
+    }
+    if (param.value_type === "integer" && /^-?\d+$/.test(raw)) {
+      return { ...param, value: Number.parseInt(raw, 10) };
+    }
+    if (param.value_type === "number" && /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) {
+      const n = Number(raw);
+      return Number.isFinite(n) ? { ...param, value: n } : param;
+    }
+    if (param.value_type === "bbox" || param.value_type === "date_range") {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return { ...param, value: parsed };
+      } catch { /* keep existing */ }
+      return param;
+    }
+    if (param.value_type === "string") {
+      try {
+        if (raw.startsWith('"') && raw.endsWith('"')) return { ...param, value: JSON.parse(raw) };
+        if (raw.startsWith("'") && raw.endsWith("'")) return { ...param, value: raw.slice(1, -1) };
+      } catch { /* keep existing */ }
+    }
+    return param;
+  });
+}
+
+/** Builds a compact line-level unified diff summary truncated to `maxBytes` (default 4 KiB). */
+export function buildCompactUnifiedDiff(baseCode: string, currentCode: string, maxBytes = 4096): string {
+  if (baseCode === currentCode) return "";
+  const oldLines = baseCode.split("\n");
+  const newLines = currentCode.split("\n");
+  const maxLen = Math.max(oldLines.length, newLines.length);
+  const out: string[] = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = oldLines[i];
+    const b = newLines[i];
+    if (a === b) continue;
+    if (a !== undefined) out.push(`-L${i + 1}: ${a}`);
+    if (b !== undefined) out.push(`+L${i + 1}: ${b}`);
+  }
+  const joined = out.join("\n");
+  return joined.length > maxBytes ? `${joined.slice(0, maxBytes - 16)}\n...[truncated]` : joined;
 }

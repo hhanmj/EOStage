@@ -1070,6 +1070,11 @@ export const agent: Messages["agent"] = {
   codeRunner: {
     targetLocalPython: "Local Python",
     targetCloudGee: "GEE Cloud",
+    targetCloudOpeneo: "openEO Cloud",
+    sourceAgentGenerated: "Agent generated",
+    sourceUserEdited: "Edited",
+    sourceAgentFix: "Agent fix",
+    sourceRollback: "Rollback",
     unsavedIndicator: "Unrun changes",
     versionSelectorAria: "Switch or compare script versions",
     diffBtn: "Diff",

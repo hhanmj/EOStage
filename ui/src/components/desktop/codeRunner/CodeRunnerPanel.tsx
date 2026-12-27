@@ -12,7 +12,8 @@ import {
   subscribeCodeRunnerLogChunk, subscribeCodeRunnerStatus,
 } from "../../../lib/codeRunnerClient.ts";
 import {
-  redactCodeRunnerDiagnosticText,
+  buildCompactUnifiedDiff, reconcileInlineParamsFromCode,
+  redactCodeRunnerDiagnosticText, syncInlineParamInCode,
   type CodeRunnerArtifactUpdatedEvent, type CodeRunnerFixContext,
   type CodeRunnerReviewFinding, type ExecutableScriptArtifact, type LineDiffHunk,
   type ScriptParameterBinding, type ScriptRevisionSnapshot,
@@ -40,23 +41,24 @@ function resolveLanguage(artifact: ExecutableScriptArtifact): CodeLanguage {
   return artifact.script_rel_path.endsWith(".js") ? "javascript" : "python";
 }
 
-function syncInlineParam(code: string, param: ScriptParameterBinding, nextVal: unknown): string {
-  if (param.bind_mode !== "inline_const") return code;
-  const escaped = param.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const lit = param.value_type === "boolean"
-    ? (nextVal ? "True" : "False")
-    : (param.value_type === "number" || param.value_type === "integer")
-      ? String(nextVal ?? param.default_value ?? 0)
-      : JSON.stringify(String(nextVal ?? ""));
-  return code
-    .replace(new RegExp(`^(\\s*#\\s*@param\\s+${escaped}\\s*=\\s*)(.*)$`, "m"), `$1${lit}`)
-    .replace(new RegExp(`^(${escaped}\\s*=\\s*)(.+)$`, "m"), `$1${lit}`);
-}
-
 function targetSummaryOf(artifact: ExecutableScriptArtifact): string {
   if (artifact.target.kind === "local_python_geo_compute") return `local_python:${artifact.target.env_name}`;
   if (artifact.target.kind === "cloud_gee") return `cloud_gee:${artifact.target.language}`;
   return "cloud_openeo";
+}
+
+function targetLabelOf(artifact: ExecutableScriptArtifact): string {
+  if (artifact.target.kind === "cloud_gee") return t("agent.codeRunner.targetCloudGee");
+  if (artifact.target.kind === "cloud_openeo") return t("agent.codeRunner.targetCloudOpeneo");
+  return t("agent.codeRunner.targetLocalPython");
+}
+
+function formatRevisionSource(source: ScriptRevisionSnapshot["source"]): string {
+  if (source === "agent_generated") return t("agent.codeRunner.sourceAgentGenerated");
+  if (source === "user_edited") return t("agent.codeRunner.sourceUserEdited");
+  if (source === "agent_fix") return t("agent.codeRunner.sourceAgentFix");
+  if (source === "rollback") return t("agent.codeRunner.sourceRollback");
+  return source;
 }
 
 function snippetAroundLine(code: string, line: number | null): string {
@@ -70,6 +72,13 @@ function formatElapsed(ms: number): string {
   return ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatParamInputValue(param: ScriptParameterBinding): string {
+  if (param.value_type === "bbox" || param.value_type === "date_range") {
+    return Array.isArray(param.value) ? JSON.stringify(param.value) : String(param.value ?? "");
+  }
+  return String(param.value ?? "");
+}
+
 export function CodeRunnerPanel({
   workspaceId, artifact, initialCode, revisions = [], isExpanded = false,
   onToggleExpand, onSendErrorToAgent, onNavigateToMap, onArtifactUpdated, onVersionChanged,
@@ -77,10 +86,16 @@ export function CodeRunnerPanel({
   const editorRef = useRef<LiteCodeEditorHandle | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const runStartedAtRef = useRef<number | null>(null);
+  const runAttemptSeqRef = useRef<number>(0);
+  const pendingRunStartRef = useRef<boolean>(false);
+  const finishedRunIdsRef = useRef<Set<string>>(new Set());
+  const previousRunIdsRef = useRef<Set<string>>(new Set());
+  const prevScriptIdRef = useRef<string>(artifact.script_id);
 
   const [code, setCode] = useState(initialCode);
   const [savedCode, setSavedCode] = useState(initialCode);
   const [parameters, setParameters] = useState<ScriptParameterBinding[]>(artifact.parameters);
+  const [paramDrafts, setParamDrafts] = useState<Record<string, string>>({});
   const [currentVersion, setCurrentVersion] = useState<number>(artifact.current_version);
   const [runPhase, setRunPhase] = useState<RunPhase>("idle");
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -103,9 +118,36 @@ export function CodeRunnerPanel({
   const [lastArtifactEvent, setLastArtifactEvent] = useState<CodeRunnerArtifactUpdatedEvent | null>(null);
 
   useEffect(() => {
+    if (prevScriptIdRef.current !== artifact.script_id) {
+      prevScriptIdRef.current = artifact.script_id;
+      runAttemptSeqRef.current += 1;
+      pendingRunStartRef.current = false;
+      activeRunIdRef.current = null;
+      runStartedAtRef.current = null;
+      finishedRunIdsRef.current.clear();
+      previousRunIdsRef.current.clear();
+      setRunPhase("idle");
+      setActiveRunId(null);
+      setElapsedMs(0);
+      setExitCode(null);
+      setErrorSummary(null);
+      setErrorLine(null);
+      setFindings([]);
+      setStdoutText("");
+      setStderrText("");
+      setLogsTruncated(false);
+      setLogsOpen(false);
+      setLastArtifactEvent(null);
+      setVersionMenuOpen(false);
+    }
+  }, [artifact.script_id]);
+
+  useEffect(() => {
     setCode(initialCode);
     setSavedCode(initialCode);
     setParameters(artifact.parameters);
+    setParamDrafts({});
+    setParamsOpen(artifact.parameters.length > 0);
     setCurrentVersion(artifact.current_version);
     setViewMode("edit");
     setDiffHunks(null);
@@ -114,8 +156,15 @@ export function CodeRunnerPanel({
 
   const isDirty = code !== savedCode;
   const isBusy = runPhase === "inspecting" || runPhase === "running";
-  const isGeeTarget = artifact.target.kind === "cloud_gee";
-  const detectedErrorLine = useMemo(() => errorLine ?? parsePythonTracebackLine(stderrText), [errorLine, stderrText]);
+  const isCloudTarget = artifact.target.kind === "cloud_gee" || artifact.target.kind === "cloud_openeo";
+  const detectedErrorLine = useMemo(
+    () =>
+      errorLine ??
+      parsePythonTracebackLine(stderrText, artifact.script_rel_path) ??
+      findings.find((f) => f.severity.toUpperCase() === "ERROR" && f.line > 0)?.line ??
+      null,
+    [errorLine, stderrText, artifact.script_rel_path, findings],
+  );
 
   const diagnosticLines = useMemo(() => {
     const map = new Map<number, "error" | "warn">();
@@ -145,23 +194,32 @@ export function CodeRunnerPanel({
   }, [versionMenuOpen]);
 
   useEffect(() => {
+    const acceptRunEvent = (runId: string, allowFinished = false): boolean => {
+      if (!runId || previousRunIdsRef.current.has(runId)) return false;
+      if (activeRunIdRef.current) return runId === activeRunIdRef.current;
+      if (allowFinished && finishedRunIdsRef.current.has(runId)) return true;
+      return pendingRunStartRef.current;
+    };
+
     const u1 = subscribeCodeRunnerLogChunk((ev) => {
-      if (activeRunIdRef.current && ev.run_id !== activeRunIdRef.current) return;
+      if (!acceptRunEvent(ev.run_id)) return;
       if (ev.stream === "stderr") setStderrText((p) => p + ev.text);
       else setStdoutText((p) => p + ev.text);
       if (ev.truncated) setLogsTruncated(true);
     }, { scriptId: artifact.script_id });
 
     const u2 = subscribeCodeRunnerStatus((ev) => {
-      if (activeRunIdRef.current && ev.run_id !== activeRunIdRef.current) return;
+      if (!acceptRunEvent(ev.run_id)) return;
       if (typeof ev.version === "number" && ev.version > 0) setCurrentVersion(ev.version);
       if (typeof ev.duration_ms === "number") setElapsedMs(ev.duration_ms);
       if (typeof ev.exit_code === "number") setExitCode(ev.exit_code);
       if (ev.error_line) setErrorLine(ev.error_line);
       if (ev.error_summary) setErrorSummary(ev.error_summary);
       if (ev.status === "succeeded") {
+        finishedRunIdsRef.current.add(ev.run_id);
         setRunPhase("succeeded"); activeRunIdRef.current = null; setActiveRunId(null); setLogsOpen(false);
       } else if (ev.status === "failed" || ev.status === "cancelled" || ev.status === "timed_out") {
+        finishedRunIdsRef.current.add(ev.run_id);
         setRunPhase(ev.status); activeRunIdRef.current = null; setActiveRunId(null); setLogsOpen(true);
       } else if (ev.status === "running") {
         setRunPhase("running"); setLogsOpen(true);
@@ -169,6 +227,7 @@ export function CodeRunnerPanel({
     }, { scriptId: artifact.script_id });
 
     const u3 = subscribeCodeRunnerArtifactUpdated((ev) => {
+      if (!acceptRunEvent(ev.run_id, true)) return;
       setLastArtifactEvent(ev);
       onArtifactUpdated?.(ev);
     }, { scriptId: artifact.script_id });
@@ -178,20 +237,41 @@ export function CodeRunnerPanel({
 
   const handleRun = useCallback(async () => {
     if (isBusy) return;
+    if (activeRunIdRef.current) previousRunIdsRef.current.add(activeRunIdRef.current);
+    for (const id of finishedRunIdsRef.current) previousRunIdsRef.current.add(id);
+    finishedRunIdsRef.current.clear();
+    activeRunIdRef.current = null;
+    setActiveRunId(null);
+
+    const attemptSeq = ++runAttemptSeqRef.current;
+    pendingRunStartRef.current = false;
+    const reconciledParams = reconcileInlineParamsFromCode(code, parameters);
+    setParameters(reconciledParams);
+    setParamDrafts({});
+
     setViewMode("edit"); setRunPhase("inspecting"); setErrorSummary(null); setErrorLine(null);
     setExitCode(null); setFindings([]); setStdoutText(""); setStderrText(""); setLogsTruncated(false); setLogsOpen(true);
     try {
       const inspect = await codeRunnerInspectScript(workspaceId, artifact.script_id, code);
+      if (runAttemptSeqRef.current !== attemptSeq) return;
       setFindings(inspect.findings ?? []);
       if (inspect.blocked_reasons?.length) {
         setRunPhase("failed"); setErrorSummary(inspect.blocked_reasons.join("; ")); setStderrText(inspect.blocked_reasons.join("\n"));
         return;
       }
       runStartedAtRef.current = Date.now(); setElapsedMs(0); setRunPhase("running");
-      const exec = await codeRunnerExecute(workspaceId, artifact.script_id, code, parameters, artifact.timeout_sec, inspect.approval_id ?? null);
-      activeRunIdRef.current = exec.run_id; setActiveRunId(exec.run_id); setCurrentVersion(exec.version); setSavedCode(code);
+      pendingRunStartRef.current = true;
+      const exec = await codeRunnerExecute(workspaceId, artifact.script_id, code, reconciledParams, artifact.timeout_sec, inspect.approval_id ?? null);
+      pendingRunStartRef.current = false;
+      if (runAttemptSeqRef.current !== attemptSeq) return;
+      setCurrentVersion(exec.version); setSavedCode(code);
       onVersionChanged?.(exec.version, code);
+      if (!finishedRunIdsRef.current.has(exec.run_id)) {
+        activeRunIdRef.current = exec.run_id; setActiveRunId(exec.run_id);
+      }
     } catch (err) {
+      pendingRunStartRef.current = false;
+      if (runAttemptSeqRef.current !== attemptSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       setRunPhase("failed"); setErrorSummary(msg); setStderrText((p) => (p ? `${p}\n${msg}` : msg)); setLogsOpen(true);
     }
@@ -206,7 +286,7 @@ export function CodeRunnerPanel({
     try {
       const res = await codeRunnerGetVersionDiff(workspaceId, artifact.script_id, fromVersion, currentVersion);
       setDiffCompareVersion(fromVersion); setDiffHunks(res.hunks ?? []);
-      setDiffStats({ added: res.added, removed: res.removed }); setViewMode("diff"); setVersionMenuOpen(false);
+      setDiffStats({ added: res.added_lines ?? 0, removed: res.removed_lines ?? 0 }); setViewMode("diff"); setVersionMenuOpen(false);
     } catch (err) {
       setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
     }
@@ -216,6 +296,7 @@ export function CodeRunnerPanel({
     try {
       const res = await codeRunnerRollback(workspaceId, artifact.script_id, targetVersion);
       setCode(res.code); setSavedCode(res.code); setCurrentVersion(res.new_version);
+      setParamDrafts({});
       setViewMode("edit"); setVersionMenuOpen(false); onVersionChanged?.(res.new_version, res.code);
     } catch (err) {
       setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
@@ -223,13 +304,45 @@ export function CodeRunnerPanel({
   }, [workspaceId, artifact.script_id, onVersionChanged]);
 
   const handleParamChange = (param: ScriptParameterBinding, rawVal: string | boolean) => {
-    const parsed = param.value_type === "number" && typeof rawVal === "string"
-      ? (Number.isFinite(Number(rawVal)) ? Number(rawVal) : rawVal)
-      : param.value_type === "integer" && typeof rawVal === "string"
-        ? (Number.isFinite(Number.parseInt(rawVal, 10)) ? Number.parseInt(rawVal, 10) : rawVal)
-        : rawVal;
-    setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-    setCode((prev) => syncInlineParam(prev, param, parsed));
+    if (param.value_type === "boolean") {
+      const nextBool = Boolean(rawVal);
+      setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: nextBool } : p)));
+      setCode((prev) => syncInlineParamInCode(prev, param, nextBool));
+      return;
+    }
+    const text = String(rawVal);
+    if (param.value_type === "integer" || param.value_type === "number") {
+      setParamDrafts((prev) => ({ ...prev, [param.key]: text }));
+      const trimmed = text.trim();
+      if (!trimmed || trimmed === "-" || trimmed === "+" || trimmed === "." || trimmed === "-.") return;
+      if (param.value_type === "integer") {
+        if (!/^[+-]?\d+$/.test(trimmed)) return;
+        const parsed = Number.parseInt(trimmed, 10);
+        if (!Number.isSafeInteger(parsed)) return;
+        setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
+        setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+        return;
+      }
+      if (trimmed.endsWith(".") || /[eE][+-]?$/.test(trimmed)) return;
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed)) return;
+      setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
+      setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+      return;
+    }
+    if (param.value_type === "bbox" || param.value_type === "date_range") {
+      setParamDrafts((prev) => ({ ...prev, [param.key]: text }));
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
+          setCode((prev) => syncInlineParamInCode(prev, param, parsed));
+        }
+      } catch { /* keep draft until valid JSON array */ }
+      return;
+    }
+    setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: text } : p)));
+    setCode((prev) => syncInlineParamInCode(prev, param, text));
   };
 
   const handleSendToAgent = () => {
@@ -243,6 +356,7 @@ export function CodeRunnerPanel({
       errorSummary: redactCodeRunnerDiagnosticText(errorSummary || t("agent.codeRunner.statusFailed")),
       stderrExcerpt: redactCodeRunnerDiagnosticText(stderrText.split("\n").slice(-60).join("\n")).slice(-4096),
       codeSnippetAroundError: redactCodeRunnerDiagnosticText(snippetAroundLine(code, detectedErrorLine)).slice(0, 2048),
+      unifiedDiff: redactCodeRunnerDiagnosticText(buildCompactUnifiedDiff(savedCode, code, 4096)),
     });
   };
 
@@ -255,7 +369,7 @@ export function CodeRunnerPanel({
     : t("agent.codeRunner.statusIdle");
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-sp-surface text-sp-text" data-testid="code-runner-panel" data-run-phase={runPhase} data-dirty={isDirty ? "true" : "false"}>
+    <section className="@container flex h-full min-h-0 flex-col bg-sp-surface text-sp-text" data-testid="code-runner-panel" data-run-phase={runPhase} data-dirty={isDirty ? "true" : "false"}>
       <div className="flex h-10 shrink-0 flex-nowrap items-center gap-1.5 border-b border-sp-line bg-sp-surface-muted px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <span title={artifact.script_rel_path} className="truncate font-mono text-xs font-medium text-sp-text" data-testid="code-runner-filename">
@@ -263,8 +377,8 @@ export function CodeRunnerPanel({
           </span>
           {isDirty && <span className="h-2 w-2 shrink-0 rounded-full bg-sp-warning-text" title={t("agent.codeRunner.unsavedIndicator")} data-testid="code-runner-dirty-dot" />}
           <span className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary" data-testid="code-runner-target-badge">
-            {isGeeTarget ? <Cloud className="h-3 w-3 shrink-0 text-sp-accent" /> : <Terminal className="h-3 w-3 shrink-0 text-sp-text-secondary" />}
-            <span className="hidden sm:inline">{isGeeTarget ? t("agent.codeRunner.targetCloudGee") : t("agent.codeRunner.targetLocalPython")}</span>
+            {isCloudTarget ? <Cloud className="h-3 w-3 shrink-0 text-sp-accent" /> : <Terminal className="h-3 w-3 shrink-0 text-sp-text-secondary" />}
+            <span className="hidden @[440px]:inline">{targetLabelOf(artifact)}</span>
           </span>
         </div>
 
@@ -279,9 +393,21 @@ export function CodeRunnerPanel({
             <div role="menu" data-testid="code-runner-version-menu" className="absolute top-8 right-0 z-30 w-56 rounded-sp-md border border-sp-line bg-sp-elevated p-1 shadow-sp-overlay">
               {revisions.length === 0 ? <div className="px-2 py-1.5 text-xs text-sp-text-muted">v{currentVersion}</div> : revisions.map((rev) => (
                 <div key={rev.version} className="flex items-center justify-between gap-1.5 rounded-sp-sm px-2 py-1.5 text-xs hover:bg-sp-hover">
-                  <button type="button" role="menuitem" onClick={() => void openDiffForVersion(rev.version)} className="min-w-0 flex-1 truncate text-left text-xs text-sp-text">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      if (rev.version === currentVersion) {
+                        setViewMode("edit");
+                        setVersionMenuOpen(false);
+                      } else {
+                        void openDiffForVersion(rev.version);
+                      }
+                    }}
+                    className="min-w-0 flex-1 truncate text-left text-xs text-sp-text"
+                  >
                     <span className="font-mono font-medium">v{rev.version}</span>
-                    <span className="ml-1.5 text-sp-text-muted">{rev.source}</span>
+                    <span className="ml-1.5 text-sp-text-muted">{formatRevisionSource(rev.source)}</span>
                   </button>
                   {rev.version !== currentVersion && (
                     <button type="button" onClick={() => void handleRollback(rev.version)} title={t("agent.codeRunner.rollbackBtn")} data-testid={`code-runner-rollback-v${rev.version}`} className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary hover:text-sp-text">
@@ -334,7 +460,21 @@ export function CodeRunnerPanel({
                   {param.value_type === "boolean" ? (
                     <input type="checkbox" checked={Boolean(param.value)} onChange={(e) => handleParamChange(param, e.target.checked)} className="h-3.5 w-3.5 rounded border-sp-line" />
                   ) : (
-                    <input type={param.value_type === "number" || param.value_type === "integer" ? "number" : "text"} value={String(param.value ?? "")} min={param.min ?? undefined} max={param.max ?? undefined} onChange={(e) => handleParamChange(param, e.target.value)} data-testid={`code-runner-param-${param.key}`} className="h-6 w-20 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text outline-none focus:border-sp-accent" />
+                    <input
+                      type={param.value_type === "number" || param.value_type === "integer" ? "number" : "text"}
+                      value={paramDrafts[param.key] !== undefined ? paramDrafts[param.key] : formatParamInputValue(param)}
+                      min={param.min ?? undefined}
+                      max={param.max ?? undefined}
+                      onChange={(e) => handleParamChange(param, e.target.value)}
+                      onBlur={() => setParamDrafts((prev) => {
+                        if (!(param.key in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[param.key];
+                        return next;
+                      })}
+                      data-testid={`code-runner-param-${param.key}`}
+                      className="h-6 w-20 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text outline-none focus:border-sp-accent"
+                    />
                   )}
                   {param.unit && <span className="text-xs text-sp-text-muted">{param.unit}</span>}
                 </label>
@@ -415,7 +555,10 @@ export function CodeRunnerPanel({
           <div className="flex min-w-0 items-center gap-1.5 text-sp-success-text">
             <MapPin className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate font-medium">
-              {t("agent.codeRunner.artifactSummary", { files: lastArtifactEvent.files.length, layers: lastArtifactEvent.layer_records.length })}
+              {t("agent.codeRunner.artifactSummary", {
+                files: (lastArtifactEvent.files ?? []).length,
+                layers: (lastArtifactEvent.layer_records ?? []).length,
+              })}
             </span>
           </div>
           {onNavigateToMap && (

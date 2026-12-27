@@ -169,10 +169,22 @@ export function tokenizeCodeLines(code: string, language: CodeLanguage): CodeTok
 
 const TRACEBACK_FILE_LINE_RE = /File\s+"([^"]+)",\s+line\s+(\d+)/g;
 
+function isNonUserPythonFrame(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+  if (lower.includes("_eostage_runner.py")) return true;
+  if (lower.includes("site-packages") || lower.includes("dist-packages")) return true;
+  if (lower.includes("/lib/python") || filePath.includes("\\Lib\\") || /\/python[^/]*\/lib\//i.test(norm)) return true;
+  if (norm.startsWith("<frozen ") || norm === "<string>" || norm === "<stdin>") return true;
+  return false;
+}
+
 /** Extracts the latest user-script 1-based line number from Python stderr tracebacks. */
-export function parsePythonTracebackLine(stderr: string): number | null {
+export function parsePythonTracebackLine(stderr: string, expectedScriptPath?: string): number | null {
   if (!stderr) return null;
-  let lastAny: number | null = null;
+  const expectedNorm = expectedScriptPath ? expectedScriptPath.replace(/\\/g, "/") : "";
+  const expectedBase = expectedNorm ? expectedNorm.split("/").pop() ?? "" : "";
+  let lastExpected: number | null = null;
   let lastUserScript: number | null = null;
   TRACEBACK_FILE_LINE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -180,10 +192,19 @@ export function parsePythonTracebackLine(stderr: string): number | null {
     const filePath = match[1] ?? "";
     const lineNum = Number.parseInt(match[2] ?? "", 10);
     if (!Number.isFinite(lineNum) || lineNum <= 0) continue;
-    lastAny = lineNum;
-    if (!filePath.includes("_eostage_runner.py") && !filePath.includes("site-packages") && !filePath.startsWith("<frozen ")) {
+    const norm = filePath.replace(/\\/g, "/");
+    if (norm.toLowerCase().includes("_eostage_runner.py")) continue;
+    if (
+      (expectedBase && (norm === expectedNorm || norm.endsWith(`/${expectedBase}`))) ||
+      norm === "user_script.py" || norm.endsWith("/user_script.py") ||
+      norm === "user_gee_script.py" || norm.endsWith("/user_gee_script.py")
+    ) {
+      lastExpected = lineNum;
+      continue;
+    }
+    if (!isNonUserPythonFrame(filePath)) {
       lastUserScript = lineNum;
     }
   }
-  return lastUserScript ?? lastAny;
+  return lastExpected ?? lastUserScript;
 }
