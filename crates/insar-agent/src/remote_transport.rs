@@ -10,7 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -239,6 +239,8 @@ fn check_local_path(path: &Path, label: &str) -> Result<String, TE> {
     let has_redundant_sep =
         raw.contains("//") || raw.strip_prefix(r"\\").unwrap_or(raw).contains(r"\\");
     if raw.is_empty()
+        || raw.starts_with(r"\\.\")
+        || raw.starts_with(r"\\?\")
         || raw.contains(['\0', '!', '"', '%'])
         || raw.chars().any(char::is_control)
         || contains_shell_metachar(raw)
@@ -257,6 +259,12 @@ fn is_null_device_path(path: &Path, raw: &str) -> bool {
     let norm = raw.replace('\\', "/").to_ascii_lowercase();
     if norm == "/dev/null" {
         return true;
+    }
+    if let Some(last) = norm.rsplit('/').next() {
+        let stem = last.split('.').next().unwrap_or(last);
+        if stem == "nul" {
+            return true;
+        }
     }
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
@@ -557,6 +565,7 @@ pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) ->
 
 #[cfg(unix)]
 fn generate_short_control_socket_dir() -> Option<PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let nonce = SOCKET_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -573,14 +582,15 @@ fn generate_short_control_socket_dir() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn ensure_safe_socket_dir(dir: &Path, created: &AtomicBool) -> Result<(), TE> {
+fn ensure_safe_socket_dir(dir: &Path, created: &Mutex<bool>) -> Result<(), TE> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if !created.load(Ordering::Acquire) {
+    let mut guard = created.lock().unwrap();
+    if !*guard {
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
         // Fail closed if path already exists (prevents /tmp pre-creation / symlink races).
         builder.create(dir).map_err(|e| TE::Io(e.to_string()))?;
-        created.store(true, Ordering::Release);
+        *guard = true;
     }
     let meta = fs::symlink_metadata(dir).map_err(|e| TE::Io(e.to_string()))?;
     if !meta.is_dir()
@@ -650,7 +660,7 @@ pub struct OpenSshTransport {
     #[cfg(unix)]
     control_socket_dir: Option<PathBuf>,
     #[cfg(unix)]
-    socket_dir_created: Arc<AtomicBool>,
+    socket_dir_created: Arc<Mutex<bool>>,
 }
 
 impl OpenSshTransport {
@@ -669,7 +679,7 @@ impl OpenSshTransport {
             #[cfg(unix)]
             control_socket_dir,
             #[cfg(unix)]
-            socket_dir_created: Arc::new(AtomicBool::new(false)),
+            socket_dir_created: Arc::new(Mutex::new(false)),
         })
     }
 
@@ -1066,10 +1076,12 @@ impl RemoteTransportExecutor for OpenSshTransport {
                     .stderr(Stdio::null())
                     .status();
             }
-            if self.socket_dir_created.load(Ordering::Acquire) {
+            let mut guard = self.socket_dir_created.lock().unwrap();
+            if *guard {
                 if let Some(dir) = &self.control_socket_dir {
                     let _ = fs::remove_dir(dir);
                 }
+                *guard = false;
             }
         }
         Ok(())
@@ -1331,7 +1343,14 @@ mod tests {
             );
         }
         #[cfg(windows)]
-        for bad_kh in [r"C:\NUL", r"C:/nul", r"C:\dir\nul.txt", r"C:\a%h\kh"] {
+        for bad_kh in [
+            r"C:\NUL",
+            r"C:/nul",
+            r"C:\dir\nul.txt",
+            r"C:\a%h\kh",
+            r"\\.\NUL",
+            r"\\?\C:\known_hosts",
+        ] {
             let mut kh = profile();
             kh.known_hosts_file = Some(PathBuf::from(bad_kh));
             assert!(
@@ -1339,6 +1358,14 @@ mod tests {
                 "expected rejection for {bad_kh}"
             );
         }
+        // Cross-platform check for Windows device/verbatim prefixes and NUL stem detection.
+        for bad_win in [r"\\.\NUL", r"\\?\C:\known_hosts"] {
+            assert!(matches!(
+                check_local_path(Path::new(bad_win), "known_hosts_file"),
+                Err(TE::SecurityRejected(_))
+            ));
+        }
+        assert!(is_null_device_path(Path::new(r"\\.\NUL"), r"\\.\NUL"));
 
         for bad in [
             "bastion.example.edu;id",
@@ -1431,11 +1458,12 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(out.len(), 192 * 1024);
 
-        // P0-2: ensure_safe_socket_dir fails closed on pre-existing directory.
+        // P0-2 & R2-P2-1: ensure_safe_socket_dir fails closed on pre-existing directory
+        // and serializes creation via Mutex<bool>.
         let pre = PathBuf::from(format!("/tmp/eo-preexist-{}", std::process::id()));
         let _ = fs::remove_dir_all(&pre);
         fs::create_dir(&pre).unwrap();
-        let created = AtomicBool::new(false);
+        let created = Mutex::new(false);
         assert!(ensure_safe_socket_dir(&pre, &created).is_err());
         let _ = fs::remove_dir_all(&pre);
     }

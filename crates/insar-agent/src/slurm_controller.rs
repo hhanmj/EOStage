@@ -187,6 +187,20 @@ fn state_precedence(state: ComputeJobState) -> u8 {
     }
 }
 
+/// Normalizes `squeue` rows whose reason is `DependencyNeverSatisfied` (a permanent
+/// dependency failure that SLURM keeps in PENDING state) to `ComputeJobState::Failed`.
+fn normalize_squeue_rows(rows: &mut [SlurmJobStatusRecord]) {
+    for row in rows {
+        if row
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("DependencyNeverSatisfied"))
+        {
+            row.state = ComputeJobState::Failed;
+        }
+    }
+}
+
 /// Folds multiple `squeue`/`sacct` rows (job-array tasks and dependent stages)
 /// with deterministic precedence: any active task wins over terminal states;
 /// any failure/timeout/cancel wins over `Succeeded`; `Succeeded` only if ALL succeed.
@@ -391,6 +405,12 @@ impl SlurmJobController {
         token: &str,
         cancel: &Arc<AtomicBool>,
     ) -> Result<SlurmReconcileResult, SCE> {
+        if self.get_record(token).is_none() {
+            return Err(SCE::JobNotFound(token.to_owned()));
+        }
+        let token_lock = self.token_mutex(token);
+        let _token_guard = token_lock.lock().unwrap();
+
         let rec = self
             .get_record(token)
             .ok_or_else(|| SCE::JobNotFound(token.to_owned()))?;
@@ -472,7 +492,8 @@ impl SlurmJobController {
                 }
                 .into());
             }
-            let sq_rows = parse_squeue_output(&sq.stdout);
+            let mut sq_rows = parse_squeue_output(&sq.stdout);
+            normalize_squeue_rows(&mut sq_rows);
             if !sq_rows.is_empty() {
                 saw_squeue = true;
                 all_rows.extend(sq_rows);
@@ -564,6 +585,9 @@ impl SlurmJobController {
     }
 
     pub fn cancel(&self, token: &str, cancel: &Arc<AtomicBool>) -> Result<SlurmCancelReceipt, SCE> {
+        if self.get_record(token).is_none() {
+            return Err(SCE::JobNotFound(token.to_owned()));
+        }
         let token_lock = self.token_mutex(token);
         let _token_guard = token_lock.lock().unwrap();
 
@@ -759,9 +783,12 @@ impl SlurmJobController {
             }
             .into());
         }
-        let sq_rows = parse_squeue_output(&out.stdout);
-        if let Some(f) = aggregate_slurm_records(&sq_rows) {
-            validate_slurm_job_id(&f.slurm_job_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+        let mut sq_rows = parse_squeue_output(&out.stdout);
+        normalize_squeue_rows(&mut sq_rows);
+        if let Some(mut f) = aggregate_slurm_records(&sq_rows) {
+            let base_id = f.slurm_job_id.split('_').next().unwrap_or(&f.slurm_job_id);
+            validate_slurm_job_id(base_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+            f.slurm_job_id = base_id.to_owned();
             return Ok(Some(f));
         }
 
@@ -791,8 +818,10 @@ impl SlurmJobController {
             .into());
         }
         let sa_rows = parse_sacct_output(&out.stdout);
-        if let Some(f) = aggregate_slurm_records(&sa_rows) {
-            validate_slurm_job_id(&f.slurm_job_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+        if let Some(mut f) = aggregate_slurm_records(&sa_rows) {
+            let base_id = f.slurm_job_id.split('_').next().unwrap_or(&f.slurm_job_id);
+            validate_slurm_job_id(base_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+            f.slurm_job_id = base_id.to_owned();
             return Ok(Some(f));
         }
         Ok(None)
@@ -814,6 +843,9 @@ impl SlurmJobController {
             .get(token)
             .cloned()
             .ok_or_else(|| SCE::JobNotFound(token.to_owned()))?;
+        if rec.state.is_terminal() && !state.is_terminal() {
+            return Ok(());
+        }
         let now = now_epoch_ms();
         rec.slurm_job_id = id.clone();
         rec.state = state;
@@ -1099,5 +1131,72 @@ mod tests {
             3
         );
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn r2_p1_2_array_id_normalization_terminal_non_regression_and_dep_never_satisfied() {
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Pending array recovery `820001_[2-16%4]` normalizes to base master ID `820001`.
+        let (dir1, ledger1) = temp_ledger("r2_array_norm");
+        let mock1 = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock1.push_exec_result(Err(TransportError::Disconnected("drop".to_owned())));
+        mock1.push_exec_stdout("820001_[2-16%4]|PENDING|0:00|Priority\n");
+        let ctrl1 = SlurmJobController::new(mock1, ledger1, "insar_user").unwrap();
+        let out = ctrl1.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        assert_eq!(out.slurm_job_id, "820001");
+        assert!(out.reused_existing_job);
+        assert_eq!(
+            ctrl1
+                .get_record(&out.client_submission_token)
+                .unwrap()
+                .slurm_job_id
+                .as_deref(),
+            Some("820001")
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Terminal `Cancelled` state must not regress to non-terminal `Running`.
+        let (dir2, ledger2) = temp_ledger("r2_terminal_lock");
+        let mock2 = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock2.push_exec_stdout("840001\n");
+        mock2.push_exec_stdout(""); // scancel
+        let ctrl2 = SlurmJobController::new(mock2, ledger2, "insar_user").unwrap();
+        let sub2 = ctrl2.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        ctrl2
+            .cancel(&sub2.client_submission_token, &cancel)
+            .unwrap();
+        ctrl2
+            .set_state(
+                &sub2.client_submission_token,
+                Some("840001".to_owned()),
+                ComputeJobState::Running,
+                None,
+                Some("stale_poll".to_owned()),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            ctrl2
+                .get_record(&sub2.client_submission_token)
+                .unwrap()
+                .state,
+            ComputeJobState::Cancelled
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. `DependencyNeverSatisfied` reason in squeue normalizes to `ComputeJobState::Failed`.
+        let (dir3, ledger3) = temp_ledger("r2_dep_never");
+        let mock3 = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock3.push_exec_stdout("850001\n");
+        mock3.push_exec_stdout("850001|PENDING|0:00|DependencyNeverSatisfied\n");
+        let ctrl3 = SlurmJobController::new(mock3, ledger3, "insar_user").unwrap();
+        let sub3 = ctrl3.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        let rec3 = ctrl3
+            .poll_and_reconcile(&sub3.client_submission_token, &cancel)
+            .unwrap();
+        assert_eq!(rec3.state, ComputeJobState::Failed);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }
