@@ -408,7 +408,7 @@ import {
   setPreferredActiveResourceId,
 } from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
-import { planXyzTileAsyncSubmission } from "@/lib/xyzTileSubmitPlanner";
+import { humanXyzSourceLabel, planXyzTileAsyncSubmission } from "@/lib/xyzTileSubmitPlanner";
 import {
   seedXyzTileProgress,
   subscribeXyzTilePhaseTransition,
@@ -6473,7 +6473,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ...(multiSnaps ? { frozen_xyz_snapshots: multiSnaps } : {}),
                   dataset_label: confirmLabel,
                   resource_id: "auxiliary.xyz-tiles.v1",
-                  tile_source_label: toolOpts.xyzTileSource,
+                  tile_source_label: humanXyzSourceLabel(toolOpts.xyzTileSource),
                   zoom_label: zoomLabel,
                   export_format: toolOpts.xyzTileExportFormat.toUpperCase(),
                   clip_to_aoi: toolOpts.xyzTileClipToAoi,
