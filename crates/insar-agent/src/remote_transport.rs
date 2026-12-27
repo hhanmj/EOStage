@@ -24,8 +24,17 @@ use crate::compute_target::{
 const MAX_STDIO_BYTES: u64 = 256 * 1024;
 static ARTIFACT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
-pub const ALLOWED_PYTHON_PROBE_PACKAGES: &[&str] =
-    &["whirlwind", "tophu", "spurt", "snaphu", "isce", "dolphin"];
+pub const ALLOWED_PYTHON_PROBE_PACKAGES: &[&str] = &[
+    "whirlwind",
+    "tophu",
+    "spurt",
+    "snaphu",
+    "isce",
+    "dolphin",
+    "isce3",
+    "nisar",
+    "compass",
+];
 pub const PYTHON_PKG_VERSION_PROBE_SCRIPT: &str = "import importlib,sys;p=sys.argv[1];mod=importlib.import_module(p);print(getattr(mod,'__version__',getattr(mod,'release_version','installed')))";
 
 #[cfg(unix)]
@@ -451,6 +460,16 @@ pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) ->
                 if argv.len() != 2 || argv[1] != "--version" {
                     return Err(TE::CommandNotAllowed(
                         "dolphin probe restricted to --version".to_owned(),
+                    ));
+                }
+            }
+            b if b == "multi_look"
+                || (b.ends_with("/multi_look")
+                    && validate_abs_posix_path(b, "multi_look").is_ok()) =>
+            {
+                if argv.len() != 1 {
+                    return Err(TE::CommandNotAllowed(
+                        "multi_look license probe restricted to zero arguments".to_owned(),
                     ));
                 }
             }
