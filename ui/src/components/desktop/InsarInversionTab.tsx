@@ -306,6 +306,8 @@ function manifestSourceLabelKey(kind: IfgSourceKind) {
       return "panels.hyp3.manifestSourceLicsar" as const;
     case "aria_gunw":
       return "panels.hyp3.manifestSourceAriaGunw" as const;
+    case "nisar_gunw":
+      return "panels.hyp3.manifestSourceNisarGunw" as const;
     case "opera":
       return "panels.hyp3.manifestSourceOpera" as const;
     case "egms":
@@ -372,6 +374,9 @@ export function InsarInversionTab({
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
 
   const [tropoMethod, setTropoMethod] = useState<Hyp3MintpyTropoMethod>("no");
+  const [nisarApplyIono, setNisarApplyIono] = useState<boolean>(true);
+  const [nisarFrequency, setNisarFrequency] = useState<"A" | "B">("A");
+  const [nisarPolarization, setNisarPolarization] = useState<string>("AUTO");
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
@@ -1335,6 +1340,16 @@ export function InsarInversionTab({
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
           auto_clip_align: true,
+          ...(activeStack?.source_kind === "nisar_gunw"
+            ? {
+                nisar_apply_ionosphere_correction: nisarApplyIono,
+                nisar_frequency: nisarFrequency,
+                nisar_polarization:
+                  nisarPolarization && nisarPolarization !== "AUTO"
+                    ? nisarPolarization
+                    : null,
+              }
+            : {}),
         },
       });
       if (!mountedRef.current) return;
@@ -2456,6 +2471,14 @@ export function InsarInversionTab({
                             <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary">
                               {t(manifestSourceLabelKey(stack.source_kind))}
                             </span>
+                            {stack.source_kind === "nisar_gunw" && (
+                              <span
+                                data-testid="insar-nisar-iono-badge"
+                                className="rounded-sp-sm border border-sp-accent-fill/30 bg-sp-selected px-1.5 py-0.5 text-xs font-medium text-sp-text"
+                              >
+                                {t("panels.hyp3.manifestNisarIonoBadge")}
+                              </span>
+                            )}
                             <span
                               className={cn(
                                 "rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold",
@@ -2862,6 +2885,72 @@ export function InsarInversionTab({
                   className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
                 />
               </div>
+
+              {activeStack?.source_kind === "nisar_gunw" && (
+                <section
+                  data-testid="insar-nisar-gunw-params"
+                  className="rounded-sp-sm border border-sp-accent-fill/30 bg-sp-selected/40 p-2.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold text-sp-text">
+                      {t("panels.hyp3.nisarParamsTitle")}
+                    </span>
+                    <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary">
+                      {t("panels.hyp3.manifestNisarIonoBadge")}
+                    </span>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="insar-nisar-iono-toggle"
+                      checked={nisarApplyIono}
+                      onChange={(e) => setNisarApplyIono(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 accent-sp-accent-fill"
+                    />
+                    <span className="space-y-0.5">
+                      <span className="block text-[12px] font-medium text-sp-text">
+                        {t("panels.hyp3.nisarIonoCorrectionLabel")}
+                      </span>
+                      <span className="block text-xs leading-relaxed text-sp-text-muted">
+                        {t("panels.hyp3.nisarIonoCorrectionHint")}
+                      </span>
+                    </span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-sp-text-secondary">
+                        {t("panels.hyp3.nisarFrequencyLabel")}
+                      </label>
+                      <SpSelect
+                        data-testid="insar-nisar-frequency-select"
+                        value={nisarFrequency}
+                        onChange={(value) => setNisarFrequency(value === "B" ? "B" : "A")}
+                        options={[
+                          { value: "A", label: t("panels.hyp3.nisarFrequencyA") },
+                          { value: "B", label: t("panels.hyp3.nisarFrequencyB") },
+                        ]}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-sp-text-secondary">
+                        {t("panels.hyp3.nisarPolarizationLabel")}
+                      </label>
+                      <SpSelect
+                        data-testid="insar-nisar-polarization-select"
+                        value={nisarPolarization}
+                        onChange={(value) => setNisarPolarization(value)}
+                        options={[
+                          { value: "AUTO", label: t("panels.hyp3.nisarPolarizationAuto") },
+                          { value: "HH", label: "HH" },
+                          { value: "VV", label: "VV" },
+                          { value: "HV", label: "HV" },
+                          { value: "VH", label: "VH" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </section>
+              )}
 
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">

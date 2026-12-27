@@ -107,6 +107,7 @@ impl InsarSopRecipeId {
 pub enum InsarL2EngineKind {
     RustLocal,
     Hyp3Cloud,
+    NisarL2Local,
     ExternalIngest,
 }
 
@@ -882,11 +883,18 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
             description_key: s("panels.insarSop.sop04Desc"),
             default_l2_engine: InsarL2EngineKind::ExternalIngest,
             engine_support_state: InsarEngineSupportState::Executable,
-            allowed_l2_engines: vec![InsarSopEngineOption {
-                engine: InsarL2EngineKind::ExternalIngest,
-                support_state: InsarEngineSupportState::Executable,
-                label_key: s("panels.insarSop.engineExternalIngest"),
-            }],
+            allowed_l2_engines: vec![
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::ExternalIngest,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineExternalIngest"),
+                },
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::NisarL2Local,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineNisarL2Local"),
+                },
+            ],
             nodes: sop4_nodes,
         },
     ]

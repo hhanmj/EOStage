@@ -220,6 +220,12 @@ pub struct InsarPipelineConfigParams {
     pub custom_cfg_path: Option<String>,
     #[serde(default)]
     pub allow_temp_for_test: bool,
+    #[serde(default)]
+    pub nisar_apply_ionosphere_correction: Option<bool>,
+    #[serde(default)]
+    pub nisar_frequency: Option<String>,
+    #[serde(default)]
+    pub nisar_polarization: Option<String>,
 }
 
 pub type InsarPipelineEventSink = Arc<dyn Fn(InsarPipelineEvent) + Send + Sync>;
@@ -1204,6 +1210,13 @@ pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path
     if aligned.join("clip_manifest.json").is_file() {
         return aligned;
     }
+    let nisar_adapted = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+    if nisar_adapted
+        .join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME)
+        .is_file()
+    {
+        return nisar_adapted;
+    }
     for sub in ["interferograms", "hyp3"] {
         let cand = input_dir.join(sub);
         if cand.is_dir()
@@ -1749,6 +1762,27 @@ pub fn compute_portable_stage_fingerprint(
             for sig in pair_signatures {
                 hasher.update(b"|f:");
                 hasher.update(sig.as_bytes());
+            }
+            if params.nisar_apply_ionosphere_correction.is_some()
+                || params.nisar_frequency.is_some()
+                || params.nisar_polarization.is_some()
+            {
+                let iono = params.nisar_apply_ionosphere_correction.unwrap_or(true);
+                let freq = params
+                    .nisar_frequency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_else(|| "A".to_owned());
+                let pol = params
+                    .nisar_polarization
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_else(|| "AUTO".to_owned());
+                hasher.update(format!("|nisar_iono={iono}|freq={freq}|pol={pol}").as_bytes());
             }
         }
         "modify_network" => {
@@ -2657,13 +2691,50 @@ pub fn clip_align_workspace(
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     check_free_disk_space(&workspace_dir)?;
 
+    let nisar_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
+    let is_nisar_gunw =
+        !nisar_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
+    let controller = Arc::new(ProcessTreeController::new());
+    let run_key = workspace_dir.to_string_lossy().to_string();
+    runtime.register_run(&run_key, Arc::clone(&controller))?;
+
+    if is_nisar_gunw {
+        let adapted_dir = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        let cfg = serde_json::json!({
+            "input_dir": input_dir.to_string_lossy().to_string(),
+            "adapted_dir": adapted_dir.to_string_lossy().to_string(),
+            "frequency": "A",
+            "polarization": serde_json::Value::Null,
+            "apply_ionosphere_correction": true,
+        });
+        let res = run_worker_sync(
+            app_data_dir,
+            req.conda_env_path.as_deref(),
+            "adapt_nisar_gunw",
+            &cfg,
+            Duration::from_secs(600),
+            &controller,
+            None,
+        );
+        runtime.unregister_run(&run_key);
+        let (val, _) = res?;
+        return Ok(InsarClipAlignResponse {
+            ok: true,
+            workspace_dir: workspace_dir.to_string_lossy().to_string(),
+            aligned_dir: adapted_dir.to_string_lossy().to_string(),
+            coherence_table_path: String::new(),
+            manifest_path: adapted_dir
+                .join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME)
+                .to_string_lossy()
+                .to_string(),
+            result: val,
+        });
+    }
+
     let aligned_dir = workspace_dir.join("aligned");
     fs::create_dir_all(&aligned_dir)
         .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建对齐目录失败: {e}")))?;
     let coh_path = workspace_dir.join("coherenceSpatialAvg.txt");
-    let controller = Arc::new(ProcessTreeController::new());
-    let run_key = workspace_dir.to_string_lossy().to_string();
-    runtime.register_run(&run_key, Arc::clone(&controller))?;
 
     let cfg = serde_json::json!({
         "input_dir": input_dir.to_string_lossy().to_string(),
@@ -2801,6 +2872,7 @@ pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(
     for rel in [
         "mintpy",
         "aligned",
+        crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR,
         "mintpy/derived",
         "mintpy/.eostage",
         "mintpy/inputs",
@@ -2854,6 +2926,30 @@ pub fn run_pipeline_with_events(
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     reject_symlinked_mintpy_subtrees(&workspace_dir)?;
     check_free_disk_space(&workspace_dir)?;
+
+    let nisar_gunw_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
+    let is_nisar_gunw_input =
+        !nisar_gunw_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
+    let nisar_adapter_cfg = if is_nisar_gunw_input {
+        Some(
+            crate::nisar_l2_adapter::NisarGunwAdapterConfig {
+                frequency: req
+                    .params
+                    .nisar_frequency
+                    .clone()
+                    .unwrap_or_else(|| "A".to_owned()),
+                polarization: req.params.nisar_polarization.clone(),
+                apply_ionosphere_correction: req
+                    .params
+                    .nisar_apply_ionosphere_correction
+                    .unwrap_or(true),
+                min_coherence_mask: None,
+            }
+            .normalized()?,
+        )
+    } else {
+        None
+    };
 
     let mintpy_dir = workspace_dir.join("mintpy");
     fs::create_dir_all(&mintpy_dir)
@@ -2994,7 +3090,75 @@ pub fn run_pipeline_with_events(
             },
         );
         let aligned_dir = workspace_dir.join("aligned");
-        if (req.params.auto_clip_align || needs_clip)
+        let nisar_adapted_dir = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        if let Some(ref ncfg) = nisar_adapter_cfg {
+            status.current_step = Some("adapt_nisar_gunw".to_owned());
+            status.updated_at = Utc::now().to_rfc3339();
+            persist_run_status(&mintpy_dir, &status);
+            runtime.record_status(&run_key, &status);
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepStarted {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: "adapt_nisar_gunw".to_owned(),
+                    step_index: 0,
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+            let adapt_t0 = Instant::now();
+            let adapt_cfg = serde_json::json!({
+                "input_dir": input_dir.to_string_lossy().to_string(),
+                "adapted_dir": nisar_adapted_dir.to_string_lossy().to_string(),
+                "frequency": ncfg.frequency,
+                "polarization": ncfg.polarization,
+                "apply_ionosphere_correction": ncfg.apply_ionosphere_correction,
+            });
+            let (adapt_val, _) = run_worker_sync_with_logs(
+                app_data_dir,
+                req.params.conda_env_path.as_deref(),
+                "adapt_nisar_gunw",
+                &adapt_cfg,
+                Duration::from_secs(600),
+                &controller,
+                Some(&mut logs_tail),
+                make_log_cb("adapt_nisar_gunw"),
+            )?;
+            let adapt_elapsed_ms = adapt_t0.elapsed().as_millis() as u64;
+            let iono_applied = adapt_val
+                .get("ionosphere_applied_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pair_cnt = adapt_val
+                .get("pair_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            append_pipeline_lifecycle_log(
+                &mut logs_tail,
+                event_sink.as_ref(),
+                &run_id,
+                &ws_str,
+                "adapt_nisar_gunw",
+                format!(
+                    "[adapt_nisar_gunw] completed in {} (pairs={pair_cnt}, iono_applied={iono_applied})",
+                    format_lifecycle_duration_ms(adapt_elapsed_ms)
+                ),
+            );
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepFinished {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: "adapt_nisar_gunw".to_owned(),
+                    status: "completed".to_owned(),
+                    duration_ms: adapt_elapsed_ms,
+                    fingerprint: None,
+                    skipped_cached: false,
+                    message: None,
+                    timestamp: Utc::now().to_rfc3339(),
+                },
+            );
+        } else if (req.params.auto_clip_align || needs_clip)
             && !aligned_dir.join("clip_manifest.json").is_file()
         {
             status.current_step = Some("clip_align".to_owned());
@@ -3104,6 +3268,57 @@ pub fn run_pipeline_with_events(
             persist_run_status(&mintpy_dir, &status);
             runtime.record_status(&run_key, &status);
             (Some(cfg_hash), Some(cfg_tropo))
+        } else if is_nisar_gunw_input {
+            let rel_root = compute_relative_glob_root(&mintpy_dir, &effective_input);
+            let manifest = crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
+            let has_conncomp_any = any_pair_has_layer(&effective_input, CONNCOMP_SUFFIXES);
+            let has_lv_phi = any_pair_has_layer(
+                &effective_input,
+                &["_lv_phi_clip.tif", "_lv_phi_clipped.tif", "_lv_phi.tif"],
+            );
+            let coh_based = req.params.network_coherence_based.unwrap_or(true);
+            let min_coh = req.params.network_min_coherence.unwrap_or(0.45);
+            let keep_mst = req.params.network_keep_min_span_tree.unwrap_or(true);
+            let ref_lalo = req
+                .params
+                .reference_lalo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto");
+            let weight_func = req
+                .params
+                .inversion_weight_func
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("var");
+            let mask_dataset = resolve_inversion_mask_dataset(
+                req.params.inversion_mask_dataset.as_deref(),
+                weight_func,
+            );
+            let mask_thresh = req.params.inversion_mask_threshold.unwrap_or(0.4);
+            let tropo_method = resolve_tropo_method(&req.params);
+            let cfg_text = crate::nisar_l2_adapter::generate_nisar_mintpy_cfg(
+                &crate::nisar_l2_adapter::NisarMintpyCfgOptions {
+                    rel_root: &rel_root,
+                    manifest: manifest.as_ref(),
+                    has_conncomp_any,
+                    has_lv_phi,
+                    coh_based,
+                    min_coh,
+                    keep_mst,
+                    ref_lalo,
+                    unwrap_method: &resolved_unwrap_method,
+                    unwrap_conn_comp_min_area: req.params.unwrap_conn_comp_min_area,
+                    weight_func,
+                    mask_dataset: &mask_dataset,
+                    mask_thresh,
+                    tropo_method: &tropo_method,
+                },
+            );
+            write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
+            (None, None)
         } else {
             let cfg_text = generate_hyp3_mintpy_cfg(
                 &mintpy_dir,
@@ -3301,6 +3516,15 @@ pub fn run_pipeline_with_events(
                 "cfg_path": cfg_path.to_string_lossy().to_string(),
                 "step": step,
             });
+            if *step == "load_data" && is_nisar_gunw_input {
+                if let Some(obj) = stage_cfg.as_object_mut() {
+                    obj.insert("source_kind".to_owned(), serde_json::json!("nisar_gunw"));
+                    obj.insert(
+                        "nisar_adapted_dir".to_owned(),
+                        serde_json::json!(effective_input.to_string_lossy().to_string()),
+                    );
+                }
+            }
             if *step == "correct_unwrap_error" && req.params.custom_cfg_path.is_none() {
                 if let Some(obj) = stage_cfg.as_object_mut() {
                     obj.insert(
@@ -3848,6 +4072,9 @@ pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, Shel
         validate_status_quality_consistency(&mintpy_dir, status)?;
     }
 
+    let nisar_manifest = crate::nisar_l2_adapter::read_adaptation_manifest(
+        &workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR),
+    );
     let mut md = String::new();
     md.push_str("# EOStage InSAR 时序反演与质量控制简报\n\n");
     md.push_str(&format!(
@@ -3858,6 +4085,10 @@ pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, Shel
         "- 工作区目录: `{}`\n\n",
         workspace_dir.to_string_lossy()
     ));
+
+    if let Some(ref nm) = nisar_manifest {
+        md.push_str(&crate::nisar_l2_adapter::format_nisar_qc_section(nm));
+    }
 
     if let Some(clip) = &clip_manifest {
         md.push_str("## 1. 输入裁剪与公共网格对齐\n\n");
@@ -3965,6 +4196,7 @@ pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, Shel
         && corr_report.is_none()
         && clip_manifest.is_none()
         && canonical_quality.is_none()
+        && nisar_manifest.is_none()
     {
         return Err(insar_err(
             "QC_BRIEF_NO_DATA",
@@ -6006,5 +6238,71 @@ with h5py.File(d / "velocity.h5", "w") as f:
         }
 
         assert!(!base_sha_1.is_empty());
+    }
+
+    #[test]
+    fn nisar_params_invalidate_load_data_fingerprint_without_shifting_hyp3() {
+        let pairs = vec!["pair_a|123".to_owned()];
+        let hyp3_default = InsarPipelineConfigParams::default();
+        let fp_hyp3_a =
+            compute_portable_stage_fingerprint("load_data", "root", &pairs, &hyp3_default);
+        let fp_hyp3_b =
+            compute_portable_stage_fingerprint("load_data", "root", &pairs, &hyp3_default);
+        assert_eq!(fp_hyp3_a, fp_hyp3_b);
+
+        let nisar_iono_on = InsarPipelineConfigParams {
+            nisar_apply_ionosphere_correction: Some(true),
+            nisar_frequency: Some("A".to_owned()),
+            nisar_polarization: Some("HH".to_owned()),
+            ..Default::default()
+        };
+        let nisar_iono_off = InsarPipelineConfigParams {
+            nisar_apply_ionosphere_correction: Some(false),
+            ..nisar_iono_on.clone()
+        };
+        let fp_on = compute_portable_stage_fingerprint("load_data", "root", &pairs, &nisar_iono_on);
+        let fp_off =
+            compute_portable_stage_fingerprint("load_data", "root", &pairs, &nisar_iono_off);
+        assert_ne!(fp_on, fp_off);
+        assert_ne!(fp_on, fp_hyp3_a);
+    }
+
+    #[test]
+    fn qc_brief_includes_nisar_l2_gunw_adaptation_metadata() {
+        let ws = temp_test_dir("nisar_qc_brief");
+        let adapted = ws.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        fs::create_dir_all(&adapted).unwrap();
+        let manifest = crate::nisar_l2_adapter::NisarAdaptationManifest {
+            schema_version: 1,
+            source_kind: "nisar_gunw".to_owned(),
+            band: "L".to_owned(),
+            sar_group: "LSAR".to_owned(),
+            frequency: "A".to_owned(),
+            polarization: "HH".to_owned(),
+            wavelength_m: Some(crate::nisar_l2_adapter::NISAR_L_BAND_WAVELENGTH_M),
+            center_frequency_hz: Some(1_257_500_000.0),
+            epsg: Some(32649),
+            pair_count: 2,
+            epoch_dates: vec!["20260101".to_owned(), "20260113".to_owned()],
+            apply_ionosphere_requested: true,
+            ionosphere_applied_count: 2,
+            ionosphere_missing_count: 0,
+            warnings: Vec::new(),
+            pairs: Vec::new(),
+        };
+        fs::write(
+            adapted.join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let brief = build_deterministic_qc_brief(&ws).expect("should render qc brief");
+        assert!(brief.contains("NISAR L2 GUNW"));
+        assert!(brief.contains("L-band"));
+        assert!(brief.contains("0.238404 m"));
+        assert!(brief.contains("frequencyA"));
+        assert!(brief.contains("HH"));
+        assert!(brief.contains("已应用 (2/2 对)"));
+        let _ = fs::remove_dir_all(&ws);
     }
 }

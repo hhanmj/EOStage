@@ -55,6 +55,12 @@ export interface InsarProbeResponse {
     shp_dbf_exceeds_255?: boolean;
     mintpy_ready?: boolean;
     packages?: Record<string, string | null>;
+    source_kind?: string;
+    band?: string;
+    wavelength_m?: number | null;
+    available_frequencies?: string[];
+    common_polarizations?: string[];
+    ionosphere_available_count?: number;
   };
 }
 
@@ -90,6 +96,9 @@ export interface InsarPipelineConfigParams {
   auto_clip_align?: boolean;
   custom_cfg_path?: string | null;
   allow_temp_for_test?: boolean;
+  nisar_apply_ionosphere_correction?: boolean;
+  nisar_frequency?: "A" | "B" | string;
+  nisar_polarization?: string | null;
 }
 
 export type InsarPipelineEvent =
