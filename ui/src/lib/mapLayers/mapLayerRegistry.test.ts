@@ -12,12 +12,14 @@ import {
   reorderLayer,
   resetMapLayerRegistryForTest,
   resetWorkspace,
+  selectRegistryGroupedLayers,
   selectRegistryOrderedLayers,
   selectRegistryRenderableLayersBottomUp,
   selectWorkspaceBucket,
   setOpacity,
   setPinned,
   setSwipeState,
+  setBlendMode,
   setVisibility,
   truncateWorkspaceFromSeq,
   updateLayer,
@@ -695,5 +697,164 @@ describe("MapLayerRegistry (Slice 1 Single Source of Truth)", () => {
     assert.equal(removedAll.length, 2);
     assert.equal(getWorkspaceCloudSnapshot("manual").layers.length, 0);
     assert.equal(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length, 0);
+  });
+
+  it("selectRegistryGroupedLayers returns the 4 canonical groups in display order and omits empty groups", () => {
+    const mk = (id: string, sourceKind: "insar_deck" | "local_file" | "gee_cloud" | "geo_compute" | "catalog_overlay") =>
+      registerLayer("manual", {
+        id,
+        title: id,
+        sourceKind,
+        renderKind: sourceKind === "insar_deck" ? "deck_layer" : "raster_image",
+        insarProjectId: sourceKind === "insar_deck" ? "p1" : undefined,
+        localSubkind: sourceKind === "local_file" ? "local_raster" : undefined,
+        localPath: sourceKind === "local_file" ? "/data/x.tif" : undefined,
+        datasetId: sourceKind === "gee_cloud" ? "COPERNICUS/S2_SR_HARMONIZED" : undefined,
+        operation: sourceKind === "geo_compute" ? "buffer" : undefined,
+        bbox: [116.8, 31.5, 117.6, 32.1],
+        renderSpec: {
+          renderKind: sourceKind === "insar_deck" ? ("deck_layer" as const) : ("raster_image" as const),
+          deckLayerId: sourceKind === "insar_deck" ? "d1" : undefined,
+          imageUrl: sourceKind === "insar_deck" ? undefined : "/img.png",
+          bounds: [116.8, 31.5, 117.6, 32.1],
+        } as never,
+      } as never);
+    mk("insar-1", "insar_deck");
+    mk("local-1", "local_file");
+    mk("gee-1", "gee_cloud");
+    mk("compute-1", "geo_compute");
+    mk("catalog-1", "catalog_overlay");
+
+    const groups = selectRegistryGroupedLayers(getMapLayerRegistrySnapshot(), "manual");
+    assert.deepEqual(
+      groups.map((group) => group.key),
+      ["insar_deck", "local_file", "gee_cloud", "geo_catalog"],
+    );
+    assert.deepEqual(groups[0].layers.map((layer) => layer.id), ["insar-1"]);
+    assert.deepEqual(groups[1].layers.map((layer) => layer.id), ["local-1"]);
+    assert.deepEqual(groups[2].layers.map((layer) => layer.id), ["gee-1"]);
+    // geo_compute + catalog_overlay fold into one merged group, registry order kept
+    assert.deepEqual(groups[3].layers.map((layer) => layer.id), ["catalog-1", "compute-1"]);
+    assert.deepEqual(groups[3].sourceKinds, ["geo_compute", "catalog_overlay"]);
+
+    // Empty groups are omitted cleanly
+    const empty = selectRegistryGroupedLayers(getMapLayerRegistrySnapshot(), "agent:none");
+    assert.deepEqual(empty, []);
+  });
+
+  it("setBlendMode toggles raster blend mode atomically and rejects unknown values", () => {
+    registerLayer("manual", {
+      id: "vel-ramp",
+      title: "LOS Velocity",
+      sourceKind: "insar_deck",
+      renderKind: "deck_layer",
+      insarProjectId: "p1",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: {
+        renderKind: "deck_layer",
+        deckLayerId: "d1",
+        deckLayerType: "ScatterplotLayer",
+        deckProps: {},
+      },
+    });
+    const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(bucket.layersById["vel-ramp"]?.style.blendMode, undefined);
+
+    assert.equal(setBlendMode("manual", "vel-ramp", "multiply"), true);
+    assert.equal(
+      selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["vel-ramp"]?.style.blendMode,
+      "multiply",
+    );
+
+    assert.equal(setBlendMode("manual", "vel-ramp", "normal"), true);
+    assert.equal(
+      selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["vel-ramp"]?.style.blendMode,
+      "normal",
+    );
+
+    // Unknown blend values are rejected without touching state
+    assert.equal(setBlendMode("manual", "vel-ramp", "screen" as never), false);
+    assert.equal(
+      selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["vel-ramp"]?.style.blendMode,
+      "normal",
+    );
+    // Missing layer is rejected
+    assert.equal(setBlendMode("manual", "missing", "multiply"), false);
+  });
+
+  it("registerLayer strips the legacy gee: shell for every source kind and migrates persisted prefixed ids", () => {
+    // Non-GEE layers must NEVER be keyed behind a `gee:` prefix
+    registerLayer("manual", {
+      id: "gee:local-dem",
+      title: "local dem",
+      sourceKind: "local_file",
+      renderKind: "raster_image",
+      localSubkind: "local_raster",
+      localPath: "/data/dem.tif",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "raster_image", imageUrl: "/dem.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+    });
+    registerLayer("manual", {
+      id: "gee:insar-deck-1",
+      title: "deck",
+      sourceKind: "insar_deck",
+      renderKind: "deck_layer",
+      insarProjectId: "p1",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: {
+        renderKind: "deck_layer",
+        deckLayerId: "d1",
+        deckLayerType: "ScatterplotLayer",
+        deckProps: {},
+      },
+    });
+    registerLayer("manual", {
+      id: "gee:compute-1",
+      title: "compute",
+      sourceKind: "geo_compute",
+      renderKind: "vector_geojson",
+      operation: "buffer",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "vector_geojson", data: { type: "FeatureCollection", features: [] } },
+    });
+    const snap = getMapLayerRegistrySnapshot();
+    const ordered = selectRegistryOrderedLayers(snap, "manual");
+    assert.ok(!ordered.some((record) => record.id.startsWith("gee:")), "no registry id may carry the gee: shell");
+    assert.equal(ordered.find((record) => record.sourceKind === "local_file")?.id, "local-dem");
+    assert.equal(ordered.find((record) => record.sourceKind === "insar_deck")?.id, "insar-deck-1");
+    assert.equal(ordered.find((record) => record.sourceKind === "geo_compute")?.id, "compute-1");
+
+    // Backward read compatibility: a persisted record registered under the
+    // prefixed spelling keeps its data when re-registered bare (no duplicate)
+    registerLayer("manual", {
+      id: "persisted-shell",
+      title: "first",
+      sourceKind: "gee_cloud",
+      renderKind: "raster_tiles",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      unit: "",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "raster_tiles", tileUrlTemplate: "/tiles/a/{z}/{x}/{y}.png" },
+    });
+    const before = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(before.some((record) => record.id === "persisted-shell"), true);
+    // Re-register the SAME layer through the legacy prefixed shell
+    registerLayer("manual", {
+      id: "gee:persisted-shell",
+      title: "second",
+      sourceKind: "gee_cloud",
+      renderKind: "raster_tiles",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      unit: "",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "raster_tiles", tileUrlTemplate: "/tiles/b/{z}/{x}/{y}.png" },
+    });
+    const after = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
+    const records = after.filter((record) => record.id === "persisted-shell" || record.id === "gee:persisted-shell");
+    assert.equal(records.length, 1, "prefixed shell must migrate to the bare id without duplicating");
+    assert.equal(records[0]?.title, "second");
+    assert.equal(after.length, before.length);
   });
 });

@@ -828,3 +828,78 @@ test("syncDerivedMapLayers updates AOI source.geojson even when name, kind, and 
     polygonB,
   );
 });
+
+test("single-source-of-truth: legacy cloud facade derives from the registry with zero drift", () => {
+  pushWorkspaceCloudLayer(
+    {
+      id: "drift-ndvi",
+      title: "Drift NDVI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      bbox: [116.0, 39.8, 116.5, 40.2],
+      tileUrlTemplate: "/tiles/drift/{z}/{x}/{y}.png",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "manual",
+  );
+
+  // The workspace state carries NO independent cloud storage anymore
+  const wsState = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual");
+  assert.equal("cloud" in wsState, false, "workspace state must not hold a dual cloud array");
+
+  // Derived snapshot mirrors the registry exactly (order + fields)
+  const derived = getWorkspaceCloudSnapshot("manual");
+  assert.deepEqual(derived.layers.map((layer) => layer.id), ["drift-ndvi"]);
+
+  // A second facade push lands in the derived view with zero drift
+  pushWorkspaceCloudLayer(
+    {
+      id: "drift-extra",
+      title: "Extra",
+      datasetId: "LANDSAT/LC09/C02/T1_L2",
+      operation: "ndwi",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/tiles/extra/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#2b83ba", "#abdda4"],
+      unit: "NDWI",
+    },
+    false,
+    "manual",
+  );
+  const afterRegistryPush = getWorkspaceCloudSnapshot("manual");
+  assert.deepEqual(
+    afterRegistryPush.layers.map((layer) => layer.id),
+    ["drift-extra", "drift-ndvi"],
+  );
+
+  // Facade mutations and registry reads stay consistent both ways
+  setLayerOpacity("manual", "gee:drift-ndvi", 0.42);
+  assert.equal(getWorkspaceCloudSnapshot("manual").layers[1]?.opacity, 0.42);
+  updateWorkspaceCloudLayer("drift-ndvi", { visible: false }, "manual");
+  assert.equal(getWorkspaceCloudSnapshot("manual").layers[1]?.visible, false);
+
+  // Single swipe write path: store slots and derived cloud swipe never diverge
+  setWorkspaceCloudSwipeState(
+    { enabled: true, leftLayerId: "drift-ndvi", rightLayerId: "drift-extra", positionPct: 45 },
+    "manual",
+  );
+  const cloudSwipe = getWorkspaceCloudSnapshot("manual").swipe;
+  assert.equal(cloudSwipe.enabled, true);
+  assert.equal(cloudSwipe.leftLayerId, "drift-ndvi");
+  assert.equal(cloudSwipe.rightLayerId, "drift-extra");
+  const wsSwipe = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").swipe;
+  assert.equal(wsSwipe.leftLayerId, "gee:drift-ndvi");
+  assert.equal(wsSwipe.rightLayerId, "gee:drift-extra");
+  clearSwipe("manual");
+  assert.equal(getWorkspaceCloudSnapshot("manual").swipe.enabled, false);
+
+  removeWorkspaceCloudLayer("drift-ndvi", "manual");
+  removeWorkspaceCloudLayer("drift-extra", "manual");
+  assert.deepEqual(getWorkspaceCloudSnapshot("manual").layers, []);
+});

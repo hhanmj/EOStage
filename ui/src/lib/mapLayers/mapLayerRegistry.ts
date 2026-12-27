@@ -10,6 +10,7 @@
 import type {
   BboxTuple,
   MapLayerAnchorSlot,
+  MapLayerBlendMode,
   MapLayerInput,
   MapLayerRecord,
   MapLayerRegistrySnapshot,
@@ -33,6 +34,19 @@ function createEmptySwipe(): MapWorkspaceSwipeState {
     rightLayerId: null,
     positionPct: 50,
   };
+}
+
+/**
+ * Legacy store-side id shell (`gee:<cloudId>`) that must never leak into the
+ * registry: registry keys are bare cloud ids so GEE, local, compute and InSAR
+ * layers share one flat id space without prefix smuggling.
+ */
+const GEE_LAYER_ID_PREFIX = "gee:";
+
+function normalizeRegistryLayerId(rawId: string): string {
+  if (!rawId.startsWith(GEE_LAYER_ID_PREFIX)) return rawId;
+  const stripped = rawId.slice(GEE_LAYER_ID_PREFIX.length);
+  return stripped.length > 0 ? stripped : rawId;
 }
 
 function createEmptyBucket(workspaceId: MapWorkspaceId): MapWorkspaceRegistryBucket {
@@ -107,6 +121,10 @@ export function defaultAnchorSlotForLayer(
   sourceKind: MapLayerSourceKind,
   renderKind: MapLayerRenderKind,
 ): MapLayerAnchorSlot {
+  if (renderKind === "hillshade_mdow") {
+    // MDOW terrain shading sits directly beneath deformation rasters.
+    return "raster_bottom";
+  }
   if (renderKind === "deck_layer" || sourceKind === "insar_deck") {
     return "deck_top";
   }
@@ -291,19 +309,85 @@ export function selectRegistryActiveSwipePair(
   };
 }
 
+/**
+ * Canonical layer-manager groups in display order. Geo-compute outputs and
+ * catalog overlays share one "GeoCompute & Catalog" group because both are
+ * analysis/search products rendered in the same stack band.
+ */
+export type RegistryLayerGroupKey =
+  | "insar_deck"
+  | "local_file"
+  | "gee_cloud"
+  | "geo_catalog";
+
+export interface RegistryLayerGroup {
+  key: RegistryLayerGroupKey;
+  /** Source kinds folded into this group (for badge + filter consumers). */
+  sourceKinds: readonly MapLayerSourceKind[];
+  /** Top-to-bottom ordered layers; empty groups are omitted cleanly. */
+  layers: MapLayerRecord[];
+}
+
+const REGISTRY_GROUP_ORDER: readonly { key: RegistryLayerGroupKey; sourceKinds: readonly MapLayerSourceKind[] }[] = [
+  { key: "insar_deck", sourceKinds: ["insar_deck"] },
+  { key: "local_file", sourceKinds: ["local_file"] },
+  { key: "gee_cloud", sourceKinds: ["gee_cloud"] },
+  { key: "geo_catalog", sourceKinds: ["geo_compute", "catalog_overlay"] },
+];
+
+/**
+ * Standard 4-group selector for the Layer Manager UI:
+ *   1. insar_deck        -> InSAR products
+ *   2. local_file        -> local raster & vector
+ *   3. gee_cloud         -> GEE cloud layers
+ *   4. geo_catalog       -> GeoCompute & Catalog overlays
+ * Empty groups are omitted so callers render only populated sections.
+ */
+export function selectRegistryGroupedLayers(
+  snapshot: MapLayerRegistrySnapshot,
+  workspaceId: MapWorkspaceId = "manual",
+): RegistryLayerGroup[] {
+  const ordered = selectRegistryOrderedLayers(snapshot, workspaceId);
+  const groups: RegistryLayerGroup[] = [];
+  for (const spec of REGISTRY_GROUP_ORDER) {
+    const layers = ordered.filter((layer) => spec.sourceKinds.includes(layer.sourceKind));
+    if (layers.length === 0) continue;
+    groups.push({ key: spec.key, sourceKinds: [...spec.sourceKinds], layers });
+  }
+  return groups;
+}
+
+/** True when the record is a raster product eligible for Multiply blending. */
+export function isRegistryRasterLayer(layer: MapLayerRecord): boolean {
+  if (layer.sourceKind === "insar_deck") return true;
+  return layer.renderKind === "raster_tiles" || layer.renderKind === "raster_image";
+}
+
 export function registerLayer(
   workspaceId: MapWorkspaceId,
   input: MapLayerInput,
-  options?: { autoZoom?: boolean; placeOnTop?: boolean; preserveExistingStyle?: boolean },
+  options?: {
+    autoZoom?: boolean;
+    placeOnTop?: boolean;
+    preserveExistingStyle?: boolean;
+    /** Explicit zoom nonce so cross-store requests share one sequence counter. */
+    zoomNonce?: number;
+  },
 ): MapLayerRecord {
   const key = normalizeRegistryWorkspaceId(workspaceId);
   const autoZoom = options?.autoZoom ?? false;
   const placeOnTop = options?.placeOnTop ?? true;
   const preserveExistingStyle = options?.preserveExistingStyle ?? false;
+  // Strip the legacy `gee:` store-side shell so registry ids stay bare for
+  // every source kind; an existing persisted record under either spelling
+  // keeps its data (migrated to the bare id) instead of being duplicated.
+  const rawId = input.id;
+  const storedId = normalizeRegistryLayerId(rawId);
   let stored!: MapLayerRecord;
 
   commitWorkspace(key, (bucket) => {
-    const existing = bucket.layersById[input.id];
+    const legacyShellRecord = rawId !== storedId ? bucket.layersById[rawId] : undefined;
+    const existing = bucket.layersById[storedId] ?? legacyShellRecord;
     const visible =
       preserveExistingStyle && existing ? existing.visible : (input.visible ?? true);
     const opacity = clampOpacity(
@@ -317,6 +401,7 @@ export function registerLayer(
 
     const record: MapLayerRecord = {
       ...input,
+      id: storedId,
       workspaceId: key,
       anchorSlot,
       visible,
@@ -341,27 +426,32 @@ export function registerLayer(
       },
     } as MapLayerRecord;
 
+    const nextLayersById = { ...bucket.layersById };
+    if (legacyShellRecord && legacyShellRecord.id !== storedId) {
+      delete nextLayersById[rawId];
+    }
+    nextLayersById[storedId] = record;
     const nextOrder = existing
       ? placeOnTop
-        ? [input.id, ...bucket.order.filter((id) => id !== input.id)]
-        : [...bucket.order]
-      : [input.id, ...bucket.order];
-
-    const nextLayersById = recomputeZIndices(nextOrder, {
-      ...bucket.layersById,
-      [input.id]: record,
-    });
-    stored = nextLayersById[input.id];
+        ? [storedId, ...bucket.order.filter((id) => id !== storedId && id !== rawId)]
+        : bucket.order.filter((id) => id !== rawId)
+      : [storedId, ...bucket.order.filter((id) => id !== rawId)];
+    const mergedLayersById = recomputeZIndices(nextOrder, nextLayersById);
+    stored = mergedLayersById[storedId];
 
     const zoomCommand =
       autoZoom && isValidBbox(record.bbox)
-        ? { nonce: zoomNonce++, layerId: record.id, bbox: [...record.bbox] as BboxTuple }
+        ? {
+            nonce: options?.zoomNonce ?? zoomNonce++,
+            layerId: storedId,
+            bbox: [...record.bbox] as BboxTuple,
+          }
         : bucket.zoomCommand;
 
     return {
       ...bucket,
       order: nextOrder,
-      layersById: nextLayersById,
+      layersById: mergedLayersById,
       zoomCommand,
     };
   });
@@ -431,6 +521,20 @@ export function setPinned(
   pinned: boolean,
 ): boolean {
   return updateLayer(workspaceId, layerId, { pinned });
+}
+
+/**
+ * Atomically toggles the raster blend mode used when compositing a deformation
+ * layer over the terrain hillshade basemap. Only `normal` / `multiply` are
+ * accepted; unknown values are rejected without touching state.
+ */
+export function setBlendMode(
+  workspaceId: MapWorkspaceId,
+  layerId: string,
+  blendMode: MapLayerBlendMode,
+): boolean {
+  if (blendMode !== "normal" && blendMode !== "multiply") return false;
+  return updateLayer(workspaceId, layerId, { style: { blendMode } });
 }
 
 export function removeLayer(workspaceId: MapWorkspaceId, layerId: string): boolean {
@@ -815,13 +919,14 @@ export function requestZoomToBbox(
   workspaceId: MapWorkspaceId,
   bbox: BboxTuple,
   layerId: string | null = null,
+  nonce?: number,
 ): boolean {
   if (!isValidBbox(bbox)) return false;
   const key = normalizeRegistryWorkspaceId(workspaceId);
   commitWorkspace(key, (cur) => ({
     ...cur,
     zoomCommand: {
-      nonce: zoomNonce++,
+      nonce: nonce ?? zoomNonce++,
       layerId,
       bbox: [...bbox] as BboxTuple,
     },

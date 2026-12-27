@@ -216,6 +216,8 @@ function computeSourceSignature(record: MapLayerRecord): string {
       return "geojson";
     case "deck_layer":
       return `deck:${spec.deckLayerId}`;
+    case "hillshade_mdow":
+      return `mdow:${spec.imageUrl}|${(spec.coordinates ?? bboxToImageCoordinates(spec.bounds)).flat().join(",")}`;
   }
 }
 

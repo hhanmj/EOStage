@@ -139,6 +139,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
     Array.isArray(layer.bbox) && layer.bbox.length === 4
       ? [layer.bbox[0], layer.bbox[1], layer.bbox[2], layer.bbox[3]]
       : [0, 0, 0, 0];
+  // Registry ids are bare: strip the legacy store-side `gee:` shell so local,
+  // compute and InSAR layers are never keyed behind a GEE prefix.
+  const registryId = layer.id.startsWith("gee:") ? layer.id.slice("gee:".length) : layer.id;
   const legend =
     palette.length > 0
       ? {
@@ -152,7 +155,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       : {};
 
   const shared = {
-    id: layer.id,
+    id: registryId,
     title: layer.title,
     renderKind,
     renderSpec,
@@ -180,6 +183,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       palette,
     },
     metadata: {
+      legacyCloudFacade: true,
       legacyDatasetId: layer.datasetId,
       legacyOperation: layer.operation,
       legacyUnit: layer.unit,

@@ -11,6 +11,7 @@ import {
   EyeOff,
   Globe2,
   GripVertical,
+  Layers,
   Layers3,
   Loader2,
   LocateFixed,
@@ -46,6 +47,7 @@ import {
   clearEphemeralLayers,
   clearSwipe,
   getMapLayerStoreSnapshot,
+  getWorkspaceCloudSnapshot,
   isLayerEffectivelyVisible,
   removeLayer,
   reorderLayer,
@@ -57,11 +59,21 @@ import {
   setLayerVisibility,
   setSwipePosition,
   subscribeMapLayerStore,
+  type CloudMapLayerItem,
   type MapLayerOrigin,
   type MapLayerPersistence,
   type MapLayerRecord,
   type MapWorkspaceId,
 } from "@/lib/mapLayerStore";
+import {
+  getMapLayerRegistrySnapshot,
+  isRegistryRasterLayer,
+  selectRegistryGroupedLayers,
+  selectWorkspaceBucket,
+  setBlendMode,
+  subscribeMapLayerRegistry,
+} from "@/lib/mapLayers/mapLayerRegistry";
+import type { MapLayerBlendMode, MapLayerRecord as RegistryMapLayerRecord } from "@/lib/mapLayers/types";
 import {
   formatColorbarTickValue,
   normalizePaletteColor,
@@ -137,15 +149,16 @@ export interface GisLayerManagerPanelProps {
   onRevealExportedFile?: (path: string) => Promise<unknown> | void;
 }
 
-type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector";
+type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector" | "geo_catalog";
 
 const SOURCE_KIND_GROUP_ORDER: readonly LayerManagerGroupKey[] = [
+  "insar_deck",
   "local_file",
   "gee_cloud",
   "geo_compute",
   "study_area_vector",
   "catalog_overlay",
-  "insar_deck",
+  "geo_catalog",
 ];
 
 function resolveLayerSourceKindGroup(layer: MapLayerRecord): LayerManagerGroupKey {
@@ -184,7 +197,71 @@ function sourceKindGroupLabelKey(sourceKind: LayerManagerGroupKey) {
       return "panels.map.layerManagerGroupCatalogOverlay" as const;
     case "insar_deck":
       return "panels.map.layerManagerGroupInsarDeck" as const;
+    case "geo_catalog":
+      return "panels.map.layerManagerGroupGeoComputeCatalog" as const;
   }
+}
+
+/**
+ * Adapts a registry-native record into the legacy unified-stack row shape so
+ * the panel renders one consistent row model. Registry rows keep their bare
+ * id (never a `gee:` shell) and are classified by explicit sourceKind.
+ */
+function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecord {
+  const spec = record.renderSpec;
+  const isVector = spec.renderKind === "vector_geojson";
+  const isRasterImage = spec.renderKind === "raster_image";
+  const isRasterTiles = spec.renderKind === "raster_tiles";
+  const bbox = record.bbox
+    ? {
+        west: record.bbox[0],
+        south: record.bbox[1],
+        east: record.bbox[2],
+        north: record.bbox[3],
+        crs: "EPSG:4326",
+      }
+    : null;
+  return {
+    id: record.id,
+    workspaceId: record.workspaceId,
+    kind: isVector ? "gee_vector" : isRasterTiles || isRasterImage ? "gee_raster" : "local_artifact",
+    group: isVector ? "vector" : "overlay",
+    origin:
+      record.sourceKind === "local_file"
+        ? "local"
+        : record.sourceKind === "geo_compute"
+          ? "geo_compute"
+          : record.sourceKind === "gee_cloud"
+            ? "gee"
+            : "external",
+    title: record.title,
+    subtitle: record.subtitle ?? record.sourceKind,
+    persistence: "ephemeral",
+    visible: record.visible,
+    opacity: record.opacity,
+    pinned: record.pinned,
+    removable: record.removable,
+    reorderable: record.reorderable,
+    swipeEligible: isRasterTiles || isRasterImage,
+    status: record.status,
+    errorMessage: record.error ?? null,
+    capabilities: { flat: true, globe: true },
+    legend: record.legend,
+    source: {
+      bbox,
+      imageUrl: isRasterImage ? spec.imageUrl : null,
+      tileUrlTemplate: isRasterTiles ? spec.tileUrlTemplate : null,
+      geojson: isVector ? (spec.data as Record<string, unknown>) : null,
+    },
+    external: false,
+  };
+}
+
+/** Resolves the registry record backing a unified-stack row (bare cloud id). */
+function resolveRegistryBackingId(layer: MapLayerRecord): string | null {
+  if (layer.source.geeLayerId) return layer.source.geeLayerId;
+  if (layer.id.startsWith("gee:")) return layer.id.slice("gee:".length);
+  return null;
 }
 
 function resolveLayerSwatchColor(layer: MapLayerRecord): string {
@@ -608,6 +685,24 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     getMapLayerStoreSnapshot,
   );
   const workspace = selectWorkspaceState(snapshot, props.workspaceId);
+  // Registry subscription: the MapLayerRegistry is the single source of truth
+  // for cloud / local / compute / InSAR deck layers, so the panel re-renders
+  // when registry-only mutations (restyle, blend mode, direct registrations)
+  // land even though the legacy unified-stack state object is unchanged.
+  const registrySnapshot = useSyncExternalStore(
+    subscribeMapLayerRegistry,
+    getMapLayerRegistrySnapshot,
+    getMapLayerRegistrySnapshot,
+  );
+  // Legacy-compatible cloud view derived straight from the registry (no dual
+  // storage): used for restyle editing and registry-backed row metadata.
+  const cloudLayersById = useMemo(() => {
+    const byId = new Map<string, CloudMapLayerItem>();
+    for (const item of getWorkspaceCloudSnapshot(props.workspaceId).layers) {
+      byId.set(item.id, item);
+    }
+    return byId;
+  }, [registrySnapshot, props.workspaceId]);
   const orderedLayers = selectOrderedLayers(snapshot, props.workspaceId).filter(
     (layer) => !FOOTER_MANAGED_KINDS.has(layer.kind),
   );
@@ -620,6 +715,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     study_area_vector: false,
     catalog_overlay: false,
     insar_deck: false,
+    geo_catalog: false,
   });
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -846,7 +942,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const groupKey = resolveLayerSourceKindGroup(targetLayer);
     if (collapsedGroups[groupKey]) return null;
     const targetGeeLayer = targetLayer.source.geeLayerId
-      ? workspace.cloud.layers.find((item) => item.id === targetLayer.source.geeLayerId) ?? null
+      ? cloudLayersById.get(targetLayer.source.geeLayerId) ?? null
       : null;
     if (!props.onExportVectorLayer || !isVectorLayerExportable(targetLayer, targetGeeLayer)) {
       return null;
@@ -858,7 +954,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     exportMenuLayerId,
     orderedLayers,
     props.onExportVectorLayer,
-    workspace.cloud.layers,
+    cloudLayersById,
   ]);
   const effectiveExportMenuLayerId = activeExportMenuLayer?.id ?? null;
 
@@ -1091,9 +1187,67 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     }
   };
 
+  // Registry-native rows (directly registered local / GEE / compute / InSAR deck
+  // layers without a legacy unified-stack counterpart) are grouped via the
+  // canonical 4-group selector, then merged into matching sections. Geo-compute
+  // and catalog rows fold into the merged "GeoCompute & Catalog" section.
+  const registryGroups = useMemo(
+    () => selectRegistryGroupedLayers(registrySnapshot, props.workspaceId),
+    [registrySnapshot, props.workspaceId],
+  );
+  const registryAdaptedRows = useMemo(() => {
+    const storeRowIds = new Set(orderedLayers.map((layer) => layer.id));
+    const rows: MapLayerRecord[] = [];
+    const groupByRowId = new Map<string, LayerManagerGroupKey>();
+    for (const group of registryGroups) {
+      for (const record of group.layers) {
+        if (storeRowIds.has(record.id)) continue;
+        if (orderedLayers.some((layer) => layer.source.geeLayerId === record.id)) {
+          continue;
+        }
+        rows.push(registryRecordToPanelRow(record));
+        // Canonical selector groups drive placement: geo-compute + catalog
+        // rows fold into the merged GeoCompute & Catalog section.
+        groupByRowId.set(record.id, group.key);
+      }
+    }
+    return { rows, groupByRowId };
+  }, [registryGroups, orderedLayers]);
+
+  // Multiply blend mode is registry-owned: eligible raster / InSAR deck rows
+  // resolve to a registry raster record; the toggle writes setBlendMode there.
+  const blendState = useMemo(() => {
+    const bucket = selectWorkspaceBucket(registrySnapshot, props.workspaceId);
+    const modes = new Map<string, MapLayerBlendMode>();
+    const eligibleIds = new Set<string>();
+    const consider = (record: RegistryMapLayerRecord, rowId: string) => {
+      if (!isRegistryRasterLayer(record)) return;
+      eligibleIds.add(rowId);
+      modes.set(rowId, record.style.blendMode ?? "normal");
+    };
+    for (const id of bucket.order) {
+      const record = bucket.layersById[id];
+      if (!record) continue;
+      if (orderedLayers.some((layer) => layer.source.geeLayerId === id)) continue;
+      consider(record, id);
+    }
+    for (const layer of orderedLayers) {
+      const registryId = resolveRegistryBackingId(layer);
+      if (!registryId) continue;
+      const record = bucket.layersById[registryId];
+      if (record) consider(record, layer.id);
+    }
+    return { modes, eligibleIds };
+  }, [registrySnapshot, props.workspaceId, orderedLayers]);
+
   const groupedEntries = SOURCE_KIND_GROUP_ORDER.map((sourceKind) => ({
     sourceKind,
-    layers: orderedLayers.filter((layer) => resolveLayerSourceKindGroup(layer) === sourceKind),
+    layers: [
+      ...orderedLayers.filter((layer) => resolveLayerSourceKindGroup(layer) === sourceKind),
+      ...registryAdaptedRows.rows.filter(
+        (record) => registryAdaptedRows.groupByRowId.get(record.id) === sourceKind,
+      ),
+    ],
   })).filter((entry) => entry.layers.length > 0);
 
   const handleMoveLayer = (
@@ -1127,7 +1281,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       Boolean(groupLayers[idxInGroup + 1]?.reorderable);
     const rowSourceKind = resolveLayerSourceKindGroup(layer);
     const geeLayer = layer.source.geeLayerId
-      ? workspace.cloud.layers.find((item) => item.id === layer.source.geeLayerId) ?? null
+      ? cloudLayersById.get(layer.source.geeLayerId) ?? null
       : null;
     const canRestyleGeeLayer = Boolean(
       geeLayer?.artifactId &&
@@ -1135,6 +1289,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       geeLayer.operation !== "before" &&
       geeLayer.operation !== "after",
     );
+    const blendMode = blendState.modes.get(layer.id);
     const swatchColor = resolveLayerSwatchColor(layer);
     const displayTitle = stripStaticDemReducerSuffix(layer.title, layer.subtitle);
     const subtitleLabel = formatLayerSubtitle(layer, t);
@@ -1459,6 +1614,43 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 {Math.round(layer.opacity * 100)}%
               </output>
             </div>
+
+            {blendState.eligibleIds.has(layer.id) && (
+              <div className="flex items-center gap-1.5">
+                <span className="shrink-0 text-xs text-sp-text-secondary">
+                  {t("panels.map.layerManagerBlendLabel")}
+                </span>
+                <button
+                  type="button"
+                  data-testid={`gis-layer-blend-${layer.id}`}
+                  aria-pressed={blendMode === "multiply"}
+                  aria-label={t("panels.map.layerManagerBlendToggleAria", { title: displayTitle })}
+                  title={t("panels.map.layerManagerBlendMultiply")}
+                  onClick={() => {
+                    const registryId = resolveRegistryBackingId(layer) ?? layer.id;
+                    setBlendMode(
+                      props.workspaceId,
+                      registryId,
+                      blendMode === "multiply" ? "normal" : "multiply",
+                    );
+                  }}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    blendMode === "multiply"
+                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <Layers className="h-3 w-3" />
+                  {t("panels.map.layerManagerBlendMultiply")}
+                </button>
+                {blendMode === "multiply" && (
+                  <span className="text-xs text-sp-text-muted">
+                    {t("panels.map.layerManagerBlendActive")}
+                  </span>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-1.5">
               {layer.reorderable && (

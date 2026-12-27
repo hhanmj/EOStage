@@ -6,14 +6,22 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
   getMapLayerStoreSnapshot,
+  getWorkspaceCloudSnapshot,
   registerExternalMapLayer,
   resetMapLayerStoreForTest,
+  pushWorkspaceCloudLayer,
   selectOrderedLayers,
   setWorkspaceCloudSwipeState,
   syncDerivedMapLayers,
   type DerivedMapLayerInput,
 } from "../../lib/mapLayerStore";
 import { GisLayerManagerPanel } from "./GisLayerManagerPanel";
+import {
+  getMapLayerRegistrySnapshot,
+  registerLayer,
+  resetMapLayerRegistryForTest,
+  selectWorkspaceBucket,
+} from "../../lib/mapLayers/mapLayerRegistry";
 
 const BBOX = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" as const };
 
@@ -394,13 +402,38 @@ test("mixed pinned+unpinned preview clear removes only unpinned preview IDs", ()
 
 
 test("auto-hydrated cloud dual swipe is visible in GisLayerManagerPanel L/R slots", () => {
-  // Simulate auto-hydration writing cloud.swipe with bare cloud layer ids.
+  // The hydrated pair must exist in the registry (single source of truth)
+  // before the swipe state references it.
+  for (const id of ["ndvi", "ndvi2"]) {
+    pushWorkspaceCloudLayer(
+      {
+        id,
+        title: id,
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "ndvi",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+        visMin: -1,
+        visMax: 1,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+  }
+  // Simulate auto-hydration writing the cloud swipe with bare cloud layer ids.
   setWorkspaceCloudSwipeState(
     { enabled: true, leftLayerId: "ndvi", rightLayerId: "ndvi2", positionPct: 45 },
     "manual",
   );
+  // The legacy cloud view is derived straight from the registry (single source
+  // of truth): the hydrated pair must surface there with bare cloud ids.
+  const cloudSwipe = getWorkspaceCloudSnapshot("manual").swipe;
+  assert.equal(cloudSwipe.enabled, true);
+  assert.equal(cloudSwipe.leftLayerId, "ndvi");
+  assert.equal(cloudSwipe.rightLayerId, "ndvi2");
   const ws = getMapLayerStoreSnapshot().workspaces.manual;
-  assert.equal(ws.cloud.swipe.enabled, true);
   assert.equal(ws.swipe.enabled, true);
   assert.equal(ws.swipe.leftLayerId, "gee:ndvi");
   assert.equal(ws.swipe.rightLayerId, "gee:ndvi2");
@@ -1465,4 +1498,74 @@ test("Visual QC R1 P1-3: separates AOI into Study Area & Vectors group across zh
     assert.ok(aoiZoom.className.includes("shrink-0"));
     assert.ok(view.getByRole("list").className.includes("overflow-x-hidden"));
   }
+});
+
+test("Slice I2-A: registry raster rows expose a restrained Multiply blend toggle and vectors do not", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  // Registry-native local raster (bare id, no gee: shell) grouped under local_file
+  registerLayer("manual", {
+    id: "velocity-ramp",
+    title: "los_velocity_ramp.tif",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/los_velocity_ramp.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "/mock-images/velocity.png",
+      bounds: [116.8, 31.5, 117.6, 32.1],
+    },
+  });
+  registerLayer("manual", {
+    id: "boundary-vec",
+    title: "boundary.geojson",
+    sourceKind: "local_file",
+    renderKind: "vector_geojson",
+    localSubkind: "local_vector",
+    localPath: "/data/boundary.geojson",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "vector_geojson",
+      data: { type: "FeatureCollection", features: [] },
+    },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const localGroup = view.getByTestId("gis-layer-group-local_file");
+  assert.ok(localGroup.textContent?.includes("本地文件"));
+  const rasterRow = view.getByTestId("gis-layer-row-velocity-ramp");
+  assert.equal(rasterRow.getAttribute("data-source-kind"), "local_file");
+
+  // Expand the raster row: Multiply toggle appears with text-xs (>= 12px) sizing
+  fireEvent.click(rasterRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const blendBtn = view.getByTestId("gis-layer-blend-velocity-ramp") as HTMLButtonElement;
+  assert.ok(blendBtn.textContent?.includes("正片叠底"));
+  assert.ok(blendBtn.className.includes("text-xs"));
+  assert.equal(blendBtn.getAttribute("aria-pressed"), "false");
+
+  // Toggling writes the registry single source of truth and updates pressed state
+  fireEvent.click(blendBtn);
+  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+  assert.equal(bucket.layersById["velocity-ramp"]?.style.blendMode, "multiply");
+  assert.equal(view.getByTestId("gis-layer-blend-velocity-ramp").getAttribute("aria-pressed"), "true");
+
+  // Toggling again returns to normal blending
+  fireEvent.click(view.getByTestId("gis-layer-blend-velocity-ramp"));
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["velocity-ramp"]?.style.blendMode,
+    "normal",
+  );
+
+  // Vector rows never get a raster blend toggle (checked in a fresh render so
+  // expanding the vector row does not collapse the raster details section)
+  cleanup();
+  const vectorView = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const vectorRow = vectorView.getByTestId("gis-layer-row-boundary-vec");
+  fireEvent.click(vectorRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(vectorView.queryByTestId("gis-layer-blend-boundary-vec"), null);
 });
