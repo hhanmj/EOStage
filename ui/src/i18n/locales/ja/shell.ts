@@ -976,5 +976,13 @@ export const shell: Messages["shell"] = {
     diagnosticsMirrorLabel: "ミラー",
     diagnosticsProxyModeLabel: "プロキシ",
     diagnosticsDetailLabel: "技術詳細",
+    copyUrlBtn: "URLをコピー",
+    urlCopied: "コピー済み",
+    copyUrlAria: "{source} のリリース URL をコピー",
+    slowConnectHint: "接続が遅い場合は、リリースページから手動ダウンロードできます",
+    toastAria: "新バージョンの通知",
+    toastViewUpdateBtn: "更新を確認",
+    toastSkipVersionBtn: "スキップ",
+    toastDismissAria: "更新通知を閉じる",
   },
 };

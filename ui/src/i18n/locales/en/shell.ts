@@ -976,5 +976,13 @@ export const shell: Messages["shell"] = {
     diagnosticsMirrorLabel: "Mirror",
     diagnosticsProxyModeLabel: "Proxy",
     diagnosticsDetailLabel: "Detail",
+    copyUrlBtn: "Copy URL",
+    urlCopied: "Copied",
+    copyUrlAria: "Copy {source} release URL",
+    slowConnectHint: "Taking a while? Download manually from Releases",
+    toastAria: "New version available",
+    toastViewUpdateBtn: "View Update",
+    toastSkipVersionBtn: "Skip",
+    toastDismissAria: "Dismiss update notice",
   },
 };

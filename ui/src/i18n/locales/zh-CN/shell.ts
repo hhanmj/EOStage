@@ -974,5 +974,13 @@ export const shell = {
     diagnosticsMirrorLabel: "镜像源",
     diagnosticsProxyModeLabel: "代理模式",
     diagnosticsDetailLabel: "技术详情",
+    copyUrlBtn: "复制链接",
+    urlCopied: "已复制",
+    copyUrlAria: "复制 {source} 发布页链接",
+    slowConnectHint: "连接较慢？可直接前往 Release 手动下载",
+    toastAria: "发现新版本通知",
+    toastViewUpdateBtn: "查看更新",
+    toastSkipVersionBtn: "跳过此版",
+    toastDismissAria: "关闭更新提示",
   },
 } as const;

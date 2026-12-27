@@ -56,7 +56,9 @@ const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const METADATA_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const METADATA_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALLER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const INSTALLER_HEADER_TIMEOUT: Duration = Duration::from_secs(12);
 const INSTALLER_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(22);
 const DIRECT_METADATA_FALLBACK_CAP: Duration = Duration::from_secs(4);
 const DIRECT_DOWNLOAD_FALLBACK_CAP: Duration = Duration::from_secs(10);
@@ -2849,6 +2851,47 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
     direct_download_fallback_cap: Duration,
     user_cancelled: Option<&AtomicBool>,
 ) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
+    fetch_with_validated_redirects_with_resolver_and_header_caps(
+        application,
+        initial_url,
+        initial_kind,
+        redirect_kind,
+        accept_header,
+        deadline,
+        timeout_code,
+        allow_test_loopback,
+        initial_force_system_proxy,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        proxy_fallback_attempted,
+        direct_metadata_fallback_cap,
+        direct_download_fallback_cap,
+        METADATA_HEADER_TIMEOUT,
+        INSTALLER_HEADER_TIMEOUT,
+        user_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with_validated_redirects_with_resolver_and_header_caps(
+    application: &AgentApplication,
+    initial_url: &str,
+    initial_kind: UrlAllowlistKind,
+    redirect_kind: UrlAllowlistKind,
+    accept_header: Option<&str>,
+    deadline: Instant,
+    timeout_code: &str,
+    allow_test_loopback: bool,
+    initial_force_system_proxy: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    proxy_fallback_attempted: Option<&AtomicBool>,
+    direct_metadata_fallback_cap: Duration,
+    direct_download_fallback_cap: Duration,
+    metadata_header_timeout: Duration,
+    installer_header_timeout: Duration,
+    user_cancelled: Option<&AtomicBool>,
+) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
     let initial_parsed =
         validate_url_against_allowlist(initial_url, initial_kind, allow_test_loopback)?;
     let mut current_url = initial_parsed.canonical_url.clone();
@@ -2858,10 +2901,15 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
         .get_network_settings()
         .map(|s| s.proxy_mode())
         .unwrap_or(NetworkProxyMode::Auto);
+    let hop_header_cap = if matches!(initial_kind, UrlAllowlistKind::ReleaseCheck) {
+        metadata_header_timeout
+    } else {
+        installer_header_timeout
+    };
 
     for hop_idx in 0..=MAX_REDIRECT_HOPS {
         check_user_cancelled(user_cancelled)?;
-        let _ = remaining_budget(deadline, timeout_code)?;
+        let rem = remaining_budget(deadline, timeout_code)?;
         let hop_kind = if hop_idx == 0 {
             initial_kind
         } else {
@@ -2889,17 +2937,21 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
             None
         };
 
+        // Cap response-header / TTFB wait on EVERY hop (including System/Manual proxy and
+        // ForceSystemProxy fallback) so a local proxy that accepts TCP immediately but stalls
+        // upstream never hangs for the full mirror deadline (e.g. 99s), while preserving the
+        // full `deadline` as `transfer_deadline` once response headers arrive.
+        let header_deadline = (Instant::now() + rem.min(hop_header_cap)).min(deadline);
         let attempt_deadline = if fallback_proxy.is_some() {
-            let rem = remaining_budget(deadline, timeout_code)?;
             let cap = if matches!(initial_kind, UrlAllowlistKind::ReleaseCheck) {
                 direct_metadata_fallback_cap
             } else {
                 direct_download_fallback_cap
             };
             let direct_budget = (rem / 2).min(cap).max(rem.min(Duration::from_millis(500)));
-            Instant::now() + direct_budget
+            (Instant::now() + direct_budget).min(header_deadline)
         } else {
-            deadline
+            header_deadline
         };
 
         let initial_route_mode = if use_system_proxy {
@@ -2930,12 +2982,15 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
                 if let Some(flag) = proxy_fallback_attempted {
                     flag.store(true, Ordering::Release);
                 }
+                let fallback_rem = remaining_budget(deadline, timeout_code)?;
+                let fallback_attempt_deadline =
+                    (Instant::now() + fallback_rem.min(hop_header_cap)).min(deadline);
                 send_validated_hop_with_resolver(
                     application,
                     &validated,
                     accept_header,
                     deadline,
-                    deadline,
+                    fallback_attempt_deadline,
                     timeout_code,
                     HopRouteMode::ForceSystemProxy,
                     allow_loopback_proxy_in_test,
@@ -3901,12 +3956,15 @@ fn fetch_single_hop_redirect_tag(
                 } else {
                     HopRouteMode::UseConfiguredSettings
                 };
+                let hop_rem = remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
+                let hop_attempt_deadline =
+                    (Instant::now() + hop_rem.min(METADATA_HEADER_TIMEOUT)).min(deadline);
                 let resp = send_validated_hop_with_resolver(
                     &app_clone,
                     &validated_clone,
                     None,
                     deadline,
-                    deadline,
+                    hop_attempt_deadline,
                     "UPDATE_CHECK_TIMEOUT",
                     route_mode,
                     allow_loopback_proxy_in_test,
@@ -7274,6 +7332,46 @@ fn download_and_apply_app_update_with_source_and_controls(
         max_bytes,
         system_proxy_lookup,
         stall_timeout,
+        INSTALLER_HEADER_TIMEOUT,
+        attempt_id,
+        user_cancelled,
+        on_progress,
+        true,
+    )
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_with_source_controls_and_header_caps(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_source: MetadataDiscoverySource<'_>,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    installer_header_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_with_source_and_controls_inner(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_source,
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        stall_timeout,
+        installer_header_timeout,
         attempt_id,
         user_cancelled,
         on_progress,
@@ -7294,6 +7392,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
     max_bytes: u64,
     system_proxy_lookup: &SystemProxyLookup,
     stall_timeout: Duration,
+    installer_header_timeout: Duration,
     attempt_id: Option<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
@@ -7580,7 +7679,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                         );
                         // Check upstream headers BEFORE creating updates_dir/stage_dir or temp file if rejected up front.
                         let (mut resp, _, _) =
-                            fetch_with_validated_redirects_with_resolver_and_caps(
+                            fetch_with_validated_redirects_with_resolver_and_header_caps(
                                 &app_clone,
                                 &url_owned,
                                 UrlAllowlistKind::InstallerInitial,
@@ -7595,6 +7694,8 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                                 Some(proxy_attempted_clone.as_ref()),
                                 DIRECT_METADATA_FALLBACK_CAP,
                                 DIRECT_DOWNLOAD_FALLBACK_CAP,
+                                METADATA_HEADER_TIMEOUT,
+                                installer_header_timeout,
                                 worker_uc,
                             )?;
                         check_user_cancelled(worker_uc)?;
@@ -8249,6 +8350,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                         max_bytes,
                         system_proxy_lookup,
                         stall_timeout,
+                        installer_header_timeout,
                         attempt_id,
                         user_cancelled,
                         on_progress,
@@ -14431,5 +14533,229 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             secret_san.contains("basic authentication failed"),
             "prose should not be over-redacted: {secret_san}"
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn proxy_mode_hung_gitcode_headers_fail_fast_at_header_cap_and_failover_to_github() {
+        for (mode_label, proxy_mode) in [
+            ("system-auto", insar_core::GlobalProxyMode::System),
+            ("manual", insar_core::GlobalProxyMode::Manual),
+        ] {
+            let tmp = TestTempDir::new(&format!("upd-proxy-header-cap-{mode_label}"));
+            let app = test_application(tmp.path());
+            let (asset_name, payload) = build_valid_host_installer_bytes();
+            let expected_sha = format!("{:x}", Sha256::digest(&payload));
+            let sums_body = format!("{expected_sha}  {asset_name}\n");
+            let gitcode_dl_suffix = format!("/gc/download/v0.2.0/{asset_name}");
+            let github_dl_suffix = format!("/gh/download/v0.2.0/{asset_name}");
+
+            // Local mock HTTP proxy/server: accepts TCP immediately (like a local Clash/Mihomo
+            // proxy on 127.0.0.1:7897), serves metadata + GitHub asset normally, and blackholes
+            // GitCode installer headers without closing TCP.
+            let listener =
+                TcpListener::bind("127.0.0.1:0").expect("bind proxy header-cap mock server");
+            let port = listener.local_addr().expect("mock server addr").port();
+            let base = format!("http{}127.0.0.1:{}", "://", port);
+            let proxy_url = base.clone();
+            let stop_server = Arc::new(AtomicBool::new(false));
+            let stop_server_bg = Arc::clone(&stop_server);
+            let gitcode_hits = Arc::new(AtomicUsize::new(0));
+            let gitcode_hits_bg = Arc::clone(&gitcode_hits);
+            let github_hits = Arc::new(AtomicUsize::new(0));
+            let github_hits_bg = Arc::clone(&github_hits);
+            let payload_srv = payload.clone();
+            let sums_srv = sums_body.clone();
+            let gc_dl_srv = gitcode_dl_suffix.clone();
+            let gh_dl_srv = github_dl_suffix.clone();
+
+            let server_handle = std::thread::spawn(move || {
+                let mut hung_threads = Vec::new();
+                while !stop_server_bg.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_server_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_head.lines().next().unwrap_or("").to_owned();
+
+                    if first_line.contains(&gc_dl_srv) {
+                        gitcode_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let stop_hang = Arc::clone(&stop_server_bg);
+                        hung_threads.push(std::thread::spawn(move || {
+                            let _keep_open = stream;
+                            let hang_until = Instant::now() + Duration::from_secs(10);
+                            while Instant::now() < hang_until && !stop_hang.load(Ordering::Acquire)
+                            {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                        }));
+                        continue;
+                    }
+
+                    let (status, extra_headers, body): (&str, Vec<String>, Vec<u8>) = if first_line
+                        .contains("/gh/releases/latest")
+                    {
+                        (
+                            "302 Found",
+                            vec!["Location: /hhanmj/EOStage/releases/tag/v0.2.0".to_owned()],
+                            Vec::new(),
+                        )
+                    } else if first_line.contains("/gc/api/latest") {
+                        let json = r#"{"tag_name":"v0.2.0","body":"release notes","published_at":"2026-12-01T00:00:00Z"}"#;
+                        (
+                            "200 OK",
+                            vec!["Content-Type: application/json".to_owned()],
+                            json.as_bytes().to_vec(),
+                        )
+                    } else if first_line.contains("SHA256SUMS.txt") {
+                        (
+                            "200 OK",
+                            vec!["Content-Type: text/plain".to_owned()],
+                            sums_srv.as_bytes().to_vec(),
+                        )
+                    } else if first_line.contains(&gh_dl_srv) {
+                        github_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            vec!["Content-Type: application/octet-stream".to_owned()],
+                            payload_srv.clone(),
+                        )
+                    } else {
+                        ("404 Not Found", Vec::new(), Vec::new())
+                    };
+
+                    let mut resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for hdr in extra_headers {
+                        resp.push_str(&hdr);
+                        resp.push_str("\r\n");
+                    }
+                    resp.push_str("\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                for t in hung_threads {
+                    let _ = t.join();
+                }
+            });
+
+            struct MockServerGuard {
+                stop: Arc<AtomicBool>,
+                port: u16,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for MockServerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", self.port));
+                    if let Some(handle) = self.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let server_guard = MockServerGuard {
+                stop: stop_server,
+                port,
+                handle: Some(server_handle),
+            };
+
+            let mut settings = app.0.get_network_settings().expect("get network settings");
+            settings.global_mode = Some(proxy_mode);
+            match proxy_mode {
+                insar_core::GlobalProxyMode::Manual => {
+                    settings.proxy_enabled = true;
+                    settings.proxy_url = proxy_url.clone();
+                }
+                _ => {
+                    settings.proxy_enabled = false;
+                    settings.proxy_url.clear();
+                }
+            }
+            app.0
+                .save_network_settings(&settings)
+                .expect("save proxy mode settings");
+
+            let endpoints = ReleaseDiscoveryEndpoints {
+                github_web_latest_url: format!("{base}/gh/releases/latest"),
+                github_download_base_url: format!("{base}/gh/download"),
+                gitcode_api_latest_url: format!("{base}/gc/api/latest"),
+                gitcode_download_base_url: format!("{base}/gc/download"),
+                github_api_latest_url: format!("{base}/gh/api/latest"),
+            };
+            let events: Arc<Mutex<Vec<AppUpdateDownloadProgress>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let events_cb = Arc::clone(&events);
+            let in_flight = AtomicBool::new(false);
+            let req = AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                attempt_id: Some(format!("attempt-proxy-cap-{mode_label}")),
+                asset_name: Some(asset_name.to_owned()),
+                expected_sha256: Some(expected_sha.clone()),
+                launch_after_download: Some(false),
+            };
+
+            let start = Instant::now();
+            let res = download_and_apply_app_update_with_source_controls_and_header_caps(
+                &app,
+                tmp.path(),
+                "0.1.4",
+                &req,
+                MetadataDiscoverySource::MultiChannel(&endpoints),
+                &in_flight,
+                true,
+                true,
+                MAX_INSTALLER_BYTES,
+                &SystemProxyLookup::Fixed(Some(proxy_url)),
+                INSTALLER_STREAM_STALL_TIMEOUT,
+                Duration::from_millis(900),
+                Some(format!("attempt-proxy-cap-{mode_label}")),
+                None,
+                Some(Arc::new(move |ev| {
+                    events_cb.lock().expect("lock events").push(ev);
+                })),
+            )
+            .unwrap_or_else(|e| {
+                panic!("mode {mode_label}: hung gitcode headers must fail over to github: {e}")
+            });
+            let elapsed = start.elapsed();
+
+            drop(server_guard);
+
+            assert_eq!(res.sha256, expected_sha);
+            assert!(
+                elapsed < Duration::from_secs(6),
+                "mode {mode_label}: must time out at 900ms header cap instead of 99s mirror deadline, got {elapsed:?}"
+            );
+            assert_eq!(
+                gitcode_hits.load(Ordering::SeqCst),
+                1,
+                "mode {mode_label}: gitcode primary mirror should be attempted once"
+            );
+            assert_eq!(
+                github_hits.load(Ordering::SeqCst),
+                1,
+                "mode {mode_label}: github secondary mirror should serve installer after failover"
+            );
+
+            let recorded = events.lock().expect("lock events");
+            let switch_ev = recorded
+                .iter()
+                .find(|ev| ev.switching_from.as_deref() == Some("gitcode"))
+                .unwrap_or_else(|| {
+                    panic!("mode {mode_label}: expected connecting mirror-switch event to github")
+                });
+            assert_eq!(switch_ev.phase, "connecting");
+            assert_eq!(switch_ev.mirror.as_deref(), Some("github"));
+            assert_eq!(switch_ev.switch_reason.as_deref(), Some("timeout"));
+        }
     }
 }

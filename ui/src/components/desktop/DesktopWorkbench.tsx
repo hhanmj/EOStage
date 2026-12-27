@@ -327,6 +327,7 @@ import {
   canInstallInApp,
   computeNextUpdateCheckDelayMs,
   createUpdateAttemptId,
+  formatVersionDisplay,
   isUpdateCancelledError,
   isVersionSkipped,
   resolveAppUpdateErrorDisplay,
@@ -1218,6 +1219,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     readAutoCheckEnabled()
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [dismissedUpdateToastVersion, setDismissedUpdateToastVersion] = useState<string | null>(null);
+  const [hasOpenedUpdateDialogForVersion, setHasOpenedUpdateDialogForVersion] = useState<string | null>(null);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
   const [updateDownloadProgress, setUpdateDownloadProgress] =
     useState<AppUpdateDownloadProgress | null>(null);
@@ -1228,6 +1231,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const inFlightUpdateCheckPromiseRef =
     useRef<Promise<CoordinatedUpdateCheckOutcome> | null>(null);
   const consecutiveUpdateFailuresRef = useRef(0);
+  const coldStartUpdateCheckDoneRef = useRef(false);
   const updateInstallInFlightRef = useRef(false);
   const updateInstallBusyVersionRef = useRef<string | null>(null);
   const updateInstallAttemptIdRef = useRef<string | null>(null);
@@ -1552,6 +1556,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return latestUpdateResult;
   }, [latestUpdateResult, skippedUpdateVersion]);
 
+  const availableUpdateNormVersion = useMemo(
+    () => normalizeVersionTag(availableTitlebarUpdate?.latest_version),
+    [availableTitlebarUpdate?.latest_version]
+  );
+
+  useEffect(() => {
+    if (updateDialogOpen && availableUpdateNormVersion) {
+      setHasOpenedUpdateDialogForVersion(availableUpdateNormVersion);
+    }
+  }, [updateDialogOpen, availableUpdateNormVersion]);
+
   const hasUnreadUpdateNotice = useMemo(() => {
     if (!availableTitlebarUpdate?.has_update || !availableTitlebarUpdate.latest_version) {
       return false;
@@ -1599,13 +1614,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       );
       nextTimer = window.setTimeout(() => {
         nextTimer = null;
-        void runBackgroundCheck();
+        void runBackgroundCheck(false);
       }, delayMs);
     };
 
-    const runBackgroundCheck = async () => {
+    const runBackgroundCheck = async (bypassCooldown = false) => {
       if (cancelled) return;
-      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+      if (!bypassCooldown && !shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
         scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
         return;
       }
@@ -1626,7 +1641,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       clearScheduledTimer();
-      void runBackgroundCheck();
+      void runBackgroundCheck(false);
     };
 
     const onOnline = () => {
@@ -1634,8 +1649,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       triggerIfDue();
     };
 
-    // Dynamically schedule next check from `lastCheckAt + 6h - now` instead of a blind 6h interval.
-    scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+    // On desktop cold start (once per process/window mount), run one background check after
+    // UPDATE_CHECK_STARTUP_DELAY_MS even if lastUpdateCheckAt is inside the 6-hour cooldown,
+    // while preserving the 6-hour cooldown for subsequent focus and periodic timer checks.
+    if (!coldStartUpdateCheckDoneRef.current) {
+      nextTimer = window.setTimeout(() => {
+        nextTimer = null;
+        coldStartUpdateCheckDoneRef.current = true;
+        void runBackgroundCheck(true);
+      }, UPDATE_CHECK_STARTUP_DELAY_MS);
+    } else {
+      scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+    }
     window.addEventListener("focus", triggerIfDue);
     window.addEventListener("online", onOnline);
     return () => {
@@ -13917,6 +13942,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     () => onboardingResolved && !welcomeOnboardingOpen
   );
 
+  const showAvailableUpdateToast = Boolean(
+    availableTitlebarUpdate?.has_update &&
+      availableUpdateNormVersion &&
+      !updateDialogOpen &&
+      !welcomeOnboardingOpen &&
+      (onboardingResolved || !isTauriDesktopHost()) &&
+      dismissedUpdateToastVersion !== availableUpdateNormVersion &&
+      hasOpenedUpdateDialogForVersion !== availableUpdateNormVersion
+  );
+
   useEffect(() => {
     if (onboardingResolved && !welcomeOnboardingOpen && !workbenchMountReady) {
       setWorkbenchMountReady(true);
@@ -15434,6 +15469,73 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               navigate("settings");
             }}
           />
+
+          {showAvailableUpdateToast && availableTitlebarUpdate && (
+            <div
+              role="status"
+              aria-live="polite"
+              aria-label={translate("shell.appUpdate.toastAria")}
+              data-testid="app-update-available-toast"
+              className="fixed top-14 right-4 z-[2450] flex max-w-[340px] flex-col gap-2.5 rounded-card border border-sp-line bg-sp-surface p-3.5 text-sp-text shadow-overlay"
+            >
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-semibold leading-snug text-sp-text truncate">
+                    {translate("shell.appUpdate.foundTitle", {
+                      version: formatVersionDisplay(availableTitlebarUpdate.latest_version),
+                    })}
+                  </div>
+                  <div className="mt-0.5 text-xs leading-snug text-sp-text-muted">
+                    {translate("shell.appUpdate.notificationDetail")}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="app-update-toast-dismiss-btn"
+                  aria-label={translate("shell.appUpdate.toastDismissAria")}
+                  onClick={() => setDismissedUpdateToastVersion(availableUpdateNormVersion)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  data-testid="app-update-toast-skip-btn"
+                  onClick={() => {
+                    const targetVer = availableTitlebarUpdate.latest_version;
+                    if (!targetVer) return;
+                    if (
+                      updateInstallBusyVersionRef.current &&
+                      normalizeVersionTag(targetVer) === updateInstallBusyVersionRef.current
+                    ) {
+                      void cancelAppUpdateInstall(targetVer, { silent: true });
+                    }
+                    writeSkippedUpdateVersion(targetVer);
+                    setSkippedUpdateVersion(targetVer);
+                  }}
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+                >
+                  {translate("shell.appUpdate.toastSkipVersionBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="app-update-toast-view-btn"
+                  onClick={() => {
+                    setHasOpenedUpdateDialogForVersion(availableUpdateNormVersion);
+                    if (availableTitlebarUpdate.latest_version) {
+                      markUpdateNotificationRead(availableTitlebarUpdate.latest_version);
+                    }
+                    setUpdateDialogOpen(true);
+                  }}
+                  className="inline-flex h-7 items-center rounded-sp-sm bg-[#18181b] px-3 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
+                >
+                  {translate("shell.appUpdate.toastViewUpdateBtn")}
+                </button>
+              </div>
+            </div>
+          )}
 
           <AppUpdateDialog
             open={updateDialogOpen}

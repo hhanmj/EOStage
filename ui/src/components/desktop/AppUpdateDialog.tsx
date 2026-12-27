@@ -22,6 +22,7 @@ import {
   type AppUpdateCheckResultView,
   type AppUpdateDownloadProgress,
   type AppUpdateStructuredError,
+  UPDATE_SLOW_CONNECT_THRESHOLD_MS,
   canInstallInApp,
   computeUpdateDownloadPercent,
   createUpdateAttemptId,
@@ -36,6 +37,7 @@ import {
   normalizeVersionTag,
   readAutoUpdateEnabled,
   resolveAppUpdateErrorDisplay,
+  resolveDisplayReleaseUrls,
   resolveInstallSuccessMessage,
   resolveManualDownloadLinks,
   shouldAcceptUpdateProgressEvent,
@@ -64,6 +66,7 @@ export interface AppUpdateDialogProps {
     version: string,
     options?: { silent?: boolean }
   ) => Promise<void> | void;
+  slowConnectThresholdMs?: number;
   onClose: () => void;
   onSkipVersion: (version: string) => void;
 }
@@ -127,6 +130,7 @@ export function AppUpdateDialog({
   statusByVersion: controlledStatusByVersion,
   onStartDownload,
   onCancelDownload,
+  slowConnectThresholdMs = UPDATE_SLOW_CONNECT_THRESHOLD_MS,
   onClose,
   onSkipVersion,
 }: AppUpdateDialogProps) {
@@ -194,21 +198,52 @@ export function AppUpdateDialog({
     : scopedStandaloneStatus;
   const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
   const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
+  const [copiedUrlTarget, setCopiedUrlTarget] = useState<"github" | "gitcode" | null>(null);
+  const [showSlowConnectEscape, setShowSlowConnectEscape] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const urlCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isConnectingPhase =
+    open && effectiveDownloading && (!effectiveProgress || effectiveProgress.phase === "connecting");
 
   useEffect(() => {
     setDiagnosticsExpanded(false);
     setDiagnosticsCopied(false);
+    setCopiedUrlTarget(null);
     if (copiedTimerRef.current) {
       clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = null;
     }
+    if (urlCopiedTimerRef.current) {
+      clearTimeout(urlCopiedTimerRef.current);
+      urlCopiedTimerRef.current = null;
+    }
   }, [open, effectiveStatusMessage?.text, effectiveStatusMessage?.diagnostic?.code]);
+
+  useEffect(() => {
+    setShowSlowConnectEscape(false);
+    if (!isConnectingPhase) {
+      return;
+    }
+    const delayMs = Math.max(0, slowConnectThresholdMs);
+    const timer = setTimeout(() => {
+      setShowSlowConnectEscape(true);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [
+    isConnectingPhase,
+    slowConnectThresholdMs,
+    effectiveProgress?.attempt_id,
+    effectiveProgress?.mirror,
+    activeVersionKey,
+  ]);
 
   useEffect(() => {
     return () => {
       if (copiedTimerRef.current) {
         clearTimeout(copiedTimerRef.current);
+      }
+      if (urlCopiedTimerRef.current) {
+        clearTimeout(urlCopiedTimerRef.current);
       }
     };
   }, []);
@@ -229,6 +264,25 @@ export function AppUpdateDialog({
       }, 2000);
     } catch {
       // Ignore clipboard write errors in restricted webviews
+    }
+  };
+
+  const handleCopyReleaseUrl = async (target: "github" | "gitcode", url: string) => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      setCopiedUrlTarget(target);
+      if (urlCopiedTimerRef.current) {
+        clearTimeout(urlCopiedTimerRef.current);
+      }
+      urlCopiedTimerRef.current = setTimeout(() => {
+        setCopiedUrlTarget(null);
+        urlCopiedTimerRef.current = null;
+      }, 2000);
+    } catch {
+      // Ignore clipboard write errors in restricted webviews without false copied state
     }
   };
 
@@ -334,6 +388,7 @@ export function AppUpdateDialog({
   const mirrorLabel = formatUpdateMirrorLabel(effectiveProgress?.mirror, t);
   const mirrorSwitchNotice = formatUpdateSwitchNotice(effectiveProgress, t);
   const manualLinks = resolveManualDownloadLinks(activeSnapshot);
+  const releaseDisplayUrls = resolveDisplayReleaseUrls(activeSnapshot);
   const canStartInApp = canInstallInApp(activeSnapshot);
   const canDownloadInBackgroundOnClick =
     !effectiveDownloading && !anyControlledDownloadInFlight && canStartInApp;
@@ -648,6 +703,34 @@ export function AppUpdateDialog({
                 />
               )}
             </div>
+            {showSlowConnectEscape && (
+              <div
+                data-testid="update-dialog-slow-connect-manual"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-sp-line/60 pt-2 text-xs text-sp-text-muted"
+              >
+                <span>{t("shell.appUpdate.slowConnectHint")}</span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="update-dialog-slow-connect-github"
+                    onClick={() => void openExternalUrl(releaseDisplayUrls.githubUrl)}
+                    className="inline-flex items-center gap-1 font-medium text-sp-text-secondary hover:text-sp-text underline underline-offset-2 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <span>GitHub</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="update-dialog-slow-connect-gitcode"
+                    onClick={() => void openExternalUrl(releaseDisplayUrls.gitcodeUrl)}
+                    className="inline-flex items-center gap-1 font-medium text-sp-text-secondary hover:text-sp-text underline underline-offset-2 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <span>GitCode</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -788,6 +871,74 @@ export function AppUpdateDialog({
                   )}
                 </div>
               )}
+            {effectiveStatusMessage.kind === "error" && (
+              <div className="flex flex-col gap-1.5 rounded-sp-sm border border-sp-line/70 bg-sp-surface/80 p-2 text-sp-text-secondary">
+                <div className="flex items-center gap-2">
+                  <span className="w-14 shrink-0 text-xs font-medium text-sp-text-muted">
+                    GitHub
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="update-dialog-release-url-github"
+                    title={releaseDisplayUrls.githubUrl}
+                    onClick={() => void openExternalUrl(releaseDisplayUrls.githubUrl)}
+                    className="min-w-0 flex-1 truncate text-left font-mono text-xs text-sp-text hover:underline underline-offset-2 cursor-pointer"
+                  >
+                    {releaseDisplayUrls.githubUrl}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="update-dialog-copy-url-github"
+                    aria-label={t("shell.appUpdate.copyUrlAria", { source: "GitHub" })}
+                    onClick={() => void handleCopyReleaseUrl("github", releaseDisplayUrls.githubUrl)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                  >
+                    {copiedUrlTarget === "github" ? (
+                      <Check className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Copy className="h-3 w-3 shrink-0" />
+                    )}
+                    <span>
+                      {copiedUrlTarget === "github"
+                        ? t("shell.appUpdate.urlCopied")
+                        : t("shell.appUpdate.copyUrlBtn")}
+                    </span>
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="w-14 shrink-0 text-xs font-medium text-sp-text-muted">
+                    GitCode
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="update-dialog-release-url-gitcode"
+                    title={releaseDisplayUrls.gitcodeUrl}
+                    onClick={() => void openExternalUrl(releaseDisplayUrls.gitcodeUrl)}
+                    className="min-w-0 flex-1 truncate text-left font-mono text-xs text-sp-text hover:underline underline-offset-2 cursor-pointer"
+                  >
+                    {releaseDisplayUrls.gitcodeUrl}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="update-dialog-copy-url-gitcode"
+                    aria-label={t("shell.appUpdate.copyUrlAria", { source: "GitCode" })}
+                    onClick={() => void handleCopyReleaseUrl("gitcode", releaseDisplayUrls.gitcodeUrl)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                  >
+                    {copiedUrlTarget === "gitcode" ? (
+                      <Check className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Copy className="h-3 w-3 shrink-0" />
+                    )}
+                    <span>
+                      {copiedUrlTarget === "gitcode"
+                        ? t("shell.appUpdate.urlCopied")
+                        : t("shell.appUpdate.copyUrlBtn")}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
