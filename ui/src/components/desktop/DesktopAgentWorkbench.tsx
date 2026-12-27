@@ -1,4 +1,5 @@
 import { taskOutputDir } from "@/shell/api/taskLogic";
+import { rememberLastDownloadDir } from "@/lib/lastDownloadDir";
 import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
@@ -7165,6 +7166,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (!bridge?.agent) return;
     try {
       setActionError(null);
+      if (typeof outputDir === "string" && outputDir.trim()) {
+        rememberLastDownloadDir(outputDir.trim());
+      }
       const rawSnapshot =
         typeof options?.nisarSubset === "boolean" &&
         baseSnapshot &&

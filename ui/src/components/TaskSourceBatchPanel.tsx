@@ -48,6 +48,7 @@ import {
   readLastDownloadDir,
   rememberLastDownloadDir,
   resolvePreferredDownloadDir,
+  rollbackLastDownloadDirIfCurrent,
 } from "@/lib/lastDownloadDir";
 import {
   createDownloadAcquisitionDraft,
@@ -541,10 +542,16 @@ export function TaskSourceBatchPanel({
     if (!acquireSourceMutationInFlight(taskId)) {
       throw new Error(t("downloads.sourceBatch.guardUnavailable"));
     }
+    const previousLastDownloadDir = readLastDownloadDir();
+    const optimisticOutputRoot = confirmed.outputRoot.trim();
+    let successorPersisted = false;
     try {
       setMutationBusy(true);
       setMutationError(null);
       setMutationNotice(null);
+      if (confirmed.outputRoot.trim()) {
+        rememberLastDownloadDir(confirmed.outputRoot.trim());
+      }
       const currentGen = ++mutationGeneration.current;
       const initialTaskId = taskId;
       const newTaskId = uniqueId("download-task");
@@ -624,6 +631,7 @@ export function TaskSourceBatchPanel({
         if (isDirectOk && membershipFound) {
           const finished = finishSourceMutation(gate, true);
           if (!finished) throw new Error(t("downloads.sourceBatch.guardUnavailable"));
+          successorPersisted = true;
           if (confirmed.outputRoot.trim()) {
             rememberLastDownloadDir(confirmed.outputRoot.trim());
           }
@@ -652,6 +660,9 @@ export function TaskSourceBatchPanel({
         }
       }
     } catch (lockError) {
+      if (!successorPersisted && optimisticOutputRoot) {
+        rollbackLastDownloadDirIfCurrent(optimisticOutputRoot, previousLastDownloadDir);
+      }
       if (activeTaskIdRef.current === taskId) {
         setMutationBusy(false);
         setMutationError(formatBridgeError(lockError));

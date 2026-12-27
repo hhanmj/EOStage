@@ -28,6 +28,7 @@ import {
 } from "./DesktopGuidedTour";
 import { recordSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
 import {
+  computeXyzTileCoverageBbox,
   estimateXyzTilesForBbox,
   getXyzSourceMaxZoom,
   normalizeXyzZooms,
@@ -1999,6 +2000,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setActiveLocalPmTiles(next);
   }, []);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
+  const xyzTileCoverageBbox = useMemo(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1" || !workingAoi) return null;
+    const opts = getWorkbenchToolOptions();
+    const zooms =
+      Array.isArray(opts.xyzTileZooms) && opts.xyzTileZooms.length > 0
+        ? opts.xyzTileZooms
+        : typeof opts.xyzTileZoom === "number"
+          ? [opts.xyzTileZoom]
+          : [];
+    return computeXyzTileCoverageBbox(workingAoi, zooms, { source: opts.xyzTileSource })?.bbox ?? null;
+  }, [activeResourceId, workingAoi, toolOptionsNonce]);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
     return subscribeWorkbenchToolOptions(() => {
@@ -9672,6 +9684,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [abandonPendingNisarMultiLevelSubmission]);
 
   const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
+    if (request.output_root?.trim()) {
+      rememberLastDownloadDir(request.output_root.trim());
+    }
     const alreadyConfirmed =
       nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
     let outcome: NisarSubsetSubmissionOutcome | null = null;
@@ -15417,6 +15432,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
               onSendToAgent={handleSendManualWorkbenchToAgent}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
+              xyzTileCoverageBbox={xyzTileCoverageBbox}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
@@ -15878,6 +15894,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const targetIds = [...confirmed.selectedProductIds];
               const cleanOut = confirmed.outputRoot.trim();
               if (cleanOut) {
+                rememberLastDownloadDir(cleanOut);
                 if (dedicatedAction === "xyz_tiles") {
                   updateWorkbenchToolOptions({ xyzTileOutputDir: cleanOut });
                 } else if (dedicatedAction === "dem_download") {
@@ -16655,7 +16672,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               }
             };
-            // Non-blocking handoff: close modal and open Download Center BEFORE any await (<100ms).
+            // Non-blocking handoff: persist chosen directory, close modal and open Download Center BEFORE any await (<100ms).
+            if (!agentConfirmBatchMatch && confirmed.outputRoot.trim()) {
+              rememberLastDownloadDir(confirmed.outputRoot.trim());
+            }
             opticalDraftRequestSeqRef.current += 1;
             setConfirmedDownloadSettings(nextConfirmedSettings);
             setPendingDownloadPreparations((prev) => [
@@ -16735,6 +16755,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }}
             onClose={() => setLandsatDownloadRequest((current) => (current === req ? null : current))}
             onDeferToDownloadCenter={(confirmed, execute, _requestId, preassignedTaskId) => {
+              if (!req.isAgentSessionBatch && confirmed.outputRoot.trim()) {
+                rememberLastDownloadDir(confirmed.outputRoot.trim());
+              }
               const prepId = `prep-landsat-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
               const deliveryForm = String(
                 confirmed.acquisition.frozenParameters?.delivery_form ?? "complete_asset_set"
@@ -16865,6 +16888,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              if (request.output_root?.trim()) {
+                rememberLastDownloadDir(request.output_root.trim());
+              }
               let res;
               try {
                 res = await startOpticalDerivedClipOrMosaicTask(request);
@@ -17072,6 +17098,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : undefined
           }
           onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds, concatAdjacentFrames }) => {
+            if (cleanOut?.trim()) {
+              rememberLastDownloadDir(cleanOut.trim());
+            }
             const session = nisarMultiLevelModalSession;
             if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
             const confirmSearchToken = searchRunTokenRef.current;
@@ -17224,6 +17253,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           }}
           onSubmitBackgroundBatchSubset={async ({ requests, mosaicAdjacentFrames }) => {
+            if (requests[0]?.outputDir?.trim()) {
+              rememberLastDownloadDir(requests[0].outputDir.trim());
+            }
             const res = (await submitNisarSubsetDownloadBatch(
               requests.map((req) => ({
                 url: req.url,

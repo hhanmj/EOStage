@@ -59,6 +59,7 @@ export const panels: Messages["panels"] = {
     globalViewUnrestricted: "全球表示 / 制限なし",
     legendAoiBoundary: "AOI 境界",
     legendDemExtent: "DEM ダウンロード範囲",
+    legendXyzTileCoverageExtent: "タイル対象範囲",
     ascending: "上昇軌道",
     descending: "下降軌道",
     optical: "光学",

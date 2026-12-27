@@ -884,6 +884,100 @@ export function estimateXyzTilesForBbox(
   };
 }
 
+export interface XyzTileCoverageEnvelope {
+  bbox: Bbox;
+  zoom: number;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  cols: number;
+  rows: number;
+  tileCount: number;
+}
+
+const MERCATOR_MAX_LAT = 85.051129;
+
+/**
+ * Computes the exact Web Mercator tile-grid bounding polygon envelope covering
+ * `bbox` at the primary (finest) selected zoom level, clamped to valid WGS84
+ * coordinates. Returns `null` when the AOI or zoom selection is empty/invalid.
+ */
+export function computeXyzTileCoverageBbox(
+  bbox: EstimatorBboxInput | null | undefined,
+  zoomsInput: readonly number[] | null | undefined,
+  options: {
+    source?: string | null;
+    maxZoomOverride?: number | null;
+  } = {},
+): XyzTileCoverageEnvelope | null {
+  if (!bbox) return null;
+  let rawWest: number;
+  let rawSouth: number;
+  let rawEast: number;
+  let rawNorth: number;
+  if (Array.isArray(bbox)) {
+    if (bbox.length !== 4) return null;
+    [rawWest, rawSouth, rawEast, rawNorth] = bbox;
+  } else {
+    const obj = bbox as Bbox;
+    rawWest = obj.west;
+    rawSouth = obj.south;
+    rawEast = obj.east;
+    rawNorth = obj.north;
+  }
+  if (
+    ![rawWest, rawSouth, rawEast, rawNorth].every(
+      (v) => typeof v === "number" && Number.isFinite(v),
+    )
+  ) {
+    return null;
+  }
+  if (rawWest >= rawEast || rawSouth >= rawNorth) {
+    return null;
+  }
+  const normalizedBbox: Bbox = {
+    west: rawWest,
+    south: rawSouth,
+    east: rawEast,
+    north: rawNorth,
+  };
+  const zooms = normalizeXyzZooms(
+    zoomsInput,
+    null,
+    options.maxZoomOverride ?? options.source ?? 22,
+  );
+  if (zooms.length === 0) return null;
+  const zoom = zooms[zooms.length - 1]!;
+  const x0 = lon2tile(normalizedBbox.west, zoom);
+  const x1 = lon2tile(normalizedBbox.east, zoom);
+  const y0 = lat2tile(normalizedBbox.north, zoom);
+  const y1 = lat2tile(normalizedBbox.south, zoom);
+  const xMin = Math.min(x0, x1);
+  const xMax = Math.max(x0, x1);
+  const yMin = Math.min(y0, y1);
+  const yMax = Math.max(y0, y1);
+  const n = Math.pow(2, zoom);
+  const west = Math.max(-180, Math.min(180, tileXToLon(xMin, n)));
+  const east = Math.max(-180, Math.min(180, tileXToLon(xMax + 1, n)));
+  const north = Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, tileYToLat(yMin, n)));
+  const south = Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, tileYToLat(yMax + 1, n)));
+  if (west >= east || south >= north) return null;
+  const cols = xMax - xMin + 1;
+  const rows = yMax - yMin + 1;
+  return {
+    bbox: { west, south, east, north },
+    zoom,
+    xMin,
+    xMax,
+    yMin,
+    yMax,
+    cols,
+    rows,
+    tileCount: cols * rows,
+  };
+}
+
 export function formatTileCount(count: number): string {
   return count.toLocaleString("en-US");
 }

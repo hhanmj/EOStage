@@ -60,6 +60,7 @@ export const panels: Messages["panels"] = {
     globalViewUnrestricted: "Global view / Unrestricted",
     legendAoiBoundary: "AOI boundary",
     legendDemExtent: "DEM download extent",
+    legendXyzTileCoverageExtent: "Tile coverage extent",
     ascending: "Ascending",
     descending: "Descending",
     optical: "Optical",

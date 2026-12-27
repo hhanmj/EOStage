@@ -57,6 +57,7 @@ export const panels = {
     globalViewUnrestricted: "全球视图 / 未设限",
     legendAoiBoundary: "AOI 真实边界",
     legendDemExtent: "DEM 下载范围",
+    legendXyzTileCoverageExtent: "瓦片覆盖范围",
     ascending: "升轨",
     descending: "降轨",
     optical: "光学",

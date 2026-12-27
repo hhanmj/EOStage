@@ -232,59 +232,63 @@ function syncCollection(
   } else {
     map.addSource(sourceId, { type: "geojson", data: data as never });
   }
+  const isAoi = layerId === "globe-aoi-fill";
+  const casingId = `${layerId}-casing`;
   const outlineId = `${layerId}-outline`;
+  const vis = visible ? "visible" : "none";
   const effectiveLineOpacity = visible ? (style.lineOpacity ?? 1) : 0;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
       type: "fill",
       source: sourceId,
-      layout: { visibility: visible ? "visible" : "none" },
+      layout: { visibility: vis },
       paint: { "fill-color": style.fill, "fill-opacity": style.fillOpacity },
     });
   } else {
-    map.setLayoutProperty(layerId, "visibility", visible ? "visible" : "none");
+    map.setLayoutProperty(layerId, "visibility", vis);
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
-  const baseOutlineOpacity = layerId === "globe-aoi-fill" ? 0 : effectiveLineOpacity;
+  if (isAoi) {
+    const casingOpacity = 0.85 * effectiveLineOpacity;
+    if (!map.getLayer(casingId)) {
+      map.addLayer({
+        id: casingId,
+        type: "line",
+        source: sourceId,
+        layout: {
+          visibility: vis,
+          "line-join": "round",
+          "line-cap": "round",
+        },
+        paint: {
+          "line-color": "#ffffff",
+          "line-width": 5,
+          "line-opacity": casingOpacity,
+        },
+      });
+    } else {
+      map.setLayoutProperty(casingId, "visibility", vis);
+      map.setPaintProperty(casingId, "line-opacity", casingOpacity);
+    }
+  }
   if (!map.getLayer(outlineId)) {
     map.addLayer({
       id: outlineId,
       type: "line",
       source: sourceId,
-      layout: { visibility: visible ? "visible" : "none" },
+      layout: isAoi
+        ? { visibility: vis, "line-join": "round", "line-cap": "round" }
+        : { visibility: vis },
       paint: {
         "line-color": style.line,
         "line-width": style.width,
-        "line-opacity": baseOutlineOpacity,
+        "line-opacity": effectiveLineOpacity,
       },
     });
   } else {
-    map.setLayoutProperty(outlineId, "visibility", visible ? "visible" : "none");
-    map.setPaintProperty(outlineId, "line-opacity", baseOutlineOpacity);
-  }
-  if (layerId === "globe-aoi-fill") {
-    const topOutlineId = "globe-aoi-top-outline";
-    const aoiAnchor = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
-    if (!map.getLayer(topOutlineId)) {
-      map.addLayer(
-        {
-          id: topOutlineId,
-          type: "line",
-          source: sourceId,
-          layout: { visibility: visible ? "visible" : "none" },
-          paint: {
-            "line-color": style.line,
-            "line-width": style.width,
-            "line-opacity": effectiveLineOpacity,
-          },
-        },
-        aoiAnchor,
-      );
-    } else {
-      map.setLayoutProperty(topOutlineId, "visibility", visible ? "visible" : "none");
-      map.setPaintProperty(topOutlineId, "line-opacity", effectiveLineOpacity);
-    }
+    map.setLayoutProperty(outlineId, "visibility", vis);
+    map.setPaintProperty(outlineId, "line-opacity", effectiveLineOpacity);
   }
 }
 
@@ -683,6 +687,7 @@ function syncExtraVectorLayers(
   for (const layer of layers) {
     const sourceId = `globe-extra-${layer.id}`;
     const fillId = `${sourceId}-fill`;
+    const casingId = `${sourceId}-casing`;
     const lineId = `${sourceId}-line`;
     nextIds.add(sourceId);
     const data = normalizeVectorGeoJson(layer.geojson);
@@ -712,12 +717,46 @@ function syncExtraVectorLayers(
       map.setPaintProperty(fillId, "fill-color", layer.fillColor);
       map.setPaintProperty(fillId, "fill-opacity", effectiveFillOpacity);
     }
+    if (layer.casingColor) {
+      const casingWidth = layer.casingWidth ?? (layer.lineWidth ?? 2) + 2;
+      const casingOpacity = (layer.casingOpacity ?? 0.65) * opacity;
+      const casingBefore = map.getLayer(lineId) ? lineId : anchor;
+      if (!map.getLayer(casingId)) {
+        map.addLayer(
+          {
+            id: casingId,
+            type: "line",
+            source: sourceId,
+            layout: {
+              "line-join": "round",
+              "line-cap": "round",
+            },
+            paint: {
+              "line-color": layer.casingColor,
+              "line-width": casingWidth,
+              "line-opacity": casingOpacity,
+            },
+          },
+          casingBefore,
+        );
+      } else {
+        map.setPaintProperty(casingId, "line-color", layer.casingColor);
+        map.setPaintProperty(casingId, "line-width", casingWidth);
+        map.setPaintProperty(casingId, "line-opacity", casingOpacity);
+      }
+    } else if (map.getLayer(casingId)) {
+      map.removeLayer(casingId);
+    }
     if (!map.getLayer(lineId)) {
       map.addLayer(
         {
           id: lineId,
           type: "line",
           source: sourceId,
+          layout: {
+            "line-join": "round",
+            "line-cap": "round",
+          },
           paint: {
             "line-color": layer.strokeColor,
             "line-width": layer.lineWidth ?? 2,
@@ -736,7 +775,7 @@ function syncExtraVectorLayers(
 
   for (const staleId of Array.from(activeIds)) {
     if (nextIds.has(staleId)) continue;
-    for (const lid of [`${staleId}-line`, `${staleId}-fill`]) {
+    for (const lid of [`${staleId}-line`, `${staleId}-casing`, `${staleId}-fill`]) {
       if (map.getLayer(lid)) map.removeLayer(lid);
     }
     if (map.getSource(staleId)) map.removeSource(staleId);
@@ -897,7 +936,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
   // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
   //   1. Basemap & rasters (<= ANCHOR_RASTER_TOP) & Swipe (<= ANCHOR_SWIPE_CLIP)
   //   2. Place labels (<= ANCHOR_PLACE_LABELS)
-  //   3. Hollow AOI outline + catalog footprint outlines & hover/selected halos
+  //   3. Hollow AOI (white outer casing + yellow outline) + catalog footprint outlines & hover/selected halos
   //      (<= ANCHOR_CATALOG_FOOTPRINTS, strictly below user vectors, deck, and edit handles)
   //   4. User vectors (<= ANCHOR_VECTOR_TOP) & deck.gl overlays (<= ANCHOR_DECK_TOP)
   //   5. Active AOI draw/edit handles (<= ANCHOR_AOI_TOP)
@@ -906,6 +945,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
     : undefined;
   const footprintOrder = [
     "globe-aoi-fill",
+    "globe-aoi-fill-casing",
     "globe-aoi-fill-outline",
     "globe-hovered-halo",
     "globe-scene-fill-outline",
@@ -931,7 +971,6 @@ function ensureAoiOnTop(map: MapLibreMap): void {
 
   const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
   const aoiEditOrder = [
-    "globe-aoi-top-outline",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -1747,7 +1786,7 @@ export function WorkbenchGlobeMap({
           if (hitSceneId) {
             onAoiHoverRef.current?.(null);
           } else {
-            const aoiLayers = ["globe-aoi-fill", "globe-aoi-fill-outline", "globe-aoi-top-outline"].filter((id) => Boolean(map.getLayer(id)));
+            const aoiLayers = ["globe-aoi-fill", "globe-aoi-fill-casing", "globe-aoi-fill-outline"].filter((id) => Boolean(map.getLayer(id)));
             const aoiHits = aoiLayers.length > 0
               ? map.queryRenderedFeatures(event.point as never, { layers: aoiLayers })
               : [];

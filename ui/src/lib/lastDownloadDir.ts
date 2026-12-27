@@ -267,6 +267,30 @@ export function rememberLastDownloadDir(
 }
 
 /**
+ * Roll back an optimistic `rememberLastDownloadDir` write when the caller's
+ * submission fails, only if no newer confirmation has overwritten it since.
+ */
+export function rollbackLastDownloadDirIfCurrent(
+  expectedCurrentDir: string,
+  previousDir: string,
+): void {
+  const currentKey = normalizeOutputDirForCompare(readLastDownloadDir());
+  const expectedKey = normalizeOutputDirForCompare(expectedCurrentDir);
+  if (!expectedKey || currentKey !== expectedKey) return;
+  const cleanPrev = nonTemporaryOutputDir(previousDir);
+  if (cleanPrev) {
+    rememberLastDownloadDir(cleanPrev);
+    return;
+  }
+  hydrationEpoch += 1;
+  lastValidatedDir = "";
+  lastValidatedEpoch = hydrationEpoch;
+  pendingOptimisticDir = null;
+  safeWriteStorage("");
+  notifyListeners("");
+}
+
+/**
  * Reconcile the synchronous `localStorage` value with the desktop backend's
  * disk-validated `desktop_last_download_dir_get`. If the saved folder is
  * missing, unmounted, replaced by a file, or symlinked into temp, returns `""`
