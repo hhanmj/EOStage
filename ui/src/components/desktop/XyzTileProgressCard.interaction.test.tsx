@@ -156,6 +156,9 @@ test("DownloadTaskRow renders live 2 Hz tile telemetry without redundant single-
 
   const paused: string[] = [];
   const task = makeXyzTask({
+    name: "xyz_tiles",
+    dataset: "xyz_tiles",
+    provider: "open_geodata.xyz_tiles",
     source_provider_id: "open_geodata.xyz_tiles",
     card_summary: { single_scene_name: "Esri Wayback 2026-10-29 · Z18" } as never,
   });
@@ -185,6 +188,9 @@ test("DownloadTaskRow renders live 2 Hz tile telemetry without redundant single-
 
   await waitFor(() => {
     const summary = view.getByTestId("task-summary-line").textContent || "";
+    assert.ok(view.container.textContent?.includes("Esri Wayback 2026-10-29 · Z18"));
+    assert.ok(summary.includes("Esri Wayback ·"), `expected inferred Esri Wayback provider in summary, got: ${summary}`);
+    assert.equal(view.container.textContent?.includes("xyz_tiles"), false, "raw xyz_tiles must never leak onto DownloadTaskRow");
     assert.ok(summary.includes("350 / 1,000 瓦片 (35.0%)"), `expected tile progress in summary, got: ${summary}`);
     assert.ok(summary.includes("4.2 MB/s"));
     assert.ok(summary.includes("约 45 秒"));

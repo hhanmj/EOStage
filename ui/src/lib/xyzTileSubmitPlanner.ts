@@ -87,6 +87,42 @@ const BUILTIN_XYZ_SOURCE_LABELS: Readonly<Record<string, string>> = {
   custom_tms: "Custom XYZ",
 };
 
+const KNOWN_HUMAN_XYZ_PROVIDER_PREFIXES = [
+  "Esri Wayback",
+  "Esri World Imagery",
+  "Esri World Topo",
+  "Esri World Street",
+  "EOX Sentinel-2 Cloudless",
+  "NASA Blue Marble",
+  "OpenTopoMap",
+  "CARTO Positron",
+  "CARTO Dark Matter",
+  "Google Satellite",
+  "Google Hybrid",
+  "Google Map",
+  "Gaode Satellite",
+  "Gaode Map",
+  "Tianditu Imagery",
+  "Tianditu Vector",
+  "OpenStreetMap",
+  "Custom XYZ",
+] as const;
+
+export function inferHumanXyzProviderFromTitle(title: string | null | undefined): string | null {
+  const trimmed = (title || "").trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  for (const label of KNOWN_HUMAN_XYZ_PROVIDER_PREFIXES) {
+    if (lower.startsWith(label.toLowerCase())) {
+      return label;
+    }
+  }
+  if (/^wayback\b/i.test(trimmed)) {
+    return "Esri Wayback";
+  }
+  return null;
+}
+
 export function humanXyzSourceLabel(sourceKey: string | null | undefined): string {
   const raw = (sourceKey || "").trim();
   if (!raw) return "XYZ Tiles";
