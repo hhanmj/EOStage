@@ -22,7 +22,7 @@ pub const NISAR_S_BAND_WAVELENGTH_M: f64 = 0.093_685_143;
 /// Subdirectory under a MintPy workspace where adapted NISAR GUNW pairs are staged atomically.
 pub const NISAR_ADAPTED_SUBDIR: &str = "nisar_gunw_adapted";
 /// Adaptation format version hashed into `raw_input_signature` for idempotent cache reuse.
-pub const NISAR_ADAPTER_VERSION: &str = "2";
+pub const NISAR_ADAPTER_VERSION: &str = "3";
 /// Filename of the machine-readable adaptation report written next to adapted pair directories.
 pub const NISAR_ADAPTATION_MANIFEST_FILENAME: &str = "adaptation_manifest.json";
 
@@ -99,6 +99,8 @@ pub struct NisarGunwAdapterConfig {
     pub apply_ionosphere_correction: bool,
     #[serde(default)]
     pub min_coherence_mask: Option<f64>,
+    #[serde(default)]
+    pub dem_path: Option<String>,
 }
 
 fn default_frequency() -> String {
@@ -116,6 +118,7 @@ impl Default for NisarGunwAdapterConfig {
             polarization: None,
             apply_ionosphere_correction: true,
             min_coherence_mask: None,
+            dem_path: None,
         }
     }
 }
@@ -163,11 +166,19 @@ impl NisarGunwAdapterConfig {
             None
         };
 
+        let dem_path = self
+            .dem_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         Ok(Self {
             frequency,
             polarization,
             apply_ionosphere_correction: self.apply_ionosphere_correction,
             min_coherence_mask,
+            dem_path,
         })
     }
 }
@@ -610,6 +621,18 @@ pub fn validate_nisar_gunw_stack_preflight(
         ));
     }
     let epsg = epsgs.into_iter().next();
+    if let Some(code) = epsg {
+        let supported =
+            code == 4326 || (32601..=32660).contains(&code) || (32701..=32760).contains(&code);
+        if !supported {
+            return Err(nisar_err(
+                "NISAR_GUNW_UNSUPPORTED_CRS",
+                &format!(
+                    "MintPy 坐标转换仅支持 EPSG:4326 与 UTM（EPSG:32601..32660 / 32701..32760），暂不支持投影 EPSG:{code}。"
+                ),
+            ));
+        }
+    }
 
     // 3. Requested frequency availability across stack.
     let target_freq = cfg.frequency.clone();
@@ -795,6 +818,41 @@ fn collect_nisar_gunw_recursive(
     }
 }
 
+/// Discovers a companion 2-D DEM GeoTIFF (`dem.tif` / `*_dem.tif`) in `workspace_dir`
+/// or `input_dir` (direct children only, symlink-safe, ignoring AppleDouble dotfiles).
+pub fn discover_companion_dem(input_dir: &Path, workspace_dir: &Path) -> Option<PathBuf> {
+    for dir in [workspace_dir, input_dir] {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        candidates.sort();
+        for p in candidates {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower == "dem.tif"
+                || lower == "dem.tiff"
+                || lower.ends_with("_dem.tif")
+                || lower.ends_with("_dem.tiff")
+            {
+                return Some(fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+    None
+}
+
 /// Computes a stable signature over the raw NISAR GUNW inputs and normalized adapter config
 /// so unchanged stacks reuse `nisar_gunw_adapted/` without rewriting GeoTIFF timestamps.
 pub fn compute_nisar_raw_input_signature(
@@ -806,8 +864,28 @@ pub fn compute_nisar_raw_input_signature(
     let mut hasher = Sha256::new();
     hasher.update(b"eostage-nisar-adapt-v:");
     hasher.update(NISAR_ADAPTER_VERSION.as_bytes());
+    let dem_sig = config
+        .dem_path
+        .as_deref()
+        .map(Path::new)
+        .map(|p| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let (size, secs, nanos) = fs::metadata(p)
+                .map(|m| {
+                    let (s, n) = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs(), d.subsec_nanos()))
+                        .unwrap_or((0, 0));
+                    (m.len(), s, n)
+                })
+                .unwrap_or((0, 0, 0));
+            format!("{fname}:{size}:{secs}:{nanos}")
+        })
+        .unwrap_or_else(|| "none".to_owned());
     hasher.update(format!(
-        "|freq={}|pol={}|iono={}|coh={}",
+        "|freq={}|pol={}|iono={}|coh={}|dem={dem_sig}",
         config.frequency.trim().to_ascii_uppercase(),
         config
             .polarization
@@ -1459,5 +1537,19 @@ mod tests {
         assert!(cfg.contains("mintpy.load.processor         = nisar"));
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gunw"));
         assert!(cfg.contains("0.238403545"));
+    }
+
+    #[test]
+    fn preflight_rejects_unsupported_polar_crs() {
+        let cfg = NisarGunwAdapterConfig::default();
+        for epsg in [3413_i64, 3031_i64] {
+            let p = sample_probe("polar.h5", "L", Some(epsg), &["A"], &["HH"], true);
+            assert_eq!(
+                validate_nisar_gunw_stack_preflight(&[p], &cfg)
+                    .unwrap_err()
+                    .code,
+                "NISAR_GUNW_UNSUPPORTED_CRS"
+            );
+        }
     }
 }

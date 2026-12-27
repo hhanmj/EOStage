@@ -177,7 +177,9 @@ const PIPELINE_STAGE_STEPS = new Set([
 
 export function normalizePipelineLogStage(step: string | null | undefined): string {
   if (!step) return "workspace_prepare";
-  if (step === "probe" || step === "clip_align") return "workspace_prepare";
+  if (step === "probe" || step === "clip_align" || step === "adapt_nisar_gunw") {
+    return "workspace_prepare";
+  }
   if (step === "apply_corrections" || step === "query_result") return "post_process";
   return step;
 }
@@ -627,6 +629,25 @@ export interface NisarRunOptionResolution {
  * stack and explicit override parameters so HyP3/Workbench runs never leak or
  * drop `nisar_*` fields.
  */
+/**
+ * Pure helper computing the target source kind for a pipeline run without ever
+ * leaking the hidden classic `activeStack` into Workbench-initiated runs.
+ */
+export function resolvePipelineTargetSourceKind(params: {
+  invokedFromWorkbench: boolean;
+  resolvedStackSourceKind?: string | null;
+  projectL2Engine?: string | null;
+  activeStackSourceKind?: string | null;
+}): string | null {
+  if (params.invokedFromWorkbench) {
+    if (params.resolvedStackSourceKind) {
+      return params.resolvedStackSourceKind;
+    }
+    return params.projectL2Engine === "nisar_l2_local" ? "nisar_gunw" : null;
+  }
+  return params.activeStackSourceKind ?? null;
+}
+
 export function resolveNisarPipelineOptions(
   targetSourceKind: string | null | undefined,
   state: {

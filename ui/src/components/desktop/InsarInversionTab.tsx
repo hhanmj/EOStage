@@ -60,7 +60,9 @@ import {
   insarMintpyQueryPixel,
   insarMintpyQueryResult,
   insarMintpyRunPipeline,
+  normalizePipelineLogStage,
   resolveNisarPipelineOptions,
+  resolvePipelineTargetSourceKind,
   subscribeInsarPipelineEvents,
   type InsarErrorPrescription,
   type InsarPipelineRunStatus,
@@ -378,6 +380,11 @@ export function InsarInversionTab({
   const [nisarApplyIono, setNisarApplyIono] = useState<boolean>(true);
   const [nisarFrequency, setNisarFrequency] = useState<"A" | "B">("A");
   const [nisarPolarization, setNisarPolarization] = useState<string>("AUTO");
+  const lastSyncedNisarParamsRef = useRef<{
+    applyIono: boolean;
+    frequency: "A" | "B";
+    polarization: string;
+  } | null>(null);
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
@@ -585,6 +592,7 @@ export function InsarInversionTab({
     setLastRunElapsedMs(null);
     setRunStageFailure(null);
     setRunCancelled(false);
+    lastSyncedNisarParamsRef.current = null;
     setNisarApplyIono(true);
     setNisarFrequency("A");
     setNisarPolarization("AUTO");
@@ -1195,9 +1203,14 @@ export function InsarInversionTab({
         ? overrideParams.tropo_method.trim()
         : tropoMethod;
 
-    const targetStack = resolvedStack ?? activeStack;
+    const targetSourceKind = resolvePipelineTargetSourceKind({
+      invokedFromWorkbench,
+      resolvedStackSourceKind: resolvedStack?.source_kind ?? null,
+      projectL2Engine: projectContext?.l2Engine ?? null,
+      activeStackSourceKind: activeStack?.source_kind ?? null,
+    });
     const nisarOpts = resolveNisarPipelineOptions(
-      targetStack?.source_kind,
+      targetSourceKind,
       {
         applyIonosphere: nisarApplyIono,
         frequency: nisarFrequency,
@@ -1546,9 +1559,16 @@ export function InsarInversionTab({
         setPipelinePrescription(null);
         setRunStageFailure(null);
         setRunCancelled(false);
-        setNisarApplyIono(true);
-        setNisarFrequency("A");
-        setNisarPolarization("AUTO");
+        if (!trimmed) {
+          lastSyncedNisarParamsRef.current = null;
+          setNisarApplyIono(true);
+          setNisarFrequency("A");
+          setNisarPolarization("AUTO");
+        } else if (lastSyncedNisarParamsRef.current) {
+          setNisarApplyIono(lastSyncedNisarParamsRef.current.applyIono);
+          setNisarFrequency(lastSyncedNisarParamsRef.current.frequency);
+          setNisarPolarization(lastSyncedNisarParamsRef.current.polarization);
+        }
 
         if (!trimmed) {
           setActivePipelineWs("");
@@ -1829,20 +1849,26 @@ export function InsarInversionTab({
         if (typeof eff.tropo_method === "string" && eff.tropo_method.trim()) {
           setTropoMethod(eff.tropo_method.trim() as Hyp3MintpyTropoMethod);
         }
-        if (typeof eff.nisar_apply_ionosphere_correction === "boolean") {
-          setNisarApplyIono(eff.nisar_apply_ionosphere_correction);
-        }
-        if (typeof eff.nisar_frequency === "string" && eff.nisar_frequency.trim()) {
-          const nf = eff.nisar_frequency.trim().toUpperCase();
-          setNisarFrequency(nf === "B" || nf === "FREQUENCYB" ? "B" : "A");
-        }
-        if ("nisar_polarization" in eff) {
-          const npol =
-            typeof eff.nisar_polarization === "string"
-              ? eff.nisar_polarization.trim().toUpperCase()
-              : "";
-          setNisarPolarization(npol || "AUTO");
-        }
+        const nextIono =
+          typeof eff.nisar_apply_ionosphere_correction === "boolean"
+            ? eff.nisar_apply_ionosphere_correction
+            : true;
+        const nextFreqRaw =
+          typeof eff.nisar_frequency === "string" ? eff.nisar_frequency.trim().toUpperCase() : "";
+        const nextFreq: "A" | "B" =
+          nextFreqRaw === "B" || nextFreqRaw === "FREQUENCYB" ? "B" : "A";
+        const nextPol =
+          "nisar_polarization" in eff && typeof eff.nisar_polarization === "string"
+            ? eff.nisar_polarization.trim().toUpperCase() || "AUTO"
+            : "AUTO";
+        lastSyncedNisarParamsRef.current = {
+          applyIono: nextIono,
+          frequency: nextFreq,
+          polarization: nextPol,
+        };
+        setNisarApplyIono(nextIono);
+        setNisarFrequency(nextFreq);
+        setNisarPolarization(nextPol);
       },
     };
     return () => {
@@ -2118,11 +2144,19 @@ export function InsarInversionTab({
   const displayPipelineStages = useMemo(() => {
     const stageRecords = pipelineStatus?.stages ?? [];
     const anyStageStarted = stageRecords.length > 0 || Boolean(pipelineStatus?.current_step);
-    const prepRunning =
-      preparingWorkspace || (runningPipeline && !pipelinePrepDone && !anyStageStarted);
+    const prepStepIsCurrent =
+      normalizePipelineLogStage(pipelineStatus?.current_step) === "workspace_prepare";
     const prepCompleted = pipelinePrepDone || Boolean(workspaceResult) || anyStageStarted;
+    const prepRunning =
+      preparingWorkspace ||
+      (runningPipeline &&
+        ((!pipelinePrepDone && !anyStageStarted) ||
+          (pipelineStatus?.state === "running" && prepStepIsCurrent)));
+    const prepCancelled =
+      pipelineStatus?.state === "cancelled" && prepStepIsCurrent;
     const prepFailed =
       runStageFailure?.stage === "workspace_prepare" ||
+      (pipelineStatus?.state === "failed" && prepStepIsCurrent) ||
       (Boolean(workspaceError) && !prepCompleted);
     const postRunning = runningPipeline && pipelineStatus?.state === "completed";
     const postFailed =
@@ -2141,11 +2175,13 @@ export function InsarInversionTab({
       if (meta.key === "workspace_prepare") {
         const stepState = prepFailed
           ? "failed"
-          : prepRunning
-            ? "running"
-            : prepCompleted
-              ? "completed"
-              : "pending";
+          : prepCancelled
+            ? "cancelled"
+            : prepRunning
+              ? "running"
+              : prepCompleted
+                ? "completed"
+                : "pending";
         return {
           key: meta.key,
           label: t(meta.labelKey),

@@ -545,6 +545,102 @@ class TestNisarGunwAdapter(unittest.TestCase):
             self.assertFalse(tmp_a.exists())
             self.assertFalse(tmp_b.exists())
 
+    def test_unsupported_polar_crs_fails_closed(self) -> None:
+        for epsg in (3413, 3031):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                in_dir = root / "polar"
+                in_dir.mkdir()
+                out_dir = root / "out"
+                _write_synthetic_nisar_gunw(
+                    in_dir / "NISAR_L2_PR_GUNW_037_163_D_073_20260101_20260113_001.h5",
+                    epsg=epsg,
+                )
+                with self.assertRaises(WORKER.WorkerError) as ctx:
+                    WORKER.mode_adapt_nisar_gunw({"input_dir": str(in_dir), "adapted_dir": str(out_dir)})
+                self.assertEqual(ctx.exception.code, "NISAR_GUNW_UNSUPPORTED_CRS")
+                self.assertFalse(out_dir.exists())
+
+    def test_wgs84_external_dem_warps_with_nodata_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "in"
+            in_dir.mkdir()
+            adapted_dir = root / "adapted"
+            p1 = in_dir / "NISAR_L2_PR_GUNW_037_163_D_073_20260101_20260113_001.h5"
+            _write_synthetic_nisar_gunw(
+                p1,
+                x_origin=500_000.0,
+                y_origin=3_300_000.0,
+                nx=32,
+                ny=32,
+                dx=80.0,
+                dy=80.0,
+                epsg=32649,
+                inc_deg_at_zero=40.0,
+                inc_deg_at_neg500=30.0,
+            )
+            # Compute WGS84 bbox covering the EPSG:32649 test patch.
+            src_srs = osr.SpatialReference()
+            src_srs.ImportFromEPSG(32649)
+            src_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            dst_srs = osr.SpatialReference()
+            dst_srs.ImportFromEPSG(4326)
+            dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            ct = osr.CoordinateTransformation(src_srs, dst_srs)
+            ll = ct.TransformPoint(499_000.0, 3_299_000.0)
+            ur = ct.TransformPoint(503_500.0, 3_303_500.0)
+            lon_min, lat_min = min(ll[0], ur[0]), min(ll[1], ur[1])
+            lon_max, lat_max = max(ll[0], ur[0]), max(ll[1], ur[1])
+
+            dem_w, dem_h = 64, 64
+            dem_arr = np.full((dem_h, dem_w), 250.0, dtype=np.int16)
+            # Inject -32768 NoData strip on the left half
+            dem_arr[:, : dem_w // 4] = -32768
+            dem_path = root / "wgs84_dem.tif"
+            drv = gdal.GetDriverByName("GTiff")
+            ds = drv.Create(str(dem_path), dem_w, dem_h, 1, gdal.GDT_Int16)
+            dx_deg = (lon_max - lon_min) / dem_w
+            dy_deg = (lat_max - lat_min) / dem_h
+            ds.SetGeoTransform([lon_min, dx_deg, 0.0, lat_max, 0.0, -dy_deg])
+            ds.SetProjection(dst_srs.ExportToWkt())
+            band = ds.GetRasterBand(1)
+            band.SetNoDataValue(-32768)
+            band.WriteArray(dem_arr)
+            band.FlushCache()
+            ds = None
+
+            res = WORKER.mode_adapt_nisar_gunw({
+                "input_dir": str(in_dir),
+                "adapted_dir": str(adapted_dir),
+                "dem_path": str(dem_path),
+            })
+            self.assertTrue(res["dem_available"])
+            dem_out, _, dem_epsg = _read_tif_with_meta(adapted_dir / p1.stem / f"{p1.stem}_dem.tif")
+            self.assertEqual(dem_epsg, 32649)
+            self.assertTrue(np.any(np.isfinite(dem_out)))
+            self.assertTrue(np.any(np.isnan(dem_out)), "NoData DEM pixels must remain NaN")
+
+            inc, _, _ = _read_tif_with_meta(adapted_dir / p1.stem / f"{p1.stem}_lv_theta.tif")
+            self.assertTrue(np.any(np.isnan(inc)), "NoData DEM pixels must propagate NaN to incidenceAngle")
+            # Valid pixels at 250 m interpolate halfway between 0 m (40 deg) and 500 m (44 deg) -> 42 deg.
+            self.assertAlmostEqual(float(np.nanmedian(inc)), 42.0, places=2)
+
+    def test_midnight_crossing_center_line_utc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "midnight"
+            in_dir.mkdir()
+            p1 = in_dir / "NISAR_L2_PR_GUNW_037_163_D_073_20260101_20260113_001.h5"
+            _write_synthetic_nisar_gunw(
+                p1,
+                date1="2026-01-01T23:59:50Z",
+                date1_end="2026-01-02T00:00:20Z",
+                date2="2026-01-13T23:59:50Z",
+            )
+            probe = WORKER._read_nisar_granule_probe(p1, "A")
+            self.assertAlmostEqual(float(probe["center_line_utc"]), 5.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

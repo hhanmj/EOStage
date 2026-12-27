@@ -310,7 +310,7 @@ def mode_probe(cfg: dict[str, Any]) -> dict[str, Any]:
 NISAR_SPEED_OF_LIGHT_M_S = 299_792_458.0
 NISAR_EARTH_RADIUS_M = 6_371_000.0
 NISAR_NOMINAL_HEIGHT_M = 747_000.0
-NISAR_ADAPTER_VERSION = "2"
+NISAR_ADAPTER_VERSION = "3"
 NISAR_NOMINAL_WAVELENGTH_M = {
     "L": 0.238403545,
     "S": 0.093685143,
@@ -417,17 +417,33 @@ def _read_nisar_dates(h5: Any, sar_group: str, filename: str) -> tuple[str | Non
     return d1, d2
 
 
-def _parse_iso_utc_seconds(raw: str | None) -> float | None:
+def _parse_iso_datetime(raw: str | None) -> Any | None:
+    import datetime
+
     if not raw:
         return None
-    m = re.search(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?", raw)
-    if not m:
+    txt = raw.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            dt = dt.astimezone(datetime.timezone.utc)
+        return dt
+    except ValueError:
         return None
-    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    frac = float(f"0.{m.group(4)}") if m.group(4) else 0.0
-    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 60):
-        return None
-    return hh * 3600.0 + mm * 60.0 + ss + frac
+
+
+def _utc_seconds_of_day(dt: Any) -> float:
+    return dt.hour * 3600.0 + dt.minute * 60.0 + dt.second + dt.microsecond / 1_000_000.0
+
+
+def _is_supported_mintpy_epsg(epsg: int | None) -> bool:
+    if epsg is None:
+        return True
+    return epsg == 4326 or (32601 <= epsg <= 32660) or (32701 <= epsg <= 32760)
 
 
 def _is_valid_yyyymmdd(val: str | None) -> bool:
@@ -487,15 +503,26 @@ def _compute_nisar_raw_input_signature_py(
     requested_pol: str | None,
     apply_iono: bool,
     min_coh_mask: float | None,
+    dem_path: Path | None = None,
 ) -> str:
     pol_norm = str(requested_pol).strip().upper() if requested_pol else "AUTO"
     if not pol_norm:
         pol_norm = "AUTO"
     coh_norm = f"{min_coh_mask:.6f}" if min_coh_mask is not None else "none"
+    if dem_path is not None:
+        try:
+            dst = dem_path.stat()
+            d_secs = int(dst.st_mtime_ns // 1_000_000_000)
+            d_nanos = int(dst.st_mtime_ns % 1_000_000_000)
+            dem_sig = f"{dem_path.name}:{dst.st_size}:{d_secs}:{d_nanos}"
+        except OSError:
+            dem_sig = f"{dem_path.name}:0:0:0"
+    else:
+        dem_sig = "none"
     h = hashlib.sha256()
     h.update(b"eostage-nisar-adapt-v:")
     h.update(NISAR_ADAPTER_VERSION.encode("utf-8"))
-    h.update(f"|freq={frequency}|pol={pol_norm}|iono={str(apply_iono).lower()}|coh={coh_norm}".encode("utf-8"))
+    h.update(f"|freq={frequency}|pol={pol_norm}|iono={str(apply_iono).lower()}|coh={coh_norm}|dem={dem_sig}".encode("utf-8"))
     rows: list[str] = []
     for p in files:
         try:
@@ -614,14 +641,15 @@ def _read_nisar_granule_probe(h5_path: Path, req_freq: str = "A") -> dict[str, A
                     relative_orbit = int(np.asarray(id_grp["trackNumber"][()]).ravel()[0])
                 except Exception:
                     relative_orbit = None
-            t_start = _parse_iso_utc_seconds(_decode_scalar_str(id_grp["referenceZeroDopplerStartTime"][()])) if "referenceZeroDopplerStartTime" in id_grp else None
-            t_end = _parse_iso_utc_seconds(_decode_scalar_str(id_grp["referenceZeroDopplerEndTime"][()])) if "referenceZeroDopplerEndTime" in id_grp else None
-            if t_start is not None and t_end is not None:
-                center_line_utc = 0.5 * (t_start + t_end)
-            elif t_start is not None:
-                center_line_utc = t_start
-            elif t_end is not None:
-                center_line_utc = t_end
+            dt_start = _parse_iso_datetime(_decode_scalar_str(id_grp["referenceZeroDopplerStartTime"][()])) if "referenceZeroDopplerStartTime" in id_grp else None
+            dt_end = _parse_iso_datetime(_decode_scalar_str(id_grp["referenceZeroDopplerEndTime"][()])) if "referenceZeroDopplerEndTime" in id_grp else None
+            if dt_start is not None and dt_end is not None:
+                dt_mid = dt_start + (dt_end - dt_start) / 2
+                center_line_utc = _utc_seconds_of_day(dt_mid)
+            elif dt_start is not None:
+                center_line_utc = _utc_seconds_of_day(dt_start)
+            elif dt_end is not None:
+                center_line_utc = _utc_seconds_of_day(dt_end)
 
         if relative_orbit is None or pass_dir is None:
             m_trk = _NISAR_TRACK_RE.match(h5_path.name)
@@ -759,6 +787,11 @@ def _validate_nisar_stack_probes(
             f"检测到不同投影坐标系 ({listed})，请按相同 UTM 带拆分后再运行 MintPy。",
         )
     epsg = epsgs[0] if epsgs else None
+    if not _is_supported_mintpy_epsg(epsg):
+        raise WorkerError(
+            "NISAR_GUNW_UNSUPPORTED_CRS",
+            f"MintPy 坐标转换仅支持 EPSG:4326 与 UTM（EPSG:32601..32660 / 32701..32760），暂不支持投影 EPSG:{epsg}。",
+        )
 
     for p in probes:
         if not _is_valid_yyyymmdd(p.get("date1")) or not _is_valid_yyyymmdd(p.get("date2")):
@@ -1237,8 +1270,10 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
     grid_info = preflight["grid_info"]
     warnings_list: list[str] = []
 
+    ext_dem_path_raw = cfg.get("dem_path")
+    ext_dem_path = Path(str(ext_dem_path_raw)) if ext_dem_path_raw else None
     raw_sig = str(cfg.get("raw_input_signature") or "").strip() or _compute_nisar_raw_input_signature_py(
-        nisar_files, selected_freq, req_pol, apply_iono, min_coh_mask
+        nisar_files, selected_freq, req_pol, apply_iono, min_coh_mask, ext_dem_path
     )
 
     # Determine common North-Up target grid across the stack.
@@ -1258,22 +1293,6 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
             0.0,
             -float(pixel_size[1]),
         ]
-
-    # Optional external 2-D DEM GeoTIFF for 3-D radarGrid elevation interpolation.
-    ext_dem_path_raw = cfg.get("dem_path")
-    ext_dem_arr: Any = None
-    ext_dem_gt: list[float] | None = None
-    if ext_dem_path_raw:
-        from osgeo import gdal
-
-        gdal.UseExceptions()
-        eds = gdal.Open(str(ext_dem_path_raw), gdal.GA_ReadOnly)
-        if eds is not None:
-            try:
-                ext_dem_arr = eds.GetRasterBand(1).ReadAsArray().astype(np.float32)
-                ext_dem_gt = [float(v) for v in eds.GetGeoTransform()]
-            finally:
-                eds = None
 
     adapted_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = adapted_dir.parent / f".{adapted_dir.name}.staging_{os.getpid()}_{os.urandom(4).hex()}"
@@ -1431,9 +1450,44 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
 
                     h_axis: Any = None
                     dem_out: Any = None
-                    if ext_dem_arr is not None and ext_dem_gt is not None:
-                        dem_out = _reproject_array_to_grid(ext_dem_arr, ext_dem_gt, epsg, out_gt, out_w, out_h, nearest=False)
-                        pair_dem_available = True
+                    if ext_dem_path is not None and ext_dem_path.is_file():
+                        from osgeo import gdal
+
+                        gdal.UseExceptions()
+                        eds = gdal.Open(str(ext_dem_path), gdal.GA_ReadOnly)
+                        if eds is not None:
+                            try:
+                                src_srs = eds.GetProjection() or ""
+                                src_band = eds.GetRasterBand(1)
+                                src_nodata = src_band.GetNoDataValue()
+                                dst_xmin = float(out_gt[0])
+                                dst_ymax = float(out_gt[3])
+                                dst_xmax = dst_xmin + out_w * float(out_gt[1])
+                                dst_ymin = dst_ymax + out_h * float(out_gt[5])
+                                warp_kwargs: dict[str, Any] = {
+                                    "format": "MEM",
+                                    "outputBounds": (dst_xmin, dst_ymin, dst_xmax, dst_ymax),
+                                    "width": out_w,
+                                    "height": out_h,
+                                    "outputType": gdal.GDT_Float32,
+                                    "dstNodata": float("nan"),
+                                    "resampleAlg": gdal.GRA_Bilinear,
+                                }
+                                if src_srs:
+                                    warp_kwargs["srcSRS"] = src_srs
+                                if epsg is not None:
+                                    warp_kwargs["dstSRS"] = f"EPSG:{int(epsg)}"
+                                if src_nodata is not None:
+                                    warp_kwargs["srcNodata"] = src_nodata
+                                wds = gdal.Warp("", eds, **warp_kwargs)
+                                if wds is not None:
+                                    try:
+                                        dem_out = wds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+                                        pair_dem_available = True
+                                    finally:
+                                        wds = None
+                            finally:
+                                eds = None
 
                     if "heightAboveEllipsoid" in rg:
                         h_raw = _extract_masked_float32(rg["heightAboveEllipsoid"])

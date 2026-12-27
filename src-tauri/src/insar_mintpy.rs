@@ -930,6 +930,8 @@ fn run_worker_sync_with_logs(
             "NISAR_GUNW_INVALID_RADAR_GRID" => "NISAR_GUNW_INVALID_RADAR_GRID",
             "NISAR_GUNW_INVALID_STRUCTURE" => "NISAR_GUNW_INVALID_STRUCTURE",
             "NISAR_GUNW_DEM_MISSING" => "NISAR_GUNW_DEM_MISSING",
+            "NISAR_GUNW_DEM_REQUIRED_FOR_HEIGHT_CORR" => "NISAR_GUNW_DEM_REQUIRED_FOR_HEIGHT_CORR",
+            "NISAR_GUNW_UNSUPPORTED_CRS" => "NISAR_GUNW_UNSUPPORTED_CRS",
             "NISAR_GUNW_HDF5_INVALID" => "NISAR_GUNW_HDF5_INVALID",
             _ => "INSAR_WORKER_ERROR",
         };
@@ -2753,12 +2755,16 @@ pub fn clip_align_workspace(
 
     if is_nisar_gunw {
         let adapted_dir = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        let companion_dem =
+            crate::nisar_l2_adapter::discover_companion_dem(&input_dir, &workspace_dir)
+                .map(|p| p.to_string_lossy().to_string());
         let cfg = serde_json::json!({
             "input_dir": input_dir.to_string_lossy().to_string(),
             "adapted_dir": adapted_dir.to_string_lossy().to_string(),
             "frequency": "A",
             "polarization": serde_json::Value::Null,
             "apply_ionosphere_correction": true,
+            "dem_path": companion_dem,
         });
         let res = run_worker_sync(
             app_data_dir,
@@ -2986,6 +2992,9 @@ pub fn run_pipeline_with_events(
     let is_nisar_gunw_input =
         !nisar_gunw_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
     let nisar_adapter_cfg = if is_nisar_gunw_input {
+        let companion_dem =
+            crate::nisar_l2_adapter::discover_companion_dem(&input_dir, &workspace_dir)
+                .map(|p| p.to_string_lossy().to_string());
         Some(
             crate::nisar_l2_adapter::NisarGunwAdapterConfig {
                 frequency: req
@@ -2999,12 +3008,22 @@ pub fn run_pipeline_with_events(
                     .nisar_apply_ionosphere_correction
                     .unwrap_or(true),
                 min_coherence_mask: None,
+                dem_path: companion_dem,
             }
             .normalized()?,
         )
     } else {
         None
     };
+
+    // Normalize effective params consistently with `insar_project::aggregate_stage_qc_reports`
+    // so UI, Standardized Workbench, and direct API calls compute identical `load_data` fingerprints.
+    let mut effective_params = req.params.clone();
+    if let Some(ref ncfg) = nisar_adapter_cfg {
+        effective_params.nisar_apply_ionosphere_correction = Some(ncfg.apply_ionosphere_correction);
+        effective_params.nisar_frequency = Some(ncfg.frequency.clone());
+        effective_params.nisar_polarization = ncfg.polarization.clone();
+    }
 
     let mintpy_dir = workspace_dir.join("mintpy");
     fs::create_dir_all(&mintpy_dir)
@@ -3199,6 +3218,7 @@ pub fn run_pipeline_with_events(
                     "frequency": ncfg.frequency,
                     "polarization": ncfg.polarization,
                     "apply_ionosphere_correction": ncfg.apply_ionosphere_correction,
+                    "dem_path": ncfg.dem_path,
                     "raw_input_signature": raw_sig,
                 });
                 let (adapt_val, _) = run_worker_sync_with_logs(
@@ -3319,6 +3339,16 @@ pub fn run_pipeline_with_events(
 
         let effective_input =
             locate_effective_input_root_for_source(&input_dir, &workspace_dir, is_nisar_gunw_input);
+        if is_nisar_gunw_input && resolve_tropo_method(&effective_params) == "height_correlation" {
+            let adapted_manifest =
+                crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
+            if adapted_manifest.and_then(|m| m.dem_available) != Some(true) {
+                return Err(insar_err(
+                    "NISAR_GUNW_DEM_REQUIRED_FOR_HEIGHT_CORR",
+                    "当前 NISAR L2 GUNW 栈缺少真实 2-D DEM（heightAboveEllipsoid 仅为 1-D 高程轴），无法执行 height_correlation 对流层改正；请提供伴随 DEM GeoTIFF（如 dem.tif）或改用 no / pyaps / gacos。",
+                ));
+            }
+        }
         let pair_signatures = collect_relative_pair_signature(&effective_input);
         if pair_signatures.is_empty() && req.params.custom_cfg_path.is_none() {
             if let Some(non_hyp3_err) = detect_non_hyp3_input_error(&effective_input) {
@@ -3445,7 +3475,7 @@ pub fn run_pipeline_with_events(
                 &prev_fp,
                 &pair_signatures,
                 &gacos_signatures,
-                &req.params,
+                &effective_params,
                 custom_cfg_tropo.as_deref(),
                 custom_cfg_hash.as_deref(),
             );
