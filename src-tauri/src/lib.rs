@@ -46,6 +46,8 @@ pub mod mcp_client;
 mod oauth_login;
 pub mod open_science_commands;
 pub mod pmtiles_writer;
+pub mod qgis_interop;
+pub mod terrain_shading;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
@@ -3010,6 +3012,8 @@ fn run_desktop_with_application_service(
             transfer_engine_commands::transfer_engine_save_prefs,
             open_science_commands::open_science_search,
             open_science_commands::open_science_resolve_files,
+            terrain_shading::generate_mdow_hillshade,
+            qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,
             commands::ui_smoke_report,
             commands::ui_smoke_phase,
