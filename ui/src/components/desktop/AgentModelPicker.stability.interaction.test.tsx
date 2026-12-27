@@ -13,7 +13,7 @@ import { persistModelEnabled } from "@/lib/channelPreferences";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 import type { AgentChannelView, AgentSendContext } from "@/lib/generated/v3-contracts";
 import { I18nProvider } from "@/i18n";
-import { act, waitFor } from "@testing-library/react";
+import { act } from "@testing-library/react";
 import { AgentModelPicker } from "./AgentModelPicker";
 import {
   saveSessionModelSelection,
@@ -91,7 +91,7 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("opening the provider pane and hovering providers keeps the anchor while panes hug content", async () => {
+test("switching between models and channels views keeps vertical anchor and fixed card height with zero jumping", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
@@ -113,30 +113,30 @@ test("opening the provider pane and hovering providers keeps the anchor while pa
     const style = popover().style;
     return style.top || style.bottom || "";
   };
-  const modelsPane = () => view.getByTestId("model-picker-models-pane");
 
   const anchorBefore = verticalAnchor();
   assert.ok(anchorBefore.length > 0, "picker opens with a fixed vertical anchor");
-  assert.ok(
-    view.getByTestId("model-picker-channels-pane"),
-    "the provider list opens with the picker",
-  );
-  assert.equal(modelsPane().style.height, "", "the models pane must hug its content instead of using a fixed height");
-  assert.ok(modelsPane().className.includes("h-auto"));
-  assert.ok(modelsPane().className.includes("self-start"));
+  assert.ok(view.getByTestId("model-picker-models-pane"), "picker opens in single-card models view");
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channels pane must not auto-open side by side");
+  assert.ok(view.getByTestId("model-picker-models-list").className.includes("h-[240px]"));
 
-  assert.equal(verticalAnchor(), anchorBefore, "opening the provider pane must not move the picker vertically");
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  assert.equal(verticalAnchor(), anchorBefore, "switching to channels view must not move the picker vertically");
+  assert.ok(view.getByTestId("model-picker-channels-pane"));
+  assert.equal(view.queryByTestId("model-picker-models-pane"), null);
+  assert.ok(view.getByTestId("model-picker-channels-list").className.includes("h-[276px]"));
 
   const customButton = view.getByTestId("model-picker-channel-custom-provider");
   fireEvent.mouseEnter(customButton);
-  assert.equal(verticalAnchor(), anchorBefore, "hovering a provider must not move the picker vertically");
-  assert.equal(modelsPane().style.height, "", "hovering a provider must keep the models pane content-sized");
-  fireEvent.mouseEnter(view.getByTestId("model-picker-channel-eostage-official"));
-  assert.equal(verticalAnchor(), anchorBefore);
-  assert.equal(modelsPane().style.height, "");
+  assert.ok(view.getByTestId("model-picker-channels-pane"), "hovering a channel never switches views");
+
+  fireEvent.click(customButton);
+  assert.equal(verticalAnchor(), anchorBefore, "switching channels must not move the picker vertically");
+  assert.ok(view.getByTestId("model-picker-models-pane"));
+  assert.ok(view.getByTestId("model-picker-models-list").className.includes("h-[240px]"));
 });
 
-test("one provider and two models produce compact top-aligned panes with no empty void", async () => {
+test("one provider and two models render in a fixed-height single card with matched channels view height", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
@@ -172,39 +172,25 @@ test("one provider and two models produce compact top-aligned panes with no empt
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
-  const popover = view.getByTestId("agent-model-picker-popover");
-  const channelsPane = view.getByTestId("model-picker-channels-pane");
-  const modelsPane = view.getByTestId("model-picker-models-pane");
-  const channelsList = view.getByTestId("model-picker-channels-list");
+  const card = view.getByTestId("model-picker-card");
   const modelsList = view.getByTestId("model-picker-models-list");
 
-  assert.ok(popover.className.includes("items-start"));
-  assert.equal(popover.className.includes("items-stretch"), false);
-  for (const pane of [channelsPane, modelsPane]) {
-    assert.equal(pane.style.height, "", "neither pane may reserve a fixed-height black void");
-    assert.ok(pane.className.includes("h-auto"));
-    assert.ok(pane.className.includes("self-start"));
-    assert.equal(/\b(?:min-h|h)-\[\d+px\]/.test(pane.className), false);
-  }
-  assert.ok(channelsList.className.includes("max-h-[300px]"));
-  assert.ok(channelsList.className.includes("overflow-y-auto"));
-  assert.ok(modelsList.className.includes("max-h-[260px]"));
+  assert.ok(card.className.includes("w-[320px]"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  assert.ok(modelsList.className.includes("h-[240px]"));
   assert.ok(modelsList.className.includes("overflow-y-auto"));
-  assert.equal(
-    modelsList.querySelectorAll("[role='menuitemradio']").length,
-    2,
-    "both models stay inside the naturally sized list",
-  );
-  assert.equal(
-    channelsPane.lastElementChild,
-    view.getByTestId("model-picker-manage-btn").parentElement,
-    "the provider footer follows the short provider list directly",
-  );
-  assert.equal(
-    modelsList.nextElementSibling,
-    view.getByTestId("reasoning-intensity-slider"),
-    "the reasoning footer follows the short model list directly",
-  );
+  assert.equal(modelsList.className.includes("max-h-["), false);
+  assert.equal(modelsList.querySelectorAll("[role='menuitemradio']").length, 2);
+  assert.ok(view.getByTestId("reasoning-intensity-slider"));
+  assert.ok(view.getByTestId("model-picker-manage-btn"));
+
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const channelsList = view.getByTestId("model-picker-channels-list");
+  assert.ok(channelsList.className.includes("h-[276px]"));
+  assert.ok(channelsList.className.includes("overflow-y-auto"));
+  assert.equal(channelsList.className.includes("max-h-["), false);
+  assert.ok(view.getByTestId("reasoning-intensity-slider"));
+  assert.ok(view.getByTestId("model-picker-manage-btn"));
 });
 
 test("content-hugging panes still respect the available viewport height at both edges", async () => {
@@ -265,6 +251,8 @@ test("the provider badge stays tight to the name and the checkmark follows it wi
   );
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   await waitFor(() => view.getByTestId("model-picker-channels-pane"));
   const row = view.getByTestId("model-picker-channel-eostage-official");
   const nameGroup = row.children[1] as HTMLElement;
@@ -316,26 +304,28 @@ test("the provider row checkmark matches the model actually being sent, includin
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision");
 });
 
-test("hovering the provider control opens the provider list without selecting anything", async () => {
+test("hovering the trigger never opens the picker; clicking opens single-card models view without selecting anything", async () => {
   const selections: Array<Record<string, unknown>> = [];
   const view = render(
     <AgentModelPicker
       channels={[officialLoggedOut, customChannel]}
-      sessionId="hover-open-list"
+      sessionId="click-only-open"
       ready={true}
       onChange={(selection) => selections.push(selection)}
     />,
   );
 
   fireEvent.mouseEnter(view.getByTestId("agent-model-picker-trigger"));
-  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
-  assert.ok(view.getByTestId("model-picker-models-pane"));
-  assert.ok(view.getByTestId("model-picker-channel-eostage-official"));
-  assert.ok(view.getByTestId("model-picker-channel-custom-provider"));
-  assert.deepEqual(selections, [], "hovering the trigger must preview, never select");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "hovering the trigger must never open the popover");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "clicking still toggles the popover");
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+  assert.deepEqual(selections, [], "opening the picker must never select anything");
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "clicking again toggles the popover closed");
 });
 
 test("a stale remembered model keeps its identity and asks for a switch instead of coercing", async () => {
@@ -578,6 +568,7 @@ test("switching back to an old conversation restores its model instead of the la
 
     // In the old conversation, switch to the tokenh provider model.
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
     const tokenhButton = await waitFor(() => view.getByTestId("model-picker-channel-tokenh"));
     fireEvent.click(tokenhButton);
     const tokenhModel = await waitFor(() => view.getByTestId("model-picker-model-neohorse-1.5-flash-preview"));
@@ -600,6 +591,7 @@ test("switching back to an old conversation restores its model instead of the la
 
     // In the new conversation, switch to a different model.
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
     const codexButton = await waitFor(() => view.getByTestId("model-picker-channel-openai-codex-oauth"));
     fireEvent.click(codexButton);
     const astraModel = await waitFor(() => view.getByTestId("model-picker-model-gpt-6.2-astra"));
@@ -916,8 +908,9 @@ test("previewing another provider never takes over the reasoning slider or Ctrl+
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · high");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  fireEvent.click(await waitFor(() => view.getByTestId("model-picker-active-channel-header")));
   const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-chan-b"));
-  fireEvent.mouseEnter(officialButton);
+  fireEvent.click(officialButton);
   assert.ok(view.getByTestId("model-picker-model-b1"));
   assert.equal(view.getByTestId("reasoning-intensity-label").textContent, "高", "the slider stays on the selected model");
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · high");
@@ -972,39 +965,33 @@ test("a stale identity never inherits another model's Free badge", async () => {
   assert.equal(paidView.queryByTestId("agent-model-picker-free-badge"), null);
 });
 
-test("a quick Tab away, hover-then-close, Escape, and rapid open/close never leak the popover", async () => {
+test("hover/focus never opens the popover, closeNonce closes it, and Escape steps back from channels before closing", async () => {
   const view = render(
-    <AgentModelPicker channels={[channelA, channelB]} sessionId="hover-timer" ready={true} />,
+    <AgentModelPicker channels={[channelA, channelB]} sessionId="click-only-lifecycle" ready={true} />,
   );
   const trigger = view.getByTestId("agent-model-picker-trigger");
-  const other = document.createElement("button");
-  document.body.appendChild(other);
 
-  // Quick Tab away before the hover timer fires.
+  // Hover and focus must never open the popover.
   act(() => trigger.focus());
   fireEvent.mouseEnter(trigger);
-  act(() => other.focus());
-  await new Promise((resolve) => setTimeout(resolve, 320));
-  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "blur must cancel the hover timer");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "hover/focus must never open the picker");
 
-  // Hover then a closeNonce bump (typing) cancels the pending open.
-  fireEvent.mouseEnter(trigger);
-  view.rerender(
-    <AgentModelPicker channels={[channelA, channelB]} sessionId="hover-timer" ready={true} closeNonce={1} />,
-  );
-  await new Promise((resolve) => setTimeout(resolve, 320));
-  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "closeNonce must cancel the hover timer");
-
-  // Escape closes an open picker and a later hover stays closed.
-  fireEvent.mouseEnter(trigger);
-  await new Promise((resolve) => setTimeout(resolve, 320));
+  // Clicking opens the picker; closeNonce bump (typing) closes it cleanly.
+  fireEvent.click(trigger);
   assert.ok(view.getByTestId("agent-model-picker-popover"));
+  view.rerender(
+    <AgentModelPicker channels={[channelA, channelB]} sessionId="click-only-lifecycle" ready={true} closeNonce={1} />,
+  );
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "closeNonce must close an open picker");
+
+  // Escape in channels view returns to models view first; second Escape closes popover.
+  fireEvent.click(trigger);
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  assert.ok(view.getByTestId("model-picker-channels-pane"));
   fireEvent.keyDown(document, { key: "Escape" });
-  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
-  // A fresh hover after Escape legitimately opens again; Escape closes it.
-  fireEvent.mouseEnter(trigger);
-  await new Promise((resolve) => setTimeout(resolve, 320));
-  assert.ok(view.getByTestId("agent-model-picker-popover"), "a fresh hover opens the picker");
+  assert.ok(view.getByTestId("model-picker-models-pane"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
 
@@ -1014,10 +1001,9 @@ test("a quick Tab away, hover-then-close, Escape, and rapid open/close never lea
   fireEvent.click(trigger);
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
-  other.remove();
 });
 
-test("a narrow right-side chat pane keeps the picker inside the viewport", async () => {
+test("a narrow right-side chat pane keeps the single-card picker inside the viewport", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 940, right: 1000, width: 60, height: 26, x: 940, y: 600 },
     { top: 0, bottom: 800, left: 640, right: 1024, width: 384, height: 800, x: 640, y: 0 },
@@ -1030,18 +1016,15 @@ test("a narrow right-side chat pane keeps the picker inside the viewport", async
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
   const left = parseInt(popover.style.left, 10);
-  const channelsPane = view.getByTestId("model-picker-channels-pane");
-  const modelsPane = view.getByTestId("model-picker-models-pane");
-  // Assert the actual inline pane widths (jsdom measures zero rects).
-  const channelsWidth = parseInt(channelsPane.style.width, 10);
-  const modelsWidth = parseInt(modelsPane.style.width, 10);
-  const gap = channelsPane.nextElementSibling ? 8 : 0;
+  const card = view.getByTestId("model-picker-card");
+  const cardWidth = parseInt(card.style.width, 10);
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
   assert.ok(left >= 640 + 8, `picker must stay right of the chat pane edge, got left=${left}`);
   assert.ok(
-    left + channelsWidth + gap + modelsWidth <= 1024 - 12,
-    `picker must fit inside the viewport (left=${left}, channels=${channelsWidth}, models=${modelsWidth})`,
+    left + cardWidth <= 1024 - 12,
+    `picker must fit inside the viewport (left=${left}, card=${cardWidth})`,
   );
-  assert.ok(channelsWidth >= 140 && modelsWidth >= 180, "both panes keep usable widths");
+  assert.ok(cardWidth >= 280 && cardWidth <= 320, `single card keeps usable width, got ${cardWidth}`);
 });
 
 test("a pane narrower than the minimum picker shifts viewport-bound instead of overflowing", async () => {
@@ -1057,58 +1040,42 @@ test("a pane narrower than the minimum picker shifts viewport-bound instead of o
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
   const left = parseInt(popover.style.left, 10);
-  const channelsPane = view.getByTestId("model-picker-channels-pane");
-  const modelsPane = view.getByTestId("model-picker-models-pane");
-  const channelsWidth = parseInt(channelsPane.style.width, 10);
-  const modelsWidth = parseInt(modelsPane.style.width, 10);
-  const gap = channelsPane.nextElementSibling ? 8 : 0;
-  // The chat pane cannot hold the picker: position viewport-bound (shifted
-  // left into the viewport) with the full pane widths, never overflowing.
+  const card = view.getByTestId("model-picker-card");
+  const cardWidth = parseInt(card.style.width, 10);
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
   assert.ok(left < 800 + 8, `picker must shift viewport-bound, got left=${left}`);
   assert.ok(left >= 12, `picker must stay inside the viewport, got left=${left}`);
   assert.ok(
-    left + channelsWidth + gap + modelsWidth <= 1024 - 12,
-    `picker must fit inside the viewport (left=${left}, channels=${channelsWidth}, models=${modelsWidth})`,
+    left + cardWidth <= 1024 - 12,
+    `picker must fit inside the viewport (left=${left}, card=${cardWidth})`,
   );
-  assert.ok(modelsWidth >= 280, `the model pane keeps its full width, got ${modelsWidth}`);
+  assert.ok(cardWidth >= 280, `single card keeps its full width, got ${cardWidth}`);
 });
 
-test("collapsing the provider pane gives the model pane the full width", async () => {
+test("toggling between models and channels views preserves identical card width with zero layout shift", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
   );
   const view = render(
     <section className="chat">
-      <AgentModelPicker channels={[channelA, channelB]} sessionId="collapse-width" ready={true} />
+      <AgentModelPicker channels={[channelA, channelB]} sessionId="in-place-width" ready={true} />
     </section>,
   );
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const channelsPane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
-  const modelsPane = view.getByTestId("model-picker-models-pane");
-  const splitChannels = parseInt(channelsPane.style.width, 10);
-  const splitModels = parseInt(modelsPane.style.width, 10);
-  assert.ok(splitChannels >= 140 && splitModels >= 180, "both panes keep usable widths while open");
-
-  // Collapse: the model pane must take the full available width, not the
-  // width left after subtracting the hidden provider pane.
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-  const collapsedModels = await waitFor(() =>
-    parseInt(view.getByTestId("model-picker-models-pane").style.width, 10),
-  );
-  assert.ok(
-    collapsedModels >= 280 && collapsedModels > splitModels,
-    `collapsing must give the model pane its full width (split=${splitModels}, collapsed=${collapsedModels})`,
-  );
+  const modelsCardWidth = parseInt((await waitFor(() => view.getByTestId("model-picker-card"))).style.width, 10);
+  assert.equal(modelsCardWidth, 320);
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
 
-  // Expand again restores the split widths.
   fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
-  const expandedModels = await waitFor(() =>
-    parseInt(view.getByTestId("model-picker-models-pane").style.width, 10),
-  );
-  assert.ok(expandedModels < collapsedModels, "expanding restores the split model pane width");
+  const channelsCardWidth = parseInt((await waitFor(() => view.getByTestId("model-picker-card"))).style.width, 10);
+  assert.equal(channelsCardWidth, modelsCardWidth, "in-place channel switch must keep exact same card width");
   assert.ok(view.getByTestId("model-picker-channels-pane"));
+  assert.equal(view.queryByTestId("model-picker-models-pane"), null);
+
+  fireEvent.click(view.getByTestId("model-picker-back-to-models-btn"));
+  assert.ok(view.getByTestId("model-picker-models-pane"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
 });
 
 // ---------------------------------------------------------------------------

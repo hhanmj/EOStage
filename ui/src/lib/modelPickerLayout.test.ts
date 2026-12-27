@@ -10,43 +10,39 @@ const componentPath = path.resolve(
 );
 const source = fs.readFileSync(componentPath, "utf8");
 
-test("model picker panes hug content and align at the top instead of stretching", () => {
-  assert.match(
-    source,
-    /sp-popover-blur-in[^"\n]*\bitems-start\b/,
-    "the split popover must top-align independently sized panes",
-  );
-  assert.doesNotMatch(source, /\bitems-stretch\b/, "panes must not stretch to the taller column");
-
-  const contentHuggingPaneClasses = source.match(/"flex h-auto[^"\n]*\bself-start\b[^"\n]*"/g) ?? [];
-  assert.equal(contentHuggingPaneClasses.length, 2, "both provider and model panes must use h-auto and self-start");
+test("model picker is 100% click-only with zero hover auto-open or hover channel switching", () => {
+  assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must be removed");
+  assert.doesNotMatch(source, /\bhoverOpenTimerRef\b|\bhoverArmedRef\b|\bcancelHoverOpen\b/, "hover timers must be removed");
+  assert.doesNotMatch(source, /\bonMouseEnter\b/, "neither trigger nor channel rows may react to mouseEnter");
 });
 
-test("model picker owns no fixed pane-height empty-void trap", () => {
-  assert.doesNotMatch(source, /\bPANE_HEIGHT\b|\bpaneHeight\b/, "placement estimation must not impose a fixed pane height");
-  assert.doesNotMatch(source, /style=\{\{\s*height:\s*`\$\{paneHeight\}/, "panes must not receive an inline fixed height");
-  assert.doesNotMatch(source, /model-picker-(?:channels|models)-pane[^`]*min-h-\[/, "panes must not reserve a tall minimum height");
+test("model picker uses a single w-[320px] card with strict fixed heights and zero max-h jumping", () => {
+  assert.match(
+    source,
+    /data-testid="model-picker-card"[\s\S]*?w-\[320px\]/,
+    "single popover card must be fixed at w-[320px]",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-models-list"\s+className="[^"]*(?<=["\s])h-\[240px\](?=["\s])[^"]*\boverflow-y-auto\b/,
+    "model list must use strict fixed height h-[240px] with overflow-y-auto",
+  );
+  assert.match(
+    source,
+    /data-testid="model-picker-channels-list"\s+className="[^"]*(?<=["\s])h-\[276px\](?=["\s])[^"]*\boverflow-y-auto\b/,
+    "channel list must use strict fixed height h-[276px] matching h-9 search + h-[240px] models",
+  );
+  assert.doesNotMatch(
+    source,
+    /data-testid="model-picker-(?:models|channels)-list"\s+className="[^"]*\bmax-h-\[/,
+    "model and channel lists must never use dynamic max-h that causes vertical jumping",
+  );
 });
 
-test("provider and model lists have independent content-aware scroll caps", () => {
+test("model picker preserves widened trigger label for long model names", () => {
   assert.match(
     source,
-    /data-testid="model-picker-channels-list"\s+className="[^"]*max-h-\[300px\][^"]*overflow-y-auto/,
-    "the provider list must scroll only after reaching its content-aware cap",
-  );
-  assert.match(
-    source,
-    /data-testid="model-picker-models-list"\s+className="[^"]*max-h-\[260px\][^"]*overflow-y-auto/,
-    "the model list must show short catalogs fully and scroll only after reaching its cap",
-  );
-  assert.match(
-    source,
-    /data-testid="model-picker-channels-list"[^>]*className="[^"]*\bmin-h-0\b[^"]*\bshrink\b/,
-    "the provider list must be allowed to shrink when the viewport cap is smaller",
-  );
-  assert.match(
-    source,
-    /data-testid="model-picker-models-list"[^>]*className="[^"]*\bmin-h-0\b[^"]*\bshrink\b/,
-    "the model list must be allowed to shrink when the viewport cap is smaller",
+    /max-w-\[220px\] sm:max-w-\[260px\]/,
+    "trigger container and label must preserve widened max-w-[220px] sm:max-w-[260px]",
   );
 });

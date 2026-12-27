@@ -797,6 +797,8 @@ export const agent = {
     manageModels: "管理模型",
     collapseChannels: "收起渠道列表",
     switchChannel: "切换模型渠道",
+    backToModels: "返回",
+    selectChannel: "选择渠道",
     syncOfficialTitle: "同步最新官方模型",
     syncing: "同步中",
     sync: "同步",

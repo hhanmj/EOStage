@@ -409,6 +409,8 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const pane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
   assert.equal(view.queryByTestId("model-picker-default-option"), null);
 
@@ -594,13 +596,14 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+    await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
     // Custom channel is initially selected -> sync button must NOT render
     assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
 
-    // Switch right pane to EOStage 官方 -> sync button appears
-    fireEvent.click(view.getByTestId("model-picker-channel-eostage-official"));
+    // Switch to EOStage 官方 via in-place channel switcher -> sync button appears
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-eostage-official")));
     const syncBtn = await waitFor(() =>
       view.getByTestId("model-picker-sync-official-btn")
     );
@@ -616,12 +619,14 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     assert.ok(view.queryByTestId("agent-model-picker-popover"));
 
     // Switching back to custom channel clears sync status & hides sync button
-    fireEvent.click(view.getByTestId("model-picker-channel-custom-openai"));
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-custom-openai")));
     assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
     assert.equal(view.queryByTestId("model-picker-sync-status"), null);
 
     // Switch back to official and simulate 401 expiry error -> emits account & channel changed events
-    fireEvent.click(view.getByTestId("model-picker-channel-eostage-official"));
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-eostage-official")));
     shouldExpire = true;
     const syncBtn2 = await waitFor(() =>
       view.getByTestId("model-picker-sync-official-btn")
