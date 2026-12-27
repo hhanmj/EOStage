@@ -7,7 +7,7 @@
 
 <p>
   <strong>Earth observation data, all on one map.</strong><br />
-  A native desktop workbench built with Rust + Tauri: unified 2D/3D MapLibre GL globe, AOI-clipped transfers that resume cleanly, and GeoAgent working right beside you. Free and open source.
+  A free, open-source lightweight desktop workbench for Earth observation — uniting 2D/3D mapping, AOI-clipped downloads, resumable transfers, and conversational natural-language search and analysis.
 </p>
 
 <p>
