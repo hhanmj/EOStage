@@ -125,7 +125,7 @@ impl DolphinAdapter {
         Self
     }
 
-    fn render_mintpy_cfg(_s: &Spec, p: &DolphinParams, work_dir: &str) -> (String, Vec<String>) {
+    fn render_mintpy_cfg(s: &Spec, p: &DolphinParams, work_dir: &str) -> (String, Vec<String>) {
         let mut qc_w = Vec::new();
         let mask_cfg = if p.is_short_stack() {
             qc_w.push(
@@ -138,11 +138,22 @@ impl DolphinAdapter {
         } else {
             "mintpy.networkInversion.minTempCoh    = 0.70\n"
         };
+        let real_pol = p.polarization.as_deref().unwrap_or("HH");
+        let is_nisar = p.bandwidth_mode != NisarBandwidthMode::OperaS1Cslc
+            || s.sensor.to_ascii_uppercase().starts_with("NISAR");
+        let (platform, wavelength) = if is_nisar {
+            ("NISAR", "0.23840355")
+        } else {
+            ("Sen", "0.05546576")
+        };
         let cfg = format!(
             "mintpy.load.processor         = hyp3\n\
              mintpy.load.unwFile           = {work_dir}/mintpy_export/*_unw_phase.tif\n\
              mintpy.load.corFile           = {work_dir}/mintpy_export/*_corr.tif\n\
              mintpy.load.demFile           = {work_dir}/mintpy_export/*_dem.tif\n\
+             PLATFORM                      = {platform}\n\
+             WAVELENGTH                    = {wavelength}\n\
+             POLARIZATION                  = {real_pol}\n\
              {mask_cfg}"
         );
         (cfg, qc_w)
@@ -325,7 +336,7 @@ impl InsarEngineAdapter for DolphinAdapter {
             s,
             &self.engine_id().to_string(),
             &work,
-            Some(p.polarization.as_deref().unwrap_or("HH")),
+            Some((p.polarization.as_deref().unwrap_or("HH"), sx, sy)),
             mintpy_dir_opt.as_deref(),
         );
         files.push(GeneratedScriptFile::new(
@@ -584,87 +595,144 @@ mod tests {
             .iter()
             .any(|b| b.contains("smallbaselineApp.py")));
 
-        // R2-P0-1: execute generated eostage_post_qc.py on mock Dolphin outputs (.int.cor.tif + .unw.tif + similarity_*.tif).
-        let root = std::env::temp_dir().join(format!("eostage_r2_p0_1_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let zw = root.join("run_01");
-        let work = zw.join("work");
-        std::fs::create_dir_all(work.join("unwrapped")).unwrap();
-        std::fs::create_dir_all(work.join("interferograms")).unwrap();
-        std::fs::write(
-            work.join("unwrapped/20210606_20210618.unw.tif"),
-            b"mock_unw",
-        )
-        .unwrap();
-        std::fs::write(
-            work.join("interferograms/20210606_20210618.int.cor.tif"),
-            b"mock_cor",
-        )
-        .unwrap();
-        std::fs::write(
-            work.join("interferograms/similarity_20210606.tif"),
-            b"mock_sim",
-        )
-        .unwrap();
-
-        let mut spec = spec_with(D, "NISAR", r#"{"epoch_count":8,"polarization":"HH"}"#);
-        spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
-        let pre = preflight_ok(
-            D,
-            &[
-                ("dolphin", "/opt/dolphin/bin/dolphin"),
-                ("whirlwind", "python:whirlwind:0.3.1"),
-            ],
-            true,
-        );
-        let plan = ad.plan_and_generate_scripts(&spec, &pre).unwrap();
-        let post_qc = plan
-            .files_to_upload
-            .iter()
-            .find(|f| f.remote_abs_path.ends_with("/scripts/eostage_post_qc.py"))
-            .unwrap();
-        let script_path = root.join("eostage_post_qc.py");
-        std::fs::write(&script_path, &post_qc.content).unwrap();
-
-        let out = std::process::Command::new("python3")
-            .arg(&script_path)
-            .output()
-            .expect("python3 must run dolphin eostage_post_qc.py");
-        assert!(
-            out.status.success(),
-            "dolphin post_qc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-
-        let exp_dir = work.join("mintpy_export");
-        let job_id = "NISAR_20210606T000000_20210618T000000_L_INT20_HH_0001";
-        assert!(exp_dir.join(format!("{job_id}_unw_phase.tif")).exists());
-        assert!(exp_dir.join(format!("{job_id}_corr.tif")).exists());
-        assert!(exp_dir.join(format!("{job_id}_dem.tif")).exists());
-        let sidecar = std::fs::read_to_string(exp_dir.join(format!("{job_id}.txt"))).unwrap();
+        // RF-P0-1: verify cross-platform MintPy MACRO_CASE extra_metadata overrides for NISAR L-band vs S1 C-band.
+        let p_nisar = DolphinParams::from_spec(&s_nm).unwrap();
+        let (cfg_nisar, _) = DolphinAdapter::render_mintpy_cfg(&s_nm, &p_nisar, "/gpfs/work");
         assert_has(
-            &sidecar,
+            &cfg_nisar,
             &[
-                "Reference Granule:",
-                "Secondary Granule:",
-                "Baseline:",
-                "UTC time:",
-                "Heading:",
-                "Spacecraft height:",
-                "Earth radius at nadir:",
-                "Slant range near:",
-                "Radar wavelength:",
+                "PLATFORM                      = NISAR",
+                "WAVELENGTH                    = 0.23840355",
+                "POLARIZATION                  = HH",
             ],
         );
-        let metrics: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(zw.join("qc/qc_metrics.json")).unwrap())
-                .unwrap();
-        assert_eq!(metrics["paired_hyp3_count"], 1);
-        assert_eq!(metrics["similarity_count"], 1);
-        assert_eq!(
-            metrics["dem_export_mode"],
-            "zero_elevation_placeholder_no_gdalwarp"
+        let s_s1 = spec_with(
+            D,
+            "S1",
+            r#"{"bandwidth_mode":"opera_s1_cslc","polarization":"VV"}"#,
         );
-        let _ = std::fs::remove_dir_all(&root);
+        let p_s1 = DolphinParams::from_spec(&s_s1).unwrap();
+        let (cfg_s1, _) = DolphinAdapter::render_mintpy_cfg(&s_s1, &p_s1, "/gpfs/work");
+        assert_has(
+            &cfg_s1,
+            &[
+                "PLATFORM                      = Sen",
+                "WAVELENGTH                    = 0.05546576",
+                "POLARIZATION                  = VV",
+            ],
+        );
+
+        // RF-P1-1: guard local python3 execution with #[cfg(unix)] for Windows CI parity.
+        #[cfg(unix)]
+        {
+            // R2-P0-1 + RF-P0-1: execute generated eostage_post_qc.py on mock Dolphin outputs (.int.cor.tif + .unw.tif + similarity_*.tif).
+            let root = std::env::temp_dir().join(format!("eostage_r2_p0_1_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let zw = root.join("run_01");
+            let work = zw.join("work");
+            std::fs::create_dir_all(work.join("unwrapped")).unwrap();
+            std::fs::create_dir_all(work.join("interferograms")).unwrap();
+            std::fs::write(
+                work.join("unwrapped/20210606_20210618.unw.tif"),
+                b"mock_unw",
+            )
+            .unwrap();
+            std::fs::write(
+                work.join("interferograms/20210606_20210618.int.cor.tif"),
+                b"mock_cor",
+            )
+            .unwrap();
+            std::fs::write(
+                work.join("interferograms/similarity_20210606.tif"),
+                b"mock_sim",
+            )
+            .unwrap();
+
+            let mut spec = spec_with(D, "NISAR", r#"{"epoch_count":8,"polarization":"HH"}"#);
+            spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
+            let pre = preflight_ok(
+                D,
+                &[
+                    ("dolphin", "/opt/dolphin/bin/dolphin"),
+                    ("whirlwind", "python:whirlwind:0.3.1"),
+                ],
+                true,
+            );
+            let plan = ad.plan_and_generate_scripts(&spec, &pre).unwrap();
+            let post_qc = plan
+                .files_to_upload
+                .iter()
+                .find(|f| f.remote_abs_path.ends_with("/scripts/eostage_post_qc.py"))
+                .unwrap();
+            let script_path = root.join("eostage_post_qc.py");
+            std::fs::write(&script_path, &post_qc.content).unwrap();
+
+            let out = std::process::Command::new("python3")
+                .arg(&script_path)
+                .output()
+                .expect("python3 must run dolphin eostage_post_qc.py");
+            assert!(
+                out.status.success(),
+                "dolphin post_qc failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            let exp_dir = work.join("mintpy_export");
+            let job_id = "S1AA_20210606T000000_20210618T000000_HHO001_INT20_G_ueF_0001";
+            assert!(exp_dir.join(format!("{job_id}_unw_phase.tif")).exists());
+            assert!(exp_dir.join(format!("{job_id}_corr.tif")).exists());
+            assert!(exp_dir.join(format!("{job_id}_dem.tif")).exists());
+            let sidecar_path = exp_dir.join(format!("{job_id}.txt"));
+            let sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
+
+            // Verify exact upstream mintpy/prep_hyp3.py regex and space-stripped key:value parsing.
+            let check_py = r#"
+import re, sys
+job_id, sidecar_path = sys.argv[1], sys.argv[2]
+pat = r'S1[ABCD]{2}(_\d{8}T\d{6}){2}_(VV|HH)[PRO]\d{3,4}_INT\d{2}_G_[uw][ec][123F]_[0-9A-F]{4}'
+assert re.fullmatch(pat, job_id), f'job_id regex mismatch: {job_id}'
+kv = {}
+for line in open(sidecar_path, encoding='utf-8'):
+    k, v = line.split(':', 1)
+    kv[k.replace(' ', '')] = v.strip()
+required = [
+    'ReferenceGranule', 'SecondaryGranule', 'ReferenceOrbitNumber', 'SecondaryOrbitNumber',
+    'Azimuthlooks', 'Rangelooks', 'Unwrappingtype', 'UTCtime', 'Baseline', 'Heading',
+    'Spacecraftheight', 'Earthradiusatnadir', 'Slantrangenear',
+]
+missing = [k for k in required if not kv.get(k)]
+assert not missing, f'missing prep_hyp3 keys: {missing}'
+assert kv['Rangelooks'] == '4' and kv['Azimuthlooks'] == '4', kv
+assert kv['Unwrappingtype'] == 'snaphu_mcf', kv
+"#;
+            let chk = std::process::Command::new("python3")
+                .args(["-c", check_py, job_id])
+                .arg(&sidecar_path)
+                .output()
+                .expect("python3 must verify prep_hyp3 contract");
+            assert!(
+                chk.status.success(),
+                "prep_hyp3 contract check failed: {}",
+                String::from_utf8_lossy(&chk.stderr)
+            );
+            assert_has(
+                &sidecar,
+                &[
+                    "Reference Granule: S1A_IW_SLC__1SDH_20210606T000000_20210606T000030_000001_000001_0001",
+                    "Secondary Granule: S1A_IW_SLC__1SDH_20210618T000000_20210618T000030_000001_000001_0001",
+                ],
+            );
+            let metrics: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(zw.join("qc/qc_metrics.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(metrics["paired_hyp3_count"], 1);
+            assert_eq!(metrics["similarity_count"], 1);
+            assert_eq!(
+                metrics["dem_export_mode"],
+                "zero_elevation_placeholder_no_gdalwarp"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

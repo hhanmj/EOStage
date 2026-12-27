@@ -824,7 +824,7 @@ pub(crate) fn render_post_qc_script(
     s: &Spec,
     engine_tag: &str,
     work_dir: &str,
-    dolphin_pol: Option<&str>,
+    dolphin_export: Option<(&str, u32, u32)>,
     mintpy_dir: Option<&str>,
 ) -> String {
     let run_id_json = serde_json::to_string(&s.run_id).unwrap_or_else(|_| "\"\"".into());
@@ -837,9 +837,13 @@ pub(crate) fn render_post_qc_script(
         Some(d) => serde_json::to_string(d).unwrap_or_else(|_| "None".into()),
         None => "None".into(),
     };
-    let pol_json = match dolphin_pol {
-        Some(pol) => serde_json::to_string(pol).unwrap_or_else(|_| "\"HH\"".into()),
-        None => "None".into(),
+    let (pol_json, rg_looks, az_looks) = match dolphin_export {
+        Some((pol, rg, az)) => (
+            serde_json::to_string(pol).unwrap_or_else(|_| "\"HH\"".into()),
+            rg,
+            az,
+        ),
+        None => ("None".into(), 1, 1),
     };
     format!(
         r#"#!/usr/bin/env python3
@@ -862,6 +866,8 @@ ZONE_R_DEM = Path({dem_json})
 QC_DIR = ZONE_W / "qc"
 MINTPY_DIR = Path({mintpy_json}) if {mintpy_json} is not None else None
 DOLPHIN_POL = {pol_json}
+DOLPHIN_RG_LOOKS = {rg_looks}
+DOLPHIN_AZ_LOOKS = {az_looks}
 MAX_PULLBACK_BYTES = {max_bytes}
 MIN_PNG_BYTES = 45
 MAX_QUICKLOOK_PNG_BYTES = 512 * 1024
@@ -1017,10 +1023,9 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
         for p in sorted(WORK_DIR.glob("interferograms/**/similarity_*.tif"))
     ]
     pol = DOLPHIN_POL or "HH"
+    hyp3_pol = "VV" if pol in ("VV", "VH") else "HH"
+    pol_mode = "1SDV" if hyp3_pol == "VV" else "1SDH"
     is_nisar = SENSOR.upper().startswith("NISAR")
-    prefix = "NISAR" if is_nisar else (re.sub(r"[^A-Za-z0-9]", "", SENSOR.upper()) or "SAR")
-    band = "L" if is_nisar else "C"
-    wavelength = 0.24000000 if is_nisar else 0.05546576
     sat_height = 747000.000 if is_nisar else 693000.000
     paired = 0
     dem_mode = "not_applicable"
@@ -1029,7 +1034,8 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
         stem = re.sub(r"\.unw\.tif$", "", unw.name)
         m = re.match(r"^(\d{{8}})_(\d{{8}})$", stem)
         d1, d2 = (m.group(1), m.group(2)) if m else ("19700101", "19700102")
-        job_id = f"{{prefix}}_{{d1}}T000000_{{d2}}T000000_{{band}}_INT20_{{pol}}_{{idx:04d}}"
+        hash4 = f"{{idx & 0xFFFF:04X}}"
+        job_id = f"S1AA_{{d1}}T000000_{{d2}}T000000_{{hyp3_pol}}O001_INT20_G_ueF_{{hash4}}"
         replace_symlink(unw, export_dir / f"{{job_id}}_unw_phase.tif")
         cor_src = cor_by_stem.get(stem)
         if cor_src is not None:
@@ -1042,15 +1048,19 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
         else:
             replace_symlink(first_dem_path, dem_dst)
         sidecar = (
-            f"Reference Granule: {{prefix}}_{{d1}}T000000_{{pol}}\n"
-            f"Secondary Granule: {{prefix}}_{{d2}}T000000_{{pol}}\n"
-            "Baseline: 0.000\n"
+            f"Reference Granule: S1A_IW_SLC__{{pol_mode}}_{{d1}}T000000_{{d1}}T000030_000001_000001_{{hash4}}\n"
+            f"Secondary Granule: S1A_IW_SLC__{{pol_mode}}_{{d2}}T000000_{{d2}}T000030_000001_000001_{{hash4}}\n"
+            "Reference Orbit Number: 1\n"
+            "Secondary Orbit Number: 2\n"
+            f"Azimuth looks: {{DOLPHIN_AZ_LOOKS}}\n"
+            f"Range looks: {{DOLPHIN_RG_LOOKS}}\n"
+            "Unwrapping type: snaphu_mcf\n"
             "UTC time: 0.000000\n"
+            "Baseline: 0.000\n"
             "Heading: -12.000000\n"
             f"Spacecraft height: {{sat_height:.3f}}\n"
             "Earth radius at nadir: 6371000.000\n"
             "Slant range near: 850000.000\n"
-            f"Radar wavelength: {{wavelength:.8f}}\n"
         )
         (export_dir / f"{{job_id}}.txt").write_text(sidecar, encoding="utf-8")
     return paired, dem_mode, similarity_files
@@ -1714,6 +1724,7 @@ mod tests {
         assert_sec(verify_engine_plan_digest(&spec, &plan));
     }
 
+    #[cfg(unix)]
     #[test]
     fn r2_p1_2_post_qc_script_enforces_pullback_validator_contract_parity() {
         let root = std::env::temp_dir().join(format!("eostage_r2_p1_2_{}", std::process::id()));
