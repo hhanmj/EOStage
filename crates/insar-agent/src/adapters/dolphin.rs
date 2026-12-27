@@ -69,6 +69,10 @@ pub struct DolphinParams {
     pub write_closure_phase: Option<bool>,
     pub nearest_n_coherence: Option<u32>,
     pub conda_env_dir: Option<String>,
+    pub heading_deg: Option<f64>,
+    pub spacecraft_height_m: Option<f64>,
+    pub slant_range_near_m: Option<f64>,
+    pub look_direction: Option<String>,
 }
 
 impl DolphinParams {
@@ -85,7 +89,27 @@ impl DolphinParams {
         let bad_amp = p
             .amp_dispersion_threshold
             .is_some_and(|v| !v.is_finite() || v <= 0.0 || v >= 1.0);
-        if p.epoch_count.is_some_and(|n| n < 2) || z.contains(&Some(0)) || bad_amp {
+        let bad_heading = p
+            .heading_deg
+            .is_some_and(|v| !v.is_finite() || !(-180.0..=360.0).contains(&v));
+        let bad_height = p
+            .spacecraft_height_m
+            .is_some_and(|v| !v.is_finite() || !(100_000.0..=2_000_000.0).contains(&v));
+        let bad_slant = p
+            .slant_range_near_m
+            .is_some_and(|v| !v.is_finite() || !(100_000.0..=3_000_000.0).contains(&v));
+        let bad_look = p
+            .look_direction
+            .as_deref()
+            .is_some_and(|d| !matches!(d.to_ascii_lowercase().as_str(), "right" | "left"));
+        if p.epoch_count.is_some_and(|n| n < 2)
+            || z.contains(&Some(0))
+            || bad_amp
+            || bad_heading
+            || bad_height
+            || bad_slant
+            || bad_look
+        {
             return Err(Err::InvalidEngineParams("invalid Dolphin param".into()));
         }
         if !matches!(pol, "HH" | "HV" | "VH" | "VV") {
@@ -311,6 +335,23 @@ impl InsarEngineAdapter for DolphinAdapter {
         };
         let threads = s.cpus_per_task;
 
+        let mut post_qc_cmd = format!("python3 {post_qc_q} --slc-dir \"$SLC_RO_DIR\"");
+        if let Some(h) = p.heading_deg {
+            post_qc_cmd.push_str(&format!(" --heading-deg {h:.6}"));
+        }
+        if let Some(sh) = p.spacecraft_height_m {
+            post_qc_cmd.push_str(&format!(" --spacecraft-height-m {sh:.3}"));
+        }
+        if let Some(sr) = p.slant_range_near_m {
+            post_qc_cmd.push_str(&format!(" --slant-range-near-m {sr:.3}"));
+        }
+        if let Some(ld) = p.look_direction.as_deref() {
+            post_qc_cmd.push_str(&format!(
+                " --look-direction {}",
+                q(&ld.to_ascii_lowercase())
+            ));
+        }
+
         let mut files = Vec::new();
         let (mintpy_block, mintpy_dir_opt) = if s.run_remote_mintpy {
             let mintpy_dir = format!("{work}/mintpy");
@@ -322,7 +363,7 @@ impl InsarEngineAdapter for DolphinAdapter {
                 0o640,
             ));
             let block = format!(
-                "\npython3 {post_qc_q}\nmkdir -p -- {}\ncd -- {}\nsmallbaselineApp.py {}\n",
+                "\n{post_qc_cmd}\nmkdir -p -- {}\ncd -- {}\nsmallbaselineApp.py {}\n",
                 q(&mintpy_dir),
                 q(&mintpy_dir),
                 q(&mintpy_cfg_path)
@@ -354,12 +395,12 @@ impl InsarEngineAdapter for DolphinAdapter {
             "dolphin",
         )?;
         let batch = format!(
-            "{preamble}\ncd -- {work_q}\n\
+            "{preamble}\nexport SLC_RO_DIR={slc_dir_q}\ncd -- {work_q}\n\
              find {slc_dir_q} -maxdepth 3 -type f -name '*.h5' | LC_ALL=C sort > {slc_list_q}\n\
              slc_count=$(wc -l < {slc_list_q})\n\
              if [ \"$slc_count\" -lt 2 ]; then\n  echo \"Expected >= 2 .h5 SLC files under {slc_dir_q}, found $slc_count\" >&2\n  exit 1\nfi\n\
              dolphin config --slc-files {at_slc_list_q} --subdataset {sub_q} --output-bounds {bounds_wsen} --output-bounds-epsg 4326 --sy {sy} --sx {sx} --phase-linking.half-window.y {hwy} --phase-linking.half-window.x {hwx} --ps-options.amp-dispersion-threshold {amp:.2}{cl} --phase-linking.nearest-n-coherence {near_n} --unwrap-options.unwrap-method {unw_q}{gpu_flag} --threads-per-worker {threads} --work-directory {work_q} --outfile {cfg_q}\n\
-             dolphin run {cfg_q}\n{mintpy_block}python3 {post_qc_q}\n"
+             dolphin run {cfg_q}\n{mintpy_block}{post_qc_cmd}\n"
         );
         files.push(GeneratedScriptFile::new(entry.clone(), batch, 0o750));
         finalize_plan(s, entry, files, (1, 60.0, guardrails, warnings))
@@ -423,9 +464,10 @@ mod tests {
                 "--slc-files '@/gpfs/scratch/proj_insar/run_01/scripts/slc_files.txt'",
                 "--output-bounds -99.300000 19.200000 -98.900000 19.600000 --output-bounds-epsg 4326",
                 "--sy 4 --sx 4 --phase-linking.half-window.y 7 --phase-linking.half-window.x 7 --ps-options.amp-dispersion-threshold 0.05 --phase-linking.write-closure-phase --phase-linking.nearest-n-coherence 1 --unwrap-options.unwrap-method 'whirlwind' --enable-gpu --threads-per-worker 16",
+                "export SLC_RO_DIR='/gpfs/sar/slc'",
                 "dolphin run '/gpfs/scratch/proj_insar/run_01/scripts/dolphin_config.yaml'",
                 "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
-                "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
+                "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py' --slc-dir \"$SLC_RO_DIR\"",
             ],
         );
         assert!(p40
@@ -625,13 +667,36 @@ mod tests {
         // RF-P1-1: guard local python3 execution with #[cfg(unix)] for Windows CI parity.
         #[cfg(unix)]
         {
-            // R2-P0-1 + RF-P0-1: execute generated eostage_post_qc.py on mock Dolphin outputs (.int.cor.tif + .unw.tif + similarity_*.tif).
+            // R2-P0-1 + RF-P0-1 + P1-1/P1-2: execute generated eostage_post_qc.py on mock Dolphin outputs
+            // with descending NISAR GSLC HDF5 metadata and verified gdalwarp DEM reprojection.
             let root = std::env::temp_dir().join(format!("eostage_r2_p0_1_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let zw = root.join("run_01");
             let work = zw.join("work");
+            let slc_dir = root.join("slc_ro");
+            let dem_path = root.join("dem/cop30_wgs84.tif");
+            let mock_bin = root.join("mock_bin");
+            let pylib = root.join("pylib");
             std::fs::create_dir_all(work.join("unwrapped")).unwrap();
             std::fs::create_dir_all(work.join("interferograms")).unwrap();
+            std::fs::create_dir_all(&slc_dir).unwrap();
+            std::fs::create_dir_all(dem_path.parent().unwrap()).unwrap();
+            write_mock_gdal_tools(&mock_bin, false);
+            write_mock_h5py_shim(&pylib);
+            std::fs::write(&dem_path, b"MOCK_REAL_DEM_ELEVATIONS").unwrap();
+            // Descending NISAR L2 GSLC mock HDF5 (35N, 0E, h=747 km, heading=-168 deg, left-looking).
+            std::fs::write(
+                slc_dir.join("NISAR_L2_GSLC_20210606.h5"),
+                serde_json::json!({
+                    "/science/LSAR/identification/orbitPassDirection": "Descending",
+                    "/science/LSAR/identification/lookDirection": "Left",
+                    "/science/LSAR/GSLC/metadata/orbit/position": [[5842318.88, 0.0, 4066316.71]],
+                    "/science/LSAR/GSLC/metadata/orbit/velocity": [[4207.818, -1559.338, -6009.387]],
+                    "/science/LSAR/GSLC/metadata/radarGrid/slantRange": [832450.0, 832460.0]
+                })
+                .to_string(),
+            )
+            .unwrap();
             std::fs::write(
                 work.join("unwrapped/20210606_20210618.unw.tif"),
                 b"mock_unw",
@@ -649,6 +714,8 @@ mod tests {
             .unwrap();
 
             let mut spec = spec_with(D, "NISAR", r#"{"epoch_count":8,"polarization":"HH"}"#);
+            spec.zone_r_slc_dir = slc_dir.to_string_lossy().into_owned();
+            spec.zone_r_dem_path = dem_path.to_string_lossy().into_owned();
             spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
             let pre = preflight_ok(
                 D,
@@ -667,8 +734,17 @@ mod tests {
             let script_path = root.join("eostage_post_qc.py");
             std::fs::write(&script_path, &post_qc.content).unwrap();
 
+            let path_env = format!(
+                "{}:{}",
+                mock_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
             let out = std::process::Command::new("python3")
                 .arg(&script_path)
+                .arg("--slc-dir")
+                .arg(&slc_dir)
+                .env("PATH", &path_env)
+                .env("PYTHONPATH", &pylib)
                 .output()
                 .expect("python3 must run dolphin eostage_post_qc.py");
             assert!(
@@ -681,11 +757,16 @@ mod tests {
             let job_id = "S1AA_20210606T000000_20210618T000000_HHO001_INT20_G_ueF_0001";
             assert!(exp_dir.join(format!("{job_id}_unw_phase.tif")).exists());
             assert!(exp_dir.join(format!("{job_id}_corr.tif")).exists());
-            assert!(exp_dir.join(format!("{job_id}_dem.tif")).exists());
+            let dem_out_path = exp_dir.join(format!("{job_id}_dem.tif"));
+            assert!(dem_out_path.exists());
+            let dem_out_meta: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&dem_out_path).unwrap()).unwrap();
+            assert_eq!(dem_out_meta["size"], serde_json::json!([256, 128]));
+
             let sidecar_path = exp_dir.join(format!("{job_id}.txt"));
             let sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
 
-            // Verify exact upstream mintpy/prep_hyp3.py regex and space-stripped key:value parsing.
+            // Verify exact upstream mintpy/prep_hyp3.py regex, keys, and descending heading (> 90 deg).
             let check_py = r#"
 import re, sys
 job_id, sidecar_path = sys.argv[1], sys.argv[2]
@@ -704,6 +785,13 @@ missing = [k for k in required if not kv.get(k)]
 assert not missing, f'missing prep_hyp3 keys: {missing}'
 assert kv['Rangelooks'] == '4' and kv['Azimuthlooks'] == '4', kv
 assert kv['Unwrappingtype'] == 'snaphu_mcf', kv
+heading = float(kv['Heading'])
+assert abs(heading) > 90.0 and abs(heading - (-168.0)) < 0.2, f'expected descending ~-168, got {heading}'
+height = float(kv['Spacecraftheight'])
+assert abs(height - 747000.0) < 100.0, f'expected ~747000m, got {height}'
+slant = float(kv['Slantrangenear'])
+assert abs(slant - 832450.0) < 1.0, f'expected 832450m, got {slant}'
+assert kv.get('Lookdirection') == 'left', kv
 "#;
             let chk = std::process::Command::new("python3")
                 .args(["-c", check_py, job_id])
@@ -726,13 +814,354 @@ assert kv['Unwrappingtype'] == 'snaphu_mcf', kv
                 &std::fs::read_to_string(zw.join("qc/qc_metrics.json")).unwrap(),
             )
             .unwrap();
+            assert_eq!(metrics["status"], "ok");
             assert_eq!(metrics["paired_hyp3_count"], 1);
             assert_eq!(metrics["similarity_count"], 1);
+            assert_eq!(metrics["dem_export_mode"], "gdalwarp_resampled");
             assert_eq!(
-                metrics["dem_export_mode"],
-                "zero_elevation_placeholder_no_gdalwarp"
+                metrics["acquisition_geometry"]["orbit_direction"],
+                "DESCENDING"
             );
+            assert_eq!(metrics["acquisition_geometry"]["look_direction"], "left");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_gdal_tools(bin_dir: &Path, fail_warp: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir).unwrap();
+        let gdalinfo_py = r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+target = Path(args[-1])
+if "-stats" in args:
+    data = json.loads(target.read_text(encoding="utf-8"))
+    out = {
+        "size": data["size"],
+        "coordinateSystem": {"wkt": data["wkt"]},
+        "bands": [{
+            "minimum": 120.5,
+            "maximum": 845.2,
+            "metadata": {"": {"STATISTICS_VALID_PERCENT": "100"}},
+        }],
+    }
+else:
+    out = {
+        "size": [256, 128],
+        "cornerCoordinates": {"upperLeft": [500000.0, 2160000.0], "lowerRight": [505120.0, 2157440.0]},
+        "coordinateSystem": {"wkt": "PROJCS[\"WGS 84 / UTM zone 14N\",GEOGCS[\"WGS 84\"]]"},
+    }
+print(json.dumps(out))
+"#;
+        let gdalwarp_py = if fail_warp {
+            "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('mock gdalwarp corrupt DEM failure\\n')\nsys.exit(2)\n"
+        } else {
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+wkt = args[args.index("-t_srs") + 1]
+ts_idx = args.index("-ts")
+w, h = int(args[ts_idx + 1]), int(args[ts_idx + 2])
+src = Path(args[-2])
+dst = Path(args[-1])
+if not src.is_file() or src.stat().st_size == 0:
+    sys.stderr.write("missing or empty input DEM\n")
+    sys.exit(1)
+dst.write_text(json.dumps({"size": [w, h], "wkt": wkt, "src": src.name}), encoding="utf-8")
+"#
+        };
+        for (name, body) in [("gdalinfo", gdalinfo_py), ("gdalwarp", gdalwarp_py)] {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_h5py_shim(pylib_dir: &Path) {
+        std::fs::create_dir_all(pylib_dir).unwrap();
+        let shim = r#"import json
+from pathlib import Path
+
+class _Dataset:
+    def __init__(self, val):
+        self._val = val
+    def __getitem__(self, _idx):
+        return self._val
+
+class _Group:
+    def __init__(self, data, prefix=""):
+        self._data = data
+        self._prefix = prefix.rstrip("/")
+        self.attrs = {}
+    def _norm(self, key):
+        if key.startswith("/"):
+            return key
+        return f"{self._prefix}/{key}" if self._prefix else f"/{key}"
+    def __contains__(self, key):
+        full = self._norm(key)
+        if full in self._data:
+            return True
+        pref = full.rstrip("/") + "/"
+        return any(k.startswith(pref) for k in self._data)
+    def __getitem__(self, key):
+        full = self._norm(key)
+        if full in self._data:
+            return _Dataset(self._data[full])
+        pref = full.rstrip("/") + "/"
+        if any(k.startswith(pref) for k in self._data):
+            return _Group(self._data, full)
+        raise KeyError(full)
+
+class File(_Group):
+    def __init__(self, path, mode="r"):
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        super().__init__(raw, "")
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+"#;
+        std::fs::write(pylib_dir.join("h5py.py"), shim).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_dolphin_bridge_ascending_geometry_and_fail_closed_missing_geometry_and_dem() {
+        let ad = DolphinAdapter::new();
+        let pre = preflight_ok(
+            D,
+            &[
+                ("dolphin", "/opt/dolphin/bin/dolphin"),
+                ("whirlwind", "python:whirlwind:0.3.1"),
+            ],
+            true,
+        );
+        let root = std::env::temp_dir().join(format!("eostage_p1_bridge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mock_bin_ok = root.join("bin_ok");
+        let mock_bin_fail = root.join("bin_fail");
+        let empty_bin = root.join("bin_empty");
+        let pylib = root.join("pylib");
+        write_mock_gdal_tools(&mock_bin_ok, false);
+        write_mock_gdal_tools(&mock_bin_fail, true);
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        write_mock_h5py_shim(&pylib);
+
+        let setup_case = |name: &str, sensor: &str, params: &str| {
+            let case_dir = root.join(name);
+            let zw = case_dir.join("run_01");
+            let work = zw.join("work");
+            let slc_dir = case_dir.join("slc_ro");
+            let dem_path = case_dir.join("dem/cop30.tif");
+            std::fs::create_dir_all(work.join("unwrapped")).unwrap();
+            std::fs::create_dir_all(work.join("interferograms")).unwrap();
+            std::fs::create_dir_all(&slc_dir).unwrap();
+            std::fs::create_dir_all(dem_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                work.join("unwrapped/20220101_20220113.unw.tif"),
+                b"mock_unw",
+            )
+            .unwrap();
+            std::fs::write(
+                work.join("interferograms/20220101_20220113.int.cor.tif"),
+                b"mock_cor",
+            )
+            .unwrap();
+            let mut spec = spec_with(D, sensor, params);
+            spec.zone_r_slc_dir = slc_dir.to_string_lossy().into_owned();
+            spec.zone_r_dem_path = dem_path.to_string_lossy().into_owned();
+            spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
+            let plan = ad.plan_and_generate_scripts(&spec, &pre).unwrap();
+            let post_qc = plan
+                .files_to_upload
+                .iter()
+                .find(|f| f.remote_abs_path.ends_with("/scripts/eostage_post_qc.py"))
+                .unwrap();
+            let script_path = case_dir.join("eostage_post_qc.py");
+            std::fs::write(&script_path, &post_qc.content).unwrap();
+            (zw, work, slc_dir, dem_path, script_path)
+        };
+
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let ok_path = format!("{}:{base_path}", mock_bin_ok.display());
+        let fail_path = format!("{}:{base_path}", mock_bin_fail.display());
+
+        // Case 1: Ascending OPERA S1 CSLC HDF5 exports real ascending heading (~-12 deg), height ~693 km, slant range 851.2 km.
+        let (zw1, work1, slc1, dem1, script1) = setup_case(
+            "asc_s1",
+            "S1",
+            r#"{"bandwidth_mode":"opera_s1_cslc","polarization":"VV"}"#,
+        );
+        std::fs::write(&dem1, b"MOCK_REAL_DEM").unwrap();
+        std::fs::write(
+            slc1.join("OPERA_L2_CSLC-S1_20220101.h5"),
+            serde_json::json!({
+                "/identification/orbitPassDirection": "Ascending",
+                "/identification/lookDirection": "Right",
+                "/metadata/orbit/position": [[5798084.67, 0.0, 4035343.58]],
+                "/metadata/orbit/velocity": [[-4207.818, -1559.338, 6009.387]],
+                "/metadata/radarGrid/slantRange": [851200.0]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out1 = std::process::Command::new("python3")
+            .arg(&script1)
+            .env("PATH", &ok_path)
+            .env("PYTHONPATH", &pylib)
+            .output()
+            .unwrap();
+        assert!(
+            out1.status.success(),
+            "ascending case failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let sidecar1 = std::fs::read_to_string(work1.join(
+            "mintpy_export/S1AA_20220101T000000_20220113T000000_VVO001_INT20_G_ueF_0001.txt",
+        ))
+        .unwrap();
+        assert_has(
+            &sidecar1,
+            &[
+                "Heading: -12.0",
+                "Slant range near: 851200.000",
+                "Look direction: right",
+            ],
+        );
+        let m1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(zw1.join("qc/qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m1["acquisition_geometry"]["orbit_direction"], "ASCENDING");
+        assert_eq!(m1["dem_export_mode"], "gdalwarp_resampled");
+
+        // Case 2: Missing acquisition geometry fails closed with non-zero exit and writes NO .txt sidecar.
+        let (zw2, work2, _slc2, dem2, script2) =
+            setup_case("missing_geom", "NISAR", r#"{"epoch_count":8}"#);
+        std::fs::write(&dem2, b"MOCK_REAL_DEM").unwrap();
+        let out2 = std::process::Command::new("python3")
+            .arg(&script2)
+            .env("PATH", &ok_path)
+            .env("PYTHONPATH", &pylib)
+            .output()
+            .unwrap();
+        assert!(!out2.status.success(), "missing geometry must fail closed");
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(
+            stderr2.contains("Missing required acquisition geometry"),
+            "stderr={stderr2}"
+        );
+        let txt_count2 = std::fs::read_dir(work2.join("mintpy_export"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "txt"))
+            .count();
+        assert_eq!(txt_count2, 0, "must NOT write fabricated .txt sidecar");
+        let m2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(zw2.join("qc/qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m2["status"], "error");
+        assert!(m2["failure_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("acquisition geometry"));
+
+        // Case 3: Missing DEM file fails closed instead of writing zero elevations.
+        let (zw3, work3, _slc3, _dem3, script3) =
+            setup_case("missing_dem", "NISAR", r#"{"epoch_count":8}"#);
+        let out3 = std::process::Command::new("python3")
+            .arg(&script3)
+            .args([
+                "--heading-deg",
+                "-168.0",
+                "--spacecraft-height-m",
+                "747000.0",
+                "--slant-range-near-m",
+                "832450.0",
+            ])
+            .env("PATH", &ok_path)
+            .output()
+            .unwrap();
+        assert!(!out3.status.success(), "missing DEM must fail closed");
+        assert!(!work3
+            .join("mintpy_export/S1AA_20220101T000000_20220113T000000_HHO001_INT20_G_ueF_0001_dem.tif")
+            .exists());
+        let m3: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(zw3.join("qc/qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m3["status"], "error");
+        assert_eq!(m3["dem_export_mode"], "failed");
+
+        // Case 4: Failing/corrupt gdalwarp fails closed and does NOT write zero-elevation DEM.
+        let (zw4, work4, _slc4, dem4, script4) =
+            setup_case("corrupt_dem", "NISAR", r#"{"epoch_count":8}"#);
+        std::fs::write(&dem4, b"CORRUPT_DEM").unwrap();
+        let out4 = std::process::Command::new("python3")
+            .arg(&script4)
+            .args([
+                "--heading-deg",
+                "-168.0",
+                "--spacecraft-height-m",
+                "747000.0",
+                "--slant-range-near-m",
+                "832450.0",
+            ])
+            .env("PATH", &fail_path)
+            .output()
+            .unwrap();
+        assert!(!out4.status.success(), "failing gdalwarp must fail closed");
+        assert!(!work4
+            .join("mintpy_export/S1AA_20220101T000000_20220113T000000_HHO001_INT20_G_ueF_0001_dem.tif")
+            .exists());
+        let m4: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(zw4.join("qc/qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m4["status"], "error");
+
+        // Case 5: Unavailable reprojection tools (empty PATH, no gdalwarp/rasterio) fails closed.
+        let py_exe = String::from_utf8(
+            std::process::Command::new("python3")
+                .args(["-c", "import sys; print(sys.executable, end='')"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let (zw5, work5, _slc5, dem5, script5) =
+            setup_case("no_gdal", "NISAR", r#"{"epoch_count":8}"#);
+        std::fs::write(&dem5, b"MOCK_REAL_DEM").unwrap();
+        let out5 = std::process::Command::new(&py_exe)
+            .arg(&script5)
+            .args([
+                "--heading-deg",
+                "-168.0",
+                "--spacecraft-height-m",
+                "747000.0",
+                "--slant-range-near-m",
+                "832450.0",
+            ])
+            .env("PATH", &empty_bin)
+            .output()
+            .unwrap();
+        assert!(
+            !out5.status.success(),
+            "missing gdalwarp/rasterio must fail closed"
+        );
+        assert!(!work5
+            .join("mintpy_export/S1AA_20220101T000000_20220113T000000_HHO001_INT20_G_ueF_0001_dem.tif")
+            .exists());
+        let m5: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(zw5.join("qc/qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m5["status"], "error");
+        assert!(m5["failure_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refusing zero-elevation fallback"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

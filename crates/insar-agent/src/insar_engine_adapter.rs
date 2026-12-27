@@ -832,6 +832,7 @@ pub(crate) fn render_post_qc_script(
     let sensor_json = serde_json::to_string(&s.sensor).unwrap_or_else(|_| "\"\"".into());
     let zw_json = serde_json::to_string(&s.zone_w_run_dir).unwrap_or_else(|_| "\"\"".into());
     let work_json = serde_json::to_string(work_dir).unwrap_or_else(|_| "\"\"".into());
+    let slc_dir_json = serde_json::to_string(&s.zone_r_slc_dir).unwrap_or_else(|_| "\"\"".into());
     let dem_json = serde_json::to_string(&s.zone_r_dem_path).unwrap_or_else(|_| "\"\"".into());
     let mintpy_json = match mintpy_dir {
         Some(d) => serde_json::to_string(d).unwrap_or_else(|_| "None".into()),
@@ -848,13 +849,16 @@ pub(crate) fn render_post_qc_script(
     format!(
         r#"#!/usr/bin/env python3
 """EOStage deterministic post-run QC packager."""
+import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 RUN_ID = {run_id_json}
@@ -862,6 +866,7 @@ ENGINE = {engine_json}
 SENSOR = {sensor_json}
 ZONE_W = Path({zw_json})
 WORK_DIR = Path({work_json})
+ZONE_R_SLC_DIR = Path({slc_dir_json})
 ZONE_R_DEM = Path({dem_json})
 QC_DIR = ZONE_W / "qc"
 MINTPY_DIR = Path({mintpy_json}) if {mintpy_json} is not None else None
@@ -873,6 +878,10 @@ MIN_PNG_BYTES = 45
 MAX_QUICKLOOK_PNG_BYTES = 512 * 1024
 MAX_QUICKLOOK_PNG_DIM = 2048
 MAX_DERIVED_H5_BYTES = 128 * 1024 * 1024
+WGS84_A = 6378137.0
+WGS84_F = 1.0 / 298.257223563
+WGS84_E2 = 2.0 * WGS84_F - WGS84_F * WGS84_F
+WGS84_B = WGS84_A * (1.0 - WGS84_F)
 ALLOWED_EXTS = {{".json", ".txt", ".cfg", ".yaml", ".yml", ".png", ".tif", ".tiff", ".vrt", ".csv", ".log"}}
 DENYLIST_EXTS = {{"slc", "rslc", "cslc", "zip", "safe", "tar", "gz", "tgz", "bz2", "xz", "nc", "raw", "bin", "img"}}
 DERIVED_H5_ALLOWLIST = {{"velocity.h5", "temporalcoherence.h5"}}
@@ -882,6 +891,10 @@ WINDOWS_RESERVED_STEMS = {{
     "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 }}
 VALID_REL_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+class BridgeExportError(RuntimeError):
+    """Fail-closed error for Dolphin->MintPy geometry or DEM export."""
 
 
 def sha256_file(path: Path) -> str:
@@ -933,86 +946,529 @@ def is_valid_quicklook_png(path: Path, size: int) -> bool:
     return True
 
 
-def write_zero_placeholder_tif(dst: Path, ref_unw: Path) -> None:
+def _unlink_if_exists(path: Path) -> None:
+    if path.is_symlink() or path.exists():
+        path.unlink()
+
+
+def normalize_heading_deg(deg: float) -> float:
+    val = ((float(deg) + 180.0) % 360.0) - 180.0
+    return 180.0 if val == -180.0 else val
+
+
+def wgs84_geocentric_radius(lat_rad: float) -> float:
+    c = math.cos(lat_rad)
+    s = math.sin(lat_rad)
+    num = (WGS84_A * WGS84_A * c) ** 2 + (WGS84_B * WGS84_B * s) ** 2
+    den = (WGS84_A * c) ** 2 + (WGS84_B * s) ** 2
+    return math.sqrt(num / den)
+
+
+def ecef_state_to_geometry(pos_xyz, vel_xyz) -> dict:
+    x, y, z = float(pos_xyz[0]), float(pos_xyz[1]), float(pos_xyz[2])
+    vx, vy, vz = float(vel_xyz[0]), float(vel_xyz[1]), float(vel_xyz[2])
+    p = math.hypot(x, y)
+    if p < 1e-6 and abs(z) < 1e-6:
+        raise BridgeExportError("Invalid zero ECEF orbit position vector")
+    lon = math.atan2(y, x)
+    lat = math.atan2(z, p * (1.0 - WGS84_E2)) if p > 1e-6 else math.copysign(math.pi / 2.0, z)
+    height = 0.0
+    for _ in range(8):
+        sin_lat = math.sin(lat)
+        cos_lat = math.cos(lat)
+        n_val = WGS84_A / math.sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat)
+        if abs(cos_lat) > 1e-10:
+            height = p / cos_lat - n_val
+        else:
+            height = abs(z) / max(abs(sin_lat), 1e-10) - n_val * (1.0 - WGS84_E2)
+        if p > 1e-6:
+            lat = math.atan2(z, p * (1.0 - WGS84_E2 * n_val / (n_val + height)))
+    sin_lon, cos_lon = math.sin(lon), math.cos(lon)
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    v_east = -sin_lon * vx + cos_lon * vy
+    v_north = -sin_lat * cos_lon * vx - sin_lat * sin_lon * vy + cos_lat * vz
+    if math.hypot(v_east, v_north) < 1e-6:
+        raise BridgeExportError("Invalid zero horizontal ENU orbit velocity vector")
+    return {{
+        "heading_deg": normalize_heading_deg(math.degrees(math.atan2(v_east, v_north))),
+        "spacecraft_height_m": height,
+        "earth_radius_at_nadir_m": wgs84_geocentric_radius(lat),
+    }}
+
+
+def _decode_scalar(val):
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace").strip()
+    if hasattr(val, "item"):
+        try:
+            item = val.item()
+            return item.decode("utf-8", errors="replace").strip() if isinstance(item, bytes) else item
+        except Exception:
+            pass
+    if isinstance(val, (list, tuple)) and len(val) == 1:
+        return _decode_scalar(val[0])
+    return val
+
+
+def _parse_float(val) -> float | None:
+    if val is None:
+        return None
+    val = _decode_scalar(val)
     try:
-        import numpy as np
-        import rasterio
-        with rasterio.open(ref_unw) as src:
-            prof = src.profile.copy()
-            prof.update(dtype="float32", count=1, driver="GTiff")
-            with rasterio.open(dst, "w", **prof) as out:
-                out.write(np.zeros((1, src.height, src.width), dtype=np.float32))
-            return
-    except Exception:
-        pass
-    # Minimal valid 1x1 Float32 uncompressed TIFF fallback when GDAL/rasterio is absent.
-    ifd_offset = 8
-    num_entries = 10
-    data_offset = ifd_offset + 2 + num_entries * 12 + 4
-    entries = [
-        (256, 4, 1, 1),          # ImageWidth
-        (257, 4, 1, 1),          # ImageLength
-        (258, 3, 1, 32),         # BitsPerSample
-        (259, 3, 1, 1),          # Compression = None
-        (262, 3, 1, 1),          # PhotometricInterpretation = MinIsBlack
-        (273, 4, 1, data_offset),# StripOffsets
-        (277, 3, 1, 1),          # SamplesPerPixel
-        (278, 4, 1, 1),          # RowsPerStrip
-        (279, 4, 1, 4),          # StripByteCounts
-        (339, 3, 1, 3),          # SampleFormat = IEEEFloat
-    ]
-    buf = bytearray(struct.pack("<2sHI", b"II", 42, ifd_offset))
-    buf.extend(struct.pack("<H", num_entries))
-    for tag, typ, cnt, val in entries:
-        buf.extend(struct.pack("<HHII", tag, typ, cnt, val))
-    buf.extend(struct.pack("<I", 0))
-    buf.extend(struct.pack("<f", 0.0))
-    dst.write_bytes(bytes(buf))
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
 
 
-def build_utm_dem_for_hyp3(first_unw: Path, dst_dem: Path) -> str:
-    if shutil.which("gdalwarp") and shutil.which("gdalinfo") and ZONE_R_DEM.is_file():
+def _normalize_orbit_dir(raw) -> str | None:
+    if raw is None:
+        return None
+    s = str(_decode_scalar(raw)).strip().upper()
+    if s.startswith("ASC"):
+        return "ASCENDING"
+    if s.startswith("DESC"):
+        return "DESCENDING"
+    return None
+
+
+def _normalize_look_dir(raw) -> str | None:
+    if raw is None:
+        return None
+    s = str(_decode_scalar(raw)).strip().lower()
+    if s in ("right", "r"):
+        return "right"
+    if s in ("left", "l"):
+        return "left"
+    return None
+
+
+def _extract_first_float(obj) -> float | None:
+    if obj is None:
+        return None
+    if hasattr(obj, "flat"):
+        try:
+            if len(obj.flat) > 0:
+                return _parse_float(obj.flat[0])
+        except Exception:
+            pass
+    if isinstance(obj, (list, tuple)):
+        while isinstance(obj, (list, tuple)) and len(obj) > 0:
+            obj = obj[0]
+        return _parse_float(obj)
+    return _parse_float(obj)
+
+
+def _read_h5_dataset(h5f, path: str):
+    if path in h5f:
+        ds = h5f[path]
+        return ds[()] if hasattr(ds, "__getitem__") else ds
+    return None
+
+
+def extract_geometry_from_hdf5(h5_path: Path) -> dict:
+    import h5py
+    geom = {{}}
+    with h5py.File(str(h5_path), "r") as h5f:
+        for orb_group in (
+            "/metadata/orbit",
+            "/science/LSAR/GSLC/metadata/orbit",
+            "/science/SSAR/GSLC/metadata/orbit",
+            "/science/LSAR/RSLC/metadata/orbit",
+            "/science/SSAR/RSLC/metadata/orbit",
+        ):
+            if orb_group in h5f:
+                grp = h5f[orb_group]
+                if "position" in grp and "velocity" in grp:
+                    pos = grp["position"][()]
+                    vel = grp["velocity"][()]
+                    if len(pos) > 0 and len(vel) > 0:
+                        mid = min(len(pos), len(vel)) // 2
+                        geom.update(ecef_state_to_geometry(pos[mid], vel[mid]))
+                        break
+        if "heading_deg" not in geom:
+            for p in (
+                "/identification/heading",
+                "/metadata/orbit/heading",
+                "/science/LSAR/GSLC/metadata/radarGrid/heading",
+                "/science/SSAR/GSLC/metadata/radarGrid/heading",
+            ):
+                val = _parse_float(_read_h5_dataset(h5f, p))
+                if val is not None:
+                    geom["heading_deg"] = normalize_heading_deg(val)
+                    break
+        if "heading_deg" not in geom:
+            for attr_key in ("heading", "HEADING"):
+                if attr_key in h5f.attrs:
+                    val = _parse_float(h5f.attrs[attr_key])
+                    if val is not None:
+                        geom["heading_deg"] = normalize_heading_deg(val)
+                        break
+        if "spacecraft_height_m" not in geom:
+            for p in (
+                "/metadata/orbit/spacecraftHeight",
+                "/metadata/orbit/spacecraft_height",
+                "/identification/spacecraftHeight",
+            ):
+                val = _parse_float(_read_h5_dataset(h5f, p))
+                if val is not None:
+                    geom["spacecraft_height_m"] = val
+                    break
+        for p in (
+            "/metadata/radarGrid/slantRange",
+            "/science/LSAR/GSLC/metadata/radarGrid/slantRange",
+            "/science/SSAR/GSLC/metadata/radarGrid/slantRange",
+            "/metadata/processing_information/input_burst_metadata/starting_range",
+            "/metadata/orbit/slantRangeNear",
+            "/identification/slantRangeNear",
+            "/metadata/radarGrid/starting_range",
+            "/metadata/radarGrid/range_start",
+        ):
+            raw = _read_h5_dataset(h5f, p)
+            val = _extract_first_float(raw)
+            if val is not None:
+                geom["slant_range_near_m"] = val
+                break
+        for p in (
+            "/identification/orbitPassDirection",
+            "/science/LSAR/identification/orbitPassDirection",
+            "/science/SSAR/identification/orbitPassDirection",
+        ):
+            od = _normalize_orbit_dir(_read_h5_dataset(h5f, p))
+            if od is not None:
+                geom["orbit_direction"] = od
+                break
+        for p in (
+            "/identification/lookDirection",
+            "/science/LSAR/identification/lookDirection",
+            "/science/SSAR/identification/lookDirection",
+            "/metadata/processing_information/input_burst_metadata/look_direction",
+        ):
+            ld = _normalize_look_dir(_read_h5_dataset(h5f, p))
+            if ld is not None:
+                geom["look_direction"] = ld
+                break
+    return geom
+
+
+def extract_geometry_from_json(json_path: Path) -> dict:
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise BridgeExportError(f"Geometry JSON must be an object: {{json_path}}")
+    geom = {{}}
+    if "position_ecef_m" in raw and "velocity_ecef_mps" in raw:
+        geom.update(ecef_state_to_geometry(raw["position_ecef_m"], raw["velocity_ecef_mps"]))
+    for key in ("heading_deg", "heading", "HEADING"):
+        if key in raw:
+            val = _parse_float(raw[key])
+            if val is not None:
+                geom["heading_deg"] = normalize_heading_deg(val)
+                break
+    for key in ("spacecraft_height_m", "spacecraft_height", "SPACECRAFT_HEIGHT"):
+        if key in raw:
+            val = _parse_float(raw[key])
+            if val is not None:
+                geom["spacecraft_height_m"] = val
+                break
+    for key in ("slant_range_near_m", "slant_range_near", "starting_range", "range_start", "SLANT_RANGE_NEAR"):
+        if key in raw:
+            val = _parse_float(raw[key])
+            if val is not None:
+                geom["slant_range_near_m"] = val
+                break
+    for key in ("earth_radius_at_nadir_m", "earth_radius_m", "EARTH_RADIUS"):
+        if key in raw:
+            val = _parse_float(raw[key])
+            if val is not None:
+                geom["earth_radius_at_nadir_m"] = val
+                break
+    for key in ("orbit_direction", "orbitPassDirection", "ORBIT_DIRECTION"):
+        if key in raw:
+            od = _normalize_orbit_dir(raw[key])
+            if od is not None:
+                geom["orbit_direction"] = od
+                break
+    for key in ("look_direction", "lookDirection", "LOOK_DIRECTION"):
+        if key in raw:
+            ld = _normalize_look_dir(raw[key])
+            if ld is not None:
+                geom["look_direction"] = ld
+                break
+    return geom
+
+
+def _find_source_h5_files(slc_dir: Path) -> list[Path]:
+    found = []
+    slc_list = ZONE_W / "scripts" / "slc_files.txt"
+    if slc_list.is_file():
+        for line in slc_list.read_text(encoding="utf-8").splitlines():
+            p = Path(line.strip())
+            if p.is_file() and p.suffix.lower() in (".h5", ".he5", ".hdf5"):
+                found.append(p)
+    if not found and slc_dir.is_dir():
+        for pattern in ("*.h5", "*/*.h5", "*/*/*.h5", "*.he5", "*.hdf5"):
+            for p in sorted(slc_dir.glob(pattern)):
+                if p.is_file() and p not in found:
+                    found.append(p)
+    return found
+
+
+def resolve_acquisition_geometry(args: argparse.Namespace, slc_dir: Path) -> dict:
+    geom = {{}}
+    sources = []
+    diagnostics = []
+
+    h5_files = _find_source_h5_files(slc_dir)
+    if h5_files:
+        try:
+            for h5_path in h5_files:
+                extracted = extract_geometry_from_hdf5(h5_path)
+                if extracted:
+                    geom.update(extracted)
+                    sources.append(f"hdf5:{{h5_path.name}}")
+                    if all(k in geom for k in ("heading_deg", "spacecraft_height_m", "slant_range_near_m")):
+                        break
+        except ImportError:
+            diagnostics.append("h5py unavailable to inspect source HDF5 files")
+        except BridgeExportError:
+            raise
+        except Exception as exc:
+            diagnostics.append(f"HDF5 metadata read error: {{exc}}")
+    else:
+        diagnostics.append(f"no source HDF5 files found in {{slc_dir}}")
+
+    json_candidates = []
+    if args.geometry_json:
+        json_candidates.append(Path(args.geometry_json))
+    else:
+        json_candidates.extend([
+            slc_dir / "acquisition_geometry.json",
+            WORK_DIR / "acquisition_geometry.json",
+        ])
+    for jp in json_candidates:
+        if jp.is_file():
+            extracted = extract_geometry_from_json(jp)
+            geom.update(extracted)
+            sources.append(f"json:{{jp.name}}")
+            break
+        elif args.geometry_json:
+            raise BridgeExportError(f"Specified geometry JSON not found: {{jp}}")
+
+    env_heading = _parse_float(os.environ.get("EOSTAGE_ACQ_HEADING_DEG"))
+    env_height = _parse_float(os.environ.get("EOSTAGE_ACQ_SPACECRAFT_HEIGHT_M"))
+    env_slant = _parse_float(os.environ.get("EOSTAGE_ACQ_SLANT_RANGE_NEAR_M"))
+    env_radius = _parse_float(os.environ.get("EOSTAGE_ACQ_EARTH_RADIUS_M"))
+    env_look = _normalize_look_dir(os.environ.get("EOSTAGE_ACQ_LOOK_DIRECTION"))
+
+    heading_override = args.heading_deg if args.heading_deg is not None else env_heading
+    height_override = args.spacecraft_height_m if args.spacecraft_height_m is not None else env_height
+    slant_override = args.slant_range_near_m if args.slant_range_near_m is not None else env_slant
+    radius_override = args.earth_radius_m if args.earth_radius_m is not None else env_radius
+    look_override = _normalize_look_dir(args.look_direction) if args.look_direction is not None else env_look
+
+    if heading_override is not None:
+        geom["heading_deg"] = normalize_heading_deg(heading_override)
+        sources.append("override:heading_deg")
+    if height_override is not None:
+        geom["spacecraft_height_m"] = float(height_override)
+        sources.append("override:spacecraft_height_m")
+    if slant_override is not None:
+        geom["slant_range_near_m"] = float(slant_override)
+        sources.append("override:slant_range_near_m")
+    if radius_override is not None:
+        geom["earth_radius_at_nadir_m"] = float(radius_override)
+    if look_override is not None:
+        geom["look_direction"] = look_override
+
+    missing = [k for k in ("heading_deg", "spacecraft_height_m", "slant_range_near_m") if k not in geom]
+    if missing:
+        detail = "; ".join(diagnostics) if diagnostics else "no verified geometry source"
+        raise BridgeExportError(
+            f"Missing required acquisition geometry fields {{missing}} (refusing hardcoded fallback; {{detail}})"
+        )
+
+    heading_deg = float(geom["heading_deg"])
+    sat_height = float(geom["spacecraft_height_m"])
+    slant_near = float(geom["slant_range_near_m"])
+    earth_radius = float(geom.get("earth_radius_at_nadir_m", 6371000.0))
+
+    if not (-180.0 <= heading_deg <= 180.0) or not math.isfinite(heading_deg):
+        raise BridgeExportError(f"Invalid heading_deg: {{heading_deg}}")
+    if not (100000.0 < sat_height < 2000000.0) or not math.isfinite(sat_height):
+        raise BridgeExportError(f"Invalid spacecraft_height_m: {{sat_height}}")
+    if not (100000.0 < slant_near < 3000000.0) or not math.isfinite(slant_near):
+        raise BridgeExportError(f"Invalid slant_range_near_m: {{slant_near}}")
+    if not (6300000.0 < earth_radius < 6450000.0) or not math.isfinite(earth_radius):
+        raise BridgeExportError(f"Invalid earth_radius_at_nadir_m: {{earth_radius}}")
+
+    derived_dir = "ASCENDING" if abs(heading_deg) < 90.0 else "DESCENDING"
+    if "orbit_direction" in geom and geom["orbit_direction"] != derived_dir:
+        raise BridgeExportError(
+            f"Orbit direction mismatch: metadata orbitPassDirection={{geom['orbit_direction']}} "
+            f"contradicts heading={{heading_deg:.3f}} deg ({{derived_dir}})"
+        )
+
+    result = {{
+        "heading_deg": heading_deg,
+        "orbit_direction": derived_dir,
+        "spacecraft_height_m": sat_height,
+        "earth_radius_at_nadir_m": earth_radius,
+        "slant_range_near_m": slant_near,
+        "sources": sources,
+    }}
+    if "look_direction" in geom:
+        result["look_direction"] = geom["look_direction"]
+    return result
+
+
+def build_utm_dem_for_hyp3(first_unw: Path, dst_dem: Path, dem_src: Path) -> str:
+    _unlink_if_exists(dst_dem)
+    if not dem_src.is_file():
+        raise BridgeExportError(f"Zone-R DEM file missing or unreadable: {{dem_src}}")
+
+    errors = []
+    if shutil.which("gdalwarp") and shutil.which("gdalinfo"):
         info = subprocess.run(
             ["gdalinfo", "-json", str(first_unw)],
             capture_output=True,
             text=True,
             check=False,
         )
-        if info.returncode == 0:
+        if info.returncode != 0:
+            errors.append(f"gdalinfo failed on {{first_unw.name}}: {{info.stderr.strip()}}")
+        else:
             try:
                 meta = json.loads(info.stdout)
                 w, h = meta["size"]
                 ul = meta["cornerCoordinates"]["upperLeft"]
                 lr = meta["cornerCoordinates"]["lowerRight"]
                 wkt = meta.get("coordinateSystem", {{}}).get("wkt", "")
-                if wkt and w > 0 and h > 0:
-                    warp = subprocess.run(
-                        [
-                            "gdalwarp", "-overwrite", "-r", "bilinear",
-                            "-t_srs", wkt,
-                            "-te", str(ul[0]), str(lr[1]), str(lr[0]), str(ul[1]),
-                            "-ts", str(w), str(h),
-                            "-of", "GTiff", str(ZONE_R_DEM), str(dst_dem),
-                        ],
+                if not wkt or w <= 0 or h <= 0:
+                    raise ValueError("missing CRS WKT or invalid interferogram dimensions")
+                warp = subprocess.run(
+                    [
+                        "gdalwarp", "-overwrite", "-r", "bilinear",
+                        "-t_srs", wkt,
+                        "-te", str(ul[0]), str(lr[1]), str(lr[0]), str(ul[1]),
+                        "-ts", str(w), str(h),
+                        "-of", "GTiff", str(dem_src), str(dst_dem),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if warp.returncode != 0 or not dst_dem.is_file() or dst_dem.stat().st_size == 0:
+                    _unlink_if_exists(dst_dem)
+                    errors.append(f"gdalwarp failed (rc={{warp.returncode}}): {{warp.stderr.strip()}}")
+                else:
+                    ver = subprocess.run(
+                        ["gdalinfo", "-json", "-stats", str(dst_dem)],
                         capture_output=True,
                         text=True,
                         check=False,
                     )
-                    if warp.returncode == 0 and dst_dem.is_file():
-                        return "gdalwarp_resampled"
-            except Exception:
-                pass
-    write_zero_placeholder_tif(dst_dem, first_unw)
-    return "zero_elevation_placeholder_no_gdalwarp"
+                    if ver.returncode != 0:
+                        _unlink_if_exists(dst_dem)
+                        errors.append(f"gdalinfo verification failed on output DEM: {{ver.stderr.strip()}}")
+                    else:
+                        out_meta = json.loads(ver.stdout)
+                        out_w, out_h = out_meta.get("size", [0, 0])
+                        out_wkt = out_meta.get("coordinateSystem", {{}}).get("wkt", "")
+                        bands = out_meta.get("bands", [])
+                        if out_w != w or out_h != h:
+                            _unlink_if_exists(dst_dem)
+                            errors.append(f"DEM dimension mismatch: got {{out_w}}x{{out_h}}, expected {{w}}x{{h}}")
+                        elif not out_wkt:
+                            _unlink_if_exists(dst_dem)
+                            errors.append("output DEM missing CRS WKT")
+                        elif bands:
+                            b0 = bands[0]
+                            md = b0.get("metadata", {{}}).get("", {{}})
+                            vp = _parse_float(md.get("STATISTICS_VALID_PERCENT"))
+                            mn = _parse_float(b0.get("minimum", b0.get("computedMin")))
+                            mx = _parse_float(b0.get("maximum", b0.get("computedMax")))
+                            if vp is not None and vp <= 0.0:
+                                _unlink_if_exists(dst_dem)
+                                errors.append("output DEM contains 0% valid elevation pixels")
+                            elif (mn is None or mx is None) and ("minimum" in b0 or "computedMin" in b0):
+                                _unlink_if_exists(dst_dem)
+                                errors.append("output DEM contains non-finite elevation statistics")
+                            else:
+                                return "gdalwarp_resampled"
+                        else:
+                            return "gdalwarp_resampled"
+            except Exception as exc:
+                _unlink_if_exists(dst_dem)
+                errors.append(f"gdalwarp pipeline error: {{exc}}")
+    else:
+        errors.append("gdalwarp/gdalinfo not found in PATH")
+
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.warp import Resampling, reproject
+
+        with rasterio.open(first_unw) as ref:
+            if ref.crs is None or ref.width <= 0 or ref.height <= 0:
+                raise BridgeExportError(f"Reference interferogram missing CRS or valid shape: {{first_unw}}")
+            dst_crs = ref.crs
+            dst_transform = ref.transform
+            dst_height = ref.height
+            dst_width = ref.width
+
+        with rasterio.open(dem_src) as src:
+            if src.crs is None or src.width <= 0 or src.height <= 0:
+                raise BridgeExportError(f"Input DEM missing CRS or valid shape: {{dem_src}}")
+            dst_arr = np.full((dst_height, dst_width), np.nan, dtype=np.float32)
+            reproject(
+                source=rasterio.band(src, 1),
+                destination=dst_arr,
+                src_transform=src.transform,
+                src_crs=src.crs,
+                dst_transform=dst_transform,
+                dst_crs=dst_crs,
+                resampling=Resampling.bilinear,
+                dst_nodata=np.nan,
+            )
+            if not bool(np.isfinite(dst_arr).any()):
+                raise BridgeExportError("Reprojected DEM contains no finite elevation values")
+            prof = {{
+                "driver": "GTiff",
+                "dtype": "float32",
+                "count": 1,
+                "width": dst_width,
+                "height": dst_height,
+                "crs": dst_crs,
+                "transform": dst_transform,
+                "nodata": float("nan"),
+            }}
+            with rasterio.open(dst_dem, "w", **prof) as out:
+                out.write(dst_arr, 1)
+
+        with rasterio.open(dst_dem) as chk:
+            if chk.width != dst_width or chk.height != dst_height or chk.crs != dst_crs:
+                _unlink_if_exists(dst_dem)
+                raise BridgeExportError("Reprojected DEM failed grid/CRS verification")
+        return "rasterio_reprojected"
+    except ImportError:
+        errors.append("rasterio unavailable")
+    except Exception as exc:
+        _unlink_if_exists(dst_dem)
+        errors.append(f"rasterio reprojection failed: {{exc}}")
+
+    _unlink_if_exists(dst_dem)
+    raise BridgeExportError(
+        f"Failed to export verified grid-matched DEM from {{dem_src}} (refusing zero-elevation fallback): "
+        + "; ".join(errors)
+    )
 
 
 def replace_symlink(src: Path, dst: Path) -> None:
-    if dst.is_symlink() or dst.exists():
-        dst.unlink()
+    _unlink_if_exists(dst)
     os.symlink(src, dst)
 
 
-def export_dolphin_pairs() -> tuple[int, str, list[str]]:
+def export_dolphin_pairs(args: argparse.Namespace) -> tuple[int, str, list[str], dict | None]:
     export_dir = WORK_DIR / "mintpy_export"
     export_dir.mkdir(parents=True, exist_ok=True)
     unw_files = sorted(WORK_DIR.glob("unwrapped/*.unw.tif"))
@@ -1022,11 +1478,15 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
         p.relative_to(WORK_DIR).as_posix()
         for p in sorted(WORK_DIR.glob("interferograms/**/similarity_*.tif"))
     ]
+    if not unw_files:
+        return 0, "not_applicable", similarity_files, None
+
+    slc_dir = Path(args.slc_dir)
+    dem_src = Path(args.dem_path)
+    geom = resolve_acquisition_geometry(args, slc_dir)
     pol = DOLPHIN_POL or "HH"
     hyp3_pol = "VV" if pol in ("VV", "VH") else "HH"
     pol_mode = "1SDV" if hyp3_pol == "VV" else "1SDH"
-    is_nisar = SENSOR.upper().startswith("NISAR")
-    sat_height = 747000.000 if is_nisar else 693000.000
     paired = 0
     dem_mode = "not_applicable"
     first_dem_path = None
@@ -1036,17 +1496,18 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
         d1, d2 = (m.group(1), m.group(2)) if m else ("19700101", "19700102")
         hash4 = f"{{idx & 0xFFFF:04X}}"
         job_id = f"S1AA_{{d1}}T000000_{{d2}}T000000_{{hyp3_pol}}O001_INT20_G_ueF_{{hash4}}"
+        dem_dst = export_dir / f"{{job_id}}_dem.tif"
+        if first_dem_path is None:
+            dem_mode = build_utm_dem_for_hyp3(unw, dem_dst, dem_src)
+            first_dem_path = dem_dst
+        else:
+            replace_symlink(first_dem_path, dem_dst)
         replace_symlink(unw, export_dir / f"{{job_id}}_unw_phase.tif")
         cor_src = cor_by_stem.get(stem)
         if cor_src is not None:
             replace_symlink(cor_src, export_dir / f"{{job_id}}_corr.tif")
             paired += 1
-        dem_dst = export_dir / f"{{job_id}}_dem.tif"
-        if first_dem_path is None:
-            dem_mode = build_utm_dem_for_hyp3(unw, dem_dst)
-            first_dem_path = dem_dst
-        else:
-            replace_symlink(first_dem_path, dem_dst)
+        look_line = f"Look direction: {{geom['look_direction']}}\n" if "look_direction" in geom else ""
         sidecar = (
             f"Reference Granule: S1A_IW_SLC__{{pol_mode}}_{{d1}}T000000_{{d1}}T000030_000001_000001_{{hash4}}\n"
             f"Secondary Granule: S1A_IW_SLC__{{pol_mode}}_{{d2}}T000000_{{d2}}T000030_000001_000001_{{hash4}}\n"
@@ -1057,21 +1518,63 @@ def export_dolphin_pairs() -> tuple[int, str, list[str]]:
             "Unwrapping type: snaphu_mcf\n"
             "UTC time: 0.000000\n"
             "Baseline: 0.000\n"
-            "Heading: -12.000000\n"
-            f"Spacecraft height: {{sat_height:.3f}}\n"
-            "Earth radius at nadir: 6371000.000\n"
-            "Slant range near: 850000.000\n"
+            f"Heading: {{geom['heading_deg']:.6f}}\n"
+            f"Spacecraft height: {{geom['spacecraft_height_m']:.3f}}\n"
+            f"Earth radius at nadir: {{geom['earth_radius_at_nadir_m']:.3f}}\n"
+            f"Slant range near: {{geom['slant_range_near_m']:.3f}}\n"
+            f"{{look_line}}"
         )
         (export_dir / f"{{job_id}}.txt").write_text(sidecar, encoding="utf-8")
-    return paired, dem_mode, similarity_files
+    return paired, dem_mode, similarity_files, geom
 
 
-def main() -> None:
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="EOStage deterministic post-run QC packager.")
+    parser.add_argument(
+        "--slc-dir",
+        default=os.environ.get("SLC_RO_DIR") or os.environ.get("ZONE_R_SLC_DIR") or str(ZONE_R_SLC_DIR),
+    )
+    parser.add_argument(
+        "--dem-path",
+        default=os.environ.get("ZONE_R_DEM_PATH") or str(ZONE_R_DEM),
+    )
+    parser.add_argument("--heading-deg", type=float, default=None)
+    parser.add_argument("--spacecraft-height-m", type=float, default=None)
+    parser.add_argument("--slant-range-near-m", type=float, default=None)
+    parser.add_argument("--earth-radius-m", type=float, default=None)
+    parser.add_argument("--look-direction", default=None)
+    parser.add_argument("--geometry-json", default=os.environ.get("EOSTAGE_ACQ_GEOMETRY_JSON"))
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_cli_args(argv)
     QC_DIR.mkdir(parents=True, exist_ok=True)
     unw_count = len(list(WORK_DIR.rglob("*.unw"))) + len(list(WORK_DIR.rglob("*.unw.tif")))
     cor_count = len(list(WORK_DIR.rglob("*.cor"))) + len(list(WORK_DIR.rglob("*.cor.tif")))
+    acq_geom = None
     if DOLPHIN_POL is not None:
-        paired_hyp3, dem_export_mode, similarity_files = export_dolphin_pairs()
+        try:
+            paired_hyp3, dem_export_mode, similarity_files, acq_geom = export_dolphin_pairs(args)
+        except BridgeExportError as exc:
+            err_metrics = {{
+                "schema_version": 1,
+                "run_id": RUN_ID,
+                "engine": ENGINE,
+                "sensor": SENSOR,
+                "unw_count": unw_count,
+                "cor_count": cor_count,
+                "paired_hyp3_count": 0,
+                "dem_export_mode": "failed",
+                "status": "error",
+                "failure_reason": str(exc),
+            }}
+            (QC_DIR / "qc_metrics.json").write_text(
+                json.dumps(err_metrics, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            sys.stderr.write(f"ERROR: EOStage Dolphin->MintPy bridge failed: {{exc}}\n")
+            sys.exit(1)
     else:
         paired_hyp3, dem_export_mode, similarity_files = 0, "not_applicable", []
     mintpy_velocity = False
@@ -1111,6 +1614,8 @@ def main() -> None:
         "skipped_oversized_pngs": skipped_oversized_pngs,
         "status": "ok",
     }}
+    if acq_geom is not None:
+        metrics["acquisition_geometry"] = acq_geom
     metrics_path = QC_DIR / "qc_metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
