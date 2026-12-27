@@ -1,6 +1,6 @@
 //! Idempotent SLURM job controller (`SlurmJobController`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -105,9 +105,116 @@ pub struct ExitStatusSentinel {
     pub stages_completed: Option<u32>,
 }
 
+/// Validates `extra_sbatch_args` against a strict structural allowlist:
+/// ONLY `--dependency=afterok:<id>[:<id>...]` and `--array=<spec[%throttle]>`.
+pub fn validate_extra_sbatch_args(args: &[String]) -> Result<(), SCE> {
+    if args.len() > 8 {
+        return Err(SCE::InvalidRequest("too many extra_sbatch_args".to_owned()));
+    }
+    for arg in args {
+        if let Some(dep_spec) = arg.strip_prefix("--dependency=afterok:") {
+            if dep_spec.is_empty() {
+                return Err(SCE::InvalidRequest("empty --dependency spec".to_owned()));
+            }
+            for id in dep_spec.split(':') {
+                validate_slurm_job_id(id).map_err(|e| SCE::InvalidRequest(e.to_string()))?;
+            }
+        } else if let Some(arr_spec) = arg.strip_prefix("--array=") {
+            if arr_spec.is_empty() || arr_spec.len() > 64 {
+                return Err(SCE::InvalidRequest("invalid --array length".to_owned()));
+            }
+            let (ranges, throttle) = match arr_spec.split_once('%') {
+                Some((r, t)) => (r, Some(t)),
+                None => (arr_spec, None),
+            };
+            if let Some(t) = throttle {
+                if t.is_empty()
+                    || !t.bytes().all(|b| b.is_ascii_digit())
+                    || t.parse::<u32>().map_or(true, |v| v == 0)
+                {
+                    return Err(SCE::InvalidRequest("invalid --array throttle".to_owned()));
+                }
+            }
+            if ranges.is_empty() {
+                return Err(SCE::InvalidRequest("empty --array ranges".to_owned()));
+            }
+            for item in ranges.split(',') {
+                let (span, step) = match item.split_once(':') {
+                    Some((s, st)) => (s, Some(st)),
+                    None => (item, None),
+                };
+                if let Some(st) = step {
+                    if st.is_empty()
+                        || !st.bytes().all(|b| b.is_ascii_digit())
+                        || st.parse::<u32>().map_or(true, |v| v == 0)
+                    {
+                        return Err(SCE::InvalidRequest("invalid --array step".to_owned()));
+                    }
+                }
+                let ok_span = match span.split_once('-') {
+                    Some((a, b)) => {
+                        !a.is_empty()
+                            && !b.is_empty()
+                            && a.bytes().all(|c| c.is_ascii_digit())
+                            && b.bytes().all(|c| c.is_ascii_digit())
+                    }
+                    None => !span.is_empty() && span.bytes().all(|c| c.is_ascii_digit()),
+                };
+                if !ok_span {
+                    return Err(SCE::InvalidRequest(format!(
+                        "invalid --array range '{item}'"
+                    )));
+                }
+            }
+        } else {
+            return Err(SCE::InvalidRequest(format!(
+                "disallowed extra_sbatch_arg '{arg}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn state_precedence(state: ComputeJobState) -> u8 {
+    match state {
+        ComputeJobState::Running => 6,
+        ComputeJobState::Queued => 5,
+        ComputeJobState::Pending => 4,
+        ComputeJobState::Failed => 3,
+        ComputeJobState::TimedOut => 2,
+        ComputeJobState::Cancelled => 1,
+        ComputeJobState::Succeeded => 0,
+    }
+}
+
+/// Folds multiple `squeue`/`sacct` rows (job-array tasks and dependent stages)
+/// with deterministic precedence: any active task wins over terminal states;
+/// any failure/timeout/cancel wins over `Succeeded`; `Succeeded` only if ALL succeed.
+fn aggregate_slurm_records(records: &[SlurmJobStatusRecord]) -> Option<SlurmJobStatusRecord> {
+    let mut best: Option<SlurmJobStatusRecord> = None;
+    for rec in records {
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                let p_new = state_precedence(rec.state);
+                let p_cur = state_precedence(cur.state);
+                p_new > p_cur
+                    || (p_new == p_cur
+                        && rec.exit_code.unwrap_or(0) != 0
+                        && cur.exit_code.unwrap_or(0) == 0)
+            }
+        };
+        if replace {
+            best = Some(rec.clone());
+        }
+    }
+    best
+}
+
 pub struct SlurmJobController {
     transport: Arc<dyn RemoteTransportExecutor>,
     ledger: Mutex<RemoteJobLedger>,
+    in_flight_tokens: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     remote_user: String,
     cmd_timeout: Duration,
 }
@@ -125,9 +232,17 @@ impl SlurmJobController {
         Ok(Self {
             transport,
             ledger: Mutex::new(ledger),
+            in_flight_tokens: Mutex::new(BTreeMap::new()),
             remote_user,
             cmd_timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    fn token_mutex(&self, token: &str) -> Arc<Mutex<()>> {
+        let mut map = self.in_flight_tokens.lock().unwrap();
+        map.entry(token.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn get_record(&self, token: &str) -> Option<RemoteJobRecord> {
@@ -154,12 +269,17 @@ impl SlurmJobController {
         for dep in &req.dependent_job_ids {
             validate_slurm_job_id(dep).map_err(|e| SCE::InvalidRequest(e.to_string()))?;
         }
+        validate_extra_sbatch_args(&req.extra_sbatch_args)?;
 
         let token = RemoteJobLedger::compute_submission_token(
             &req.project_id,
             &req.run_id,
             &req.plan_digest_sha256,
         );
+        // Serialize concurrent submissions for the same client_submission_token.
+        let token_lock = self.token_mutex(&token);
+        let _token_guard = token_lock.lock().unwrap();
+
         let job_name = format!("eo_{token}");
         let existing = self.get_record(&token);
         if let Some(rec) = &existing {
@@ -239,6 +359,7 @@ impl SlurmJobController {
                     None,
                     Some("submitted".to_owned()),
                     false,
+                    None,
                 )?;
                 Ok(Self::outcome(
                     token,
@@ -286,25 +407,24 @@ impl SlurmJobController {
                 ReconcileSource::LedgerCached,
             ));
         }
+
         let mut reconnected = false;
-        if let Err(TransportError::Disconnected(_)) = self.transport.ensure_connected(cancel) {
-            self.transport.ensure_connected(cancel)?;
-            reconnected = true;
+        let mut reconnect_reason = "reconnected during poll";
+        match self.transport.ensure_connected(cancel) {
+            Ok(()) => {}
+            Err(TransportError::Disconnected(_)) => {
+                self.transport.ensure_connected(cancel)?;
+                reconnected = true;
+            }
+            Err(other) => return Err(other.into()),
         }
-        let job_id = match rec.slurm_job_id.clone() {
+
+        let main_job_id = match rec.slurm_job_id.clone() {
             Some(id) => id,
             None => match self.lookup_by_name(&rec.slurm_job_name, cancel)? {
                 Some(found) => {
                     reconnected = true;
-                    self.ledger.lock().unwrap().record_reconnect(
-                        token,
-                        ReconnectEvent {
-                            timestamp_epoch_ms: now_epoch_ms(),
-                            reason: "re-attached during poll".to_owned(),
-                            recovered_slurm_job_id: Some(found.slurm_job_id.clone()),
-                            resulting_state: found.state,
-                        },
-                    )?;
+                    reconnect_reason = "re-attached during poll";
                     found.slurm_job_id
                 }
                 None => {
@@ -318,106 +438,121 @@ impl SlurmJobController {
                         None,
                         reconnected,
                         ReconcileSource::LedgerCached,
-                    ))
+                    ));
                 }
             },
         };
 
-        let sq = self.transport.exec_allowlisted(
-            AllowedRemoteCommand::SlurmSqueue,
-            &SlurmTarget::build_squeue_argv(&job_id)
-                .map_err(|e| SCE::InvalidRequest(e.to_string()))?,
-            self.cmd_timeout,
-            cancel,
-        )?;
-        if sq.exit_code == 0 {
-            if let Some(st) = parse_squeue_output(&sq.stdout).into_iter().next() {
-                self.set_state(
-                    token,
-                    Some(job_id.clone()),
-                    st.state,
-                    st.exit_code,
-                    st.reason.clone(),
-                    reconnected,
-                )?;
-                return Ok(Self::make_res(
-                    token,
-                    Some(job_id),
-                    st.state,
-                    Some(st.raw_state),
-                    st.elapsed,
-                    st.reason,
-                    st.exit_code,
-                    reconnected,
-                    ReconcileSource::Squeue,
-                ));
+        // Reconcile main job AND all dependent stage job IDs.
+        let mut tracked_ids = Vec::with_capacity(1 + rec.dependent_job_ids.len());
+        tracked_ids.push(main_job_id.clone());
+        for dep in &rec.dependent_job_ids {
+            if !tracked_ids.contains(dep) {
+                tracked_ids.push(dep.clone());
             }
         }
 
-        let sa = self.transport.exec_allowlisted(
-            AllowedRemoteCommand::SlurmSacct,
-            &SlurmTarget::build_sacct_argv(&job_id)
-                .map_err(|e| SCE::InvalidRequest(e.to_string()))?,
-            self.cmd_timeout,
-            cancel,
-        )?;
-        if sa.exit_code != 0 {
-            return Err(TransportError::CommandFailed {
-                exit_code: sa.exit_code,
-                stderr: sa.stderr,
+        let mut all_rows = Vec::new();
+        let mut saw_squeue = false;
+        let mut saw_sacct = false;
+        let mut missing_any = false;
+
+        for jid in &tracked_ids {
+            let sq = self.transport.exec_allowlisted(
+                AllowedRemoteCommand::SlurmSqueue,
+                &SlurmTarget::build_squeue_argv(jid)
+                    .map_err(|e| SCE::InvalidRequest(e.to_string()))?,
+                self.cmd_timeout,
+                cancel,
+            )?;
+            if sq.exit_code != 0 {
+                return Err(TransportError::CommandFailed {
+                    exit_code: sq.exit_code,
+                    stderr: sq.stderr,
+                }
+                .into());
             }
-            .into());
+            let sq_rows = parse_squeue_output(&sq.stdout);
+            if !sq_rows.is_empty() {
+                saw_squeue = true;
+                all_rows.extend(sq_rows);
+                continue;
+            }
+
+            let sa = self.transport.exec_allowlisted(
+                AllowedRemoteCommand::SlurmSacct,
+                &SlurmTarget::build_sacct_argv(jid)
+                    .map_err(|e| SCE::InvalidRequest(e.to_string()))?,
+                self.cmd_timeout,
+                cancel,
+            )?;
+            if sa.exit_code != 0 {
+                return Err(TransportError::CommandFailed {
+                    exit_code: sa.exit_code,
+                    stderr: sa.stderr,
+                }
+                .into());
+            }
+            let sa_rows = parse_sacct_output(&sa.stdout);
+            if !sa_rows.is_empty() {
+                saw_sacct = true;
+                all_rows.extend(sa_rows);
+            } else {
+                missing_any = true;
+            }
         }
-        let Some(mut st) = parse_sacct_output(&sa.stdout).into_iter().next() else {
+
+        let Some(mut st) = aggregate_slurm_records(&all_rows) else {
             return Ok(Self::make_res(
                 token,
-                Some(job_id),
+                Some(main_job_id),
                 rec.state,
                 None,
                 None,
-                Some("no sacct rows".to_owned()),
+                Some("no squeue/sacct rows".to_owned()),
                 rec.last_exit_code,
                 reconnected,
                 ReconcileSource::LedgerCached,
             ));
         };
 
-        let mut source = ReconcileSource::Sacct;
+        // Never mark terminal Succeeded if any tracked job/stage has no rows yet.
+        if missing_any && st.state == ComputeJobState::Succeeded {
+            st.state = ComputeJobState::Pending;
+            st.reason = Some("awaiting dependent stage status".to_owned());
+        }
+
+        let mut source = if saw_squeue && !st.state.is_terminal() {
+            ReconcileSource::Squeue
+        } else if saw_sacct {
+            ReconcileSource::Sacct
+        } else {
+            ReconcileSource::Squeue
+        };
+
         if st.state == ComputeJobState::Succeeded {
-            let argv = vec![
-                "cat".to_owned(),
-                "--".to_owned(),
-                format!("{}/logs/{job_id}.exit_status.json", rec.zone_w_run_dir),
-            ];
-            if let Ok(out) = self.transport.exec_allowlisted(
-                AllowedRemoteCommand::ReadBoundedArtifact,
-                &argv,
-                self.cmd_timeout,
-                cancel,
-            ) {
-                if out.exit_code == 0 {
-                    if let Ok(s) = serde_json::from_str::<ExitStatusSentinel>(out.stdout.trim()) {
-                        source = ReconcileSource::ExitStatusSentinel;
-                        st.exit_code = Some(s.exit_code);
-                        if s.exit_code != 0 {
-                            st.state = ComputeJobState::Failed;
-                            st.reason = Some(format!("exit_status.json exit_code={}", s.exit_code));
-                        }
-                    }
+            if let Some(sentinel) = self.read_exit_status_sentinel(&rec, &main_job_id, cancel)? {
+                source = ReconcileSource::ExitStatusSentinel;
+                st.exit_code = Some(sentinel.exit_code);
+                if sentinel.exit_code != 0 {
+                    st.state = ComputeJobState::Failed;
+                    st.reason = Some(format!("exit_status.json exit_code={}", sentinel.exit_code));
                 }
             }
         }
+
         self.set_state(
             token,
-            Some(job_id.clone()),
+            Some(main_job_id.clone()),
             st.state,
             st.exit_code,
             st.reason.clone(),
             reconnected,
+            Some(reconnect_reason),
         )?;
         Ok(Self::make_res(
             token,
-            Some(job_id),
+            Some(main_job_id),
             st.state,
             Some(st.raw_state),
             st.elapsed,
@@ -429,53 +564,105 @@ impl SlurmJobController {
     }
 
     pub fn cancel(&self, token: &str, cancel: &Arc<AtomicBool>) -> Result<SlurmCancelReceipt, SCE> {
+        let token_lock = self.token_mutex(token);
+        let _token_guard = token_lock.lock().unwrap();
+
         let rec = self
             .get_record(token)
             .ok_or_else(|| SCE::JobNotFound(token.to_owned()))?;
-        if rec.state.is_terminal() {
+        if rec.state.is_terminal() && rec.slurm_job_id.is_some() {
             return Ok(SlurmCancelReceipt {
                 client_submission_token: token.to_owned(),
                 cancelled_job_ids: vec![],
                 already_terminal: true,
             });
         }
+
+        self.transport.ensure_connected(cancel)?;
+        let mut main_id = rec.slurm_job_id.clone();
+        if main_id.is_none() {
+            if let Some(found) = self.lookup_by_name(&rec.slurm_job_name, cancel)? {
+                main_id = Some(found.slurm_job_id);
+            }
+        }
+
         let mut ids: BTreeSet<String> = rec.dependent_job_ids.iter().cloned().collect();
-        if let Some(id) = &rec.slurm_job_id {
+        if let Some(id) = &main_id {
             ids.insert(id.clone());
         }
-        self.transport.ensure_connected(cancel)?;
+
         let mut cancelled = Vec::new();
+        let mut errors = Vec::new();
         for id in ids {
             let argv = SlurmTarget::build_scancel_argv(&id)
                 .map_err(|e| SCE::InvalidRequest(e.to_string()))?;
-            let out = self.transport.exec_allowlisted(
+            match self.transport.exec_allowlisted(
                 AllowedRemoteCommand::SlurmScancel,
                 &argv,
                 self.cmd_timeout,
                 cancel,
-            )?;
-            if out.exit_code != 0 {
-                return Err(TransportError::CommandFailed {
-                    exit_code: out.exit_code,
-                    stderr: out.stderr,
-                }
-                .into());
+            ) {
+                Ok(out) if out.exit_code == 0 => cancelled.push(id),
+                Ok(out) => errors.push(format!("{id}: exit={} {}", out.exit_code, out.stderr)),
+                Err(e) => errors.push(format!("{id}: {e}")),
             }
-            cancelled.push(id);
         }
+        if !errors.is_empty() {
+            return Err(TransportError::CommandFailed {
+                exit_code: 1,
+                stderr: errors.join("; "),
+            }
+            .into());
+        }
+
         self.set_state(
             token,
-            rec.slurm_job_id,
+            main_id,
             ComputeJobState::Cancelled,
             rec.last_exit_code,
             Some("cancelled_by_user".to_owned()),
             false,
+            None,
         )?;
         Ok(SlurmCancelReceipt {
             client_submission_token: token.to_owned(),
             cancelled_job_ids: cancelled,
             already_terminal: false,
         })
+    }
+
+    fn read_exit_status_sentinel(
+        &self,
+        rec: &RemoteJobRecord,
+        main_job_id: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<ExitStatusSentinel>, SCE> {
+        let candidates = [
+            format!("{}/logs/{main_job_id}.exit_status.json", rec.zone_w_run_dir),
+            format!("{}/out/{}.exit_status.json", rec.zone_w_run_dir, rec.run_id),
+        ];
+        for path in candidates {
+            let argv = vec!["cat".to_owned(), "--".to_owned(), path.clone()];
+            let out = self.transport.exec_allowlisted(
+                AllowedRemoteCommand::ReadBoundedArtifact,
+                &argv,
+                self.cmd_timeout,
+                cancel,
+            )?;
+            if out.exit_code != 0 {
+                continue;
+            }
+            let sentinel: ExitStatusSentinel = serde_json::from_str(out.stdout.trim())
+                .map_err(|e| SCE::ParseError(format!("corrupt sentinel {path}: {e}")))?;
+            if sentinel.slurm_job_id != main_job_id || sentinel.job_id != rec.run_id {
+                return Err(SCE::ParseError(format!(
+                    "sentinel mismatch: expected ({}, {}), got ({}, {})",
+                    rec.run_id, main_job_id, sentinel.job_id, sentinel.slurm_job_id
+                )));
+            }
+            return Ok(Some(sentinel));
+        }
+        Ok(None)
     }
 
     fn outcome(
@@ -526,6 +713,7 @@ impl SlurmJobController {
         found: SlurmJobStatusRecord,
         reason: &str,
     ) -> Result<SlurmSubmitOutcome, SCE> {
+        validate_slurm_job_id(&found.slurm_job_id).map_err(|e| SCE::ParseError(e.to_string()))?;
         self.ledger.lock().unwrap().record_reconnect(
             &token,
             ReconnectEvent {
@@ -564,16 +752,27 @@ impl SlurmJobController {
             self.cmd_timeout,
             cancel,
         )?;
-        if out.exit_code == 0 {
-            if let Some(f) = parse_squeue_output(&out.stdout).into_iter().next() {
-                return Ok(Some(f));
+        if out.exit_code != 0 {
+            return Err(TransportError::CommandFailed {
+                exit_code: out.exit_code,
+                stderr: out.stderr,
             }
+            .into());
         }
+        let sq_rows = parse_squeue_output(&out.stdout);
+        if let Some(f) = aggregate_slurm_records(&sq_rows) {
+            validate_slurm_job_id(&f.slurm_job_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+            return Ok(Some(f));
+        }
+
         let sa = vec![
             "sacct".to_owned(),
             "--noheader".to_owned(),
             "--parsable2".to_owned(),
             "--allocations".to_owned(),
+            "--user".to_owned(),
+            self.remote_user.clone(),
+            "--starttime=now-7days".to_owned(),
             "--name".to_owned(),
             name.to_owned(),
             "--format=JobID,State,ExitCode,Elapsed".to_owned(),
@@ -584,14 +783,22 @@ impl SlurmJobController {
             self.cmd_timeout,
             cancel,
         )?;
-        if out.exit_code == 0 {
-            if let Some(f) = parse_sacct_output(&out.stdout).into_iter().next() {
-                return Ok(Some(f));
+        if out.exit_code != 0 {
+            return Err(TransportError::CommandFailed {
+                exit_code: out.exit_code,
+                stderr: out.stderr,
             }
+            .into());
+        }
+        let sa_rows = parse_sacct_output(&out.stdout);
+        if let Some(f) = aggregate_slurm_records(&sa_rows) {
+            validate_slurm_job_id(&f.slurm_job_id).map_err(|e| SCE::ParseError(e.to_string()))?;
+            return Ok(Some(f));
         }
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_state(
         &self,
         token: &str,
@@ -600,6 +807,7 @@ impl SlurmJobController {
         exit_code: Option<i32>,
         reason: Option<String>,
         reconnected: bool,
+        reconnect_reason: Option<&str>,
     ) -> Result<(), SCE> {
         let mut g = self.ledger.lock().unwrap();
         let mut rec = g
@@ -615,7 +823,9 @@ impl SlurmJobController {
         if reconnected {
             rec.reconnect_history.push(ReconnectEvent {
                 timestamp_epoch_ms: now,
-                reason: "reconnected during poll".to_owned(),
+                reason: reconnect_reason
+                    .unwrap_or("reconnected during poll")
+                    .to_owned(),
                 recovered_slurm_job_id: id,
                 resulting_state: state,
             });
@@ -641,7 +851,7 @@ mod tests {
     use super::*;
     use crate::compute_target::ComputeTargetKind;
     use crate::remote_job_ledger::REMOTE_JOB_LEDGER_FILENAME;
-    use crate::remote_transport::MockSshTransport;
+    use crate::remote_transport::{MockSshTransport, RemoteCommandOutput};
     use std::path::PathBuf;
 
     fn temp_ledger(name: &str) -> (PathBuf, RemoteJobLedger) {
@@ -651,7 +861,7 @@ mod tests {
         (dir, l)
     }
 
-    fn req() -> SlurmSubmitRequest {
+    fn req_no_deps() -> SlurmSubmitRequest {
         SlurmSubmitRequest {
             project_id: "proj_nisar".to_owned(),
             run_id: "run_001".to_owned(),
@@ -659,8 +869,43 @@ mod tests {
             remote_batch_script_path: "/scratch/eostage/proj_nisar/run_001/scripts/job.sbatch"
                 .to_owned(),
             zone_w_run_dir: "/scratch/eostage/proj_nisar/run_001".to_owned(),
-            dependent_job_ids: vec!["700002".to_owned(), "700003".to_owned()],
+            dependent_job_ids: vec![],
             extra_sbatch_args: vec![],
+        }
+    }
+
+    fn req() -> SlurmSubmitRequest {
+        let mut r = req_no_deps();
+        r.dependent_job_ids = vec!["700002".to_owned(), "700003".to_owned()];
+        r
+    }
+
+    #[test]
+    fn p0_4_extra_sbatch_args_allowlist_blocks_injection() {
+        assert!(validate_extra_sbatch_args(&[
+            "--dependency=afterok:700001:700002".to_owned(),
+            "--array=1-16%4".to_owned(),
+        ])
+        .is_ok());
+        for bad in [
+            "--wrap=id",
+            "--job-name=override",
+            "-J",
+            "--export=ALL",
+            "--chdir=/tmp",
+            "--prolog=/tmp/evil.sh",
+            "--epilog=/tmp/evil.sh",
+            "/tmp/other.sbatch",
+            "--dependency=afterok:notanid",
+            "--array=1-10%0",
+        ] {
+            assert!(
+                matches!(
+                    validate_extra_sbatch_args(&[bad.to_owned()]),
+                    Err(SCE::InvalidRequest(_))
+                ),
+                "expected rejection for {bad}"
+            );
         }
     }
 
@@ -687,13 +932,56 @@ mod tests {
     }
 
     #[test]
+    fn p1_2_lookup_propagates_nonzero_squeue_and_passes_sacct_user_starttime() {
+        let (dir, ledger) = temp_ledger("lookup_err");
+        let mock = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        // First submit disconnects and recovery fails too so ledger stays slurm_job_id: None.
+        mock.push_exec_result(Err(TransportError::Disconnected("drop".to_owned())));
+        mock.push_connect_result(Ok(())); // pre-sbatch ensure_connected
+        mock.push_connect_result(Err(TransportError::Disconnected("still down".to_owned())));
+        let ctrl = SlurmJobController::new(mock.clone(), ledger, "insar_user").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(ctrl.submit_idempotent(&req_no_deps(), &cancel).is_err());
+
+        // Retry: squeue returns non-zero -> must fail closed, NOT double-submit sbatch!
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "slurmctld down".to_owned(),
+            duration_ms: 5,
+            transport_used: ComputeTargetKind::SlurmHpc,
+        }));
+        assert!(matches!(
+            ctrl.submit_idempotent(&req_no_deps(), &cancel),
+            Err(SCE::Transport(TransportError::CommandFailed { .. }))
+        ));
+        // Retry again: squeue empty -> sacct queried with --user and --starttime=now-7days.
+        mock.push_exec_stdout("");
+        mock.push_exec_stdout("700099|COMPLETED|0:0|00:05:00\n");
+        let recovered = ctrl.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        assert_eq!(recovered.slurm_job_id, "700099");
+        assert!(recovered.reused_existing_job);
+        let sacct_call = mock
+            .recorded_calls()
+            .into_iter()
+            .find(|c| c.kind == AllowedRemoteCommand::SlurmSacct)
+            .expect("sacct call recorded");
+        assert!(sacct_call.argv.contains(&"--user".to_owned()));
+        assert!(sacct_call.argv.contains(&"insar_user".to_owned()));
+        assert!(sacct_call
+            .argv
+            .contains(&"--starttime=now-7days".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn poll_reconciles_squeue_sacct_sentinel_after_sleep() {
         let (dir, ledger) = temp_ledger("reconcile");
         let mock = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
         mock.push_exec_stdout("810001;earth-hpc\n");
         let ctrl = SlurmJobController::new(mock.clone(), ledger, "insar_user").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let sub = ctrl.submit_idempotent(&req(), &cancel).unwrap();
+        let sub = ctrl.submit_idempotent(&req_no_deps(), &cancel).unwrap();
         mock.push_connect_result(Err(TransportError::Disconnected("sleep".to_owned())));
         mock.push_connect_result(Ok(()));
         mock.push_exec_stdout("");
@@ -704,11 +992,68 @@ mod tests {
             .unwrap();
         assert_eq!(res.state, ComputeJobState::Succeeded);
         assert!(res.reconnected && res.source == ReconcileSource::ExitStatusSentinel);
+        assert_eq!(
+            ctrl.get_record(&sub.client_submission_token)
+                .unwrap()
+                .reconnect_history
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cancel_terminates_main_and_dependents() {
+    fn p1_3_array_failure_dependent_jobs_and_corrupt_sentinel_fail_closed() {
+        let (dir, ledger) = temp_ledger("array_and_deps");
+        let mock = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock.push_exec_stdout("820001\n");
+        let ctrl = SlurmJobController::new(mock.clone(), ledger, "insar_user").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sub = ctrl.submit_idempotent(&req(), &cancel).unwrap();
+
+        // Main job 820001 completed, dep 700002 still RUNNING, dep 700003 PENDING -> must stay Running!
+        mock.push_exec_stdout(""); // 820001 squeue
+        mock.push_exec_stdout("820001|COMPLETED|0:0|00:10:00\n"); // 820001 sacct
+        mock.push_exec_stdout("700002|RUNNING|00:02:00|None\n"); // 700002 squeue
+        mock.push_exec_stdout("700003|PENDING|0:00|Dependency\n"); // 700003 squeue
+        let r1 = ctrl
+            .poll_and_reconcile(&sub.client_submission_token, &cancel)
+            .unwrap();
+        assert_eq!(r1.state, ComputeJobState::Running);
+
+        // Now all in sacct, but array task 820001_2 failed OOM -> must be Failed, NOT Succeeded!
+        mock.push_exec_stdout("");
+        mock.push_exec_stdout(
+            "820001_1|COMPLETED|0:0|00:10:00\n820001_2|OUT_OF_MEMORY|0:9|00:11:00\n",
+        );
+        mock.push_exec_stdout("");
+        mock.push_exec_stdout("700002|COMPLETED|0:0|00:05:00\n");
+        mock.push_exec_stdout("");
+        mock.push_exec_stdout("700003|COMPLETED|0:0|00:05:00\n");
+        let r2 = ctrl
+            .poll_and_reconcile(&sub.client_submission_token, &cancel)
+            .unwrap();
+        assert_eq!(r2.state, ComputeJobState::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Corrupt sentinel JSON must fail closed with ParseError.
+        let (dir2, ledger2) = temp_ledger("corrupt_sentinel");
+        let mock2 = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock2.push_exec_stdout("830001\n");
+        let ctrl2 = SlurmJobController::new(mock2.clone(), ledger2, "insar_user").unwrap();
+        let sub2 = ctrl2.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        mock2.push_exec_stdout("");
+        mock2.push_exec_stdout("830001|COMPLETED|0:0|00:01:00\n");
+        mock2.push_exec_stdout("{corrupt-json");
+        assert!(matches!(
+            ctrl2.poll_and_reconcile(&sub2.client_submission_token, &cancel),
+            Err(SCE::ParseError(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn cancel_terminates_main_and_dependents_and_attempts_all_on_partial_error() {
         let (dir, ledger) = temp_ledger("cancel");
         let mock = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
         mock.push_exec_stdout("700001\n");
@@ -726,5 +1071,33 @@ mod tests {
                 .already_terminal
         );
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Partial scancel failure still attempts remaining job IDs.
+        let (dir2, ledger2) = temp_ledger("cancel_partial");
+        let mock2 = Arc::new(MockSshTransport::new("hpc-1", ComputeTargetKind::SlurmHpc));
+        mock2.push_exec_stdout("700001\n");
+        mock2.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "already gone".to_owned(),
+            duration_ms: 5,
+            transport_used: ComputeTargetKind::SlurmHpc,
+        }));
+        mock2.push_exec_stdout("");
+        mock2.push_exec_stdout("");
+        let ctrl2 = SlurmJobController::new(mock2.clone(), ledger2, "insar_user").unwrap();
+        let sub2 = ctrl2.submit_idempotent(&req(), &cancel).unwrap();
+        assert!(ctrl2
+            .cancel(&sub2.client_submission_token, &cancel)
+            .is_err());
+        assert_eq!(
+            mock2
+                .recorded_calls()
+                .iter()
+                .filter(|c| c.kind == AllowedRemoteCommand::SlurmScancel)
+                .count(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

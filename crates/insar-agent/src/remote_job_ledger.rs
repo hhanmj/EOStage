@@ -1,8 +1,8 @@
 //! Persistent atomic JSON ledger (`remote_jobs.v1.json`) for remote SLURM jobs.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,10 +94,26 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn ensure_not_symlink(path: &Path) -> Result<bool, LedgerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(LedgerError::Io(format!(
+                    "refusing symlink ledger path '{}'",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(LedgerError::Io(e.to_string())),
+    }
+}
+
 impl RemoteJobLedger {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, LedgerError> {
         let ledger_path = path.into();
-        if !ledger_path.exists() {
+        if !ensure_not_symlink(&ledger_path)? {
             return Ok(Self {
                 ledger_path,
                 data: RemoteJobLedgerData::default(),
@@ -172,6 +188,7 @@ impl RemoteJobLedger {
     }
 
     pub fn save_atomic(&self) -> Result<(), LedgerError> {
+        let _ = ensure_not_symlink(&self.ledger_path)?;
         if let Some(parent) = self.ledger_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| LedgerError::Io(e.to_string()))?;
@@ -188,21 +205,40 @@ impl RemoteJobLedger {
         let tmp = self
             .ledger_path
             .with_file_name(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
-        let mut f = File::create(&tmp).map_err(|e| LedgerError::Io(e.to_string()))?;
-        f.write_all(json.as_bytes())
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
             .map_err(|e| LedgerError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| LedgerError::Io(e.to_string()))?;
+        if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(LedgerError::Io(e.to_string()));
+        }
         drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(LedgerError::Io(e.to_string()));
+            }
         }
-        #[cfg(not(unix))]
-        if self.ledger_path.exists() {
-            let _ = fs::remove_file(&self.ledger_path);
+        if let Err(e) = ensure_not_symlink(&self.ledger_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &self.ledger_path).map_err(|e| LedgerError::Io(e.to_string()))
+        if let Err(e) = fs::rename(&tmp, &self.ledger_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(LedgerError::Io(e.to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -239,6 +275,13 @@ mod tests {
             })
             .unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
         ledger
             .record_reconnect(
                 &token,
@@ -257,6 +300,16 @@ mod tests {
         assert_eq!(rec.state, ComputeJobState::Running);
         assert_eq!(rec.reconnect_history.len(), 1);
         assert_eq!(reopened.list_active().len(), 1);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("symlink_ledger.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(matches!(
+                RemoteJobLedger::open(&link),
+                Err(LedgerError::Io(_))
+            ));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

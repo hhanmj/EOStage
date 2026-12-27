@@ -8,13 +8,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::compute_target::contains_shell_metachar;
-
 pub const PULLBACK_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PULLBACK_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_QUICKLOOK_PNG_BYTES: u64 = 512 * 1024;
 pub const MAX_QUICKLOOK_PNG_DIM: u32 = 2048;
 pub const MAX_DERIVED_H5_BYTES: u64 = 128 * 1024 * 1024;
+pub const MIN_PNG_BYTES: usize = 45;
 
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const DENYLIST_EXTS: &[&str] = &[
@@ -25,6 +24,10 @@ const ALLOWLIST_EXTS: &[&str] = &[
     "json", "txt", "cfg", "yaml", "yml", "png", "tif", "tiff", "vrt", "csv", "log",
 ];
 const ALLOWED_DERIVED_H5: &[&str] = &["velocity.h5", "temporalcoherence.h5"];
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PullbackValidationError {
@@ -133,30 +136,45 @@ impl PullbackValidator {
         }
         let name = e.rel_path.rsplit('/').next().unwrap_or(&e.rel_path);
         let lower = name.to_ascii_lowercase();
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, x)| x.to_ascii_lowercase())
-            .unwrap_or_default();
-        if DENYLIST_EXTS.contains(&ext.as_str()) {
+        let suffixes: Vec<&str> = lower.split('.').skip(1).collect();
+        let Some(&ext) = suffixes.last() else {
+            return Err(E::DisallowedExtension(e.rel_path.clone()));
+        };
+        // Reject any denylisted suffix anywhere in compound filenames (e.g. `.slc.tif`, `.tar.gz.log`).
+        if suffixes.iter().any(|s| DENYLIST_EXTS.contains(s)) {
             return Err(E::DisallowedExtension(e.rel_path.clone()));
         }
-        if matches!(ext.as_str(), "h5" | "he5" | "hdf5") {
+        // Reject intermediate HDF5 suffixes (e.g. `raw.h5.tif`).
+        if suffixes[..suffixes.len() - 1]
+            .iter()
+            .any(|s| matches!(*s, "h5" | "he5" | "hdf5"))
+        {
+            return Err(E::DisallowedExtension(e.rel_path.clone()));
+        }
+        if matches!(ext, "h5" | "he5" | "hdf5") {
             if !(e.allow_derived_h5
                 && ALLOWED_DERIVED_H5.contains(&lower.as_str())
                 && e.byte_size <= MAX_DERIVED_H5_BYTES)
             {
                 return Err(E::DisallowedExtension(e.rel_path.clone()));
             }
-        } else if !ALLOWLIST_EXTS.contains(&ext.as_str()) {
+        } else if !ALLOWLIST_EXTS.contains(&ext) {
             return Err(E::DisallowedExtension(e.rel_path.clone()));
         }
-        if (ext == "png" || e.is_quicklook_png) && e.byte_size > self.policy.max_quicklook_png_bytes
-        {
-            return Err(E::QuicklookPngTooLarge {
-                path: e.rel_path.clone(),
-                actual: e.byte_size,
-                limit: self.policy.max_quicklook_png_bytes,
-            });
+        if ext == "png" || e.is_quicklook_png {
+            if e.byte_size < MIN_PNG_BYTES as u64 {
+                return Err(E::InvalidPng {
+                    path: e.rel_path.clone(),
+                    reason: format!("PNG byte_size {} < {MIN_PNG_BYTES}", e.byte_size),
+                });
+            }
+            if e.byte_size > self.policy.max_quicklook_png_bytes {
+                return Err(E::QuicklookPngTooLarge {
+                    path: e.rel_path.clone(),
+                    actual: e.byte_size,
+                    limit: self.policy.max_quicklook_png_bytes,
+                });
+            }
         }
         Ok(())
     }
@@ -188,12 +206,47 @@ impl PullbackValidator {
         Ok(total)
     }
 
+    /// Verifies a pulled file under `root`, walking every intermediate directory
+    /// component from `root` to reject intermediate symlinks.
+    pub fn verify_pulled_file_under_root(
+        &self,
+        root: &Path,
+        e: &PullbackFileEntry,
+    ) -> Result<VerifiedPullbackFile, E> {
+        self.validate_entry(e)?;
+        let root_meta = fs::symlink_metadata(root).map_err(|err| E::Io(err.to_string()))?;
+        if root_meta.file_type().is_symlink() {
+            return Err(E::SymlinkRejected(root.display().to_string()));
+        }
+        let mut cur = root.to_path_buf();
+        for seg in e.rel_path.split('/') {
+            cur.push(seg);
+            let m = fs::symlink_metadata(&cur).map_err(|err| E::Io(err.to_string()))?;
+            if m.file_type().is_symlink() {
+                return Err(E::SymlinkRejected(e.rel_path.clone()));
+            }
+        }
+        self.verify_pulled_file(e, &cur)
+    }
+
     pub fn verify_pulled_file(
         &self,
         e: &PullbackFileEntry,
         path: &Path,
     ) -> Result<VerifiedPullbackFile, E> {
         self.validate_entry(e)?;
+        // Check intermediate directory components matching `e.rel_path` for symlinks.
+        let depth = e.rel_path.split('/').count();
+        let mut ancestor = Some(path);
+        for _ in 0..depth {
+            if let Some(p) = ancestor {
+                let m = fs::symlink_metadata(p).map_err(|err| E::Io(err.to_string()))?;
+                if m.file_type().is_symlink() {
+                    return Err(E::SymlinkRejected(e.rel_path.clone()));
+                }
+                ancestor = p.parent();
+            }
+        }
         let meta = fs::symlink_metadata(path).map_err(|err| E::Io(err.to_string()))?;
         if meta.file_type().is_symlink() {
             return Err(E::SymlinkRejected(e.rel_path.clone()));
@@ -254,26 +307,35 @@ impl PullbackValidator {
 
 pub fn validate_pullback_rel_path(rel: &str) -> Result<(), E> {
     if rel.is_empty()
-        || rel.starts_with(['/', '\\'])
-        || rel.contains(['\\', '\0'])
+        || rel.starts_with('/')
+        || rel.ends_with('/')
         || rel.contains("//")
-        || rel.chars().any(char::is_control)
-        || contains_shell_metachar(rel)
-        || (rel.len() >= 2 && rel.as_bytes()[1] == b':')
+        || !rel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
     {
         return Err(E::UnsafePath(
             rel.to_owned(),
-            "unsafe or absolute path".to_owned(),
+            "unsafe, non-portable, or absolute path".to_owned(),
         ));
     }
     for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('-') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('-') || seg.ends_with('.')
+        {
             return Err(E::UnsafePath(
                 rel.to_owned(),
                 format!("invalid segment '{seg}'"),
             ));
         }
-        if seg.to_ascii_lowercase().ends_with(".safe") {
+        let lower = seg.to_ascii_lowercase();
+        let stem = lower.split('.').next().unwrap_or(&lower);
+        if WINDOWS_RESERVED_STEMS.contains(&stem) {
+            return Err(E::UnsafePath(
+                rel.to_owned(),
+                format!("Windows reserved device name '{seg}'"),
+            ));
+        }
+        if lower.ends_with(".safe") {
             return Err(E::DisallowedExtension(rel.to_owned()));
         }
     }
@@ -281,10 +343,16 @@ pub fn validate_pullback_rel_path(rel: &str) -> Result<(), E> {
 }
 
 fn validate_png_header(rel: &str, bytes: &[u8], max_dim: u32) -> Result<(u32, u32), E> {
-    if bytes.len() < 24 || bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+    if bytes.len() < MIN_PNG_BYTES
+        || bytes[..8] != PNG_SIG
+        || bytes[8..12] != 13u32.to_be_bytes()
+        || &bytes[12..16] != b"IHDR"
+        || bytes[bytes.len() - 12..bytes.len() - 8] != 0u32.to_be_bytes()
+        || &bytes[bytes.len() - 8..bytes.len() - 4] != b"IEND"
+    {
         return Err(E::InvalidPng {
             path: rel.to_owned(),
-            reason: "invalid PNG/IHDR".to_owned(),
+            reason: "invalid PNG/IHDR/IEND structure".to_owned(),
         });
     }
     let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -317,18 +385,21 @@ mod tests {
         }
     }
     fn png(w: u32, h: u32) -> Vec<u8> {
-        let mut d = Vec::with_capacity(33);
+        let mut d = Vec::with_capacity(45);
         d.extend_from_slice(&PNG_SIG);
         d.extend_from_slice(&13u32.to_be_bytes());
         d.extend_from_slice(b"IHDR");
         d.extend_from_slice(&w.to_be_bytes());
         d.extend_from_slice(&h.to_be_bytes());
         d.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(b"IEND");
+        d.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
         d
     }
 
     #[test]
-    fn rejects_raw_sar_traversal_and_oversized_totals() {
+    fn rejects_raw_sar_compound_exts_traversal_windows_reserved_and_oversized_totals() {
         let v = PullbackValidator::default();
         let s = "a".repeat(64);
         for bad in [
@@ -337,21 +408,45 @@ mod tests {
             "c.zip",
             "S1A.SAFE/manifest.safe",
             "NISAR_L1_RSLC.h5",
+            // P1-4: compound SAR/archive extensions
+            "20260101.slc.tif",
+            "burst.rslc.tif",
+            "t042.cslc.tif",
+            "raw.h5.tif",
+            "stack.tar.gz.log",
         ] {
-            assert!(matches!(
-                v.validate_entry(&entry(bad, 64, s.clone(), false, false)),
-                Err(E::DisallowedExtension(_))
-            ));
+            assert!(
+                matches!(
+                    v.validate_entry(&entry(bad, 64, s.clone(), false, false)),
+                    Err(E::DisallowedExtension(_))
+                ),
+                "expected DisallowedExtension for {bad}"
+            );
         }
         assert!(v
             .validate_entry(&entry("velocity.h5", 1024, s.clone(), false, true))
             .is_ok());
-        for bad in ["../work/a.json", "/etc/a.json", "C:/a.txt", "qc\\a.json"] {
-            assert!(matches!(
-                validate_pullback_rel_path(bad),
-                Err(E::UnsafePath(_, _))
-            ));
+
+        for bad in [
+            "../work/a.json",
+            "/etc/a.json",
+            "C:/a.txt",
+            "qc\\a.json",
+            // P1-4: NTFS ADS, Windows reserved names, spaces, wildcards, percent-encoding
+            "qc/report.txt:stream.json",
+            "qc/NUL.json",
+            "CON.png",
+            "qc/com1.log",
+            "qc/my file.json",
+            "qc/*.tif",
+            "qc/%2e%2e/a.json",
+        ] {
+            assert!(
+                matches!(validate_pullback_rel_path(bad), Err(E::UnsafePath(_, _))),
+                "expected UnsafePath for {bad}"
+            );
         }
+
         let big = PullbackManifest {
             schema_version: 1,
             run_id: "r1".to_owned(),
@@ -367,34 +462,46 @@ mod tests {
     }
 
     #[test]
-    fn verifies_sha256_png_header_size_and_symlinks() {
+    fn verifies_sha256_png_header_size_and_symlinks_including_intermediate_dirs() {
         let dir = std::env::temp_dir().join(format!("eostage_pb_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let v = PullbackValidator::default();
         let bytes = png(512, 256);
+        assert_eq!(bytes.len(), 45);
         let p = dir.join("qc.png");
         fs::write(&p, &bytes).unwrap();
         let e = entry("qc.png", bytes.len() as u64, sha(&bytes), true, false);
         assert_eq!(
-            v.verify_pulled_file(&e, &p).unwrap().png_dimensions,
+            v.verify_pulled_file_under_root(&dir, &e)
+                .unwrap()
+                .png_dimensions,
             Some((512, 256))
         );
-        let bad = dir.join("bad.png");
-        fs::write(&bad, b"not-a-valid-png-header-bytes").unwrap();
+
+        // P2-2: Reject truncated < 45-byte PNG and bogus IHDR length.
+        assert!(matches!(
+            v.validate_entry(&entry("tiny.png", 24, "b".repeat(64), true, false)),
+            Err(E::InvalidPng { .. })
+        ));
+        let mut bad_ihdr = png(512, 256);
+        bad_ihdr[8..12].copy_from_slice(&99u32.to_be_bytes());
+        let bad_p = dir.join("bad_ihdr.png");
+        fs::write(&bad_p, &bad_ihdr).unwrap();
         assert!(matches!(
             v.verify_pulled_file(
                 &entry(
-                    "bad.png",
-                    28,
-                    sha(b"not-a-valid-png-header-bytes"),
+                    "bad_ihdr.png",
+                    bad_ihdr.len() as u64,
+                    sha(&bad_ihdr),
                     true,
                     false
                 ),
-                &bad
+                &bad_p
             ),
             Err(E::InvalidPng { .. })
         ));
+
         assert!(matches!(
             v.validate_entry(&entry(
                 "huge.png",
@@ -405,6 +512,7 @@ mod tests {
             )),
             Err(E::QuicklookPngTooLarge { .. })
         ));
+
         #[cfg(unix)]
         {
             let link = dir.join("link.png");
@@ -413,6 +521,31 @@ mod tests {
                 v.verify_pulled_file(&e, &link),
                 Err(E::SymlinkRejected(_))
             ));
+
+            // P1-4: Intermediate directory symlink rejected.
+            let outside =
+                std::env::temp_dir().join(format!("eostage_pb_out_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&outside);
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("qc.png"), &bytes).unwrap();
+            let sub_link = dir.join("subdir");
+            std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+            let sub_e = entry(
+                "subdir/qc.png",
+                bytes.len() as u64,
+                sha(&bytes),
+                true,
+                false,
+            );
+            assert!(matches!(
+                v.verify_pulled_file_under_root(&dir, &sub_e),
+                Err(E::SymlinkRejected(_))
+            ));
+            assert!(matches!(
+                v.verify_pulled_file(&sub_e, &sub_link.join("qc.png")),
+                Err(E::SymlinkRejected(_))
+            ));
+            let _ = fs::remove_dir_all(&outside);
         }
         let _ = fs::remove_dir_all(&dir);
     }

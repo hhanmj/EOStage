@@ -2,15 +2,15 @@
 //! and deterministic `MockSshTransport` test double).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,29 @@ use crate::compute_target::{
 };
 
 const MAX_STDIO_BYTES: u64 = 256 * 1024;
+static ARTIFACT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+static SOCKET_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+pub const MAX_UNIX_SUN_PATH_BYTES: usize = {
+    #[cfg(target_os = "linux")]
+    {
+        108
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        104
+    }
+};
+
+/// OpenSSH `muxserver_listen` expands `%C` (40 hex chars) and appends a
+/// `.XXXXXXXXXXXXXXXX` (17 chars) bind suffix plus trailing NUL byte.
+#[cfg(unix)]
+pub fn max_expanded_control_path_len(dir: &Path) -> Option<usize> {
+    dir.to_str().map(|s| s.len() + "/s-".len() + 40 + 17 + 1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,20 +221,59 @@ pub trait RemoteTransportExecutor: Send + Sync {
     fn close(&self) -> Result<(), TE>;
 }
 
+/// Validates upload permissions using a strict POSIX bitmask:
+/// only 0o000..=0o777, owner-readable (`0o400`), and never group/world-writable (`0o022`).
+pub fn validate_upload_mode(mode: u32) -> Result<(), TE> {
+    if (mode & !0o777) != 0 || (mode & 0o022) != 0 || (mode & 0o400) == 0 {
+        return Err(TE::SecurityRejected(format!(
+            "invalid or overly permissive posix_mode: {mode:#o}"
+        )));
+    }
+    Ok(())
+}
+
 fn check_local_path(path: &Path, label: &str) -> Result<String, TE> {
     let raw = path
         .to_str()
         .ok_or_else(|| TE::SecurityRejected(format!("{label} non-UTF-8")))?;
+    let has_redundant_sep =
+        raw.contains("//") || raw.strip_prefix(r"\\").unwrap_or(raw).contains(r"\\");
     if raw.is_empty()
-        || raw.contains(['\0', '!'])
+        || raw.contains(['\0', '!', '"', '%'])
         || raw.chars().any(char::is_control)
         || contains_shell_metachar(raw)
         || !path.is_absolute()
-        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || has_redundant_sep
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err(TE::SecurityRejected(format!("unsafe {label}")));
     }
     Ok(raw.to_owned())
+}
+
+fn is_null_device_path(path: &Path, raw: &str) -> bool {
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    if norm == "/dev/null" {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+        if stem == "nul" {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m), Ok(dev_null)) = (fs::metadata(path), fs::metadata("/dev/null")) {
+            if m.dev() == dev_null.dev() && m.ino() == dev_null.ino() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_proxy_jump(pj: &str) -> Result<(), TE> {
@@ -269,10 +331,10 @@ impl SshConnectionProfile {
             ));
         }
         if let Some(kh) = &self.known_hosts_file {
-            let s = check_local_path(kh, "known_hosts_file")?.to_ascii_lowercase();
-            if s == "/dev/null" || s == "nul" || s.ends_with("\\nul") {
+            let s = check_local_path(kh, "known_hosts_file")?;
+            if is_null_device_path(kh, &s) {
                 return Err(TE::SecurityRejected(
-                    "known_hosts_file cannot be /dev/null".to_owned(),
+                    "known_hosts_file cannot be /dev/null or NUL".to_owned(),
                 ));
             }
         }
@@ -295,6 +357,19 @@ impl SshConnectionProfile {
     }
 }
 
+fn validate_paths_after_separator(argv: &[String], sep_idx: usize, label: &str) -> Result<(), TE> {
+    let paths = &argv[sep_idx + 1..];
+    if paths.is_empty() {
+        return Err(TE::CommandNotAllowed(format!(
+            "{label} requires at least one path after '--'"
+        )));
+    }
+    for p in paths {
+        validate_abs_posix_path(p, label).map_err(|e| TE::SecurityRejected(e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) -> Result<(), TE> {
     if argv.is_empty() || argv.len() > 64 {
         return Err(TE::CommandNotAllowed("invalid argv length".to_owned()));
@@ -310,23 +385,259 @@ pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) ->
         ));
     }
     let bin = argv[0].as_str();
-    let ok = match kind {
-        AllowedRemoteCommand::PreflightProbe => matches!(
-            bin,
-            "which" | "df" | "nvidia-smi" | "test" | "python3" | "uname"
-        ),
-        AllowedRemoteCommand::PrepareZoneWRunDir => bin == "mkdir",
-        AllowedRemoteCommand::SlurmSbatch => bin == "sbatch",
-        AllowedRemoteCommand::SlurmSqueue => bin == "squeue",
-        AllowedRemoteCommand::SlurmSacct => bin == "sacct",
-        AllowedRemoteCommand::SlurmScancel => bin == "scancel",
-        AllowedRemoteCommand::ReadBoundedArtifact => matches!(bin, "cat" | "head" | "tail"),
-        AllowedRemoteCommand::ChecksumPullbackManifest => matches!(bin, "sha256sum" | "shasum"),
-    };
-    if !ok {
-        return Err(TE::CommandNotAllowed(format!(
-            "'{bin}' blocked for {kind:?}"
-        )));
+    match kind {
+        AllowedRemoteCommand::PreflightProbe => match bin {
+            "uname" => {
+                let ok = argv.len() == 1
+                    || (argv.len() == 2 && matches!(argv[1].as_str(), "-a" | "-s" | "-m" | "-r"));
+                if !ok {
+                    return Err(TE::CommandNotAllowed("unsafe uname probe args".to_owned()));
+                }
+            }
+            "which" => {
+                if argv.len() != 2 || !is_valid_strict_identifier(&argv[1]) {
+                    return Err(TE::CommandNotAllowed("unsafe which probe args".to_owned()));
+                }
+            }
+            "test" => {
+                if argv.len() != 3
+                    || !matches!(argv[1].as_str(), "-d" | "-f" | "-r" | "-w" | "-x" | "-e")
+                {
+                    return Err(TE::CommandNotAllowed("unsafe test probe args".to_owned()));
+                }
+                validate_abs_posix_path(&argv[2], "test")
+                    .map_err(|e| TE::SecurityRejected(e.to_string()))?;
+            }
+            "df" => {
+                let Some(sep) = argv.iter().position(|a| a == "--") else {
+                    return Err(TE::CommandNotAllowed(
+                        "df probe requires '--' before path".to_owned(),
+                    ));
+                };
+                if !argv[1..sep]
+                    .iter()
+                    .all(|f| matches!(f.as_str(), "-Pk" | "-k" | "-B1" | "-P"))
+                {
+                    return Err(TE::CommandNotAllowed("unsafe df probe flags".to_owned()));
+                }
+                validate_paths_after_separator(argv, sep, "df")?;
+            }
+            "nvidia-smi" => {
+                let ok = argv.len() == 1
+                    || argv[1..].iter().all(|f| {
+                        f.starts_with("--query-gpu=")
+                            || f.starts_with("--format=")
+                            || f == "--list-gpus"
+                    });
+                if !ok {
+                    return Err(TE::CommandNotAllowed(
+                        "unsafe nvidia-smi probe flags".to_owned(),
+                    ));
+                }
+            }
+            "python3" => {
+                let ok = match argv.len() {
+                    2 => matches!(argv[1].as_str(), "--version" | "-V"),
+                    4 => {
+                        argv[1] == "-m"
+                            && is_valid_strict_identifier(&argv[2])
+                            && argv[3] == "--version"
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(TE::CommandNotAllowed(
+                        "python3 probe restricted to read-only --version checks".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+        },
+        AllowedRemoteCommand::PrepareZoneWRunDir => {
+            if bin != "mkdir" {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+            let Some(sep) = argv.iter().position(|a| a == "--") else {
+                return Err(TE::CommandNotAllowed(
+                    "mkdir requires '--' before path".to_owned(),
+                ));
+            };
+            if !argv[1..sep].iter().all(|f| f == "-p") {
+                return Err(TE::CommandNotAllowed("unsafe mkdir flags".to_owned()));
+            }
+            validate_paths_after_separator(argv, sep, "mkdir")?;
+        }
+        AllowedRemoteCommand::ReadBoundedArtifact => {
+            if !matches!(bin, "cat" | "head" | "tail") {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+            let Some(sep) = argv.iter().position(|a| a == "--") else {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' requires '--' before path"
+                )));
+            };
+            let flags = &argv[1..sep];
+            if bin == "cat" {
+                if !flags.is_empty() {
+                    return Err(TE::CommandNotAllowed("cat flags not allowed".to_owned()));
+                }
+            } else {
+                let ok = flags.is_empty()
+                    || (flags.len() == 2
+                        && matches!(flags[0].as_str(), "-n" | "-c")
+                        && !flags[1].is_empty()
+                        && flags[1].bytes().all(|b| b.is_ascii_digit()));
+                if !ok {
+                    return Err(TE::CommandNotAllowed(format!("unsafe {bin} flags")));
+                }
+            }
+            validate_paths_after_separator(argv, sep, bin)?;
+        }
+        AllowedRemoteCommand::ChecksumPullbackManifest => {
+            if !matches!(bin, "sha256sum" | "shasum") {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+            let Some(sep) = argv.iter().position(|a| a == "--") else {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' requires '--' before path"
+                )));
+            };
+            let flags = &argv[1..sep];
+            let ok = match bin {
+                "sha256sum" => flags.is_empty(),
+                "shasum" => flags == ["-a", "256"],
+                _ => false,
+            };
+            if !ok {
+                return Err(TE::CommandNotAllowed(format!("unsafe {bin} flags")));
+            }
+            validate_paths_after_separator(argv, sep, bin)?;
+        }
+        AllowedRemoteCommand::SlurmSbatch => {
+            if bin != "sbatch" {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+        }
+        AllowedRemoteCommand::SlurmSqueue => {
+            if bin != "squeue" {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+        }
+        AllowedRemoteCommand::SlurmSacct => {
+            if bin != "sacct" {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+        }
+        AllowedRemoteCommand::SlurmScancel => {
+            if bin != "scancel" {
+                return Err(TE::CommandNotAllowed(format!(
+                    "'{bin}' blocked for {kind:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn generate_short_control_socket_dir() -> Option<PathBuf> {
+    let nonce = SOCKET_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seed = format!("eostage-cm:{}:{nanos}:{nonce}", std::process::id());
+    let tag = &sha256_hex(seed.as_bytes())[..12];
+    let dir = PathBuf::from(format!("/tmp/eo-{tag}"));
+    if max_expanded_control_path_len(&dir).is_some_and(|len| len <= MAX_UNIX_SUN_PATH_BYTES) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ensure_safe_socket_dir(dir: &Path, created: &AtomicBool) -> Result<(), TE> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if !created.load(Ordering::Acquire) {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        // Fail closed if path already exists (prevents /tmp pre-creation / symlink races).
+        builder.create(dir).map_err(|e| TE::Io(e.to_string()))?;
+        created.store(true, Ordering::Release);
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| TE::Io(e.to_string()))?;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || (meta.permissions().mode() & 0o777) != 0o700
+    {
+        return Err(TE::SecurityRejected(
+            "control socket dir failed ownership/mode/symlink verification".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_artifact_atomically(local_dest: &Path, data: &[u8]) -> Result<(), TE> {
+    if let Ok(meta) = fs::symlink_metadata(local_dest) {
+        if meta.file_type().is_symlink() {
+            return Err(TE::SecurityRejected(
+                "local_dest must not be a symlink".to_owned(),
+            ));
+        }
+    }
+    if let Some(p) = local_dest.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| TE::Io(e.to_string()))?;
+        }
+    }
+    let nonce = ARTIFACT_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let name = local_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = local_dest.with_file_name(format!(".{name}.eostage.{}.{nonce}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| TE::Io(e.to_string()))?;
+    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(TE::Io(e.to_string()));
+    }
+    drop(f);
+    if let Ok(meta) = fs::symlink_metadata(local_dest) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(TE::SecurityRejected(
+                "local_dest became a symlink before rename".to_owned(),
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, local_dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(TE::Io(e.to_string()));
     }
     Ok(())
 }
@@ -336,22 +647,29 @@ pub struct OpenSshTransport {
     profile: SshConnectionProfile,
     target_kind: ComputeTargetKind,
     ssh_binary: PathBuf,
+    #[cfg(unix)]
     control_socket_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    socket_dir_created: Arc<AtomicBool>,
 }
 
 impl OpenSshTransport {
     pub fn new(profile: SshConnectionProfile, target_kind: ComputeTargetKind) -> Result<Self, TE> {
         profile.validate()?;
         #[cfg(unix)]
-        let control_socket_dir =
-            Some(std::env::temp_dir().join(format!("eostage-ssh-{}", std::process::id())));
-        #[cfg(not(unix))]
-        let control_socket_dir = None;
+        let control_socket_dir = if profile.control_master.enabled {
+            generate_short_control_socket_dir()
+        } else {
+            None
+        };
         Ok(Self {
             profile,
             target_kind,
             ssh_binary: PathBuf::from("ssh"),
+            #[cfg(unix)]
             control_socket_dir,
+            #[cfg(unix)]
+            socket_dir_created: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -366,6 +684,11 @@ impl OpenSshTransport {
         }
     }
 
+    #[cfg(unix)]
+    pub fn control_socket_dir(&self) -> Option<&Path> {
+        self.control_socket_dir.as_deref()
+    }
+
     pub fn build_base_ssh_args(&self) -> Result<Vec<String>, TE> {
         fn push_opt(args: &mut Vec<String>, val: String) {
             args.push("-o".to_owned());
@@ -373,7 +696,7 @@ impl OpenSshTransport {
         }
 
         self.profile.validate()?;
-        let mut args = Vec::with_capacity(32);
+        let mut args = Vec::with_capacity(34);
         for o in [
             "BatchMode=yes",
             "PasswordAuthentication=no",
@@ -383,6 +706,7 @@ impl OpenSshTransport {
             "ForwardAgent=no",
             "ForwardX11=no",
             "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
         ] {
             push_opt(&mut args, o.to_owned());
         }
@@ -415,7 +739,7 @@ impl OpenSshTransport {
             push_opt(
                 &mut args,
                 format!(
-                    "UserKnownHostsFile={}",
+                    "UserKnownHostsFile=\"{}\"",
                     check_local_path(kh, "known_hosts_file")?
                 ),
             );
@@ -439,14 +763,18 @@ impl OpenSshTransport {
         #[cfg(unix)]
         if self.profile.control_master.enabled {
             if let Some(dir) = &self.control_socket_dir {
-                let persist = self.profile.control_master.persist_secs.clamp(60, 1_800);
-                let cp = dir.join("cm-%C");
-                let cp_s = cp
-                    .to_str()
-                    .ok_or_else(|| TE::InvalidConfig("non-UTF-8 socket".to_owned()))?;
-                push_opt(&mut args, "ControlMaster=auto".to_owned());
-                push_opt(&mut args, format!("ControlPath={cp_s}"));
-                push_opt(&mut args, format!("ControlPersist={persist}s"));
+                if max_expanded_control_path_len(dir)
+                    .is_some_and(|len| len <= MAX_UNIX_SUN_PATH_BYTES)
+                {
+                    let persist = self.profile.control_master.persist_secs.clamp(60, 1_800);
+                    let cp = dir.join("s-%C");
+                    let cp_s = cp
+                        .to_str()
+                        .ok_or_else(|| TE::InvalidConfig("non-UTF-8 socket".to_owned()))?;
+                    push_opt(&mut args, "ControlMaster=auto".to_owned());
+                    push_opt(&mut args, format!("ControlPath={cp_s}"));
+                    push_opt(&mut args, format!("ControlPersist={persist}s"));
+                }
             }
         }
         args.extend(["-p".to_owned(), self.profile.port.to_string()]);
@@ -485,12 +813,9 @@ impl OpenSshTransport {
             return Err(TE::Cancelled);
         }
         #[cfg(unix)]
-        if self.profile.control_master.enabled {
+        if self.uses_control_master() {
             if let Some(dir) = &self.control_socket_dir {
-                use std::os::unix::fs::PermissionsExt;
-                fs::create_dir_all(dir).map_err(|e| TE::Io(e.to_string()))?;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| TE::Io(e.to_string()))?;
+                ensure_safe_socket_dir(dir, &self.socket_dir_created)?;
             }
         }
         let started = Instant::now();
@@ -505,53 +830,80 @@ impl OpenSshTransport {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| TE::Io(e.to_string()))?;
-        if let Some(bytes) = stdin_b {
-            if let Some(mut s) = child.stdin.take() {
-                s.write_all(bytes)
-                    .map_err(|e| TE::Disconnected(e.to_string()))?;
-            }
+
+        let child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+        let out_cap = max_out.saturating_add(1);
+
+        let wait_and_drain: Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), TE> =
+            std::thread::scope(|scope| {
+                let out_handle = scope.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(s) = child_stdout {
+                        let _ = s.take(out_cap).read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let err_handle = scope.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(s) = child_stderr {
+                        let _ = s.take(MAX_STDIO_BYTES).read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let in_handle = if let (Some(mut s), Some(bytes)) = (child_stdin, stdin_b) {
+                    Some(scope.spawn(move || {
+                        let _ = s.write_all(bytes);
+                        drop(s);
+                    }))
+                } else {
+                    None
+                };
+
+                let status_res = loop {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(TE::Cancelled);
+                    }
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st),
+                        Ok(None) if started.elapsed() >= timeout => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(TE::Timeout(timeout.as_millis() as u64));
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(TE::Io(e.to_string()));
+                        }
+                    }
+                };
+
+                if let Some(h) = in_handle {
+                    let _ = h.join();
+                }
+                let out_b = out_handle.join().unwrap_or_default();
+                let err_b = err_handle.join().unwrap_or_default();
+                status_res.map(|st| (st, out_b, err_b))
+            });
+
+        let (st, out_b, err_b) = wait_and_drain?;
+        if out_b.len() as u64 > max_out {
+            return Err(TE::SizeLimitExceeded {
+                actual: out_b.len() as u64,
+                limit: max_out,
+            });
         }
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(TE::Cancelled);
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    let (mut out_b, mut err_b) = (Vec::new(), Vec::new());
-                    if let Some(s) = child.stdout.take() {
-                        let _ = s.take(max_out.saturating_add(1)).read_to_end(&mut out_b);
-                    }
-                    if let Some(s) = child.stderr.take() {
-                        let _ = s.take(MAX_STDIO_BYTES).read_to_end(&mut err_b);
-                    }
-                    if out_b.len() as u64 > max_out {
-                        return Err(TE::SizeLimitExceeded {
-                            actual: out_b.len() as u64,
-                            limit: max_out,
-                        });
-                    }
-                    let code = st.code().unwrap_or(-1);
-                    let stderr = String::from_utf8_lossy(&err_b).into_owned();
-                    if code == 255 {
-                        return Err(TE::Disconnected(stderr));
-                    }
-                    return Ok((code, out_b, stderr, started.elapsed().as_millis() as u64));
-                }
-                Ok(None) if started.elapsed() >= timeout => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(TE::Timeout(timeout.as_millis() as u64));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(TE::Io(e.to_string()));
-                }
-            }
+        let code = st.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&err_b).into_owned();
+        if code == 255 {
+            return Err(TE::Disconnected(stderr));
         }
+        Ok((code, out_b, stderr, started.elapsed().as_millis() as u64))
     }
 }
 
@@ -630,9 +982,7 @@ impl RemoteTransportExecutor for OpenSshTransport {
     ) -> Result<String, TE> {
         validate_abs_posix_path(remote_path, "upload")
             .map_err(|e| TE::SecurityRejected(e.to_string()))?;
-        if !(0o400..=0o755).contains(&mode) {
-            return Err(TE::SecurityRejected("invalid posix_mode".to_owned()));
-        }
+        validate_upload_mode(mode)?;
         let tmp = format!("{remote_path}.eostage.tmp");
         let cmd = format!(
             "cat > {} && chmod {:04o} {} && mv -f {} {}",
@@ -672,6 +1022,13 @@ impl RemoteTransportExecutor for OpenSshTransport {
         if max_bytes == 0 {
             return Err(TE::InvalidConfig("max_bytes == 0".to_owned()));
         }
+        if let Ok(meta) = fs::symlink_metadata(local_dest) {
+            if meta.file_type().is_symlink() {
+                return Err(TE::SecurityRejected(
+                    "local_dest must not be a symlink".to_owned(),
+                ));
+            }
+        }
         let args = self.build_exec_argv(
             AllowedRemoteCommand::ReadBoundedArtifact,
             &["cat".to_owned(), "--".to_owned(), remote_path.to_owned()],
@@ -684,13 +1041,7 @@ impl RemoteTransportExecutor for OpenSshTransport {
                 stderr,
             });
         }
-        if let Some(p) = local_dest.parent() {
-            fs::create_dir_all(p).map_err(|e| TE::Io(e.to_string()))?;
-        }
-        let mut f = File::create(local_dest).map_err(|e| TE::Io(e.to_string()))?;
-        f.write_all(&buf)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| TE::Io(e.to_string()))?;
+        write_artifact_atomically(local_dest, &buf)?;
         Ok(PulledArtifactReceipt {
             remote_abs_path: remote_path.to_owned(),
             local_dest_path: local_dest.to_path_buf(),
@@ -702,18 +1053,24 @@ impl RemoteTransportExecutor for OpenSshTransport {
     fn close(&self) -> Result<(), TE> {
         #[cfg(unix)]
         if self.uses_control_master() {
-            let mut args = self.build_base_ssh_args()?;
-            args.extend([
-                "-O".to_owned(),
-                "exit".to_owned(),
-                "--".to_owned(),
-                self.target_addr(),
-            ]);
-            let _ = Command::new(&self.ssh_binary)
-                .args(&args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Ok(mut args) = self.build_base_ssh_args() {
+                args.extend([
+                    "-O".to_owned(),
+                    "exit".to_owned(),
+                    "--".to_owned(),
+                    self.target_addr(),
+                ]);
+                let _ = Command::new(&self.ssh_binary)
+                    .args(&args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            if self.socket_dir_created.load(Ordering::Acquire) {
+                if let Some(dir) = &self.control_socket_dir {
+                    let _ = fs::remove_dir(dir);
+                }
+            }
         }
         Ok(())
     }
@@ -834,6 +1191,7 @@ impl RemoteTransportExecutor for MockSshTransport {
             return Err(TE::Cancelled);
         }
         validate_abs_posix_path(path, "upload").map_err(|e| TE::SecurityRejected(e.to_string()))?;
+        validate_upload_mode(mode)?;
         self.state
             .lock()
             .unwrap()
@@ -869,10 +1227,7 @@ impl RemoteTransportExecutor for MockSshTransport {
                 limit: max_bytes,
             });
         }
-        if let Some(p) = dest.parent() {
-            fs::create_dir_all(p).map_err(|e| TE::Io(e.to_string()))?;
-        }
-        fs::write(dest, &data).map_err(|e| TE::Io(e.to_string()))?;
+        write_artifact_atomically(dest, &data)?;
         Ok(PulledArtifactReceipt {
             remote_abs_path: path.to_owned(),
             local_dest_path: dest.to_path_buf(),
@@ -889,6 +1244,17 @@ impl RemoteTransportExecutor for MockSshTransport {
 mod tests {
     use super::*;
 
+    fn platform_known_hosts() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/etc/ssh/ssh_known_hosts")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\ProgramData\ssh\ssh_known_hosts")
+        }
+    }
+
     fn profile() -> SshConnectionProfile {
         SshConnectionProfile {
             profile_id: "hpc-01".to_owned(),
@@ -898,7 +1264,7 @@ mod tests {
             user: "insar_user".to_owned(),
             auth: SshAuthConfig::SshAgent,
             host_key_policy: SshHostKeyPolicy::StrictYes,
-            known_hosts_file: Some(PathBuf::from("/etc/ssh/ssh_known_hosts")),
+            known_hosts_file: Some(platform_known_hosts()),
             control_master: ControlMasterConfig::default(),
             connect_timeout_secs: 15,
             proxy_jump: Some("jump@bastion.example.edu:22".to_owned()),
@@ -914,19 +1280,32 @@ mod tests {
                 &["squeue".to_owned(), "--noheader".to_owned()],
             )
             .unwrap();
+        let kh_expected = format!(
+            "UserKnownHostsFile=\"{}\"",
+            platform_known_hosts().to_str().unwrap()
+        );
         for f in [
             "BatchMode=yes",
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
             "PreferredAuthentications=publickey",
             "ForwardAgent=no",
+            "PermitLocalCommand=no",
             "StrictHostKeyChecking=yes",
-            "UserKnownHostsFile=/etc/ssh/ssh_known_hosts",
+            kh_expected.as_str(),
         ] {
             assert!(argv.iter().any(|a| a == f), "missing {f}");
         }
         #[cfg(unix)]
-        assert!(argv.iter().any(|a| a == "ControlMaster=auto"));
+        {
+            assert!(argv.iter().any(|a| a == "ControlMaster=auto"));
+            let dir = t.control_socket_dir().expect("short unix socket dir");
+            let expanded = max_expanded_control_path_len(dir).unwrap();
+            assert!(
+                expanded <= 104,
+                "ControlPath expanded len {expanded} exceeds macOS 104-byte sun_path limit"
+            );
+        }
         #[cfg(not(unix))]
         assert!(!argv.iter().any(|a| a.starts_with("ControlMaster=")));
 
@@ -934,9 +1313,33 @@ mod tests {
         assert!(
             serde_json::from_str::<SshAuthConfig>(r#"{"mode":"password","password":"x"}"#).is_err()
         );
-        let mut kh = profile();
-        kh.known_hosts_file = Some(PathBuf::from("/dev/null"));
-        assert!(matches!(kh.validate(), Err(TE::SecurityRejected(_))));
+
+        // P1-1: Reject /dev/null, non-canonical variants, quotes, %, and Windows NUL.
+        #[cfg(unix)]
+        for bad_kh in [
+            "/dev/null",
+            "/dev/./null",
+            "/dev//null",
+            "/tmp/has\"quote",
+            "/tmp/%h_known_hosts",
+        ] {
+            let mut kh = profile();
+            kh.known_hosts_file = Some(PathBuf::from(bad_kh));
+            assert!(
+                matches!(kh.validate(), Err(TE::SecurityRejected(_))),
+                "expected rejection for {bad_kh}"
+            );
+        }
+        #[cfg(windows)]
+        for bad_kh in [r"C:\NUL", r"C:/nul", r"C:\dir\nul.txt", r"C:\a%h\kh"] {
+            let mut kh = profile();
+            kh.known_hosts_file = Some(PathBuf::from(bad_kh));
+            assert!(
+                matches!(kh.validate(), Err(TE::SecurityRejected(_))),
+                "expected rejection for {bad_kh}"
+            );
+        }
+
         for bad in [
             "bastion.example.edu;id",
             "-oProxyCommand=evil",
@@ -947,6 +1350,8 @@ mod tests {
             p.proxy_jump = Some(bad.to_owned());
             assert!(matches!(p.validate(), Err(TE::SecurityRejected(_))));
         }
+
+        // P0-4: Strict allowlist validation for python3 -c, mkdir/cat/sha256sum paths, and upload mode.
         assert!(matches!(
             validate_allowlisted_argv(
                 AllowedRemoteCommand::SlurmSbatch,
@@ -954,5 +1359,106 @@ mod tests {
             ),
             Err(TE::CommandNotAllowed(_))
         ));
+        assert!(matches!(
+            validate_allowlisted_argv(
+                AllowedRemoteCommand::PreflightProbe,
+                &[
+                    "python3".to_owned(),
+                    "-c".to_owned(),
+                    "import os; os.system('id')".to_owned()
+                ]
+            ),
+            Err(TE::CommandNotAllowed(_))
+        ));
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &["python3".to_owned(), "--version".to_owned()]
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_allowlisted_argv(
+                AllowedRemoteCommand::ReadBoundedArtifact,
+                &["cat".to_owned(), "/etc/passwd".to_owned()]
+            ),
+            Err(TE::CommandNotAllowed(_))
+        ));
+        assert!(matches!(
+            validate_allowlisted_argv(
+                AllowedRemoteCommand::PrepareZoneWRunDir,
+                &[
+                    "mkdir".to_owned(),
+                    "-p".to_owned(),
+                    "--".to_owned(),
+                    "relative/dir".to_owned()
+                ]
+            ),
+            Err(TE::SecurityRejected(_))
+        ));
+        for bad_mode in [0o666, 0o622, 0o722, 0o733, 0o000, 0o4755] {
+            assert!(
+                matches!(validate_upload_mode(bad_mode), Err(TE::SecurityRejected(_))),
+                "expected upload mode {bad_mode:#o} rejection"
+            );
+        }
+        for good_mode in [0o400, 0o600, 0o644, 0o700, 0o755] {
+            assert!(validate_upload_mode(good_mode).is_ok());
+        }
+        let mock = MockSshTransport::new("hpc-01", ComputeTargetKind::SlurmHpc);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            mock.upload_text_file("/scratch/job.sbatch", "x", 0o666, &cancel),
+            Err(TE::SecurityRejected(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_1_run_ssh_raw_drains_large_stdout_without_deadlock_and_p0_2_fails_closed_on_existing_dir()
+    {
+        // P0-1: Spawn a real subprocess writing 192 KiB (> OS pipe buffer) to stdout.
+        let mut p = profile();
+        p.control_master.enabled = false;
+        let mut t = OpenSshTransport::new(p, ComputeTargetKind::SlurmHpc).unwrap();
+        t.ssh_binary = PathBuf::from("/bin/sh");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = vec![
+            "-c".to_owned(),
+            "dd if=/dev/zero bs=1024 count=192 2>/dev/null".to_owned(),
+        ];
+        let (code, out, _err, _ms) = t
+            .run_ssh_raw(&args, None, 256 * 1024, Duration::from_secs(5), &cancel)
+            .expect("must drain 192 KiB without pipe deadlock");
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), 192 * 1024);
+
+        // P0-2: ensure_safe_socket_dir fails closed on pre-existing directory.
+        let pre = PathBuf::from(format!("/tmp/eo-preexist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pre);
+        fs::create_dir(&pre).unwrap();
+        let created = AtomicBool::new(false);
+        assert!(ensure_safe_socket_dir(&pre, &created).is_err());
+        let _ = fs::remove_dir_all(&pre);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_4_pull_artifact_rejects_preexisting_destination_symlink() {
+        let dir = std::env::temp_dir().join(format!("eostage_pull_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        fs::write(&target, b"original").unwrap();
+        let link = dir.join("dest.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mock = MockSshTransport::new("hpc-01", ComputeTargetKind::SlurmHpc);
+        mock.seed_remote_file("/scratch/qc/report.txt", b"overwritten".to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            mock.pull_artifact("/scratch/qc/report.txt", &link, 1024, &cancel),
+            Err(TE::SecurityRejected(_))
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
