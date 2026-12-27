@@ -702,11 +702,17 @@ pub fn validate_gslc_grid_pair(
     if !pf || !tf {
         return fail(E::PassOrFreqMismatch, "pass/frequency/track/frame mismatch");
     }
+    for w in [m.wavelength_m, s.wavelength_m] {
+        if w != 0.0 && (!w.is_finite() || w <= 0.0 || w > 2.0) {
+            return fail(
+                E::PassOrFreqMismatch,
+                "invalid radar wavelength (must be finite and in (0, 2.0] m)",
+            );
+        }
+    }
     if m.wavelength_m != 0.0
         && s.wavelength_m != 0.0
-        && (!m.wavelength_m.is_finite()
-            || !s.wavelength_m.is_finite()
-            || (m.wavelength_m - s.wavelength_m).abs() >= NISAR_GSLC_WAVELENGTH_TOL)
+        && (m.wavelength_m - s.wavelength_m).abs() >= NISAR_GSLC_WAVELENGTH_TOL
     {
         return fail(
             E::PassOrFreqMismatch,
@@ -846,14 +852,7 @@ pub fn preflight_nisar_gslc_pair(req: &NisarGslcIfgRequest) -> Res<NisarGslcPref
     }
     let x1 = ov.origin_x + ow as f64 * ov.dx * req.multilook_x as f64;
     let y1 = ov.origin_y - oh as f64 * ov.dy_abs * req.multilook_y as f64;
-    let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut b = [inf, inf, ninf, ninf];
-    for e in [ov.origin_x, x1] {
-        for n in [ov.origin_y, y1] {
-            let (lat, lon) = utm_to_wgs84(ov.epsg, e, n)?;
-            b = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
-        }
-    }
+    let b = compute_utm_wgs84_bbox(ov.epsg, ov.origin_x, x1, ov.origin_y, y1)?;
     let mut warnings = Vec::new();
     if ov.overlap_ratio < 0.80 {
         warnings.push(format!(
@@ -1639,6 +1638,53 @@ fn wrap_lon_180(lon_deg: f64) -> f64 {
     l
 }
 
+/// Computes continuous WGS84 `[west, south, east, north]` bounds for a UTM rectangle,
+/// unwrapping across the antimeridian relative to the zone central meridian and sampling
+/// the `E = 500,000 m` central-meridian arch whenever the frame straddles it.
+fn compute_utm_wgs84_bbox(epsg: u32, x0: f64, x1: f64, y_top: f64, y_bot: f64) -> Res<[f64; 4]> {
+    let zone = match epsg {
+        32_601..=32_660 => (epsg - 32_600) as i32,
+        32_701..=32_760 => (epsg - 32_700) as i32,
+        _ => return Err(inv(format!("unsupported UTM EPSG {epsg}"))),
+    };
+    let lon0_deg = ((zone - 1) * 6 - 177) as f64;
+    let mut pts = Vec::with_capacity(6);
+    for e in [x0, x1] {
+        for n in [y_top, y_bot] {
+            pts.push((e, n));
+        }
+    }
+    if (x0.min(x1)..=x0.max(x1)).contains(&500_000.0) {
+        pts.push((500_000.0, y_top));
+        pts.push((500_000.0, y_bot));
+    }
+    let (mut west_u, mut south, mut east_u, mut north) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (e, n) in pts {
+        let (lat, lon) = utm_to_wgs84(epsg, e, n)?;
+        let lon_u = lon0_deg + wrap_lon_180(lon - lon0_deg);
+        west_u = west_u.min(lon_u);
+        east_u = east_u.max(lon_u);
+        south = south.min(lat);
+        north = north.max(lat);
+    }
+    if east_u <= -180.0 {
+        west_u += 360.0;
+        east_u += 360.0;
+    } else if west_u >= 180.0 {
+        west_u -= 360.0;
+        east_u -= 360.0;
+    } else if west_u < -180.0 && east_u > -180.0 {
+        west_u += 360.0;
+        east_u += 360.0;
+    }
+    Ok([west_u, south, east_u, north])
+}
+
 /// Inverse Transverse Mercator from WGS84 UTM (`32601..=32660` / `32701..=32760`) to `(lat, lon)` deg.
 fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
     if !e_m.is_finite() || !n_m.is_finite() {
@@ -1911,7 +1957,7 @@ fn parse_uint_exact(s: &str, len: usize) -> Option<i64> {
 fn parse_iso8601_utc(raw: &str) -> Res<(String, String, i64, f64)> {
     let err = || inv(format!("invalid ISO-8601 timestamp '{raw}'"));
     let s = raw.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || !s.is_ascii() {
         return Err(err());
     }
     let sep = s.as_bytes()[10];
@@ -2403,5 +2449,83 @@ mod tests {
             .to_string();
         assert!(err.contains("does not match expected"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antimeridian_and_central_meridian_wgs84_bbox_and_resampling() {
+        // (a) Antimeridian-straddling EPSG:32601 2D frame (Aleutians): continuous unwrapped bbox
+        // with narrow ~1.2 deg span and high valid coverage after resampling (not inverted/blank).
+        let bbox =
+            compute_utm_wgs84_bbox(32_601, 260_000.0, 340_000.0, 5_840_000.0, 5_760_000.0).unwrap();
+        assert!(bbox[2] > bbox[0], "west={} east={}", bbox[0], bbox[2]);
+        assert!(
+            bbox[2] - bbox[0] < 5.0,
+            "expected narrow antimeridian span, got {}",
+            bbox[2] - bbox[0]
+        );
+        assert!(bbox[0] > 179.0 && bbox[2] > 180.0);
+        let (w, h) = (40usize, 40usize);
+        let n = w * h;
+        let los = vec![12.5f32; n];
+        let unw = vec![0.33f32; n];
+        let wph = vec![0.33f32; n];
+        let coh = vec![0.92f32; n];
+        let geo = resample_utm_to_geocoded(
+            32_601,
+            260_000.0,
+            5_840_000.0,
+            [2000.0, 2000.0],
+            h,
+            w,
+            bbox,
+            &los,
+            &unw,
+            &wph,
+            &coh,
+            1.0,
+        )
+        .unwrap();
+        let valid = geo
+            .los_displacement_mm
+            .iter()
+            .filter(|v| v.is_finite())
+            .count();
+        let cov = valid as f64 / n as f64;
+        assert!(
+            cov > 0.70,
+            "antimeridian resampling coverage too low: {cov:.3} ({valid}/{n})"
+        );
+
+        // (b) Central-meridian-straddling EPSG:32632 240 km frame includes (500_000, y_top) arch.
+        let cm_bbox =
+            compute_utm_wgs84_bbox(32_632, 380_000.0, 620_000.0, 5_000_000.0, 4_800_000.0).unwrap();
+        let arch_lat = utm_to_wgs84(32_632, 500_000.0, 5_000_000.0).unwrap().0;
+        let corner_lat = utm_to_wgs84(32_632, 380_000.0, 5_000_000.0).unwrap().0;
+        assert!(arch_lat > corner_lat + 0.005);
+        assert!((cm_bbox[3] - arch_lat).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_non_ascii_timestamp_and_asymmetric_invalid_wavelength() {
+        // Non-ASCII UTF-8 spanning byte index 18..20 must fail closed without panicking.
+        assert!(parse_iso8601_utc("2026-01-12T01:02:0\u{00e9}").is_err());
+
+        // Asymmetric invalid non-zero wavelength_m rejected even when counterpart is 0.0.
+        for bad in [-0.238, f64::NAN, f64::INFINITY, 2.5] {
+            let mut m = meta(16, 16, "2026-01-12T00:00:00Z");
+            let mut s = meta(16, 16, "2026-01-24T00:00:00Z");
+            m.wavelength_m = bad;
+            s.wavelength_m = 0.0;
+            assert_eq!(
+                validate_gslc_grid_pair(&m, &s).unwrap_err().code,
+                NisarGslcErrorCode::PassOrFreqMismatch
+            );
+            m.wavelength_m = 0.0;
+            s.wavelength_m = bad;
+            assert_eq!(
+                validate_gslc_grid_pair(&m, &s).unwrap_err().code,
+                NisarGslcErrorCode::PassOrFreqMismatch
+            );
+        }
     }
 }
