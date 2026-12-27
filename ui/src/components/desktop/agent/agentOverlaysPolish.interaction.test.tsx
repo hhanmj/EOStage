@@ -118,10 +118,11 @@ test("(a) scroll-to-bottom button docks at composer top-right gutter with messag
   // Message stream container preserves generous bottom and right padding
   assert.match(src, /max-w-\[760px\] mx-auto pl-6 pr-8 pt-6 pb-16/);
 
-  // Right-edge timeline ticks have crisp spacing, height cap, and hover affordance without crowding text or btn-jump-latest
+  // Right-edge timeline ticks cap rendered anchors (.slice(-16)) and stay overflow-visible so right-full hover/focus labels are never clipped
+  assert.match(src, /timelineAnchors[\s\S]*?\.slice\(-16\)/);
   assert.match(
     src,
-    /data-testid="eo-timeline-ticks"[\s\S]*?right-2 top-1\/2 -translate-y-1\/2 z-10 flex max-h-\[calc\(100%-5\.5rem\)\] overflow-hidden flex-col items-end gap-2 py-2\.5/
+    /data-testid="eo-timeline-ticks"[\s\S]*?right-2 top-1\/2 -translate-y-1\/2 z-10 flex max-h-\[calc\(100%-5\.5rem\)\] overflow-visible flex-col items-end gap-2 py-2\.5/
   );
   assert.match(src, /data-testid="eo-timeline-tick"[\s\S]*?hover:bg-sp-hover\/60/);
 });

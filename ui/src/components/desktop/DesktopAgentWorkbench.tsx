@@ -9617,13 +9617,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               </div>
 
               {/* EOStage 右侧边缘 TimelineTicks Scrollspy 导航刻度条 */}
-              {classifiedItems.length > 0 && (
-                <div
-                  data-testid="eo-timeline-ticks"
-                  aria-label={t("agent.workbench.timelineTicksAria")}
-                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 z-10 flex max-h-[calc(100%-5.5rem)] overflow-hidden flex-col items-end gap-2 py-2.5"
-                >
-                  {classifiedItems.map((item, idx) => {
+              {classifiedItems.length > 0 && (() => {
+                const timelineAnchors = classifiedItems
+                  .map((item, idx) => {
                     const isUserMsg = item.kind === "message" && item.role === "user";
                     const isMajorCard =
                       item.kind === "plan_card" ||
@@ -9643,7 +9639,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : item.kind === "conclusion"
                       ? t("agent.gee.timelineConclusion")
                       : t("agent.gee.timelineError");
-                    return (
+                    return { idx, isUserMsg, tickLabel };
+                  })
+                  .filter(
+                    (entry): entry is { idx: number; isUserMsg: boolean; tickLabel: string } =>
+                      entry !== null
+                  )
+                  .slice(-16);
+                if (timelineAnchors.length === 0) return null;
+                return (
+                  <div
+                    data-testid="eo-timeline-ticks"
+                    aria-label={t("agent.workbench.timelineTicksAria")}
+                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 z-10 flex max-h-[calc(100%-5.5rem)] overflow-visible flex-col items-end gap-2 py-2.5"
+                  >
+                    {timelineAnchors.map(({ idx, isUserMsg, tickLabel }) => (
                       <button
                         key={`tick-${idx}`}
                         type="button"
@@ -9670,10 +9680,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           )}
                         />
                       </button>
-                    );
-                  })}
-                </div>
-              )}
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* 底部输入框区（EOStage 同心圆 InputShell；ask_user_question 已按时间顺序内联渲染在对话流中） */}
