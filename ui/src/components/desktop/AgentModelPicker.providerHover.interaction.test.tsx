@@ -739,3 +739,246 @@ test("popover resets layout on close, uses unclamped desiredHeight on reopen/res
     Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
   }
 });
+
+test("narrow in-place mode hands focus to active channel on open and back to channel header on select without dropping to body", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  const user = setupUser();
+  const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as unknown as {
+    getBoundingClientRect: () => DOMRect;
+  };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+
+  Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  proto.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.tagName === "SECTION" && this.classList.contains("chat")) {
+      return {
+        top: 0,
+        bottom: 800,
+        left: 640,
+        right: 1024,
+        width: 384,
+        height: 800,
+        x: 640,
+        y: 0,
+        toJSON() {},
+      } as DOMRect;
+    }
+    if (this.dataset.testid === "agent-model-picker-trigger") {
+      return {
+        top: 600,
+        bottom: 626,
+        left: 940,
+        right: 1000,
+        width: 60,
+        height: 26,
+        x: 940,
+        y: 600,
+        toJSON() {},
+      } as DOMRect;
+    }
+    return {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 0,
+      x: 0,
+      y: 0,
+      toJSON() {},
+    } as DOMRect;
+  };
+
+  try {
+    const view = render(
+      <section className="chat">
+        <AgentModelPicker
+          channels={[officialChannel, customChannel, thirdChannel]}
+          sessionId="narrow-focus-handoff"
+          ready={true}
+          onChange={(sel) => selections.push(sel)}
+        />
+      </section>,
+    );
+
+    const trigger = view.getByTestId("agent-model-picker-trigger");
+    fireEvent.click(trigger);
+    await waitFor(() => view.getByTestId("model-picker-models-pane"));
+
+    // Models -> Channels (narrow in-place): focus must move into active channel row, never document.body
+    const headerBefore = view.getByTestId("model-picker-active-channel-header");
+    act(() => headerBefore.focus());
+    fireEvent.click(headerBefore);
+    const officialRow = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+    assert.equal(
+      view.getByTestId("agent-model-picker-popover").getAttribute("data-channels-mode"),
+      "in-place",
+    );
+    assert.equal(
+      document.activeElement,
+      officialRow,
+      "opening narrow in-place channels must focus the active channel row",
+    );
+
+    // ArrowDown immediately works without manual focus restoration
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    const customRow = view.getByTestId("model-picker-channel-custom-provider");
+    assert.equal(document.activeElement, customRow);
+
+    // Channels -> Models: selecting a channel returns focus to channelSwitcherRef (never document.body)
+    fireEvent.click(customRow);
+    const headerAfter = await waitFor(() => view.getByTestId("model-picker-active-channel-header"));
+    assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+    assert.equal(
+      document.activeElement,
+      headerAfter,
+      "selecting a channel in narrow in-place mode must restore focus to the channel header",
+    );
+
+    // ArrowDown immediately navigates the newly selected channel's models list and Enter picks it
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      assert.deepEqual(selections, [{ channel_id: "custom-provider", model_id: "custom-model" }]),
+    );
+    assert.equal(document.activeElement, trigger);
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});
+
+test("wide side-by-side mode focuses active channel on expand, hands focus to models side on select, and supports ArrowRight/ArrowLeft", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  const user = setupUser();
+  const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as unknown as {
+    getBoundingClientRect: () => DOMRect;
+  };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+
+  Object.defineProperty(window, "innerWidth", { value: 1920, configurable: true });
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  proto.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.tagName === "SECTION" && this.classList.contains("chat")) {
+      return {
+        top: 0,
+        bottom: 800,
+        left: 240,
+        right: 1920,
+        width: 1680,
+        height: 800,
+        x: 240,
+        y: 0,
+        toJSON() {},
+      } as DOMRect;
+    }
+    if (this.dataset.testid === "agent-model-picker-trigger") {
+      return {
+        top: 600,
+        bottom: 626,
+        left: 1328,
+        right: 1388,
+        width: 60,
+        height: 26,
+        x: 1328,
+        y: 600,
+        toJSON() {},
+      } as DOMRect;
+    }
+    return {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 0,
+      x: 0,
+      y: 0,
+      toJSON() {},
+    } as DOMRect;
+  };
+
+  try {
+    const view = render(
+      <section className="chat">
+        <AgentModelPicker
+          channels={[officialChannel, customChannel, thirdChannel]}
+          sessionId="wide-focus-handoff"
+          ready={true}
+          onChange={(sel) => selections.push(sel)}
+        />
+      </section>,
+    );
+
+    const trigger = view.getByTestId("agent-model-picker-trigger");
+    fireEvent.click(trigger);
+    await waitFor(() => view.getByTestId("model-picker-models-pane"));
+
+    // Expanding channels in wide side-by-side mode focuses the active channel row automatically
+    const headerBtn = view.getByTestId("model-picker-active-channel-header");
+    fireEvent.click(headerBtn);
+    const officialRow = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+    assert.equal(
+      view.getByTestId("agent-model-picker-popover").getAttribute("data-channels-mode"),
+      "side-by-side",
+    );
+    assert.equal(
+      document.activeElement,
+      officialRow,
+      "expanding channels in wide mode must focus the active channel row",
+    );
+
+    // ArrowRight jumps from channels-list to active model in models-list; ArrowLeft jumps back to active channel
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    assert.equal(
+      document.activeElement,
+      view.getByTestId(`model-picker-model-${longFreeModelId}`),
+      "ArrowRight from channels-list must focus the active/first model item",
+    );
+    fireEvent.keyDown(document, { key: "ArrowLeft" });
+    assert.equal(
+      document.activeElement,
+      officialRow,
+      "ArrowLeft from models-list must focus the active channel item",
+    );
+
+    // ArrowLeft/ArrowRight inside search input must stay in search input (not jump to channels-list)
+    const searchInput = view.getByTestId("model-picker-search-input");
+    act(() => searchInput.focus());
+    fireEvent.keyDown(document, { key: "ArrowLeft" });
+    assert.equal(document.activeElement, searchInput, "ArrowLeft inside search input must not jump panes");
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    assert.equal(document.activeElement, searchInput, "ArrowRight inside search input must not jump panes");
+
+    // Navigate channels with ArrowDown and select custom-provider -> focus hands off to channel header so ArrowDown enters models-list
+    act(() => officialRow.focus());
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    const customRow = view.getByTestId("model-picker-channel-custom-provider");
+    assert.equal(document.activeElement, customRow);
+    fireEvent.click(customRow);
+    assert.equal(
+      document.activeElement,
+      headerBtn,
+      "selecting a channel in wide mode must hand focus to the channel header",
+    );
+
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    assert.equal(document.activeElement, view.getByTestId("model-picker-model-custom-model"));
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      assert.deepEqual(selections, [{ channel_id: "custom-provider", model_id: "custom-model" }]),
+    );
+    assert.equal(document.activeElement, trigger);
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});

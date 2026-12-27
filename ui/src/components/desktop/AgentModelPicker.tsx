@@ -183,9 +183,8 @@ export function AgentModelPicker({
   openRef.current = open;
   const channelsPaneOpenRef = useRef(channelsPaneOpen);
   channelsPaneOpenRef.current = channelsPaneOpen;
-  const modelSearchRef = useRef(modelSearch);
-  modelSearchRef.current = modelSearch;
   const prevOpenRef = useRef(false);
+  const prevChannelsPaneOpenRef = useRef(false);
   const pendingFocusChannelSwitcherRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -274,43 +273,49 @@ export function AgentModelPicker({
     const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
 
+    const nominalWidth = MODELS_CARD_WIDTH;
+    const minPickerWidth = MIN_MODELS_CARD_WIDTH;
+    const singlePopoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
+    const singleNaturalLeft = rect.right - singlePopoverWidth;
+    // Prefer staying inside the chat pane. When the pane cannot hold even the
+    // minimum picker, position viewport-bound: shift left into the viewport
+    // instead of overflowing the right edge or squeezing the card below minimum.
+    const availableInChat = chatPaneRight - safeLeft;
+    const chatFitsMinimum = availableInChat >= minPickerWidth;
+    const singleMaxLeft = chatFitsMinimum
+      ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - singlePopoverWidth, vw - safeMargin - singlePopoverWidth))
+      : Math.max(safeMargin, vw - safeMargin - singlePopoverWidth);
+    const singleLowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
+    const singleClampedLeft = Math.round(
+      Math.min(singleMaxLeft, Math.max(singleLowerLeft, singleNaturalLeft))
+    );
+    const singleClampedShift = Math.max(0, Math.round(singleClampedLeft - singleNaturalLeft));
+    const singlePaneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - singleClampedLeft));
+
     const chatAvailableWidth = chatPane
       ? Math.max(0, Math.min(chatPaneRight - 8, vw - safeMargin) - safeLeft)
       : vw - safeMargin * 2;
+    const dualLowerLeft = chatPane ? safeLeft : safeMargin;
+    // Only expand the left Channel Card side-by-side when 232px (card + gap)
+    // fits strictly to the left of the Models Card without pushing it right.
     const dualSideBySide =
-      chatAvailableWidth >= DUAL_CARD_TOTAL_WIDTH && vw - safeMargin * 2 >= DUAL_CARD_TOTAL_WIDTH;
+      chatAvailableWidth >= DUAL_CARD_TOTAL_WIDTH &&
+      vw - safeMargin * 2 >= DUAL_CARD_TOTAL_WIDTH &&
+      singlePaneWidth === MODELS_CARD_WIDTH &&
+      singleClampedLeft - dualLowerLeft >= CHANNEL_CARD_WIDTH + DUAL_CARD_GAP;
 
     let clampedLeft: number;
     let clampedShift: number;
     let paneWidth: number;
 
     if (channelsPaneOpenRef.current && dualSideBySide) {
-      const popoverWidth = DUAL_CARD_TOTAL_WIDTH;
-      const naturalLeft = rect.right - popoverWidth;
-      const maxLeft = chatPane
-        ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
-        : Math.max(safeMargin, vw - safeMargin - popoverWidth);
-      const lowerLeft = chatPane ? safeLeft : safeMargin;
-      clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
-      clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
+      clampedLeft = singleClampedLeft - (CHANNEL_CARD_WIDTH + DUAL_CARD_GAP);
+      clampedShift = Math.max(0, Math.round(clampedLeft - (rect.right - DUAL_CARD_TOTAL_WIDTH)));
       paneWidth = MODELS_CARD_WIDTH;
     } else {
-      const nominalWidth = MODELS_CARD_WIDTH;
-      const minPickerWidth = MIN_MODELS_CARD_WIDTH;
-      const popoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
-      const naturalLeft = rect.right - popoverWidth;
-      // Prefer staying inside the chat pane. When the pane cannot hold even the
-      // minimum picker, position viewport-bound: shift left into the viewport
-      // instead of overflowing the right edge or squeezing the card below minimum.
-      const availableInChat = chatPaneRight - safeLeft;
-      const chatFitsMinimum = availableInChat >= minPickerWidth;
-      const maxLeft = chatFitsMinimum
-        ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
-        : Math.max(safeMargin, vw - safeMargin - popoverWidth);
-      const lowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
-      clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
-      clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
-      paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
+      clampedLeft = singleClampedLeft;
+      clampedShift = singleClampedShift;
+      paneWidth = singlePaneWidth;
     }
 
     const spaceAbove = rect.top - topInset - 8;
@@ -364,9 +369,8 @@ export function AgentModelPicker({
       measuredDesiredHeight > 0 ? measuredDesiredHeight : ESTIMATED_POPOVER_HEIGHT;
 
     setPopoverLayout((prev) => {
-      const isSearching = openRef.current && modelSearchRef.current.trim().length > 0;
       let side: "up" | "down";
-      if (prev.fixed && isSearching) {
+      if (prev.fixed && openRef.current) {
         const activeSpace = prev.side === "up" ? spaceAbove : spaceBelow;
         const oppositeSpace = prev.side === "up" ? spaceBelow : spaceAbove;
         if (activeSpace < desiredHeight && oppositeSpace > activeSpace) {
@@ -622,7 +626,10 @@ export function AgentModelPicker({
     setActiveChannelIdState(channelId);
     setModelSearch("");
     if (!canShowSideBySideRef.current) {
+      pendingFocusChannelSwitcherRef.current = true;
       setChannelsPaneOpen(false);
+    } else {
+      channelSwitcherRef.current?.focus();
     }
   }, []);
 
@@ -753,7 +760,9 @@ export function AgentModelPicker({
 
   useLayoutEffect(() => {
     const wasOpen = prevOpenRef.current;
+    const wasChannelsPaneOpen = prevChannelsPaneOpenRef.current;
     prevOpenRef.current = open;
+    prevChannelsPaneOpenRef.current = open && channelsPaneOpen;
     if (!open) {
       setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
@@ -766,7 +775,23 @@ export function AgentModelPicker({
     ) {
       triggerRef.current?.focus();
     }
-    if (pendingFocusChannelSwitcherRef.current && !channelsPaneOpen) {
+    if (!wasChannelsPaneOpen && channelsPaneOpen) {
+      pendingFocusChannelSwitcherRef.current = false;
+      const activeChannelEl =
+        menuRef.current?.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list'] [aria-current='true']"
+        ) ??
+        menuRef.current?.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list'] [aria-checked='true']"
+        ) ??
+        menuRef.current?.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+        ) ??
+        menuRef.current?.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list'] button[data-testid^='model-picker-channel-']"
+        );
+      activeChannelEl?.focus();
+    } else if (pendingFocusChannelSwitcherRef.current && !channelsPaneOpen) {
       pendingFocusChannelSwitcherRef.current = false;
       channelSwitcherRef.current?.focus();
     }
@@ -800,8 +825,52 @@ export function AgentModelPicker({
         triggerRef.current?.focus();
         return;
       }
-      const isNavKey = ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
       const isSearchFocused = document.activeElement === searchInputRef.current;
+      if (
+        (event.key === "ArrowRight" || event.key === "ArrowLeft") &&
+        !isSearchFocused &&
+        menuRef.current &&
+        menuRef.current.contains(document.activeElement)
+      ) {
+        const channelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list']"
+        );
+        const modelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-models-list']"
+        );
+        if (
+          event.key === "ArrowRight" &&
+          channelsListEl &&
+          modelsListEl &&
+          channelsListEl.contains(document.activeElement)
+        ) {
+          const target =
+            modelsListEl.querySelector<HTMLElement>("[aria-checked='true']") ??
+            modelsListEl.querySelector<HTMLElement>("[role^='menuitem']");
+          if (target) {
+            event.preventDefault();
+            target.focus();
+            return;
+          }
+        }
+        if (
+          event.key === "ArrowLeft" &&
+          channelsListEl &&
+          modelsListEl &&
+          modelsListEl.contains(document.activeElement)
+        ) {
+          const target =
+            channelsListEl.querySelector<HTMLElement>("[aria-current='true']") ??
+            channelsListEl.querySelector<HTMLElement>("[aria-checked='true']") ??
+            channelsListEl.querySelector<HTMLElement>("[role^='menuitem']");
+          if (target) {
+            event.preventDefault();
+            target.focus();
+            return;
+          }
+        }
+      }
+      const isNavKey = ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
       if (
         isNavKey &&
         !(isSearchFocused && (event.key === "Home" || event.key === "End")) &&
@@ -867,6 +936,7 @@ export function AgentModelPicker({
       setSyncingOfficial(false);
       setChannelsPaneOpen(false);
       setActiveChannelIdState(null);
+      prevChannelsPaneOpenRef.current = false;
       pendingFocusChannelSwitcherRef.current = false;
     }
   }, [clearSyncStatusTimer, open]);

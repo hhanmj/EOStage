@@ -93,7 +93,7 @@ test.afterEach(() => {
 
 test("click-only channel switcher keeps vertical anchor stable with zero jumping and ignores hover", async () => {
   mockPickerLayout(
-    { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
+    { top: 600, bottom: 626, left: 900, right: 960, width: 60, height: 26, x: 900, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
   );
   const view = render(
@@ -145,7 +145,7 @@ test("click-only channel switcher keeps vertical anchor stable with zero jumping
 
 test("one provider and two models render in a compact content-hugging single card without blank void", async () => {
   mockPickerLayout(
-    { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
+    { top: 600, bottom: 626, left: 900, right: 960, width: 60, height: 26, x: 900, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
   );
   const screenshotChannel: AgentChannelView = {
@@ -258,7 +258,7 @@ test("content-hugging panes still respect the available viewport height at both 
 
 test("channel header and switcher deduplicate official badge and keep custom auth badge tight beside truncated name", async () => {
   mockPickerLayout(
-    { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
+    { top: 600, bottom: 626, left: 900, right: 960, width: 60, height: 26, x: 900, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
   );
   const view = render(
@@ -1361,5 +1361,202 @@ test("switching from an explicit conversation to a no-entry one updates composer
     assert.equal(stored["sess-default"], undefined, "a healthy default restore must not persist");
   } finally {
     clearTestDesktopShellBridge();
+  }
+});
+
+test("580px split-chat pane falls back to in-place with zero Models Card shift; 1920px wide pane opens side-by-side with zero shift", async () => {
+  const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  try {
+    // 580px split-chat pane [240, 820] inside 1280px window, trigger right = 753:
+    // singleClampedLeft = 753 - 312 = 441; available to the left = 441 - 248 = 193 < 232 -> in-place fallback, 0px shift.
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    mockPickerLayout(
+      { top: 600, bottom: 626, left: 693, right: 753, width: 60, height: 26, x: 693, y: 600 },
+      { top: 0, bottom: 800, left: 240, right: 820, width: 580, height: 800, x: 240, y: 0 },
+    );
+    const splitView = render(
+      <section className="chat">
+        <AgentModelPicker channels={[channelA, channelB]} sessionId="split-580-zero-shift" ready={true} />
+      </section>,
+    );
+    fireEvent.click(splitView.getByTestId("agent-model-picker-trigger"));
+    const splitPopover = await waitFor(() => splitView.getByTestId("agent-model-picker-popover"));
+    const splitModelsLeftBefore = parseInt(splitPopover.style.left, 10);
+    assert.equal(splitModelsLeftBefore, 441);
+    assert.equal(splitPopover.getAttribute("data-channels-mode"), "closed");
+
+    fireEvent.click(splitView.getByTestId("model-picker-active-channel-header"));
+    await waitFor(() => splitView.getByTestId("model-picker-back-to-models-btn"));
+    assert.equal(splitPopover.getAttribute("data-channels-mode"), "in-place");
+    const splitModelsLeftAfter = parseInt(splitPopover.style.left, 10);
+    assert.equal(
+      splitModelsLeftAfter,
+      splitModelsLeftBefore,
+      "580px split pane must fall back to in-place with 0px horizontal shift",
+    );
+    cleanup();
+
+    // 1920px wide pane [240, 1920], trigger right = 1388:
+    // singleClampedLeft = 1388 - 312 = 1076; available to the left = 1076 - 248 = 828 >= 232 -> side-by-side, 0px Models Card shift.
+    Object.defineProperty(window, "innerWidth", { value: 1920, configurable: true });
+    mockPickerLayout(
+      { top: 600, bottom: 626, left: 1328, right: 1388, width: 60, height: 26, x: 1328, y: 600 },
+      { top: 0, bottom: 800, left: 240, right: 1920, width: 1680, height: 800, x: 240, y: 0 },
+    );
+    const wideView = render(
+      <section className="chat">
+        <AgentModelPicker channels={[channelA, channelB]} sessionId="wide-1920-zero-shift" ready={true} />
+      </section>,
+    );
+    fireEvent.click(wideView.getByTestId("agent-model-picker-trigger"));
+    const widePopover = await waitFor(() => wideView.getByTestId("agent-model-picker-popover"));
+    const wideModelsLeftBefore = parseInt(widePopover.style.left, 10);
+    assert.equal(wideModelsLeftBefore, 1076);
+
+    fireEvent.click(wideView.getByTestId("model-picker-active-channel-header"));
+    await waitFor(() => wideView.getByTestId("model-picker-channels-pane"));
+    assert.equal(widePopover.getAttribute("data-channels-mode"), "side-by-side");
+    const wideDualLeft = parseInt(widePopover.style.left, 10);
+    assert.equal(wideDualLeft, 1076 - 232);
+    // Models Card starts after left Channel Card (224px) + gap (8px) = 232px
+    const wideModelsLeftAfter = wideDualLeft + 224 + 8;
+    assert.equal(
+      wideModelsLeftAfter,
+      wideModelsLeftBefore,
+      "1920px wide pane must open left Channel Card with 0px horizontal Models Card shift",
+    );
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});
+
+test("centered composer keeps data-placement='down' without vertical side-flip when switching from 8-model channel to 2-model channel", async () => {
+  const prevInnerHeight = window.innerHeight;
+  const prevInnerWidth = window.innerWidth;
+  const proto = HTMLElement.prototype as unknown as {
+    getBoundingClientRect: () => DOMRect;
+  };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+  const originalScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+
+  const eightModelChannel: AgentChannelView = {
+    id: "big-channel",
+    protocol: "chat_completions",
+    base_url: "https://big.example.invalid/v1",
+    model: "big-1",
+    models: Array.from({ length: 8 }, (_, idx) => ({
+      id: `big-${idx + 1}`,
+      input_types: ["text"],
+      reasoning_levels: [],
+    })),
+    key_ready: true,
+    is_default: true,
+  };
+  const twoModelChannel: AgentChannelView = {
+    id: "small-channel",
+    protocol: "chat_completions",
+    base_url: "https://small.example.invalid/v1",
+    model: "small-1",
+    models: [
+      { id: "small-1", input_types: ["text"], reasoning_levels: [] },
+      { id: "small-2", input_types: ["text"], reasoning_levels: [] },
+    ],
+    key_ready: true,
+    is_default: false,
+  };
+
+  let currentListRows = 8;
+  const makeRect = (top: number, height: number, left = 1328, width = 60): DOMRect =>
+    ({
+      top,
+      bottom: top + height,
+      left,
+      right: left + width,
+      width,
+      height,
+      x: left,
+      y: top,
+      toJSON() {},
+    }) as DOMRect;
+
+  Object.defineProperty(window, "innerWidth", { value: 1920, configurable: true });
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+    get() {
+      const testid = (this as HTMLElement).dataset?.testid;
+      if (testid === "model-picker-models-list") {
+        return currentListRows * 34 + 12;
+      }
+      if (testid === "model-picker-channels-list") {
+        return 80;
+      }
+      return 0;
+    },
+    configurable: true,
+  });
+  proto.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.tagName === "SECTION" && this.classList.contains("chat")) {
+      return makeRect(0, 800, 240, 1680);
+    }
+    if (this.dataset.testid === "agent-model-picker-trigger") {
+      // vh=800, trigger.top=390 -> spaceAbove = 390 - 52 - 8 = 330; spaceBelow = 800 - 416 - 12 - 8 = 364
+      return makeRect(390, 26, 1328, 60);
+    }
+    const listHeight = Math.min(216, currentListRows * 34 + 12);
+    const chromeHeight = 147;
+    if (this.dataset.testid === "model-picker-card" || this.dataset.testid === "agent-model-picker-popover") {
+      return makeRect(0, chromeHeight + listHeight, 1076, 312);
+    }
+    if (this.dataset.testid === "model-picker-models-list") {
+      return makeRect(80, listHeight, 1076, 312);
+    }
+    if (this.dataset.testid === "model-picker-channels-pane") {
+      return makeRect(0, 120, 844, 224);
+    }
+    if (this.dataset.testid === "model-picker-channels-list") {
+      return makeRect(0, 80, 844, 224);
+    }
+    return makeRect(0, 0, 0, 0);
+  };
+
+  try {
+    const view = render(
+      <section className="chat">
+        <AgentModelPicker
+          channels={[eightModelChannel, twoModelChannel]}
+          sessionId="centered-no-vertical-flip"
+          ready={true}
+        />
+      </section>,
+    );
+
+    // 8-model channel desiredHeight = 147 + 216 = 363 > spaceAbove (330), spaceBelow (364) >= 363 -> opens "down"
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
+    assert.equal(popover.getAttribute("data-placement"), "down");
+
+    // Expand channel switcher and click the 2-model channel (desiredHeight = 147 + 80 = 227 <= spaceAbove 330)
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    await waitFor(() => view.getByTestId("model-picker-channel-small-channel"));
+    currentListRows = 2;
+    fireEvent.click(view.getByTestId("model-picker-channel-small-channel"));
+    await waitFor(() => view.getByTestId("model-picker-model-small-1"));
+    assert.equal(
+      view.getByTestId("agent-model-picker-popover").getAttribute("data-placement"),
+      "down",
+      "switching from an 8-model channel to a 2-model channel must preserve data-placement='down' without flipping up",
+    );
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    if (originalScrollHeightDesc) {
+      Object.defineProperty(HTMLElement.prototype, "scrollHeight", originalScrollHeightDesc);
+    } else {
+      delete (HTMLElement.prototype as unknown as { scrollHeight?: number }).scrollHeight;
+    }
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
   }
 });
