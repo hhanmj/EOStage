@@ -102,7 +102,7 @@ pub struct XyzTileTaskSpec {
     pub custom_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     pub(crate) allow_loopback_for_test: bool,
 }
 
@@ -129,6 +129,7 @@ pub struct ResolvedXyzTileSpec {
 
 impl XyzTileTaskSpec {
     pub fn validate_and_resolve(&self) -> Result<ResolvedXyzTileSpec, String> {
+        let allow_loopback = cfg!(test) && self.allow_loopback_for_test;
         let bbox = validate_wgs84_bbox(self.bbox)?;
 
         // Resolve source key (including optional explicit wayback_release).
@@ -156,6 +157,15 @@ impl XyzTileTaskSpec {
             raw_source.to_owned()
         };
 
+        // Strict source key allowlist: reject bare 'esri_wayback' without
+        // wayback_release and reject unknown source keys instead of silently
+        // falling back to a default imagery source.
+        if !is_known_source_key(&effective_source_key) {
+            return Err(format!(
+                "XYZ_UNKNOWN_SOURCE_KEY: unsupported source_key '{effective_source_key}' (use a supported built-in key, 'wayback_<release_id>', or 'custom' with custom_url_template)"
+            ));
+        }
+
         // Validate custom URL template when custom source or explicitly provided.
         let is_custom = matches!(
             effective_source_key.to_ascii_lowercase().as_str(),
@@ -167,7 +177,7 @@ impl XyzTileTaskSpec {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(tpl) => validate_custom_url_template(tpl, self.allow_loopback_for_test)?,
+            Some(tpl) => validate_custom_url_template(tpl, allow_loopback)?,
             None if is_custom => {
                 return Err(
                     "XYZ_MISSING_CUSTOM_TEMPLATE: custom_url_template is required for custom XYZ sources"
@@ -252,9 +262,33 @@ impl XyzTileTaskSpec {
             .unwrap_or(XYZ_TILE_DEFAULT_CONCURRENCY)
             .clamp(1, XYZ_TILE_MAX_CONCURRENCY);
 
-        // Extract and optionally transform AOI polygon rings.
-        let is_gcj02 = is_gcj02_tile_source(&effective_source_key, &custom_url_template);
+        // Substitute placeholders before checking GCJ-02 host patterns so
+        // templates with `{s}` subdomain placeholders parse cleanly.
+        let gcj02_probe_url = if custom_url_template.is_empty() {
+            String::new()
+        } else {
+            substitute_sample_template(&custom_url_template)
+        };
+        let is_gcj02 = is_gcj02_tile_source(&effective_source_key, &gcj02_probe_url);
+
+        // Extract, validate finite coordinates, and optionally transform AOI
+        // polygon rings and bbox into GCJ-02 so cursor bbox and rings share
+        // the exact same CRS.
         let raw_rings = if let Some(rings) = &self.aoi_polygon_rings {
+            for ring in rings {
+                for &[lon, lat] in ring {
+                    if !lon.is_finite()
+                        || !lat.is_finite()
+                        || !(-180.0..=180.0).contains(&lon)
+                        || !(-90.0..=90.0).contains(&lat)
+                    {
+                        return Err(
+                            "XYZ_INVALID_POLYGON_COORD: polygon vertices must be finite WGS84 coordinates"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
             let filtered: Vec<Vec<[f64; 2]>> =
                 rings.iter().filter(|r| r.len() >= 3).cloned().collect();
             if filtered.is_empty() {
@@ -264,6 +298,20 @@ impl XyzTileTaskSpec {
             }
         } else if let Some(gj) = &self.aoi_geojson {
             let extracted = extract_geojson_polygon_rings(gj);
+            for ring in &extracted {
+                for &[lon, lat] in ring {
+                    if !lon.is_finite()
+                        || !lat.is_finite()
+                        || !(-180.0..=180.0).contains(&lon)
+                        || !(-90.0..=90.0).contains(&lat)
+                    {
+                        return Err(
+                            "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
             if extracted.is_empty() {
                 None
             } else {
@@ -271,6 +319,11 @@ impl XyzTileTaskSpec {
             }
         } else {
             None
+        };
+        let resolved_bbox = if is_gcj02 {
+            bbox_wgs84_to_gcj02(bbox)
+        } else {
+            bbox
         };
         let polygon_rings = raw_rings.map(|rings| {
             if is_gcj02 {
@@ -283,7 +336,7 @@ impl XyzTileTaskSpec {
         let resume_fingerprint = compute_resume_fingerprint(
             &effective_source_key,
             &custom_url_template,
-            bbox,
+            resolved_bbox,
             polygon_rings.as_deref(),
             &zoom_levels,
             self.export_format,
@@ -337,7 +390,7 @@ impl XyzTileTaskSpec {
             raw_spec: self.clone(),
             effective_source_key,
             custom_url_template,
-            bbox,
+            bbox: resolved_bbox,
             polygon_rings,
             zoom_levels,
             export_format: self.export_format,
@@ -350,7 +403,7 @@ impl XyzTileTaskSpec {
             display_name,
             resume_fingerprint,
             is_gcj02,
-            allow_loopback_for_test: self.allow_loopback_for_test,
+            allow_loopback_for_test: allow_loopback,
         })
     }
 }
@@ -378,18 +431,7 @@ pub fn validate_custom_url_template(raw: &str, allow_loopback: bool) -> Result<S
     }
 
     // Substitute dummy values to parse with `reqwest::Url`.
-    let sample = trimmed
-        .replace("{s}", "a")
-        .replace("{S}", "a")
-        .replace("{z}", "1")
-        .replace("{Z}", "1")
-        .replace("{x}", "1")
-        .replace("{X}", "1")
-        .replace("{-y}", "1")
-        .replace("{-Y}", "1")
-        .replace("{y}", "1")
-        .replace("{Y}", "1")
-        .replace("{q}", "0");
+    let sample = substitute_sample_template(trimmed);
 
     let parsed = reqwest::Url::parse(&sample)
         .map_err(|err| format!("XYZ_INVALID_CUSTOM_TEMPLATE: invalid URL template: {err}"))?;
@@ -482,10 +524,30 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_ip(IpAddr::V4(mapped), allow_loopback);
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_unique_local || is_link_local
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2] == 1 || (segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0));
+            // 6to4 (2002::/16) can embed arbitrary private/loopback IPv4 addresses
+            let is_6to4 = seg0 == 0x2002;
+            // Deprecated IPv4-compatible IPv6 (::/96)
+            let is_ipv4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+                || is_nat64
+                || is_6to4
+                || is_ipv4_compat
         }
     }
 }
@@ -506,7 +568,308 @@ pub fn sanitize_output_stem(raw: &str) -> String {
             break;
         }
     }
-    out.trim_matches(|c| c == '_' || c == '.').to_owned()
+    let trimmed = out.trim_matches(|c| c == '_' || c == '.');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base_before_dot = trimmed.split('.').next().unwrap_or(trimmed);
+    if is_windows_reserved_device_name(base_before_dot) {
+        return format!("xyz_{trimmed}");
+    }
+    trimmed.to_owned()
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn substitute_sample_template(trimmed: &str) -> String {
+    trimmed
+        .replace("{s}", "a")
+        .replace("{S}", "a")
+        .replace("{z}", "1")
+        .replace("{Z}", "1")
+        .replace("{x}", "1")
+        .replace("{X}", "1")
+        .replace("{-y}", "1")
+        .replace("{-Y}", "1")
+        .replace("{y}", "1")
+        .replace("{Y}", "1")
+        .replace("{q}", "0")
+        .replace("{Q}", "0")
+        .replace("{tk}", "sample")
+        .replace("{token}", "sample")
+}
+
+pub fn bbox_wgs84_to_gcj02(bbox: [f64; 4]) -> [f64; 4] {
+    let [west, south, east, north] = bbox;
+    let mid_lon = (west + east) * 0.5;
+    let mid_lat = (south + north) * 0.5;
+    let samples = [
+        (west, south),
+        (east, south),
+        (east, north),
+        (west, north),
+        (mid_lon, south),
+        (mid_lon, north),
+        (west, mid_lat),
+        (east, mid_lat),
+    ];
+    let mut out_w = f64::INFINITY;
+    let mut out_s = f64::INFINITY;
+    let mut out_e = f64::NEG_INFINITY;
+    let mut out_n = f64::NEG_INFINITY;
+    for (lon, lat) in samples {
+        let (glon, glat) = insar_gis::transform_coord_pair(
+            lon,
+            lat,
+            insar_gis::LbsCoordSys::Wgs84,
+            insar_gis::LbsCoordSys::Gcj02,
+        );
+        if glon.is_finite() && glat.is_finite() {
+            out_w = out_w.min(glon);
+            out_e = out_e.max(glon);
+            out_s = out_s.min(glat);
+            out_n = out_n.max(glat);
+        }
+    }
+    if out_w.is_finite() && out_s.is_finite() && out_e.is_finite() && out_n.is_finite() {
+        [
+            out_w.clamp(-180.0, 180.0),
+            out_s.clamp(-85.051_128_779_806_6, 85.051_128_779_806_6),
+            out_e.clamp(-180.0, 180.0),
+            out_n.clamp(-85.051_128_779_806_6, 85.051_128_779_806_6),
+        ]
+    } else {
+        bbox
+    }
+}
+
+pub fn is_known_source_key(source_key: &str) -> bool {
+    if wayback::parse_wayback_version_id(source_key).is_some() {
+        return true;
+    }
+    matches!(
+        source_key.trim().to_ascii_lowercase().as_str(),
+        "custom"
+            | "custom_xyz"
+            | "custom_tms"
+            | "arcgis_satellite"
+            | "arcgissatellite"
+            | "esri_satellite"
+            | "esri"
+            | "arcgis_topo"
+            | "arcgistopo"
+            | "esri_topo"
+            | "arcgis_street"
+            | "arcgisstreet"
+            | "esri_street"
+            | "eox_sentinel2_2024"
+            | "eoxsentinel22024"
+            | "eox_sentinel2"
+            | "eoxsentinel2"
+            | "s2cloudless"
+            | "nasa_blue_marble"
+            | "nasabluemarble"
+            | "blue_marble"
+            | "opentopomap"
+            | "opentopo"
+            | "carto_light"
+            | "cartolight"
+            | "carto_dark"
+            | "cartodark"
+            | "google_satellite"
+            | "googlesatellite"
+            | "google_sat"
+            | "google"
+            | "google_hybrid"
+            | "googlehybrid"
+            | "google_map"
+            | "googlemap"
+            | "google_roadmap"
+            | "gaode_satellite"
+            | "gaodesatellite"
+            | "gaode_sat"
+            | "gaode"
+            | "autonavi_satellite"
+            | "amap_satellite"
+            | "amap"
+            | "gaode_map"
+            | "gaodemap"
+            | "gaode_vector"
+            | "gaode_vec"
+            | "autonavi_vector"
+            | "amap_vector"
+            | "tianditu_satellite"
+            | "tianditusatellite"
+            | "tianditu_img"
+            | "tianditu_vector"
+            | "tiandituvector"
+            | "tianditu_vec"
+            | "tianditu_terrain"
+            | "tiandituterrain"
+            | "tianditu_ter"
+            | "tianditu_satellite_label"
+            | "tianditu_satellite_labels"
+            | "tianditusatellitelabel"
+            | "tianditu_image_label"
+            | "tianditu_cia"
+            | "tianditu_vector_label"
+            | "tianditu_vector_labels"
+            | "tiandituvectorlabel"
+            | "tianditu_cva"
+            | "tianditu_terrain_label"
+            | "tianditu_terrain_labels"
+            | "tiandituterrainlabel"
+            | "tianditu_cta"
+            | "osm"
+            | "openstreetmap"
+    )
+}
+
+pub fn is_tianditu_source_spec(source_key: &str, custom_url_template: &str) -> bool {
+    let lower = source_key.trim().to_ascii_lowercase();
+    if lower.starts_with("tianditu") {
+        return true;
+    }
+    if !custom_url_template.is_empty() {
+        let sample = substitute_sample_template(custom_url_template);
+        return crate::geodata_tools::is_tianditu_host(&sample);
+    }
+    false
+}
+
+pub fn xyz_to_quadkey(z: u32, x: u32, y: u32) -> String {
+    let z = z.min(26);
+    if z == 0 {
+        return "0".to_owned();
+    }
+    let mut out = String::with_capacity(z as usize);
+    for i in (1..=z).rev() {
+        let mut digit = 0u8;
+        let mask = 1u32 << (i - 1);
+        if (x & mask) != 0 {
+            digit += 1;
+        }
+        if (y & mask) != 0 {
+            digit += 2;
+        }
+        out.push((b'0' + digit) as char);
+    }
+    out
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Self-contained URL builder for the async XYZ / Wayback engine supporting
+/// `{z}/{Z}`, `{x}/{X}`, `{y}/{Y}`, `{-y}/{-Y}` (and TMS Y for `custom_tms`),
+/// `{q}/{Q}` QuadKey, `{s}/{S}`, and percent-encoded `{tk}/{token}`, while
+/// delegating already-allowlisted built-in source keys cleanly.
+pub fn build_async_xyz_tile_url(
+    source_key: &str,
+    custom_url_template: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    tianditu_token: &str,
+) -> String {
+    if let Some(version_id) = wayback::parse_wayback_version_id(source_key) {
+        return wayback::wayback_tile_url(version_id, z, x, y);
+    }
+    let normalized_key = source_key.trim().to_ascii_lowercase();
+    if matches!(
+        normalized_key.as_str(),
+        "custom" | "custom_xyz" | "custom_tms"
+    ) && !custom_url_template.is_empty()
+    {
+        let tms_y = (1u64 << z.min(26))
+            .saturating_sub(1)
+            .saturating_sub(u64::from(y));
+        let y_for_placeholder = if normalized_key == "custom_tms" {
+            tms_y.to_string()
+        } else {
+            y.to_string()
+        };
+        let sub = if custom_url_template.contains("t{s}.") || custom_url_template.contains("t{S}.")
+        {
+            ((x + y) % 8).to_string()
+        } else if custom_url_template.contains("mt{s}") || custom_url_template.contains("mt{S}") {
+            ((x + y) % 4).to_string()
+        } else if custom_url_template.contains("webst0{s}")
+            || custom_url_template.contains("webrd0{s}")
+            || custom_url_template.contains("webst0{S}")
+            || custom_url_template.contains("webrd0{S}")
+        {
+            (((x + y) % 4) + 1).to_string()
+        } else {
+            match (x + y) % 3 {
+                0 => "a".to_owned(),
+                1 => "b".to_owned(),
+                _ => "c".to_owned(),
+            }
+        };
+        let quadkey = xyz_to_quadkey(z, x, y);
+        let encoded_tk = percent_encode_query_value(tianditu_token);
+        return custom_url_template
+            .replace("{z}", &z.to_string())
+            .replace("{Z}", &z.to_string())
+            .replace("{x}", &x.to_string())
+            .replace("{X}", &x.to_string())
+            .replace("{-y}", &tms_y.to_string())
+            .replace("{-Y}", &tms_y.to_string())
+            .replace("{y}", &y_for_placeholder)
+            .replace("{Y}", &y_for_placeholder)
+            .replace("{q}", &quadkey)
+            .replace("{Q}", &quadkey)
+            .replace("{s}", &sub)
+            .replace("{S}", &sub)
+            .replace("{tk}", &encoded_tk)
+            .replace("{token}", &encoded_tk);
+    }
+    crate::geodata_tools::build_xyz_tile_url(
+        source_key,
+        custom_url_template,
+        z,
+        x,
+        y,
+        tianditu_token,
+    )
 }
 
 pub fn compute_resume_fingerprint(

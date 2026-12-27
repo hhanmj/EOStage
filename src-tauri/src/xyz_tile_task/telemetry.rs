@@ -45,6 +45,7 @@ pub type ProgressSink = Arc<dyn Fn(&TileDownloadProgress) + Send + Sync>;
 
 struct EmitterState {
     last_emit_at: Option<Instant>,
+    first_active_at: Option<Instant>,
     last_bytes: u64,
     last_speed_bps: f64,
     phase: TileDownloadPhase,
@@ -59,7 +60,6 @@ pub struct TileProgressTracker {
     skipped_tiles: AtomicU64,
     bytes_downloaded: AtomicU64,
     estimated_total_bytes: AtomicU64,
-    started_at: Instant,
     state: Mutex<EmitterState>,
     service: Option<Arc<ApplicationService>>,
     sink: Option<ProgressSink>,
@@ -83,9 +83,9 @@ impl TileProgressTracker {
             skipped_tiles: AtomicU64::new(0),
             bytes_downloaded: AtomicU64::new(0),
             estimated_total_bytes: AtomicU64::new(estimated_total_bytes.max(1)),
-            started_at: Instant::now(),
             state: Mutex::new(EmitterState {
                 last_emit_at: None,
+                first_active_at: None,
                 last_bytes: 0,
                 last_speed_bps: 0.0,
                 phase: TileDownloadPhase::Planning,
@@ -104,6 +104,15 @@ impl TileProgressTracker {
     pub fn record_completed(&self, bytes: u64) {
         self.completed_tiles.fetch_add(1, Ordering::AcqRel);
         self.bytes_downloaded.fetch_add(bytes, Ordering::AcqRel);
+        {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.first_active_at.is_none() {
+                st.first_active_at = Some(Instant::now());
+            }
+        }
         self.maybe_emit(false, None, None);
     }
 
@@ -126,13 +135,19 @@ impl TileProgressTracker {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        self.build_progress(state.phase, state.last_speed_bps, None)
+        self.build_progress(
+            state.phase,
+            state.last_speed_bps,
+            state.first_active_at,
+            None,
+        )
     }
 
     fn build_progress(
         &self,
         phase: TileDownloadPhase,
         speed_bps: f64,
+        first_active_at: Option<Instant>,
         message: Option<String>,
     ) -> TileDownloadProgress {
         let completed_tiles = self.completed_tiles.load(Ordering::Acquire);
@@ -146,7 +161,7 @@ impl TileProgressTracker {
             .saturating_add(skipped_tiles);
         let remaining = total_tiles.saturating_sub(processed);
         let eta_seconds = if phase == TileDownloadPhase::Downloading && remaining > 0 {
-            let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+            let elapsed_secs = first_active_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             if completed_tiles > 0 && elapsed_secs > 0.25 {
                 let tiles_per_sec = (completed_tiles as f64) / elapsed_secs;
                 if tiles_per_sec > 0.0 {
@@ -227,18 +242,18 @@ impl TileProgressTracker {
             st.last_emit_at = Some(now);
             st.last_bytes = bytes_now;
             st.last_speed_bps = speed_bps;
-            self.build_progress(st.phase, speed_bps, message)
+            self.build_progress(st.phase, speed_bps, st.first_active_at, message)
         };
 
         if let Some(ref service) = self.service {
             // Project tile progress onto byte progress so Download Center's
             // existing progress bar reflects smooth completion cleanly without
-            // requiring any SQLite schema migration.
+            // requiring any SQLite schema migration. Exclude `failed_tiles` so
+            // failing transfers never falsely report 100% progress.
             let est_total = self.estimated_total_bytes.load(Ordering::Acquire);
             let done_tiles = progress
                 .completed_tiles
-                .saturating_add(progress.skipped_tiles)
-                .saturating_add(progress.failed_tiles);
+                .saturating_add(progress.skipped_tiles);
             let reported_total = est_total.max(progress.bytes_downloaded.saturating_add(1));
             let reported_bytes = if progress.total_tiles > 0 {
                 let ratio =

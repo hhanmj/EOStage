@@ -1,23 +1,124 @@
 //! Disk-backed MBTiles 1.3 writer (batched transactions every 256 tiles, lifting
 //! the 128 MiB in-memory cap) and resumable streaming `raw_folder` tile writer,
-//! unified behind `XyzTileWriterSession`.
+//! unified behind `XyzTileWriterSession` with exclusive target lock guards.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::geodata_tools::{
     atomic_replace_verified_file, check_no_symlink_ancestors_io, file_dev_ino,
     preflight_safe_output_file,
 };
 use crate::pmtiles_writer::PmTilesWriteMetadata;
-use crate::xyz_tile_task::pmtiles_v2::PmTilesStreamingSessionV2;
+use crate::xyz_tile_task::pmtiles_v2::{open_writable_sidecar_nofollow, PmTilesStreamingSessionV2};
+use crate::xyz_tile_task::registry::XyzTileControl;
 use crate::xyz_tile_task::spec::{is_safe_existing_file, XyzExportFormat};
 
 const MBTILES_BATCH_SIZE: usize = 256;
+const RAW_FOLDER_META_FILENAME: &str = ".eostage_raw_tile_meta.json";
+
+/// In-process + OS advisory file lock guard held for the full lifetime of an
+/// `XyzTileWriterSession` so concurrent tasks or processes never clobber the
+/// same `output_path` or its staging sidecars.
+pub struct XyzTargetLockGuard {
+    canonical_key: PathBuf,
+    lock_path: PathBuf,
+    lock_file: Option<File>,
+}
+
+impl XyzTargetLockGuard {
+    fn in_process_locks() -> &'static Mutex<HashSet<PathBuf>> {
+        static LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn lock_path_for(dest_path: &Path) -> PathBuf {
+        let base = dest_path.as_os_str().to_string_lossy();
+        PathBuf::from(format!("{base}.lock"))
+    }
+
+    pub fn acquire(dest_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("XYZ_TARGET_LOCK_MKDIR_FAILED: {e}"))?;
+        }
+        let canonical_key = normalize_lock_key(dest_path);
+        {
+            let mut active = match Self::in_process_locks().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !active.insert(canonical_key.clone()) {
+                return Err(format!(
+                    "XYZ_TARGET_LOCKED: output target '{}' is already locked by an active XYZ download task",
+                    dest_path.display()
+                ));
+            }
+        }
+
+        let lock_path = Self::lock_path_for(dest_path);
+        let lock_res = (|| -> Result<File, String> {
+            let f = open_writable_sidecar_nofollow(&lock_path, false, false, true)?;
+            f.try_lock().map_err(|err| {
+                if matches!(err, fs::TryLockError::WouldBlock) {
+                    format!(
+                        "XYZ_TARGET_LOCKED: output target '{}' is locked by another process",
+                        dest_path.display()
+                    )
+                } else {
+                    format!("XYZ_TARGET_LOCK_FAILED: {err}")
+                }
+            })?;
+            Ok(f)
+        })();
+
+        match lock_res {
+            Ok(lock_file) => Ok(Self {
+                canonical_key,
+                lock_path,
+                lock_file: Some(lock_file),
+            }),
+            Err(err) => {
+                let mut active = match Self::in_process_locks().lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                active.remove(&canonical_key);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for XyzTargetLockGuard {
+    fn drop(&mut self) {
+        // Release the OS file handle first (required on Windows before unlink).
+        drop(self.lock_file.take());
+        let _ = fs::remove_file(&self.lock_path);
+        let mut active = match Self::in_process_locks().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        active.remove(&self.canonical_key);
+    }
+}
+
+fn normalize_lock_key(dest_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(dest_path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (dest_path.parent(), dest_path.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    dest_path.to_path_buf()
+}
 
 #[derive(Clone, Debug)]
 pub struct WriterFinalizeSummary {
@@ -64,6 +165,7 @@ impl MbTilesDiskSession {
         }
 
         let part_path = Self::part_path_for(dest_path);
+        preflight_mbtiles_sidecars(&part_path)?;
         if !resume {
             remove_mbtiles_part(&part_path);
         }
@@ -81,6 +183,7 @@ impl MbTilesDiskSession {
         if !resume || stored_fp.as_deref() != Some(resume_fingerprint) {
             drop(conn);
             remove_mbtiles_part(&part_path);
+            preflight_mbtiles_sidecars(&part_path)?;
             conn = open_mbtiles_sqlite(&part_path)?;
             conn.execute(
                 "INSERT OR REPLACE INTO metadata (name, value) VALUES ('eostage_resume_fingerprint', ?1)",
@@ -220,7 +323,12 @@ impl MbTilesDiskSession {
         bounds_wgs84: [f64; 4],
         center_zoom: u32,
         fallback_ext: &str,
+        control: Option<&XyzTileControl>,
     ) -> Result<WriterFinalizeSummary, String> {
+        if control.is_some_and(XyzTileControl::is_cancelled) {
+            self.abort_and_cleanup();
+            return Err("MBTILES_CANCELLED".to_owned());
+        }
         self.flush_batch()?;
         let tile_count: u64 = {
             let conn = self
@@ -272,6 +380,11 @@ impl MbTilesDiskSession {
                 )
                 .map_err(|e| format!("MBTILES_FINAL_META_FAILED: {e}"))?;
             }
+            if control.is_some_and(XyzTileControl::is_cancelled) {
+                drop(self.conn.take());
+                self.abort_and_cleanup();
+                return Err("MBTILES_CANCELLED".to_owned());
+            }
             // Remove internal resume key and convert WAL -> DELETE so the final
             // `.mbtiles` is a clean standalone single-file SQLite database.
             let _ = conn.execute(
@@ -284,6 +397,11 @@ impl MbTilesDiskSession {
         };
 
         drop(self.conn.take());
+
+        if control.is_some_and(XyzTileControl::is_cancelled) {
+            self.abort_and_cleanup();
+            return Err("MBTILES_CANCELLED".to_owned());
+        }
 
         let expected_dev_ino = fs::File::open(&self.part_path)
             .ok()
@@ -307,7 +425,16 @@ impl MbTilesDiskSession {
     }
 }
 
+fn preflight_mbtiles_sidecars(part_path: &Path) -> Result<(), String> {
+    preflight_safe_output_file(part_path, "MBTILES_PART")?;
+    let s = part_path.as_os_str().to_string_lossy();
+    preflight_safe_output_file(&PathBuf::from(format!("{s}-wal")), "MBTILES_PART_WAL")?;
+    preflight_safe_output_file(&PathBuf::from(format!("{s}-shm")), "MBTILES_PART_SHM")?;
+    Ok(())
+}
+
 fn open_mbtiles_sqlite(path: &Path) -> Result<Connection, String> {
+    preflight_mbtiles_sidecars(path)?;
     let conn = Connection::open(path).map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -339,15 +466,23 @@ fn remove_mbtiles_part(part_path: &Path) {
 
 #[inline]
 pub fn xyz_y_to_tms(z: u32, y: u32) -> i64 {
-    let max_y = (1u64 << z).saturating_sub(1);
+    let max_y = (1u64 << z.min(26)).saturating_sub(1);
     max_y.saturating_sub(u64::from(y)) as i64
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RawFolderMeta {
+    resume_fingerprint: String,
+    owned_by_eostage: bool,
+}
+
 /// Streaming `{z}/{x}/{y}.{ext}` raw folder tile writer with resumable
-/// skip-existing and symlink-safe atomic writes.
+/// fingerprint validation, accurate resume byte/tile accounting, and
+/// symlink-safe atomic writes.
 pub struct RawFolderTileSession {
     root_dir: PathBuf,
     resume: bool,
+    owned_by_eostage: bool,
     tiles_written: u64,
     bytes_written: u64,
 }
@@ -355,9 +490,14 @@ pub struct RawFolderTileSession {
 impl RawFolderTileSession {
     const PROBE_EXTS: [&'static str; 5] = ["png", "jpg", "jpeg", "webp", "pbf"];
 
-    pub fn open_or_resume(root_dir: &Path, resume: bool) -> Result<Self, String> {
+    pub fn open_or_resume(
+        root_dir: &Path,
+        resume_fingerprint: &str,
+        resume: bool,
+    ) -> Result<Self, String> {
         check_no_symlink_ancestors_io(&root_dir.join("probe.tmp"), "RAW_FOLDER_ROOT")?;
-        if root_dir.exists() {
+        let existed_before = root_dir.exists();
+        if existed_before {
             let meta = fs::symlink_metadata(root_dir)
                 .map_err(|e| format!("RAW_FOLDER_META_FAILED: {e}"))?;
             if meta.file_type().is_symlink() {
@@ -369,16 +509,75 @@ impl RawFolderTileSession {
         } else {
             fs::create_dir_all(root_dir).map_err(|e| format!("RAW_FOLDER_MKDIR_FAILED: {e}"))?;
         }
+
+        let meta_path = root_dir.join(RAW_FOLDER_META_FILENAME);
+        preflight_safe_output_file(&meta_path, "RAW_FOLDER_META")?;
+
+        let existing_meta: Option<RawFolderMeta> = if meta_path.is_file() {
+            fs::read(&meta_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RawFolderMeta>(&bytes).ok())
+        } else {
+            None
+        };
+
+        let (effective_resume, owned_by_eostage) = match existing_meta {
+            Some(meta) if resume && meta.resume_fingerprint == resume_fingerprint => {
+                (true, meta.owned_by_eostage)
+            }
+            Some(meta) if meta.owned_by_eostage => {
+                // Fingerprint mismatch or fresh non-resume run on an owned
+                // staging folder: reset staged zoom subdirs cleanly.
+                cleanup_owned_raw_folder_contents(root_dir);
+                (false, true)
+            }
+            Some(_) => (false, false),
+            None => {
+                let is_empty_dir = fs::read_dir(root_dir)
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .is_none();
+                if is_empty_dir {
+                    (false, true)
+                } else {
+                    // Existing non-empty directory without EOStage metadata:
+                    // never destructively delete foreign files on cancel.
+                    (resume, false)
+                }
+            }
+        };
+
+        if owned_by_eostage {
+            let new_meta = RawFolderMeta {
+                resume_fingerprint: resume_fingerprint.to_owned(),
+                owned_by_eostage: true,
+            };
+            let serialized = serde_json::to_vec(&new_meta)
+                .map_err(|e| format!("RAW_FOLDER_META_SERIALIZE_FAILED: {e}"))?;
+            let mut f = open_writable_sidecar_nofollow(&meta_path, false, true, false)?;
+            f.write_all(&serialized)
+                .map_err(|e| format!("RAW_FOLDER_META_WRITE_FAILED: {e}"))?;
+            f.flush()
+                .map_err(|e| format!("RAW_FOLDER_META_FLUSH_FAILED: {e}"))?;
+        }
+
+        let (initial_tiles, initial_bytes) = if effective_resume && owned_by_eostage {
+            count_owned_raw_folder_tiles(root_dir)
+        } else {
+            (0, 0)
+        };
+
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
-            resume,
-            tiles_written: 0,
-            bytes_written: 0,
+            resume: effective_resume,
+            owned_by_eostage,
+            tiles_written: initial_tiles,
+            bytes_written: initial_bytes,
         })
     }
 
     pub fn contains_tile(&self, z: u32, x: u32, y: u32) -> Result<bool, String> {
-        if !self.resume {
+        if !self.resume && !self.owned_by_eostage {
             return Ok(false);
         }
         let dir = self.root_dir.join(z.to_string()).join(x.to_string());
@@ -424,26 +623,46 @@ impl RawFolderTileSession {
         fs::create_dir_all(&dir).map_err(|e| format!("RAW_FOLDER_SUBDIR_FAILED: {e}"))?;
         let dest = dir.join(format!("{y}.{clean_ext}"));
         let tmp = dir.join(format!(".{y}.{clean_ext}.tmp"));
+        preflight_safe_output_file(&dest, "RAW_FOLDER_DEST")?;
         let _ = fs::remove_file(&tmp);
         {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| format!("RAW_FOLDER_TMP_CREATE_FAILED: {e}"))?;
+            let mut f = open_writable_sidecar_nofollow(&tmp, true, false, false)?;
             f.write_all(payload)
                 .map_err(|e| format!("RAW_FOLDER_TMP_WRITE_FAILED: {e}"))?;
             f.flush()
                 .map_err(|e| format!("RAW_FOLDER_TMP_FLUSH_FAILED: {e}"))?;
         }
+        let prev_len = fs::symlink_metadata(&dest)
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink())
+            .map(|m| m.len());
         let expected_dev_ino = fs::File::open(&tmp).ok().and_then(|f| file_dev_ino(&f));
         atomic_replace_verified_file(&tmp, &dest, expected_dev_ino, "RAW_FOLDER_RENAME")?;
-        self.tiles_written = self.tiles_written.saturating_add(1);
-        self.bytes_written = self.bytes_written.saturating_add(payload.len() as u64);
+        if prev_len.is_none() {
+            self.tiles_written = self.tiles_written.saturating_add(1);
+        }
+        self.bytes_written = self
+            .bytes_written
+            .saturating_sub(prev_len.unwrap_or(0))
+            .saturating_add(payload.len() as u64);
         Ok(())
     }
 
-    pub fn finalize(self) -> Result<WriterFinalizeSummary, String> {
+    pub fn pause_and_flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn finalize(
+        self,
+        control: Option<&XyzTileControl>,
+    ) -> Result<WriterFinalizeSummary, String> {
+        if control.is_some_and(XyzTileControl::is_cancelled) {
+            self.abort_and_cleanup();
+            return Err("RAW_FOLDER_CANCELLED".to_owned());
+        }
+        if self.owned_by_eostage {
+            let _ = fs::remove_file(self.root_dir.join(RAW_FOLDER_META_FILENAME));
+        }
         Ok(WriterFinalizeSummary {
             output_path: self.root_dir,
             bytes_written: self.bytes_written,
@@ -452,17 +671,140 @@ impl RawFolderTileSession {
     }
 
     pub fn abort_and_cleanup(self) {
-        // Leave already-written tiles intact for potential future resume, or
-        // clean up only if empty.
+        if self.owned_by_eostage {
+            cleanup_owned_raw_folder_contents(&self.root_dir);
+            let _ = fs::remove_file(self.root_dir.join(RAW_FOLDER_META_FILENAME));
+        }
         let _ = fs::remove_dir(&self.root_dir);
     }
 }
 
-/// Unified writer dispatch across Slice 1 native export formats.
-pub enum XyzTileWriterSession {
+fn count_owned_raw_folder_tiles(root_dir: &Path) -> (u64, u64) {
+    let mut tile_count = 0u64;
+    let mut byte_count = 0u64;
+    let Ok(z_entries) = fs::read_dir(root_dir) else {
+        return (0, 0);
+    };
+    for z_entry in z_entries.flatten() {
+        let z_name = z_entry.file_name();
+        let z_str = z_name.to_string_lossy();
+        if !(z_str.chars().all(|c| c.is_ascii_digit())
+            && z_str.parse::<u32>().is_ok_and(|z| z <= 26))
+        {
+            continue;
+        }
+        let z_path = z_entry.path();
+        if !fs::symlink_metadata(&z_path)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(x_entries) = fs::read_dir(&z_path) else {
+            continue;
+        };
+        for x_entry in x_entries.flatten() {
+            let x_path = x_entry.path();
+            if !fs::symlink_metadata(&x_path)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(y_entries) = fs::read_dir(&x_path) else {
+                continue;
+            };
+            for y_entry in y_entries.flatten() {
+                let y_path = y_entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&y_path) {
+                    if meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0 {
+                        let is_tile_ext =
+                            y_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| {
+                                    RawFolderTileSession::PROBE_EXTS
+                                        .iter()
+                                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                                });
+                        if is_tile_ext {
+                            tile_count = tile_count.saturating_add(1);
+                            byte_count = byte_count.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (tile_count, byte_count)
+}
+
+fn cleanup_owned_raw_folder_contents(root_dir: &Path) {
+    let Ok(entries) = fs::read_dir(root_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Only remove numeric zoom subdirectories (0..=26) staged by EOStage.
+        if name_str.chars().all(|c| c.is_ascii_digit())
+            && name_str.parse::<u32>().is_ok_and(|z| z <= 26)
+        {
+            let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+/// Offline Cancel/Delete cleanup helper for paused or failed tasks that have no
+/// active worker thread in `XyzTileTaskRegistry`. Acquires `XyzTargetLockGuard`
+/// first so it never races with a live worker, and never deletes a finalized
+/// archive file.
+pub fn cleanup_offline_xyz_sidecars(format: XyzExportFormat, output_path: &Path) {
+    let Ok(_lock) = XyzTargetLockGuard::acquire(output_path) else {
+        return;
+    };
+    match format {
+        XyzExportFormat::Pmtiles => {
+            PmTilesStreamingSessionV2::remove_sidecars_for_dest(output_path);
+        }
+        XyzExportFormat::Mbtiles => {
+            remove_mbtiles_part(&MbTilesDiskSession::part_path_for(output_path));
+        }
+        XyzExportFormat::RawFolder => {
+            let meta_path = output_path.join(RAW_FOLDER_META_FILENAME);
+            let owned = fs::read(&meta_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RawFolderMeta>(&bytes).ok())
+                .is_some_and(|meta| meta.owned_by_eostage);
+            if owned {
+                cleanup_owned_raw_folder_contents(output_path);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_dir(output_path);
+            }
+        }
+        XyzExportFormat::Zip | XyzExportFormat::Gtiff => {}
+    }
+}
+
+enum WriterSessionInner {
     PmtilesV2(PmTilesStreamingSessionV2),
     Mbtiles(MbTilesDiskSession),
     RawFolder(RawFolderTileSession),
+}
+
+/// Unified writer dispatch across Slice 1 native export formats, holding an
+/// exclusive `XyzTargetLockGuard` for the lifetime of the session.
+pub struct XyzTileWriterSession {
+    // Field order matters: `inner` drops before `_lock_guard` so all open file
+    // and SQLite handles close before the lock file is unlinked (Windows safe).
+    inner: WriterSessionInner,
+    _lock_guard: XyzTargetLockGuard,
 }
 
 impl XyzTileWriterSession {
@@ -472,33 +814,45 @@ impl XyzTileWriterSession {
         resume_fingerprint: &str,
         resume: bool,
     ) -> Result<Self, String> {
-        match format {
-            XyzExportFormat::Pmtiles => Ok(Self::PmtilesV2(
+        let lock_guard = XyzTargetLockGuard::acquire(output_path)?;
+        let inner = match format {
+            XyzExportFormat::Pmtiles => WriterSessionInner::PmtilesV2(
                 PmTilesStreamingSessionV2::open_or_resume(output_path, resume_fingerprint, resume)?,
-            )),
-            XyzExportFormat::Mbtiles => Ok(Self::Mbtiles(MbTilesDiskSession::open_or_resume(
-                output_path,
-                resume_fingerprint,
-                resume,
-            )?)),
-            XyzExportFormat::RawFolder => Ok(Self::RawFolder(
-                RawFolderTileSession::open_or_resume(output_path, resume)?,
-            )),
-            XyzExportFormat::Zip | XyzExportFormat::Gtiff => Err(format!(
-                "XYZ_FORMAT_NOT_YET_IMPLEMENTED: export_format '{}' is reserved for Slice 3 stitching/packaging",
-                format.as_str()
-            )),
+            ),
+            XyzExportFormat::Mbtiles => WriterSessionInner::Mbtiles(
+                MbTilesDiskSession::open_or_resume(output_path, resume_fingerprint, resume)?,
+            ),
+            XyzExportFormat::RawFolder => WriterSessionInner::RawFolder(
+                RawFolderTileSession::open_or_resume(output_path, resume_fingerprint, resume)?,
+            ),
+            XyzExportFormat::Zip | XyzExportFormat::Gtiff => {
+                return Err(format!(
+                    "XYZ_FORMAT_NOT_YET_IMPLEMENTED: export_format '{}' is reserved for Slice 3 stitching/packaging",
+                    format.as_str()
+                ));
+            }
+        };
+        Ok(Self {
+            inner,
+            _lock_guard: lock_guard,
+        })
+    }
+
+    pub fn staging_bytes_written(&self) -> u64 {
+        match &self.inner {
+            WriterSessionInner::PmtilesV2(s) => s.data_cursor(),
+            WriterSessionInner::Mbtiles(_) | WriterSessionInner::RawFolder(_) => 0,
         }
     }
 
-    pub fn contains_tile(&self, z: u32, x: u32, y: u32) -> Result<bool, String> {
-        match self {
-            Self::PmtilesV2(s) => {
+    pub fn contains_tile(&mut self, z: u32, x: u32, y: u32) -> Result<bool, String> {
+        match &mut self.inner {
+            WriterSessionInner::PmtilesV2(s) => {
                 let z_u8 = u8::try_from(z).map_err(|_| "XYZ_ZOOM_U8_OVERFLOW".to_owned())?;
                 s.contains_tile(z_u8, x, y)
             }
-            Self::Mbtiles(s) => s.contains_tile(z, x, y),
-            Self::RawFolder(s) => s.contains_tile(z, x, y),
+            WriterSessionInner::Mbtiles(s) => s.contains_tile(z, x, y),
+            WriterSessionInner::RawFolder(s) => s.contains_tile(z, x, y),
         }
     }
 
@@ -510,21 +864,23 @@ impl XyzTileWriterSession {
         payload: &[u8],
         ext: Option<&str>,
     ) -> Result<(), String> {
-        match self {
-            Self::PmtilesV2(s) => {
+        match &mut self.inner {
+            WriterSessionInner::PmtilesV2(s) => {
                 let z_u8 = u8::try_from(z).map_err(|_| "XYZ_ZOOM_U8_OVERFLOW".to_owned())?;
                 s.write_tile(z_u8, x, y, payload)
             }
-            Self::Mbtiles(s) => s.write_tile(z, x, y, payload, ext),
-            Self::RawFolder(s) => s.write_tile(z, x, y, payload, ext.unwrap_or("png")),
+            WriterSessionInner::Mbtiles(s) => s.write_tile(z, x, y, payload, ext),
+            WriterSessionInner::RawFolder(s) => {
+                s.write_tile(z, x, y, payload, ext.unwrap_or("png"))
+            }
         }
     }
 
     pub fn pause_and_flush(&mut self) -> Result<(), String> {
-        match self {
-            Self::PmtilesV2(s) => s.pause_and_flush(),
-            Self::Mbtiles(s) => s.pause_and_flush(),
-            Self::RawFolder(_) => Ok(()),
+        match &mut self.inner {
+            WriterSessionInner::PmtilesV2(s) => s.pause_and_flush(),
+            WriterSessionInner::Mbtiles(s) => s.pause_and_flush(),
+            WriterSessionInner::RawFolder(_) => Ok(()),
         }
     }
 
@@ -535,34 +891,45 @@ impl XyzTileWriterSession {
         bounds_wgs84: [f64; 4],
         center_zoom: u32,
         fallback_ext: &str,
+        control: Option<&XyzTileControl>,
     ) -> Result<WriterFinalizeSummary, String> {
-        match self {
-            Self::PmtilesV2(s) => {
-                let summary = s.finalize(PmTilesWriteMetadata {
-                    name,
-                    description,
-                    bounds_wgs84,
-                    center_zoom: u8::try_from(center_zoom).unwrap_or(10),
-                    fallback_ext,
-                })?;
+        let Self { inner, _lock_guard } = self;
+        match inner {
+            WriterSessionInner::PmtilesV2(s) => {
+                let summary = s.finalize(
+                    PmTilesWriteMetadata {
+                        name,
+                        description,
+                        bounds_wgs84,
+                        center_zoom: u8::try_from(center_zoom).unwrap_or(10),
+                        fallback_ext,
+                    },
+                    control,
+                )?;
                 Ok(WriterFinalizeSummary {
                     output_path: PathBuf::from(summary.output_path),
                     bytes_written: summary.bytes,
                     tile_count: summary.addressed_tiles_count,
                 })
             }
-            Self::Mbtiles(s) => {
-                s.finalize(name, description, bounds_wgs84, center_zoom, fallback_ext)
-            }
-            Self::RawFolder(s) => s.finalize(),
+            WriterSessionInner::Mbtiles(s) => s.finalize(
+                name,
+                description,
+                bounds_wgs84,
+                center_zoom,
+                fallback_ext,
+                control,
+            ),
+            WriterSessionInner::RawFolder(s) => s.finalize(control),
         }
     }
 
     pub fn abort_and_cleanup(self) {
-        match self {
-            Self::PmtilesV2(s) => s.abort_and_cleanup(),
-            Self::Mbtiles(s) => s.abort_and_cleanup(),
-            Self::RawFolder(s) => s.abort_and_cleanup(),
+        let Self { inner, _lock_guard } = self;
+        match inner {
+            WriterSessionInner::PmtilesV2(s) => s.abort_and_cleanup(),
+            WriterSessionInner::Mbtiles(s) => s.abort_and_cleanup(),
+            WriterSessionInner::RawFolder(s) => s.abort_and_cleanup(),
         }
     }
 }

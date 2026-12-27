@@ -4196,6 +4196,8 @@ pub struct ApplicationService {
     catalogue_after_publication: Option<CataloguePublicationHook>,
     nisar_rslc_concat_rearm_hook: Mutex<Option<NisarRslcConcatRearmHook>>,
     external_download_rearm_hook: Mutex<Option<ExternalDownloadRearmHook>>,
+    external_download_rearm_hooks_by_provider:
+        Mutex<std::collections::HashMap<String, ExternalDownloadRearmHook>>,
     external_download_control_hook: Mutex<Option<ExternalDownloadControlHook>>,
     runtime: RwLock<Option<ServiceRuntime>>,
     cdse_session: Mutex<Option<CdseSessionRuntime>>,
@@ -4304,6 +4306,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -4642,6 +4645,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -4701,6 +4705,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -4838,6 +4843,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -4896,6 +4902,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -4954,6 +4961,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -5012,6 +5020,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -5070,6 +5079,7 @@ impl ApplicationService {
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -5152,6 +5162,7 @@ impl ApplicationService {
             catalogue_after_publication,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
             external_download_rearm_hook: Mutex::new(None),
+            external_download_rearm_hooks_by_provider: Mutex::new(std::collections::HashMap::new()),
             external_download_control_hook: Mutex::new(None),
             runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
@@ -13288,6 +13299,15 @@ impl ApplicationService {
         &self,
         request: &StoreDeleteHistoryRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
+        if request.validate().is_ok() {
+            // Notify external download control hooks BEFORE removing the SQLite
+            // task row so offline cleanup hooks can inspect the frozen output
+            // spec while the record still exists.
+            self.notify_external_download_control(
+                &request.task_id,
+                ExternalDownloadControlSignal::Delete,
+            );
+        }
         let mut record_to_clean: Option<insar_store::StoredTask> = None;
         let snapshot = self.mutate_business_store(|store| {
             let record = store.load_task_record(&request.task_id)?;
@@ -13295,10 +13315,6 @@ impl ApplicationService {
             record_to_clean = record;
             Ok(())
         })?;
-        self.notify_external_download_control(
-            &request.task_id,
-            ExternalDownloadControlSignal::Delete,
-        );
         if let Some(record) = record_to_clean {
             cleanup_deleted_task_temporary_workspaces(&record);
         }

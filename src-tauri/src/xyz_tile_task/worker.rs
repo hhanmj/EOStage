@@ -1,14 +1,16 @@
 //! Bounded `sync_channel` worker pool for async XYZ / Wayback tile downloads.
 //!
 //! Features:
-//! - Configurable concurrency (shared `reqwest::blocking::Client`)
-//! - Self-contained SSRF + DNS-rebinding + manual redirect guard
+//! - Configurable concurrency with DNS-pinned per-`(host, port)` HTTP clients
+//! - Fail-closed SSRF + DNS-rebinding + HTTPS-downgrade + cross-origin redirect header stripping
 //! - Interruptible token-bucket QPS limiter
 //! - Instant Pause (`Condvar` wait + sidecar flush) and Cancel (`<500 ms` join)
-//! - Cross-platform disk-space headroom watchdog via `insar_download::disk_guard`
+//! - Cross-platform disk-space headroom watchdog (tile count + 64 MiB byte delta + 2x PMTiles peak)
+//! - Sparse coverage (404/204) vs. hard transport/auth failure separation
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -19,13 +21,16 @@ use insar_download::disk_guard::{default_free_space_probe, FreeSpaceProbe};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::geodata_tools::{
-    build_http_client_with_timeout, build_xyz_tile_url, inspect_xyz_tile_header, is_tianditu_host,
-    is_valid_tile_image_bytes, redact_tile_url_secrets, resolve_tianditu_tokens, TiandituTokenPool,
-    EOSTAGE_TILE_USER_AGENT,
+    inspect_xyz_tile_header, is_valid_tile_image_bytes, redact_tile_url_secrets,
+    resolve_tianditu_tokens, TiandituTokenPool, EOSTAGE_TILE_USER_AGENT,
 };
 use crate::xyz_tile_task::cursor::XyzTileCursor;
+use crate::xyz_tile_task::pmtiles_v2::MAX_PMTILES_TILE_BYTES;
 use crate::xyz_tile_task::registry::XyzTileControl;
-use crate::xyz_tile_task::spec::{is_blocked_ip, validate_url_ssrf, ResolvedXyzTileSpec};
+use crate::xyz_tile_task::spec::{
+    build_async_xyz_tile_url, is_blocked_ip, is_tianditu_source_spec, validate_url_ssrf,
+    ResolvedXyzTileSpec, XyzExportFormat,
+};
 use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
 use crate::xyz_tile_task::writers::{WriterFinalizeSummary, XyzTileWriterSession};
 
@@ -34,11 +39,14 @@ const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FETCH_ATTEMPTS: usize = 3;
 const HTTP_TIMEOUT_SECS: u64 = 25;
 const DISK_CHECK_INTERVAL_TILES: u64 = 256;
+const DISK_CHECK_INTERVAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PINNED_CLIENT_CACHE_ENTRIES: usize = 32;
 pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum WorkerRunOutcome {
     Completed(WriterFinalizeSummary),
+    Paused(String),
     Cancelled,
     Failed(String),
 }
@@ -51,9 +59,74 @@ enum WorkerEvent {
         bytes: Vec<u8>,
         ext: Option<&'static str>,
     },
-    Failed {
-        reason: String,
-    },
+    /// Sparse coverage miss (HTTP 404 or 204) — does not corrupt the archive.
+    Missing,
+    /// Hard transport, auth, SSRF, or invalid-payload failure after retries.
+    HardFailed { reason: String },
+}
+
+type PinnedClientEntry = (Vec<SocketAddr>, Arc<reqwest::blocking::Client>);
+type PinnedClientMap = HashMap<(String, u16), PinnedClientEntry>;
+
+/// Bounded per-`(host, port)` cache of DNS-pinned `reqwest::blocking::Client`
+/// instances so the TCP connection is strictly bound to the SSRF-validated
+/// `SocketAddr`s (preventing TOCTOU DNS-rebinding attacks).
+struct PinnedClientCache {
+    entries: Mutex<PinnedClientMap>,
+}
+
+impl PinnedClientCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+        allow_loopback: bool,
+    ) -> Result<Arc<reqwest::blocking::Client>, String> {
+        let key = (host.to_ascii_lowercase(), port);
+        {
+            let guard = match self.entries.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((cached_addrs, client)) = guard.get(&key) {
+                if cached_addrs.as_slice() == addrs {
+                    return Ok(Arc::clone(client));
+                }
+            }
+        }
+
+        let mut builder = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .user_agent(EOSTAGE_TILE_USER_AGENT)
+            .resolve_to_addrs(host, addrs);
+        if allow_loopback {
+            builder = builder.no_proxy();
+        }
+        let built = Arc::new(
+            builder
+                .build()
+                .map_err(|e| format!("XYZ_HTTP_CLIENT_INIT_FAILED: {e}"))?,
+        );
+
+        let mut guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= MAX_PINNED_CLIENT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, (addrs.to_vec(), Arc::clone(&built)));
+        Ok(built)
+    }
 }
 
 /// Simple interruptible token-bucket / spacing rate limiter shared across
@@ -113,8 +186,8 @@ pub fn run_tile_download_pipeline(
     if let Err(err) =
         check_disk_headroom(free_probe.as_ref(), &spec.output_dir, min_free_disk_bytes)
     {
-        tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
-        return WorkerRunOutcome::Failed(err);
+        tracker.set_phase(TileDownloadPhase::Paused, Some(err.clone()));
+        return WorkerRunOutcome::Paused(err);
     }
 
     let mut writer = match XyzTileWriterSession::open(
@@ -130,15 +203,6 @@ pub fn run_tile_download_pipeline(
         }
     };
 
-    let client = match build_http_client_with_timeout(app_data_dir, HTTP_TIMEOUT_SECS) {
-        Ok(c) => Arc::new(c),
-        Err(err) => {
-            writer.abort_and_cleanup();
-            tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
-            return WorkerRunOutcome::Failed(err);
-        }
-    };
-
     let header_map = match build_header_map(&spec.validated_headers) {
         Ok(h) => Arc::new(h),
         Err(err) => {
@@ -148,18 +212,19 @@ pub fn run_tile_download_pipeline(
         }
     };
 
-    let needs_tianditu = spec
-        .effective_source_key
-        .to_ascii_lowercase()
-        .starts_with("tianditu_")
-        || (!spec.custom_url_template.is_empty() && is_tianditu_host(&spec.custom_url_template));
+    let needs_tianditu =
+        is_tianditu_source_spec(&spec.effective_source_key, &spec.custom_url_template);
     let tianditu_pool = if needs_tianditu {
         let tokens = resolve_tianditu_tokens(app_data_dir);
         if tokens.is_empty() {
-            None
-        } else {
-            Some(Arc::new(TiandituTokenPool::new(tokens)))
+            let reason =
+                "XYZ_MISSING_TIANDITU_TOKEN: Tianditu tile sources require at least one configured Tianditu API token"
+                    .to_owned();
+            writer.abort_and_cleanup();
+            tracker.set_phase(TileDownloadPhase::Failed, Some(reason.clone()));
+            return WorkerRunOutcome::Failed(reason);
         }
+        Some(Arc::new(TiandituTokenPool::new(tokens)))
     } else {
         None
     };
@@ -172,6 +237,13 @@ pub fn run_tile_download_pipeline(
     let (res_tx, res_rx) = mpsc::sync_channel::<WorkerEvent>(channel_cap);
     let shared_job_rx = Arc::new(Mutex::new(job_rx));
     let rate_limiter = Arc::new(QpsRateLimiter::new(spec.max_qps));
+    let client_cache = Arc::new(PinnedClientCache::new());
+    let max_tile_bytes = if spec.export_format == XyzExportFormat::Pmtiles {
+        MAX_PMTILES_TILE_BYTES
+    } else {
+        MAX_TILE_BYTES
+    };
+    let allow_vector_tiles = spec.export_format != XyzExportFormat::Pmtiles;
 
     // Spawn HTTP worker pool.
     let mut worker_handles = Vec::with_capacity(concurrency);
@@ -180,7 +252,7 @@ pub fn run_tile_download_pipeline(
         let tx = res_tx.clone();
         let ctrl = Arc::clone(&control);
         let limiter = Arc::clone(&rate_limiter);
-        let http = Arc::clone(&client);
+        let clients = Arc::clone(&client_cache);
         let headers = Arc::clone(&header_map);
         let tdt_pool = tianditu_pool.clone();
         let source_key = spec.effective_source_key.clone();
@@ -194,12 +266,14 @@ pub fn run_tile_download_pipeline(
                 tx,
                 ctrl,
                 limiter,
-                http,
+                clients,
                 headers,
                 tdt_pool,
                 &source_key,
                 &custom_tpl,
                 allow_loopback,
+                max_tile_bytes,
+                allow_vector_tiles,
             );
         });
         if let Ok(handle) = spawn_res {
@@ -218,9 +292,12 @@ pub fn run_tile_download_pipeline(
     );
 
     let mut tiles_since_disk_check: u64 = 0;
+    let mut bytes_since_disk_check: u64 = 0;
     let mut inflight: usize = 0;
     let mut fatal_error: Option<String> = None;
+    let mut low_disk_pause_reason: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
+    let mut hard_failed_tiles: u64 = 0;
     let mut any_tile_present = false;
     let mut cursor_iter = cursor.into_iter().peekable();
 
@@ -269,7 +346,7 @@ pub fn run_tile_download_pipeline(
             inflight += 1;
         }
 
-        if fatal_error.is_some() || control.is_cancelled() {
+        if fatal_error.is_some() || low_disk_pause_reason.is_some() || control.is_cancelled() {
             break;
         }
 
@@ -295,20 +372,29 @@ pub fn run_tile_download_pipeline(
                     any_tile_present = true;
                     tracker.record_completed(byte_len);
                     tiles_since_disk_check += 1;
-                    if tiles_since_disk_check >= DISK_CHECK_INTERVAL_TILES {
+                    bytes_since_disk_check = bytes_since_disk_check.saturating_add(byte_len);
+                    if tiles_since_disk_check >= DISK_CHECK_INTERVAL_TILES
+                        || bytes_since_disk_check >= DISK_CHECK_INTERVAL_BYTES
+                    {
                         tiles_since_disk_check = 0;
+                        bytes_since_disk_check = 0;
                         if let Err(err) = check_disk_headroom(
                             free_probe.as_ref(),
                             &spec.output_dir,
                             min_free_disk_bytes,
                         ) {
-                            fatal_error = Some(err);
+                            low_disk_pause_reason = Some(err);
                             break;
                         }
                     }
                 }
-                Ok(WorkerEvent::Failed { reason }) => {
+                Ok(WorkerEvent::Missing) => {
                     inflight = inflight.saturating_sub(1);
+                    tracker.record_skipped();
+                }
+                Ok(WorkerEvent::HardFailed { reason }) => {
+                    inflight = inflight.saturating_sub(1);
+                    hard_failed_tiles = hard_failed_tiles.saturating_add(1);
                     last_failure_reason = Some(reason);
                     tracker.record_failed();
                 }
@@ -332,10 +418,27 @@ pub fn run_tile_download_pipeline(
         return WorkerRunOutcome::Cancelled;
     }
 
+    if let Some(reason) = low_disk_pause_reason {
+        let _ = writer.pause_and_flush();
+        tracker.set_phase(TileDownloadPhase::Paused, Some(reason.clone()));
+        return WorkerRunOutcome::Paused(reason);
+    }
+
     if let Some(err) = fatal_error {
         let _ = writer.pause_and_flush();
         tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
         return WorkerRunOutcome::Failed(err);
+    }
+
+    if hard_failed_tiles > 0 {
+        let _ = writer.pause_and_flush();
+        let detail =
+            last_failure_reason.unwrap_or_else(|| "transport or upstream tile error".to_owned());
+        let reason = format!(
+            "XYZ_INCOMPLETE_TILES: {hard_failed_tiles} tile(s) failed after retries (sidecars preserved for resume/retry): {detail}"
+        );
+        tracker.set_phase(TileDownloadPhase::Failed, Some(reason.clone()));
+        return WorkerRunOutcome::Failed(reason);
     }
 
     if !any_tile_present {
@@ -344,6 +447,26 @@ pub fn run_tile_download_pipeline(
         writer.abort_and_cleanup();
         tracker.set_phase(TileDownloadPhase::Failed, Some(reason.clone()));
         return WorkerRunOutcome::Failed(reason);
+    }
+
+    // Pre-Packaging disk headroom check: PMTiles finalization copies
+    // `.part.tiles` into `.part.final` before atomic replace, requiring
+    // `staging_bytes_written + min_free_disk_bytes` of free space.
+    let packaging_required_bytes = if spec.export_format == XyzExportFormat::Pmtiles {
+        writer
+            .staging_bytes_written()
+            .saturating_add(min_free_disk_bytes)
+    } else {
+        min_free_disk_bytes
+    };
+    if let Err(err) = check_disk_headroom(
+        free_probe.as_ref(),
+        &spec.output_dir,
+        packaging_required_bytes,
+    ) {
+        let _ = writer.pause_and_flush();
+        tracker.set_phase(TileDownloadPhase::Paused, Some(err.clone()));
+        return WorkerRunOutcome::Paused(err);
     }
 
     tracker.set_phase(TileDownloadPhase::Packaging, None);
@@ -362,10 +485,15 @@ pub fn run_tile_download_pipeline(
         spec.bbox,
         center_zoom,
         "png",
+        Some(control.as_ref()),
     ) {
         Ok(summary) => {
             tracker.set_phase(TileDownloadPhase::Completed, None);
             WorkerRunOutcome::Completed(summary)
+        }
+        Err(_) if control.is_cancelled() => {
+            tracker.set_phase(TileDownloadPhase::Cancelled, None);
+            WorkerRunOutcome::Cancelled
         }
         Err(err) => {
             tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
@@ -380,12 +508,14 @@ fn worker_loop(
     tx: mpsc::SyncSender<WorkerEvent>,
     control: Arc<XyzTileControl>,
     rate_limiter: Arc<QpsRateLimiter>,
-    client: Arc<reqwest::blocking::Client>,
+    client_cache: Arc<PinnedClientCache>,
     headers: Arc<HeaderMap>,
     tianditu_pool: Option<Arc<TiandituTokenPool>>,
     source_key: &str,
     custom_tpl: &str,
     allow_loopback: bool,
+    max_tile_bytes: usize,
+    allow_vector_tiles: bool,
 ) {
     loop {
         if !control.wait_while_paused() {
@@ -411,14 +541,20 @@ fn worker_loop(
             return;
         }
 
-        let token = tianditu_pool
-            .as_ref()
-            .and_then(|pool| pool.next_token().map(|(_, tok)| tok))
-            .unwrap_or_default();
-        let url = build_xyz_tile_url(source_key, custom_tpl, z, x, y, &token);
-
-        let fetch_result =
-            fetch_tile_with_retries(&client, &url, &headers, &control, allow_loopback);
+        let fetch_result = fetch_tile_with_retries(
+            &client_cache,
+            source_key,
+            custom_tpl,
+            z,
+            x,
+            y,
+            tianditu_pool.as_deref(),
+            &headers,
+            &control,
+            allow_loopback,
+            max_tile_bytes,
+            allow_vector_tiles,
+        );
 
         match fetch_result {
             Ok(bytes) => {
@@ -437,11 +573,16 @@ fn worker_loop(
                     return;
                 }
             }
-            Err(reason) => {
+            Err(TileFetchOutcome::Missing) => {
+                if tx.send(WorkerEvent::Missing).is_err() {
+                    return;
+                }
+            }
+            Err(TileFetchOutcome::HardError(reason)) => {
                 if control.is_cancelled() {
                     return;
                 }
-                if tx.send(WorkerEvent::Failed { reason }).is_err() {
+                if tx.send(WorkerEvent::HardFailed { reason }).is_err() {
                     return;
                 }
             }
@@ -449,37 +590,81 @@ fn worker_loop(
     }
 }
 
+enum TileFetchOutcome {
+    Missing,
+    HardError(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_tile_with_retries(
-    client: &reqwest::blocking::Client,
-    url: &str,
+    client_cache: &PinnedClientCache,
+    source_key: &str,
+    custom_tpl: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    tianditu_pool: Option<&TiandituTokenPool>,
     headers: &HeaderMap,
     control: &XyzTileControl,
     allow_loopback: bool,
-) -> Result<Vec<u8>, String> {
+    max_tile_bytes: usize,
+    allow_vector_tiles: bool,
+) -> Result<Vec<u8>, TileFetchOutcome> {
     let mut last_err = String::new();
     for attempt in 0..MAX_FETCH_ATTEMPTS {
         if control.is_cancelled() {
-            return Err("XYZ_CANCELLED".to_owned());
+            return Err(TileFetchOutcome::HardError("XYZ_CANCELLED".to_owned()));
         }
         if !control.wait_while_paused() {
-            return Err("XYZ_CANCELLED".to_owned());
+            return Err(TileFetchOutcome::HardError("XYZ_CANCELLED".to_owned()));
         }
-        match fetch_tile_ssrf_guarded(client, url, headers, allow_loopback) {
+        let token_choice = tianditu_pool.and_then(TiandituTokenPool::next_token);
+        let (token_idx, token_str) = match &token_choice {
+            Some((idx, tok)) => (Some(*idx), tok.as_str()),
+            None => (None, ""),
+        };
+        let url = build_async_xyz_tile_url(source_key, custom_tpl, z, x, y, token_str);
+
+        match fetch_tile_ssrf_guarded(client_cache, &url, headers, allow_loopback, max_tile_bytes) {
             Ok(bytes) => {
                 if is_valid_tile_image_bytes(&bytes) {
                     return Ok(bytes);
                 }
-                // Accept non-empty PBF/MVT payloads if template clearly serves vector tiles.
+                // Accept non-empty PBF/MVT payloads only for formats that allow
+                // vector tiles (MBTiles / RawFolder) when URL clearly serves them.
                 let lower = url.to_ascii_lowercase();
-                if (lower.contains(".pbf") || lower.contains(".mvt")) && !bytes.is_empty() {
+                if allow_vector_tiles
+                    && (lower.contains(".pbf") || lower.contains(".mvt"))
+                    && !bytes.is_empty()
+                {
                     return Ok(bytes);
+                }
+                // Tianditu returns JSON/HTML quota responses with HTTP 200 on
+                // exhausted tokens — mark that token exhausted and rotate.
+                if let (Some(pool), Some(idx)) = (tianditu_pool, token_idx) {
+                    pool.mark_exhausted(idx);
                 }
                 last_err = format!(
                     "XYZ_INVALID_TILE_PAYLOAD: invalid tile image bytes from {}",
-                    redact_tile_url_secrets(url)
+                    redact_tile_url_secrets(&url)
                 );
             }
-            Err(FetchError::Permanent(msg)) => return Err(msg),
+            Err(FetchError::Missing) => return Err(TileFetchOutcome::Missing),
+            Err(FetchError::RateLimited(msg)) => {
+                if let (Some(pool), Some(idx)) = (tianditu_pool, token_idx) {
+                    pool.mark_rate_limited(idx, Duration::from_secs(30));
+                }
+                last_err = msg;
+            }
+            Err(FetchError::AuthOrQuota(msg)) => {
+                if let (Some(pool), Some(idx)) = (tianditu_pool, token_idx) {
+                    pool.mark_exhausted(idx);
+                    last_err = msg;
+                } else {
+                    return Err(TileFetchOutcome::HardError(msg));
+                }
+            }
+            Err(FetchError::Permanent(msg)) => return Err(TileFetchOutcome::HardError(msg)),
             Err(FetchError::Retryable(msg)) => {
                 last_err = msg;
             }
@@ -487,23 +672,27 @@ fn fetch_tile_with_retries(
         if attempt + 1 < MAX_FETCH_ATTEMPTS {
             let backoff = Duration::from_millis(150u64 << attempt);
             if !control.wait_interruptible(backoff) {
-                return Err("XYZ_CANCELLED".to_owned());
+                return Err(TileFetchOutcome::HardError("XYZ_CANCELLED".to_owned()));
             }
         }
     }
-    Err(last_err)
+    Err(TileFetchOutcome::HardError(last_err))
 }
 
 enum FetchError {
+    Missing,
+    RateLimited(String),
+    AuthOrQuota(String),
     Retryable(String),
     Permanent(String),
 }
 
 fn fetch_tile_ssrf_guarded(
-    client: &reqwest::blocking::Client,
+    client_cache: &PinnedClientCache,
     raw_url: &str,
     headers: &HeaderMap,
     allow_loopback: bool,
+    max_tile_bytes: usize,
 ) -> Result<Vec<u8>, FetchError> {
     let mut current_url = reqwest::Url::parse(raw_url).map_err(|e| {
         FetchError::Permanent(format!(
@@ -512,13 +701,40 @@ fn fetch_tile_ssrf_guarded(
         ))
     })?;
 
+    let initial_scheme = current_url.scheme().to_owned();
+    let initial_host = current_url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let initial_port = current_url.port_or_known_default();
+    let mut cross_origin_redirected = false;
+
     for _hop in 0..=MAX_REDIRECT_HOPS {
         validate_url_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
-        verify_dns_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
+        let pinned_addrs =
+            verify_dns_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
+        let host = current_url
+            .host_str()
+            .ok_or_else(|| FetchError::Permanent("XYZ_SSRF_MISSING_HOST".to_owned()))?;
+        let port = current_url.port_or_known_default().unwrap_or(443);
+        let client = client_cache
+            .get_or_build(host, port, &pinned_addrs, allow_loopback)
+            .map_err(FetchError::Permanent)?;
+
+        let req_headers = if cross_origin_redirected {
+            let mut safe = HeaderMap::new();
+            safe.insert(
+                USER_AGENT,
+                HeaderValue::from_static(EOSTAGE_TILE_USER_AGENT),
+            );
+            safe
+        } else {
+            headers.clone()
+        };
 
         let resp = client
             .get(current_url.clone())
-            .headers(headers.clone())
+            .headers(req_headers)
             .send()
             .map_err(|e| {
                 FetchError::Retryable(format!(
@@ -534,32 +750,59 @@ fn fetch_tile_ssrf_guarded(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| FetchError::Permanent("XYZ_REDIRECT_MISSING_LOCATION".to_owned()))?;
-            current_url = current_url
+            let next_url = current_url
                 .join(location)
                 .map_err(|e| FetchError::Permanent(format!("XYZ_REDIRECT_INVALID_URL: {e}")))?;
+            if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                return Err(FetchError::Permanent(
+                    "XYZ_SSRF_HTTPS_DOWNGRADE: refusing redirect from https to http".to_owned(),
+                ));
+            }
+            let next_host = next_url
+                .host_str()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if next_url.scheme() != initial_scheme
+                || next_host != initial_host
+                || next_url.port_or_known_default() != initial_port
+            {
+                cross_origin_redirected = true;
+            }
+            current_url = next_url;
             continue;
+        }
+
+        let code = status.as_u16();
+        if code == 204 || code == 404 {
+            return Err(FetchError::Missing);
         }
 
         if status.is_success() {
             let mut buf = Vec::with_capacity(32 * 1024);
-            let mut limited = resp.take((MAX_TILE_BYTES + 1) as u64);
+            let mut limited = resp.take((max_tile_bytes + 1) as u64);
             limited
                 .read_to_end(&mut buf)
                 .map_err(|e| FetchError::Retryable(format!("XYZ_BODY_READ_FAILED: {e}")))?;
-            if buf.len() > MAX_TILE_BYTES {
-                return Err(FetchError::Permanent(
-                    "XYZ_TILE_TOO_LARGE: response exceeded 16 MiB".to_owned(),
-                ));
+            if buf.len() > max_tile_bytes {
+                return Err(FetchError::Permanent(format!(
+                    "XYZ_TILE_TOO_LARGE: response exceeded {} bytes",
+                    max_tile_bytes
+                )));
             }
             return Ok(buf);
         }
 
-        let code = status.as_u16();
         let msg = format!(
             "XYZ_HTTP_{code}: {}",
             redact_tile_url_secrets(current_url.as_str())
         );
-        if code == 429 || code == 408 || code >= 500 {
+        if code == 429 {
+            return Err(FetchError::RateLimited(msg));
+        }
+        if code == 401 || code == 403 {
+            return Err(FetchError::AuthOrQuota(msg));
+        }
+        if code == 408 || code >= 500 {
             return Err(FetchError::Retryable(msg));
         }
         return Err(FetchError::Permanent(msg));
@@ -570,22 +813,58 @@ fn fetch_tile_ssrf_guarded(
     ))
 }
 
-fn verify_dns_ssrf(url: &reqwest::Url, allow_loopback: bool) -> Result<(), String> {
+/// Fail-closed DNS SSRF validator returning the exact validated `SocketAddr`s
+/// to pin on the HTTP client.
+pub(crate) fn verify_dns_ssrf(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    verify_dns_ssrf_with_resolver(url, allow_loopback, |host, port| {
+        (host, port).to_socket_addrs().map(|it| it.collect())
+    })
+}
+
+/// Core fail-closed DNS SSRF validator with injectable resolver so unit tests
+/// can deterministically verify NXDOMAIN/empty/rebind failure modes even on
+/// hosts using FakeIP TUN proxies.
+pub(crate) fn verify_dns_ssrf_with_resolver<F>(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+    resolve: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+{
     let host = url
         .host_str()
         .ok_or_else(|| "XYZ_SSRF_MISSING_HOST".to_owned())?;
     let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = (host, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_blocked_ip(addr.ip(), allow_loopback) {
-                return Err(format!(
-                    "XYZ_SSRF_DNS_BLOCKED: host '{host}' resolved to blocked IP '{}'",
-                    addr.ip()
-                ));
-            }
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        if is_blocked_ip(ip, allow_loopback) {
+            return Err(format!(
+                "XYZ_SSRF_DNS_BLOCKED: host '{host}' is a blocked IP '{ip}'"
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addrs = resolve(host, port)
+        .map_err(|e| format!("XYZ_SSRF_DNS_RESOLUTION_FAILED: cannot resolve '{host}': {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!(
+            "XYZ_SSRF_DNS_RESOLUTION_FAILED: host '{host}' resolved to zero addresses"
+        ));
+    }
+    for addr in &addrs {
+        if is_blocked_ip(addr.ip(), allow_loopback) {
+            return Err(format!(
+                "XYZ_SSRF_DNS_BLOCKED: host '{host}' resolved to blocked IP '{}'",
+                addr.ip()
+            ));
         }
     }
-    Ok(())
+    Ok(addrs)
 }
 
 fn build_header_map(validated_headers: &[(String, String)]) -> Result<HeaderMap, String> {

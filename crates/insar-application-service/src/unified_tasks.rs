@@ -1624,6 +1624,10 @@ impl ApplicationService {
                     Ok(Some((updated.runtime.revision, updated.runtime.status)))
                 });
                 if res.is_ok() {
+                    self.notify_external_download_control(
+                        &task_id,
+                        crate::ExternalDownloadControlSignal::Resume,
+                    );
                     self.maybe_rearm_external_download(&task_id);
                 }
                 res

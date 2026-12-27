@@ -5,9 +5,11 @@
 use std::f64::consts::PI;
 
 const WEB_MERCATOR_MAX_LAT: f64 = 85.051_128_779_806_6;
+const MAX_CURSOR_ZOOM: u32 = 26;
 
 #[inline]
 pub fn lon_to_tile_x(lon: f64, z: u32) -> u32 {
+    let z = z.min(MAX_CURSOR_ZOOM);
     let n = (1u64 << z) as f64;
     let clamped = lon.clamp(-180.0, 180.0);
     let raw = ((clamped + 180.0) / 360.0 * n).floor();
@@ -17,6 +19,7 @@ pub fn lon_to_tile_x(lon: f64, z: u32) -> u32 {
 
 #[inline]
 pub fn lat_to_tile_y(lat: f64, z: u32) -> u32 {
+    let z = z.min(MAX_CURSOR_ZOOM);
     let n = (1u64 << z) as f64;
     let clamped = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT);
     let lat_rad = clamped.to_radians();
@@ -28,6 +31,7 @@ pub fn lat_to_tile_y(lat: f64, z: u32) -> u32 {
 
 #[inline]
 pub fn tile_bounds_wgs84(z: u32, x: u32, y: u32) -> [f64; 4] {
+    let z = z.min(MAX_CURSOR_ZOOM);
     let n = (1u64 << z) as f64;
     let west = (f64::from(x) / n) * 360.0 - 180.0;
     let east = (f64::from(x + 1) / n) * 360.0 - 180.0;
@@ -77,17 +81,19 @@ struct RingWithBounds {
 
 impl RingWithBounds {
     fn from_ring(ring: &[[f64; 2]]) -> Option<Self> {
-        if ring.len() < 3 {
+        let points: Vec<[f64; 2]> = ring
+            .iter()
+            .copied()
+            .filter(|&[lon, lat]| lon.is_finite() && lat.is_finite())
+            .collect();
+        if points.len() < 3 {
             return None;
         }
         let mut west = f64::INFINITY;
         let mut south = f64::INFINITY;
         let mut east = f64::NEG_INFINITY;
         let mut north = f64::NEG_INFINITY;
-        for &[lon, lat] in ring {
-            if !lon.is_finite() || !lat.is_finite() {
-                continue;
-            }
+        for &[lon, lat] in &points {
             if lon < west {
                 west = lon;
             }
@@ -105,7 +111,7 @@ impl RingWithBounds {
             return None;
         }
         Some(Self {
-            points: ring.to_vec(),
+            points,
             bbox: [west, south, east, north],
         })
     }
@@ -217,46 +223,37 @@ fn classify_tile_against_rings(
 ) -> TilePolygonRelation {
     let [w, s, e, n] = tile_bbox;
     let corners = [[w, s], [e, s], [e, n], [w, n]];
-    let mut any_intersects = false;
+    let mut corners_parity = [false; 4];
+    let mut any_boundary_hit = false;
 
+    // Evaluate even-odd XOR parity across ALL rings simultaneously so interior
+    // GeoJSON holes carve out the exterior ring cleanly.
     for ring in rings {
         if !bboxes_overlap(tile_bbox, ring.bbox) {
             continue;
         }
-        let edges_cross = ring_edges_intersect_bbox(&ring.points, tile_bbox);
-        let mut corners_inside = 0usize;
-        for &[cx, cy] in &corners {
-            if point_in_ring(cx, cy, &ring.points) {
-                corners_inside += 1;
-            }
+        if ring_edges_intersect_bbox(&ring.points, tile_bbox) {
+            any_boundary_hit = true;
         }
-        if corners_inside == 4 && !edges_cross {
-            // Confirm no ring vertex lies strictly inside the tile (which would
-            // indicate a spike/concavity touching the interior).
-            let any_vertex_inside = ring
+        if !any_boundary_hit
+            && ring
                 .points
                 .iter()
-                .any(|&[vx, vy]| vx >= w && vx <= e && vy >= s && vy <= n);
-            if !any_vertex_inside {
-                return TilePolygonRelation::Inside;
-            }
-        }
-        if edges_cross || corners_inside > 0 {
-            any_intersects = true;
-            continue;
-        }
-        // Check if any polygon vertex falls inside the tile bbox (polygon
-        // completely contained inside this tile).
-        if ring
-            .points
-            .iter()
-            .any(|&[vx, vy]| vx >= w && vx <= e && vy >= s && vy <= n)
+                .any(|&[vx, vy]| vx >= w && vx <= e && vy >= s && vy <= n)
         {
-            any_intersects = true;
+            any_boundary_hit = true;
+        }
+        for (idx, &[cx, cy]) in corners.iter().enumerate() {
+            if point_in_ring(cx, cy, &ring.points) {
+                corners_parity[idx] = !corners_parity[idx];
+            }
         }
     }
 
-    if any_intersects {
+    let corners_inside = corners_parity.iter().filter(|&&inside| inside).count();
+    if corners_inside == 4 && !any_boundary_hit {
+        TilePolygonRelation::Inside
+    } else if corners_inside > 0 || any_boundary_hit {
         TilePolygonRelation::Intersects
     } else {
         TilePolygonRelation::Outside
@@ -339,6 +336,11 @@ impl XyzTileCursor {
         polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
         mut zoom_levels: Vec<u32>,
     ) -> Self {
+        for z in &mut zoom_levels {
+            if *z > MAX_CURSOR_ZOOM {
+                *z = MAX_CURSOR_ZOOM;
+            }
+        }
         zoom_levels.sort_unstable();
         zoom_levels.dedup();
         let parsed_rings: Vec<RingWithBounds> = polygon_rings

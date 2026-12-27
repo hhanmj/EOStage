@@ -27,7 +27,9 @@ use std::time::Instant;
 
 use insar_application_service::{
     ApplicationService, ExternalDownloadControlSignal, PendingExternalDownloadTaskRequest,
+    UnifiedTaskAction,
 };
+use insar_core::TaskLifecycleStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tauri::{Emitter, Manager};
@@ -35,7 +37,8 @@ use tauri::{Emitter, Manager};
 use crate::xyz_tile_task::cursor::XyzTileCursor;
 use crate::xyz_tile_task::registry::XyzTileTaskRegistry;
 use crate::xyz_tile_task::spec::{
-    ResolvedXyzTileSpec, XyzExportFormat, XyzTileTaskSpec, XYZ_TILE_TASK_DATASET,
+    is_tianditu_source_spec, ResolvedXyzTileSpec, XyzExportFormat, XyzTileTaskSpec,
+    XYZ_TILE_TASK_DATASET,
 };
 use crate::xyz_tile_task::telemetry::{
     ProgressSink, TileDownloadPhase, TileDownloadProgress, TileProgressTracker,
@@ -44,6 +47,7 @@ use crate::xyz_tile_task::telemetry::{
 use crate::xyz_tile_task::worker::{
     run_tile_download_pipeline, WorkerRunOutcome, DEFAULT_MIN_FREE_DISK_BYTES,
 };
+use crate::xyz_tile_task::writers::cleanup_offline_xyz_sidecars;
 
 /// Estimated average compressed tile payload size (bytes) used to project
 /// initial Download Center byte estimates before transfers start.
@@ -109,6 +113,17 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
             "XYZ_FORMAT_NOT_YET_IMPLEMENTED: export_format '{}' is reserved for Slice 3 stitching/packaging (Slice 1 supports pmtiles, mbtiles, raw_folder)",
             resolved.export_format.as_str()
         ));
+    }
+
+    if is_tianditu_source_spec(
+        &resolved.effective_source_key,
+        &resolved.custom_url_template,
+    ) && crate::geodata_tools::resolve_tianditu_tokens(&app_data_dir).is_empty()
+    {
+        return Err(
+            "XYZ_MISSING_TIANDITU_TOKEN: Tianditu tile sources require at least one configured Tianditu API token in Network Settings"
+                .to_owned(),
+        );
     }
 
     let cursor = XyzTileCursor::new(
@@ -222,7 +237,7 @@ fn spawn_coordinator_for_task(
     registry: &'static XyzTileTaskRegistry,
     min_free_disk_bytes: u64,
 ) -> Result<(), String> {
-    let Some(control) = registry.try_register(&task_id) else {
+    let Some((generation, control)) = registry.try_register(&task_id) else {
         // Already active in memory — simply wake it if paused.
         let _ = registry.handle_signal(&task_id, ExternalDownloadControlSignal::Resume);
         return Ok(());
@@ -263,6 +278,22 @@ fn spawn_coordinator_for_task(
                         elapsed_millis,
                     );
                 }
+                WorkerRunOutcome::Paused(_reason) => {
+                    if let Ok(Some((status, revision))) =
+                        service.task_lifecycle_status_and_revision(&tid_for_thread)
+                    {
+                        if matches!(
+                            status,
+                            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+                        ) {
+                            let _ = service.task_action(
+                                tid_for_thread.clone(),
+                                revision,
+                                UnifiedTaskAction::Pause,
+                            );
+                        }
+                    }
+                }
                 WorkerRunOutcome::Cancelled => {}
                 WorkerRunOutcome::Failed(reason) => {
                     let _ = service.mark_pending_external_download_task_failed(
@@ -273,105 +304,188 @@ fn spawn_coordinator_for_task(
                     );
                 }
             }
-            registry.mark_finished(&tid_for_thread);
+            registry.mark_finished(&tid_for_thread, generation);
         })
         .map_err(|e| {
-            registry.mark_finished(&task_id);
+            registry.mark_finished(&task_id, generation);
             format!("XYZ_SPAWN_COORDINATOR_FAILED: {e}")
         })?;
 
-    registry.attach_handle(&task_id, handle);
+    registry.attach_handle(&task_id, generation, handle);
     Ok(())
 }
 
 /// Wire Download Center control signals (`Pause | Resume | Cancel | Delete`)
-/// and process-restart Resume/Retry re-arming into `ApplicationService`.
+/// and provider-routed process-restart Resume/Retry re-arming into `ApplicationService`.
 pub fn install_xyz_tile_hooks(app: tauri::AppHandle, service: Arc<ApplicationService>) {
-    // 1. Immediate control hook (<500 ms Condvar reaction).
+    let app_for_dir = app.clone();
+    let app_for_sink = app;
+    install_xyz_tile_hooks_for_service_and_registry(
+        service,
+        Arc::new(move || {
+            crate::application::resolve_app_data_dir(
+                &app_for_dir.state::<crate::application::ApplicationServiceState>(),
+            )
+        }),
+        Arc::new(move || {
+            let app_handle = app_for_sink.clone();
+            let sink: ProgressSink = Arc::new(move |progress: &TileDownloadProgress| {
+                let _ = app_handle.emit(XYZ_TILE_PROGRESS_EVENT, progress);
+            });
+            Some(sink)
+        }),
+        XyzTileTaskRegistry::global(),
+    );
+}
+
+pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
+    service: Arc<ApplicationService>,
+    app_data_dir_resolver: Arc<dyn Fn() -> PathBuf + Send + Sync>,
+    progress_sink_factory: Arc<dyn Fn() -> Option<ProgressSink> + Send + Sync>,
+    registry: &'static XyzTileTaskRegistry,
+) {
+    // 1. Immediate control hook (<500 ms Condvar reaction) + offline sidecar cleanup
+    //    when Cancel/Delete targets a paused/failed task with no active worker thread.
+    let service_weak_ctrl = Arc::downgrade(&service);
     service.set_external_download_control_hook(Arc::new(
         move |task_id: &str, signal: ExternalDownloadControlSignal| {
-            let _ = XyzTileTaskRegistry::global().handle_signal(task_id, signal);
+            let handled_live = registry.handle_signal(task_id, signal);
+            if !handled_live
+                && matches!(
+                    signal,
+                    ExternalDownloadControlSignal::Cancel | ExternalDownloadControlSignal::Delete
+                )
+            {
+                if let Some(svc) = service_weak_ctrl.upgrade() {
+                    if let Ok(Some(plan)) = svc.load_external_background_task_output_spec(task_id) {
+                        if plan.dataset == XYZ_TILE_TASK_DATASET {
+                            if let Some(item) = plan.items.first() {
+                                if let Some((export_format, output_path)) =
+                                    extract_offline_cleanup_target(item)
+                                {
+                                    cleanup_offline_xyz_sidecars(export_format, &output_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         },
     ));
 
-    // 2. Chained re-arm hook for tasks resumed/retried after process restart.
-    let service_weak = Arc::downgrade(&service);
-    let app_for_rearm = app;
-    service.add_external_download_rearm_hook(Arc::new(move |task_id: &str| {
-        if XyzTileTaskRegistry::global().is_active(task_id) {
-            let _ = XyzTileTaskRegistry::global()
-                .handle_signal(task_id, ExternalDownloadControlSignal::Resume);
-            return;
-        }
-        let Some(svc) = service_weak.upgrade() else {
-            return;
-        };
-        let Ok(Some(plan)) = svc.load_external_background_resume_plan(task_id) else {
-            return;
-        };
-        if plan.dataset != XYZ_TILE_TASK_DATASET {
-            return;
-        }
-        let Some(item) = plan.items.first() else {
-            return;
-        };
-        let Some(spec_val) = item.payload.get("xyz_tile_spec") else {
-            return;
-        };
-        let Ok(mut spec) = serde_json::from_value::<XyzTileTaskSpec>(spec_val.clone()) else {
-            return;
-        };
-        spec.resume = true;
-        let Ok(resolved) = spec.validate_and_resolve() else {
-            return;
-        };
-        let total_tiles = item
-            .payload
-            .get("total_tiles")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                XyzTileCursor::new(
-                    resolved.bbox,
-                    resolved.polygon_rings.clone(),
-                    resolved.zoom_levels.clone(),
-                )
-                .count_total_tiles()
-            });
-        let pending_req = PendingExternalDownloadTaskRequest {
-            dataset: XYZ_TILE_TASK_DATASET.to_owned(),
-            provider_label: format!("XYZ Tiles ({})", resolved.effective_source_key),
-            item_id: item.item_id.clone(),
-            display_name: item.display_name.clone(),
-            acquisition_datetime: None,
-            bbox: Some(resolved.bbox),
-            output_root: plan.output_root.clone(),
-            estimated_bytes: item.estimated_bytes.max(1024),
-            frequencies: Vec::new(),
-            datasets: vec![resolved.export_format.as_str().to_owned()],
-            band: None,
-            product_level: None,
-            cache_key: Some(resolved.resume_fingerprint.clone()),
-            mosaic_adjacent_frames: false,
-        };
-        let app_data_dir = crate::application::resolve_app_data_dir(
-            &app_for_rearm.state::<crate::application::ApplicationServiceState>(),
-        );
-        let app_for_sink = app_for_rearm.clone();
-        let sink: ProgressSink = Arc::new(move |progress: &TileDownloadProgress| {
-            let _ = app_for_sink.emit(XYZ_TILE_PROGRESS_EVENT, progress);
-        });
-        let _ = spawn_coordinator_for_task(
-            task_id.to_owned(),
-            item.item_id.clone(),
-            pending_req,
-            resolved,
-            total_tiles,
-            item.estimated_bytes.max(1024),
-            app_data_dir,
-            svc,
-            Some(sink),
-            XyzTileTaskRegistry::global(),
-            DEFAULT_MIN_FREE_DISK_BYTES,
-        );
-    }));
+    // 2. Provider-routed re-arm hook for tasks resumed/retried after process restart.
+    //    Registered exclusively for `open_geodata.xyz_tiles` so legacy fallback hooks
+    //    never execute against XYZ tile tasks.
+    let service_weak_rearm = Arc::downgrade(&service);
+    let provider_id = format!("open_geodata.{XYZ_TILE_TASK_DATASET}");
+    service.register_external_download_rearm_hook_for_provider(
+        provider_id,
+        Arc::new(move |task_id: &str| {
+            if registry.is_active(task_id) {
+                let _ = registry.handle_signal(task_id, ExternalDownloadControlSignal::Resume);
+                return;
+            }
+            let Some(svc) = service_weak_rearm.upgrade() else {
+                return;
+            };
+            let Ok(Some(plan)) = svc.load_external_background_resume_plan(task_id) else {
+                return;
+            };
+            if plan.dataset != XYZ_TILE_TASK_DATASET {
+                return;
+            }
+            let Some(item) = plan.items.first() else {
+                return;
+            };
+            let Some(spec_val) = item.payload.get("xyz_tile_spec") else {
+                return;
+            };
+            let Ok(mut spec) = serde_json::from_value::<XyzTileTaskSpec>(spec_val.clone()) else {
+                return;
+            };
+            spec.resume = true;
+            let Ok(resolved) = spec.validate_and_resolve() else {
+                return;
+            };
+            let total_tiles = item
+                .payload
+                .get("total_tiles")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    XyzTileCursor::new(
+                        resolved.bbox,
+                        resolved.polygon_rings.clone(),
+                        resolved.zoom_levels.clone(),
+                    )
+                    .count_total_tiles()
+                });
+            let pending_req = PendingExternalDownloadTaskRequest {
+                dataset: XYZ_TILE_TASK_DATASET.to_owned(),
+                provider_label: format!("XYZ Tiles ({})", resolved.effective_source_key),
+                item_id: item.item_id.clone(),
+                display_name: item.display_name.clone(),
+                acquisition_datetime: None,
+                bbox: Some(resolved.bbox),
+                output_root: plan.output_root.clone(),
+                estimated_bytes: item.estimated_bytes.max(1024),
+                frequencies: Vec::new(),
+                datasets: vec![resolved.export_format.as_str().to_owned()],
+                band: None,
+                product_level: None,
+                cache_key: Some(resolved.resume_fingerprint.clone()),
+                mosaic_adjacent_frames: false,
+            };
+            let app_data_dir = app_data_dir_resolver();
+            let sink = progress_sink_factory();
+            let _ = spawn_coordinator_for_task(
+                task_id.to_owned(),
+                item.item_id.clone(),
+                pending_req,
+                resolved,
+                total_tiles,
+                item.estimated_bytes.max(1024),
+                app_data_dir,
+                svc,
+                sink,
+                registry,
+                DEFAULT_MIN_FREE_DISK_BYTES,
+            );
+        }),
+    );
+}
+
+fn extract_offline_cleanup_target(
+    item: &insar_application_service::ExternalBackgroundResumeItem,
+) -> Option<(XyzExportFormat, PathBuf)> {
+    let output_path = item
+        .payload
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)?;
+    let format = item
+        .payload
+        .get("xyz_tile_spec")
+        .and_then(|spec| spec.get("export_format"))
+        .and_then(|v| serde_json::from_value::<XyzExportFormat>(v.clone()).ok())
+        .or_else(|| {
+            item.payload
+                .get("datasets")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|v| serde_json::from_value::<XyzExportFormat>(v.clone()).ok())
+        })
+        .or_else(|| {
+            match output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("pmtiles") => Some(XyzExportFormat::Pmtiles),
+                Some("mbtiles") => Some(XyzExportFormat::Mbtiles),
+                _ => None,
+            }
+        })?;
+    Some((format, output_path))
 }

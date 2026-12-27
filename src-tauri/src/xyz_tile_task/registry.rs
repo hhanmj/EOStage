@@ -3,7 +3,7 @@
 //! polling).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -136,6 +136,7 @@ impl Default for XyzTileControl {
 }
 
 struct RegistryEntry {
+    generation: u64,
     control: Arc<XyzTileControl>,
     handle: Option<JoinHandle<()>>,
 }
@@ -143,12 +144,14 @@ struct RegistryEntry {
 /// Process-wide registry mapping `task_id` to active `XyzTileControl` handles
 /// and coordinator thread handles.
 pub struct XyzTileTaskRegistry {
+    next_generation: AtomicU64,
     entries: Mutex<HashMap<String, RegistryEntry>>,
 }
 
 impl XyzTileTaskRegistry {
     pub fn new() -> Self {
         Self {
+            next_generation: AtomicU64::new(0),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -158,9 +161,9 @@ impl XyzTileTaskRegistry {
         REGISTRY.get_or_init(XyzTileTaskRegistry::new)
     }
 
-    /// Register a new active task. If an old finished entry exists, it is
-    /// replaced cleanly. Returns `None` if the task is already actively running.
-    pub fn try_register(&self, task_id: &str) -> Option<Arc<XyzTileControl>> {
+    /// Register a new active task with a monotonic generation token. Returns
+    /// `None` if the task is already actively running.
+    pub fn try_register(&self, task_id: &str) -> Option<(u64, Arc<XyzTileControl>)> {
         let mut guard = match self.entries.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -168,24 +171,28 @@ impl XyzTileTaskRegistry {
         if guard.contains_key(task_id) {
             return None;
         }
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let control = Arc::new(XyzTileControl::new());
         guard.insert(
             task_id.to_owned(),
             RegistryEntry {
+                generation,
                 control: Arc::clone(&control),
                 handle: None,
             },
         );
-        Some(control)
+        Some((generation, control))
     }
 
-    pub fn attach_handle(&self, task_id: &str, handle: JoinHandle<()>) {
+    pub fn attach_handle(&self, task_id: &str, generation: u64, handle: JoinHandle<()>) {
         let mut guard = match self.entries.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(entry) = guard.get_mut(task_id) {
-            entry.handle = Some(handle);
+            if entry.generation == generation {
+                entry.handle = Some(handle);
+            }
         }
     }
 
@@ -221,13 +228,19 @@ impl XyzTileTaskRegistry {
         true
     }
 
-    /// Remove a finished task from the registry.
-    pub fn mark_finished(&self, task_id: &str) {
+    /// Remove a finished task from the registry only if its generation matches
+    /// the caller's token so an exiting run never evicts a newly re-armed run.
+    pub fn mark_finished(&self, task_id: &str, generation: u64) {
         let mut guard = match self.entries.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.remove(task_id);
+        if guard
+            .get(task_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            guard.remove(task_id);
+        }
     }
 
     /// Detach and join the coordinator thread for a task (used in tests).

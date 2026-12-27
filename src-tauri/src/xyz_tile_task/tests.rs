@@ -202,6 +202,7 @@ fn pmtiles_v2_pause_drop_resume_finalize_integrity_and_dedup() {
                     fallback_ext: "png",
                 },
                 128,
+                None,
             )
             .expect("finalize PMTiles V2")
     };
@@ -289,6 +290,7 @@ fn mbtiles_disk_multi_batch_pause_resume_and_cancel() {
                 [114.0, 30.0, 115.0, 31.0],
                 10,
                 "png",
+                None,
             )
             .expect("finalize mbtiles")
     };
@@ -336,13 +338,14 @@ fn raw_folder_resumable_skip_existing_and_ssrf_guards() {
     let tiles_root = dir.join("tiles_out");
     let png = make_valid_1x1_png(200, 100, 50);
 
-    let mut session = RawFolderTileSession::open_or_resume(&tiles_root, true).expect("open raw");
+    let mut session =
+        RawFolderTileSession::open_or_resume(&tiles_root, "raw-fp-001", true).expect("open raw");
     assert!(!session.contains_tile(5, 10, 12).expect("not present"));
     session
         .write_tile(5, 10, 12, &png, "png")
         .expect("write raw tile");
     assert!(session.contains_tile(5, 10, 12).expect("now present"));
-    let summary = session.finalize().expect("finalize raw");
+    let summary = session.finalize(None).expect("finalize raw");
     assert_eq!(summary.tile_count, 1);
     assert!(tiles_root.join("5/10/12.png").is_file());
 
@@ -639,4 +642,920 @@ fn end_to_end_loopback_submit_pause_resume_and_cancel() {
         .any(|e| e.phase == TileDownloadPhase::Cancelled));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p0_1_provider_routed_xyz_rearm_never_invokes_fallback_hook() {
+    use insar_application_service::UnifiedTaskAction;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = unique_temp_dir("p0_1_provider_rearm");
+    let store_path = dir.join("store.sqlite");
+    let app_data_dir = dir.join("app_data");
+    let output_dir = dir.join("outputs");
+    fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+    fs::create_dir_all(&output_dir).expect("mkdir outputs");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(store_path),
+    ));
+    service.startup().expect("startup service");
+
+    let fallback_invocations = Arc::new(AtomicUsize::new(0));
+    let fallback_ref = Arc::clone(&fallback_invocations);
+    service.set_external_download_rearm_hook(Arc::new(move |_task_id| {
+        fallback_ref.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let registry: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+    let app_dir_clone = app_data_dir.clone();
+    crate::xyz_tile_task::install_xyz_tile_hooks_for_service_and_registry(
+        Arc::clone(&service),
+        Arc::new(move || app_dir_clone.clone()),
+        Arc::new(|| None),
+        registry,
+    );
+
+    let server = MockTileServer::start(Duration::from_millis(25));
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(server.base_url.clone()),
+        bbox: [0.0, 0.0, 45.0, 45.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![4],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        output_name: Some("p0_1_rearm".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(2),
+        resume: true,
+        custom_headers: None,
+        display_name: Some("P0-1 Rearm Routing".to_owned()),
+        allow_loopback_for_test: true,
+    };
+
+    let resp = submit_xyz_tile_download_task_with_registry(
+        Arc::clone(&service),
+        app_data_dir,
+        spec,
+        None,
+        registry,
+        0,
+    )
+    .expect("submit task");
+
+    let paused = service
+        .task_action(
+            resp.task_id.clone(),
+            resp.revision,
+            UnifiedTaskAction::Pause,
+        )
+        .expect("pause task");
+    let _resumed = service
+        .task_action(
+            resp.task_id.clone(),
+            paused.revision,
+            UnifiedTaskAction::Resume,
+        )
+        .expect("resume task");
+
+    registry.join_task(&resp.task_id);
+    assert_eq!(
+        fallback_invocations.load(Ordering::SeqCst),
+        0,
+        "legacy fallback re-arm hook must NEVER execute for open_geodata.xyz_tiles tasks"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p0_2_ssrf_serde_skip_ipv6_tunnels_fail_closed_dns_and_cross_origin_header_strip() {
+    use std::net::Ipv6Addr;
+
+    // 1. JSON deserialization must ignore `allow_loopback_for_test: true` via #[serde(skip)].
+    let loopback_tpl = ["http", "://127.0.0.1:8080/{z}/{x}/{y}.png"].concat();
+    let raw_json = serde_json::json!({
+        "source_key": "custom_xyz",
+        "custom_url_template": loopback_tpl,
+        "bbox": [0.0, 0.0, 1.0, 1.0],
+        "zoom_levels": [4],
+        "export_format": "pmtiles",
+        "output_dir": "/tmp/eostage_test",
+        "allow_loopback_for_test": true
+    });
+    let parsed: XyzTileTaskSpec =
+        serde_json::from_value(raw_json).expect("deserialize XyzTileTaskSpec");
+    assert!(
+        !parsed.allow_loopback_for_test,
+        "allow_loopback_for_test must never be settable from IPC JSON"
+    );
+    assert!(
+        parsed.validate_and_resolve().is_err(),
+        "loopback URL from deserialized JSON must be rejected by SSRF guard"
+    );
+
+    // 2. NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), and deprecated ::/96 must be blocked.
+    let nat64_well_known: Ipv6Addr = "64:ff9b::10.0.0.1".parse().expect("parse nat64");
+    let nat64_local: Ipv6Addr = "64:ff9b:1::10.0.0.1".parse().expect("parse nat64 local");
+    let six_to_four: Ipv6Addr = "2002:7f00:0001::1".parse().expect("parse 6to4");
+    let ipv4_compat: Ipv6Addr = "::10.0.0.1".parse().expect("parse ipv4-compat");
+    assert!(is_blocked_ip(IpAddr::V6(nat64_well_known), false));
+    assert!(is_blocked_ip(IpAddr::V6(nat64_local), false));
+    assert!(is_blocked_ip(IpAddr::V6(six_to_four), false));
+    assert!(is_blocked_ip(IpAddr::V6(ipv4_compat), false));
+
+    // 3. DNS verification must fail closed on unresolvable hostnames, empty results,
+    //    and rebinding to blocked IPs (independent of local FakeIP TUN proxies).
+    let unresolvable_url =
+        reqwest::Url::parse("https://nonexistent-host-xyz.invalid:443/0/0/0.png")
+            .expect("parse unresolvable url");
+    let dns_err = crate::xyz_tile_task::worker::verify_dns_ssrf_with_resolver(
+        &unresolvable_url,
+        false,
+        |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "simulated NXDOMAIN",
+            ))
+        },
+    )
+    .expect_err("verify_dns_ssrf must fail closed when DNS resolution fails");
+    assert!(dns_err.contains("XYZ_SSRF_DNS_RESOLUTION_FAILED"));
+    let empty_err = crate::xyz_tile_task::worker::verify_dns_ssrf_with_resolver(
+        &unresolvable_url,
+        false,
+        |_, _| Ok(Vec::new()),
+    )
+    .expect_err("verify_dns_ssrf must fail closed when DNS returns zero addresses");
+    assert!(empty_err.contains("XYZ_SSRF_DNS_RESOLUTION_FAILED"));
+    let rebind_err = crate::xyz_tile_task::worker::verify_dns_ssrf_with_resolver(
+        &unresolvable_url,
+        false,
+        |_, port| {
+            Ok(vec![std::net::SocketAddr::from((
+                [169, 254, 169, 254],
+                port,
+            ))])
+        },
+    )
+    .expect_err("verify_dns_ssrf must block metadata IP returned by DNS");
+    assert!(rebind_err.contains("XYZ_SSRF_DNS_BLOCKED"));
+    let direct_blocked_url =
+        reqwest::Url::parse("https://[64:ff9b::10.0.0.1]:443/0/0/0.png").expect("parse ipv6");
+    assert!(crate::xyz_tile_task::worker::verify_dns_ssrf(&direct_blocked_url, false).is_err());
+
+    // 4. Cross-origin redirect (different port on loopback) must strip Authorization header.
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let captured_req = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_req);
+    let png = make_valid_1x1_png(88, 99, 111);
+    let png_for_target = png.clone();
+    let target_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = target_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if let Ok(mut guard) = captured_clone.lock() {
+                *guard = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_for_target.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&png_for_target);
+            let _ = stream.flush();
+        }
+    });
+
+    let redirect_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind redirect");
+    let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+    let redirect_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = redirect_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let loc = format!("{}://{target_addr}/final.png", "http");
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = unique_temp_dir("p0_2_redirect_strip");
+    let output_dir = dir.join("out");
+    let app_data_dir = dir.join("app");
+    fs::create_dir_all(&output_dir).expect("mkdir out");
+    fs::create_dir_all(&app_data_dir).expect("mkdir app");
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(
+        "Authorization".to_owned(),
+        "Bearer top-secret-token".to_owned(),
+    );
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!(
+            "{}://{redirect_addr}/{{z}}/{{x}}/{{y}}.png",
+            "http"
+        )),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        output_name: Some("redirect_strip".to_owned()),
+        max_qps: Some(16.0),
+        concurrency: Some(1),
+        resume: false,
+        custom_headers: Some(headers),
+        display_name: None,
+        allow_loopback_for_test: true,
+    };
+    let resolved = spec.validate_and_resolve().expect("resolve redirect spec");
+    let control = Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new());
+    let tracker = Arc::new(crate::xyz_tile_task::telemetry::TileProgressTracker::new(
+        "t-redirect".to_owned(),
+        "item-redirect".to_owned(),
+        1,
+        1024,
+        None,
+        None,
+    ));
+    let outcome = crate::xyz_tile_task::worker::run_tile_download_pipeline(
+        &resolved,
+        &app_data_dir,
+        control,
+        tracker,
+        0,
+    );
+    let _ = redirect_handle.join();
+    let _ = target_handle.join();
+    assert!(
+        matches!(
+            outcome,
+            crate::xyz_tile_task::worker::WorkerRunOutcome::Completed(_)
+        ),
+        "expected cross-origin redirect to succeed without leaking auth header"
+    );
+    let raw_target_req = captured_req
+        .lock()
+        .expect("lock captured")
+        .to_ascii_lowercase();
+    assert!(
+        !raw_target_req.contains("authorization:") && !raw_target_req.contains("top-secret-token"),
+        "cross-origin redirect MUST strip Authorization header, got: {raw_target_req}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_1_target_lock_and_raw_folder_fingerprint_accounting_cleanup() {
+    use crate::xyz_tile_task::writers::XyzTileWriterSession;
+
+    let dir = unique_temp_dir("p1_1_lock_raw");
+    let pmtiles_dest = dir.join("locked.pmtiles");
+
+    // 1. Concurrent writer session on same target path must be rejected by XyzTargetLockGuard.
+    let session1 =
+        XyzTileWriterSession::open(XyzExportFormat::Pmtiles, &pmtiles_dest, "fp-lock-1", true)
+            .expect("first session acquires lock");
+    let err =
+        XyzTileWriterSession::open(XyzExportFormat::Pmtiles, &pmtiles_dest, "fp-lock-1", true)
+            .err()
+            .expect("second concurrent session must fail with lock error");
+    assert!(
+        err.contains("XYZ_TARGET_LOCKED"),
+        "expected XYZ_TARGET_LOCKED error, got: {err}"
+    );
+    drop(session1);
+
+    // After drop, lock is released and opening succeeds again.
+    let session2 =
+        XyzTileWriterSession::open(XyzExportFormat::Pmtiles, &pmtiles_dest, "fp-lock-1", true)
+            .expect("session after drop acquires lock");
+    session2.abort_and_cleanup();
+
+    // 2. RawFolderTileSession: fingerprint metadata, resume byte/tile accounting, and abort cleanup.
+    let raw_dir = dir.join("raw_tiles");
+    let png = make_valid_1x1_png(12, 34, 56);
+    {
+        let mut s =
+            RawFolderTileSession::open_or_resume(&raw_dir, "raw-fp-A", true).expect("open raw A");
+        s.write_tile(6, 10, 20, &png, "png").expect("write raw 1");
+        assert!(raw_dir.join(".eostage_raw_tile_meta.json").is_file());
+        s.pause_and_flush().expect("pause raw A");
+    }
+    {
+        let s =
+            RawFolderTileSession::open_or_resume(&raw_dir, "raw-fp-A", true).expect("resume raw A");
+        assert!(s.contains_tile(6, 10, 20).expect("contains resumed tile"));
+        let summary = s.finalize(None).expect("finalize resumed raw A");
+        assert_eq!(summary.tile_count, 1);
+        assert_eq!(summary.bytes_written, png.len() as u64);
+    }
+
+    // Abort on a fresh owned staging folder cleans up staged tiles and metadata.
+    let raw_cancel = dir.join("raw_cancel");
+    let mut s_cancel = RawFolderTileSession::open_or_resume(&raw_cancel, "raw-fp-cancel", false)
+        .expect("open raw cancel");
+    s_cancel
+        .write_tile(6, 1, 2, &png, "png")
+        .expect("write raw cancel tile");
+    s_cancel.abort_and_cleanup();
+    assert!(
+        !raw_cancel.exists(),
+        "abort_and_cleanup must remove owned staging dir"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_2_mid_packaging_cancel_and_offline_sidecar_cleanup() {
+    use crate::xyz_tile_task::registry::XyzTileControl;
+    use crate::xyz_tile_task::writers::cleanup_offline_xyz_sidecars;
+
+    let dir = unique_temp_dir("p1_2_cancel_packaging");
+    let dest = dir.join("packaging_cancel.pmtiles");
+    let png = make_valid_1x1_png(40, 80, 120);
+
+    // 1. Mid-packaging cancellation aborts finalize cleanly and removes all sidecars.
+    let mut session =
+        PmTilesStreamingSessionV2::open_or_resume(&dest, "fp-pack-cancel", false).expect("open");
+    for x in 0..16u32 {
+        session.write_tile(8, x, 10, &png).expect("write tile");
+    }
+    let control = XyzTileControl::new();
+    control.request_cancel();
+    let res = session.finalize(
+        PmTilesWriteMetadata {
+            name: "Cancelled Pack",
+            description: "desc",
+            bounds_wgs84: [0.0, 0.0, 1.0, 1.0],
+            center_zoom: 8,
+            fallback_ext: "png",
+        },
+        Some(&control),
+    );
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.contains("PMTILES_V2_CANCELLED")),
+        "expected PMTILES_V2_CANCELLED on mid-packaging cancel, got: {res:?}"
+    );
+    assert!(
+        !dest.exists(),
+        "cancelled packaging must not create dest file"
+    );
+    let (data_path, index_path, leaves_path, final_path) =
+        PmTilesStreamingSessionV2::sidecar_paths(&dest);
+    assert!(!data_path.exists());
+    assert!(!index_path.exists());
+    assert!(!leaves_path.exists());
+    assert!(!final_path.exists());
+
+    // 2. Offline sidecar cleanup removes paused sidecars while leaving finalized files intact.
+    let paused_dest = dir.join("paused_offline.pmtiles");
+    {
+        let mut s = PmTilesStreamingSessionV2::open_or_resume(&paused_dest, "fp-offline", true)
+            .expect("open paused");
+        s.write_tile(8, 1, 1, &png).expect("write");
+        s.pause_and_flush().expect("pause");
+    }
+    let (p_data, p_index, _, _) = PmTilesStreamingSessionV2::sidecar_paths(&paused_dest);
+    assert!(p_data.exists() && p_index.exists());
+    // Also place a finalized dummy dest file to confirm offline sidecar cleanup never deletes it.
+    fs::write(&paused_dest, b"finalized-sentinel").expect("write sentinel");
+    cleanup_offline_xyz_sidecars(XyzExportFormat::Pmtiles, &paused_dest);
+    assert!(!p_data.exists());
+    assert!(!p_index.exists());
+    assert!(
+        paused_dest.is_file(),
+        "cleanup_offline_xyz_sidecars must not delete finalized destination archive"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_3_pmtiles_8mib_cap_raster_only_and_tiny_root_leaf_dir_split() {
+    use crate::xyz_tile_task::pmtiles_v2::MAX_PMTILES_TILE_BYTES;
+
+    let dir = unique_temp_dir("p1_3_pmtiles_caps");
+    let dest = dir.join("caps.pmtiles");
+    let mut session =
+        PmTilesStreamingSessionV2::open_or_resume(&dest, "fp-caps", false).expect("open");
+
+    // 1. Oversized tile (>8 MiB) must be rejected.
+    let mut oversized = make_valid_1x1_png(1, 2, 3);
+    oversized.resize(MAX_PMTILES_TILE_BYTES + 1, 0);
+    assert!(
+        session.write_tile(8, 1, 1, &oversized).is_err(),
+        "PMTiles writer must reject tiles exceeding MAX_PMTILES_TILE_BYTES"
+    );
+
+    // 2. Non-raster (e.g. MVT/arbitrary binary) payload must be rejected for PMTiles.
+    let fake_mvt = vec![0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81];
+    assert!(
+        session.write_tile(8, 1, 2, &fake_mvt).is_err(),
+        "PMTiles writer must reject non-raster tile payloads"
+    );
+
+    // 3. Tiny root directory limit must split cleanly into leaf directories with zero leaked sidecars.
+    for i in 0..80u32 {
+        let unique_png = make_valid_1x1_png((i % 251) as u8, ((i * 5) % 251) as u8, 42);
+        session
+            .write_tile(9, 100 + i, 200 + (i % 3), &unique_png)
+            .expect("write valid png");
+    }
+    let summary = session
+        .finalize_with_root_limit(
+            PmTilesWriteMetadata {
+                name: "Tiny Root Split",
+                description: "desc",
+                bounds_wgs84: [10.0, 10.0, 11.0, 11.0],
+                center_zoom: 9,
+                fallback_ext: "png",
+            },
+            64,
+            None,
+        )
+        .expect("finalize with tiny root limit");
+    assert!(summary.leaf_dirs_len > 0);
+    let (_, _, leaves_path, final_path) = PmTilesStreamingSessionV2::sidecar_paths(&dest);
+    assert!(!leaves_path.exists());
+    assert!(!final_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_4_polygon_holes_nonfinite_zoom_clamp_and_gcj02_bbox_shift() {
+    use crate::xyz_tile_task::spec::{bbox_wgs84_to_gcj02, substitute_sample_template};
+
+    // 1. GeoJSON polygon with interior hole must exclude tiles strictly inside the hole.
+    let bbox = [114.0, 30.0, 115.0, 31.0];
+    let outer = vec![
+        [114.05, 30.05],
+        [114.95, 30.05],
+        [114.95, 30.95],
+        [114.05, 30.95],
+        [114.05, 30.05],
+    ];
+    let hole = vec![
+        [114.30, 30.30],
+        [114.70, 30.30],
+        [114.70, 30.70],
+        [114.30, 30.70],
+        [114.30, 30.30],
+    ];
+    let without_hole: HashSet<(u32, u32, u32)> =
+        XyzTileCursor::new(bbox, Some(vec![outer.clone()]), vec![11]).collect();
+    let with_hole: HashSet<(u32, u32, u32)> =
+        XyzTileCursor::new(bbox, Some(vec![outer, hole]), vec![11]).collect();
+    assert!(
+        with_hole.len() < without_hole.len(),
+        "interior hole must exclude tiles inside hole: with_hole={}, without_hole={}",
+        with_hole.len(),
+        without_hole.len()
+    );
+
+    // 2. Non-finite polygon coordinates must be rejected in spec validation.
+    let dir = unique_temp_dir("p1_4_validation");
+    let bad_poly_spec = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        wayback_release: None,
+        custom_url_template: None,
+        bbox,
+        aoi_polygon_rings: Some(vec![vec![
+            [114.1, 30.1],
+            [f64::NAN, 30.1],
+            [114.2, 30.2],
+            [114.1, 30.1],
+        ]]),
+        aoi_geojson: None,
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: dir.to_string_lossy().into_owned(),
+        output_name: None,
+        max_qps: None,
+        concurrency: None,
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: false,
+    };
+    assert!(
+        bad_poly_spec.validate_and_resolve().is_err(),
+        "non-finite polygon coordinates must be rejected"
+    );
+
+    // 3. Zoom > 26 must be clamped cleanly in XyzTileCursor without shift overflow.
+    let high_z_cursor = XyzTileCursor::new([114.3, 30.5, 114.3001, 30.5001], None, vec![30]);
+    assert!(high_z_cursor.count_total_tiles() > 0);
+
+    // 4. GCJ-02 source shifts resolved.bbox to match GCJ-02 polygon CRS, and {s} template substitution works.
+    let tpl_s = ["https", "://tile0{s}.example.org/{z}/{x}/{y}.png"].concat();
+    let expected_s = ["https", "://tile0a.example.org/1/1/1.png"].concat();
+    assert_eq!(substitute_sample_template(&tpl_s), expected_s);
+
+    let gcj_spec = XyzTileTaskSpec {
+        source_key: "gaode_satellite".to_owned(),
+        wayback_release: None,
+        custom_url_template: None,
+        bbox: [116.3, 39.8, 116.5, 40.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: dir.to_string_lossy().into_owned(),
+        output_name: Some("gcj_bbox_test".to_owned()),
+        max_qps: None,
+        concurrency: None,
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: false,
+    };
+    let resolved_gcj = gcj_spec.validate_and_resolve().expect("resolve gcj spec");
+    assert!(resolved_gcj.is_gcj02);
+    let expected_gcj_bbox = bbox_wgs84_to_gcj02([116.3, 39.8, 116.5, 40.0]);
+    assert_eq!(resolved_gcj.bbox, expected_gcj_bbox);
+    assert!(
+        (resolved_gcj.bbox[0] - 116.3).abs() > 1e-4,
+        "GCJ-02 bbox in Beijing must be shifted from WGS84"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_5_custom_url_placeholders_source_key_allowlist_and_tianditu_preflight() {
+    use crate::xyz_tile_task::spec::{build_async_xyz_tile_url, xyz_to_quadkey};
+
+    // 1. QuadKey, {-y}, custom_tms {y}, {s}, and percent-encoded {tk}.
+    assert_eq!(xyz_to_quadkey(3, 3, 5), "213");
+    let quad_tpl = ["https", "://tiles.example.org/q/{q}.png?tk={tk}&s={s}"].concat();
+    let quad_url = build_async_xyz_tile_url("custom_xyz", &quad_tpl, 3, 3, 5, "a b+c");
+    assert!(quad_url.contains("/q/213.png"));
+    assert!(quad_url.contains("tk=a%20b%2Bc"));
+    assert!(!quad_url.contains("{s}"));
+
+    let neg_y_tpl = ["https", "://tiles.example.org/{z}/{x}/{-y}.png"].concat();
+    let neg_y_url = build_async_xyz_tile_url("custom_xyz", &neg_y_tpl, 3, 3, 5, "");
+    assert_eq!(
+        neg_y_url,
+        ["https", "://tiles.example.org/3/3/2.png"].concat()
+    );
+
+    let tms_tpl = ["https", "://tiles.example.org/{z}/{x}/{y}.png"].concat();
+    let tms_url = build_async_xyz_tile_url("custom_tms", &tms_tpl, 3, 3, 5, "");
+    assert_eq!(
+        tms_url,
+        ["https", "://tiles.example.org/3/3/2.png"].concat()
+    );
+
+    // 2. Bare `esri_wayback` without release and unknown source keys must be rejected.
+    let dir = unique_temp_dir("p1_5_source_keys");
+    let base_spec = |source_key: &str| XyzTileTaskSpec {
+        source_key: source_key.to_owned(),
+        wayback_release: None,
+        custom_url_template: None,
+        bbox: [114.0, 30.0, 114.1, 30.1],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: dir.to_string_lossy().into_owned(),
+        output_name: None,
+        max_qps: None,
+        concurrency: None,
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: false,
+    };
+    assert!(
+        base_spec("esri_wayback").validate_and_resolve().is_err(),
+        "bare esri_wayback without wayback_release must fail validation"
+    );
+    assert!(
+        base_spec("unknown_provider_xyz")
+            .validate_and_resolve()
+            .is_err(),
+        "unknown source_key must fail validation"
+    );
+
+    // 3. Tianditu preflight must fail fast before creating a task when no tokens exist.
+    let store_path = dir.join("store.sqlite");
+    let app_data_dir = dir.join("empty_app_data");
+    fs::create_dir_all(&app_data_dir).expect("mkdir empty_app_data");
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(store_path),
+    ));
+    service.startup().expect("startup service");
+    let registry: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+    let tdt_err = submit_xyz_tile_download_task_with_registry(
+        service,
+        app_data_dir,
+        base_spec("tianditu_satellite"),
+        None,
+        registry,
+        0,
+    )
+    .expect_err("tianditu without tokens must fail fast");
+    assert!(
+        tdt_err.contains("XYZ_MISSING_TIANDITU_TOKEN"),
+        "expected XYZ_MISSING_TIANDITU_TOKEN, got: {tdt_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_1_windows_reserved_device_stems() {
+    use crate::xyz_tile_task::spec::sanitize_output_stem;
+
+    assert_eq!(sanitize_output_stem("CON"), "xyz_CON");
+    assert_eq!(sanitize_output_stem("nul"), "xyz_nul");
+    assert_eq!(sanitize_output_stem("COM1"), "xyz_COM1");
+    assert_eq!(sanitize_output_stem("lpt9"), "xyz_lpt9");
+    assert!(sanitize_output_stem("CON.pmtiles").starts_with("xyz_"));
+    assert_eq!(sanitize_output_stem("normal_name"), "normal_name");
+}
+
+#[test]
+fn p2_2_low_disk_headroom_pauses_and_preserves_sidecars() {
+    use insar_core::TaskLifecycleStatus;
+
+    let dir = unique_temp_dir("p2_2_low_disk");
+    let store_path = dir.join("store.sqlite");
+    let app_data_dir = dir.join("app_data");
+    let output_dir = dir.join("outputs");
+    fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+    fs::create_dir_all(&output_dir).expect("mkdir outputs");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(store_path),
+    ));
+    service.startup().expect("startup service");
+    let registry: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+
+    let server = MockTileServer::start(Duration::ZERO);
+    let events: Arc<Mutex<Vec<TileDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_ref = Arc::clone(&events);
+    let sink: ProgressSink = Arc::new(move |p: &TileDownloadProgress| {
+        if let Ok(mut guard) = events_ref.lock() {
+            guard.push(p.clone());
+        }
+    });
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(server.base_url.clone()),
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![4],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        output_name: Some("low_disk_pause".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: true,
+    };
+
+    // Request u64::MAX free bytes so disk headroom check triggers immediately before Packaging.
+    let resp = submit_xyz_tile_download_task_with_registry(
+        Arc::clone(&service),
+        app_data_dir,
+        spec,
+        Some(sink),
+        registry,
+        u64::MAX,
+    )
+    .expect("submit low-disk task");
+    registry.join_task(&resp.task_id);
+
+    let captured = events.lock().expect("lock events").clone();
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.phase == TileDownloadPhase::Paused),
+        "low disk headroom must pause task instead of failing"
+    );
+    let (status, _) = service
+        .task_lifecycle_status_and_revision(&resp.task_id)
+        .expect("query status")
+        .expect("task exists");
+    assert_eq!(
+        status,
+        TaskLifecycleStatus::Paused,
+        "Download Center task row must transition to Paused on low disk headroom"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_3_hard_failure_fails_task_sparse_404_completes_and_progress_excludes_failed() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    // 1. TileProgressTracker excludes failed_tiles from completed_tiles.
+    let tracker = TileProgressTracker::new(
+        "t-prog".to_owned(),
+        "item-prog".to_owned(),
+        10,
+        10_000,
+        None,
+        None,
+    );
+    tracker.record_completed(1000);
+    tracker.record_failed();
+    let snap = tracker.snapshot();
+    assert_eq!(snap.completed_tiles, 1);
+    assert_eq!(snap.failed_tiles, 1);
+
+    // 2. Server returning HTTP 500 must fail the task with sidecars preserved.
+    let listener_500 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind 500");
+    listener_500.set_nonblocking(true).expect("nonblocking 500");
+    let addr_500 = listener_500.local_addr().expect("addr 500");
+    let stop_500 = Arc::new(AtomicBool::new(false));
+    let stop_500_ref = Arc::clone(&stop_500);
+    let h500 = thread::spawn(move || {
+        while !stop_500_ref.load(Ordering::Relaxed) {
+            match listener_500.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("p2_3_hard_vs_404");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let spec_500 = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!("{}://{addr_500}/{{z}}/{{x}}/{{y}}.png", "http")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("hard_500".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: true,
+    };
+    let resolved_500 = spec_500.validate_and_resolve().expect("resolve 500");
+    let outcome_500 = run_tile_download_pipeline(
+        &resolved_500,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-500".to_owned(),
+            "i-500".to_owned(),
+            1,
+            1024,
+            None,
+            None,
+        )),
+        0,
+    );
+    stop_500.store(true, Ordering::Relaxed);
+    let _ = h500.join();
+    assert!(
+        matches!(outcome_500, WorkerRunOutcome::Failed(_)),
+        "HTTP 500 hard tile failure must fail the task instead of completing silently"
+    );
+    assert!(!resolved_500.output_path.exists());
+
+    // 3. Server returning 404 for one tile and 200 for the rest must still complete cleanly.
+    let listener_404 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind 404");
+    listener_404.set_nonblocking(true).expect("nonblocking 404");
+    let addr_404 = listener_404.local_addr().expect("addr 404");
+    let stop_404 = Arc::new(AtomicBool::new(false));
+    let stop_404_ref = Arc::clone(&stop_404);
+    let png = Arc::new(make_valid_1x1_png(55, 155, 255));
+    let req_idx = Arc::new(AtomicU64::new(0));
+    let h404 = thread::spawn(move || {
+        while !stop_404_ref.load(Ordering::Relaxed) {
+            match listener_404.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let n = req_idx.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = s.write_all(header.as_bytes());
+                        let _ = s.write_all(&png);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let spec_404 = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!("{}://{addr_404}/{{z}}/{{x}}/{{y}}.png", "http")),
+        bbox: [-10.0, -10.0, 10.0, 10.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![2],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("sparse_404".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: true,
+        custom_headers: None,
+        display_name: None,
+        allow_loopback_for_test: true,
+    };
+    let resolved_404 = spec_404.validate_and_resolve().expect("resolve 404");
+    let outcome_404 = run_tile_download_pipeline(
+        &resolved_404,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-404".to_owned(),
+            "i-404".to_owned(),
+            4,
+            4096,
+            None,
+            None,
+        )),
+        0,
+    );
+    stop_404.store(true, Ordering::Relaxed);
+    let _ = h404.join();
+    assert!(
+        matches!(outcome_404, WorkerRunOutcome::Completed(_)),
+        "sparse 404 coverage miss must still complete when other tiles succeed, got: {outcome_404:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_4_registry_generation_guards_stale_mark_finished() {
+    let reg = XyzTileTaskRegistry::new();
+    let (gen1, _ctrl1) = reg.try_register("task-gen").expect("register gen1");
+    assert!(reg.is_active("task-gen"));
+    reg.mark_finished("task-gen", gen1);
+    assert!(!reg.is_active("task-gen"));
+
+    let (gen2, _ctrl2) = reg.try_register("task-gen").expect("register gen2");
+    assert!(gen2 > gen1);
+    // Stale worker finishing with gen1 must NOT evict gen2!
+    reg.mark_finished("task-gen", gen1);
+    assert!(
+        reg.is_active("task-gen"),
+        "stale generation mark_finished must not evict a newer active task generation"
+    );
+    reg.mark_finished("task-gen", gen2);
+    assert!(!reg.is_active("task-gen"));
 }
