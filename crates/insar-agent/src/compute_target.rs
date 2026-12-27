@@ -311,7 +311,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn contains_shell_metachar(s: &str) -> bool {
+pub(crate) fn contains_shell_metachar(s: &str) -> bool {
     s.bytes()
         .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'$' | b'\n' | b'\r'))
 }
@@ -396,7 +396,7 @@ fn is_disallowed_ipv4(v4: Ipv4Addr, disallow_private: bool) -> bool {
         || (disallow_private && (v4.is_private() || is_cgnat))
 }
 
-fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
+pub(crate) fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -444,7 +444,7 @@ fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
 /// Validates an RFC 1123 hostname, canonical dotted-quad IPv4 literal, or
 /// bracketed IPv6 literal. Rejects trailing dots and non-canonical numeric IPv4
 /// forms (decimal, octal, hex, or 2-3 part shorthand).
-fn is_valid_hostname(host: &str) -> bool {
+pub(crate) fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty()
         || host.len() > 253
         || host.starts_with('-')
@@ -485,7 +485,7 @@ fn is_valid_hostname(host: &str) -> bool {
         .is_some_and(|b| b.is_ascii_alphabetic())
 }
 
-fn is_valid_ssh_username(user: &str) -> bool {
+pub(crate) fn is_valid_ssh_username(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= MAX_IDENTIFIER_LEN
         && !user.starts_with('-')
@@ -494,7 +494,7 @@ fn is_valid_ssh_username(user: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn is_valid_strict_identifier(value: &str) -> bool {
+pub(crate) fn is_valid_strict_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_IDENTIFIER_LEN
         && !value.starts_with('-')
@@ -503,7 +503,7 @@ fn is_valid_strict_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn validate_abs_posix_path(path: &str, label: &str) -> Result<(), DataUriParseError> {
+pub(crate) fn validate_abs_posix_path(path: &str, label: &str) -> Result<(), DataUriParseError> {
     reject_path_traversal(path)?;
     if path.is_empty() || !path.starts_with('/') {
         return Err(DataUriParseError::InvalidFormat(format!(
@@ -1108,7 +1108,7 @@ fn validate_allowed_remote_roots(roots: &[String]) -> Result<(), ComputeTargetEr
     Ok(())
 }
 
-fn is_blocked_runtime_env_key(key: &str) -> bool {
+pub(crate) fn is_blocked_runtime_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     matches!(
         upper.as_str(),
