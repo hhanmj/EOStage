@@ -2354,103 +2354,146 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                         }
                     }
                 }
-                // Parse observed on-disk MintPy workspace artifacts (`mode_quality.json` and
-                // `smallbaselineApp.cfg`) BEFORE falling back to recipe default `effective_params`.
+                // Precedence order for MintPy/preset config metrics:
+                // 1. Explicit user overrides in `manifest.param_overrides`
+                // 2. Observed on-disk workspace artifacts (`mode_quality.json` / `smallbaselineApp.cfg`)
+                //    (guarded against symlinks and > 1 MiB files; `mode_quality.json` skipped when
+                //    `post_process` is stale or `tropo_method` was explicitly overridden)
+                // 3. Recipe defaults in `insp.effective_params`
+                const PARAM_KEY_ALIASES: &[(&str, &[&str])] = &[
+                    ("tropo_method", &["tropo_method", "tropoMethod"]),
+                    (
+                        "study_area_preset_id",
+                        &["study_area_preset_id", "preset_id", "studyAreaPresetId"],
+                    ),
+                    ("deramp", &["deramp", "deramp_method", "derampMethod"]),
+                    ("sensor_band", &["sensor_band", "sensorBand"]),
+                    (
+                        "unwrap_conn_comp_min_area",
+                        &["unwrap_conn_comp_min_area", "unwrapConnCompMinArea"],
+                    ),
+                    ("posting_m", &["posting_m", "postingM", "pixel_spacing_m"]),
+                    ("product_type", &["product_type", "productType"]),
+                ];
+                for (dest, keys) in PARAM_KEY_ALIASES {
+                    for k in *keys {
+                        if let Some(v) = insp.manifest.param_overrides.get(*k) {
+                            merged_metrics.insert((*dest).to_owned(), v.clone());
+                            break;
+                        }
+                    }
+                }
+                let explicit_tropo_override =
+                    insp.manifest.param_overrides.contains_key("tropo_method")
+                        || insp.manifest.param_overrides.contains_key("tropoMethod");
+                let post_process_stale = insp
+                    .qc_reports
+                    .iter()
+                    .any(|qc| qc.node_id == "post_process" && qc.stale_due_to_override);
+                if explicit_tropo_override || post_process_stale {
+                    merged_metrics.remove("corrected_mode");
+                }
+                const MAX_INSPECT_FILE_BYTES: u64 = 1_048_576;
+                let is_safe_dir = |p: &Path| -> bool {
+                    fs::symlink_metadata(p)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+                };
+                let read_safe_file = |p: &Path| -> Option<String> {
+                    let meta = fs::symlink_metadata(p).ok()?;
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || meta.len() > MAX_INSPECT_FILE_BYTES
+                    {
+                        return None;
+                    }
+                    fs::read_to_string(p).ok()
+                };
                 if let Some(ref ws_dir_str) = insp.manifest.linked_mintpy_workspace_dir {
                     let ws_dir = Path::new(ws_dir_str);
-                    for mq_path in [
-                        ws_dir.join("mintpy/.eostage/mode_quality.json"),
-                        ws_dir.join(".eostage/mode_quality.json"),
-                    ] {
-                        if let Ok(raw) = fs::read_to_string(&mq_path) {
-                            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                                if let Some(cm) = val
-                                    .get("corrected_mode")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
-                                {
-                                    merged_metrics
-                                        .entry("corrected_mode".to_owned())
-                                        .or_insert_with(|| json!(cm));
+                    if is_safe_dir(ws_dir) {
+                        let mintpy_dir = ws_dir.join("mintpy");
+                        let mintpy_dir_safe = is_safe_dir(&mintpy_dir);
+                        if !explicit_tropo_override && !post_process_stale {
+                            let mut mq_candidates = Vec::with_capacity(2);
+                            if mintpy_dir_safe && is_safe_dir(&mintpy_dir.join(".eostage")) {
+                                mq_candidates.push(mintpy_dir.join(".eostage/mode_quality.json"));
+                            }
+                            if is_safe_dir(&ws_dir.join(".eostage")) {
+                                mq_candidates.push(ws_dir.join(".eostage/mode_quality.json"));
+                            }
+                            for mq_path in mq_candidates {
+                                if let Some(raw) = read_safe_file(&mq_path) {
+                                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                        if let Some(cm) = val
+                                            .get("corrected_mode")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| {
+                                                !s.is_empty() && !s.eq_ignore_ascii_case("unknown")
+                                            })
+                                        {
+                                            merged_metrics
+                                                .entry("corrected_mode".to_owned())
+                                                .or_insert_with(|| json!(cm));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let mut cfg_candidates = Vec::with_capacity(2);
+                        if mintpy_dir_safe {
+                            cfg_candidates.push(mintpy_dir.join("smallbaselineApp.cfg"));
+                        }
+                        cfg_candidates.push(ws_dir.join("smallbaselineApp.cfg"));
+                        for cfg_path in cfg_candidates {
+                            if let Some(raw) = read_safe_file(&cfg_path) {
+                                for line in raw.lines() {
+                                    let stripped = line.split('#').next().unwrap_or("").trim();
+                                    if let Some((k, v)) = stripped.split_once('=') {
+                                        let key = k.trim();
+                                        let val = v.trim();
+                                        if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                                            continue;
+                                        }
+                                        match key {
+                                            "mintpy.troposphericDelay.method" => {
+                                                merged_metrics
+                                                    .entry("tropo_method".to_owned())
+                                                    .or_insert_with(|| json!(val));
+                                            }
+                                            "mintpy.deramp" => {
+                                                merged_metrics
+                                                    .entry("deramp".to_owned())
+                                                    .or_insert_with(|| json!(val));
+                                            }
+                                            "mintpy.unwrapError.connCompMinArea" => {
+                                                if let Ok(area) = val.parse::<f64>() {
+                                                    if area.is_finite() {
+                                                        merged_metrics
+                                                            .entry(
+                                                                "unwrap_conn_comp_min_area"
+                                                                    .to_owned(),
+                                                            )
+                                                            .or_insert_with(|| json!(area));
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                                 break;
                             }
                         }
                     }
-                    for cfg_path in [
-                        ws_dir.join("mintpy/smallbaselineApp.cfg"),
-                        ws_dir.join("smallbaselineApp.cfg"),
-                    ] {
-                        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                            for line in raw.lines() {
-                                let stripped = line.split('#').next().unwrap_or("").trim();
-                                if let Some((k, v)) = stripped.split_once('=') {
-                                    let key = k.trim();
-                                    let val = v.trim();
-                                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
-                                        continue;
-                                    }
-                                    match key {
-                                        "mintpy.troposphericDelay.method" => {
-                                            merged_metrics
-                                                .entry("tropo_method".to_owned())
-                                                .or_insert_with(|| json!(val));
-                                        }
-                                        "mintpy.deramp" => {
-                                            merged_metrics
-                                                .entry("deramp".to_owned())
-                                                .or_insert_with(|| json!(val));
-                                        }
-                                        "mintpy.unwrapError.connCompMinArea" => {
-                                            if let Ok(area) = val.parse::<f64>() {
-                                                if area.is_finite() {
-                                                    merged_metrics
-                                                        .entry(
-                                                            "unwrap_conn_comp_min_area".to_owned(),
-                                                        )
-                                                        .or_insert_with(|| json!(area));
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
                 }
-                if let Some(tm) = insp
-                    .effective_params
-                    .get("tropo_method")
-                    .or_else(|| insp.effective_params.get("tropoMethod"))
-                {
-                    merged_metrics
-                        .entry("tropo_method".to_owned())
-                        .or_insert_with(|| tm.clone());
-                }
-                for (dest, keys) in [
-                    (
-                        "study_area_preset_id",
-                        &["study_area_preset_id", "preset_id", "studyAreaPresetId"][..],
-                    ),
-                    ("deramp", &["deramp", "deramp_method", "derampMethod"][..]),
-                    ("sensor_band", &["sensor_band", "sensorBand"][..]),
-                    (
-                        "unwrap_conn_comp_min_area",
-                        &["unwrap_conn_comp_min_area", "unwrapConnCompMinArea"][..],
-                    ),
-                    (
-                        "posting_m",
-                        &["posting_m", "postingM", "pixel_spacing_m"][..],
-                    ),
-                    ("product_type", &["product_type", "productType"][..]),
-                ] {
-                    for k in keys {
+                for (dest, keys) in PARAM_KEY_ALIASES {
+                    for k in *keys {
                         if let Some(v) = insp.effective_params.get(*k) {
                             merged_metrics
-                                .entry(dest.to_owned())
+                                .entry((*dest).to_owned())
                                 .or_insert_with(|| v.clone());
                             break;
                         }
@@ -6326,6 +6369,147 @@ mod tests {
         assert!(quake_findings
             .iter()
             .any(|f| f["code"] == "INSAR_COSEISMIC_DERAMP_FORBIDDEN"));
+
+        // Case C: explicit `manifest.param_overrides` remediation overrides stale on-disk
+        // `mode_quality.json` and `smallbaselineApp.cfg`.
+        let mut urban_fixed_overrides = std::collections::BTreeMap::new();
+        urban_fixed_overrides.insert("study_area_preset_id".to_owned(), json!("urban_subsidence"));
+        urban_fixed_overrides.insert("tropo_method".to_owned(), json!("pyaps"));
+        update_project_recipe(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(urban.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(urban_fixed_overrides),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let urban_remediated = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": urban.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(urban_remediated["ok"], true);
+        assert!(!urban_remediated["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "INSAR_URBAN_TROPO_HEIGHT_CORR_FORBIDDEN"));
+
+        let mut quake_fixed_overrides = std::collections::BTreeMap::new();
+        quake_fixed_overrides.insert(
+            "study_area_preset_id".to_owned(),
+            json!("earthquake_co_postseismic"),
+        );
+        quake_fixed_overrides.insert("deramp".to_owned(), json!("no"));
+        update_project_recipe(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(quake.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(quake_fixed_overrides),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let quake_remediated = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": quake.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(quake_remediated["ok"], true);
+        assert!(!quake_remediated["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "INSAR_COSEISMIC_DERAMP_FORBIDDEN"));
+
+        // Case D: symlinked `smallbaselineApp.cfg` is safely ignored.
+        #[cfg(unix)]
+        {
+            let sym_dir = base.join("sym_quake_proj");
+            fs::create_dir_all(sym_dir.join("04_Inversion_Runs/mintpy")).unwrap();
+            let outside_cfg = base.join("outside.cfg");
+            fs::write(&outside_cfg, "mintpy.deramp = linear\n").unwrap();
+            std::os::unix::fs::symlink(
+                &outside_cfg,
+                sym_dir.join("04_Inversion_Runs/mintpy/smallbaselineApp.cfg"),
+            )
+            .unwrap();
+            let sym_proj = create_project(
+                &rt.project_state,
+                &data_dir,
+                &InsarProjectCreateRequest {
+                    name: "SymQuake".to_owned(),
+                    root_dir: sym_dir.to_string_lossy().into_owned(),
+                    active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                    active_l2_engine: None,
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: Some(
+                        sym_dir
+                            .join("04_Inversion_Runs")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    aoi_summary: None,
+                },
+            )
+            .unwrap();
+            let mut sym_overrides = std::collections::BTreeMap::new();
+            sym_overrides.insert(
+                "study_area_preset_id".to_owned(),
+                json!("earthquake_co_postseismic"),
+            );
+            update_project_recipe(
+                &rt.project_state,
+                &rt.ifg_state,
+                &data_dir,
+                &InsarProjectUpdateRecipeRequest {
+                    project_id: Some(sym_proj.project_id.clone()),
+                    root_dir: None,
+                    active_recipe_id: None,
+                    active_l2_engine: None,
+                    param_overrides: Some(sym_overrides),
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: None,
+                    local_burst_inputs: None,
+                    local_sbas_inputs: None,
+                    aoi_summary: None,
+                },
+            )
+            .unwrap();
+            let sym_qc = execute(
+                "insar_project_inspect_qc",
+                &json!({ "project_id": sym_proj.project_id }),
+                &data_dir,
+                &rt,
+            );
+            assert_eq!(sym_qc["ok"], true);
+            assert!(!sym_qc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_COSEISMIC_DERAMP_FORBIDDEN"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

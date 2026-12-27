@@ -112,11 +112,24 @@ test('TypeScript fallback stays in per-preset verbatim parity with Rust src-taur
       );
     }
 
-    // Per-preset citation titles and URLs must match inside THIS preset's arm.
+    // Per-preset citation labels and URLs must match inside THIS preset's arm.
     for (const citation of preset.citations) {
+      assert.equal(
+        typeof citation.label,
+        'string',
+        `Citation label must be a string for ${preset.id}`,
+      );
       assert.ok(
-        arm.includes(JSON.stringify(citation.title)),
-        `Rust arm ${variant} missing citation title for ${preset.id}: ${citation.title}`,
+        citation.label.length > 0,
+        `Citation label must be non-empty for ${preset.id}`,
+      );
+      assert.ok(
+        !('title' in citation),
+        `Citation must use 'label', not 'title', for ${preset.id}`,
+      );
+      assert.ok(
+        arm.includes(JSON.stringify(citation.label)),
+        `Rust arm ${variant} missing citation label for ${preset.id}: ${citation.label}`,
       );
       assert.ok(
         arm.includes(JSON.stringify(citation.url)),

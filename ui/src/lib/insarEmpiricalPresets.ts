@@ -173,11 +173,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Flat urban basins have minimal elevation relief; empirical phase-elevation regression (height_correlation) is ill-conditioned and risks removing true subsidence. Use ERA5/PyAPS weather models and include an annual periodic term (1.0 yr) to separate seasonal groundwater oscillation from secular compaction.",
     citations: [
       {
-        title: "MintPy SanFranSenDT42 Template",
+        label: "MintPy SanFranSenDT42 Template",
         url: "https://github.com/insarlab/MintPy/blob/main/docs/templates/SanFranSenDT42.txt"
       },
       {
-        title: "EarthScope 2026 MintPy ARIA Error Analysis",
+        label: "EarthScope 2026 MintPy ARIA Error Analysis",
         url: "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/5.1_TSAnalysis_with_MintPy_ErrorAnalysis/smallbaselineApp_aria.ipynb"
       }
     ]
@@ -271,11 +271,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Alpine slopes suffer canopy decorrelation, steep stratified tropospheric delay, and geometric layover/shadow. Masking shadow pixels, shrinking bridging radius/min area to preserve localized slope blocks, and fitting a quadratic polynomial (order 2) captures accelerating landslide creep.",
     citations: [
       {
-        title: "MintPy KirishimaAlos2DT23F2970 Template",
+        label: "MintPy KirishimaAlos2DT23F2970 Template",
         url: "https://github.com/insarlab/MintPy/blob/main/docs/templates/KirishimaAlos2DT23F2970.template"
       },
       {
-        title: "COMET-LiCSBAS Masking Thresholds",
+        label: "COMET-LiCSBAS Masking Thresholds",
         url: "https://github.com/comet-licsar/LiCSBAS/blob/main/bin/LiCSBAS15_mask_ts.py"
       }
     ]
@@ -369,11 +369,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Active coal/ore extraction produces decimeter-to-meter displacement bowls within weeks. Only shortest-neighbor pairs (connNumMax=2), light phase filtering (0.3) to avoid smearing dense fringes, and coherence weighting preserve bowl edges; beyond one half-cycle per pixel (lambda/4, ~1.38 cm/px C-band or ~5.96 cm/px L-band), phase unwrapping fails physically and Pixel Offset Tracking (POT) is mandatory.",
     citations: [
       {
-        title: "EarthScope 2026 MintPy NISAR Notebook",
+        label: "EarthScope 2026 MintPy NISAR Notebook",
         url: "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/4.4_Intro_to_MintPy/smallbaselineApp_nisar.ipynb"
       },
       {
-        title: "MintPy Unwrap Error & Network Discussion",
+        label: "MintPy Unwrap Error & Network Discussion",
         url: "https://github.com/insarlab/MintPy/discussions/1033"
       }
     ]
@@ -466,11 +466,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Magma chamber inflation or deflation peaks near the volcanic summit, making true ground deformation strongly collinear with topography. Empirical phase-elevation regression (height_correlation) systematically absorbs and destroys the volcanic signal; external numerical weather models (PyAPS/GACOS) must be used instead, with stepFuncDate configured for eruptive/intrusive discontinuities.",
     citations: [
       {
-        title: "MintPy FernandinaSenDT128 Template",
+        label: "MintPy FernandinaSenDT128 Template",
         url: "https://github.com/insarlab/MintPy/blob/main/docs/templates/FernandinaSenDT128.txt"
       },
       {
-        title: "MintPy GalapagosAlosAT133 Template",
+        label: "MintPy GalapagosAlosAT133 Template",
         url: "https://github.com/insarlab/MintPy/blob/main/docs/templates/GalapagosAlosAT133.template"
       }
     ]
@@ -563,11 +563,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Permafrost deformation spans tens to hundreds of kilometers with strong annual (1.0 yr) and semi-annual (0.5 yr) freeze-thaw cycles. Disabling deramp preserves regional thaw subsidence, enabling solidEarthTides corrects long-wavelength tidal ramps, and keeping annual winter-to-winter bridges mitigates summer soil-moisture fading-signal phase bias.",
     citations: [
       {
-        title: "ASF OpenSARLab S1 Seasonal SBAS Recipe",
+        label: "ASF OpenSARLab S1 Seasonal SBAS Recipe",
         url: "https://github.com/ASFOpenSARlab/opensarlab_MintPy_Recipe_Book/blob/main/S1_Seasonal_SBAS.ipynb"
       },
       {
-        title: "COMET-LiCSBAS Masking & Phase Bias Guard",
+        label: "COMET-LiCSBAS Masking & Phase Bias Guard",
         url: "https://github.com/comet-licsar/LiCSBAS/blob/main/bin/LiCSBAS15_mask_ts.py"
       }
     ]
@@ -660,11 +660,11 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     physicsRationale: "Earthquake deformation generates a broad elastic ramp across the entire radar frame. Applying linear/quadratic deramping destroys the true tectonic signal; instead use solidEarthTides + split_spectrum ionospheric correction + PyAPS, disable deramp, and model the mainshock with stepFuncDate and postseismic decay with timeFunc.log.",
     citations: [
       {
-        title: "MintPy RidgecrestSenDT71 Template",
+        label: "MintPy RidgecrestSenDT71 Template",
         url: "https://github.com/insarlab/MintPy/blob/main/docs/templates/RidgecrestSenDT71.txt"
       },
       {
-        title: "EarthScope 2026 MintPy NISAR Notebook",
+        label: "EarthScope 2026 MintPy NISAR Notebook",
         url: "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/4.4_Intro_to_MintPy/smallbaselineApp_nisar.ipynb"
       }
     ]
