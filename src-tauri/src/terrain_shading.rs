@@ -1452,11 +1452,6 @@ pub(crate) fn validate_output_dir_path_with_root(
     Ok(path)
 }
 
-#[cfg(test)]
-pub(crate) fn validate_output_dir_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
-    validate_output_dir_path_with_root(label, raw, None)
-}
-
 fn lat_to_merc_y(lat_deg: f64) -> f64 {
     let rad = lat_deg
         .clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG)
@@ -2061,7 +2056,7 @@ mod tests {
             "/Users/demo/.config/eostage",
         ] {
             assert!(
-                validate_output_dir_path("output_dir", bad).is_err(),
+                validate_output_dir_path_with_root("output_dir", bad, None).is_err(),
                 "Expected rejection for {bad}"
             );
         }
