@@ -284,6 +284,20 @@ pub enum ExternalDownloadTaskControlState {
 /// an external background direct-download task (`external_background_download = true`).
 pub type ExternalDownloadRearmHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Immediate control signal dispatched to registered external download workers
+/// (e.g., async XYZ tile engine) when Download Center issues Pause / Resume /
+/// Cancel / Delete so workers react in <500 ms without polling SQLite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDownloadControlSignal {
+    Pause,
+    Resume,
+    Cancel,
+    Delete,
+}
+
+pub type ExternalDownloadControlHook =
+    std::sync::Arc<dyn Fn(&str, ExternalDownloadControlSignal) + Send + Sync>;
+
 /// Frozen item payload restored from SQLite when resuming or retrying an
 /// external background direct-download task.
 #[derive(Clone, Debug)]
@@ -1090,6 +1104,52 @@ impl ApplicationService {
     pub fn set_external_download_rearm_hook(&self, hook: ExternalDownloadRearmHook) {
         if let Ok(mut guard) = self.external_download_rearm_hook.lock() {
             *guard = Some(hook);
+        }
+    }
+
+    /// Chain an additional host callback onto any existing external download
+    /// re-arm hook so multiple background engines (open-geodata + XYZ tile
+    /// engine) can coexist cleanly without overwriting one another.
+    pub fn add_external_download_rearm_hook(&self, hook: ExternalDownloadRearmHook) {
+        if let Ok(mut guard) = self.external_download_rearm_hook.lock() {
+            let prev = guard.take();
+            *guard = Some(std::sync::Arc::new(move |task_id: &str| {
+                if let Some(ref existing) = prev {
+                    existing(task_id);
+                }
+                hook(task_id);
+            }));
+        }
+    }
+
+    /// Install (or chain) a host callback that receives immediate Pause /
+    /// Resume / Cancel / Delete control signals for external background tasks.
+    pub fn set_external_download_control_hook(&self, hook: ExternalDownloadControlHook) {
+        if let Ok(mut guard) = self.external_download_control_hook.lock() {
+            let prev = guard.take();
+            *guard = Some(std::sync::Arc::new(
+                move |task_id: &str, signal: ExternalDownloadControlSignal| {
+                    if let Some(ref existing) = prev {
+                        existing(task_id, signal);
+                    }
+                    hook(task_id, signal);
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn notify_external_download_control(
+        &self,
+        task_id: &str,
+        signal: ExternalDownloadControlSignal,
+    ) {
+        let hook = self
+            .external_download_control_hook
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(hook) = hook {
+            hook(task_id, signal);
         }
     }
 

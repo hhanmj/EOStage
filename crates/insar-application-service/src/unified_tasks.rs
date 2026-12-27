@@ -1361,6 +1361,10 @@ impl ApplicationService {
                                             ),
                                         })
                                         .map_err(|error| task_error(error.into()))?;
+                                    self.notify_external_download_control(
+                                        &task_id,
+                                        crate::ExternalDownloadControlSignal::Pause,
+                                    );
                                     return Ok(TaskRef {
                                         task_id,
                                         revision: record.runtime.revision + 1,
