@@ -71,12 +71,9 @@ import { AgentContextHud } from "./AgentContextHud";
 import type { CompactionStatusEvent } from "@/shell/api/workspaceComputeTypes";
 import { resolveActiveModelMeta } from "@/shell/api/channelModels";
 import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
-import {
-  getPerformanceAndUsagePrefs,
-  subscribePerformanceAndUsagePrefs,
-  type ContextHudMode,
-  type ContextTelemetryEventLike,
-  type ContextTelemetryRunSummary,
+import type {
+  ContextTelemetryEventLike,
+  ContextTelemetryRunSummary,
 } from "@/lib/performanceAndUsagePrefs";
 import {
   popoverPlacement,
@@ -276,9 +273,6 @@ export function AgentComposer({
   const [localAttachmentError, setLocalAttachmentError] = useState<string | null>(null);
   const effectiveAttachments = controlledAttachments ?? localAttachments;
   const effectiveAttachmentError = controlledAttachmentError ?? localAttachmentError;
-  const [hudMode, setHudMode] = useState<ContextHudMode>(
-    () => getPerformanceAndUsagePrefs().hudMode
-  );
   const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
     try {
       return typeof window !== "undefined"
@@ -303,12 +297,6 @@ export function AgentComposer({
       setTriedSubmitWithoutModel(false);
     }
   }, [channelReadiness.ready]);
-
-  useEffect(() => {
-    return subscribePerformanceAndUsagePrefs((prefs) => {
-      setHudMode(prefs.hudMode);
-    });
-  }, []);
 
   const [skillHydrationVersion, setSkillHydrationVersion] = useState(0);
   useEffect(
@@ -1592,10 +1580,10 @@ export function AgentComposer({
               )}
             </div>
 
-            {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
+            {/* Right: Minimal Context Ring HUD + Model Picker + Single Circular Send Button */}
             <div
               data-testid="agent-composer-right-cluster"
-              className="flex flex-wrap items-center justify-end gap-1.5 ml-auto max-w-full"
+              className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 max-w-full"
             >
               <AgentContextHud
                 sessionId={sessionId}
@@ -1612,7 +1600,7 @@ export function AgentComposer({
                 channels={channels}
                 sessionId={sessionId}
                 ready={channelReadiness.ready}
-                compact={compact || hudMode === "pro"}
+                compact={compact}
                 closeNonce={pickerCloseNonce}
                 onGoSettings={onChannelGoSettings}
                 onChange={(sel) => {

@@ -18,7 +18,6 @@ import {
   getAoiSearchHistory,
 } from "../../lib/aoiBookmarksAndMerge";
 import { WorkStepsSettingsTab } from "../../shell/components/settings/WorkStepsSettingsTab";
-import { PerformanceUsageSettingsTab } from "../../shell/components/settings/PerformanceUsageSettingsTab";
 import type {
   AgentRunSummary,
   AgentPermissionModeView,
@@ -237,15 +236,14 @@ test("EOStage Agent 工作台交互测试套件", async (suite) => {
       const view = render(
         <div>
           <WorkStepsSettingsTab />
-          <PerformanceUsageSettingsTab />
         </div>
       );
       const cards = view.container.querySelectorAll(".eo-settings-card");
       const contents = view.container.querySelectorAll(".eo-settings-card-content");
       const beards = view.container.querySelectorAll(".eo-settings-card-beard");
-      assert.strictEqual(cards.length, 2);
-      assert.strictEqual(contents.length, 2);
-      assert.strictEqual(beards.length, 2);
+      assert.strictEqual(cards.length, 1);
+      assert.strictEqual(contents.length, 1);
+      assert.strictEqual(beards.length, 1);
 
       const detailedBtn = view.getByTestId("work-step-mode-detailed");
       fireEvent.click(detailedBtn);

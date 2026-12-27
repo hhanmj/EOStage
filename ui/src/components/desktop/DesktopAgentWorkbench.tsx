@@ -7704,41 +7704,39 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   </div>
                 )}
 
-                {/* 地图底部统一数据坞收拢胶囊（点击展开同屏/全屏数据坞） */}
+                {/* 地图底部统一数据坞收拢胶囊（位于底栏坐标/比例尺上方安全区，点击展开同屏/全屏数据坞） */}
                 {effectiveScenes.length > 0 && dockMode === "collapsed" && (
                   <div
-                    data-testid="agent-map-bottom-dock"
-                    className="absolute bottom-8 left-1/2 -translate-x-1/2 z-[740] flex items-center gap-2 rounded-full border border-black/10 dark:border-white/15 bg-white/90 dark:bg-zinc-900/90 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md max-w-[calc(100%-24px)]"
+                    data-testid="agent-map-bottom-dock-slot"
+                    className="pointer-events-none absolute inset-x-0 bottom-12 z-[635] flex justify-center px-24"
                   >
-                    <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
-                    <span className="truncate font-medium tabular-nums">
-                      {effectiveBatchCollection.batches.length > 1
-                        ? t("agent.multiBatch.dockSummaryMulti", {
-                            datasets: effectiveBatchCollection.batches.length,
-                            count:
-                              effectiveBatchCollection.combinedTotalCount ||
-                              effectiveScenes.length,
-                          })
-                        : t("agent.multiBatch.dockSummarySingle", {
-                            count: effectiveBatchTotalCount ?? effectiveScenes.length,
-                          })}
-                    </span>
-                    {sessionTaskProgress.activeTaskCount > 0 && (
-                      <span className="shrink-0 text-sp-text-muted tabular-nums">
-                        {t("agent.workbench.activeDownloadingBadge", {
-                          count: sessionTaskProgress.activeTaskCount,
-                        })}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="btn-expand-map-split-dock"
-                      onClick={() => setDockMode("split")}
-                      className="inline-flex items-center gap-0.5 rounded-full bg-sp-hover px-2 py-0.5 font-medium text-sp-text hover:opacity-85 cursor-pointer shrink-0"
+                    <div
+                      data-testid="agent-map-bottom-dock"
+                      className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md"
                     >
-                      <span>{t("agent.multiBatch.expandSplitList")}</span>
-                      <ChevronUp className="h-3 w-3" />
-                    </button>
+                      <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                      <span className="min-w-0 truncate font-medium tabular-nums">
+                        {effectiveBatchCollection.batches.length > 1
+                          ? t("agent.multiBatch.dockSummaryMulti", {
+                              datasets: effectiveBatchCollection.batches.length,
+                              count:
+                                effectiveBatchCollection.combinedTotalCount ||
+                                effectiveScenes.length,
+                            })
+                          : t("agent.multiBatch.dockSummarySingle", {
+                              count: effectiveBatchTotalCount ?? effectiveScenes.length,
+                            })}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="btn-expand-map-split-dock"
+                        onClick={() => setDockMode("split")}
+                        className="inline-flex items-center gap-0.5 rounded-full bg-sp-hover px-2 py-0.5 font-medium text-sp-text hover:opacity-85 cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        <span>{t("agent.multiBatch.expandSplitList")}</span>
+                        <ChevronUp className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

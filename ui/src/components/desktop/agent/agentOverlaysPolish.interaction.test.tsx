@@ -7,7 +7,16 @@ import React from "react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { AgentConfirmCard } from "../AgentConfirmCard";
 import { AgentConclusionCard } from "../AgentConclusionCard";
+import { AgentComposer } from "../AgentComposer";
+import { AgentContextHud } from "../AgentContextHud";
 import { AgentModelPicker } from "../AgentModelPicker";
+import { SettingsModal } from "../../SettingsModal";
+import { I18nProvider } from "../../../i18n";
+import {
+  getPerformanceAndUsagePrefs,
+  getPerformanceOnlyPrefs,
+  setPerformanceOnlyPrefs,
+} from "../../../lib/performanceAndUsagePrefs";
 import { buildSessionTaskCardLedger } from "./taskCardLedger";
 import { MESSAGES } from "../../../i18n/locales";
 import { REGISTERED_AGENT_TOOLS } from "../../../lib/agentRegisteredTools";
@@ -321,4 +330,133 @@ test("(e) zero banned footprint wording regression across Agent UI locales, pane
   const syncedLegend = MESSAGES["zh-CN"].panels.map.layerManagerLegendAgentSynced;
   assert.equal(/脚印|足迹/.test(syncedLegend), false, "layerManagerLegendAgentSynced must use 范围 instead of 足迹");
   assert.ok(syncedLegend.includes("范围"));
+});
+
+test("(f) compact-only HUD removes pro mode + Settings toggle, coerces legacy localStorage pro safely, and keeps narrow composer right cluster flex-nowrap", () => {
+  // 1. Legacy "pro" values persisted in localStorage silently coerce to "minimal" without throwing
+  window.localStorage.setItem("eo-hud-mode", "pro");
+  window.localStorage.setItem("eostage.performanceUsage.v1", JSON.stringify({ hudMode: "pro" }));
+  window.localStorage.setItem("eostage.perfUsagePrefs.v1", JSON.stringify({ hudMode: "pro" }));
+  assert.equal(getPerformanceAndUsagePrefs().hudMode, "minimal");
+  assert.equal(getPerformanceOnlyPrefs().hudMode, "minimal");
+  setPerformanceOnlyPrefs({ hudMode: "pro" as any });
+  assert.equal(getPerformanceOnlyPrefs().hudMode, "minimal");
+
+  // 2. AgentContextHud renders ONLY minimal circular context ring; hover/click opens full breakdown without mode switcher
+  const hudView = render(
+    <I18nProvider>
+      <AgentContextHud
+        modelLabel="neohorse-1.5-flash-preview"
+        runs={[
+          {
+            run_id: "run-compact-only-1",
+            status: "completed",
+            started_at: "2026-12-27T00:00:00Z",
+            ended_at: "2026-12-27T00:00:03Z",
+            usage_total: { prompt: 48200, completion: 1200, total: 49400 },
+          },
+        ]}
+        events={[]}
+      />
+    </I18nProvider>
+  );
+  assert.equal(hudView.getByTestId("agent-context-hud").getAttribute("data-hud-mode"), "minimal");
+  assert.equal(hudView.queryByTestId("pulse-pill-activity"), null);
+  assert.equal(hudView.queryByTestId("pulse-pill-usage"), null);
+  const ringBtn = hudView.getByTestId("pulse-pill-context");
+  assert.equal((ringBtn.textContent || "").trim(), "");
+  assert.equal((ringBtn.getAttribute("title") || "").includes("右键"), false);
+
+  fireEvent.contextMenu(ringBtn);
+  assert.equal(hudView.queryByTestId("pulse-pill-activity"), null);
+  assert.equal(hudView.queryByTestId("pulse-pill-usage"), null);
+
+  fireEvent.mouseEnter(ringBtn);
+  const popover = hudView.getByTestId("pulse-panel-context");
+  assert.ok((popover.textContent || "").includes("上下文容量"));
+  assert.equal(hudView.queryByTestId("pulse-mode-toggle"), null);
+  assert.equal(hudView.queryByTestId("pulse-mode-btn-pro"), null);
+  cleanup();
+
+  // 3. SettingsModal General tab removes the Performance & Usage section completely (zero empty shell)
+  const settingsView = render(
+    <I18nProvider>
+      <SettingsModal open={true} onClose={() => {}} />
+    </I18nProvider>
+  );
+  assert.equal(settingsView.queryByTestId("performance-usage-settings-tab"), null);
+  assert.equal(settingsView.queryByTestId("perf-hud-mode-pro"), null);
+  assert.equal((settingsView.container.textContent || "").includes("设置底栏监控展示方式"), false);
+  cleanup();
+
+  // 4. Narrow-split AgentComposer right cluster stays flex-nowrap + min-w-0 so [↑] never drops onto an orphan Row 3
+  const channel: AgentChannelView = {
+    id: "channel-narrow",
+    name: "Narrow Channel",
+    provider: "openai_compat",
+    model: "neohorse-1.5-flash-preview",
+    models: [{ id: "neohorse-1.5-flash-preview", name: "neohorse-1.5-flash-preview", is_free: true }],
+    is_default: true,
+    enabled: true,
+    key_ready: true,
+  } as unknown as AgentChannelView;
+
+  const composerView = render(
+    <I18nProvider>
+      <AgentComposer
+        compact={true}
+        value="test"
+        onInputChange={() => {}}
+        onSubmit={() => {}}
+        channelReadiness={{ ready: true, disabled: false, reason_zh: null }}
+        channels={[channel]}
+        sessionId="narrow-split-composer"
+        contextRuns={[]}
+        contextEvents={[]}
+        permissionView={null}
+        permissionStatus="ready"
+        onPermissionSelect={() => {}}
+        onPermissionSetGlobal={() => {}}
+      />
+    </I18nProvider>
+  );
+  const rightCluster = composerView.getByTestId("agent-composer-right-cluster");
+  assert.ok(rightCluster.className.includes("flex-nowrap"));
+  assert.ok(rightCluster.className.includes("min-w-0"));
+  assert.equal(rightCluster.className.includes("flex-wrap"), false);
+  assert.ok(rightCluster.contains(composerView.getByTestId("pulse-pill-context")));
+  assert.ok(rightCluster.contains(composerView.getByTestId("agent-model-picker-trigger")));
+  assert.ok(rightCluster.contains(composerView.getByTestId("agent-send-btn")));
+  assert.equal(composerView.queryByTestId("pulse-pill-activity"), null);
+  assert.equal(composerView.queryByTestId("pulse-pill-usage"), null);
+});
+
+test("(g) split-map bottom dock capsule sits in non-overlapping safe slot above coordinate/scale bars without redundant downloading text", () => {
+  const src = readWorkbenchSource();
+
+  // Safe non-overlapping slot sits cleanly above bottom-3 (h-7 = 40px) with >= 8px clearance (bottom-12 = 48px)
+  // and horizontal safe insets (px-24) clearing bottom-left legend & bottom-right camera dock
+  assert.match(
+    src,
+    /data-testid="agent-map-bottom-dock-slot"[\s\S]*?pointer-events-none absolute inset-x-0 bottom-12 z-\[635\] flex justify-center px-24/
+  );
+  assert.match(
+    src,
+    /data-testid="agent-map-bottom-dock"[\s\S]*?pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-sp-line bg-sp-surface\/95/
+  );
+  // Old overlapping bottom-8 anchor & redundant downloading pill are gone
+  assert.equal(
+    /data-testid="agent-map-bottom-dock"[\s\S]{0,160}bottom-8/.test(src),
+    false,
+    "agent-map-bottom-dock must not use bottom-8 which overlaps bottom-3 coordinate/scale bars"
+  );
+  assert.equal(
+    src.includes("activeDownloadingBadge"),
+    false,
+    "split-map bottom capsule must not render redundant activeDownloadingBadge text"
+  );
+  assert.equal(
+    MESSAGES["zh-CN"].agent.multiBatch.expandSplitList,
+    "展开清单"
+  );
 });

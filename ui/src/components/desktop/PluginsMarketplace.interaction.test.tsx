@@ -381,7 +381,7 @@ test("真实厂商商标图标与超长模型名省略号回归测试", async (t
 
     cleanup();
 
-    setPerformanceOnlyPrefs({ hudMode: "pro" });
+    setPerformanceOnlyPrefs({ hudMode: "pro" as any });
     const composerView = render(
       <AgentComposer
         value=""
@@ -406,8 +406,11 @@ test("真实厂商商标图标与超长模型名省略号回归测试", async (t
       />,
     );
 
-    assert.ok(composerView.getByTestId("pulse-pill-usage"));
+    assert.equal(composerView.queryByTestId("pulse-pill-activity"), null);
+    assert.equal(composerView.queryByTestId("pulse-pill-usage"), null);
     assert.ok(composerView.getByTestId("pulse-pill-context"));
+    const rightCluster = composerView.getByTestId("agent-composer-right-cluster");
+    assert.ok(rightCluster.className.includes("flex-nowrap"));
     const proTrigger = composerView.getByTestId("agent-model-picker-trigger");
     assert.ok(proTrigger.className.includes("max-w-full"));
     assert.ok((proTrigger.parentElement?.className || "").includes("max-w-[220px]"));
