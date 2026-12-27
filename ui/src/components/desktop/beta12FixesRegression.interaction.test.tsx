@@ -602,14 +602,9 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     const pulsePanel = pulse.getByTestId("pulse-panel-context");
     const pulseText = pulsePanel.textContent || "";
     assert.ok(pulseText.includes("0.0%"), "极小上下文比例应展示 0.0%");
-    assert.ok(!pulseText.includes("~"), "用量面板极简模式严禁包含波浪号 ~");
-    assert.ok(!pulseText.includes("<"), "用量面板极简模式严禁包含小于号 <");
-    fireEvent.click(pulse.getByTestId("pulse-mode-btn-pro"));
-    const proPulseText = pulse.getByTestId("pulse-panel-context").textContent || "";
-    assert.ok(proPulseText.includes("0.0%"), "详细模式极小上下文比例应展示 0.0%");
-    assert.ok(!proPulseText.includes("~"), "用量面板详细模式严禁包含波浪号 ~");
-    assert.ok(!proPulseText.includes("<"), "用量面板详细模式严禁包含小于号 <");
-    fireEvent.click(pulse.getByTestId("pulse-mode-btn-minimal"));
+    assert.ok(!pulseText.includes("~"), "用量面板严禁包含波浪号 ~");
+    assert.ok(!pulseText.includes("<"), "用量面板严禁包含小于号 <");
+    assert.equal(pulse.queryByTestId("pulse-mode-toggle"), null, "已移除极简/详细切换开关");
     cleanup();
 
     // C (#3): toWireAttachments 绝不向外提交 attachment_id

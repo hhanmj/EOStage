@@ -269,8 +269,8 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       "WorkbenchMap 必须保留 hoveredSceneId 双向联动状态"
     );
 
-    // 3. Map hint 必须存在且仅在有足迹时显示
-    assertLocalizedSource(workbenchMapSource, "panels.map.footprintHoverHint", "悬停行高亮足迹，点足迹定位到行");
+    // 3. Map hint 必须存在且仅在有范围时显示
+    assertLocalizedSource(workbenchMapSource, "panels.map.footprintHoverHint", "悬停行高亮范围，点范围定位到行");
 
     // 4. Stacks popover 必须渲染同幅清单（Owner 2026-11-17 /grill-me Q1 统一口径：覆盖 SAR 与光学 MGRS/WRS）
     assert.match(

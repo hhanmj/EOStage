@@ -1324,7 +1324,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     assert.ok(stackWrap.className.includes("bottom-3"));
     assert.ok(stackWrap.className.includes("overflow-hidden"));
     assert.ok(stackWrap.className.includes("calc(100%-4.75rem)"));
-    const hintEl = panelView.getByText(/悬停行高亮足迹|Hover a row/i);
+    const hintEl = panelView.getByText(/悬停行高亮范围|Hover a row/i);
     assert.ok(hintEl.className.includes("shrink-0"));
 
     fireEvent.click(panelView.getByRole("button", { name: /切换底图|Switch basemap/ }));

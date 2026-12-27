@@ -1227,6 +1227,7 @@ function MapToolbar({
   layersOpen,
   onDrawModeChange,
   onDrawActiveChange,
+  onEditingVerticesChange,
   onClearLayers,
   onToggleLayers,
   onZoomIn,
@@ -1243,6 +1244,8 @@ function MapToolbar({
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
+  /** Optional callback notifying parent overlays whenever AOI vertex editing activates or ends. */
+  onEditingVerticesChange?: (editing: boolean) => void;
   onClearLayers: () => void;
   onToggleLayers: () => void;
   onZoomIn: () => void;
@@ -1743,6 +1746,8 @@ export interface WorkbenchMapProps {
   onSceneSelect?: (sceneId: string) => void;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
+  /** Optional callback notifying parent overlays whenever AOI vertex editing activates or ends. */
+  onEditingVerticesChange?: (editing: boolean) => void;
   onClearLayers: () => void;
   onRectDraw: (bbox: Bbox) => void;
   onPolygonDraw: (ring: [number, number][]) => void;
@@ -1762,6 +1767,8 @@ export interface WorkbenchMapProps {
   topControls?: React.ReactNode;
   /** Arrange top-right declutter controls (legend + topControls) in a single right-aligned vertical column. */
   verticalTopRightControls?: boolean;
+  /** Indicates an external top-right toolbar (e.g. split-map agent action strip) occupies top-12 right-3, shifting internal overlays down. */
+  hasExternalTopRightToolbar?: boolean;
   /** Vertical offset class for top-level map panel overlays (legend dock & stack popover) when a parent floating header occupies top-3. Defaults to "top-3". */
   topOverlayOffsetClass?: string;
   /** Disposable administrative candidate outline; never the working AOI. */
@@ -1979,6 +1986,7 @@ function WorkbenchMapComponent({
   onSceneSelect,
   onDrawModeChange,
   onDrawActiveChange,
+  onEditingVerticesChange,
   onClearLayers,
   onRectDraw,
   onPolygonDraw,
@@ -1995,6 +2003,7 @@ function WorkbenchMapComponent({
   isVisible = true,
   topControls,
   verticalTopRightControls = false,
+  hasExternalTopRightToolbar = false,
   topOverlayOffsetClass = "top-3",
   adminPreviewGeometry = null,
   geodataRasterOverlay = null,
@@ -2743,6 +2752,17 @@ function WorkbenchMapComponent({
   // PR2 unified MapLibre engine supports all 17 basemaps (including GCJ-02 via gcj02://) in 2D and 3D.
   const globeBasemapFallback = false;
   const [editingVertices, setEditingVertices] = useState(false);
+  const onEditingVerticesChangeRef = useRef(onEditingVerticesChange);
+  onEditingVerticesChangeRef.current = onEditingVerticesChange;
+  const effectiveEditingVertices = editingVertices && !drawDisabled;
+  useEffect(() => {
+    onEditingVerticesChange?.(effectiveEditingVertices);
+  }, [effectiveEditingVertices, onEditingVerticesChange]);
+  useEffect(() => {
+    return () => {
+      onEditingVerticesChangeRef.current?.(false);
+    };
+  }, []);
   const aoiRingBeforeEditRef = useRef<[number, number][] | null>(null);
   const vertexEditDirtyRef = useRef(false);
   const [layersOpen, setLayersOpen] = useState(false);
@@ -5378,6 +5398,7 @@ function WorkbenchMapComponent({
         suppressExpandedStack={layersOpen}
         hideFloatingStack={true}
         onRequestExpandStack={() => setLayersOpen(false)}
+        hasExternalTopRightToolbar={hasExternalTopRightToolbar}
         bottomOffsetPx={Math.max(
           geeBottomDockOffsetPx,
           declutter ? (geodataOverlayToggleChip || topControls ? 120 : 84) : 36,
@@ -5402,7 +5423,10 @@ function WorkbenchMapComponent({
       {geeProbeState && (
         <div
           data-testid="gee-pixel-probe-popup"
-          className="pointer-events-auto absolute top-14 right-3 z-[640] w-[264px] rounded-sp-card border border-sp-line bg-sp-surface/95 p-2.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl flex flex-col gap-1.5"
+          className={cn(
+            "pointer-events-auto absolute right-3 z-[640] w-[264px] rounded-sp-card border border-sp-line bg-sp-surface/95 p-2.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl flex flex-col gap-1.5",
+            hasExternalTopRightToolbar ? "top-24" : "top-14"
+          )}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
@@ -5537,7 +5561,7 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14", stackPopoverTopClass, declutterStackWidthClass)
+              ? cn("left-14", hasExternalTopRightToolbar ? "top-24" : stackPopoverTopClass, declutterStackWidthClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",

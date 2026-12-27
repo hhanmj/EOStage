@@ -19,7 +19,6 @@ import { LOCALES, useI18n, type Locale } from "@/i18n";
 import { AccountsSettingsTab } from "@/shell/components/settings/AccountsSettingsTab";
 import { NetworkProxySettingsTab } from "@/shell/components/settings/NetworkProxySettingsTab";
 import { ModelChannelsSettingsTab } from "@/shell/components/settings/ModelChannelsSettingsTab";
-import { PerformanceUsageSettingsTab } from "@/shell/components/settings/PerformanceUsageSettingsTab";
 import { WorkStepsSettingsTab } from "@/shell/components/settings/WorkStepsSettingsTab";
 import { AgentWebSearchSettingsTab } from "@/shell/components/settings/AgentWebSearchSettingsTab";
 import { UpdateSettingsSection } from "@/shell/components/settings/UpdateSettingsSection";
@@ -564,16 +563,13 @@ export function SettingsModal({
               {/* Section 2：工作步骤显示 */}
               <WorkStepsSettingsTab />
 
-              {/* Section 3：性能与用量展示偏好 */}
-              <PerformanceUsageSettingsTab />
-
-              {/* Section 4：回复进行中发送新消息默认方式（排队等待 / 立即引导） */}
+              {/* Section 3：回复进行中发送新消息默认方式（排队等待 / 立即引导） */}
               <BusySendSettingsSection />
 
-              {/* Section 5：软件自动下载与安装更新 */}
+              {/* Section 4：软件自动下载与安装更新 */}
               <UpdateSettingsSection />
 
-              {/* Section 6：异常诊断与日志上报（默认关闭，仅脱敏记录） */}
+              {/* Section 5：异常诊断与日志上报（默认关闭，仅脱敏记录） */}
               <DiagnosticsSettingsSection />
             </div>
           )}

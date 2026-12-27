@@ -104,13 +104,31 @@ export interface SessionTaskCardLedgerResult {
   suppressedTaskIdsByConfirmIdx: Map<number, Set<string>>;
 }
 
-function isConfirmCardApprovedAt(
+function collectConfirmCardTaskIds(
   items: readonly StreamItem[],
   idx: number,
-  item: StreamConfirmCardItem
-): boolean {
+  item: StreamConfirmCardItem,
+  createdTaskIdsByPlan: ReadonlyMap<string, readonly string[]>
+): { approved: boolean; taskIds: string[] } {
   const subsequentProgress = findTerminalProgressForPlan(items.slice(idx + 1), item.plan_id);
-  return projectConfirmCard(item, subsequentProgress).state === "approved";
+  if (projectConfirmCard(item, subsequentProgress).state !== "approved") {
+    return { approved: false, taskIds: [] };
+  }
+  const seen = new Set<string>();
+  const taskIds: string[] = [];
+  const appendIds = (source: readonly unknown[] | undefined) => {
+    if (!Array.isArray(source)) return;
+    for (const raw of source) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      taskIds.push(trimmed);
+    }
+  };
+  appendIds(createdTaskIdsByPlan.get(item.plan_id));
+  appendIds(subsequentProgress?.created_task_ids);
+  return { approved: true, taskIds };
 }
 
 /**
@@ -120,6 +138,10 @@ function isConfirmCardApprovedAt(
  * Guarantees:
  * - A `confirm_card` only claims ownership when it is visible and its projected
  *   state (via `projectConfirmCard` + `findTerminalProgressForPlan`) is `"approved"`.
+ * - Confirm-card ownership merges both `createdTaskIdsByPlan` and the card's
+ *   `subsequentProgress.created_task_ids` (matching `AgentConfirmCard` rendering).
+ * - Any `task_id` embedded in a visible approved `confirm_card` is suppressed in
+ *   every `conclusion` card across the visible thread (single source of truth).
  * - A `conclusion` only claims ownership when it is visible and `agentTasks`
  *   actually contains the task (when `knownTaskIds` is supplied).
  * - Every task_id mounts at most one `<AgentTaskCard>`, and never zero when a
@@ -147,6 +169,7 @@ export function buildSessionTaskCardLedger(
     string,
     Array<{ idx: number; taskIds: string[] }>
   >();
+  const globallyClaimedByConfirm = new Set<string>();
 
   const ensureRun = (runId: string) => {
     if (!confirmItemsByRun.has(runId)) {
@@ -166,15 +189,21 @@ export function buildSessionTaskCardLedger(
     const runId = rawRunId || `__orphan_${idx}`;
 
     if (item.kind === "confirm_card" && item.plan_id) {
-      if (!isConfirmCardApprovedAt(items, idx, item)) {
+      const { approved, taskIds } = collectConfirmCardTaskIds(
+        items,
+        idx,
+        item,
+        createdTaskIdsByPlan
+      );
+      if (!approved) {
         return;
       }
-      const taskIds = Array.from(createdTaskIdsByPlan.get(item.plan_id) ?? []).filter(
-        (id): id is string => typeof id === "string" && id.trim().length > 0
-      );
       if (taskIds.length > 0) {
         ensureRun(runId);
         confirmItemsByRun.get(runId)!.push({ idx, item, taskIds });
+        for (const taskId of taskIds) {
+          globallyClaimedByConfirm.add(taskId);
+        }
       }
     } else if (item.kind === "conclusion") {
       const refs = projectEvidence(item).refs;
@@ -242,7 +271,11 @@ export function buildSessionTaskCardLedger(
       const suppressedForIdx = new Set<string>();
       for (const taskId of entry.taskIds) {
         const owner = getTaskCardOwner(ownership, runId, taskId);
-        if (owner === "conclusion_card" && !claimedInThisRunConclusion.has(taskId)) {
+        if (
+          owner === "conclusion_card" &&
+          !globallyClaimedByConfirm.has(taskId) &&
+          !claimedInThisRunConclusion.has(taskId)
+        ) {
           claimedInThisRunConclusion.add(taskId);
         } else {
           suppressedForIdx.add(taskId);

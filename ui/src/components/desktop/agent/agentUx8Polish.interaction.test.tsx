@@ -298,14 +298,15 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.ok(view.getByTestId("pulse-context-legend"));
       assert.ok(view.getByTestId("pulse-context-cache-hit-rate"));
 
-      // 5b: 切换到详细模式 -> 遥测胶囊收敛在输入框内部工具栏 agent-composer-toolbar 内，移除外部 composer-pro-telemetry-bar
+      // 5b: 即使外部传入旧版 "pro" 偏好，也安全归一化为纯极简圆环，绝不渲染额外遥测胶囊或外部状态条
       act(() => {
-        setPerformanceOnlyPrefs({ hudMode: "pro" });
+        setPerformanceOnlyPrefs({ hudMode: "pro" as any });
       });
       assert.strictEqual(view.queryByTestId("composer-pro-telemetry-bar"), null);
       const toolbar = view.getByTestId("agent-composer-toolbar");
-      assert.ok(toolbar.contains(view.getByTestId("pulse-pill-activity")));
-      assert.ok(toolbar.contains(view.getByTestId("pulse-pill-usage")));
+      assert.strictEqual(view.queryByTestId("pulse-pill-activity"), null);
+      assert.strictEqual(view.queryByTestId("pulse-pill-usage"), null);
+      assert.strictEqual(view.queryByTestId("pulse-mode-toggle"), null);
       assert.ok(toolbar.contains(view.getByTestId("pulse-pill-context")));
 
       act(() => {
@@ -1178,7 +1179,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.ok(popover.className.includes("sp-solid-glass-popover"));
       assert.ok(popover.className.includes("sp-morph-island-shell"));
       assert.ok(popover.querySelector(".sp-solid-glass-card"));
-      assert.ok(hudView.getByTestId("pulse-mode-toggle").className.includes("sp-field-well"));
+      assert.ok(hudView.getByTestId("pulse-context-model-badge").className.includes("sp-field-well"));
       assert.ok(
         hudView.getByTestId("pulse-context-segmented-bar").className.includes("sp-meter-track")
       );

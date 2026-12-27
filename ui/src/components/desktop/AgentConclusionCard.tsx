@@ -73,8 +73,9 @@ function formatHumanEvidenceRefLabel(
   agentTasks: ApplicationTask[]
 ): string {
   const rawLabel = (rf.label || "").trim();
+  const refId = typeof rf.id === "string" ? rf.id.trim() : "";
   if (rf.kind === "batch") {
-    const mapped = batchLabelsById?.[rf.id]?.trim();
+    const mapped = batchLabelsById?.[refId]?.trim();
     if (mapped) return mapped;
     if (rawLabel && !RAW_BATCH_UUID_RE.test(rawLabel)) {
       return rawLabel;
@@ -85,7 +86,9 @@ function formatHumanEvidenceRefLabel(
   }
   if (rf.kind === "task") {
     const matched = agentTasks.find(
-      (tk) => tk.task_id === rf.id || (tk as { id?: string }).id === rf.id
+      (tk) =>
+        (typeof tk.task_id === "string" && tk.task_id.trim() === refId) ||
+        (typeof (tk as { id?: string }).id === "string" && (tk as { id?: string }).id?.trim() === refId)
     );
     if (matched?.name?.trim()) {
       return matched.name.trim();
@@ -95,7 +98,7 @@ function formatHumanEvidenceRefLabel(
     }
     return `下载任务记录 #${index + 1}`;
   }
-  return rawLabel || rf.id;
+  return rawLabel || refId;
 }
 
 export function AgentConclusionCard({
@@ -191,10 +194,15 @@ export function AgentConclusionCard({
 
   const suppressedTaskIdSet = useMemo(() => {
     if (!suppressedTaskIds) return null;
-    return suppressedTaskIds instanceof Set ? suppressedTaskIds : new Set(suppressedTaskIds);
+    const normalized = new Set<string>();
+    for (const id of suppressedTaskIds) {
+      const trimmed = typeof id === "string" ? id.trim() : "";
+      if (trimmed) normalized.add(trimmed);
+    }
+    return normalized;
   }, [suppressedTaskIds]);
   const taskRefs = projEvidence.refs.filter(
-    (r) => r.kind === "task" && (!suppressedTaskIdSet || !suppressedTaskIdSet.has(r.id))
+    (r) => r.kind === "task" && (!suppressedTaskIdSet || !suppressedTaskIdSet.has(r.id.trim()))
   );
   const rawTaskModels = buildTaskCardModels(taskRefs, agentTasks);
   const taskModels = useMemo(() => {

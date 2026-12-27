@@ -196,13 +196,13 @@ test("AgentContextHud and AgentModelPicker render English with 0 CJK and Japanes
       assert.ok(bodyText.includes("Medium"));
       assert.ok(allAttrs.includes("Cycle reasoning intensity"));
       assert.ok(bodyText.includes("Context usage"));
-      assert.ok(bodyText.includes("Minimal"));
+      assert.ok(bodyText.includes("Avg cache hit rate"));
     } else {
       assert.ok(bodyText.includes("EOStage 公式"), "Japanese ModelPicker must show EOStage 公式");
       assert.ok(bodyText.includes("思考強度"), "Japanese ReasoningIntensitySlider must show 思考強度");
       assert.ok(allAttrs.includes("思考強度を切替"), "Japanese ReasoningIntensitySlider shortcut title must be localized");
       assert.ok(bodyText.includes("コンテキスト容量"), "Japanese AgentContextHud must show コンテキスト容量");
-      assert.ok(bodyText.includes("シンプル"), "Japanese AgentContextHud must show シンプル");
+      assert.ok(bodyText.includes("平均キャッシュ一致率"), "Japanese AgentContextHud must show 平均キャッシュ一致率");
       assert.equal(
         /EOStage 官方|思考强度|切换思考强度|当前模型未配置思考强度档位|默认（未配置档位）|关闭|未配置|渠道列表|同步最新官方模型|搜索模型|管理模型|当前模型|上下文容量/.test(
           `${bodyText}\n${allAttrs}`,

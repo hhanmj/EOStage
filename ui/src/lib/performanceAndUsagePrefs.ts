@@ -1,16 +1,16 @@
 /**
  * performanceAndUsagePrefs.ts
- * 性能与用量面板偏好配置 的两个独立设置入口偏好管理与遥测计算引擎：
+ * 工作步骤显示偏好配置与上下文遥测计算引擎（底栏 HUD 已收敛为纯极简上下文圆环，历史 "pro" 持久化值自动安全归一化为 "minimal"）：
  *
- * 1. 「性能与用量」(performance-usage)：
- *    - hudMode: "minimal" | "pro" —— 选择性能与用量信息展示的详细程度（简洁 / 详细）
+ * 1. 底栏上下文 HUD 兼容层（legacy）：
+ *    - hudMode: "minimal" —— 统一仅保留极简圆环，兼容读取旧配置中的 "pro" / "detailed" 并静默回退为 "minimal"
  * 2. 「工作步骤显示」(transcript-view / work-steps)：
  *    - stepDetailMode: "concise" | "detailed" —— 选择希望看到多少工具调用与思考链细节（简洁 / 详细）
  *    - collapseTiming: "completion" | "next-input" —— 工作步骤收起时机（回答结束后 / 下次有新消息时）
  *    - foldedReplies: "all" | "final_only" —— 收起后显示的回复（全部回复 / 仅最终回答）
  */
 
-export type ContextHudMode = "minimal" | "pro";
+export type ContextHudMode = "minimal";
 export type AgentStepDetailMode = "concise" | "detailed";
 export type WorkStepsCollapseTiming = "completion" | "next-input";
 export type WorkStepsFoldedReplies = "all" | "final_only";
@@ -55,8 +55,9 @@ function safeLocalStorage(): Storage | null {
   return null;
 }
 
-function normalizeHudMode(val: unknown): ContextHudMode {
-  return val === "pro" || val === "detailed" ? "pro" : "minimal";
+function normalizeHudMode(_val: unknown): ContextHudMode {
+  // Compact-only HUD: silently coerce any legacy "pro" / "detailed" / unknown stored value to "minimal".
+  return "minimal";
 }
 
 function normalizeStepDetailMode(val: unknown): AgentStepDetailMode {
@@ -97,8 +98,8 @@ export function getPerformanceAndUsagePrefs(): PerformanceAndUsagePrefs {
       }
     } else {
       const legacyHud = storage.getItem(LEGACY_HUD_MODE_KEY);
-      if (legacyHud === "pro" || legacyHud === "minimal") {
-        hudMode = legacyHud;
+      if (legacyHud !== null) {
+        hudMode = normalizeHudMode(legacyHud);
       }
     }
 

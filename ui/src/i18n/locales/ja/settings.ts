@@ -4,7 +4,6 @@ export const settings: Messages["settings"] = {
   language: { label: "言語" },
   categories: {
     appearance: "一般設定", auth: "データサービスアカウント", networkProxy: "ネットワークとプロキシ", models: "モデル設定",
-    performanceUsage: "パフォーマンスと使用状況",
     workSteps: "作業の詳細",
     storage: "ストレージとパス", network: "転送と同時実行", components: "オプションコンポーネント",
     pluginsSkills: "プラグインとスキル",
@@ -16,17 +15,6 @@ export const settings: Messages["settings"] = {
     basic: "基本設定",
     agent: "Agent 機能",
     data: "データと統計",
-  },
-  performance: {
-    title: "パフォーマンスと使用状況",
-    description: "チャット下部のモニターバー表示モードを選択",
-    compact: "極簡モード",
-    detailed: "詳細モード",
-    compactSummaryTitle: "現在極簡モード：",
-    compactSummaryBody: "コンテキスト容量リングのみを表示し、ホバーで詳細を確認できます。",
-    detailedSummaryTitle: "現在詳細モード：",
-    detailedSummaryBody: "セッション統計・出力速度、トークン総量、コンテキスト容量の3項目を専用領域に表示し、送信ボタンを圧迫しません。",
-    rightClickHint: "ヒント：下部のモニターピルを右クリックすると表示を切り替えられます。",
   },
   webSearch: {
     title: "ウェブ検索",
@@ -156,7 +144,6 @@ export const settings: Messages["settings"] = {
     contextTitle: "コンテキスト水位線",
     contextDesc: "モデルのコンテキスト上限に応じて動的に算出",
     contextBadge: "80% で自動圧縮警告",
-    modeHint: "表示の詳しさは「基本設定 → 一般設定」で極簡/詳細モードを切り替えられます。",
     otherModels: "その他 ({count} モデル)",
     dailyChartTitle: "直近 30 日間の実使用量推移",
     dailyChartAria: "直近 30 日間の使用量棒グラフ",
