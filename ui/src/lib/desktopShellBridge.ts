@@ -2035,6 +2035,9 @@ export type DesktopApplicationBridge = {
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
   openGeodataSubmitDownloadBatch?(request: any): Promise<any>;
+  xyzTilesSubmitTask?(
+    spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+  ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;

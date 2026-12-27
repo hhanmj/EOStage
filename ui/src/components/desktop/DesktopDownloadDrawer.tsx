@@ -156,6 +156,12 @@ import type { DownloadLayout } from "@/lib/generated/v3-contracts";
 import { useVirtualList } from "@/lib/useVirtualList";
 import { useSharedSecondNow } from "@/lib/sharedSecondTicker";
 import {
+  formatTileEtaSeconds,
+  formatTileSpeed,
+  resolveTileProgressViewModel,
+  useXyzTileProgress,
+} from "@/lib/xyzTileProgressStore";
+import {
   PREPARATION_MANUAL_DISMISS_AFTER_MS,
   reconcilePendingPreparations,
   shouldReconcilePendingPreparation,
@@ -1820,9 +1826,14 @@ export function TaskCard({
   onConfigureAccount,
   onInstallRuntimeComponents,
 }: TaskCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
   const eta = useTaskEta(task);
+  const liveTileProgress = useXyzTileProgress(task.task_id);
+  const tileProgressVm = useMemo(
+    () => resolveTileProgressViewModel(liveTileProgress, task.status),
+    [liveTileProgress, task.status],
+  );
 
   useEffect(() => {
     setActionError(null);
@@ -1911,6 +1922,15 @@ export function TaskCard({
         <div className="w-full h-1.5 rounded-full bg-sp-surface-muted overflow-hidden">
           {task.status === "completed" ? (
             <div className="h-full w-full bg-sp-success-text rounded-full" />
+          ) : tileProgressVm ? (
+            tileProgressVm.isIndeterminate ? (
+              <div className="h-full w-1/3 bg-sp-accent-fill rounded-full progress-indeterminate-bar" />
+            ) : (
+              <div
+                className="h-full bg-sp-accent-fill rounded-full transition-[width] duration-base ease-sp"
+                style={{ width: `${tileProgressVm.percent ?? 0}%` }}
+              />
+            )
           ) : hasTotalBytes && percent !== null ? (
             <div
               className="h-full bg-sp-accent-fill rounded-full transition-[width] duration-base ease-sp"
@@ -2004,28 +2024,100 @@ export function TaskCard({
 
       {/* Concentric Beard：左侧吞吐速度与大小，右侧操作按钮组 */}
       <div className="eo-settings-card-beard flex-wrap gap-2">
-        <div className="flex items-center gap-3 text-xs text-sp-text-muted font-mono tabular-nums">
-          <span>{taskCardSizeLine(task, formatBytes)}</span>
-          <span>·</span>
-          <span className="inline-block min-w-[9ch] tabular-nums">
-            {task.status === "running"
-              ? (task.speed_formatted ? task.speed_formatted : t("downloads.task.transferring"))
-              : task.status === "paused"
-                ? t("downloads.status.paused")
-                : task.status === "failed"
-                  ? t("downloads.task.interruptedFailure")
-                  : task.status === "completed"
-                    ? t("downloads.status.completed")
-                    : task.status === "cancelled"
-                      ? t("downloads.status.cancelled")
-                      : task.status === "interrupted"
-                        ? t("downloads.status.interrupted")
-                        : t("downloads.task.waiting")}
-          </span>
-          {task.status === "running" && eta.kind !== "hidden" && (
+        <div className="flex items-center gap-3 text-xs text-sp-text-muted font-mono tabular-nums flex-wrap">
+          {tileProgressVm ? (
             <>
+              {(tileProgressVm.effectivePhase === "planning" ||
+                tileProgressVm.effectivePhase === "packaging") && (
+                <>
+                  <span>
+                    {t(
+                      tileProgressVm.effectivePhase === "packaging"
+                        ? "downloads.row.tilePhasePackaging"
+                        : "downloads.row.tilePhasePlanning",
+                    )}
+                  </span>
+                  <span>·</span>
+                </>
+              )}
+              <span data-testid="task-card-tile-progress">
+                {tileProgressVm.percent !== null && tileProgressVm.effectivePhase !== "completed"
+                  ? t("downloads.row.tileCountProgress", {
+                      done: tileProgressVm.doneTiles.toLocaleString(),
+                      total: tileProgressVm.totalTiles.toLocaleString(),
+                      percent: tileProgressVm.percent.toFixed(1),
+                    })
+                  : t("downloads.row.tileCountPlain", {
+                      done: tileProgressVm.doneTiles.toLocaleString(),
+                      total: tileProgressVm.totalTiles.toLocaleString(),
+                    })}
+              </span>
+              {tileProgressVm.failedTiles > 0 && (
+                <>
+                  <span>·</span>
+                  <span>
+                    {t("downloads.row.tileFailedBadge", {
+                      count: tileProgressVm.failedTiles.toLocaleString(),
+                    })}
+                  </span>
+                </>
+              )}
+              {tileProgressVm.bytesDownloaded > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
+                </>
+              )}
               <span>·</span>
-              <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">{formatTaskEta(eta)}</span>
+              <span className="inline-block min-w-[9ch] tabular-nums">
+                {task.status === "running" && tileProgressVm.effectivePhase === "downloading"
+                  ? formatTileSpeed(tileProgressVm.speedBps)
+                  : task.status === "paused"
+                    ? "0 B/s"
+                    : task.status === "completed"
+                      ? t("downloads.status.completed")
+                      : task.status === "cancelled"
+                        ? t("downloads.status.cancelled")
+                        : task.status === "failed"
+                          ? t("downloads.task.interruptedFailure")
+                          : t("downloads.task.waiting")}
+              </span>
+              {task.status === "running" &&
+                tileProgressVm.effectivePhase === "downloading" &&
+                formatTileEtaSeconds(tileProgressVm.etaSeconds, locale) && (
+                  <>
+                    <span>·</span>
+                    <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">
+                      {formatTileEtaSeconds(tileProgressVm.etaSeconds, locale)}
+                    </span>
+                  </>
+                )}
+            </>
+          ) : (
+            <>
+              <span>{taskCardSizeLine(task, formatBytes)}</span>
+              <span>·</span>
+              <span className="inline-block min-w-[9ch] tabular-nums">
+                {task.status === "running"
+                  ? (task.speed_formatted ? task.speed_formatted : t("downloads.task.transferring"))
+                  : task.status === "paused"
+                    ? t("downloads.status.paused")
+                    : task.status === "failed"
+                      ? t("downloads.task.interruptedFailure")
+                      : task.status === "completed"
+                        ? t("downloads.status.completed")
+                        : task.status === "cancelled"
+                          ? t("downloads.status.cancelled")
+                          : task.status === "interrupted"
+                            ? t("downloads.status.interrupted")
+                            : t("downloads.task.waiting")}
+              </span>
+              {task.status === "running" && eta.kind !== "hidden" && (
+                <>
+                  <span>·</span>
+                  <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">{formatTaskEta(eta)}</span>
+                </>
+              )}
             </>
           )}
         </div>

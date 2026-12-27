@@ -18,6 +18,7 @@ export type DesktopHostEventName =
   | "app-update:download-progress"
   | "download:rate-limit-cooldown"
   | "nisar:subset-mosaic-done"
+  | "eostage://xyz-tile-progress"
   | "eostage:control-plane-updated";
 
 export type WorkbenchFileDropEvent = {

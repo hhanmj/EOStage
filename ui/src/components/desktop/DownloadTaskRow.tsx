@@ -119,6 +119,12 @@ import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar.tsx";
 import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
+import {
+  formatTileEtaSeconds,
+  formatTileSpeed,
+  resolveTileProgressViewModel,
+  useXyzTileProgress,
+} from "../../lib/xyzTileProgressStore.ts";
 
 interface OrbitTaskPage {
   taskId: string;
@@ -445,7 +451,12 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   onInstallRuntimeComponents,
   mapWorkspaceId = "manual",
 }: TaskCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const liveTileProgress = useXyzTileProgress(task.task_id);
+  const tileProgressVm = useMemo(
+    () => resolveTileProgressViewModel(liveTileProgress, task.status),
+    [liveTileProgress, task.status],
+  );
   const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
     isSentinel1BurstTask(task) && !task.card_summary?.is_burst_task
       ? { ...task, dataset: task.dataset || "SLC-BURST" }
@@ -1519,9 +1530,17 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         task.scene_ids?.[0] ||
         null
       : null;
-  const singleSceneName = rawSingleSceneName
+  const isXyzTileTask =
+    tileProgressVm !== null ||
+    (task.dataset || "").trim().toLowerCase() === "xyz_tiles" ||
+    (task.source_provider_id || "").trim().toLowerCase() === "open_geodata.xyz_tiles";
+  const formattedSingleSceneName = rawSingleSceneName
     ? formatReadableSceneId(rawSingleSceneName)
     : null;
+  const singleSceneName =
+    isXyzTileTask || (formattedSingleSceneName && formattedSingleSceneName === displayTitle)
+      ? null
+      : formattedSingleSceneName;
 
   const effectiveTotalBytes = !isNisarSubsetTask
     ? resolveTaskEffectiveTotalBytes(
@@ -1688,6 +1707,59 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
       line2Parts.push({ text: t("downloads.row.gacosRequestFailed") });
     } else {
       line2Parts.push({ text: t("downloads.row.gacosPendingSubmission") });
+    }
+  } else if (tileProgressVm) {
+    const phaseKeyMap: Record<typeof tileProgressVm.effectivePhase, MessageKey> = {
+      planning: "downloads.row.tilePhasePlanning",
+      downloading: "downloads.row.tilePhaseDownloading",
+      packaging: "downloads.row.tilePhasePackaging",
+      completed: "downloads.row.tilePhaseCompleted",
+      paused: "downloads.row.tilePhasePaused",
+      cancelled: "downloads.row.tilePhaseCancelled",
+      failed: "downloads.row.tilePhaseFailed",
+    };
+    if (tileProgressVm.effectivePhase === "planning" || tileProgressVm.effectivePhase === "packaging") {
+      line2Parts.push({ text: t(phaseKeyMap[tileProgressVm.effectivePhase]) });
+    }
+    const doneFormatted = tileProgressVm.doneTiles.toLocaleString();
+    const totalFormatted = tileProgressVm.totalTiles.toLocaleString();
+    if (tileProgressVm.percent !== null && tileProgressVm.effectivePhase !== "completed") {
+      line2Parts.push({
+        text: t("downloads.row.tileCountProgress", {
+          done: doneFormatted,
+          total: totalFormatted,
+          percent: tileProgressVm.percent.toFixed(1),
+        }),
+      });
+    } else {
+      line2Parts.push({
+        text: t("downloads.row.tileCountPlain", {
+          done: doneFormatted,
+          total: totalFormatted,
+        }),
+      });
+    }
+    if (tileProgressVm.failedTiles > 0) {
+      line2Parts.push({
+        text: t("downloads.row.tileFailedBadge", {
+          count: tileProgressVm.failedTiles.toLocaleString(),
+        }),
+      });
+    }
+    if (tileProgressVm.bytesDownloaded > 0) {
+      line2Parts.push({ text: formatBytes(tileProgressVm.bytesDownloaded) });
+    }
+    if (task.status === "running" && tileProgressVm.effectivePhase === "downloading") {
+      line2Parts.push({
+        text: formatTileSpeed(tileProgressVm.speedBps),
+        isSpeed: true,
+      });
+      const tileEta = formatTileEtaSeconds(tileProgressVm.etaSeconds, locale);
+      if (tileEta) {
+        line2Parts.push({ text: tileEta });
+      }
+    } else if (task.status === "paused") {
+      line2Parts.push({ text: "0 B/s", isSpeed: true });
     }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
@@ -2001,6 +2073,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
             {task.status === "completed" || isGacosSubmitted ? (
               <div className="h-full w-full bg-sp-success-text rounded-full" />
+            ) : tileProgressVm ? (
+              tileProgressVm.isIndeterminate ? (
+                <div className="h-full w-1/3 bg-sp-accent rounded-full progress-indeterminate-bar" />
+              ) : (
+                <div
+                  className={cn(
+                    "h-full rounded-full transition-[width] duration-base ease-sp",
+                    progressFillClass
+                  )}
+                  style={{ width: `${tileProgressVm.percent ?? 0}%` }}
+                />
+              )
             ) : hasTotalBytes && percent !== null ? (
               <div
                 className={cn(

@@ -697,6 +697,7 @@ type ApplicationCommand =
   | "application_create_task"
   | "application_preview_all_match_task"
   | "application_create_all_match_task"
+  | "application_xyz_tiles_submit_task"
   | "application_task_action"
   | "application_task_overview"
   | "application_account_session_statuses"
@@ -4746,6 +4747,13 @@ export function createTauriDesktopShellBridge(
       },
       openGeodataSubmitDownloadBatch: async (request: any): Promise<any> => {
         return dependencies.invoke("application_open_geodata_submit_download_batch", { request });
+      },
+      xyzTilesSubmitTask: async (
+        spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+      ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> => {
+        return dependencies.invoke("application_xyz_tiles_submit_task", {
+          spec,
+        }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
       },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_subset_submit_background", { request });
