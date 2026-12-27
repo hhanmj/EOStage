@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::compute_target::{shell_single_quote as q, validate_abs_posix_path as vpath};
 use crate::insar_engine_adapter::{
     finalize_mintpy_bridge, finalize_plan, finalize_preflight, parse_params, probe_bins,
-    probe_line, render_sbatch_preamble, AdapterError as Err, AdapterPreflightReport as Pre,
-    GeneratedEnginePlan as Plan, GeneratedScriptFile, InsarEngineAdapter,
-    InsarRemoteEngineKind as Kind, InsarStackJobSpec as Spec, MintpyBridgeOutput as Bridge,
-    SubmittedJobHandle as Hdl,
+    probe_line, probe_python_pkg, render_post_qc_script, render_sbatch_preamble,
+    AdapterError as Err, AdapterPreflightReport as Pre, GeneratedEnginePlan as Plan,
+    GeneratedScriptFile, InsarEngineAdapter, InsarRemoteEngineKind as Kind,
+    InsarStackJobSpec as Spec, MintpyBridgeOutput as Bridge, SubmittedJobHandle as Hdl,
 };
 use crate::remote_transport::RemoteTransportExecutor as Tx;
 
@@ -68,6 +68,7 @@ pub struct DolphinParams {
     pub unwrap_method: DolphinUnwrapMethod,
     pub write_closure_phase: Option<bool>,
     pub nearest_n_coherence: Option<u32>,
+    pub conda_env_dir: Option<String>,
 }
 
 impl DolphinParams {
@@ -84,7 +85,7 @@ impl DolphinParams {
         let bad_amp = p
             .amp_dispersion_threshold
             .is_some_and(|v| !v.is_finite() || v <= 0.0 || v >= 1.0);
-        if p.epoch_count.unwrap_or(10) < 2 || z.contains(&Some(0)) || bad_amp {
+        if p.epoch_count.is_some_and(|n| n < 2) || z.contains(&Some(0)) || bad_amp {
             return Err(Err::InvalidEngineParams("invalid Dolphin param".into()));
         }
         if !matches!(pol, "HH" | "HV" | "VH" | "VV") {
@@ -92,6 +93,9 @@ impl DolphinParams {
         }
         if let Some(sub) = p.subdataset.as_deref() {
             vpath(sub, "subdataset").map_err(|e| Err::SecurityRejected(e.to_string()))?;
+        }
+        if let Some(env_dir) = p.conda_env_dir.as_deref() {
+            vpath(env_dir, "conda_env_dir").map_err(|e| Err::SecurityRejected(e.to_string()))?;
         }
         Ok(p)
     }
@@ -106,6 +110,11 @@ impl DolphinParams {
             _ => format!("/science/LSAR/GSLC/grids/frequencyA/{pol}"),
         }
     }
+
+    fn is_short_stack(&self) -> bool {
+        self.epoch_count
+            .is_some_and(|n| n <= SHORT_STACK_EPOCH_THRESHOLD)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,6 +123,30 @@ pub struct DolphinAdapter;
 impl DolphinAdapter {
     pub fn new() -> Self {
         Self
+    }
+
+    fn render_mintpy_cfg(s: &Spec, p: &DolphinParams, work_dir: &str) -> (String, Vec<String>) {
+        let mut qc_w = Vec::new();
+        let mask_cfg = if p.is_short_stack() {
+            qc_w.push(
+                "Short stack (N <= 12): temporal_coherence saturates > 0.99; use similarity_*.tif / avgSpatialCoh >= 0.2."
+                    .into(),
+            );
+            "mintpy.networkInversion.minTempCoh    = 0.0\n\
+             mintpy.networkInversion.maskDataset   = coherence\n\
+             mintpy.networkInversion.maskThreshold = 0.20\n"
+        } else {
+            "mintpy.networkInversion.minTempCoh    = 0.70\n"
+        };
+        let cfg = format!(
+            "mintpy.load.processor         = hyp3\n\
+             mintpy.load.unwFile           = {work_dir}/mintpy_export/*.unw.tif\n\
+             mintpy.load.corFile           = {work_dir}/mintpy_export/*.cor.tif\n\
+             mintpy.load.demFile           = {}\n\
+             {mask_cfg}",
+            s.zone_r_dem_path
+        );
+        (cfg, qc_w)
     }
 }
 
@@ -131,13 +164,26 @@ impl InsarEngineAdapter for DolphinAdapter {
         if !det.contains_key("dolphin") {
             blk.push("dolphin CLI not found in remote PATH".into());
         }
-        let ver = probe_line(tx, &["python3", "-m", "dolphin", "--version"], c)?;
-        if let Some(v) = probe_line(tx, &["python3", "-m", "tophu", "--version"], c)? {
-            det.insert("whirlwind".into(), format!("tophu:{v}"));
+        let ver = match probe_line(tx, &["dolphin", "--version"], c)? {
+            Some(v) => Some(v),
+            None => probe_python_pkg(tx, "dolphin", c)?,
+        };
+        if let Some(v) = probe_python_pkg(tx, "whirlwind", c)? {
+            det.insert("whirlwind".into(), format!("python:whirlwind:{v}"));
         } else {
-            w.push("WHIRLWIND (tophu) unavailable; will fall back to spurt/snaphu".into());
+            w.push(
+                "WHIRLWIND (python pkg 'whirlwind') unavailable; will fall back to spurt/snaphu"
+                    .into(),
+            );
         }
-        probe_bins(tx, c, &["spurt", "snaphu"], &mut det)?;
+        if let Some(v) = probe_python_pkg(tx, "spurt", c)? {
+            det.insert("spurt".into(), format!("python:spurt:{v}"));
+        }
+        if let Some(v) = probe_python_pkg(tx, "snaphu", c)? {
+            det.insert("snaphu".into(), format!("python:snaphu:{v}"));
+        } else {
+            probe_bins(tx, c, &["snaphu"], &mut det)?;
+        }
         if !["whirlwind", "spurt", "snaphu"]
             .iter()
             .any(|k| det.contains_key(*k))
@@ -154,7 +200,6 @@ impl InsarEngineAdapter for DolphinAdapter {
             return Err(Err::PreflightBlocked(pre.blockers.clone()));
         }
         let p = DolphinParams::from_spec(s)?;
-        let epochs = p.epoch_count.unwrap_or(10);
         let (dsy, dsx, dhwy, dhwx) = match p.bandwidth_mode {
             NisarBandwidthMode::Nisar40Mhz => (4, 4, 7, 7),
             NisarBandwidthMode::Nisar20Mhz | NisarBandwidthMode::OperaS1Cslc => (4, 2, 7, 5),
@@ -169,22 +214,37 @@ impl InsarEngineAdapter for DolphinAdapter {
         )];
         let mut warnings = pre.warnings.clone();
 
-        let (amp, closure_on, near_n) = if epochs <= SHORT_STACK_EPOCH_THRESHOLD {
-            guardrails.push(format!(
-                "Short-stack (N={epochs}<=12): amp_disp=0.05, closure, nearest=1"
-            ));
-            warnings.push("Short stack (N <= 12): temporal_coherence saturates > 0.99; MintPy/QC must use similarity_*.tif / avgSpatialCoh >= 0.2.".into());
-            (SHORT_STACK_AMP_DISPERSION, true, 1u32)
+        let (amp, closure_on, near_n) = if let Some(epochs) = p.epoch_count {
+            if epochs <= SHORT_STACK_EPOCH_THRESHOLD {
+                guardrails.push(format!(
+                    "Short-stack (N={epochs}<=12): amp_disp=0.05, closure, nearest=1"
+                ));
+                warnings.push(
+                    "Short stack (N <= 12): temporal_coherence saturates > 0.99; MintPy/QC must use similarity_*.tif / avgSpatialCoh >= 0.2."
+                        .into(),
+                );
+                (SHORT_STACK_AMP_DISPERSION, true, 1u32)
+            } else {
+                (
+                    p.amp_dispersion_threshold
+                        .unwrap_or(LONG_STACK_DEFAULT_AMP_DISPERSION),
+                    p.write_closure_phase.unwrap_or(true),
+                    p.nearest_n_coherence.unwrap_or(1),
+                )
+            }
         } else {
-            let a = p
-                .amp_dispersion_threshold
-                .unwrap_or(LONG_STACK_DEFAULT_AMP_DISPERSION);
+            warnings.push(
+                "epoch_count not specified; using long-stack amp_dispersion_threshold default (0.25) instead of short-stack guardrail."
+                    .into(),
+            );
             (
-                a,
+                p.amp_dispersion_threshold
+                    .unwrap_or(LONG_STACK_DEFAULT_AMP_DISPERSION),
                 p.write_closure_phase.unwrap_or(true),
                 p.nearest_n_coherence.unwrap_or(1),
             )
         };
+
         let has = |k: &str| pre.detected_binaries.contains_key(k);
         let unw = match p.unwrap_method {
             U::Whirlwind if has("whirlwind") => U::Whirlwind,
@@ -208,27 +268,81 @@ impl InsarEngineAdapter for DolphinAdapter {
         guardrails.push(format!("Dolphin unwrapper={}", unw.as_cli_flag()));
 
         let zw = &s.zone_w_run_dir;
-        let (work, cfg) = (
-            format!("{zw}/work"),
-            format!("{zw}/scripts/dolphin_config.yaml"),
-        );
+        let work = format!("{zw}/work");
+        let cfg = format!("{zw}/scripts/dolphin_config.yaml");
+        let slc_list = format!("{zw}/scripts/slc_files.txt");
+        let post_qc_path = format!("{zw}/scripts/eostage_post_qc.py");
         let entry = format!("{zw}/scripts/eostage_dolphin.sbatch");
-        let slc_q = q(&format!("{}/*.h5", s.zone_r_slc_dir.trim_end_matches('/')));
+
+        let slc_dir_q = q(s.zone_r_slc_dir.trim_end_matches('/'));
+        let slc_list_q = q(&slc_list);
+        let at_slc_list_q = q(&format!("@{slc_list}"));
         let (sub_q, unw_q) = (q(&p.resolved_subdataset()), q(unw.as_cli_flag()));
-        let (work_q, cfg_q) = (q(&work), q(&cfg));
+        let (work_q, cfg_q, post_qc_q) = (q(&work), q(&cfg), q(&post_qc_path));
+        let bounds_wsen = s.formatted_bbox_wsen();
         let cl = if closure_on {
             " --phase-linking.write-closure-phase"
         } else {
             ""
         };
-        let preamble = render_sbatch_preamble(s, &format!("eo_{}", s.run_id), "dolphin");
-        let batch = format!(
-            "{preamble}\n\ncd -- {work_q}\n\
-             dolphin config --slc-files {slc_q} --subdataset {sub_q} --sy {sy} --sx {sx} --phase-linking.half-window.y {hwy} --phase-linking.half-window.x {hwx} --ps-options.amp-dispersion-threshold {amp:.2}{cl} --phase-linking.nearest-n-coherence {near_n} --unwrap-options.unwrap-method {unw_q} --work-directory {work_q} --outfile {cfg_q}\n\
-             dolphin run {cfg_q}\n"
+        let gpu_flag = if s.gpus > 0 && pre.gpu_available {
+            " --enable-gpu"
+        } else {
+            ""
+        };
+        let threads = s.cpus_per_task;
+
+        let mut files = Vec::new();
+        let (mintpy_block, mintpy_dir_opt) = if s.run_remote_mintpy {
+            let mintpy_dir = format!("{work}/mintpy");
+            let mintpy_cfg_path = format!("{zw}/scripts/smallbaselineApp.cfg");
+            let (mintpy_cfg, _) = Self::render_mintpy_cfg(s, &p, &work);
+            files.push(GeneratedScriptFile::new(
+                mintpy_cfg_path.clone(),
+                mintpy_cfg,
+                0o640,
+            ));
+            let block = format!(
+                "\npython3 {post_qc_q}\nmkdir -p -- {}\ncd -- {}\nsmallbaselineApp.py {}\n",
+                q(&mintpy_dir),
+                q(&mintpy_dir),
+                q(&mintpy_cfg_path)
+            );
+            (block, Some(mintpy_dir))
+        } else {
+            (String::new(), None)
+        };
+
+        let post_qc_body = render_post_qc_script(
+            s,
+            &self.engine_id().to_string(),
+            &work,
+            true,
+            mintpy_dir_opt.as_deref(),
         );
-        let f = vec![GeneratedScriptFile::new(entry.clone(), batch, 0o750)];
-        finalize_plan(s, entry, f, (1, 60.0, guardrails, warnings))
+        files.push(GeneratedScriptFile::new(
+            post_qc_path.clone(),
+            post_qc_body,
+            0o750,
+        ));
+
+        let preamble = render_sbatch_preamble(
+            s,
+            pre,
+            p.conda_env_dir.as_deref(),
+            &format!("eo_{}", s.run_id),
+            "dolphin",
+        )?;
+        let batch = format!(
+            "{preamble}\ncd -- {work_q}\n\
+             find {slc_dir_q} -maxdepth 3 -type f -name '*.h5' | LC_ALL=C sort > {slc_list_q}\n\
+             slc_count=$(wc -l < {slc_list_q})\n\
+             if [ \"$slc_count\" -lt 2 ]; then\n  echo \"Expected >= 2 .h5 SLC files under {slc_dir_q}, found $slc_count\" >&2\n  exit 1\nfi\n\
+             dolphin config --slc-files {at_slc_list_q} --subdataset {sub_q} --output-bounds {bounds_wsen} --output-bounds-epsg 4326 --sy {sy} --sx {sx} --phase-linking.half-window.y {hwy} --phase-linking.half-window.x {hwx} --ps-options.amp-dispersion-threshold {amp:.2}{cl} --phase-linking.nearest-n-coherence {near_n} --unwrap-options.unwrap-method {unw_q}{gpu_flag} --threads-per-worker {threads} --work-directory {work_q} --outfile {cfg_q}\n\
+             dolphin run {cfg_q}\n{mintpy_block}python3 {post_qc_q}\n"
+        );
+        files.push(GeneratedScriptFile::new(entry.clone(), batch, 0o750));
+        finalize_plan(s, entry, files, (1, 60.0, guardrails, warnings))
     }
 
     fn collect_mintpy_compatible_outputs(
@@ -241,20 +355,8 @@ impl InsarEngineAdapter for DolphinAdapter {
     ) -> Res<Bridge> {
         let p = DolphinParams::from_spec(s)?;
         let w = format!("{}/work", h.zone_w_run_dir);
-        let mut qc_w = Vec::new();
-        let mask_cfg = if p.epoch_count.unwrap_or(10) <= SHORT_STACK_EPOCH_THRESHOLD {
-            qc_w.push("Short stack (N <= 12): temporal_coherence saturates > 0.99; use similarity_*.tif / avgSpatialCoh >= 0.2.".into());
-            "mintpy.networkInversion.minTempCoh = 0.0\nmintpy.mask.threshold              = 0.20\n"
-        } else {
-            "mintpy.networkInversion.minTempCoh = 0.70\n"
-        };
-        let cfg = format!(
-            "mintpy.load.processor         = opera\nmintpy.load.unwFile           = {w}/unwrapped/*.unw.tif\n\
-             mintpy.load.corFile           = {w}/interferograms/stitched/tcorr.tif\nmintpy.load.connCompFile      = {w}/unwrapped/*.unw.conncomp.tif\n\
-             mintpy.load.demFile           = {}\n{mask_cfg}",
-            s.zone_r_dem_path
-        );
-        finalize_mintpy_bridge(h, s, tx, d, c, ("opera", cfg, qc_w))
+        let (cfg, qc_w) = Self::render_mintpy_cfg(s, &p, &w);
+        finalize_mintpy_bridge(self.engine_id(), h, s, tx, d, c, ("hyp3", cfg, qc_w))
     }
 }
 
@@ -263,32 +365,43 @@ mod tests {
     use super::*;
     use crate::compute_target::ComputeJobState;
     use crate::insar_engine_adapter::test_support::{
-        assert_has, assert_sec, preflight_ok, push_outs, seed_pullback_qc, setup_mock_ctrl,
-        spec_with,
+        assert_has, assert_sec, preflight_ok, push_fail, push_outs, seed_pullback_qc,
+        setup_mock_ctrl, spec_with,
     };
     use Kind::OperaDolphin as D;
 
     #[test]
-    fn golden_dolphin_40mhz_vs_20mhz_short_vs_long_stack_and_snaphu_fallback() {
+    fn golden_dolphin_40mhz_vs_20mhz_wsen_bounds_short_vs_unknown_epochs_and_snaphu_fallback() {
         let ad = DolphinAdapter::new();
         let b = [
-            ("dolphin", "/bin/dolphin"),
-            ("whirlwind", "tophu:0.2"),
-            ("snaphu", "/bin/snaphu"),
+            ("dolphin", "/opt/mamba/envs/dolphin/bin/dolphin"),
+            ("whirlwind", "python:whirlwind:0.3.1"),
+            ("snaphu", "python:snaphu:0.4.0"),
         ];
         let pre_ww = preflight_ok(D, &b, true);
         let j40 =
             r#"{"bandwidth_mode":"nisar40_mhz","epoch_count":8,"amp_dispersion_threshold":0.42}"#;
-        let p40 = ad
-            .plan_and_generate_scripts(&spec_with(D, "NISAR", j40), &pre_ww)
+        let mut s40 = spec_with(D, "NISAR", j40);
+        s40.aoi_bbox_snwe = [19.2, 19.6, -99.3, -98.9];
+        s40.run_remote_mintpy = true;
+        let p40 = ad.plan_and_generate_scripts(&s40, &pre_ww).unwrap();
+        let entry = p40
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == p40.entry_sbatch_path)
             .unwrap();
-        let c40 = "dolphin config --slc-files '/gpfs/sar/slc/*.h5' --subdataset '/science/LSAR/GSLC/grids/frequencyA/HH' --sy 4 --sx 4 --phase-linking.half-window.y 7 --phase-linking.half-window.x 7 --ps-options.amp-dispersion-threshold 0.05 --phase-linking.write-closure-phase --phase-linking.nearest-n-coherence 1 --unwrap-options.unwrap-method 'WHIRLWIND'";
         assert_has(
-            &p40.files_to_upload[0].content,
+            &entry.content,
             &[
                 "#SBATCH --export=NONE",
-                c40,
+                "export PATH='/opt/mamba/envs/dolphin/bin:/usr/local/bin:/usr/bin:/bin'",
+                "find '/gpfs/sar/slc' -maxdepth 3 -type f -name '*.h5' | LC_ALL=C sort > '/gpfs/scratch/proj_insar/run_01/scripts/slc_files.txt'",
+                "--slc-files '@/gpfs/scratch/proj_insar/run_01/scripts/slc_files.txt'",
+                "--output-bounds -99.300000 19.200000 -98.900000 19.600000 --output-bounds-epsg 4326",
+                "--sy 4 --sx 4 --phase-linking.half-window.y 7 --phase-linking.half-window.x 7 --ps-options.amp-dispersion-threshold 0.05 --phase-linking.write-closure-phase --phase-linking.nearest-n-coherence 1 --unwrap-options.unwrap-method 'WHIRLWIND' --enable-gpu --threads-per-worker 16",
                 "dolphin run '/gpfs/scratch/proj_insar/run_01/scripts/dolphin_config.yaml'",
+                "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
+                "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
             ],
         );
         assert!(p40
@@ -296,25 +409,45 @@ mod tests {
             .iter()
             .any(|w| w.contains("similarity_*.tif") && w.contains("0.99")));
 
-        let s20 = spec_with(
+        // P1-1: Omitted epoch_count must NOT silently trigger short-stack 0.05 threshold!
+        let s_unknown = spec_with(
             D,
-            "NISAR",
-            r#"{"bandwidth_mode":"nisar20_mhz","epoch_count":24,"polarization":"VV"}"#,
+            "S1",
+            r#"{"bandwidth_mode":"opera_s1_cslc","polarization":"VV"}"#,
         );
-        let p20 = ad.plan_and_generate_scripts(&s20, &pre_ww).unwrap();
-        let c20 = "--sy 4 --sx 2 --phase-linking.half-window.y 7 --phase-linking.half-window.x 5 --ps-options.amp-dispersion-threshold 0.25";
-        assert_has(&p20.files_to_upload[0].content, &[c20]);
-        assert!(!p20.warnings.iter().any(|w| w.contains("0.99")));
+        let p_unk = ad.plan_and_generate_scripts(&s_unknown, &pre_ww).unwrap();
+        let u_entry = p_unk
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == p_unk.entry_sbatch_path)
+            .unwrap();
+        assert_has(
+            &u_entry.content,
+            &[
+                "--sy 4 --sx 2 --phase-linking.half-window.y 7 --phase-linking.half-window.x 5 --ps-options.amp-dispersion-threshold 0.25",
+            ],
+        );
+        assert!(!p_unk.warnings.iter().any(|w| w.contains("0.99")));
 
+        // Fallback to snaphu when WHIRLWIND is unavailable.
         let pre_sn = preflight_ok(
             D,
-            &[("dolphin", "/bin/dolphin"), ("snaphu", "/bin/snaphu")],
+            &[
+                ("dolphin", "/opt/dolphin/bin/dolphin"),
+                ("snaphu", "python:snaphu:0.4.0"),
+            ],
             false,
         );
-        let pfb = ad.plan_and_generate_scripts(&s20, &pre_sn).unwrap();
-        assert!(pfb.files_to_upload[0]
+        let pfb = ad.plan_and_generate_scripts(&s_unknown, &pre_sn).unwrap();
+        let fb_entry = pfb
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == pfb.entry_sbatch_path)
+            .unwrap();
+        assert!(fb_entry
             .content
             .contains("--unwrap-options.unwrap-method 'snaphu'"));
+        assert!(!fb_entry.content.contains("--enable-gpu"));
         assert!(pfb
             .warnings
             .iter()
@@ -322,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn dolphin_lifecycle_mintpy_bridge_and_injection_defense() {
+    fn p0_6_dolphin_preflight_probes_python_pkgs_and_mintpy_bridge_uses_valid_hyp3_config() {
         let (dir, mock, ctrl) = setup_mock_ctrl("dolphin_life");
         let c = Arc::new(AtomicBool::new(false));
         let ad = DolphinAdapter::new();
@@ -331,11 +464,34 @@ mod tests {
             "S1",
             r#"{"bandwidth_mode":"opera_s1_cslc","epoch_count":10,"polarization":"VV"}"#,
         );
-        let pre = preflight_ok(
-            D,
-            &[("dolphin", "/bin/dolphin"), ("whirlwind", "tophu:0.2")],
-            true,
+        // which dolphin, dolphin --version, python whirlwind, python spurt (fail), python snaphu
+        push_outs(
+            &mock,
+            &[
+                "/opt/mamba/envs/dolphin/bin/dolphin\n",
+                "0.31.0\n",
+                "0.3.1\n",
+            ],
         );
+        push_fail(&mock);
+        push_outs(&mock, &["0.4.0\n"]);
+        // 4 Zone-R paths (slc, dem, aux, orbit): test -r (0), test -w (1)
+        for _ in 0..4 {
+            push_outs(&mock, &[""]);
+            push_fail(&mock);
+        }
+        // Zone-W ancestor: run_01 exists (0), test -w (0), df, nvidia-smi
+        let df = "FS 1024-blocks Used Available Cap Mounted\n/dev/gpfs 1000000000 1000 524288000 1% /gpfs\n";
+        push_outs(&mock, &["", "", df, "NVIDIA A100, 81920 MiB\n"]);
+
+        let pre = ad.preflight(&spec, mock.as_ref(), &c).unwrap();
+        assert!(pre.passed);
+        assert_eq!(pre.engine_version.as_deref(), Some("0.31.0"));
+        assert_eq!(
+            pre.detected_binaries.get("whirlwind").map(String::as_str),
+            Some("python:whirlwind:0.3.1")
+        );
+
         let plan = ad.plan_and_generate_scripts(&spec, &pre).unwrap();
         push_outs(&mock, &["", "920001\n"]);
         let h = ad.submit(&spec, &plan, mock.as_ref(), &ctrl, &c).unwrap();
@@ -355,10 +511,19 @@ mod tests {
         let br = ad
             .collect_mintpy_compatible_outputs(&h, &spec, mock.as_ref(), &dir, &c)
             .unwrap();
-        assert_eq!(br.mintpy_load_processor, "opera");
-        assert!(br
-            .recommended_mintpy_cfg
-            .contains("mintpy.mask.threshold              = 0.20"));
+        assert_eq!(br.mintpy_load_processor, "hyp3");
+        assert_has(
+            &br.recommended_mintpy_cfg,
+            &[
+                "mintpy.load.processor         = hyp3",
+                "mintpy_export/*.unw.tif",
+                "mintpy_export/*.cor.tif",
+                "mintpy.networkInversion.maskDataset   = coherence",
+                "mintpy.networkInversion.maskThreshold = 0.20",
+            ],
+        );
+        assert!(!br.recommended_mintpy_cfg.contains("= opera"));
+        assert!(!br.recommended_mintpy_cfg.contains("mintpy.mask.threshold"));
         assert!(br
             .qc_warnings
             .iter()
