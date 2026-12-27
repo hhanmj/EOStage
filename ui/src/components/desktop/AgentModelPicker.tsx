@@ -234,7 +234,18 @@ export function AgentModelPicker({
     channelHoverCloseTimerRef.current = window.setTimeout(() => {
       channelHoverCloseTimerRef.current = null;
       if (!mountedRef.current || !channelsOpenedByHoverRef.current) return;
+      const channelsWrapper = menuRef.current?.querySelector<HTMLElement>(
+        '[data-testid="model-picker-channels-wrapper"]'
+      );
+      if (
+        typeof document !== "undefined" &&
+        channelsWrapper &&
+        channelsWrapper.contains(document.activeElement)
+      ) {
+        pendingFocusChannelSwitcherRef.current = true;
+      }
       channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = false;
       setChannelsPaneOpen(false);
     }, CHANNEL_HOVER_CLOSE_DELAY_MS);
   }, [clearChannelHoverCloseTimer]);
@@ -244,6 +255,7 @@ export function AgentModelPicker({
     if (!canShowSideBySideRef.current) return;
     if (!channelsPaneOpenRef.current) {
       channelsOpenedByHoverRef.current = true;
+      channelsPaneOpenRef.current = true;
       setChannelsPaneOpen(true);
     }
   }, [clearChannelHoverCloseTimer]);
@@ -266,12 +278,16 @@ export function AgentModelPicker({
 
   const handleChannelHeaderClick = useCallback(() => {
     clearChannelHoverCloseTimer();
-    if (channelsPaneOpenRef.current && channelsOpenedByHoverRef.current) {
+    if (channelsOpenedByHoverRef.current) {
       channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = true;
+      setChannelsPaneOpen(true);
       return;
     }
     channelsOpenedByHoverRef.current = false;
-    setChannelsPaneOpen((prev) => !prev);
+    const nextOpen = !channelsPaneOpenRef.current;
+    channelsPaneOpenRef.current = nextOpen;
+    setChannelsPaneOpen(nextOpen);
   }, [clearChannelHoverCloseTimer]);
 
   useEffect(() => {
@@ -332,7 +348,7 @@ export function AgentModelPicker({
     const vh = window.innerHeight || 800;
     const safeMargin = 12;
     const topInset = 52;
-    const chatPane = triggerEl.closest("section.chat");
+    const chatPane = triggerEl.closest("section.chat, .agent-empty");
     const chatPaneLeft = chatPane ? Math.round(chatPane.getBoundingClientRect().left) : 0;
     const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
@@ -441,10 +457,7 @@ export function AgentModelPicker({
             ? cardRect.top
             : Math.max(topInset, cardBottomFromTop - measuredCardHeight);
         const availableBelowModelsTop = Math.floor(vh - modelsTop - safeMargin);
-        channelsMaxHeight = Math.max(
-          0,
-          Math.min(maxHeight, Math.max(Math.min(160, maxHeight), availableBelowModelsTop)),
-        );
+        channelsMaxHeight = Math.max(0, Math.min(maxHeight, availableBelowModelsTop));
       }
       const next: PopoverLayoutState = {
         fixed: true,
@@ -679,25 +692,31 @@ export function AgentModelPicker({
     (next: AgentModelSelection | null, shouldClose: boolean = true) => {
       remember(next);
       if (shouldClose) {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
         setChannelsPaneOpen(false);
         setOpen(false);
         triggerRef.current?.focus();
       }
       onChange?.(next);
     },
-    [onChange, remember]
+    [clearChannelHoverCloseTimer, onChange, remember]
   );
 
   const selectViewedChannel = useCallback((channelId: string) => {
     setActiveChannelIdState(channelId);
     setModelSearch("");
     if (!canShowSideBySideRef.current) {
+      clearChannelHoverCloseTimer();
+      channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = false;
       pendingFocusChannelSwitcherRef.current = true;
       setChannelsPaneOpen(false);
     } else {
       channelSwitcherRef.current?.focus();
     }
-  }, []);
+  }, [clearChannelHoverCloseTimer]);
 
   // Vision routing may upgrade a valid text-only free choice to the model
   // Rust will send for image turns; persist and announce that resolution. A
@@ -742,6 +761,7 @@ export function AgentModelPicker({
   const openModelPicker = useCallback(() => {
     clearChannelHoverCloseTimer();
     channelsOpenedByHoverRef.current = false;
+    channelsPaneOpenRef.current = false;
     setModelSearch("");
     setChannelsPaneOpen(false);
     setActiveChannelIdState(null);
@@ -824,9 +844,12 @@ export function AgentModelPicker({
   const close = useCallback(() => {
     clearChannelHoverCloseTimer();
     channelsOpenedByHoverRef.current = false;
+    channelsPaneOpenRef.current = false;
     setChannelsPaneOpen(false);
     setOpen(false);
   }, [clearChannelHoverCloseTimer]);
+
+  const hasOfficialSyncStatus = Boolean(officialSyncStatus);
 
   useLayoutEffect(() => {
     const wasOpen = prevOpenRef.current;
@@ -836,6 +859,34 @@ export function AgentModelPicker({
     if (!open) {
       setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
+    }
+    if (!canShowSideBySide && channelsPaneOpen) {
+      if (channelsOpenedByHoverRef.current) {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
+        if (
+          typeof document !== "undefined" &&
+          !(menuRef.current && menuRef.current.contains(document.activeElement))
+        ) {
+          pendingFocusChannelSwitcherRef.current = true;
+        }
+        setChannelsPaneOpen(false);
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        !(menuRef.current && menuRef.current.contains(document.activeElement))
+      ) {
+        const activeChannelEl =
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-current='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          );
+        activeChannelEl?.focus();
+      }
     }
     if (
       !wasOpen &&
@@ -868,7 +919,18 @@ export function AgentModelPicker({
       channelSwitcherRef.current?.focus();
     }
     updatePopoverPosition();
-  }, [open, groups, health.status, channelsPaneOpen, resolvedChannelId, updatePopoverPosition]);
+  }, [
+    open,
+    groups,
+    health.status,
+    channelsPaneOpen,
+    canShowSideBySide,
+    resolvedChannelId,
+    filteredModels.length,
+    hasOfficialSyncStatus,
+    clearChannelHoverCloseTimer,
+    updatePopoverPosition,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -890,6 +952,7 @@ export function AgentModelPicker({
         if (channelsPaneOpenRef.current) {
           clearChannelHoverCloseTimer();
           channelsOpenedByHoverRef.current = false;
+          channelsPaneOpenRef.current = false;
           pendingFocusChannelSwitcherRef.current = true;
           setChannelsPaneOpen(false);
           channelSwitcherRef.current?.focus();

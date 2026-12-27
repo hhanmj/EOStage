@@ -1030,3 +1030,185 @@ test("wide side-by-side mode focuses active channel on expand, hands focus to mo
     Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
   }
 });
+
+test("channelsMaxHeight recomputes on search shrinkage without exceeding available viewport space below modelsTop", async () => {
+  const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as { getBoundingClientRect: () => DOMRect };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+  let cardHeight = 360;
+  let cardTop = 372;
+  try {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    proto.getBoundingClientRect = function (this: HTMLElement) {
+      const testId = this.getAttribute?.("data-testid");
+      if (testId === "agent-model-picker-trigger") {
+        return {
+          left: 880,
+          right: 1080,
+          top: 740,
+          bottom: 766,
+          width: 200,
+          height: 26,
+          x: 880,
+          y: 740,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (testId === "model-picker-card") {
+        return {
+          left: 768,
+          right: 1080,
+          top: cardTop,
+          bottom: cardTop + cardHeight,
+          width: 312,
+          height: cardHeight,
+          x: 768,
+          y: cardTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    };
+
+    const view = render(
+      <AgentModelPicker
+        channels={[officialChannel, customChannel, thirdChannel]}
+        sessionId="channels-max-height-shrink"
+        ready={true}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    const headerBtn = await waitFor(() => view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(headerBtn);
+    const channelsPane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+    assert.equal(channelsPane.style.maxHeight, "416px");
+
+    // Simulate search narrowing models list so the bottom-anchored card shrinks and modelsTop drops near the bottom
+    cardHeight = 100;
+    cardTop = 660; // availableBelowModelsTop = 800 - 660 - 12 = 128 (< 160px!)
+    fireEvent.change(view.getByTestId("model-picker-search-input"), { target: { value: "short" } });
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("model-picker-channels-pane").style.maxHeight,
+        "128px",
+        "channelsMaxHeight must shrink synchronously on search and never force 160px past viewport bottom",
+      );
+    });
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});
+
+test("wide-to-narrow resize collapses hover-opened channels without hijacking narrow card, and rescues focus on hover-close & same-tick click", async () => {
+  const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  const proto = HTMLElement.prototype as { getBoundingClientRect: () => DOMRect };
+  const originalGetBoundingClientRect = proto.getBoundingClientRect;
+  let chatRight = 1280;
+  let triggerRight = 1120;
+  try {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    proto.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.matches?.(".agent-empty")) {
+        return {
+          left: 240,
+          right: chatRight,
+          top: 0,
+          bottom: 800,
+          width: chatRight - 240,
+          height: 800,
+          x: 240,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.getAttribute?.("data-testid") === "agent-model-picker-trigger") {
+        return {
+          left: triggerRight - 180,
+          right: triggerRight,
+          top: 720,
+          bottom: 746,
+          width: 180,
+          height: 26,
+          x: triggerRight - 180,
+          y: 720,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    };
+
+    const view = render(
+      <div className="agent-empty">
+        <AgentModelPicker
+          channels={[officialChannel, customChannel]}
+          sessionId="hover-resize-and-focus-safety"
+          ready={true}
+        />
+      </div>,
+    );
+
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    const headerBtn = await waitFor(() => view.getByTestId("model-picker-active-channel-header"));
+
+    // 1. Same-tick mouseEnter + click must pin open rather than toggling closed
+    act(() => {
+      fireEvent.mouseEnter(headerBtn);
+      fireEvent.click(headerBtn);
+    });
+    await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+    fireEvent.mouseLeave(headerBtn);
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    assert.ok(view.getByTestId("model-picker-channels-pane"), "same-tick enter+click must pin channels open");
+
+    // Click again to close, then hover-open and move focus inside channel wrapper
+    fireEvent.click(headerBtn);
+    await waitFor(() => assert.equal(view.queryByTestId("model-picker-channels-pane"), null));
+
+    fireEvent.mouseEnter(headerBtn);
+    const channelRow = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+    act(() => channelRow.focus());
+    assert.equal(document.activeElement, channelRow);
+    fireEvent.mouseLeave(headerBtn);
+    await waitFor(() => assert.equal(view.queryByTestId("model-picker-channels-pane"), null));
+    assert.equal(
+      document.activeElement,
+      headerBtn,
+      "hover-close timeout must rescue focus to channelSwitcherRef instead of dropping to document.body",
+    );
+
+    // 2. Hover-open in wide mode, then shrink .agent-empty container (e.g. split map opened) -> must collapse hover preview cleanly
+    fireEvent.mouseEnter(headerBtn);
+    await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+    chatRight = 720; // width = 480 < 544 -> .agent-empty enforces narrow fallback (never overlaps 240px sidebar)
+    triggerRight = 700;
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      assert.equal(
+        view.queryByTestId("model-picker-channels-pane"),
+        null,
+        "wide-to-narrow resize must collapse hover-opened channels instead of hijacking into narrow in-place view",
+      );
+    });
+    assert.ok(view.getByTestId("model-picker-models-pane"));
+
+    // Clicking header in narrow .agent-empty container opens in-place cleanly (proving .agent-empty is respected as chat pane)
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    await waitFor(() =>
+      assert.equal(
+        view.getByTestId("agent-model-picker-popover").getAttribute("data-channels-mode"),
+        "in-place",
+      ),
+    );
+  } finally {
+    proto.getBoundingClientRect = originalGetBoundingClientRect;
+    Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
+});
