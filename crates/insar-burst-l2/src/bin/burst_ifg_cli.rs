@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use insar_burst_l2::{
-    preflight_local_sbas_stack, preflight_multi_subswath_pair, run_local_sbas_stack,
-    run_multi_burst_dinsar, run_multi_subswath_dinsar, run_single_burst_dinsar, BurstIfgRequest,
-    BurstPairPaths, EsdConfig, LocalSbasStackRequest, MultiBurstIfgRequest,
-    MultiSubswathIfgRequest, UnwrapConfig, UnwrapMethod,
+    preflight_local_sbas_stack, preflight_multi_subswath_pair, preflight_nisar_gslc_pair,
+    preflight_nisar_gslc_sbas, run_local_sbas_stack, run_multi_burst_dinsar,
+    run_multi_subswath_dinsar, run_nisar_gslc_pair, run_nisar_gslc_sbas, run_single_burst_dinsar,
+    BurstIfgRequest, BurstPairPaths, EsdConfig, LocalSbasStackRequest, MultiBurstIfgRequest,
+    MultiSubswathIfgRequest, NisarGslcIfgRequest, NisarGslcSbasRequest, UnwrapConfig, UnwrapMethod,
 };
 
 fn main() -> ExitCode {
@@ -31,6 +32,9 @@ fn run() -> Result<(), String> {
     }
     if args[0] == "subswath" {
         return run_subswath_subcommand(&args[1..]);
+    }
+    if args[0] == "nisar-gslc" {
+        return run_nisar_gslc_subcommand(&args[1..]);
     }
 
     let mut master_tiff: Option<PathBuf> = None;
@@ -271,6 +275,64 @@ fn run_subswath_subcommand(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn print_json<T: serde::Serialize>(v: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn run_nisar_gslc_subcommand(args: &[String]) -> Result<(), String> {
+    let (mut cfg, mut preflight, mut i) = (None::<PathBuf>, false, 0usize);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                cfg = args.get(i).map(PathBuf::from);
+            }
+            "--preflight" => preflight = true,
+            other => return Err(format!("unknown nisar-gslc argument: {other}")),
+        }
+        i += 1;
+    }
+    let path = cfg.ok_or("missing --config <JSON_PATH> for nisar-gslc subcommand")?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let def = if val.get("epochs").is_some() {
+        "sbas"
+    } else {
+        "single_pair"
+    };
+    let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or(def);
+    let cb = |p: insar_burst_l2::StageProgress| {
+        eprintln!("[{:>5.1}%] {}: {}", p.fraction * 100.0, p.stage, p.message);
+    };
+    match (mode, preflight) {
+        ("single_pair", true) => {
+            let r: NisarGslcIfgRequest = serde_json::from_value(val).map_err(|e| e.to_string())?;
+            print_json(&preflight_nisar_gslc_pair(&r).map_err(|e| e.to_string())?)
+        }
+        ("single_pair", false) => {
+            let r: NisarGslcIfgRequest = serde_json::from_value(val).map_err(|e| e.to_string())?;
+            print_json(
+                &run_nisar_gslc_pair(&r, Some(&cb))
+                    .map_err(|e| e.to_string())?
+                    .qc_report,
+            )
+        }
+        ("sbas", true) => {
+            let r: NisarGslcSbasRequest = serde_json::from_value(val).map_err(|e| e.to_string())?;
+            print_json(&preflight_nisar_gslc_sbas(&r).map_err(|e| e.to_string())?)
+        }
+        ("sbas", false) => {
+            let r: NisarGslcSbasRequest = serde_json::from_value(val).map_err(|e| e.to_string())?;
+            print_json(&run_nisar_gslc_sbas(&r, Some(&cb)).map_err(|e| e.to_string())?)
+        }
+        (other, _) => Err(format!("unsupported nisar-gslc mode '{other}'")),
+    }
+}
+
 fn print_usage() {
     println!(
         "Usage:\n  \
@@ -280,6 +342,7 @@ fn print_usage() {
          [--multilook-range N] [--multilook-azimuth N] [--unwrap-method mcf|quality_guided] \\\n    \
          [--extra-pair m_tif,m_xml,s_tif,s_xml] [--no-esd] [--overwrite] [--allow-zero-temporal]\n  \
          burst_ifg_cli sbas --config <JSON_PATH> [--preflight]\n  \
-         burst_ifg_cli subswath --config <JSON_PATH> [--preflight]"
+         burst_ifg_cli subswath --config <JSON_PATH> [--preflight]\n  \
+         burst_ifg_cli nisar-gslc --config <JSON_PATH> [--preflight]"
     );
 }
