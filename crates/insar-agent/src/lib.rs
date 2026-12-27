@@ -1,5 +1,6 @@
 //! Deterministic Agent boundary; the model cannot call application commands directly.
 
+pub mod adapters;
 pub mod aoi;
 pub mod artifact_spill;
 pub mod bench_pilot;
@@ -20,6 +21,7 @@ pub mod guardrails;
 pub mod headless_cli;
 pub mod history;
 pub mod host;
+pub mod insar_engine_adapter;
 pub mod insar_knowledge;
 pub mod ledger;
 pub mod lineage_export;
