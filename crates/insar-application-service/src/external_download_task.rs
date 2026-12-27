@@ -918,11 +918,19 @@ impl ApplicationService {
                 bytes_written,
                 elapsed_millis,
             )?;
-            if recorded.is_none() {
+            if recorded.is_some() {
+                // After DB acceptance, remove any temporary EOStage raw-folder
+                // ownership marker so the user's finished tile folder stays clean.
+                cleanup_raw_folder_meta_marker_after_accept(saved_file_path);
+            } else {
                 // Cancellation won the atomic finalization race. Never leave
-                // a completed-looking file or directory behind for a cancelled task.
-                let cleanup_res = if saved_file_path.is_dir() {
-                    std::fs::remove_dir_all(saved_file_path)
+                // a completed-looking file behind, and NEVER blindly remove a
+                // non-owned directory containing foreign user files.
+                let is_dir_nosymlink = std::fs::symlink_metadata(saved_file_path)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let cleanup_res = if is_dir_nosymlink {
+                    cleanup_cancelled_directory_safely(saved_file_path)
                 } else {
                     std::fs::remove_file(saved_file_path)
                 };
@@ -1883,6 +1891,75 @@ pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::St
         .join(".insar-nisar-range")
         .join(&record.snapshot.task_id);
     let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&v1_ws_root);
+}
+
+const RAW_FOLDER_META_FILENAME: &str = ".eostage_raw_tile_meta.json";
+
+fn is_eostage_owned_raw_folder(dir: &Path) -> bool {
+    let meta_path = dir.join(RAW_FOLDER_META_FILENAME);
+    let is_regular_file = std::fs::symlink_metadata(&meta_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_regular_file {
+        return false;
+    }
+    std::fs::read(&meta_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|val| val.get("owned_by_eostage").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn cleanup_raw_folder_meta_marker_after_accept(path: &Path) {
+    let is_dir_nosymlink = std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_dir_nosymlink && is_eostage_owned_raw_folder(path) {
+        let _ = std::fs::remove_file(path.join(RAW_FOLDER_META_FILENAME));
+    }
+}
+
+fn cleanup_cancelled_directory_safely(dir: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    if is_eostage_owned_raw_folder(dir) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.chars().all(|c| c.is_ascii_digit())
+                    && name_str.parse::<u32>().is_ok_and(|z| z <= 26)
+                {
+                    let child = entry.path();
+                    if std::fs::symlink_metadata(&child)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        let _ = std::fs::remove_dir_all(&child);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(RAW_FOLDER_META_FILENAME));
+    }
+    let is_empty = std::fs::read_dir(dir)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3689,7 +3766,9 @@ mod tests {
             "item-level Resume must emit ExternalDownloadControlSignal::Resume"
         );
 
-        // Cancel task, then verify late finalize cleans up a directory saved_file_path without error.
+        // Cancel task, then verify late finalize safely handles directory outputs:
+        // 1) Owned raw folder (with verified EOStage ownership marker) cleans up zoom subdirs,
+        //    marker, and empty root cleanly.
         let _cancelled = service
             .task_action(
                 task_id.clone(),
@@ -3700,13 +3779,92 @@ mod tests {
         let raw_dir = dir.join("late_cancelled_raw_tiles");
         std::fs::create_dir_all(raw_dir.join("10/1")).expect("create raw dir");
         std::fs::write(raw_dir.join("10/1/2.png"), b"png").expect("write dummy tile");
+        std::fs::write(
+            raw_dir.join(RAW_FOLDER_META_FILENAME),
+            r#"{"resume_fingerprint":"fp-provider-test","owned_by_eostage":true}"#,
+        )
+        .expect("write ownership marker");
         let finalized = service
             .finalize_pending_external_download_task(&req, &task_id, &raw_dir, 3, 50)
-            .expect("late finalize on cancelled raw dir");
+            .expect("late finalize on cancelled owned raw dir");
         assert!(finalized.is_none());
         assert!(
             !raw_dir.exists(),
-            "late finalize on cancelled task must remove directory output cleanly"
+            "late finalize on cancelled owned raw dir must remove staged tiles and empty dir"
+        );
+
+        // 2) Existing non-empty directory WITHOUT EOStage ownership marker must preserve
+        //    ALL pre-existing foreign user files.
+        let foreign_dir = dir.join("existing_user_folder");
+        std::fs::create_dir_all(foreign_dir.join("10/1")).expect("create foreign dir");
+        std::fs::write(foreign_dir.join("user_notes.txt"), b"important user data")
+            .expect("write foreign file");
+        std::fs::write(foreign_dir.join("10/1/2.png"), b"png").expect("write tile");
+        let finalized_foreign = service
+            .finalize_pending_external_download_task(&req, &task_id, &foreign_dir, 3, 50)
+            .expect("late finalize on non-owned dir must succeed without deleting foreign files");
+        assert!(finalized_foreign.is_none());
+        assert!(
+            foreign_dir.join("user_notes.txt").is_file(),
+            "foreign user file must be 100% preserved on late cancel"
+        );
+        assert_eq!(
+            std::fs::read(foreign_dir.join("user_notes.txt")).expect("read foreign file"),
+            b"important user data"
+        );
+
+        // 3) Owned raw folder that also contains a foreign file must delete only numeric
+        //    zoom subdirs (0..=26) + marker and preserve the foreign file.
+        let mixed_dir = dir.join("owned_with_foreign");
+        std::fs::create_dir_all(mixed_dir.join("10/1")).expect("create mixed zoom dir");
+        std::fs::write(mixed_dir.join("10/1/2.png"), b"png").expect("write staged tile");
+        std::fs::write(mixed_dir.join("keep_me.txt"), b"keep").expect("write foreign file");
+        std::fs::write(
+            mixed_dir.join(RAW_FOLDER_META_FILENAME),
+            r#"{"resume_fingerprint":"fp-provider-test","owned_by_eostage":true}"#,
+        )
+        .expect("write ownership marker");
+        let finalized_mixed = service
+            .finalize_pending_external_download_task(&req, &task_id, &mixed_dir, 3, 50)
+            .expect("late finalize on mixed owned dir");
+        assert!(finalized_mixed.is_none());
+        assert!(!mixed_dir.join("10").exists());
+        assert!(!mixed_dir.join(RAW_FOLDER_META_FILENAME).exists());
+        assert!(
+            mixed_dir.join("keep_me.txt").is_file(),
+            "foreign file inside owned dir must still be preserved"
+        );
+
+        // 4) Explicitly empty directory without marker is removed cleanly.
+        let empty_dir = dir.join("empty_cancelled_dir");
+        std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+        let finalized_empty = service
+            .finalize_pending_external_download_task(&req, &task_id, &empty_dir, 0, 10)
+            .expect("late finalize on empty dir");
+        assert!(finalized_empty.is_none());
+        assert!(!empty_dir.exists());
+
+        // 5) Accepted finalization on an owned raw folder removes the marker file afterward
+        //    while keeping the tile outputs intact.
+        let ok_rec = service
+            .record_pending_external_download_batch_with_payloads(std::slice::from_ref(&req), None)
+            .expect("record second task");
+        let accepted_dir = dir.join("accepted_owned_raw_tiles");
+        std::fs::create_dir_all(accepted_dir.join("8/1")).expect("create accepted raw dir");
+        std::fs::write(accepted_dir.join("8/1/2.png"), b"png").expect("write tile");
+        std::fs::write(
+            accepted_dir.join(RAW_FOLDER_META_FILENAME),
+            r#"{"resume_fingerprint":"fp-provider-test","owned_by_eostage":true}"#,
+        )
+        .expect("write marker");
+        let accepted = service
+            .finalize_pending_external_download_task(&req, &ok_rec.task_id, &accepted_dir, 3, 25)
+            .expect("finalize accepted raw dir");
+        assert!(accepted.is_some());
+        assert!(accepted_dir.join("8/1/2.png").is_file());
+        assert!(
+            !accepted_dir.join(RAW_FOLDER_META_FILENAME).exists(),
+            "ownership marker must be removed cleanly after DB acceptance"
         );
 
         // Delete history must fire ControlSignal::Delete BEFORE row removal.

@@ -17,8 +17,21 @@ pub struct XyzTileControl {
     paused: AtomicBool,
     cancelled: AtomicBool,
     deleted: AtomicBool,
+    rearm_pending: AtomicBool,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
+}
+
+/// Result of attempting to resume or re-arm a task against `XyzTileTaskRegistry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeOrRearmAction {
+    /// Active non-cancelled worker was woken via `Resume`.
+    Resumed,
+    /// Active worker is already cancelled/draining; `rearm_pending` was set so
+    /// a fresh coordinator will be spawned immediately after it exits.
+    ScheduledAfterExit,
+    /// No active worker is registered; caller should spawn a coordinator now.
+    SpawnNow,
 }
 
 impl XyzTileControl {
@@ -27,6 +40,7 @@ impl XyzTileControl {
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
+            rearm_pending: AtomicBool::new(false),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
         }
@@ -47,6 +61,14 @@ impl XyzTileControl {
         self.deleted.load(Ordering::Acquire)
     }
 
+    pub fn schedule_rearm(&self) {
+        self.rearm_pending.store(true, Ordering::Release);
+    }
+
+    pub fn take_rearm_pending(&self) -> bool {
+        self.rearm_pending.swap(false, Ordering::AcqRel)
+    }
+
     pub fn request_pause(&self) {
         self.paused.store(true, Ordering::Release);
         let _guard = self.wake_lock.lock();
@@ -60,6 +82,7 @@ impl XyzTileControl {
     }
 
     pub fn request_cancel(&self) {
+        self.rearm_pending.store(false, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
         let _guard = self.wake_lock.lock();
@@ -67,6 +90,7 @@ impl XyzTileControl {
     }
 
     pub fn request_delete(&self) {
+        self.rearm_pending.store(false, Ordering::Release);
         self.deleted.store(true, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
@@ -215,22 +239,49 @@ impl XyzTileTaskRegistry {
     /// Apply a Download Center control signal to a registered task. Returns
     /// `true` if the task was found in the registry.
     pub fn handle_signal(&self, task_id: &str, signal: ExternalDownloadControlSignal) -> bool {
-        let control = self.get_control(task_id);
-        let Some(control) = control else {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(entry) = guard.get(task_id) else {
             return false;
         };
         match signal {
-            ExternalDownloadControlSignal::Pause => control.request_pause(),
-            ExternalDownloadControlSignal::Resume => control.request_resume(),
-            ExternalDownloadControlSignal::Cancel => control.request_cancel(),
-            ExternalDownloadControlSignal::Delete => control.request_delete(),
+            ExternalDownloadControlSignal::Pause => entry.control.request_pause(),
+            ExternalDownloadControlSignal::Resume => entry.control.request_resume(),
+            ExternalDownloadControlSignal::Cancel => entry.control.request_cancel(),
+            ExternalDownloadControlSignal::Delete => entry.control.request_delete(),
         }
         true
     }
 
+    /// Atomically decide whether a Resume/Retry request should wake an active
+    /// worker (`Resumed`), queue a fresh coordinator spawn after a cancelled
+    /// worker finishes draining (`ScheduledAfterExit`), or spawn immediately
+    /// (`SpawnNow`). Serialized under `entries` so it never races with
+    /// `mark_finished`.
+    pub fn request_resume_or_schedule_rearm(&self, task_id: &str) -> ResumeOrRearmAction {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(entry) = guard.get(task_id) else {
+            return ResumeOrRearmAction::SpawnNow;
+        };
+        if entry.control.is_cancelled() {
+            entry.control.schedule_rearm();
+            ResumeOrRearmAction::ScheduledAfterExit
+        } else {
+            entry.control.request_resume();
+            ResumeOrRearmAction::Resumed
+        }
+    }
+
     /// Remove a finished task from the registry only if its generation matches
     /// the caller's token so an exiting run never evicts a newly re-armed run.
-    pub fn mark_finished(&self, task_id: &str, generation: u64) {
+    /// Returns `true` if a Retry/re-arm arrived while this cancelled run was
+    /// draining and a fresh coordinator must now be spawned.
+    pub fn mark_finished(&self, task_id: &str, generation: u64) -> bool {
         let mut guard = match self.entries.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -239,21 +290,29 @@ impl XyzTileTaskRegistry {
             .get(task_id)
             .is_some_and(|entry| entry.generation == generation)
         {
-            guard.remove(task_id);
+            if let Some(entry) = guard.remove(task_id) {
+                return entry.control.take_rearm_pending();
+            }
         }
+        false
     }
 
-    /// Detach and join the coordinator thread for a task (used in tests).
+    /// Detach and join the coordinator thread(s) for a task (used in tests).
+    /// Loops so if a cancelled coordinator spawns a re-armed successor before
+    /// exiting, the successor is joined as well.
     #[cfg(test)]
     pub fn join_task(&self, task_id: &str) {
-        let handle = {
-            let mut guard = match self.entries.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
+        loop {
+            let handle = {
+                let mut guard = match self.entries.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.get_mut(task_id).and_then(|entry| entry.handle.take())
             };
-            guard.get_mut(task_id).and_then(|entry| entry.handle.take())
-        };
-        if let Some(h) = handle {
+            let Some(h) = handle else {
+                break;
+            };
             let _ = h.join();
         }
     }

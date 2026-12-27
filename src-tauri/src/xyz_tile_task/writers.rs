@@ -127,6 +127,14 @@ pub struct WriterFinalizeSummary {
     pub tile_count: u64,
 }
 
+/// Outcome of finalizing an XYZ tile writer session.
+#[derive(Clone, Debug)]
+pub enum FinalizeOutcome<T> {
+    Completed(T),
+    Paused,
+    Cancelled,
+}
+
 #[derive(Clone, Debug)]
 struct PendingMbTile {
     z: i64,
@@ -140,6 +148,7 @@ struct PendingMbTile {
 pub struct MbTilesDiskSession {
     dest_path: PathBuf,
     part_path: PathBuf,
+    resume_fingerprint: String,
     conn: Option<Connection>,
     pending: Vec<PendingMbTile>,
     pending_keys: HashSet<(u32, u32, u32)>,
@@ -204,6 +213,7 @@ impl MbTilesDiskSession {
         Ok(Self {
             dest_path: dest_path.to_path_buf(),
             part_path,
+            resume_fingerprint: resume_fingerprint.to_owned(),
             conn: Some(conn),
             pending: Vec::with_capacity(MBTILES_BATCH_SIZE),
             pending_keys: HashSet::with_capacity(MBTILES_BATCH_SIZE),
@@ -324,10 +334,14 @@ impl MbTilesDiskSession {
         center_zoom: u32,
         fallback_ext: &str,
         control: Option<&XyzTileControl>,
-    ) -> Result<WriterFinalizeSummary, String> {
+    ) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
         if control.is_some_and(XyzTileControl::is_cancelled) {
             self.abort_and_cleanup();
-            return Err("MBTILES_CANCELLED".to_owned());
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_some_and(XyzTileControl::is_paused) {
+            self.pause_and_flush()?;
+            return Ok(FinalizeOutcome::Paused);
         }
         self.flush_batch()?;
         let tile_count: u64 = {
@@ -383,7 +397,11 @@ impl MbTilesDiskSession {
             if control.is_some_and(XyzTileControl::is_cancelled) {
                 drop(self.conn.take());
                 self.abort_and_cleanup();
-                return Err("MBTILES_CANCELLED".to_owned());
+                return Ok(FinalizeOutcome::Cancelled);
+            }
+            if control.is_some_and(XyzTileControl::is_paused) {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                return Ok(FinalizeOutcome::Paused);
             }
             // Remove internal resume key and convert WAL -> DELETE so the final
             // `.mbtiles` is a clean standalone single-file SQLite database.
@@ -400,7 +418,18 @@ impl MbTilesDiskSession {
 
         if control.is_some_and(XyzTileControl::is_cancelled) {
             self.abort_and_cleanup();
-            return Err("MBTILES_CANCELLED".to_owned());
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_some_and(XyzTileControl::is_paused) {
+            // Restore the resume fingerprint inside `.mbtiles.part` so Resume
+            // recognizes all staged tiles and finishes packaging without re-fetching.
+            if let Ok(conn) = Connection::open(&self.part_path) {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO metadata (name, value) VALUES ('eostage_resume_fingerprint', ?1)",
+                    params![&self.resume_fingerprint],
+                );
+            }
+            return Ok(FinalizeOutcome::Paused);
         }
 
         let expected_dev_ino = fs::File::open(&self.part_path)
@@ -417,11 +446,11 @@ impl MbTilesDiskSession {
         let _ = fs::remove_file(PathBuf::from(format!("{part_str}-shm")));
 
         let bytes_written = fs::metadata(&self.dest_path).map(|m| m.len()).unwrap_or(0);
-        Ok(WriterFinalizeSummary {
+        Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
             output_path: self.dest_path,
             bytes_written,
             tile_count,
-        })
+        }))
     }
 }
 
@@ -655,19 +684,23 @@ impl RawFolderTileSession {
     pub fn finalize(
         self,
         control: Option<&XyzTileControl>,
-    ) -> Result<WriterFinalizeSummary, String> {
+    ) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
         if control.is_some_and(XyzTileControl::is_cancelled) {
             self.abort_and_cleanup();
-            return Err("RAW_FOLDER_CANCELLED".to_owned());
+            return Ok(FinalizeOutcome::Cancelled);
         }
-        if self.owned_by_eostage {
-            let _ = fs::remove_file(self.root_dir.join(RAW_FOLDER_META_FILENAME));
+        if control.is_some_and(XyzTileControl::is_paused) {
+            return Ok(FinalizeOutcome::Paused);
         }
-        Ok(WriterFinalizeSummary {
+        // Keep `.eostage_raw_tile_meta.json` on disk until after
+        // `finalize_pending_external_download_task` accepts the completed result
+        // so late Cancel/Pause races can distinguish EOStage-owned folders from
+        // existing user directories containing foreign files.
+        Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
             output_path: self.root_dir,
             bytes_written: self.bytes_written,
             tile_count: self.tiles_written,
-        })
+        }))
     }
 
     pub fn abort_and_cleanup(self) {
@@ -892,11 +925,11 @@ impl XyzTileWriterSession {
         center_zoom: u32,
         fallback_ext: &str,
         control: Option<&XyzTileControl>,
-    ) -> Result<WriterFinalizeSummary, String> {
+    ) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
         let Self { inner, _lock_guard } = self;
         match inner {
             WriterSessionInner::PmtilesV2(s) => {
-                let summary = s.finalize(
+                match s.finalize(
                     PmTilesWriteMetadata {
                         name,
                         description,
@@ -905,12 +938,17 @@ impl XyzTileWriterSession {
                         fallback_ext,
                     },
                     control,
-                )?;
-                Ok(WriterFinalizeSummary {
-                    output_path: PathBuf::from(summary.output_path),
-                    bytes_written: summary.bytes,
-                    tile_count: summary.addressed_tiles_count,
-                })
+                )? {
+                    FinalizeOutcome::Completed(summary) => {
+                        Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
+                            output_path: PathBuf::from(summary.output_path),
+                            bytes_written: summary.bytes,
+                            tile_count: summary.addressed_tiles_count,
+                        }))
+                    }
+                    FinalizeOutcome::Paused => Ok(FinalizeOutcome::Paused),
+                    FinalizeOutcome::Cancelled => Ok(FinalizeOutcome::Cancelled),
+                }
             }
             WriterSessionInner::Mbtiles(s) => s.finalize(
                 name,

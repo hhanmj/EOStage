@@ -34,7 +34,9 @@ use crate::xyz_tile_task::spec::{
 };
 use crate::xyz_tile_task::submit_xyz_tile_download_task_with_registry;
 use crate::xyz_tile_task::telemetry::{ProgressSink, TileDownloadPhase, TileDownloadProgress};
-use crate::xyz_tile_task::writers::{xyz_y_to_tms, MbTilesDiskSession, RawFolderTileSession};
+use crate::xyz_tile_task::writers::{
+    xyz_y_to_tms, FinalizeOutcome, MbTilesDiskSession, RawFolderTileSession,
+};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -192,7 +194,7 @@ fn pmtiles_v2_pause_drop_resume_finalize_integrity_and_dedup() {
                 .expect("write phase 2 tile");
         }
 
-        session
+        match session
             .finalize_with_root_limit(
                 PmTilesWriteMetadata {
                     name: "Test V2 Archive",
@@ -205,6 +207,10 @@ fn pmtiles_v2_pause_drop_resume_finalize_integrity_and_dedup() {
                 None,
             )
             .expect("finalize PMTiles V2")
+        {
+            FinalizeOutcome::Completed(s) => s,
+            other => panic!("expected completed PMTiles summary, got: {other:?}"),
+        }
     };
 
     assert_eq!(summary.addressed_tiles_count, 240);
@@ -283,7 +289,7 @@ fn mbtiles_disk_multi_batch_pause_resume_and_cancel() {
                 .write_tile(10, x, 100, &png, Some("png"))
                 .expect("write mbtiles phase 2");
         }
-        session
+        match session
             .finalize(
                 "MBTiles Multi-Batch",
                 "desc",
@@ -293,6 +299,10 @@ fn mbtiles_disk_multi_batch_pause_resume_and_cancel() {
                 None,
             )
             .expect("finalize mbtiles")
+        {
+            FinalizeOutcome::Completed(s) => s,
+            other => panic!("expected completed MBTiles summary, got: {other:?}"),
+        }
     };
     assert_eq!(summary.tile_count, 320);
     assert!(dest.is_file());
@@ -345,7 +355,10 @@ fn raw_folder_resumable_skip_existing_and_ssrf_guards() {
         .write_tile(5, 10, 12, &png, "png")
         .expect("write raw tile");
     assert!(session.contains_tile(5, 10, 12).expect("now present"));
-    let summary = session.finalize(None).expect("finalize raw");
+    let summary = match session.finalize(None).expect("finalize raw") {
+        FinalizeOutcome::Completed(s) => s,
+        other => panic!("expected completed raw folder summary, got: {other:?}"),
+    };
     assert_eq!(summary.tile_count, 1);
     assert!(tiles_root.join("5/10/12.png").is_file());
 
@@ -959,7 +972,10 @@ fn p1_1_target_lock_and_raw_folder_fingerprint_accounting_cleanup() {
         let s =
             RawFolderTileSession::open_or_resume(&raw_dir, "raw-fp-A", true).expect("resume raw A");
         assert!(s.contains_tile(6, 10, 20).expect("contains resumed tile"));
-        let summary = s.finalize(None).expect("finalize resumed raw A");
+        let summary = match s.finalize(None).expect("finalize resumed raw A") {
+            FinalizeOutcome::Completed(sum) => sum,
+            other => panic!("expected completed resumed raw A, got: {other:?}"),
+        };
         assert_eq!(summary.tile_count, 1);
         assert_eq!(summary.bytes_written, png.len() as u64);
     }
@@ -1008,9 +1024,8 @@ fn p1_2_mid_packaging_cancel_and_offline_sidecar_cleanup() {
         Some(&control),
     );
     assert!(
-        res.as_ref()
-            .is_err_and(|e| e.contains("PMTILES_V2_CANCELLED")),
-        "expected PMTILES_V2_CANCELLED on mid-packaging cancel, got: {res:?}"
+        matches!(res, Ok(FinalizeOutcome::Cancelled)),
+        "expected FinalizeOutcome::Cancelled on mid-packaging cancel, got: {res:?}"
     );
     assert!(
         !dest.exists(),
@@ -1077,7 +1092,7 @@ fn p1_3_pmtiles_8mib_cap_raster_only_and_tiny_root_leaf_dir_split() {
             .write_tile(9, 100 + i, 200 + (i % 3), &unique_png)
             .expect("write valid png");
     }
-    let summary = session
+    let summary = match session
         .finalize_with_root_limit(
             PmTilesWriteMetadata {
                 name: "Tiny Root Split",
@@ -1089,7 +1104,11 @@ fn p1_3_pmtiles_8mib_cap_raster_only_and_tiny_root_leaf_dir_split() {
             64,
             None,
         )
-        .expect("finalize with tiny root limit");
+        .expect("finalize with tiny root limit")
+    {
+        FinalizeOutcome::Completed(s) => s,
+        other => panic!("expected completed tiny root split, got: {other:?}"),
+    };
     assert!(summary.leaf_dirs_len > 0);
     let (_, _, leaves_path, final_path) = PmTilesStreamingSessionV2::sidecar_paths(&dest);
     assert!(!leaves_path.exists());
@@ -1545,17 +1564,696 @@ fn p2_4_registry_generation_guards_stale_mark_finished() {
     let reg = XyzTileTaskRegistry::new();
     let (gen1, _ctrl1) = reg.try_register("task-gen").expect("register gen1");
     assert!(reg.is_active("task-gen"));
-    reg.mark_finished("task-gen", gen1);
+    assert!(!reg.mark_finished("task-gen", gen1));
     assert!(!reg.is_active("task-gen"));
 
     let (gen2, _ctrl2) = reg.try_register("task-gen").expect("register gen2");
     assert!(gen2 > gen1);
     // Stale worker finishing with gen1 must NOT evict gen2!
-    reg.mark_finished("task-gen", gen1);
+    assert!(!reg.mark_finished("task-gen", gen1));
     assert!(
         reg.is_active("task-gen"),
         "stale generation mark_finished must not evict a newer active task generation"
     );
-    reg.mark_finished("task-gen", gen2);
+    assert!(!reg.mark_finished("task-gen", gen2));
     assert!(!reg.is_active("task-gen"));
+}
+
+#[test]
+fn codex_p1_late_raw_folder_cancel_preserves_foreign_files() {
+    use insar_application_service::{PendingExternalDownloadTaskRequest, UnifiedTaskAction};
+
+    let dir = unique_temp_dir("codex_p1_raw_foreign");
+    let store_path = dir.join("store.sqlite");
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(store_path),
+    ));
+    service.startup().expect("startup service");
+
+    let png = make_valid_1x1_png(11, 22, 33);
+
+    // Case 1: Pre-existing non-empty user folder -> RawFolderTileSession marks not owned;
+    // late Cancel winning the race before DB finalization MUST preserve foreign user files.
+    let foreign_dir = dir.join("user_existing_dir");
+    fs::create_dir_all(&foreign_dir).expect("mkdir foreign_dir");
+    fs::write(foreign_dir.join("notes.txt"), b"pre-existing user file").expect("write foreign");
+
+    let mut session = RawFolderTileSession::open_or_resume(&foreign_dir, "fp-foreign", true)
+        .expect("open non-owned raw dir");
+    session
+        .write_tile(6, 1, 2, &png, "png")
+        .expect("write tile into non-owned dir");
+    let summary = match session.finalize(None).expect("finalize non-owned dir") {
+        FinalizeOutcome::Completed(s) => s,
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    assert!(!foreign_dir.join(".eostage_raw_tile_meta.json").exists());
+
+    let req_foreign = PendingExternalDownloadTaskRequest {
+        dataset: "xyz_tiles".to_owned(),
+        provider_label: "XYZ Tiles (custom_xyz)".to_owned(),
+        item_id: "xyz-foreign-item".to_owned(),
+        display_name: "Foreign Raw Folder Test".to_owned(),
+        acquisition_datetime: None,
+        bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        output_root: dir.clone(),
+        estimated_bytes: 1024,
+        frequencies: Vec::new(),
+        datasets: vec!["raw_folder".to_owned()],
+        band: None,
+        product_level: None,
+        cache_key: Some("fp-foreign".to_owned()),
+        mosaic_adjacent_frames: false,
+    };
+    let rec1 = service
+        .record_pending_external_download_batch_with_payloads(
+            std::slice::from_ref(&req_foreign),
+            None,
+        )
+        .expect("record task 1");
+    service
+        .task_action(
+            rec1.task_id.clone(),
+            rec1.revision,
+            UnifiedTaskAction::Cancel,
+        )
+        .expect("cancel task 1");
+
+    let fin1 = service
+        .finalize_pending_external_download_task(
+            &req_foreign,
+            &rec1.task_id,
+            &summary.output_path,
+            summary.bytes_written,
+            20,
+        )
+        .expect("late finalize on non-owned dir must not fail");
+    assert!(fin1.is_none());
+    assert!(
+        foreign_dir.join("notes.txt").is_file(),
+        "foreign user file MUST be preserved when late Cancel wins finalization race"
+    );
+    assert_eq!(
+        fs::read(foreign_dir.join("notes.txt")).expect("read notes.txt"),
+        b"pre-existing user file"
+    );
+
+    // Case 2: Fresh EOStage-owned raw folder keeps `.eostage_raw_tile_meta.json` across
+    // writer finalization so late Cancel removes staged tiles cleanly, while accepted
+    // finalization removes the marker afterward.
+    let owned_cancel_dir = dir.join("owned_cancel_dir");
+    let mut s_owned = RawFolderTileSession::open_or_resume(&owned_cancel_dir, "fp-owned-1", true)
+        .expect("open owned dir");
+    s_owned
+        .write_tile(6, 2, 3, &png, "png")
+        .expect("write owned tile");
+    let sum_owned = match s_owned.finalize(None).expect("finalize owned dir") {
+        FinalizeOutcome::Completed(s) => s,
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    assert!(
+        owned_cancel_dir
+            .join(".eostage_raw_tile_meta.json")
+            .is_file(),
+        "ownership marker must remain on disk until DB finalization completes"
+    );
+    let fin_owned_cancel = service
+        .finalize_pending_external_download_task(
+            &req_foreign,
+            &rec1.task_id,
+            &sum_owned.output_path,
+            sum_owned.bytes_written,
+            20,
+        )
+        .expect("late finalize on cancelled owned dir");
+    assert!(fin_owned_cancel.is_none());
+    assert!(
+        !owned_cancel_dir.exists(),
+        "cancelled EOStage-owned raw folder must be cleaned up cleanly"
+    );
+
+    // Case 3: Accepted owned raw folder removes `.eostage_raw_tile_meta.json` cleanly afterward.
+    let owned_ok_dir = dir.join("owned_ok_dir");
+    let mut s_ok = RawFolderTileSession::open_or_resume(&owned_ok_dir, "fp-owned-ok", true)
+        .expect("open owned ok dir");
+    s_ok.write_tile(6, 3, 4, &png, "png")
+        .expect("write owned ok tile");
+    let sum_ok = match s_ok.finalize(None).expect("finalize owned ok") {
+        FinalizeOutcome::Completed(s) => s,
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    let rec2 = service
+        .record_pending_external_download_batch_with_payloads(
+            std::slice::from_ref(&req_foreign),
+            None,
+        )
+        .expect("record task 2");
+    let fin_ok = service
+        .finalize_pending_external_download_task(
+            &req_foreign,
+            &rec2.task_id,
+            &sum_ok.output_path,
+            sum_ok.bytes_written,
+            20,
+        )
+        .expect("accepted finalize on owned raw dir");
+    assert!(fin_ok.is_some());
+    assert!(owned_ok_dir.join("6/3/4.png").is_file());
+    assert!(
+        !owned_ok_dir.join(".eostage_raw_tile_meta.json").exists(),
+        "ownership marker must be deleted after DB finalization accepts the result"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_p2_retry_during_cancelled_coordinator_drain_rearms_after_exit() {
+    use crate::xyz_tile_task::registry::ResumeOrRearmAction;
+    use insar_application_service::UnifiedTaskAction;
+    use insar_core::TaskLifecycleStatus;
+
+    // 1. Unit-level registry state machine verification.
+    let unit_reg = XyzTileTaskRegistry::new();
+    assert_eq!(
+        unit_reg.request_resume_or_schedule_rearm("missing"),
+        ResumeOrRearmAction::SpawnNow
+    );
+    let (gen1, ctrl1) = unit_reg.try_register("t-rearm").expect("register gen1");
+    ctrl1.request_pause();
+    assert_eq!(
+        unit_reg.request_resume_or_schedule_rearm("t-rearm"),
+        ResumeOrRearmAction::Resumed
+    );
+    assert!(!ctrl1.is_paused());
+
+    // Cancel -> Retry while still draining -> ScheduledAfterExit -> mark_finished returns true.
+    assert!(unit_reg.handle_signal("t-rearm", ExternalDownloadControlSignal::Cancel));
+    assert_eq!(
+        unit_reg.request_resume_or_schedule_rearm("t-rearm"),
+        ResumeOrRearmAction::ScheduledAfterExit
+    );
+    assert!(
+        unit_reg.mark_finished("t-rearm", gen1),
+        "mark_finished must return true when rearm was scheduled on a cancelled entry"
+    );
+
+    // Subsequent Cancel before exit clears rearm_pending.
+    let (gen2, _) = unit_reg.try_register("t-rearm").expect("register gen2");
+    assert!(unit_reg.handle_signal("t-rearm", ExternalDownloadControlSignal::Cancel));
+    assert_eq!(
+        unit_reg.request_resume_or_schedule_rearm("t-rearm"),
+        ResumeOrRearmAction::ScheduledAfterExit
+    );
+    assert!(unit_reg.handle_signal("t-rearm", ExternalDownloadControlSignal::Cancel));
+    assert!(
+        !unit_reg.mark_finished("t-rearm", gen2),
+        "a second Cancel must clear pending re-arm"
+    );
+
+    // 2. End-to-end loopback test: hold first HTTP tile response so coordinator stays
+    //    registered while cancelled, trigger UnifiedTaskAction::Retry, then release HTTP
+    //    and confirm the re-armed coordinator completes the archive cleanly.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind gated server");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking gated listener");
+    let addr = listener.local_addr().expect("gated addr");
+    let first_req_arrived = Arc::new(AtomicBool::new(false));
+    let release_first_req = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let png = Arc::new(make_valid_1x1_png(77, 133, 211));
+
+    let arrived_c = Arc::clone(&first_req_arrived);
+    let release_c = Arc::clone(&release_first_req);
+    let stop_c = Arc::clone(&stop_server);
+    let png_c = Arc::clone(&png);
+    let server_handle = thread::spawn(move || {
+        let mut req_count = 0u64;
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    req_count += 1;
+                    let is_first = req_count == 1;
+                    let arrived = Arc::clone(&arrived_c);
+                    let release = Arc::clone(&release_c);
+                    let stop_in = Arc::clone(&stop_c);
+                    let body = Arc::clone(&png_c);
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        if is_first {
+                            arrived.store(true, Ordering::Release);
+                            while !release.load(Ordering::Acquire)
+                                && !stop_in.load(Ordering::Relaxed)
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("codex_p2_rearm_e2e");
+    let store_path = dir.join("store.sqlite");
+    let app_data_dir = dir.join("app_data");
+    let output_dir = dir.join("outputs");
+    fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+    fs::create_dir_all(&output_dir).expect("mkdir outputs");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(store_path),
+    ));
+    service.startup().expect("startup service");
+    let registry: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+    let app_dir_clone = app_data_dir.clone();
+    crate::xyz_tile_task::install_xyz_tile_hooks_for_service_and_registry(
+        Arc::clone(&service),
+        Arc::new(move || app_dir_clone.clone()),
+        Arc::new(|| None),
+        registry,
+    );
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!("{}://{addr}/{{z}}/{{x}}/{{y}}.png", "http")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Pmtiles,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        output_name: Some("rearm_after_cancel".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: true,
+        custom_headers: None,
+        display_name: Some("Rearm After Cancel Test".to_owned()),
+        allow_loopback_for_test: true,
+    };
+
+    let resp = submit_xyz_tile_download_task_with_registry(
+        Arc::clone(&service),
+        app_data_dir,
+        spec,
+        None,
+        registry,
+        0,
+    )
+    .expect("submit gated task");
+
+    // Wait until the first HTTP request is in-flight so the coordinator cannot exit yet.
+    let wait_start = Instant::now();
+    while !first_req_arrived.load(Ordering::Acquire)
+        && wait_start.elapsed() < Duration::from_secs(3)
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        first_req_arrived.load(Ordering::Acquire),
+        "worker must reach blocking HTTP call"
+    );
+
+    // Cancel while HTTP call is blocked -> coordinator stays active in registry.
+    let cancelled = service
+        .task_action(
+            resp.task_id.clone(),
+            resp.revision,
+            UnifiedTaskAction::Cancel,
+        )
+        .expect("cancel task");
+    assert!(
+        registry.is_active(&resp.task_id),
+        "cancelled coordinator must still be registered while draining blocking HTTP"
+    );
+
+    // Retry while cancelled coordinator is still draining -> must schedule re-arm!
+    let _retried = service
+        .task_action(
+            resp.task_id.clone(),
+            cancelled.revision,
+            UnifiedTaskAction::Retry,
+        )
+        .expect("retry task while draining");
+
+    // Release the blocked HTTP response so gen1 exits and spawns gen2.
+    release_first_req.store(true, Ordering::Release);
+    registry.join_task(&resp.task_id);
+
+    stop_server.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
+
+    let (status, _) = service
+        .task_lifecycle_status_and_revision(&resp.task_id)
+        .expect("query final status")
+        .expect("task record present");
+    assert_eq!(
+        status,
+        TaskLifecycleStatus::Completed,
+        "retried task must automatically re-arm after cancelled coordinator exits and complete"
+    );
+    let out_pmtiles = PathBuf::from(&resp.output_path);
+    assert!(
+        out_pmtiles.is_file(),
+        "re-armed task must produce output archive"
+    );
+    let header = read_pmtiles_header(&out_pmtiles).expect("read re-armed PMTiles header");
+    assert_eq!(header.addressed_tiles_count, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_p2_pause_during_packaging_preserves_staging_and_resumes_without_redownload() {
+    use crate::xyz_tile_task::registry::XyzTileControl;
+
+    let dir = unique_temp_dir("codex_p2_pause_packaging");
+    let png = make_valid_1x1_png(15, 95, 195);
+
+    // 1. PMTiles V2: Pause during packaging removes transient `.part.leaves` / `.part.final`,
+    //    preserves `.part.tiles` + `.pmtiles.index.sqlite`, does NOT create `dest`, and Resume
+    //    finishes packaging with ZERO tile re-downloads.
+    let pm_dest = dir.join("pause_pack.pmtiles");
+    let pm_fp = "fp-pause-pack-pm";
+    {
+        let mut session =
+            PmTilesStreamingSessionV2::open_or_resume(&pm_dest, pm_fp, true).expect("open pm");
+        for x in 0..24u32 {
+            session
+                .write_tile(8, 50 + x, 60, &png)
+                .expect("write pm tile");
+        }
+        let ctrl = XyzTileControl::new();
+        ctrl.request_pause();
+        let outcome = session
+            .finalize_with_root_limit(
+                PmTilesWriteMetadata {
+                    name: "Paused PMTiles",
+                    description: "desc",
+                    bounds_wgs84: [0.0, 0.0, 1.0, 1.0],
+                    center_zoom: 8,
+                    fallback_ext: "png",
+                },
+                64,
+                Some(&ctrl),
+            )
+            .expect("paused pm finalize must not error");
+        assert!(
+            matches!(outcome, FinalizeOutcome::Paused),
+            "expected FinalizeOutcome::Paused, got: {outcome:?}"
+        );
+    }
+    let (data_path, index_path, leaves_path, final_path) =
+        PmTilesStreamingSessionV2::sidecar_paths(&pm_dest);
+    assert!(!pm_dest.exists(), "paused packaging must not touch dest");
+    assert!(
+        !leaves_path.exists(),
+        "transient .part.leaves must be removed"
+    );
+    assert!(
+        !final_path.exists(),
+        "transient .part.final must be removed"
+    );
+    assert!(
+        data_path.is_file(),
+        ".part.tiles must be preserved on Pause"
+    );
+    assert!(
+        index_path.is_file(),
+        ".pmtiles.index.sqlite must be preserved on Pause"
+    );
+
+    // Resume: every tile is already present (zero re-downloads) and finalize completes cleanly.
+    {
+        let session =
+            PmTilesStreamingSessionV2::open_or_resume(&pm_dest, pm_fp, true).expect("resume pm");
+        for x in 0..24u32 {
+            assert!(
+                session
+                    .contains_tile(8, 50 + x, 60)
+                    .expect("contains staged tile"),
+                "staged tile x={x} must survive packaging pause"
+            );
+        }
+        let outcome = session
+            .finalize(
+                PmTilesWriteMetadata {
+                    name: "Paused PMTiles",
+                    description: "desc",
+                    bounds_wgs84: [0.0, 0.0, 1.0, 1.0],
+                    center_zoom: 8,
+                    fallback_ext: "png",
+                },
+                None,
+            )
+            .expect("resumed pm finalize");
+        match outcome {
+            FinalizeOutcome::Completed(sum) => assert_eq!(sum.addressed_tiles_count, 24),
+            other => panic!("expected Completed after resume, got: {other:?}"),
+        }
+    }
+    assert!(pm_dest.is_file());
+    assert!(!data_path.exists());
+    assert!(!index_path.exists());
+
+    // 2. MBTiles: Pause during packaging preserves `.mbtiles.part` (including resume fingerprint),
+    //    does NOT touch `dest`, and Resume completes without re-downloading any tile.
+    let mb_dest = dir.join("pause_pack.mbtiles");
+    let mb_fp = "fp-pause-pack-mb";
+    {
+        let mut session =
+            MbTilesDiskSession::open_or_resume(&mb_dest, mb_fp, true).expect("open mb");
+        for x in 0..12u32 {
+            session
+                .write_tile(7, x, 10, &png, Some("png"))
+                .expect("write mb tile");
+        }
+        let ctrl = XyzTileControl::new();
+        ctrl.request_pause();
+        let outcome = session
+            .finalize(
+                "Paused MBTiles",
+                "desc",
+                [0.0, 0.0, 1.0, 1.0],
+                7,
+                "png",
+                Some(&ctrl),
+            )
+            .expect("paused mb finalize must not error");
+        assert!(
+            matches!(outcome, FinalizeOutcome::Paused),
+            "expected FinalizeOutcome::Paused for MBTiles, got: {outcome:?}"
+        );
+    }
+    let mb_part = MbTilesDiskSession::part_path_for(&mb_dest);
+    assert!(
+        !mb_dest.exists(),
+        "paused MBTiles packaging must not touch dest"
+    );
+    assert!(
+        mb_part.is_file(),
+        ".mbtiles.part must be preserved on Pause"
+    );
+
+    {
+        let session = MbTilesDiskSession::open_or_resume(&mb_dest, mb_fp, true).expect("resume mb");
+        for x in 0..12u32 {
+            assert!(
+                session.contains_tile(7, x, 10).expect("contains mb tile"),
+                "staged MBTiles tile x={x} must survive packaging pause"
+            );
+        }
+        let outcome = session
+            .finalize(
+                "Paused MBTiles",
+                "desc",
+                [0.0, 0.0, 1.0, 1.0],
+                7,
+                "png",
+                None,
+            )
+            .expect("resumed mb finalize");
+        match outcome {
+            FinalizeOutcome::Completed(sum) => assert_eq!(sum.tile_count, 12),
+            other => panic!("expected Completed MBTiles after resume, got: {other:?}"),
+        }
+    }
+    assert!(mb_dest.is_file());
+    assert!(!mb_part.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_p2_vector_tile_pbf_format_propagated_to_mbtiles_and_raw_folder() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    // Mock loopback server returning raw MVT/PBF protobuf bytes (non-image payload).
+    let fake_pbf: Arc<Vec<u8>> = Arc::new(vec![
+        0x1a, 0x0b, 0x78, 0x02, 0x0a, 0x05, b'l', b'a', b'y', b'e', b'r',
+    ]);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind pbf server");
+    listener.set_nonblocking(true).expect("nonblocking pbf");
+    let addr = listener.local_addr().expect("pbf addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let body_c = Arc::clone(&fake_pbf);
+    let srv_handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.mapbox-vector-tile\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_c.len()
+                    );
+                    let _ = s.write_all(header.as_bytes());
+                    let _ = s.write_all(&body_c);
+                    let _ = s.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("codex_p2_vector_pbf");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // 1. MBTiles export from `.pbf` URL must record `format = "pbf"` in metadata.
+    let mb_spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!("{}://{addr}/{{z}}/{{x}}/{{y}}.pbf", "http")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Mbtiles,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("vector_tiles_mb".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: false,
+        custom_headers: None,
+        display_name: Some("Vector MBTiles".to_owned()),
+        allow_loopback_for_test: true,
+    };
+    let mb_resolved = mb_spec.validate_and_resolve().expect("resolve mb vector");
+    let mb_outcome = run_tile_download_pipeline(
+        &mb_resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-vec-mb".to_owned(),
+            "i-vec-mb".to_owned(),
+            1,
+            1024,
+            None,
+            None,
+        )),
+        0,
+    );
+    assert!(
+        matches!(mb_outcome, WorkerRunOutcome::Completed(_)),
+        "vector MBTiles download must succeed, got: {mb_outcome:?}"
+    );
+    let conn = Connection::open(&mb_resolved.output_path).expect("open vector mbtiles");
+    let fmt: String = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE name = 'format'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query mbtiles format");
+    assert_eq!(
+        fmt, "pbf",
+        "MBTiles metadata format must be 'pbf' for vector tiles, not 'png'"
+    );
+    let stored_blob: Vec<u8> = conn
+        .query_row(
+            "SELECT tile_data FROM tiles WHERE zoom_level = 0 AND tile_column = 0 AND tile_row = 0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query stored pbf blob");
+    assert_eq!(stored_blob, *fake_pbf);
+    drop(conn);
+
+    // 2. RawFolder export from `.mvt` URL must write `0/0/0.pbf` (NOT `0/0/0.png`).
+    let raw_spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        wayback_release: None,
+        custom_url_template: Some(format!("{}://{addr}/{{z}}/{{x}}/{{y}}.mvt", "http")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        aoi_polygon_rings: None,
+        aoi_geojson: None,
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::RawFolder,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("vector_tiles_raw".to_owned()),
+        max_qps: Some(32.0),
+        concurrency: Some(1),
+        resume: false,
+        custom_headers: None,
+        display_name: Some("Vector RawFolder".to_owned()),
+        allow_loopback_for_test: true,
+    };
+    let raw_resolved = raw_spec.validate_and_resolve().expect("resolve raw vector");
+    let raw_outcome = run_tile_download_pipeline(
+        &raw_resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-vec-raw".to_owned(),
+            "i-vec-raw".to_owned(),
+            1,
+            1024,
+            None,
+            None,
+        )),
+        0,
+    );
+    assert!(
+        matches!(raw_outcome, WorkerRunOutcome::Completed(_)),
+        "vector RawFolder download must succeed, got: {raw_outcome:?}"
+    );
+    let pbf_file = raw_resolved.output_path.join("0/0/0.pbf");
+    let png_file = raw_resolved.output_path.join("0/0/0.png");
+    assert!(
+        pbf_file.is_file(),
+        "RawFolder vector tile must be written as .pbf at {}",
+        pbf_file.display()
+    );
+    assert!(
+        !png_file.exists(),
+        "RawFolder vector tile must NOT be mislabeled as .png"
+    );
+    assert_eq!(fs::read(&pbf_file).expect("read pbf"), *fake_pbf);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+    let _ = fs::remove_dir_all(&dir);
 }

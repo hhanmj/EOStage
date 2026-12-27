@@ -32,7 +32,7 @@ use crate::xyz_tile_task::spec::{
     ResolvedXyzTileSpec, XyzExportFormat,
 };
 use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
-use crate::xyz_tile_task::writers::{WriterFinalizeSummary, XyzTileWriterSession};
+use crate::xyz_tile_task::writers::{FinalizeOutcome, WriterFinalizeSummary, XyzTileWriterSession};
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
@@ -469,6 +469,12 @@ pub fn run_tile_download_pipeline(
         return WorkerRunOutcome::Paused(err);
     }
 
+    if control.is_paused() {
+        let _ = writer.pause_and_flush();
+        tracker.set_phase(TileDownloadPhase::Paused, None);
+        return WorkerRunOutcome::Paused("paused before packaging".to_owned());
+    }
+
     tracker.set_phase(TileDownloadPhase::Packaging, None);
     let center_zoom = spec
         .zoom_levels
@@ -487,9 +493,17 @@ pub fn run_tile_download_pipeline(
         "png",
         Some(control.as_ref()),
     ) {
-        Ok(summary) => {
+        Ok(FinalizeOutcome::Completed(summary)) => {
             tracker.set_phase(TileDownloadPhase::Completed, None);
             WorkerRunOutcome::Completed(summary)
+        }
+        Ok(FinalizeOutcome::Paused) => {
+            tracker.set_phase(TileDownloadPhase::Paused, None);
+            WorkerRunOutcome::Paused("paused during packaging".to_owned())
+        }
+        Ok(FinalizeOutcome::Cancelled) => {
+            tracker.set_phase(TileDownloadPhase::Cancelled, None);
+            WorkerRunOutcome::Cancelled
         }
         Err(_) if control.is_cancelled() => {
             tracker.set_phase(TileDownloadPhase::Cancelled, None);
@@ -557,9 +571,7 @@ fn worker_loop(
         );
 
         match fetch_result {
-            Ok(bytes) => {
-                let info = inspect_xyz_tile_header(&bytes);
-                let ext = info.detected_ext;
+            Ok(FetchedTilePayload { bytes, ext }) => {
                 if tx
                     .send(WorkerEvent::Fetched {
                         z,
@@ -590,6 +602,11 @@ fn worker_loop(
     }
 }
 
+struct FetchedTilePayload {
+    bytes: Vec<u8>,
+    ext: Option<&'static str>,
+}
+
 enum TileFetchOutcome {
     Missing,
     HardError(String),
@@ -609,7 +626,7 @@ fn fetch_tile_with_retries(
     allow_loopback: bool,
     max_tile_bytes: usize,
     allow_vector_tiles: bool,
-) -> Result<Vec<u8>, TileFetchOutcome> {
+) -> Result<FetchedTilePayload, TileFetchOutcome> {
     let mut last_err = String::new();
     for attempt in 0..MAX_FETCH_ATTEMPTS {
         if control.is_cancelled() {
@@ -628,16 +645,21 @@ fn fetch_tile_with_retries(
         match fetch_tile_ssrf_guarded(client_cache, &url, headers, allow_loopback, max_tile_bytes) {
             Ok(bytes) => {
                 if is_valid_tile_image_bytes(&bytes) {
-                    return Ok(bytes);
+                    let ext = inspect_xyz_tile_header(&bytes).detected_ext;
+                    return Ok(FetchedTilePayload { bytes, ext });
                 }
                 // Accept non-empty PBF/MVT payloads only for formats that allow
-                // vector tiles (MBTiles / RawFolder) when URL clearly serves them.
+                // vector tiles (MBTiles / RawFolder) when URL clearly serves them,
+                // preserving the `"pbf"` format hint so writers never mislabel them as PNG.
                 let lower = url.to_ascii_lowercase();
                 if allow_vector_tiles
                     && (lower.contains(".pbf") || lower.contains(".mvt"))
                     && !bytes.is_empty()
                 {
-                    return Ok(bytes);
+                    return Ok(FetchedTilePayload {
+                        bytes,
+                        ext: Some("pbf"),
+                    });
                 }
                 // Tianditu returns JSON/HTML quota responses with HTTP 200 on
                 // exhausted tokens — mark that token exhausted and rotate.

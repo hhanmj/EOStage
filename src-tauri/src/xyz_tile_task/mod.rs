@@ -35,7 +35,7 @@ use serde_json::{Map, Value};
 use tauri::{Emitter, Manager};
 
 use crate::xyz_tile_task::cursor::XyzTileCursor;
-use crate::xyz_tile_task::registry::XyzTileTaskRegistry;
+use crate::xyz_tile_task::registry::{ResumeOrRearmAction, XyzTileTaskRegistry};
 use crate::xyz_tile_task::spec::{
     is_tianditu_source_spec, ResolvedXyzTileSpec, XyzExportFormat, XyzTileTaskSpec,
     XYZ_TILE_TASK_DATASET,
@@ -238,8 +238,9 @@ fn spawn_coordinator_for_task(
     min_free_disk_bytes: u64,
 ) -> Result<(), String> {
     let Some((generation, control)) = registry.try_register(&task_id) else {
-        // Already active in memory — simply wake it if paused.
-        let _ = registry.handle_signal(&task_id, ExternalDownloadControlSignal::Resume);
+        // Already active in memory — wake if paused, or schedule re-arm after
+        // exit if the existing coordinator is cancelled and still draining.
+        let _ = registry.request_resume_or_schedule_rearm(&task_id);
         return Ok(());
     };
 
@@ -249,7 +250,7 @@ fn spawn_coordinator_for_task(
         total_tiles,
         estimated_bytes,
         Some(Arc::clone(&service)),
-        progress_sink,
+        progress_sink.clone(),
     ));
 
     let tid_for_thread = task_id.clone();
@@ -304,10 +305,39 @@ fn spawn_coordinator_for_task(
                     );
                 }
             }
-            registry.mark_finished(&tid_for_thread, generation);
+            let should_rearm = registry.mark_finished(&tid_for_thread, generation);
+            if should_rearm {
+                let still_runnable = service
+                    .task_lifecycle_status_and_revision(&tid_for_thread)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(status, _)| {
+                        matches!(
+                            status,
+                            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+                        )
+                    });
+                if still_runnable {
+                    let mut retry_resolved = resolved;
+                    retry_resolved.resume = true;
+                    let _ = spawn_coordinator_for_task(
+                        tid_for_thread,
+                        item_id,
+                        pending_req,
+                        retry_resolved,
+                        total_tiles,
+                        estimated_bytes,
+                        app_data_dir,
+                        service,
+                        progress_sink,
+                        registry,
+                        min_free_disk_bytes,
+                    );
+                }
+            }
         })
         .map_err(|e| {
-            registry.mark_finished(&task_id, generation);
+            let _ = registry.mark_finished(&task_id, generation);
             format!("XYZ_SPAWN_COORDINATOR_FAILED: {e}")
         })?;
 
@@ -381,9 +411,9 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
     service.register_external_download_rearm_hook_for_provider(
         provider_id,
         Arc::new(move |task_id: &str| {
-            if registry.is_active(task_id) {
-                let _ = registry.handle_signal(task_id, ExternalDownloadControlSignal::Resume);
-                return;
+            match registry.request_resume_or_schedule_rearm(task_id) {
+                ResumeOrRearmAction::Resumed | ResumeOrRearmAction::ScheduledAfterExit => return,
+                ResumeOrRearmAction::SpawnNow => {}
             }
             let Some(svc) = service_weak_rearm.upgrade() else {
                 return;

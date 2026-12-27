@@ -35,6 +35,7 @@ use crate::pmtiles_writer::{
     TILE_TYPE_WEBP,
 };
 use crate::xyz_tile_task::registry::XyzTileControl;
+use crate::xyz_tile_task::writers::FinalizeOutcome;
 
 const COMPRESSION_NONE: u8 = 1;
 const COMPRESSION_GZIP: u8 = 2;
@@ -448,7 +449,7 @@ impl PmTilesStreamingSessionV2 {
         self,
         meta: PmTilesWriteMetadata<'_>,
         control: Option<&XyzTileControl>,
-    ) -> Result<PmTilesWriteSummary, String> {
+    ) -> Result<FinalizeOutcome<PmTilesWriteSummary>, String> {
         self.finalize_with_root_limit(meta, PMTILES_MAX_ROOT_DIR_BYTES, control)
     }
 
@@ -457,17 +458,33 @@ impl PmTilesStreamingSessionV2 {
         meta: PmTilesWriteMetadata<'_>,
         max_root_bytes: usize,
         control: Option<&XyzTileControl>,
-    ) -> Result<PmTilesWriteSummary, String> {
+    ) -> Result<FinalizeOutcome<PmTilesWriteSummary>, String> {
         let result = self.finalize_inner(&meta, max_root_bytes, control);
         match result {
-            Ok(summary) => Ok(summary),
-            Err(err) => {
-                // Always clean up transient packaging files (`.part.leaves`,
-                // `.part.final`). On cancellation, also wipe all sidecars.
+            Ok(summary) => Ok(FinalizeOutcome::Completed(summary)),
+            Err(PmTilesFinalizeStepErr::Cancelled) => {
+                self.abort_and_cleanup();
+                Ok(FinalizeOutcome::Cancelled)
+            }
+            Err(PmTilesFinalizeStepErr::Paused) => {
+                // Abort only transient packaging artifacts (`.part.leaves`,
+                // `.part.final`) and preserve `.part.tiles` + `.pmtiles.index.sqlite`
+                // so Resume finishes packaging without re-downloading tiles.
+                let _ = fs::remove_file(&self.leaves_path);
+                let _ = fs::remove_file(&self.part_final_path);
+                let _ = self.pause_and_flush();
+                Ok(FinalizeOutcome::Paused)
+            }
+            Err(PmTilesFinalizeStepErr::Failed(err)) => {
                 let _ = fs::remove_file(&self.leaves_path);
                 let _ = fs::remove_file(&self.part_final_path);
                 if control.is_some_and(XyzTileControl::is_cancelled) {
                     self.abort_and_cleanup();
+                    return Ok(FinalizeOutcome::Cancelled);
+                }
+                if control.is_some_and(XyzTileControl::is_paused) {
+                    let _ = self.pause_and_flush();
+                    return Ok(FinalizeOutcome::Paused);
                 }
                 Err(err)
             }
@@ -479,36 +496,40 @@ impl PmTilesStreamingSessionV2 {
         meta: &PmTilesWriteMetadata<'_>,
         max_root_bytes: usize,
         control: Option<&XyzTileControl>,
-    ) -> Result<PmTilesWriteSummary, String> {
-        if control.is_some_and(XyzTileControl::is_cancelled) {
-            return Err("PMTILES_V2_CANCELLED".to_owned());
-        }
-        self.flush_batch()?;
+    ) -> Result<PmTilesWriteSummary, PmTilesFinalizeStepErr> {
+        check_pmtiles_control(control)?;
+        self.flush_batch().map_err(PmTilesFinalizeStepErr::Failed)?;
         if let Some(ref mut data_file) = self.data_file {
-            data_file
-                .sync_all()
-                .map_err(|e| format!("PMTILES_V2_DATA_SYNC_FAILED: {e}"))?;
+            data_file.sync_all().map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_DATA_SYNC_FAILED: {e}"))
+            })?;
         }
+        check_pmtiles_control(control)?;
         drop(self.data_file.take());
 
-        let conn = self
-            .conn
-            .as_ref()
-            .ok_or_else(|| "PMTILES_V2_SESSION_CLOSED".to_owned())?;
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            PmTilesFinalizeStepErr::Failed("PMTILES_V2_SESSION_CLOSED".to_owned())
+        })?;
 
         let addressed_tiles_count: u64 = conn
             .query_row("SELECT COUNT(*) FROM tiles", [], |row| row.get::<_, i64>(0))
-            .map_err(|e| format!("PMTILES_V2_COUNT_TILES_FAILED: {e}"))?
+            .map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_COUNT_TILES_FAILED: {e}"))
+            })?
             .max(0) as u64;
         if addressed_tiles_count == 0 {
-            return Err("PMTILES_V2_NO_TILES: cannot finalize empty PMTiles archive".to_owned());
+            return Err(PmTilesFinalizeStepErr::Failed(
+                "PMTILES_V2_NO_TILES: cannot finalize empty PMTiles archive".to_owned(),
+            ));
         }
 
         let tile_contents_count: u64 = conn
             .query_row("SELECT COUNT(*) FROM contents", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .map_err(|e| format!("PMTILES_V2_COUNT_CONTENTS_FAILED: {e}"))?
+            .map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_COUNT_CONTENTS_FAILED: {e}"))
+            })?
             .max(0) as u64;
 
         let (min_zoom, max_zoom) = match (self.min_zoom, self.max_zoom) {
@@ -516,12 +537,18 @@ impl PmTilesStreamingSessionV2 {
             _ => {
                 let min_id: i64 = conn
                     .query_row("SELECT MIN(tile_id) FROM tiles", [], |row| row.get(0))
-                    .map_err(|e| format!("PMTILES_V2_MIN_ID_FAILED: {e}"))?;
+                    .map_err(|e| {
+                        PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_MIN_ID_FAILED: {e}"))
+                    })?;
                 let max_id: i64 = conn
                     .query_row("SELECT MAX(tile_id) FROM tiles", [], |row| row.get(0))
-                    .map_err(|e| format!("PMTILES_V2_MAX_ID_FAILED: {e}"))?;
-                let (mn, _, _) = tile_id_to_zxy(min_id.max(0) as u64)?;
-                let (mx, _, _) = tile_id_to_zxy(max_id.max(0) as u64)?;
+                    .map_err(|e| {
+                        PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_MAX_ID_FAILED: {e}"))
+                    })?;
+                let (mn, _, _) =
+                    tile_id_to_zxy(min_id.max(0) as u64).map_err(PmTilesFinalizeStepErr::Failed)?;
+                let (mx, _, _) =
+                    tile_id_to_zxy(max_id.max(0) as u64).map_err(PmTilesFinalizeStepErr::Failed)?;
                 (mn, mx)
             }
         };
@@ -531,6 +558,11 @@ impl PmTilesStreamingSessionV2 {
         let (root_bytes, leaf_dirs_len, tile_entries_count) =
             stream_build_directories(conn, &self.leaves_path, max_root_bytes, control)?;
 
+        check_pmtiles_control(control)?;
+
+        // Checkpoint WAL before closing SQLite so staged `.pmtiles.index.sqlite`
+        // remains cleanly resumable if Pause hits during the copy loop below.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         // Close SQLite connection before final rename & sidecar cleanup so
         // Windows never holds open file locks.
         drop(self.conn.take());
@@ -542,7 +574,8 @@ impl PmTilesStreamingSessionV2 {
         let center_lon = (bounds[0] + bounds[2]) * 0.5;
         let center_lat = (bounds[1] + bounds[3]) * 0.5;
         let center_zoom = meta.center_zoom.clamp(min_zoom, max_zoom);
-        let metadata_bytes = build_metadata_gzip(meta, tile_type, min_zoom, max_zoom)?;
+        let metadata_bytes = build_metadata_gzip(meta, tile_type, min_zoom, max_zoom)
+            .map_err(PmTilesFinalizeStepErr::Failed)?;
 
         let tile_data_len = self.data_cursor;
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
@@ -583,18 +616,20 @@ impl PmTilesStreamingSessionV2 {
         let _ = fs::remove_file(&self.part_final_path);
         let (part_handle, expected_dev_ino) = {
             let out_file =
-                open_writable_sidecar_nofollow(&self.part_final_path, true, false, false)?;
+                open_writable_sidecar_nofollow(&self.part_final_path, true, false, false)
+                    .map_err(PmTilesFinalizeStepErr::Failed)?;
             let mut out = BufWriter::with_capacity(COPY_CHUNK_BYTES, out_file);
             out.write_all(&header)
                 .and_then(|_| out.write_all(&root_bytes))
                 .and_then(|_| out.write_all(&metadata_bytes))
-                .map_err(|e| format!("PMTILES_V2_HEADER_WRITE_FAILED: {e}"))?;
+                .map_err(|e| {
+                    PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_HEADER_WRITE_FAILED: {e}"))
+                })?;
 
             if leaf_dirs_len > 0 {
-                let leaf_file = open_file_readonly_nofollow(
-                    &self.leaves_path,
-                    "PMTILES_V2_LEAVES_OPEN_FAILED",
-                )?;
+                let leaf_file =
+                    open_file_readonly_nofollow(&self.leaves_path, "PMTILES_V2_LEAVES_OPEN_FAILED")
+                        .map_err(PmTilesFinalizeStepErr::Failed)?;
                 let mut leaf_reader =
                     BufReader::with_capacity(64 * 1024, leaf_file.take(leaf_dirs_len));
                 let copied = copy_interruptible(
@@ -604,15 +639,16 @@ impl PmTilesStreamingSessionV2 {
                     "PMTILES_V2_LEAVES_COPY_FAILED",
                 )?;
                 if copied != leaf_dirs_len {
-                    return Err(format!(
+                    return Err(PmTilesFinalizeStepErr::Failed(format!(
                         "PMTILES_V2_LEAVES_TRUNCATED: expected {leaf_dirs_len}, copied {copied}"
-                    ));
+                    )));
                 }
             }
 
             if tile_data_len > 0 {
                 let blob_file =
-                    open_file_readonly_nofollow(&self.data_path, "PMTILES_V2_DATA_OPEN_FAILED")?;
+                    open_file_readonly_nofollow(&self.data_path, "PMTILES_V2_DATA_OPEN_FAILED")
+                        .map_err(PmTilesFinalizeStepErr::Failed)?;
                 let mut blob_reader =
                     BufReader::with_capacity(COPY_CHUNK_BYTES, blob_file.take(tile_data_len));
                 let copied = copy_interruptible(
@@ -622,31 +658,30 @@ impl PmTilesStreamingSessionV2 {
                     "PMTILES_V2_DATA_COPY_FAILED",
                 )?;
                 if copied != tile_data_len {
-                    return Err(format!(
+                    return Err(PmTilesFinalizeStepErr::Failed(format!(
                         "PMTILES_V2_DATA_TRUNCATED: expected {tile_data_len}, copied {copied}"
-                    ));
+                    )));
                 }
             }
 
-            if control.is_some_and(XyzTileControl::is_cancelled) {
-                return Err("PMTILES_V2_CANCELLED".to_owned());
-            }
+            check_pmtiles_control(control)?;
 
-            out.flush()
-                .map_err(|e| format!("PMTILES_V2_FINAL_FLUSH_FAILED: {e}"))?;
-            let inner = out
-                .into_inner()
-                .map_err(|e| format!("PMTILES_V2_FINAL_INTO_INNER_FAILED: {e}"))?;
-            inner
-                .sync_all()
-                .map_err(|e| format!("PMTILES_V2_FINAL_SYNC_FAILED: {e}"))?;
+            out.flush().map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_FINAL_FLUSH_FAILED: {e}"))
+            })?;
+            let inner = out.into_inner().map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_FINAL_INTO_INNER_FAILED: {e}"))
+            })?;
+            inner.sync_all().map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_FINAL_SYNC_FAILED: {e}"))
+            })?;
             let dev_ino = file_dev_ino(&inner);
             (inner, dev_ino)
         };
 
-        if control.is_some_and(XyzTileControl::is_cancelled) {
+        if let Err(step_err) = check_pmtiles_control(control) {
             drop(part_handle);
-            return Err("PMTILES_V2_CANCELLED".to_owned());
+            return Err(step_err);
         }
 
         invalidate_local_pmtiles_cache(&self.dest_path);
@@ -657,7 +692,8 @@ impl PmTilesStreamingSessionV2 {
             &self.dest_path,
             expected_dev_ino,
             "PMTILES_V2_RENAME",
-        )?;
+        )
+        .map_err(PmTilesFinalizeStepErr::Failed)?;
         #[cfg(unix)]
         drop(part_handle);
 
@@ -686,27 +722,42 @@ impl PmTilesStreamingSessionV2 {
     }
 }
 
+enum PmTilesFinalizeStepErr {
+    Paused,
+    Cancelled,
+    Failed(String),
+}
+
+#[inline]
+fn check_pmtiles_control(control: Option<&XyzTileControl>) -> Result<(), PmTilesFinalizeStepErr> {
+    if control.is_some_and(XyzTileControl::is_cancelled) {
+        return Err(PmTilesFinalizeStepErr::Cancelled);
+    }
+    if control.is_some_and(XyzTileControl::is_paused) {
+        return Err(PmTilesFinalizeStepErr::Paused);
+    }
+    Ok(())
+}
+
 fn copy_interruptible<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     control: Option<&XyzTileControl>,
     err_code: &str,
-) -> Result<u64, String> {
+) -> Result<u64, PmTilesFinalizeStepErr> {
     let mut buf = vec![0u8; COPY_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
-        if control.is_some_and(XyzTileControl::is_cancelled) {
-            return Err("PMTILES_V2_CANCELLED".to_owned());
-        }
+        check_pmtiles_control(control)?;
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("{err_code}: {e}"))?;
+            .map_err(|e| PmTilesFinalizeStepErr::Failed(format!("{err_code}: {e}")))?;
         if n == 0 {
             break;
         }
         writer
             .write_all(&buf[..n])
-            .map_err(|e| format!("{err_code}: {e}"))?;
+            .map_err(|e| PmTilesFinalizeStepErr::Failed(format!("{err_code}: {e}")))?;
         total = total.saturating_add(n as u64);
     }
     Ok(total)
@@ -817,12 +868,10 @@ fn stream_build_directories(
     leaves_path: &Path,
     max_root_bytes: usize,
     control: Option<&XyzTileControl>,
-) -> Result<(Vec<u8>, u64, u64), String> {
+) -> Result<(Vec<u8>, u64, u64), PmTilesFinalizeStepErr> {
     let mut chunk_size = DEFAULT_LEAF_CHUNK_ENTRIES;
     loop {
-        if control.is_some_and(XyzTileControl::is_cancelled) {
-            return Err("PMTILES_V2_CANCELLED".to_owned());
-        }
+        check_pmtiles_control(control)?;
         let _ = fs::remove_file(leaves_path);
         let mut leaves_writer: Option<BufWriter<File>> = None;
         let mut leaves_offset: u64 = 0;
@@ -834,31 +883,37 @@ fn stream_build_directories(
 
         let mut stmt = conn
             .prepare("SELECT tile_id, offset, length FROM tiles ORDER BY tile_id ASC")
-            .map_err(|e| format!("PMTILES_V2_STREAM_PREPARE_FAILED: {e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("PMTILES_V2_STREAM_QUERY_FAILED: {e}"))?;
+            .map_err(|e| {
+                PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_STREAM_PREPARE_FAILED: {e}"))
+            })?;
+        let mut rows = stmt.query([]).map_err(|e| {
+            PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_STREAM_QUERY_FAILED: {e}"))
+        })?;
 
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("PMTILES_V2_STREAM_ROW_FAILED: {e}"))?
-        {
+        while let Some(row) = rows.next().map_err(|e| {
+            PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_STREAM_ROW_FAILED: {e}"))
+        })? {
             scanned_rows += 1;
-            if scanned_rows.is_multiple_of(256) && control.is_some_and(XyzTileControl::is_cancelled)
-            {
-                return Err("PMTILES_V2_CANCELLED".to_owned());
+            if scanned_rows.is_multiple_of(256) {
+                check_pmtiles_control(control)?;
             }
             let tile_id = row
                 .get::<_, i64>(0)
-                .map_err(|e| format!("PMTILES_V2_ROW_TILE_ID_FAILED: {e}"))?
+                .map_err(|e| {
+                    PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_ROW_TILE_ID_FAILED: {e}"))
+                })?
                 .max(0) as u64;
             let offset = row
                 .get::<_, i64>(1)
-                .map_err(|e| format!("PMTILES_V2_ROW_OFFSET_FAILED: {e}"))?
+                .map_err(|e| {
+                    PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_ROW_OFFSET_FAILED: {e}"))
+                })?
                 .max(0) as u64;
             let length = row
                 .get::<_, i64>(2)
-                .map_err(|e| format!("PMTILES_V2_ROW_LENGTH_FAILED: {e}"))?
+                .map_err(|e| {
+                    PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_ROW_LENGTH_FAILED: {e}"))
+                })?
                 .max(0) as u32;
 
             if let Some(ref mut run) = current_run {
@@ -881,7 +936,8 @@ fn stream_build_directories(
                         &mut leaves_writer,
                         &mut leaves_offset,
                         &mut root_entries,
-                    )?;
+                    )
+                    .map_err(PmTilesFinalizeStepErr::Failed)?;
                 }
             }
             current_run = Some(PmTilesDirEntry {
@@ -899,7 +955,8 @@ fn stream_build_directories(
 
         // Fast path: everything fit in a single chunk and no leaves were spilled.
         if root_entries.is_empty() {
-            let (serialized, uncompressed_len) = serialize_directory_checked(&chunk)?;
+            let (serialized, uncompressed_len) =
+                serialize_directory_checked(&chunk).map_err(PmTilesFinalizeStepErr::Failed)?;
             if serialized.len() <= max_root_bytes
                 && uncompressed_len <= MAX_PMTILES_UNCOMPRESSED_DIR_BYTES
             {
@@ -911,14 +968,13 @@ fn stream_build_directories(
             let target_leaves = (serialized.len() / max_root_bytes.max(1)).saturating_add(2);
             let mut sub_size = (chunk.len() / target_leaves).max(16);
             loop {
-                if control.is_some_and(XyzTileControl::is_cancelled) {
-                    return Err("PMTILES_V2_CANCELLED".to_owned());
-                }
+                check_pmtiles_control(control)?;
                 let _ = fs::remove_file(leaves_path);
                 let mut sub_writer: Option<BufWriter<File>> = None;
                 let mut sub_offset: u64 = 0;
                 let mut sub_roots: Vec<PmTilesDirEntry> = Vec::new();
                 for sub in chunk.chunks(sub_size) {
+                    check_pmtiles_control(control)?;
                     let mut owned = sub.to_vec();
                     spill_leaf_chunk(
                         &mut owned,
@@ -926,23 +982,28 @@ fn stream_build_directories(
                         &mut sub_writer,
                         &mut sub_offset,
                         &mut sub_roots,
-                    )?;
+                    )
+                    .map_err(PmTilesFinalizeStepErr::Failed)?;
                 }
                 if let Some(mut w) = sub_writer {
-                    w.flush()
-                        .map_err(|e| format!("PMTILES_V2_LEAVES_FLUSH_FAILED: {e}"))?;
+                    w.flush().map_err(|e| {
+                        PmTilesFinalizeStepErr::Failed(format!(
+                            "PMTILES_V2_LEAVES_FLUSH_FAILED: {e}"
+                        ))
+                    })?;
                 }
-                let (root_bytes, root_uncompressed) = serialize_directory_checked(&sub_roots)?;
+                let (root_bytes, root_uncompressed) = serialize_directory_checked(&sub_roots)
+                    .map_err(PmTilesFinalizeStepErr::Failed)?;
                 if root_bytes.len() <= max_root_bytes
                     && root_uncompressed <= MAX_PMTILES_UNCOMPRESSED_DIR_BYTES
                 {
                     return Ok((root_bytes, sub_offset, total_rle_entries));
                 }
                 if sub_size >= chunk.len() {
-                    return Err(format!(
+                    return Err(PmTilesFinalizeStepErr::Failed(format!(
                         "PMTILES_V2_ROOT_DIR_EXCEEDED: root directory ({} bytes) exceeds limit {max_root_bytes} bytes",
                         root_bytes.len()
-                    ));
+                    )));
                 }
                 sub_size = sub_size.saturating_mul(2).min(chunk.len());
             }
@@ -954,13 +1015,16 @@ fn stream_build_directories(
                     &mut leaves_writer,
                     &mut leaves_offset,
                     &mut root_entries,
-                )?;
+                )
+                .map_err(PmTilesFinalizeStepErr::Failed)?;
             }
             if let Some(mut w) = leaves_writer {
-                w.flush()
-                    .map_err(|e| format!("PMTILES_V2_LEAVES_FLUSH_FAILED: {e}"))?;
+                w.flush().map_err(|e| {
+                    PmTilesFinalizeStepErr::Failed(format!("PMTILES_V2_LEAVES_FLUSH_FAILED: {e}"))
+                })?;
             }
-            let (root_bytes, root_uncompressed) = serialize_directory_checked(&root_entries)?;
+            let (root_bytes, root_uncompressed) = serialize_directory_checked(&root_entries)
+                .map_err(PmTilesFinalizeStepErr::Failed)?;
             if root_bytes.len() <= max_root_bytes
                 && root_uncompressed <= MAX_PMTILES_UNCOMPRESSED_DIR_BYTES
             {
@@ -971,9 +1035,9 @@ fn stream_build_directories(
         // Root directory exceeded `max_root_bytes` — double chunk size to reduce
         // root entry count and retry cleanly.
         if chunk_size >= 65_536 {
-            return Err(format!(
+            return Err(PmTilesFinalizeStepErr::Failed(format!(
                 "PMTILES_V2_ROOT_DIR_EXCEEDED: root directory still exceeds {max_root_bytes} bytes at leaf chunk {chunk_size}"
-            ));
+            )));
         }
         chunk_size = chunk_size.saturating_mul(2);
     }

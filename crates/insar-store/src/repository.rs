@@ -4789,6 +4789,8 @@ impl TaskStore {
             // removes the partial file.
             return Ok(None);
         }
+        let download_rev =
+            crate::download::current_download_revision(&transaction, &task_request.task_id)?;
         let dl_rev = crate::download::persist_download_result(
             &transaction,
             &insar_core::DownloadItemResult {
@@ -4801,7 +4803,7 @@ impl TaskStore {
                 failure: None,
                 finished_at: now_sec.to_owned(),
             },
-            0,
+            download_rev,
             false,
         )?;
         crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
