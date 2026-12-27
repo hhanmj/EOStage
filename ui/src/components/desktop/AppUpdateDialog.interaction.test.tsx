@@ -1328,3 +1328,80 @@ test("AppUpdateDialog reveals slow-connect manual download escape hatch after th
   fireEvent.click(view.getByTestId("switch-to-downloading"));
   await waitFor(() => assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null));
 });
+
+test("AppUpdateDialog resets slow-connect escape timer on mirror failover and attempt switch", async () => {
+  function FailoverResetHarness() {
+    const [mirror, setMirror] = useState<"gitcode" | "github">("gitcode");
+    const [switchingFrom, setSwitchingFrom] = useState<"gitcode" | null>(null);
+    const [attemptId, setAttemptId] = useState("att-1");
+    return (
+      <I18nProvider>
+        <AppUpdateDialog
+          open={true}
+          update={sampleUpdate({ latest_version: "v0.2.0" })}
+          downloading={true}
+          downloadingVersion="0.2.0"
+          slowConnectThresholdMs={80}
+          downloadProgress={{
+            version: "0.2.0",
+            attempt_id: attemptId,
+            phase: "connecting",
+            mirror,
+            switching_from: switchingFrom,
+            downloaded_bytes: 0,
+            total_bytes: 10_485_760,
+            bytes_per_second: null,
+          }}
+          onStartDownload={() => {}}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+        <button
+          type="button"
+          data-testid="failover-to-github"
+          onClick={() => {
+            setMirror("github");
+            setSwitchingFrom("gitcode");
+          }}
+        >
+          failover
+        </button>
+        <button
+          type="button"
+          data-testid="new-attempt"
+          onClick={() => setAttemptId("att-2")}
+        >
+          new-attempt
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<FailoverResetHarness />);
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Wait for slow-connect strip on primary gitcode mirror
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+
+  // Mirror failover gitcode -> github while staying in "connecting" must immediately hide strip
+  fireEvent.click(view.getByTestId("failover-to-github"));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Must remain hidden before the fresh 80ms window elapses
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+
+  // Reappears once the fresh threshold elapses on github
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+
+  // Switching attempt_id while still in "connecting" also resets the timer cleanly
+  fireEvent.click(view.getByTestId("new-attempt"));
+  assert.equal(view.queryByTestId("update-dialog-slow-connect-manual"), null);
+  await waitFor(() => assert.ok(view.getByTestId("update-dialog-slow-connect-manual")), {
+    timeout: 1000,
+  });
+});

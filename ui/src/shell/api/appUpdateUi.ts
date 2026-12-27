@@ -198,16 +198,111 @@ export function formatUpdateSwitchNotice(
   return translateFn("shell.appUpdate.mirrorSwitching", { from: fromLabel, to: toLabel });
 }
 
+const OFFICIAL_RELEASES_PATH = "/hhanmj/EOStage/releases";
+const OFFICIAL_RELEASES_PREFIX = `${OFFICIAL_RELEASES_PATH}/`;
+const SAFE_RELEASE_TAG_RE = /^v[0-9A-Za-z._+-]+$/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return /\s/.test(value);
+}
+
+export function sanitizeOfficialReleaseUrl(
+  raw: string | null | undefined,
+  expectedHost: "github.com" | "gitcode.com"
+): string | null {
+  if (typeof raw !== "string" || hasControlChar(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlOrWhitespace(trimmed) || trimmed.includes("\\")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hostname !== expectedHost ||
+    parsed.host !== expectedHost
+  ) {
+    return null;
+  }
+  const rawAfterScheme = trimmed.slice("https://".length);
+  const pathStart = rawAfterScheme.indexOf("/");
+  if (pathStart < 0) {
+    return null;
+  }
+  const rawAuthority = rawAfterScheme.slice(0, pathStart);
+  if (rawAuthority.toLowerCase() !== expectedHost) {
+    return null;
+  }
+  const rawPath = rawAfterScheme.slice(pathStart).split(/[?#]/, 1)[0] ?? "";
+  let decodedRawPath = rawPath;
+  try {
+    decodedRawPath = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (
+    rawPath.includes("..") ||
+    rawPath.includes("//") ||
+    rawPath.includes("\\") ||
+    decodedRawPath.includes("..") ||
+    decodedRawPath.includes("//") ||
+    decodedRawPath.includes("\\") ||
+    hasControlOrWhitespace(decodedRawPath)
+  ) {
+    return null;
+  }
+  const pathname = parsed.pathname;
+  if (pathname.includes("..") || pathname.includes("//") || pathname.includes("\\")) {
+    return null;
+  }
+  if (pathname !== OFFICIAL_RELEASES_PATH && !pathname.startsWith(OFFICIAL_RELEASES_PREFIX)) {
+    return null;
+  }
+  return parsed.href;
+}
+
+export function sanitizeReleaseTag(raw: string | null | undefined): string | null {
+  const displayVersion = formatVersionDisplay(raw);
+  if (!displayVersion || displayVersion.includes("..")) {
+    return null;
+  }
+  return SAFE_RELEASE_TAG_RE.test(displayVersion) ? displayVersion : null;
+}
+
 export function resolveManualDownloadLinks(
   update: AppUpdateCheckResultView | null | undefined
 ): { gitcodeUrl: string | null; githubUrl: string | null } {
   if (!update) return { gitcodeUrl: null, githubUrl: null };
-  const rawRelease = update.release_url?.trim() || null;
-  const explicitGitcode = update.gitcode_release_url?.trim() || null;
-  const explicitGithub = update.github_release_url?.trim() || null;
-  const isReleaseGitcode = Boolean(rawRelease && rawRelease.toLowerCase().includes("gitcode.com"));
-  const gitcodeUrl = explicitGitcode ?? (isReleaseGitcode ? rawRelease : null);
-  const githubUrl = explicitGithub ?? (!isReleaseGitcode ? rawRelease : null);
+  const explicitGitcode = sanitizeOfficialReleaseUrl(update.gitcode_release_url, "gitcode.com");
+  const explicitGithub = sanitizeOfficialReleaseUrl(update.github_release_url, "github.com");
+  const releaseAsGitcode = sanitizeOfficialReleaseUrl(update.release_url, "gitcode.com");
+  const releaseAsGithub = sanitizeOfficialReleaseUrl(update.release_url, "github.com");
+  const gitcodeUrl = explicitGitcode ?? releaseAsGitcode;
+  const githubUrl = explicitGithub ?? releaseAsGithub;
   return { gitcodeUrl, githubUrl };
 }
 
@@ -220,12 +315,12 @@ export function resolveDisplayReleaseUrls(
   update: AppUpdateCheckResultView | null | undefined
 ): { githubUrl: string; gitcodeUrl: string } {
   const manual = resolveManualDownloadLinks(update);
-  const displayVersion = formatVersionDisplay(update?.latest_version);
-  const fallbackGithub = displayVersion
-    ? `${GITHUB_RELEASES_BASE_URL}/tag/${displayVersion}`
+  const safeTag = sanitizeReleaseTag(update?.latest_version);
+  const fallbackGithub = safeTag
+    ? `${GITHUB_RELEASES_BASE_URL}/tag/${safeTag}`
     : GITHUB_RELEASES_BASE_URL;
-  const fallbackGitcode = displayVersion
-    ? `${GITCODE_RELEASES_BASE_URL}/tag/${displayVersion}`
+  const fallbackGitcode = safeTag
+    ? `${GITCODE_RELEASES_BASE_URL}/tag/${safeTag}`
     : GITCODE_RELEASES_BASE_URL;
   return {
     githubUrl: manual.githubUrl ?? fallbackGithub,

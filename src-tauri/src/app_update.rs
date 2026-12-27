@@ -7340,7 +7340,7 @@ fn download_and_apply_app_update_with_source_and_controls(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 fn download_and_apply_app_update_with_source_controls_and_header_caps(
     application: &AgentApplication,
@@ -14675,6 +14675,26 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 }
             });
 
+            struct MockServerGuard {
+                stop: Arc<AtomicBool>,
+                port: u16,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for MockServerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", self.port));
+                    if let Some(handle) = self.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let server_guard = MockServerGuard {
+                stop: stop_server,
+                port,
+                handle: Some(server_handle),
+            };
+
             let mut settings = app.0.get_network_settings().expect("get network settings");
             settings.global_mode = Some(proxy_mode);
             match proxy_mode {
@@ -14735,9 +14755,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             });
             let elapsed = start.elapsed();
 
-            stop_server.store(true, Ordering::Release);
-            let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
-            let _ = server_handle.join();
+            drop(server_guard);
 
             assert_eq!(res.sha256, expected_sha);
             assert!(

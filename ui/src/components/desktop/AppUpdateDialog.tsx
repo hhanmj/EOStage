@@ -220,8 +220,8 @@ export function AppUpdateDialog({
   }, [open, effectiveStatusMessage?.text, effectiveStatusMessage?.diagnostic?.code]);
 
   useEffect(() => {
+    setShowSlowConnectEscape(false);
     if (!isConnectingPhase) {
-      setShowSlowConnectEscape(false);
       return;
     }
     const delayMs = Math.max(0, slowConnectThresholdMs);
@@ -229,7 +229,13 @@ export function AppUpdateDialog({
       setShowSlowConnectEscape(true);
     }, delayMs);
     return () => clearTimeout(timer);
-  }, [isConnectingPhase, slowConnectThresholdMs]);
+  }, [
+    isConnectingPhase,
+    slowConnectThresholdMs,
+    effectiveProgress?.attempt_id,
+    effectiveProgress?.mirror,
+    activeVersionKey,
+  ]);
 
   useEffect(() => {
     return () => {

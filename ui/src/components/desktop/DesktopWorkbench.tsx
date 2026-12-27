@@ -1579,14 +1579,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [updateDialogOpen, availableUpdateNormVersion]);
 
-  const showAvailableUpdateToast = Boolean(
-    availableTitlebarUpdate?.has_update &&
-      availableUpdateNormVersion &&
-      !updateDialogOpen &&
-      dismissedUpdateToastVersion !== availableUpdateNormVersion &&
-      hasOpenedUpdateDialogForVersion !== availableUpdateNormVersion
-  );
-
   const hasUnreadUpdateNotice = useMemo(() => {
     if (!availableTitlebarUpdate?.has_update || !availableTitlebarUpdate.latest_version) {
       return false;
@@ -13913,6 +13905,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     () => onboardingResolved && !welcomeOnboardingOpen
   );
 
+  const showAvailableUpdateToast = Boolean(
+    availableTitlebarUpdate?.has_update &&
+      availableUpdateNormVersion &&
+      !updateDialogOpen &&
+      !welcomeOnboardingOpen &&
+      (onboardingResolved || !isTauriDesktopHost()) &&
+      dismissedUpdateToastVersion !== availableUpdateNormVersion &&
+      hasOpenedUpdateDialogForVersion !== availableUpdateNormVersion
+  );
+
   useEffect(() => {
     if (onboardingResolved && !welcomeOnboardingOpen && !workbenchMountReady) {
       setWorkbenchMountReady(true);
@@ -15599,7 +15601,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               aria-live="polite"
               aria-label={translate("shell.appUpdate.toastAria")}
               data-testid="app-update-available-toast"
-              className="fixed bottom-4 right-4 z-[2400] flex max-w-[340px] flex-col gap-2.5 rounded-card border border-sp-line bg-sp-surface p-3.5 text-sp-text shadow-overlay"
+              className="fixed top-14 right-4 z-[2450] flex max-w-[340px] flex-col gap-2.5 rounded-card border border-sp-line bg-sp-surface p-3.5 text-sp-text shadow-overlay"
             >
               <div className="flex items-start justify-between gap-2.5">
                 <div className="min-w-0 flex-1">
