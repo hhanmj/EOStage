@@ -15,21 +15,60 @@ const cssPath = path.resolve(
 const source = fs.readFileSync(componentPath, "utf8");
 const indexCss = fs.readFileSync(cssPath, "utf8");
 
-test("model picker is 100% click-only with zero hover handlers anywhere", () => {
-  assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must be removed");
-  assert.doesNotMatch(source, /\bhoverOpenTimerRef\b|\bhoverArmedRef\b|\bcancelHoverOpen\b/, "hover timers must be removed");
+test("model picker keeps trigger and rows click-only, top-aligns left channel card, and wires wide-mode header hover reveal", () => {
+  assert.doesNotMatch(source, /\bhandleTriggerEnter\b/, "trigger hover-open handler must remain removed");
+  assert.doesNotMatch(source, /\bhoverOpenTimerRef\b|\bhoverArmedRef\b|\bcancelHoverOpen\b/, "trigger hover-open timers must remain removed");
+  assert.doesNotMatch(source, /\bonPointerEnter\b|\bonPointerLeave\b/, "pointer hover shortcuts must not be used");
+
+  // Trigger button, channel rows, and model rows must stay 100% click-only (no mouse hover handlers)
+  const triggerBlock = source.match(/data-testid="agent-model-picker-trigger"[\s\S]{0,1200}?>/);
+  assert.ok(triggerBlock, "trigger button JSX block must exist");
   assert.doesNotMatch(
-    source,
-    /\bonMouseEnter\b|\bonMouseLeave\b|\bonPointerEnter\b|\bonPointerLeave\b/,
-    "neither trigger, channel toggle, channel rows, nor model rows may react to hover",
+    triggerBlock[0],
+    /\bonMouseEnter\b|\bonMouseLeave\b/,
+    "bottom trigger button must remain strictly click-only",
   );
+
+  const channelRowBlock = source.match(/data-testid=\{`model-picker-channel-\$\{group\.channel\.id\}`\}[\s\S]{0,600}?>/);
+  assert.ok(channelRowBlock, "channel row JSX block must exist");
+  assert.doesNotMatch(
+    channelRowBlock[0],
+    /\bonMouseEnter\b|\bonMouseLeave\b/,
+    "channel rows must remain click-to-switch only (never auto-switch on hover)",
+  );
+
+  const modelRowBlock = source.match(/data-testid=\{`model-picker-model-\$\{model\.id\}`\}[\s\S]{0,700}?>/);
+  assert.ok(modelRowBlock, "model row JSX block must exist");
+  assert.doesNotMatch(
+    modelRowBlock[0],
+    /\bonMouseEnter\b|\bonMouseLeave\b/,
+    "model rows must remain click-to-select only",
+  );
+
   assert.match(
     source,
     /useState\(false\);\s*\n\s*const \[channelsPaneOpen, setChannelsPaneOpen\] = useState\(false\);/,
     "channels pane must default to collapsed (false) on open",
   );
-  assert.match(source, /data-testid="model-picker-active-channel-header"/, "clickable channel switcher header must exist");
-  assert.match(source, /data-testid="model-picker-channels-pane"/, "click-expanded channels pane must exist");
+  assert.match(source, /data-testid="model-picker-active-channel-header"/, "channel switcher header must exist");
+  assert.match(source, /onMouseEnter=\{handleChannelHeaderMouseEnter\}/, "wide-mode channel header must reveal channels on hover");
+  assert.match(source, /data-testid="model-picker-channels-wrapper"/, "top-aligned channel wrapper with hover bridge must exist");
+  assert.match(
+    source,
+    /data-testid="model-picker-channels-wrapper"[\s\S]{0,350}?absolute right-full top-0 z-10 pr-2/,
+    "left channel card wrapper must be strictly top-aligned (top-0 right-full pr-2)",
+  );
+  assert.doesNotMatch(
+    source,
+    /\bitems-end\b/,
+    "popover container must never bottom-align the channel card via items-end",
+  );
+  assert.doesNotMatch(
+    source,
+    /\brotate-180\b/,
+    "channel header chevron must remain pointing left (<) toward the channel card",
+  );
+  assert.match(source, /data-testid="model-picker-channels-pane"/, "channels pane must exist");
   assert.match(source, /data-testid="model-picker-back-to-models-btn"/, "narrow in-place back button must exist");
 });
 

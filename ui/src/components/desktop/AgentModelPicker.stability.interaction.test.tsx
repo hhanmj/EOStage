@@ -1413,19 +1413,38 @@ test("580px split-chat pane falls back to in-place with zero Models Card shift; 
     fireEvent.click(wideView.getByTestId("agent-model-picker-trigger"));
     const widePopover = await waitFor(() => wideView.getByTestId("agent-model-picker-popover"));
     const wideModelsLeftBefore = parseInt(widePopover.style.left, 10);
+    const wideModelsBottomBefore = widePopover.style.bottom;
     assert.equal(wideModelsLeftBefore, 1076);
+    assert.equal(widePopover.className.includes("items-end"), false, "popover must never use items-end");
 
     fireEvent.click(wideView.getByTestId("model-picker-active-channel-header"));
     await waitFor(() => wideView.getByTestId("model-picker-channels-pane"));
     assert.equal(widePopover.getAttribute("data-channels-mode"), "side-by-side");
-    const wideDualLeft = parseInt(widePopover.style.left, 10);
-    assert.equal(wideDualLeft, 1076 - 232);
-    // Models Card starts after left Channel Card (224px) + gap (8px) = 232px
-    const wideModelsLeftAfter = wideDualLeft + 224 + 8;
+    assert.equal(widePopover.className.includes("items-end"), false, "popover must never use items-end when side-by-side");
+    const wrapper = wideView.getByTestId("model-picker-channels-wrapper");
+    assert.ok(wrapper.className.includes("absolute"));
+    assert.ok(wrapper.className.includes("right-full"));
+    assert.ok(wrapper.className.includes("top-0"));
+    assert.ok(wrapper.className.includes("pr-2"));
+    const headerChevron = wideView
+      .getByTestId("model-picker-active-channel-header")
+      .querySelector("svg.lucide-chevron-left");
+    assert.ok(headerChevron);
     assert.equal(
-      wideModelsLeftAfter,
+      headerChevron.getAttribute("class")?.includes("rotate-180"),
+      false,
+      "channel header chevron must point left without rotate-180",
+    );
+    const wideDualLeft = parseInt(widePopover.style.left, 10);
+    assert.equal(
+      wideDualLeft,
       wideModelsLeftBefore,
-      "1920px wide pane must open left Channel Card with 0px horizontal Models Card shift",
+      "1920px wide pane must keep popover/Models Card anchored with 0px horizontal shift",
+    );
+    assert.equal(
+      widePopover.style.bottom,
+      wideModelsBottomBefore,
+      "1920px wide pane must keep popover/Models Card anchored with 0px vertical shift",
     );
   } finally {
     Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });

@@ -61,7 +61,7 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("hovering trigger, channel switcher header, channel rows, or model rows never opens or switches anything (100% click-only)", async () => {
+test("trigger is click-only; wide-mode channel header hover reveals top-aligned channel card with bridge and click-to-pin, while channel/model rows remain click-only", async () => {
   const selections: Array<AgentModelSelection | null> = [];
   const view = render(
     <AgentModelPicker
@@ -80,21 +80,61 @@ test("hovering trigger, channel switcher header, channel rows, or model rows nev
 
   fireEvent.click(trigger);
   await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  const popover = view.getByTestId("agent-model-picker-popover");
+  assert.equal(popover.className.includes("items-end"), false, "popover must never use items-end");
   assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "channel pane must stay collapsed on open");
 
-  // Hovering the active channel header must never auto-expand the channel pane
   const headerBtn = view.getByTestId("model-picker-active-channel-header");
-  fireEvent.mouseEnter(headerBtn);
-  fireEvent.mouseLeave(headerBtn);
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null, "hovering channel header must not open channels pane");
+  const chevronBefore = headerBtn.querySelector("svg.lucide-chevron-left");
+  assert.ok(chevronBefore);
+  assert.equal(chevronBefore.getAttribute("class")?.includes("rotate-180"), false, "chevron must point left");
 
-  // Click header to open channel pane; hovering a channel row must NEVER switch the active channel
-  fireEvent.click(headerBtn);
+  // Hovering the active channel header in wide mode reveals the top-aligned Channel Card without stealing focus
+  const searchInput = view.getByTestId("model-picker-search-input");
+  act(() => searchInput.focus());
+  fireEvent.mouseEnter(headerBtn);
   await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  assert.equal(document.activeElement, searchInput, "hover-opening channel pane must not steal keyboard focus");
+
+  const wrapper = view.getByTestId("model-picker-channels-wrapper");
+  assert.ok(wrapper.className.includes("absolute"));
+  assert.ok(wrapper.className.includes("right-full"));
+  assert.ok(wrapper.className.includes("top-0"));
+  assert.ok(wrapper.className.includes("pr-2"));
+  assert.equal(popover.className.includes("items-end"), false, "popover must never use items-end when expanded");
+  const chevronOpen = headerBtn.querySelector("svg.lucide-chevron-left");
+  assert.ok(chevronOpen);
+  assert.equal(chevronOpen.getAttribute("class")?.includes("rotate-180"), false, "chevron must never flip to rotate-180");
+
+  // Moving from header across the 8px bridge into the wrapper keeps the channel pane open
+  fireEvent.mouseLeave(headerBtn);
+  fireEvent.mouseEnter(wrapper);
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  assert.ok(view.getByTestId("model-picker-channels-pane"), "entering wrapper/bridge must cancel hover-close timer");
+
+  // Hovering a channel row must NEVER switch the active channel
   const customChannelRow = view.getByTestId("model-picker-channel-custom-provider");
   fireEvent.mouseEnter(customChannelRow);
   fireEvent.mouseLeave(customChannelRow);
   assert.equal(view.queryByTestId("model-picker-model-custom-model"), null, "hovering another channel must not switch models list");
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+
+  // Leaving the wrapper closes the hover-opened channel pane after ~180ms
+  fireEvent.mouseLeave(wrapper);
+  await waitFor(() => assert.equal(view.queryByTestId("model-picker-channels-pane"), null));
+
+  // Clicking a hover-opened header pins it open instead of collapsing
+  fireEvent.mouseEnter(headerBtn);
+  await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  fireEvent.click(headerBtn);
+  fireEvent.mouseLeave(headerBtn);
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  assert.ok(view.getByTestId("model-picker-channels-pane"), "clicking a hover-opened header must pin it open");
+
+  // Clicking a channel row switches models
+  fireEvent.click(view.getByTestId("model-picker-channel-custom-provider"));
+  assert.ok(view.getByTestId("model-picker-model-custom-model"), "clicking a channel row must switch models");
+  fireEvent.click(view.getByTestId("model-picker-channel-eostage-official"));
   assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
 
   // Hovering a model row never selects it
@@ -808,8 +848,16 @@ test("narrow in-place mode hands focus to active channel on open and back to cha
     fireEvent.click(trigger);
     await waitFor(() => view.getByTestId("model-picker-models-pane"));
 
-    // Models -> Channels (narrow in-place): focus must move into active channel row, never document.body
+    // Narrow mode guard: hovering header must NOT open in-place takeover
     const headerBefore = view.getByTestId("model-picker-active-channel-header");
+    fireEvent.mouseEnter(headerBefore);
+    assert.equal(
+      view.queryByTestId("model-picker-channels-pane"),
+      null,
+      "hovering channel header in narrow mode must not open in-place channel view",
+    );
+
+    // Models -> Channels (narrow in-place): focus must move into active channel row, never document.body
     act(() => headerBefore.focus());
     fireEvent.click(headerBefore);
     const officialRow = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));

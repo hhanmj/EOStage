@@ -1,14 +1,19 @@
 /**
  * AgentModelPicker.tsx
- * 100% click-only channel-switching Model Picker:
- * - Default open state renders only the right-hand Models Card (`w-[312px]`)
- *   with a clickable channel header, per-channel model search, content-fitting
- *   `max-h-[216px]` scrollable model list, and bottom Reasoning Intensity Slider.
- * - Clicking the channel header expands the Channel Switcher card (`w-[224px]`)
- *   to the left on wide layouts, or switches in-place inside the `w-[312px]`
- *   card on narrow split panes to prevent clipping.
- * - Zero hover handlers anywhere; two-step Escape closes the channel switcher
- *   first, then closes the popover and restores trigger focus.
+ * Click-only trigger + top-aligned channel-switching Model Picker:
+ * - The bottom trigger button is 100% click-only; default open state renders
+ *   only the right-hand Models Card (`w-[312px]`) with a channel header,
+ *   per-channel model search, content-fitting `max-h-[216px]` scrollable model
+ *   list, and bottom Reasoning Intensity Slider.
+ * - On wide layouts, hovering or clicking the top channel header reveals the
+ *   top-aligned Left Channel Switcher Card (`w-[224px]`) flush with the top
+ *   edge of the Models Card (`0px` horizontal/vertical shift) with an `8px`
+ *   hover bridge; clicking a hover-opened header pins it open.
+ * - On narrow split panes, clicking the channel header switches in-place inside
+ *   the `w-[312px]` card (click-only) to prevent clipping.
+ * - Channel rows are 100% click-to-switch; model rows are 100% click-to-select;
+ *   two-step Escape closes the channel switcher first, then closes the popover
+ *   and restores trigger focus.
  * Styled natively for both EOStage Light and Dark themes.
  *
  * State ownership:
@@ -74,6 +79,7 @@ const MIN_MODELS_CARD_WIDTH = 276;
 const CHANNEL_CARD_WIDTH = 224;
 const DUAL_CARD_GAP = 8;
 const DUAL_CARD_TOTAL_WIDTH = MODELS_CARD_WIDTH + DUAL_CARD_GAP + CHANNEL_CARD_WIDTH;
+const CHANNEL_HOVER_CLOSE_DELAY_MS = 180;
 
 interface PopoverLayoutState {
   fixed: boolean;
@@ -82,6 +88,7 @@ interface PopoverLayoutState {
   top: number | null;
   bottom: number | null;
   maxHeight: number;
+  channelsMaxHeight: number;
   clampedShift: number;
   paneWidth: number;
   dualSideBySide: boolean;
@@ -94,6 +101,7 @@ const INITIAL_POPOVER_LAYOUT: PopoverLayoutState = {
   top: null,
   bottom: null,
   maxHeight: 480,
+  channelsMaxHeight: 480,
   clampedShift: 0,
   paneWidth: 0,
   dualSideBySide: true,
@@ -183,6 +191,8 @@ export function AgentModelPicker({
   openRef.current = open;
   const channelsPaneOpenRef = useRef(channelsPaneOpen);
   channelsPaneOpenRef.current = channelsPaneOpen;
+  const channelsOpenedByHoverRef = useRef(false);
+  const channelHoverCloseTimerRef = useRef<number | null>(null);
   const prevOpenRef = useRef(false);
   const prevChannelsPaneOpenRef = useRef(false);
   const pendingFocusChannelSwitcherRef = useRef(false);
@@ -211,14 +221,68 @@ export function AgentModelPicker({
     }
   }, []);
 
+  const clearChannelHoverCloseTimer = useCallback(() => {
+    if (channelHoverCloseTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(channelHoverCloseTimerRef.current);
+      channelHoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleChannelHoverClose = useCallback(() => {
+    if (!channelsOpenedByHoverRef.current || typeof window === "undefined") return;
+    clearChannelHoverCloseTimer();
+    channelHoverCloseTimerRef.current = window.setTimeout(() => {
+      channelHoverCloseTimerRef.current = null;
+      if (!mountedRef.current || !channelsOpenedByHoverRef.current) return;
+      channelsOpenedByHoverRef.current = false;
+      setChannelsPaneOpen(false);
+    }, CHANNEL_HOVER_CLOSE_DELAY_MS);
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelHeaderMouseEnter = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    if (!canShowSideBySideRef.current) return;
+    if (!channelsPaneOpenRef.current) {
+      channelsOpenedByHoverRef.current = true;
+      setChannelsPaneOpen(true);
+    }
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelHeaderMouseLeave = useCallback(() => {
+    if (channelsOpenedByHoverRef.current) {
+      scheduleChannelHoverClose();
+    }
+  }, [scheduleChannelHoverClose]);
+
+  const handleChannelWrapperMouseEnter = useCallback(() => {
+    clearChannelHoverCloseTimer();
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelWrapperMouseLeave = useCallback(() => {
+    if (channelsOpenedByHoverRef.current) {
+      scheduleChannelHoverClose();
+    }
+  }, [scheduleChannelHoverClose]);
+
+  const handleChannelHeaderClick = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    if (channelsPaneOpenRef.current && channelsOpenedByHoverRef.current) {
+      channelsOpenedByHoverRef.current = false;
+      return;
+    }
+    channelsOpenedByHoverRef.current = false;
+    setChannelsPaneOpen((prev) => !prev);
+  }, [clearChannelHoverCloseTimer]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       syncSeqRef.current += 1;
       clearSyncStatusTimer();
+      clearChannelHoverCloseTimer();
     };
-  }, [clearSyncStatusTimer]);
+  }, [clearChannelHoverCloseTimer, clearSyncStatusTimer]);
 
   const handleSyncOfficialModels = useCallback(async () => {
     if (syncingOfficial) return;
@@ -304,19 +368,9 @@ export function AgentModelPicker({
       singlePaneWidth === MODELS_CARD_WIDTH &&
       singleClampedLeft - dualLowerLeft >= CHANNEL_CARD_WIDTH + DUAL_CARD_GAP;
 
-    let clampedLeft: number;
-    let clampedShift: number;
-    let paneWidth: number;
-
-    if (channelsPaneOpenRef.current && dualSideBySide) {
-      clampedLeft = singleClampedLeft - (CHANNEL_CARD_WIDTH + DUAL_CARD_GAP);
-      clampedShift = Math.max(0, Math.round(clampedLeft - (rect.right - DUAL_CARD_TOTAL_WIDTH)));
-      paneWidth = MODELS_CARD_WIDTH;
-    } else {
-      clampedLeft = singleClampedLeft;
-      clampedShift = singleClampedShift;
-      paneWidth = singlePaneWidth;
-    }
+    const clampedLeft = singleClampedLeft;
+    const clampedShift = singleClampedShift;
+    const paneWidth = singlePaneWidth;
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
@@ -343,21 +397,12 @@ export function AgentModelPicker({
 
     let measuredDesiredHeight = 0;
     const menuEl = menuRef.current;
+    const cardEl = menuEl?.querySelector<HTMLElement>('[data-testid="model-picker-card"]') ?? null;
     if (menuEl) {
-      const cardEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-card"]');
       const modelsCardDesired =
         measureCardDesiredHeight(cardEl, '[data-testid="model-picker-models-list"]', MODELS_LIST_MAX_HEIGHT) ||
         measureCardDesiredHeight(cardEl, '[data-testid="model-picker-channels-list"]', CHANNELS_LIST_MAX_HEIGHT);
-      const channelsCardEl = menuEl.querySelector<HTMLElement>('[data-testid="model-picker-channels-pane"]');
-      const channelsCardDesired =
-        channelsCardEl && channelsCardEl !== cardEl && !(cardEl && cardEl.contains(channelsCardEl))
-          ? measureCardDesiredHeight(
-              channelsCardEl,
-              '[data-testid="model-picker-channels-list"]',
-              CHANNELS_LIST_MAX_HEIGHT,
-            )
-          : 0;
-      measuredDesiredHeight = Math.max(modelsCardDesired, channelsCardDesired);
+      measuredDesiredHeight = modelsCardDesired;
       if (measuredDesiredHeight === 0) {
         const menuHeight = menuEl.getBoundingClientRect().height;
         if (menuHeight > 0) {
@@ -382,13 +427,33 @@ export function AgentModelPicker({
         side = spaceAbove >= desiredHeight || spaceAbove >= spaceBelow ? "up" : "down";
       }
       const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
+      const bottom = side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null;
+      let channelsMaxHeight = maxHeight;
+      if (side === "up" && bottom !== null) {
+        const cardBottomFromTop = vh - bottom;
+        const cardRect = cardEl?.getBoundingClientRect();
+        const measuredCardHeight =
+          cardRect && cardRect.height > 0
+            ? Math.min(maxHeight, cardRect.height)
+            : Math.min(maxHeight, desiredHeight);
+        const modelsTop =
+          cardRect && cardRect.height > 0 && cardRect.top > 0
+            ? cardRect.top
+            : Math.max(topInset, cardBottomFromTop - measuredCardHeight);
+        const availableBelowModelsTop = Math.floor(vh - modelsTop - safeMargin);
+        channelsMaxHeight = Math.max(
+          0,
+          Math.min(maxHeight, Math.max(Math.min(160, maxHeight), availableBelowModelsTop)),
+        );
+      }
       const next: PopoverLayoutState = {
         fixed: true,
         side,
         left: clampedLeft,
         top: side === "down" ? Math.round(rect.bottom + 8) : null,
-        bottom: side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null,
+        bottom,
         maxHeight,
+        channelsMaxHeight,
         clampedShift,
         paneWidth,
         dualSideBySide,
@@ -400,6 +465,7 @@ export function AgentModelPicker({
         prev.top === next.top &&
         prev.bottom === next.bottom &&
         prev.maxHeight === next.maxHeight &&
+        prev.channelsMaxHeight === next.channelsMaxHeight &&
         prev.clampedShift === next.clampedShift &&
         prev.paneWidth === next.paneWidth &&
         prev.dualSideBySide === next.dualSideBySide
@@ -674,12 +740,14 @@ export function AgentModelPicker({
   }, [onChange, preferVision, sessionKey]);
 
   const openModelPicker = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    channelsOpenedByHoverRef.current = false;
     setModelSearch("");
     setChannelsPaneOpen(false);
     setActiveChannelIdState(null);
     setOpen(true);
     triggerRef.current?.focus();
-  }, []);
+  }, [clearChannelHoverCloseTimer]);
 
   // The composer recovery banner asks the user to switch models: open the
   // models card directly from that prompt.
@@ -754,9 +822,11 @@ export function AgentModelPicker({
   }, [enabledChannels.length, groups, handleCycleReasoningLevel, ready, sliderTargetGroup, sliderTargetModel]);
 
   const close = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    channelsOpenedByHoverRef.current = false;
     setChannelsPaneOpen(false);
     setOpen(false);
-  }, []);
+  }, [clearChannelHoverCloseTimer]);
 
   useLayoutEffect(() => {
     const wasOpen = prevOpenRef.current;
@@ -777,20 +847,22 @@ export function AgentModelPicker({
     }
     if (!wasChannelsPaneOpen && channelsPaneOpen) {
       pendingFocusChannelSwitcherRef.current = false;
-      const activeChannelEl =
-        menuRef.current?.querySelector<HTMLElement>(
-          "[data-testid='model-picker-channels-list'] [aria-current='true']"
-        ) ??
-        menuRef.current?.querySelector<HTMLElement>(
-          "[data-testid='model-picker-channels-list'] [aria-checked='true']"
-        ) ??
-        menuRef.current?.querySelector<HTMLElement>(
-          "[data-testid='model-picker-channels-list'] [role^='menuitem']"
-        ) ??
-        menuRef.current?.querySelector<HTMLElement>(
-          "[data-testid='model-picker-channels-list'] button[data-testid^='model-picker-channel-']"
-        );
-      activeChannelEl?.focus();
+      if (!channelsOpenedByHoverRef.current) {
+        const activeChannelEl =
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-current='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-checked='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] button[data-testid^='model-picker-channel-']"
+          );
+        activeChannelEl?.focus();
+      }
     } else if (pendingFocusChannelSwitcherRef.current && !channelsPaneOpen) {
       pendingFocusChannelSwitcherRef.current = false;
       channelSwitcherRef.current?.focus();
@@ -816,6 +888,8 @@ export function AgentModelPicker({
       if (event.key === "Escape") {
         event.preventDefault();
         if (channelsPaneOpenRef.current) {
+          clearChannelHoverCloseTimer();
+          channelsOpenedByHoverRef.current = false;
           pendingFocusChannelSwitcherRef.current = true;
           setChannelsPaneOpen(false);
           channelSwitcherRef.current?.focus();
@@ -926,12 +1000,14 @@ export function AgentModelPicker({
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [close, open, updatePopoverPosition]);
+  }, [clearChannelHoverCloseTimer, close, open, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) {
       syncSeqRef.current += 1;
       clearSyncStatusTimer();
+      clearChannelHoverCloseTimer();
+      channelsOpenedByHoverRef.current = false;
       setOfficialSyncStatus(null);
       setSyncingOfficial(false);
       setChannelsPaneOpen(false);
@@ -939,7 +1015,7 @@ export function AgentModelPicker({
       prevChannelsPaneOpenRef.current = false;
       pendingFocusChannelSwitcherRef.current = false;
     }
-  }, [clearSyncStatusTimer, open]);
+  }, [clearChannelHoverCloseTimer, clearSyncStatusTimer, open]);
 
   const handleToggleOpen = () => {
     if (!ready && groups.length === 0 && channels.length === 0) {
@@ -1063,6 +1139,7 @@ export function AgentModelPicker({
           ? {
               position: "fixed",
               left: `${popoverLayout.left}px`,
+              width: cardWidth ? `${cardWidth}px` : undefined,
               ...(popoverLayout.top !== null ? { top: `${popoverLayout.top}px` } : {}),
               ...(popoverLayout.bottom !== null ? { bottom: `${popoverLayout.bottom}px` } : {}),
               zIndex: 90,
@@ -1072,8 +1149,7 @@ export function AgentModelPicker({
             }
       }
       className={cn(
-        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none flex-row gap-2",
-        popoverLayout.side === "up" ? "items-end" : "items-start",
+        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
         !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50"
       )}
     >
@@ -1103,16 +1179,23 @@ export function AgentModelPicker({
         </div>
       ) : (
         <>
-          {/* Click-expanded left Channel Switcher card (wide mode) */}
+          {/* Top-aligned left Channel Switcher card (wide mode) with 8px continuous hover bridge */}
           {showDualSideBySide && (
             <div
-              data-testid="model-picker-channels-pane"
-              style={{
-                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
-              }}
-              className="flex w-[224px] shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
+              data-testid="model-picker-channels-wrapper"
+              onMouseEnter={handleChannelWrapperMouseEnter}
+              onMouseLeave={handleChannelWrapperMouseLeave}
+              className="absolute right-full top-0 z-10 pr-2"
             >
-              {renderChannelListAndFooter()}
+              <div
+                data-testid="model-picker-channels-pane"
+                style={{
+                  maxHeight: popoverLayout.fixed ? `${popoverLayout.channelsMaxHeight}px` : undefined,
+                }}
+                className="flex w-[224px] shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
+              >
+                {renderChannelListAndFooter()}
+              </div>
             </div>
           )}
 
@@ -1150,6 +1233,8 @@ export function AgentModelPicker({
                       type="button"
                       data-testid="model-picker-back-to-models-btn"
                       onClick={() => {
+                        clearChannelHoverCloseTimer();
+                        channelsOpenedByHoverRef.current = false;
                         pendingFocusChannelSwitcherRef.current = true;
                         setChannelsPaneOpen(false);
                       }}
@@ -1170,7 +1255,7 @@ export function AgentModelPicker({
                     }}
                     className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
                   >
-                    {/* Top Row (h-10): clickable channel switcher header + optional official sync */}
+                    {/* Top Row (h-10): channel switcher header (hover or click in wide mode, click-only in narrow) + optional official sync */}
                     <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sp-divider px-2">
                       <button
                         ref={channelSwitcherRef}
@@ -1187,7 +1272,9 @@ export function AgentModelPicker({
                             ? t("agent.modelPicker.collapseChannels")
                             : t("agent.modelPicker.switchChannel")
                         }
-                        onClick={() => setChannelsPaneOpen((prev) => !prev)}
+                        onMouseEnter={handleChannelHeaderMouseEnter}
+                        onMouseLeave={handleChannelHeaderMouseLeave}
+                        onClick={handleChannelHeaderClick}
                         className={cn(
                           "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-left transition-colors duration-fast ease-sp hover:bg-sp-hover outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
                           channelsPaneOpen && "bg-sp-hover/70"
@@ -1207,8 +1294,8 @@ export function AgentModelPicker({
                         )}
                         <ChevronLeft
                           className={cn(
-                            "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-transform duration-fast ease-sp",
-                            channelsPaneOpen && "rotate-180 text-sp-text"
+                            "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-colors duration-fast ease-sp",
+                            channelsPaneOpen && "text-sp-text"
                           )}
                         />
                       </button>
