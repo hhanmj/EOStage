@@ -52,44 +52,106 @@ test('fallback contains all 6 study-area presets in canonical order', () => {
   }
 });
 
-test('TypeScript fallback stays in parity with Rust src-tauri/src/insar_presets.rs', () => {
+test('TypeScript fallback stays in per-preset verbatim parity with Rust src-tauri/src/insar_presets.rs', () => {
   const rustSrc = fs.readFileSync(RUST_PRESETS_PATH, 'utf8');
 
   // Verify physics constants match Rust SSOT.
   assert.match(rustSrc, /C_BAND_MAX_GRADIENT_CM_PER_PX:\s*f64\s*=\s*1\.38;/);
   assert.match(rustSrc, /L_BAND_MAX_GRADIENT_CM_PER_PX:\s*f64\s*=\s*5\.96;/);
 
-  // Verify all 6 enum variants and key labels/URLs exist in Rust SSOT.
-  const expectedVariants = [
-    'UrbanSubsidence',
-    'AlpineVegetatedLandslide',
-    'MiningLargeGradientCollapse',
-    'VolcanicDeformation',
-    'PermafrostSeasonalFreezeThaw',
-    'EarthquakeCoPostseismic',
-  ];
-  for (const variant of expectedVariants) {
-    assert.ok(
-      rustSrc.includes(`InsarStudyAreaPresetId::${variant}`),
-      `Rust SSOT missing variant ${variant}`,
-    );
+  const ID_TO_VARIANT: Record<InsarStudyAreaPresetId, string> = {
+    urban_subsidence: 'UrbanSubsidence',
+    alpine_vegetated_landslide: 'AlpineVegetatedLandslide',
+    mining_large_gradient_collapse: 'MiningLargeGradientCollapse',
+    volcanic_deformation: 'VolcanicDeformation',
+    permafrost_seasonal_freeze_thaw: 'PermafrostSeasonalFreezeThaw',
+    earthquake_co_postseismic: 'EarthquakeCoPostseismic',
+  };
+
+  // Slice each preset's Rust match arm individually so cross-preset swaps cannot hide.
+  const fnStart = rustSrc.indexOf('pub fn get_insar_study_area_preset');
+  const fnEnd = rustSrc.indexOf('fn ensure_no_cfg_injection');
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, 'Rust preset match block not found');
+  const matchBlock = rustSrc.slice(fnStart, fnEnd);
+
+  const armSlices = new Map<string, string>();
+  const armHeaderRe = /InsarStudyAreaPresetId::([A-Za-z]+)\s*=>\s*InsarEmpiricalPresetSpec\s*\{/g;
+  const matches = [...matchBlock.matchAll(armHeaderRe)];
+  assert.equal(matches.length, 6, 'Expected exactly 6 preset match arms in Rust SSOT');
+
+  for (let i = 0; i < matches.length; i += 1) {
+    const variant = matches[i][1];
+    const startIdx = matches[i].index ?? 0;
+    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? matchBlock.length) : matchBlock.length;
+    armSlices.set(variant, matchBlock.slice(startIdx, endIdx));
   }
 
   for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
-    assert.ok(
-      rustSrc.includes(preset.labelZh),
-      `Rust SSOT missing labelZh for ${preset.id}: ${preset.labelZh}`,
-    );
-    assert.ok(
-      rustSrc.includes(preset.labelEn),
-      `Rust SSOT missing labelEn for ${preset.id}: ${preset.labelEn}`,
-    );
-    for (const citation of preset.citations) {
+    const variant = ID_TO_VARIANT[preset.id];
+    const arm = armSlices.get(variant);
+    assert.ok(arm, `Missing Rust match arm for ${preset.id} (${variant})`);
+
+    // Descriptive & metadata strings must match inside THIS preset's arm verbatim.
+    for (const text of [
+      preset.labelZh,
+      preset.labelEn,
+      preset.summary,
+      preset.recommendedSop,
+      preset.physicsRationale,
+      preset.cBandAdaptation.notes,
+      preset.lBandAdaptation.notes,
+      ...preset.recommendedSensors,
+      ...preset.typicalRegions,
+      ...preset.forbiddenConfigs,
+      ...preset.cBandAdaptation.sensorExamples,
+      ...preset.lBandAdaptation.sensorExamples,
+    ]) {
       assert.ok(
-        rustSrc.includes(citation.url),
-        `Rust SSOT missing citation URL for ${preset.id}: ${citation.url}`,
+        arm.includes(JSON.stringify(text)),
+        `Rust arm ${variant} missing verbatim string for ${preset.id}: ${text}`,
       );
     }
+
+    // Per-preset citation titles and URLs must match inside THIS preset's arm.
+    for (const citation of preset.citations) {
+      assert.ok(
+        arm.includes(JSON.stringify(citation.title)),
+        `Rust arm ${variant} missing citation title for ${preset.id}: ${citation.title}`,
+      );
+      assert.ok(
+        arm.includes(JSON.stringify(citation.url)),
+        `Rust arm ${variant} missing citation URL for ${preset.id}: ${citation.url}`,
+      );
+    }
+
+    // Key numeric & algorithmic parameters must match inside THIS preset's arm.
+    assert.ok(
+      arm.includes(`tropo_method: ${JSON.stringify(preset.mintpy.tropoMethod)}`),
+      `Rust arm ${variant} tropo_method mismatch`,
+    );
+    assert.ok(
+      arm.includes(`deramp: ${JSON.stringify(preset.mintpy.deramp)}`),
+      `Rust arm ${variant} deramp mismatch`,
+    );
+    assert.ok(
+      arm.includes(`unwrap_error_method: ${JSON.stringify(preset.mintpy.unwrapErrorMethod)}`),
+      `Rust arm ${variant} unwrap_error_method mismatch`,
+    );
+    assert.match(
+      arm,
+      new RegExp(`unwrap_conn_comp_min_area:\\s*${preset.mintpy.unwrapConnCompMinArea}(?:\\.0)?,`),
+      `Rust arm ${variant} unwrap_conn_comp_min_area mismatch`,
+    );
+    assert.match(
+      arm,
+      new RegExp(`unwrap_conn_comp_min_area_80m:\\s*${preset.lBandAdaptation.unwrapConnCompMinArea80m}(?:\\.0)?,`),
+      `Rust arm ${variant} unwrap_conn_comp_min_area_80m mismatch`,
+    );
+    assert.match(
+      arm,
+      new RegExp(`min_temp_coh:\\s*${preset.mintpy.minTempCoh.toFixed(2).replace(/0$/, '0?')},`),
+      `Rust arm ${variant} min_temp_coh mismatch`,
+    );
   }
 });
 

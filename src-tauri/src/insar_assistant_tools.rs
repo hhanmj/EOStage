@@ -81,7 +81,7 @@ pub const INSAR_ASSISTANT_SYSTEM_PROMPT: &str = "\
 - 只读检视与预检：`insar_project_inspect_qc`（物理 QC 诊断与参数建议）、`insar_preflight_local_dinsar`（单对/多 Burst D-InSAR 离线预检）、`insar_preflight_local_sbas`（多历元 SBAS 组网与同极化 VV/HH 预检）。\n\
 - 需持久化审批（Confirm）：`insar_project_create_or_configure`、`insar_run_local_dinsar`、`insar_run_local_sbas_and_mintpy`、`insar_push_result_to_map`。上述 4 个副作用工具必须通过 `propose_plan` 冻结参数摘要并经用户确认，严禁绕过审批或自动重试失败任务。\n\
 - 物理与兼容性约束：HyP3 兼容 SBAS 栈仅支持同极化 VV/HH（拒绝交叉极化 VH/HV）；DEM 覆盖率低于 99% 须提示 `INSAR_DEM_LOW_COVERAGE`；ESD 未应用/低置信度跳过、相干性 < 0.35 或方位偏移 > 0.03 px 须提示 `INSAR_ESD_CONVERGENCE_WARN`；对流层高程相关 |r| >= 0.45 且尚未开启对流层改正时推荐 `tropoMethod: \"height_correlation\"`（城市沉降与火山形变严禁使用 `height_correlation`，改用 `pyaps`）。\n\
-- 物理红线护栏：同震/震后 (`earthquake_co_postseismic`) 与冻土 (`permafrost_seasonal_freeze_thaw`) 禁止 `deramp` 去斜坡；像素梯度超相位混叠极限（C 波段 > 1.38 cm/px、L 波段 > 5.96 cm/px）须切换像素偏移追踪 (POT)；80 m GUNW 须按分辨率下调连通域最小面积；NISAR GUNW 零冗余无闭合环网络会导致 `temporalCoherence == 1.0` 失真，须改用 `avgSpatialCoh >= 0.2` 并禁用 `phase_closure`；闭合相位偏差 `avg_phase_bias_rad > 1.0` 须告警衰落信号偏置。\n\
+- 物理红线护栏：同震/震后 (`earthquake_co_postseismic`) 与冻土 (`permafrost_seasonal_freeze_thaw`) 禁止 `deramp` 去斜坡；像素梯度绝对值超相位混叠极限（C 波段 > 1.38 cm/px、L 波段 > 5.96 cm/px）须切换像素偏移追踪 (POT)；>= 70 m GUNW 须按研究区下调连通域最小面积；NISAR GUNW 零冗余无闭合环网络会导致 `temporalCoherence == 1.0` 失真，须将反演掩膜设为 `coherence` (>= 0.2) 并配合后处理 `generate_mask.py avgSpatialCoh.h5 -m 0.2`，同时禁用 `phase_closure`；闭合相位偏差 `avg_phase_bias_rad > 1.0` 须告警衰落信号偏置。\n\
 - 多子条带 `subswaths` / `subswath_groups`（IW1/IW2/IW3）已在 Phase 3A 开放于本地 D-InSAR 预检、配置与运行工具（支持 2–3 子条带锚点外扩整周对齐与无缝拼接）；若出现 `SUBSWATH_SEAM_RESIDUAL_HIGH` 或 `SUBSWATH_LOW_OVERLAP_COHERENCE` 须如实告警。";
 
 pub type InsarEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -1698,6 +1698,18 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         });
     }
 
+    let closed_loops_early = metrics
+        .get("num_closed_loops")
+        .or_else(|| metrics.get("closed_loop_count"))
+        .or_else(|| metrics.get("triangle_closure_count"))
+        .and_then(Value::as_u64);
+    let zero_redundancy_early = metrics
+        .get("network_zero_redundancy")
+        .or_else(|| metrics.get("nearest_neighbor_only"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let no_closed_loops = closed_loops_early == Some(0) || zero_redundancy_early;
+
     // --- 3. Phase Unwrapping Connectivity ---
     let unwrap_obj = metrics.get("unwrap_qc").unwrap_or(metrics);
     let num_components = unwrap_obj
@@ -1726,11 +1738,19 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
             suggested_value: json!(0.3),
             rationale: "Raise coherence threshold slightly to mask noisy water/decorrelated pixels before unwrapping.".to_owned(),
         });
-        param_suggestions.push(QcParamSuggestion {
-            key: "unwrapErrorMethod".to_owned(),
-            suggested_value: json!("bridging_phase_closure"),
-            rationale: "Enable bridging + phase closure to resolve 2pi jumps across disconnected components.".to_owned(),
-        });
+        if no_closed_loops {
+            param_suggestions.push(QcParamSuggestion {
+                key: "unwrapErrorMethod".to_owned(),
+                suggested_value: json!("bridging"),
+                rationale: "Use bridging (phase_closure disabled because the interferogram network has zero closed loops) to resolve 2pi jumps across disconnected components.".to_owned(),
+            });
+        } else {
+            param_suggestions.push(QcParamSuggestion {
+                key: "unwrapErrorMethod".to_owned(),
+                suggested_value: json!("bridging_phase_closure"),
+                rationale: "Enable bridging + phase closure to resolve 2pi jumps across disconnected components.".to_owned(),
+            });
+        }
     }
 
     // --- 4. Tropospheric Stratification / DEM Correlation ---
@@ -1746,14 +1766,23 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         .or_else(|| nested_dem_corr.and_then(|d| d.get("corrected")))
         .or_else(|| metrics.get("tropo_elev_corr_after"))
         .and_then(Value::as_f64);
-    let tropo_method = metrics
-        .get("tropo_method")
-        .or_else(|| metrics.get("tropoMethod"))
-        .or_else(|| metrics.get("base_mode"))
+    // Prefer observed on-disk mode_quality.json `corrected_mode` (when != "unknown") over
+    // recipe default `tropo_method`; never fall back to `base_mode` (always "no" in Contract v2).
+    let observed_corrected_mode = metrics
+        .get("corrected_mode")
         .and_then(Value::as_str)
-        .unwrap_or("no")
-        .trim()
-        .to_ascii_lowercase();
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "unknown");
+    let tropo_method = observed_corrected_mode
+        .or_else(|| {
+            metrics
+                .get("tropo_method")
+                .or_else(|| metrics.get("tropoMethod"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "no".to_owned());
     let preset_id = metrics
         .get("study_area_preset_id")
         .or_else(|| metrics.get("preset_id"))
@@ -2043,10 +2072,12 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         C_BAND_MAX_GRADIENT_CM_PER_PX
     };
     if let Some(grad) = max_gradient_cm_per_px {
-        if grad > gradient_limit_cm_per_px {
+        let abs_grad = grad.abs();
+        if abs_grad > gradient_limit_cm_per_px {
             let band_label = if is_l_band { "L-band" } else { "C-band" };
             let mut ev = Map::new();
             ev.insert("max_phase_gradient_cm_per_px".to_owned(), json!(grad));
+            ev.insert("abs_phase_gradient_cm_per_px".to_owned(), json!(abs_grad));
             ev.insert(
                 "phase_gradient_limit_cm_per_px".to_owned(),
                 json!(gradient_limit_cm_per_px),
@@ -2056,7 +2087,7 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
                 code: "INSAR_GRADIENT_EXCEEDS_PHASE_LIMIT_POT_REQUIRED".to_owned(),
                 severity: "RISK".to_owned(),
                 summary: format!(
-                    "Observed deformation gradient ({grad:.2} cm/px) exceeds the {band_label} theoretical phase-unwrapping Nyquist limit ({gradient_limit_cm_per_px:.2} cm/px, lambda/4); interferometric phase will alias and Pixel Offset Tracking (POT) is required."
+                    "Observed deformation gradient ({grad:.2} cm/px, |grad| = {abs_grad:.2} cm/px) exceeds the {band_label} theoretical phase-unwrapping Nyquist limit ({gradient_limit_cm_per_px:.2} cm/px, lambda/4); interferometric phase will alias and Pixel Offset Tracking (POT) is required."
                 ),
                 evidence: ev,
             });
@@ -2064,13 +2095,13 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
                 key: "processingMode".to_owned(),
                 suggested_value: json!("pixel_offset_tracking"),
                 rationale: format!(
-                    "Switch to amplitude Pixel Offset Tracking (POT) or L-band SAR when gradient ({grad:.2} cm/px) exceeds {band_label} lambda/4 ({gradient_limit_cm_per_px:.2} cm/px)."
+                    "Switch to amplitude Pixel Offset Tracking (POT) or L-band SAR when |gradient| ({abs_grad:.2} cm/px) exceeds {band_label} lambda/4 ({gradient_limit_cm_per_px:.2} cm/px)."
                 ),
             });
         }
     }
 
-    // --- 12. 80 m GUNW Connected-Component Area Scaling Guard ---
+    // --- 12. >= 70 m GUNW Connected-Component Area Scaling Guard ---
     let posting_m = metrics
         .get("posting_m")
         .or_else(|| metrics.get("postingM"))
@@ -2084,7 +2115,7 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         .or_else(|| metrics.get("source_product"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
-    let is_gunw_80m = posting_m.is_some_and(|p| p >= 70.0)
+    let is_gunw_coarse = posting_m.is_some_and(|p| p >= 70.0)
         || (product_type_raw
             .as_deref()
             .is_some_and(|s| s.contains("gunw"))
@@ -2095,15 +2126,20 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         .or_else(|| metrics.get("conn_comp_min_area"))
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
-    if is_gunw_80m && conn_comp_min_area.is_some_and(|area| area >= 1000.0) {
+    let suggested_area: u64 = match preset_id.as_deref() {
+        Some("urban_subsidence" | "earthquake_co_postseismic") => 400,
+        Some("alpine_vegetated_landslide" | "mining_large_gradient_collapse") => 150,
+        _ => 250,
+    };
+    let area_warn_floor = (suggested_area as f64) * 2.0;
+    if is_gunw_coarse && conn_comp_min_area.is_some_and(|area| area >= area_warn_floor) {
         let area = conn_comp_min_area.unwrap_or(0.0);
-        let suggested_area: u64 = match preset_id.as_deref() {
-            Some("urban_subsidence" | "earthquake_co_postseismic") => 400,
-            Some("alpine_vegetated_landslide" | "mining_large_gradient_collapse") => 150,
-            _ => 250,
-        };
+        let posting_label = posting_m
+            .map(|p| format!("{p:.0} m"))
+            .unwrap_or_else(|| "80 m".to_owned());
         let mut ev = Map::new();
         ev.insert("unwrap_conn_comp_min_area".to_owned(), json!(area));
+        ev.insert("warn_floor_px".to_owned(), json!(area_warn_floor));
         if let Some(p) = posting_m {
             ev.insert("posting_m".to_owned(), json!(p));
         }
@@ -2114,7 +2150,7 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
             code: "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN".to_owned(),
             severity: "WARN".to_owned(),
             summary: format!(
-                "unwrap_conn_comp_min_area ({area:.0} px) is sized for 40 m products but applied to an 80 m GUNW grid (~4x pixel area), risking over-masking valid deformation patches."
+                "unwrap_conn_comp_min_area ({area:.0} px) is sized for 40 m products but applied to a {posting_label} GUNW grid (~4x pixel area), risking over-masking valid deformation patches."
             ),
             evidence: ev,
         });
@@ -2122,28 +2158,30 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
             key: "unwrapConnCompMinArea".to_owned(),
             suggested_value: json!(suggested_area),
             rationale: format!(
-                "Scale connected-component minimum area down by ~4x for 80 m GUNW posting (recommended: {suggested_area} px)."
+                "Scale connected-component minimum area down for {posting_label} GUNW posting (recommended: {suggested_area} px)."
             ),
         });
     }
 
     // --- 13. NISAR GUNW Zero-Redundancy temporalCoherence == 1.0 Trap ---
-    let is_nisar_gunw = product_type_raw
+    let is_aria_c_band = product_type_raw
         .as_deref()
-        .is_some_and(|s| s.contains("nisar") || s.contains("gunw"))
-        || sensor_band_raw
+        .is_some_and(|s| s.contains("aria") || s.contains("s1"));
+    let is_nisar_gunw = !is_aria_c_band
+        && (product_type_raw
             .as_deref()
-            .is_some_and(|s| s.contains("nisar"));
-    let closed_loops = metrics
-        .get("num_closed_loops")
-        .or_else(|| metrics.get("closed_loop_count"))
-        .or_else(|| metrics.get("triangle_closure_count"))
+            .is_some_and(|s| s.contains("nisar") || s.contains("gunw"))
+            || sensor_band_raw
+                .as_deref()
+                .is_some_and(|s| s.contains("nisar")));
+    let pair_count = metrics
+        .get("pair_count")
+        .or_else(|| metrics.get("num_ifgs"))
+        .or_else(|| metrics.get("num_pairs"))
         .and_then(Value::as_u64);
-    let zero_redundancy_flag = metrics
-        .get("network_zero_redundancy")
-        .or_else(|| metrics.get("nearest_neighbor_only"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_multi_pair_sbas = pair_count.unwrap_or(2) >= 2;
+    let closed_loops = closed_loops_early;
+    let zero_redundancy_flag = zero_redundancy_early;
     let temp_coh_all_ones = metrics
         .get("temporal_coherence_all_ones")
         .and_then(Value::as_bool)
@@ -2153,15 +2191,25 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         .or_else(|| metrics.get("median_temporal_coherence"))
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
-    let zero_redundancy_trap = (is_nisar_gunw || is_l_band)
+    let zero_redundancy_trap = is_multi_pair_sbas
+        && !is_aria_c_band
+        && (is_nisar_gunw || is_l_band)
         && (closed_loops == Some(0)
             || zero_redundancy_flag
             || temp_coh_all_ones
             || (is_nisar_gunw && temp_coh_median.is_some_and(|c| c >= 0.999)));
     if zero_redundancy_trap {
+        let stack_label = if is_nisar_gunw {
+            "NISAR GUNW"
+        } else {
+            "L-band SBAS"
+        };
         let mut ev = Map::new();
         if let Some(n) = closed_loops {
             ev.insert("num_closed_loops".to_owned(), json!(n));
+        }
+        if let Some(p) = pair_count {
+            ev.insert("pair_count".to_owned(), json!(p));
         }
         if zero_redundancy_flag {
             ev.insert("network_zero_redundancy".to_owned(), json!(true));
@@ -2175,28 +2223,42 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         findings.push(QcFinding {
             code: "INSAR_NISAR_GUNW_ZERO_REDUNDANCY_TEMP_COH_TRAP".to_owned(),
             severity: "WARN".to_owned(),
-            summary: "NISAR GUNW network has zero closed-loop redundancy (nearest-neighbor chain), causing temporalCoherence to saturate at 1.0 everywhere and lose masking power."
-                .to_owned(),
+            summary: format!(
+                "{stack_label} network has zero closed-loop redundancy (nearest-neighbor chain), causing temporalCoherence to saturate at 1.0 everywhere and lose masking power."
+            ),
             evidence: ev,
         });
         param_suggestions.push(QcParamSuggestion {
             key: "inversionMaskDataset".to_owned(),
-            suggested_value: json!("avgSpatialCoh"),
-            rationale: "Mask noisy pixels with avgSpatialCoh (>= 0.2) instead of temporalCoherence when the NISAR GUNW network has zero redundant loops."
-                .to_owned(),
+            suggested_value: json!("coherence"),
+            rationale: format!(
+                "Use valid ifgramStack.h5 dataset 'coherence' (>= 0.2) during invert_network instead of temporalCoherence on zero-redundancy {stack_label} stacks, and apply post-inversion masking with generate_mask.py avgSpatialCoh.h5 -m 0.2."
+            ),
         });
         param_suggestions.push(QcParamSuggestion {
             key: "inversionMaskThreshold".to_owned(),
             suggested_value: json!(0.2),
-            rationale: "Use avgSpatialCoh >= 0.2 as the spatial coherence mask floor for zero-redundancy NISAR GUNW stacks."
-                .to_owned(),
+            rationale: format!(
+                "Set per-IFG coherence mask floor to 0.2 for zero-redundancy {stack_label} stacks (complemented by post-inversion avgSpatialCoh >= 0.2)."
+            ),
         });
         param_suggestions.push(QcParamSuggestion {
-            key: "unwrapErrorMethod".to_owned(),
-            suggested_value: json!("bridging"),
-            rationale: "Disable phase_closure (which requires closed interferogram triangles) and use bridging or no unwrap-error correction."
+            key: "postInversionSpatialCohMask".to_owned(),
+            suggested_value: json!("avgSpatialCoh >= 0.2"),
+            rationale: "After inversion, mask noisy pixels via `generate_mask.py avgSpatialCoh.h5 -m 0.2 --ro` instead of temporalCoherence (which saturates at 1.0 with zero closed loops)."
                 .to_owned(),
         });
+        if !param_suggestions
+            .iter()
+            .any(|s| s.key == "unwrapErrorMethod" && s.suggested_value == json!("bridging"))
+        {
+            param_suggestions.push(QcParamSuggestion {
+                key: "unwrapErrorMethod".to_owned(),
+                suggested_value: json!("bridging"),
+                rationale: "Disable phase_closure (which requires closed interferogram triangles) and use bridging or no unwrap-error correction."
+                    .to_owned(),
+            });
+        }
     }
 
     // --- 14. Phase Closure Fading-Signal Bias Guard (COMET-LiCSBAS) ---
@@ -2289,6 +2351,73 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                                     vec.push(w_val);
                                 }
                             }
+                        }
+                    }
+                }
+                // Parse observed on-disk MintPy workspace artifacts (`mode_quality.json` and
+                // `smallbaselineApp.cfg`) BEFORE falling back to recipe default `effective_params`.
+                if let Some(ref ws_dir_str) = insp.manifest.linked_mintpy_workspace_dir {
+                    let ws_dir = Path::new(ws_dir_str);
+                    for mq_path in [
+                        ws_dir.join("mintpy/.eostage/mode_quality.json"),
+                        ws_dir.join(".eostage/mode_quality.json"),
+                    ] {
+                        if let Ok(raw) = fs::read_to_string(&mq_path) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(cm) = val
+                                    .get("corrected_mode")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+                                {
+                                    merged_metrics
+                                        .entry("corrected_mode".to_owned())
+                                        .or_insert_with(|| json!(cm));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    for cfg_path in [
+                        ws_dir.join("mintpy/smallbaselineApp.cfg"),
+                        ws_dir.join("smallbaselineApp.cfg"),
+                    ] {
+                        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                            for line in raw.lines() {
+                                let stripped = line.split('#').next().unwrap_or("").trim();
+                                if let Some((k, v)) = stripped.split_once('=') {
+                                    let key = k.trim();
+                                    let val = v.trim();
+                                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                                        continue;
+                                    }
+                                    match key {
+                                        "mintpy.troposphericDelay.method" => {
+                                            merged_metrics
+                                                .entry("tropo_method".to_owned())
+                                                .or_insert_with(|| json!(val));
+                                        }
+                                        "mintpy.deramp" => {
+                                            merged_metrics
+                                                .entry("deramp".to_owned())
+                                                .or_insert_with(|| json!(val));
+                                        }
+                                        "mintpy.unwrapError.connCompMinArea" => {
+                                            if let Ok(area) = val.parse::<f64>() {
+                                                if area.is_finite() {
+                                                    merged_metrics
+                                                        .entry(
+                                                            "unwrap_conn_comp_min_area".to_owned(),
+                                                        )
+                                                        .or_insert_with(|| json!(area));
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            break;
                         }
                     }
                 }
@@ -3590,6 +3719,22 @@ fn exec_run_local_sbas_and_mintpy(
     if let Some(v) = eff_geo_res {
         merged_overrides.insert("geocode_resolution_deg".to_owned(), json!(v));
     }
+    if args.run_mintpy.unwrap_or(false) {
+        if let Some(mp) = args.mintpy_params.as_ref() {
+            if let Some(ref v) = mp.tropo_method {
+                merged_overrides.insert("tropo_method".to_owned(), json!(v));
+            }
+            if let Some(ref v) = mp.unwrap_error_method {
+                merged_overrides.insert("unwrap_error_method".to_owned(), json!(v));
+            }
+            if let Some(ref v) = mp.reference_lalo {
+                merged_overrides.insert("reference_lalo".to_owned(), json!(v));
+            }
+            if let Some(v) = mp.coherence_threshold {
+                merged_overrides.insert("network_min_coherence".to_owned(), json!(v));
+            }
+        }
+    }
     let synced_sbas_inputs = LocalSbasStackInputs {
         epochs: executed_epochs,
         dem_path: eff_dem,
@@ -4655,7 +4800,7 @@ mod tests {
                 "verdict_id": "v-xb-1",
                 "status": "RISK",
                 "base_mode": "no",
-                "corrected_mode": "height_correlation",
+                "corrected_mode": "no",
                 "reasons": [],
                 "metrics": {
                     "dem_correlation": { "no": 0.706, "corrected": -0.087 },
@@ -5823,6 +5968,32 @@ mod tests {
         assert!(l_trigger.findings.iter().any(|f| f.code
             == "INSAR_GRADIENT_EXCEEDS_PHASE_LIMIT_POT_REQUIRED"
             && f.severity == "RISK"));
+
+        // Signed negative subsidence gradients: -2.8 cm/px triggers C-band, does NOT trigger L-band
+        let c_neg_trigger = diagnose_insar_qc_metrics(&json!({
+            "sensor_band": "C-band",
+            "max_phase_gradient_cm_per_px": -2.8,
+        }));
+        assert!(c_neg_trigger.findings.iter().any(|f| f.code
+            == "INSAR_GRADIENT_EXCEEDS_PHASE_LIMIT_POT_REQUIRED"
+            && f.severity == "RISK"));
+
+        let l_neg_ok = diagnose_insar_qc_metrics(&json!({
+            "sensor_band": "L-band",
+            "max_phase_gradient_cm_per_px": -2.8,
+        }));
+        assert!(!l_neg_ok
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_GRADIENT_EXCEEDS_PHASE_LIMIT_POT_REQUIRED"));
+
+        let l_neg_trigger = diagnose_insar_qc_metrics(&json!({
+            "sensor_band": "L-band",
+            "max_phase_gradient_cm_per_px": -6.5,
+        }));
+        assert!(l_neg_trigger.findings.iter().any(|f| f.code
+            == "INSAR_GRADIENT_EXCEEDS_PHASE_LIMIT_POT_REQUIRED"
+            && f.severity == "RISK"));
     }
 
     #[test]
@@ -5844,6 +6015,62 @@ mod tests {
             .iter()
             .any(|s| s.key == "unwrapConnCompMinArea" && s.suggested_value == json!(400)));
 
+        // Alpine landslide 40m default (500 px) triggers on 80m GUNW; scaled 150 px does not
+        let landslide_trigger = diagnose_insar_qc_metrics(&json!({
+            "product_type": "NISAR_GUNW",
+            "posting_m": 80.0,
+            "unwrap_conn_comp_min_area": 500.0,
+            "study_area_preset_id": "alpine_vegetated_landslide",
+        }));
+        assert!(landslide_trigger
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN"));
+        assert!(landslide_trigger
+            .param_suggestions
+            .iter()
+            .any(|s| s.key == "unwrapConnCompMinArea" && s.suggested_value == json!(150)));
+
+        let landslide_ok = diagnose_insar_qc_metrics(&json!({
+            "product_type": "NISAR_GUNW",
+            "posting_m": 80.0,
+            "unwrap_conn_comp_min_area": 150.0,
+            "study_area_preset_id": "alpine_vegetated_landslide",
+        }));
+        assert!(!landslide_ok
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN"));
+
+        // Mining collapse 40m default (400 px) triggers on 90m GUNW; scaled 150 px does not
+        let mining_trigger = diagnose_insar_qc_metrics(&json!({
+            "product_type": "ARIA_S1_GUNW",
+            "posting_m": 90.0,
+            "unwrap_conn_comp_min_area": 400.0,
+            "study_area_preset_id": "mining_large_gradient_collapse",
+        }));
+        let mf = mining_trigger
+            .findings
+            .iter()
+            .find(|f| f.code == "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN")
+            .expect("expected 90m GUNW mining area scaling warning");
+        assert!(mf.summary.contains("90 m GUNW"));
+        assert!(mining_trigger
+            .param_suggestions
+            .iter()
+            .any(|s| s.key == "unwrapConnCompMinArea" && s.suggested_value == json!(150)));
+
+        let mining_ok = diagnose_insar_qc_metrics(&json!({
+            "product_type": "NISAR_GUNW",
+            "posting_m": 80.0,
+            "unwrap_conn_comp_min_area": 150.0,
+            "study_area_preset_id": "mining_large_gradient_collapse",
+        }));
+        assert!(!mining_ok
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN"));
+
         // 40 m product with 2500 px is fine
         let ok_40m = diagnose_insar_qc_metrics(&json!({
             "posting_m": 40.0,
@@ -5854,11 +6081,12 @@ mod tests {
             .iter()
             .any(|f| f.code == "INSAR_UNWRAP_CONN_COMP_AREA_SCALING_WARN"));
 
-        // 80 m product already scaled to 400 px is fine
+        // 80 m product already scaled to 400 px for urban_subsidence is fine
         let ok_80m_scaled = diagnose_insar_qc_metrics(&json!({
             "product_type": "NISAR_GUNW",
             "posting_m": 80.0,
             "unwrap_conn_comp_min_area": 400.0,
+            "study_area_preset_id": "urban_subsidence",
         }));
         assert!(!ok_80m_scaled
             .findings
@@ -5870,8 +6098,10 @@ mod tests {
     fn diagnose_qc_nisar_gunw_zero_redundancy_temp_coh_trap() {
         let trigger = diagnose_insar_qc_metrics(&json!({
             "product_type": "NISAR_GUNW",
+            "pair_count": 8,
             "num_closed_loops": 0,
             "temporal_coherence_median": 1.0,
+            "num_components": 4,
         }));
         let f = trigger
             .findings
@@ -5879,21 +6109,55 @@ mod tests {
             .find(|f| f.code == "INSAR_NISAR_GUNW_ZERO_REDUNDANCY_TEMP_COH_TRAP")
             .expect("expected NISAR GUNW zero-redundancy temporalCoherence trap warning");
         assert_eq!(f.severity, "WARN");
-        assert!(trigger.param_suggestions.iter().any(
+        assert!(trigger
+            .param_suggestions
+            .iter()
+            .any(|s| s.key == "inversionMaskDataset" && s.suggested_value == json!("coherence")));
+        assert!(!trigger.param_suggestions.iter().any(
             |s| s.key == "inversionMaskDataset" && s.suggested_value == json!("avgSpatialCoh")
         ));
         assert!(trigger
             .param_suggestions
             .iter()
             .any(|s| s.key == "inversionMaskThreshold" && s.suggested_value == json!(0.2)));
-        assert!(trigger
+        assert!(trigger.param_suggestions.iter().any(|s| {
+            s.key == "postInversionSpatialCohMask"
+                && s.suggested_value == json!("avgSpatialCoh >= 0.2")
+        }));
+        // Rule 3 + Rule 13 must not emit contradictory unwrapErrorMethod values
+        let unwrap_methods: Vec<&Value> = trigger
             .param_suggestions
             .iter()
-            .any(|s| s.key == "unwrapErrorMethod" && s.suggested_value == json!("bridging")));
+            .filter(|s| s.key == "unwrapErrorMethod")
+            .map(|s| &s.suggested_value)
+            .collect();
+        assert_eq!(unwrap_methods, vec![&json!("bridging")]);
+
+        // Single-pair D-InSAR (pair_count == 1) must not trigger zero-redundancy SBAS trap
+        let single_pair = diagnose_insar_qc_metrics(&json!({
+            "product_type": "NISAR_GUNW",
+            "pair_count": 1,
+            "num_closed_loops": 0,
+        }));
+        assert!(!single_pair
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_NISAR_GUNW_ZERO_REDUNDANCY_TEMP_COH_TRAP"));
+
+        // C-band ARIA_S1_GUNW must not be mislabeled as NISAR GUNW trap
+        let aria_c_band = diagnose_insar_qc_metrics(&json!({
+            "product_type": "ARIA_S1_GUNW",
+            "num_closed_loops": 0,
+        }));
+        assert!(!aria_c_band
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_NISAR_GUNW_ZERO_REDUNDANCY_TEMP_COH_TRAP"));
 
         // Redundant NISAR GUNW network with closed loops and realistic temp coh -> no trap
         let ok = diagnose_insar_qc_metrics(&json!({
             "product_type": "NISAR_GUNW",
+            "pair_count": 15,
             "num_closed_loops": 12,
             "temporal_coherence_median": 0.82,
         }));
@@ -5922,5 +6186,147 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "INSAR_PHASE_CLOSURE_BIAS_WARN"));
+    }
+
+    #[test]
+    fn inspect_qc_end_to_end_reads_on_disk_mode_quality_and_smallbaseline_cfg_redlines() {
+        let base = temp_dir("e2e_preset_redlines");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
+
+        // Case A: urban_subsidence + on-disk mode_quality.json (`corrected_mode: height_correlation`)
+        let urban_dir = base.join("urban_proj");
+        fs::create_dir_all(urban_dir.join("04_Inversion_Runs/mintpy/.eostage")).unwrap();
+        let urban = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "UrbanRedline".to_owned(),
+                root_dir: urban_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(
+                    urban_dir
+                        .join("04_Inversion_Runs")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let mut urban_overrides = std::collections::BTreeMap::new();
+        urban_overrides.insert("study_area_preset_id".to_owned(), json!("urban_subsidence"));
+        update_project_recipe(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(urban.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(urban_overrides),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        write_atomic_json(
+            &urban_dir.join("04_Inversion_Runs/mintpy/.eostage/mode_quality.json"),
+            &json!({
+                "schema_version": 2,
+                "contract_version": 2,
+                "verdict_id": "v-urban-1",
+                "status": "OK",
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "reasons": [],
+                "metrics": {
+                    "dem_correlation": { "no": 0.55, "corrected": -0.02 }
+                }
+            }),
+        )
+        .unwrap();
+        let urban_qc = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": urban.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(urban_qc["ok"], true);
+        let urban_findings = urban_qc["findings"].as_array().unwrap();
+        assert!(urban_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_URBAN_TROPO_HEIGHT_CORR_FORBIDDEN"));
+
+        // Case B: earthquake_co_postseismic + on-disk smallbaselineApp.cfg (`mintpy.deramp = linear`)
+        let quake_dir = base.join("quake_proj");
+        fs::create_dir_all(quake_dir.join("04_Inversion_Runs/mintpy")).unwrap();
+        let quake = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "QuakeRedline".to_owned(),
+                root_dir: quake_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(
+                    quake_dir
+                        .join("04_Inversion_Runs")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let mut quake_overrides = std::collections::BTreeMap::new();
+        quake_overrides.insert(
+            "study_area_preset_id".to_owned(),
+            json!("earthquake_co_postseismic"),
+        );
+        update_project_recipe(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(quake.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(quake_overrides),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        fs::write(
+            quake_dir.join("04_Inversion_Runs/mintpy/smallbaselineApp.cfg"),
+            "mintpy.deramp = linear\nmintpy.unwrapError.connCompMinArea = 2500\n",
+        )
+        .unwrap();
+        let quake_qc = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": quake.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(quake_qc["ok"], true);
+        let quake_findings = quake_qc["findings"].as_array().unwrap();
+        assert!(quake_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_COSEISMIC_DERAMP_FORBIDDEN"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -744,12 +744,11 @@ pub fn get_insar_study_area_preset(id: InsarStudyAreaPresetId) -> InsarEmpirical
 }
 
 fn ensure_no_cfg_injection(field: &str, value: &str) -> Result<(), String> {
-    if value
-        .chars()
-        .any(|c| c == '\n' || c == '\r' || c == '\0' || c == '=' || c == '#')
-    {
+    if value.chars().any(|c| {
+        c.is_control() || matches!(c, '=' | '#' | ';' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+    }) {
         return Err(format!(
-            "Invalid characters in {field}: newlines, NUL, '=', and '#' are forbidden in MintPy .cfg values"
+            "Invalid characters in {field}: control characters, Unicode line separators, '=', '#', and ';' are forbidden in MintPy .cfg values"
         ));
     }
     Ok(())
@@ -768,8 +767,33 @@ fn validate_allowlist(field: &str, value: &str, allowed: &[&str]) -> Result<(), 
     }
 }
 
-fn is_valid_yyyymmdd_token(token: &str) -> bool {
-    if token.len() != 8 || !token.bytes().all(|b| b.is_ascii_digit()) {
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn is_valid_step_date_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let has_time = match bytes.len() {
+        8 => false,
+        13 => bytes[8] == b'T',
+        _ => return false,
+    };
+    if !bytes[0..8].iter().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let year: u32 = match token[0..4].parse() {
@@ -784,7 +808,27 @@ fn is_valid_yyyymmdd_token(token: &str) -> bool {
         Ok(v) => v,
         Err(_) => return false,
     };
-    (1990..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+    let max_day = days_in_month(year, month);
+    if !(1990..=2100).contains(&year) || max_day == 0 || !(1..=max_day).contains(&day) {
+        return false;
+    }
+    if has_time {
+        if !bytes[9..13].iter().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let hour: u32 = match token[9..11].parse() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let minute: u32 = match token[11..13].parse() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if hour > 23 || minute > 59 {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_yyyymmdd_list(field: &str, value: &str) -> Result<(), String> {
@@ -794,9 +838,9 @@ fn validate_yyyymmdd_list(field: &str, value: &str) -> Result<(), String> {
         return Ok(());
     }
     for token in trimmed.split(',') {
-        if !is_valid_yyyymmdd_token(token) {
+        if !is_valid_step_date_token(token) {
             return Err(format!(
-                "Invalid {field} entry '{token}': expected comma-separated YYYYMMDD dates with no spaces"
+                "Invalid {field} entry '{token}': expected comma-separated YYYYMMDD or YYYYMMDDTHHMM calendar dates with no spaces"
             ));
         }
     }
@@ -834,7 +878,7 @@ pub fn validate_preset_config_whitelist(input: &PresetConfigWhitelistInput) -> R
     const UNWRAP_RAMP_ALLOWLIST: &[&str] = &["no", "linear", "quadratic"];
     const UNWRAP_METHOD_ALLOWLIST: &[&str] =
         &["no", "bridging", "phase_closure", "bridging+phase_closure"];
-    const TROPO_ALLOWLIST: &[&str] = &["no", "pyaps", "gacos", "height_correlation"];
+    const TROPO_ALLOWLIST: &[&str] = &["no", "pyaps", "gacos", "height_correlation", "opera"];
 
     if let Some(ref deramp) = input.deramp {
         validate_allowlist("deramp", deramp, DERAMP_ALLOWLIST)?;
@@ -1002,11 +1046,48 @@ mod tests {
             deramp: Some("no".to_string()),
             unwrap_error_ramp: Some("linear".to_string()),
             unwrap_error_method: Some("bridging+phase_closure".to_string()),
-            tropo_method: Some("pyaps".to_string()),
-            step_func_date: Some("20190704,20190705".to_string()),
+            tropo_method: Some("opera".to_string()),
+            step_func_date: Some("20190704T1733,20190706T0319".to_string()),
             time_func_periodic: Some("1.0,0.5".to_string()),
         };
         assert!(validate_preset_config_whitelist(&valid_multi_dates).is_ok());
+
+        // Real calendar validation (leap year vs impossible dates)
+        let valid_leap = PresetConfigWhitelistInput {
+            step_func_date: Some("20240229".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_preset_config_whitelist(&valid_leap).is_ok());
+
+        for bad_date in [
+            "20260230",
+            "20260431",
+            "20250229",
+            "20190704T2400",
+            "20190704T1260",
+        ] {
+            let bad = PresetConfigWhitelistInput {
+                step_func_date: Some(bad_date.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_preset_config_whitelist(&bad).is_err(),
+                "expected '{bad_date}' to be rejected"
+            );
+        }
+
+        // Unicode line separator before trim and INI ';' comment injection
+        let unicode_sep = PresetConfigWhitelistInput {
+            deramp: Some("\u{2028}linear".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_preset_config_whitelist(&unicode_sep).is_err());
+
+        let semicolon_comment = PresetConfigWhitelistInput {
+            deramp: Some("no;comment".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_preset_config_whitelist(&semicolon_comment).is_err());
     }
 
     #[test]
