@@ -4,12 +4,15 @@
 //! NISAR L2 GSLC HDF5 products (zero native HDF5 linkage). Enforces fail-closed
 //! grid consistency, forms multilooked interferograms and boxcar coherence, reuses
 //! Goldstein filtering, MCF/QGFF unwrapping, WebMercator previews, and UTM GeoTIFF
-//! writers, and exports MintPy HyP3-compatible UTM pair directories.
+//! writers, and exports MintPy-ready UTM pair directories with explicit NISAR L-band
+//! `.rsc` and JSON metadata.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_complex::Complex32;
 use serde::{Deserialize, Serialize};
@@ -30,11 +33,16 @@ pub const NISAR_L_BAND_DEFAULT_WAVELENGTH_M: f64 = 0.238_403_5;
 pub const NISAR_GSLC_MIN_OVERLAP_RATIO: f64 = 0.20;
 pub const NISAR_GSLC_SPACING_TOL: f64 = 1e-6;
 pub const NISAR_GSLC_ORIGIN_REL_TOL: f64 = 1e-3;
+pub const NISAR_GSLC_WAVELENGTH_TOL: f64 = 1e-6;
 pub const NISAR_GSLC_SCHEMA_VERSION: u32 = 1;
 pub const NISAR_GSLC_QC_FILENAME: &str = "gslc_ifg_qc.json";
 pub const NISAR_GSLC_PAIR_DONE_FILENAME: &str = "pair_done.json";
 pub const NISAR_GSLC_SBAS_QC_FILENAME: &str = "nisar_sbas_qc.json";
 pub const MAX_GSLC_PIXELS: usize = 64_000_000;
+pub const MAX_GSLC_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const DEM_SOURCE_PLACEHOLDER: &str = "ellipsoid_zero_placeholder";
+
+static ATOMIC_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 fn def_lam() -> f64 {
     NISAR_L_BAND_DEFAULT_WAVELENGTH_M
@@ -157,7 +165,7 @@ pub struct GslcGridMeta {
 }
 impl GslcGridMeta {
     pub fn load_from_json(p: &Path) -> Result<Self, BurstL2Error> {
-        let raw = fs::read_to_string(p).map_err(ioe("read GSLC meta"))?;
+        let raw = read_bounded_regular_file_string(p, "GSLC meta JSON", MAX_GSLC_JSON_BYTES)?;
         serde_json::from_str(&raw).map_err(|e| inv(format!("parse GSLC meta: {e}")))
     }
     pub fn compact_timestamp(&self) -> Result<String, BurstL2Error> {
@@ -178,17 +186,21 @@ impl GslcExtractedLayer {
     pub fn load_from_files(meta_json: &Path, complex_bin: &Path) -> Res<Self> {
         let meta = GslcGridMeta::load_from_json(meta_json)?;
         let n = checked_pixels(meta.width, meta.height, "GSLC")?;
+        if n == 0 {
+            return Err(inv("GSLC dimensions must be non-zero"));
+        }
         let exp = n
             .checked_mul(8)
             .ok_or_else(|| BurstL2Error::ArithmeticOverflow("bytes".into()))?;
+        validate_complex_bin_file(complex_bin, exp as u64, "GSLC complex bin")?;
         let raw = fs::read(complex_bin).map_err(ioe("read GSLC bin"))?;
-        if n == 0 || raw.len() != exp {
+        if raw.len() != exp {
             return Err(inv("invalid GSLC bin size"));
         }
         let mut complex_data = Vec::with_capacity(n);
-        for c in raw.chunks_exact(8) {
-            let re = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            let im = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        for &[b0, b1, b2, b3, b4, b5, b6, b7] in raw.as_chunks::<8>().0 {
+            let re = f32::from_le_bytes([b0, b1, b2, b3]);
+            let im = f32::from_le_bytes([b4, b5, b6, b7]);
             complex_data.push(Complex32::new(re, im));
         }
         Ok(Self { meta, complex_data })
@@ -233,6 +245,10 @@ pub struct NisarGslcIfgRequest {
     pub export_mintpy_compat: bool,
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional externally locked overlap window (used by SBAS to enforce a single
+    /// congruent grid across all N epochs in `mintpy_ready/`).
+    #[serde(default)]
+    pub target_window: Option<GslcOverlapWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,6 +344,7 @@ pub struct NisarGslcSbasPlan {
     pub epoch_count: usize,
     pub pair_count: usize,
     pub epsg: u32,
+    pub global_overlap: GslcOverlapWindow,
     pub pairs: Vec<NisarGslcSbasPairPlan>,
 }
 
@@ -366,6 +383,7 @@ fn norm_tag(s: &str, kind: u8) -> Option<&'static str> {
         _ => None,
     }
 }
+
 fn checked_pixels(w: usize, h: usize, ctx: &str) -> Result<usize, BurstL2Error> {
     let n = w
         .checked_mul(h)
@@ -375,6 +393,199 @@ fn checked_pixels(w: usize, h: usize, ctx: &str) -> Result<usize, BurstL2Error> 
     }
     Ok(n)
 }
+
+fn validate_coherence_window(cw: [usize; 2]) -> Res {
+    if cw[0] == 0 || cw[1] == 0 || cw[0].is_multiple_of(2) || cw[1].is_multiple_of(2) {
+        return Err(inv(format!(
+            "coherence_window dimensions must be positive odd integers, got {cw:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_regular_file_string(path: &Path, label: &str, max_bytes: u64) -> Res<String> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| BurstL2Error::io(format!("stat {label} '{}'", path.display()), e))?;
+    if md.file_type().is_symlink() || !md.file_type().is_file() {
+        return Err(inv(format!(
+            "{label} '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if md.len() == 0 || md.len() > max_bytes {
+        return Err(inv(format!(
+            "{label} '{}' size {} bytes is empty or exceeds {max_bytes}-byte limit",
+            path.display(),
+            md.len()
+        )));
+    }
+    fs::read_to_string(path)
+        .map_err(|e| BurstL2Error::io(format!("read {label} '{}'", path.display()), e))
+}
+
+fn validate_complex_bin_file(path: &Path, expected_bytes: u64, label: &str) -> Res<u64> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| BurstL2Error::io(format!("stat {label} '{}'", path.display()), e))?;
+    if md.file_type().is_symlink() || !md.file_type().is_file() {
+        return Err(inv(format!(
+            "{label} '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if expected_bytes == 0 || md.len() != expected_bytes {
+        return Err(inv(format!(
+            "{label} '{}' size {} bytes does not match expected {expected_bytes} bytes",
+            path.display(),
+            md.len()
+        )));
+    }
+    Ok(md.len())
+}
+
+fn normalize_target_path(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if parent != cur => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn is_os_root_symlink(p: &Path) -> bool {
+    p.parent() == Some(Path::new("/"))
+        && matches!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("var" | "tmp" | "etc")
+        )
+}
+
+fn check_no_symlink_ancestors(path: &Path, label: &str) -> Res {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if !is_os_root_symlink(p) {
+            match fs::symlink_metadata(p) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        return Err(inv(format!(
+                            "{label} '{}' traverses symlink '{}'",
+                            path.display(),
+                            p.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(BurstL2Error::io(
+                        format!("stat {label} ancestor '{}'", p.display()),
+                        e,
+                    ))
+                }
+            }
+        }
+        cur = p.parent().filter(|parent| *parent != p);
+    }
+    Ok(())
+}
+
+fn check_safe_output_dir(
+    out: &Path,
+    inputs: &[&Path],
+    overwrite: bool,
+    allow_existing_dir: bool,
+) -> Res {
+    if out.as_os_str().is_empty() {
+        return Err(inv("empty output_dir"));
+    }
+    check_no_symlink_ancestors(out, "output_dir")?;
+    match fs::symlink_metadata(out) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(inv(format!(
+                    "output_dir '{}' must be a real non-symlink directory",
+                    out.display()
+                )));
+            }
+            if !allow_existing_dir && !overwrite {
+                return Err(BurstL2Error::OutputAlreadyExists {
+                    path: out.display().to_string(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(BurstL2Error::io(
+                format!("stat output_dir '{}'", out.display()),
+                e,
+            ))
+        }
+    }
+    let out_norm = normalize_target_path(out);
+    for ip in inputs {
+        let ip_norm = normalize_target_path(ip);
+        if out_norm == ip_norm || ip_norm.starts_with(&out_norm) || out_norm.starts_with(&ip_norm) {
+            return Err(inv(format!(
+                "output_dir '{}' overlaps with input path '{}'",
+                out_norm.display(),
+                ip_norm.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|md| !md.file_type().is_symlink() && md.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Res {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        ^ (ATOMIC_FILE_NONCE.fetch_add(1, Ordering::Relaxed) as u128);
+    let tmp = parent.join(format!(".tmp_{fname}_{}_{nonce:x}", std::process::id()));
+    if let Err(e) = write_synced_file(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(BurstL2Error::io(
+            format!("atomic rename to '{}'", path.display()),
+            e,
+        ));
+    }
+    Ok(())
+}
+
 fn wr_f32(p: &Path, wh: [usize; 2], d: &[f32], o: GslcOverlapWindow, s: [f64; 2]) -> Res {
     write_projected_float32_geotiff(
         p, wh[0], wh[1], d, o.epsg, o.origin_x, o.origin_y, s[0], s[1],
@@ -386,34 +597,71 @@ fn wr_u8(p: &Path, wh: [usize; 2], d: &[u8], o: GslcOverlapWindow, s: [f64; 2]) 
     )
 }
 
-/// Computes the exact integer-pixel aligned overlap window between two UTM GSLC grids.
+/// Computes the exact integer-pixel aligned overlap window between two North-up UTM GSLC grids.
 pub fn compute_overlap_window(
     m: &GslcGridMeta,
     s: &GslcGridMeta,
 ) -> Result<GslcOverlapWindow, GslcValidationError> {
-    let low = |msg| {
-        Err(GslcValidationError::new(
-            NisarGslcErrorCode::LowOverlap,
-            msg,
-        ))
-    };
-    if m.width == 0 || m.height == 0 || s.width == 0 || s.height == 0 {
-        return low("zero dim");
+    use NisarGslcErrorCode as E;
+    let fail = |c, msg| Err(GslcValidationError::new(c, msg));
+    if !is_valid_utm_epsg(m.epsg) || m.epsg != s.epsg {
+        return fail(E::CrsMismatch, "UTM EPSG mismatch");
     }
-    let (dx, dy) = (m.dx, m.dy.abs());
-    let sx = ((s.origin_x - m.origin_x) / dx).round() as i64;
-    let sy = ((m.origin_y - s.origin_y) / dy).round() as i64;
+    let d_fin = [m.dx, m.dy, s.dx, s.dy].iter().all(|v| v.is_finite());
+    if !d_fin
+        || m.dx <= 0.0
+        || s.dx <= 0.0
+        || m.dy >= 0.0
+        || s.dy >= 0.0
+        || (m.dx - s.dx).abs() >= NISAR_GSLC_SPACING_TOL
+        || (m.dy - s.dy).abs() >= NISAR_GSLC_SPACING_TOL
+    {
+        return fail(
+            E::SpacingMismatch,
+            "grid spacing must be finite, North-up (dx > 0, dy < 0), and matching",
+        );
+    }
+    let o_fin = [m.origin_x, m.origin_y, s.origin_x, s.origin_y]
+        .iter()
+        .all(|v| v.is_finite());
+    if !o_fin {
+        return fail(E::OriginMisaligned, "non-finite origin");
+    }
+    if m.width == 0 || m.height == 0 || s.width == 0 || s.height == 0 {
+        return fail(E::LowOverlap, "zero grid dimension");
+    }
+    if checked_pixels(m.width, m.height, "master").is_err()
+        || checked_pixels(s.width, s.height, "secondary").is_err()
+    {
+        return fail(E::LowOverlap, "grid dimensions exceed pixel limit");
+    }
+    let (dx, dy) = (m.dx, -m.dy);
+    let rx = (s.origin_x - m.origin_x) / dx;
+    let ry = (m.origin_y - s.origin_y) / dy;
+    let max_w = m.width.max(s.width) as f64 + 1.0;
+    let max_h = m.height.max(s.height) as f64 + 1.0;
+    if !rx.is_finite() || !ry.is_finite() || rx.abs() > max_w || ry.abs() > max_h {
+        return fail(E::LowOverlap, "grids do not overlap");
+    }
+    if (rx - rx.round()).abs() >= NISAR_GSLC_ORIGIN_REL_TOL
+        || (ry - ry.round()).abs() >= NISAR_GSLC_ORIGIN_REL_TOL
+    {
+        return fail(E::OriginMisaligned, "sub-pixel origin misalignment");
+    }
+    let sx = rx.round() as i64;
+    let sy = ry.round() as i64;
     let (mc0, mr0) = (0_i64.max(sx), 0_i64.max(sy));
     let mc1 = (m.width as i64).min(sx.saturating_add(s.width as i64));
     let mr1 = (m.height as i64).min(sy.saturating_add(s.height as i64));
     if mc1 <= mc0 || mr1 <= mr0 {
-        return low("grids do not overlap");
+        return fail(E::LowOverlap, "grids do not overlap");
     }
     let (w, h) = ((mc1 - mc0) as usize, (mr1 - mr0) as usize);
-    let a = (w * h) as f64;
-    let ratio = (a / (m.width * m.height) as f64).min(a / (s.width * s.height) as f64);
+    let a = (w as f64) * (h as f64);
+    let ratio = (a / ((m.width as f64) * (m.height as f64)))
+        .min(a / ((s.width as f64) * (s.height as f64)));
     if ratio < NISAR_GSLC_MIN_OVERLAP_RATIO {
-        return low("overlap below 20% minimum");
+        return fail(E::LowOverlap, "overlap below 20% minimum");
     }
     Ok(GslcOverlapWindow {
         epsg: m.epsg,
@@ -445,8 +693,7 @@ pub fn validate_gslc_grid_pair(
     if pm.is_none() || pm != norm_tag(&s.polarization, 2) {
         return fail(E::PolUnsupported, "only matching co-pol HH/VV supported");
     }
-    let tf = m.track.zip(s.track).is_none_or(|(a, b)| a == b)
-        && m.frame.zip(s.frame).is_none_or(|(a, b)| a == b);
+    let tf = m.track == s.track && m.frame == s.frame;
     let (pa, fa) = (norm_tag(&m.pass_direction, 0), norm_tag(&m.frequency, 1));
     let pf = pa.is_some()
         && pa == norm_tag(&s.pass_direction, 0)
@@ -455,55 +702,148 @@ pub fn validate_gslc_grid_pair(
     if !pf || !tf {
         return fail(E::PassOrFreqMismatch, "pass/frequency/track/frame mismatch");
     }
-    let d_fin = [m.dx, m.dy, s.dx, s.dy].iter().all(|v| v.is_finite());
-    let d_ok = d_fin
-        && m.dx > 0.0
-        && m.dy.abs() > 0.0
-        && (m.dx - s.dx).abs() < NISAR_GSLC_SPACING_TOL
-        && (m.dy - s.dy).abs() < NISAR_GSLC_SPACING_TOL;
-    if !d_ok {
-        return fail(E::SpacingMismatch, "grid spacing mismatch");
-    }
-    let o_fin = [m.origin_x, m.origin_y, s.origin_x, s.origin_y]
-        .iter()
-        .all(|v| v.is_finite());
-    if !o_fin {
-        return fail(E::OriginMisaligned, "non-finite origin");
-    }
-    let (rx, ry) = (
-        (s.origin_x - m.origin_x) / m.dx,
-        (s.origin_y - m.origin_y) / m.dy.abs(),
-    );
-    let tol = NISAR_GSLC_ORIGIN_REL_TOL;
-    if (rx - rx.round()).abs() >= tol || (ry - ry.round()).abs() >= tol {
-        return fail(E::OriginMisaligned, "sub-pixel origin misalignment");
+    if m.wavelength_m != 0.0
+        && s.wavelength_m != 0.0
+        && (!m.wavelength_m.is_finite()
+            || !s.wavelength_m.is_finite()
+            || (m.wavelength_m - s.wavelength_m).abs() >= NISAR_GSLC_WAVELENGTH_TOL)
+    {
+        return fail(
+            E::PassOrFreqMismatch,
+            "master and secondary radar wavelengths do not match",
+        );
     }
     compute_overlap_window(m, s)
 }
 
+fn lock_overlap_to_target(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    pair_ov: GslcOverlapWindow,
+    tw: GslcOverlapWindow,
+) -> Res<GslcOverlapWindow> {
+    if tw.epsg != pair_ov.epsg
+        || tw.width == 0
+        || tw.height == 0
+        || !tw.origin_x.is_finite()
+        || !tw.origin_y.is_finite()
+        || !tw.dx.is_finite()
+        || !tw.dy_abs.is_finite()
+        || (tw.dx - pair_ov.dx).abs() >= NISAR_GSLC_SPACING_TOL
+        || (tw.dy_abs - pair_ov.dy_abs).abs() >= NISAR_GSLC_SPACING_TOL
+    {
+        return Err(inv("target_window grid metadata does not match pair grid"));
+    }
+    checked_pixels(tw.width, tw.height, "target_window")?;
+    let resolve_offset = |g: &GslcGridMeta, label: &str| -> Res<(usize, usize)> {
+        let rx = (tw.origin_x - g.origin_x) / pair_ov.dx;
+        let ry = (g.origin_y - tw.origin_y) / pair_ov.dy_abs;
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || (rx - rx.round()).abs() >= NISAR_GSLC_ORIGIN_REL_TOL
+            || (ry - ry.round()).abs() >= NISAR_GSLC_ORIGIN_REL_TOL
+        {
+            return Err(inv(format!(
+                "target_window origin is not integer-aligned with {label} grid"
+            )));
+        }
+        let ci = rx.round() as i64;
+        let ri = ry.round() as i64;
+        if ci < 0
+            || ri < 0
+            || (ci as usize).saturating_add(tw.width) > g.width
+            || (ri as usize).saturating_add(tw.height) > g.height
+        {
+            return Err(inv(format!(
+                "target_window extends outside {label} grid bounds"
+            )));
+        }
+        Ok((ci as usize, ri as usize))
+    };
+    let (mc, mr) = resolve_offset(m, "master")?;
+    let (sc, sr) = resolve_offset(s, "secondary")?;
+    let a = (tw.width as f64) * (tw.height as f64);
+    let ratio = (a / ((m.width as f64) * (m.height as f64)))
+        .min(a / ((s.width as f64) * (s.height as f64)));
+    if ratio < NISAR_GSLC_MIN_OVERLAP_RATIO {
+        return Err(GslcValidationError::new(
+            NisarGslcErrorCode::LowOverlap,
+            "target_window overlap below 20% minimum",
+        )
+        .into());
+    }
+    Ok(GslcOverlapWindow {
+        epsg: tw.epsg,
+        origin_x: tw.origin_x,
+        origin_y: tw.origin_y,
+        dx: pair_ov.dx,
+        dy_abs: pair_ov.dy_abs,
+        width: tw.width,
+        height: tw.height,
+        master_col_offset: mc,
+        master_row_offset: mr,
+        secondary_col_offset: sc,
+        secondary_row_offset: sr,
+        overlap_ratio: ratio,
+    })
+}
+
+fn resolve_wavelength(m: &GslcGridMeta, s: &GslcGridMeta) -> Res<f64> {
+    let lam = if m.wavelength_m != 0.0 {
+        m.wavelength_m
+    } else if s.wavelength_m != 0.0 {
+        s.wavelength_m
+    } else {
+        NISAR_L_BAND_DEFAULT_WAVELENGTH_M
+    };
+    if !lam.is_finite() || lam <= 0.0 || lam > 2.0 {
+        return Err(inv(format!("invalid radar wavelength {lam}")));
+    }
+    Ok(lam)
+}
+
 /// Strictly read-only preflight validation for a NISAR L2 GSLC pair. Writes zero bytes.
 pub fn preflight_nisar_gslc_pair(req: &NisarGslcIfgRequest) -> Res<NisarGslcPreflightReport> {
-    if req.multilook_x == 0 || req.multilook_y == 0 || req.coherence_window.contains(&0) {
-        return Err(inv("multilook/coherence_window >= 1"));
+    if req.multilook_x == 0 || req.multilook_y == 0 {
+        return Err(inv("multilook_x and multilook_y must be >= 1"));
     }
+    validate_coherence_window(req.coherence_window)?;
     req.goldstein.validate()?;
     req.unwrap.validate()?;
     let m = GslcGridMeta::load_from_json(&req.master_meta_json)?;
     let s = GslcGridMeta::load_from_json(&req.secondary_meta_json)?;
-    checked_pixels(m.width, m.height, "master")?;
-    checked_pixels(s.width, s.height, "secondary")?;
-    let ov = validate_gslc_grid_pair(&m, &s)?;
-    let (ow, oh) = (ov.width / req.multilook_x, ov.height / req.multilook_y);
-    let lam = if m.wavelength_m == 0.0 {
-        NISAR_L_BAND_DEFAULT_WAVELENGTH_M
-    } else {
-        m.wavelength_m
+    let mn = checked_pixels(m.width, m.height, "master")?;
+    let sn = checked_pixels(s.width, s.height, "secondary")?;
+    let m_exp = mn
+        .checked_mul(8)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("master bytes".into()))?;
+    let s_exp = sn
+        .checked_mul(8)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("secondary bytes".into()))?;
+    validate_complex_bin_file(&req.master_complex_bin, m_exp as u64, "master_complex_bin")?;
+    validate_complex_bin_file(
+        &req.secondary_complex_bin,
+        s_exp as u64,
+        "secondary_complex_bin",
+    )?;
+    let pair_ov = validate_gslc_grid_pair(&m, &s)?;
+    let ov = match req.target_window {
+        Some(tw) => lock_overlap_to_target(&m, &s, pair_ov, tw)?,
+        None => pair_ov,
     };
-    if ow == 0 || oh == 0 || !lam.is_finite() || lam <= 0.0 || lam > 2.0 {
-        return Err(inv("invalid overlap/wavelength"));
+    let (ow, oh) = (ov.width / req.multilook_x, ov.height / req.multilook_y);
+    let lam = resolve_wavelength(&m, &s)?;
+    if ow == 0 || oh == 0 {
+        return Err(inv("multilooked overlap dimensions must be >= 1"));
     }
     let t1 = parse_iso8601_utc(&m.acq_time_utc)?.2;
-    let dt = (parse_iso8601_utc(&s.acq_time_utc)?.2 - t1) as f64 / 86_400.0;
+    let t2 = parse_iso8601_utc(&s.acq_time_utc)?.2;
+    let dt = (t2 - t1) as f64 / 86_400.0;
+    if dt == 0.0 {
+        return Err(inv(
+            "zero temporal baseline: master and secondary have identical acquisition timestamp",
+        ));
+    }
     let x1 = ov.origin_x + ow as f64 * ov.dx * req.multilook_x as f64;
     let y1 = ov.origin_y - oh as f64 * ov.dy_abs * req.multilook_y as f64;
     let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -539,17 +879,13 @@ pub fn run_nisar_gslc_pair(
 ) -> Res<NisarGslcPairResult> {
     let t0 = Instant::now();
     emit(progress, "validate_grid", 0.05);
-    if req.output_dir.as_os_str().is_empty() {
-        return Err(inv("empty output_dir"));
-    }
-    if let Ok(md) = fs::symlink_metadata(&req.output_dir) {
-        if md.file_type().is_symlink() || !md.file_type().is_dir() {
-            return Err(inv("invalid output_dir"));
-        } else if !req.overwrite {
-            let path = req.output_dir.display().to_string();
-            return Err(BurstL2Error::OutputAlreadyExists { path });
-        }
-    }
+    let inputs = [
+        req.master_meta_json.as_path(),
+        req.master_complex_bin.as_path(),
+        req.secondary_meta_json.as_path(),
+        req.secondary_complex_bin.as_path(),
+    ];
+    check_safe_output_dir(&req.output_dir, &inputs, req.overwrite, false)?;
     let pre = preflight_nisar_gslc_pair(req)?;
     let (o, load) = (pre.overlap, GslcExtractedLayer::load_from_files);
     let master = load(&req.master_meta_json, &req.master_complex_bin)?;
@@ -609,33 +945,27 @@ pub fn run_nisar_gslc_pair(
     if let Some(ref fp) = filt {
         f32s.push(("filtered_phase_utm.tif", fp));
     }
-    let mut names = Vec::with_capacity(16);
+    let mut names = Vec::with_capacity(20);
     for (n, d) in f32s {
         wr_f32(&sdir.join(n), [w, h], d, o, sc)?;
         names.push(n.into());
     }
     let cc_u8: Vec<u8> = unw.conn_comp.iter().map(|&v| v.min(255) as u8).collect();
     wr_u8(&sdir.join("conncomp_utm.tif"), [w, h], &cc_u8, o, sc)?;
-    let [west, south, east, north] = pre.wgs84_bbox;
-    let gp = GeocodedProduct {
-        width: w,
-        height: h,
-        west_deg: west,
-        south_deg: south,
-        east_deg: east,
-        north_deg: north,
-        resolution_deg: ((east - west) / w as f64).max(1e-6),
-        los_displacement_mm: unw.los_displacement_mm,
-        unwrapped_phase: unw.unwrapped_phase.clone(),
-        wrapped_phase: phase.to_vec(),
-        coherence: ifg.coh.clone(),
-        conn_comp: None,
-        dem_hae_m: None,
-        lv_theta_rad: None,
-        lv_phi_rad: None,
-        valid_pixel_ratio: ifg.valid_ratio,
-        dem_fallback_ratio: 0.0,
-    };
+    let gp = resample_utm_to_geocoded(
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc,
+        w,
+        h,
+        pre.wgs84_bbox,
+        &unw.los_displacement_mm,
+        &unw.unwrapped_phase,
+        phase,
+        &ifg.coh,
+        ifg.valid_ratio,
+    )?;
     write_mercator_overlay_pngs(sdir, &gp, unw.los_p98_abs_mm.max(1.0))?;
     let base = [
         "conncomp_utm.tif",
@@ -711,8 +1041,23 @@ pub fn run_nisar_gslc_pair(
     })
 }
 
-/// Writes a MintPy `prep_hyp3`-compatible UTM pair directory (`*_clip.tif` + `<stem>.txt`)
-/// with real NISAR L-band wavelength (`~0.2384035 m`) and projected UTM GeoKeys.
+fn utm_zone_label(epsg: u32) -> Res<String> {
+    match epsg {
+        32_601..=32_660 => Ok(format!("{}N", epsg - 32_600)),
+        32_701..=32_760 => Ok(format!("{}S", epsg - 32_700)),
+        _ => Err(inv(format!("unsupported UTM EPSG {epsg}"))),
+    }
+}
+
+/// Writes a MintPy-ready UTM pair directory (`*_clip.tif`, `{stem}_dem_clip.tif`,
+/// `{stem}.txt`, `{stem}_unw_phase_clip.tif.rsc`, and `{stem}_nisar_mintpy_meta.json`).
+///
+/// NOTE: Unpatched upstream MintPy `prep_hyp3.py` hardcodes Sentinel-1 C-band wavelength
+/// (`0.05546576 m`) and ignores `Radar wavelength` in `.txt`. Downstream NISAR L-band
+/// MintPy loaders MUST consume the emitted `.rsc` sidecar or `_nisar_mintpy_meta.json`
+/// (which carry the authoritative `WAVELENGTH = 0.2384035` m and `PLATFORM = NISAR`)
+/// rather than unpatched `prep_hyp3.py`. When no external DEM is supplied, `{stem}_dem_clip.tif`
+/// is emitted as a constant `0.0` m ellipsoid reference surface (`dem_source = "ellipsoid_zero_placeholder"`).
 #[allow(clippy::too_many_arguments)]
 pub fn write_nisar_mintpy_compat_pair(
     dir: &Path,
@@ -736,9 +1081,9 @@ pub fn write_nisar_mintpy_compat_pair(
     let sc = [o.dx * ml_x as f64, o.dy_abs * ml_y as f64];
     let desc = norm_tag(&m.pass_direction, 0) == Some("DESCENDING");
     let (th, ph) = match m.look_vector_enu {
-        Some([e, n, u]) if (e * e + n * n + u * u).sqrt() > 1e-6 => {
-            let l = (e * e + n * n + u * u).sqrt();
-            ((u / l).clamp(-1.0, 1.0).asin() as f32, n.atan2(e) as f32)
+        Some([e, n_v, u]) if (e * e + n_v * n_v + u * u).sqrt() > 1e-6 => {
+            let l = (e * e + n_v * n_v + u * u).sqrt();
+            ((u / l).clamp(-1.0, 1.0).asin() as f32, n_v.atan2(e) as f32)
         }
         _ => {
             let inc = m.incidence_deg.unwrap_or(38.0).clamp(15.0, 65.0);
@@ -752,12 +1097,14 @@ pub fn write_nisar_mintpy_compat_pair(
             .collect()
     };
     let (lt, lp) = (fill(th), fill(ph));
-    let mut out = Vec::with_capacity(6);
+    let dem_zero = vec![0.0f32; n];
+    let mut out = Vec::with_capacity(9);
     for (suf, d) in [
         ("unw_phase", unw),
         ("corr", coh),
         ("lv_theta", &lt[..]),
         ("lv_phi", &lp[..]),
+        ("dem", &dem_zero[..]),
     ] {
         let nm = format!("{stem}_{suf}_clip.tif");
         wr_f32(&dir.join(&nm), [w, h], d, o, sc)?;
@@ -766,7 +1113,11 @@ pub fn write_nisar_mintpy_compat_pair(
     let cc_n = format!("{stem}_conncomp_clip.tif");
     wr_u8(&dir.join(&cc_n), [w, h], cc, o, sc)?;
     out.push(cc_n);
-    let utc_s = parse_iso8601_utc(&m.acq_time_utc)?.3;
+
+    let (m_date, _, _, utc_s) = parse_iso8601_utc(&m.acq_time_utc)?;
+    let s_date = s.compact_date()?;
+    let date12 = format!("{m_date}-{s_date}");
+    let utm_zone = utm_zone_label(o.epsg)?;
     let hdg = m.heading_deg.unwrap_or(if desc { -168.0 } else { -12.0 });
     let gn = |g: &GslcGridMeta| {
         let ts = g.compact_timestamp().unwrap_or_default();
@@ -785,12 +1136,60 @@ pub fn write_nisar_mintpy_compat_pair(
 Secondary Orbit Number: {ts}\nBaseline: 0.000\nUTC time: {utc_s:.6}\nHeading: {hdg:.6}\n\
 Spacecraft height: 747000.000\nEarth radius at nadir: 6371000.000\n\
 Slant range near: 850000.000\nRadar wavelength: {lam:.7}\nEPSG: {epsg}\n\
-Range looks: {ml_x}\nAzimuth looks: {ml_y}\nUnwrapping type: {unw_label}\n",
+Range looks: {ml_x}\nAzimuth looks: {ml_y}\nUnwrapping type: {unw_label}\n\
+DEM source: {DEM_SOURCE_PLACEHOLDER}\n",
         gn(m),
         gn(s),
     );
     write_synced_file(&dir.join(&txt_n), txt.as_bytes())?;
     out.push(txt_n);
+
+    let rsc_n = format!("{stem}_unw_phase_clip.tif.rsc");
+    let rsc = format!(
+        "WIDTH                 {w}\n\
+LENGTH                {h}\n\
+X_FIRST               {:.6}\n\
+Y_FIRST               {:.6}\n\
+X_STEP                {:.6}\n\
+Y_STEP                -{:.6}\n\
+X_UNIT                meters\n\
+Y_UNIT                meters\n\
+EPSG                  {epsg}\n\
+UTM_ZONE              {utm_zone}\n\
+PLATFORM              NISAR\n\
+SENSOR                NISAR\n\
+WAVELENGTH            {lam:.7}\n\
+DATE12                {date12}\n\
+ALOOKS                {ml_y}\n\
+RLOOKS                {ml_x}\n\
+DEM_SOURCE            {DEM_SOURCE_PLACEHOLDER}\n",
+        o.origin_x, o.origin_y, sc[0], sc[1],
+    );
+    write_synced_file(&dir.join(&rsc_n), rsc.as_bytes())?;
+    out.push(rsc_n);
+
+    let meta_n = format!("{stem}_nisar_mintpy_meta.json");
+    let meta_json = serde_json::json!({
+        "schema_version": NISAR_GSLC_SCHEMA_VERSION,
+        "platform": "NISAR",
+        "sensor": "NISAR",
+        "wavelength_m": lam,
+        "epsg": epsg,
+        "utm_zone": utm_zone,
+        "x_first": o.origin_x,
+        "y_first": o.origin_y,
+        "x_step": sc[0],
+        "y_step": -sc[1],
+        "width": w,
+        "length": h,
+        "date12": date12,
+        "range_looks": ml_x,
+        "azimuth_looks": ml_y,
+        "dem_source": DEM_SOURCE_PLACEHOLDER,
+    });
+    let meta_bytes = serde_json::to_vec_pretty(&meta_json).map_err(|e| inv(e.to_string()))?;
+    write_synced_file(&dir.join(&meta_n), &meta_bytes)?;
+    out.push(meta_n);
     Ok(out)
 }
 
@@ -813,10 +1212,22 @@ pub fn run_nisar_gslc_sbas(
     progress: Option<&dyn Fn(StageProgress)>,
 ) -> Res<NisarGslcSbasReport> {
     let t0 = Instant::now();
+    let input_paths: Vec<&Path> = req
+        .epochs
+        .iter()
+        .flat_map(|ep| [ep.meta_json.as_path(), ep.complex_bin.as_path()])
+        .collect();
+    check_safe_output_dir(&req.output_dir, &input_paths, req.overwrite, true)?;
     let (epochs, plan) = build_sbas_plan(req)?;
     fs::create_dir_all(&req.output_dir).map_err(ioe("create SBAS dir"))?;
     let mp_root = req.output_dir.join("mintpy_ready");
     if req.export_mintpy_compat {
+        check_no_symlink_ancestors(&mp_root, "mintpy_ready")?;
+        if let Ok(md) = fs::symlink_metadata(&mp_root) {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(inv("mintpy_ready must be a real non-symlink directory"));
+            }
+        }
         fs::create_dir_all(&mp_root).map_err(ioe("create mintpy_ready"))?;
     }
     let (mx, my, cw, mp_on) = (
@@ -825,34 +1236,86 @@ pub fn run_nisar_gslc_sbas(
         req.coherence_window,
         req.export_mintpy_compat,
     );
-    let cfg = format!(
-        "{mx}x{my}|{cw:?}|{:?}|{:?}|{mp_on}",
-        req.goldstein, req.unwrap
+    let g = plan.global_overlap;
+    let base_cfg = format!(
+        "{mx}x{my}|{cw:?}|{:?}|{:?}|{mp_on}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}",
+        req.goldstein,
+        req.unwrap,
+        g.epsg,
+        g.origin_x.to_bits(),
+        g.origin_y.to_bits(),
+        g.dx.to_bits(),
+        g.dy_abs.to_bits(),
+        g.width,
+        g.height
     );
-    let h8 = Sha256::digest(cfg.as_bytes());
-    let fp: String = h8[..8].iter().map(|b| format!("{b:02x}")).collect();
     let (mut sums, mut done_n, mut res_n, mut warns) = (Vec::new(), 0usize, 0usize, Vec::new());
     let np = plan.pairs.len().max(1);
     for (i, p) in plan.pairs.iter().enumerate() {
         let pdir = req.output_dir.join(&p.pair_stem);
+        check_no_symlink_ancestors(&pdir, "pair_dir")?;
         let done_p = pdir.join(NISAR_GSLC_PAIR_DONE_FILENAME);
+        let m_ep = &epochs[p.master_index];
+        let s_ep = &epochs[p.secondary_index];
+        let lam = resolve_wavelength(&m_ep.1, &s_ep.1)?;
+        let pair_cfg = format!(
+            "{base_cfg}|{:016x}|{}|{}|{}|{}",
+            lam.to_bits(),
+            m_ep.4,
+            s_ep.4,
+            m_ep.5,
+            s_ep.5
+        );
+        let h16 = Sha256::digest(pair_cfg.as_bytes());
+        let fp: String = h16[..16].iter().map(|b| format!("{b:02x}")).collect();
         let marker = format!("{}|{fp}", p.pair_stem);
-        let ok_m =
-            req.resume_skip_valid && fs::read_to_string(&done_p).ok().as_deref() == Some(&marker);
-        let cached = ok_m
-            .then(|| fs::read_to_string(pdir.join(NISAR_GSLC_QC_FILENAME)).ok())
-            .flatten()
-            .and_then(|v| serde_json::from_str::<NisarGslcQcReport>(&v).ok());
+        let can_resume = req.resume_skip_valid && !req.overwrite;
+        let cached = if can_resume
+            && is_regular_non_symlink_file(&done_p)
+            && fs::read_to_string(&done_p).ok().as_deref() == Some(&marker)
+        {
+            let qc_path = pdir.join(NISAR_GSLC_QC_FILENAME);
+            let qc_opt = is_regular_non_symlink_file(&qc_path)
+                .then(|| fs::read_to_string(&qc_path).ok())
+                .flatten()
+                .and_then(|v| serde_json::from_str::<NisarGslcQcReport>(&v).ok());
+            qc_opt.filter(|qc| {
+                let arts_ok = !qc.artifacts.is_empty()
+                    && qc
+                        .artifacts
+                        .iter()
+                        .all(|a| is_regular_non_symlink_file(&pdir.join(&a.rel_path)));
+                let mp_ok = if mp_on {
+                    let mp_dst = mp_root.join(&p.pair_stem);
+                    let dir_ok = fs::symlink_metadata(&mp_dst)
+                        .map(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
+                        .unwrap_or(false);
+                    dir_ok
+                        && [
+                            format!("{}_unw_phase_clip.tif", p.pair_stem),
+                            format!("{}_unw_phase_clip.tif.rsc", p.pair_stem),
+                            format!("{}_dem_clip.tif", p.pair_stem),
+                            format!("{}.txt", p.pair_stem),
+                        ]
+                        .iter()
+                        .all(|f| is_regular_non_symlink_file(&mp_dst.join(f)))
+                } else {
+                    true
+                };
+                arts_ok && mp_ok
+            })
+        } else {
+            None
+        };
         let (qc, was_res) = if let Some(qc) = cached {
             res_n += 1;
             (qc, true)
         } else {
-            let (me, se) = (&epochs[p.master_index].0, &epochs[p.secondary_index].0);
             let preq = NisarGslcIfgRequest {
-                master_meta_json: me.meta_json.clone(),
-                master_complex_bin: me.complex_bin.clone(),
-                secondary_meta_json: se.meta_json.clone(),
-                secondary_complex_bin: se.complex_bin.clone(),
+                master_meta_json: m_ep.0.meta_json.clone(),
+                master_complex_bin: m_ep.0.complex_bin.clone(),
+                secondary_meta_json: s_ep.0.meta_json.clone(),
+                secondary_complex_bin: s_ep.0.complex_bin.clone(),
                 output_dir: pdir.clone(),
                 multilook_x: mx,
                 multilook_y: my,
@@ -861,19 +1324,23 @@ pub fn run_nisar_gslc_sbas(
                 unwrap: req.unwrap,
                 export_mintpy_compat: mp_on,
                 overwrite: req.overwrite || req.resume_skip_valid,
+                target_window: Some(g),
             };
             let res = run_nisar_gslc_pair(&preq, None)?;
             if let Some(ref mp) = res.mintpy_pair_dir {
                 let dst = mp_root.join(&p.pair_stem);
-                let _ = fs::remove_dir_all(&dst);
-                fs::create_dir_all(&dst).map_err(ioe("create mp dst"))?;
+                check_no_symlink_ancestors(&dst, "mintpy_ready pair dir")?;
+                let mp_stage = StagingDir::create_sibling(&dst, "nisar_mp")?;
                 for e in fs::read_dir(mp).map_err(ioe("read mp"))?.flatten() {
-                    if e.path().is_file() {
-                        fs::copy(e.path(), dst.join(e.file_name())).map_err(ioe("copy mp"))?;
+                    let src = e.path();
+                    if is_regular_non_symlink_file(&src) {
+                        fs::copy(&src, mp_stage.path().join(e.file_name()))
+                            .map_err(ioe("copy mp"))?;
                     }
                 }
+                mp_stage.commit_to(&dst, true)?;
             }
-            write_synced_file(&done_p, marker.as_bytes())?;
+            write_atomic_file(&done_p, marker.as_bytes())?;
             done_n += 1;
             warns.extend(res.qc_report.warnings.clone());
             (res.qc_report, false)
@@ -906,39 +1373,131 @@ pub fn run_nisar_gslc_sbas(
         total_elapsed_ms: t0.elapsed().as_millis() as u64,
     };
     let jb = serde_json::to_vec_pretty(&report).map_err(|e| inv(e.to_string()))?;
-    write_synced_file(&req.output_dir.join(NISAR_GSLC_SBAS_QC_FILENAME), &jb)?;
+    write_atomic_file(&req.output_dir.join(NISAR_GSLC_SBAS_QC_FILENAME), &jb)?;
     Ok(report)
 }
 
-type SortedEpoch = (NisarGslcEpochInput, GslcGridMeta, i64, String);
+/// `(input, meta, epoch_secs, yyyymmdd, bin_len_bytes, meta_sha256_hex)`
+type SortedEpoch = (NisarGslcEpochInput, GslcGridMeta, i64, String, u64, String);
+
+fn compute_global_overlap_window(
+    epochs: &[SortedEpoch],
+    ml_x: usize,
+    ml_y: usize,
+) -> Res<GslcOverlapWindow> {
+    let ref_m = &epochs[0].1;
+    let (ref_x, ref_y, dx, dy) = (ref_m.origin_x, ref_m.origin_y, ref_m.dx, -ref_m.dy);
+    let mut gc0 = 0_i64;
+    let mut gr0 = 0_i64;
+    let mut gc1 = ref_m.width as i64;
+    let mut gr1 = ref_m.height as i64;
+    for ep in epochs.iter().skip(1) {
+        let g = &ep.1;
+        let sx = ((g.origin_x - ref_x) / dx).round() as i64;
+        let sy = ((ref_y - g.origin_y) / dy).round() as i64;
+        gc0 = gc0.max(sx);
+        gr0 = gr0.max(sy);
+        gc1 = gc1.min(sx.saturating_add(g.width as i64));
+        gr1 = gr1.min(sy.saturating_add(g.height as i64));
+    }
+    if gc1 <= gc0 || gr1 <= gr0 {
+        return Err(GslcValidationError::new(
+            NisarGslcErrorCode::LowOverlap,
+            "global multi-epoch intersection is empty",
+        )
+        .into());
+    }
+    let gw = (gc1 - gc0) as usize;
+    let gh = (gr1 - gr0) as usize;
+    let area = (gw as f64) * (gh as f64);
+    let mut min_ratio = f64::INFINITY;
+    for ep in epochs {
+        let g = &ep.1;
+        let r = area / ((g.width as f64) * (g.height as f64));
+        min_ratio = min_ratio.min(r);
+    }
+    if min_ratio < NISAR_GSLC_MIN_OVERLAP_RATIO {
+        return Err(GslcValidationError::new(
+            NisarGslcErrorCode::LowOverlap,
+            format!(
+                "global multi-epoch overlap ratio {:.3} below {:.2} minimum",
+                min_ratio, NISAR_GSLC_MIN_OVERLAP_RATIO
+            ),
+        )
+        .into());
+    }
+    if gw / ml_x == 0 || gh / ml_y == 0 {
+        return Err(inv(
+            "multilooked global multi-epoch intersection has zero dimension",
+        ));
+    }
+    Ok(GslcOverlapWindow {
+        epsg: ref_m.epsg,
+        origin_x: ref_x + gc0 as f64 * dx,
+        origin_y: ref_y - gr0 as f64 * dy,
+        dx,
+        dy_abs: dy,
+        width: gw,
+        height: gh,
+        master_col_offset: 0,
+        master_row_offset: 0,
+        secondary_col_offset: 0,
+        secondary_row_offset: 0,
+        overlap_ratio: min_ratio,
+    })
+}
+
 fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGslcSbasPlan)> {
     let dt_max = req.max_temporal_baseline_days;
-    let ok = req.epochs.len() >= 2 && req.multilook_x > 0 && req.multilook_y > 0;
-    let ok = ok && !req.coherence_window.contains(&0) && dt_max.is_finite() && dt_max > 0.0;
-    if !ok || req.k_nearest == 0 {
+    let ok = req.epochs.len() >= 2
+        && req.multilook_x > 0
+        && req.multilook_y > 0
+        && dt_max.is_finite()
+        && dt_max > 0.0
+        && req.k_nearest > 0;
+    if !ok {
         return Err(inv("invalid SBAS parameters"));
     }
+    validate_coherence_window(req.coherence_window)?;
     req.goldstein.validate()?;
     req.unwrap.validate()?;
     let mut loaded = Vec::with_capacity(req.epochs.len());
     for ep in &req.epochs {
-        let m = GslcGridMeta::load_from_json(&ep.meta_json)?;
+        let raw_meta =
+            read_bounded_regular_file_string(&ep.meta_json, "GSLC meta JSON", MAX_GSLC_JSON_BYTES)?;
+        let m: GslcGridMeta =
+            serde_json::from_str(&raw_meta).map_err(|e| inv(format!("parse GSLC meta: {e}")))?;
+        let n = checked_pixels(m.width, m.height, "SBAS epoch")?;
+        let exp = n
+            .checked_mul(8)
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("SBAS epoch bytes".into()))?;
+        let bin_len = validate_complex_bin_file(&ep.complex_bin, exp as u64, "epoch complex_bin")?;
+        let digest = Sha256::digest(raw_meta.as_bytes());
+        let meta_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let (date, _, secs, _) = parse_iso8601_utc(&m.acq_time_utc)?;
-        loaded.push((ep.clone(), m, secs, date));
+        loaded.push((ep.clone(), m, secs, date, bin_len, meta_sha));
     }
     loaded.sort_by_key(|e| e.2);
     for ep in loaded.iter().skip(1) {
         validate_gslc_grid_pair(&loaded[0].1, &ep.1)?;
     }
+    let global_overlap = compute_global_overlap_window(&loaded, req.multilook_x, req.multilook_y)?;
     let mut pairs = Vec::new();
+    let mut seen_stems = HashSet::new();
     for i in 0..loaded.len() {
         let mut conn = 0usize;
         for j in (i + 1)..loaded.len() {
             let dt = (loaded[j].2 - loaded[i].2) as f64 / 86_400.0;
             if conn < req.k_nearest && dt > 0.0 && dt <= dt_max {
                 validate_gslc_grid_pair(&loaded[i].1, &loaded[j].1)?;
+                let pair_stem = mintpy_stem(&loaded[i].1, &loaded[j].1, dt)?;
+                if !seen_stems.insert(pair_stem.clone()) {
+                    return Err(inv(format!(
+                        "duplicate SBAS pair_stem '{pair_stem}' (colliding acquisition timestamps)"
+                    )));
+                }
                 pairs.push(NisarGslcSbasPairPlan {
-                    pair_stem: mintpy_stem(&loaded[i].1, &loaded[j].1, dt)?,
+                    pair_stem,
                     master_date: loaded[i].3.clone(),
                     secondary_date: loaded[j].3.clone(),
                     temporal_baseline_days: dt,
@@ -960,6 +1519,7 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
             epoch_count,
             pair_count,
             epsg,
+            global_overlap,
             pairs,
         },
     ))
@@ -984,6 +1544,7 @@ fn compute_ifg(
     req: &NisarGslcIfgRequest,
 ) -> Res<IfgProd> {
     let (mx, my, cw) = (req.multilook_x, req.multilook_y, req.coherence_window);
+    validate_coherence_window(cw)?;
     let (ow, oh) = (ov.width / mx, ov.height / my);
     let tot = checked_pixels(ow, oh, "GSLC multilook")?;
     let (st, mut valid) = (ow + 1, 0usize);
@@ -1014,14 +1575,20 @@ fn compute_ifg(
                 }
             }
             if n > 0 {
-                let (k, idx) = (1.0 / n as f64, mr * ow + mc);
-                let v = acc.map(|a| a * k);
-                if v[0] * v[0] + v[1] * v[1] > 0.0 && v[0].is_finite() && v[1].is_finite() {
-                    ml_c[idx] = Complex32::new(v[0] as f32, v[1] as f32);
-                    wph[idx] = v[1].atan2(v[0]) as f32;
-                    amp_db[idx] = (10.0 * (0.5 * (v[2] + v[3])).log10()) as f32;
-                    row = [0, 1, 2, 3].map(|j| row[j] + v[j]);
-                    valid += 1;
+                let idx = mr * ow + mc;
+                let den = (acc[2] * acc[3]).sqrt();
+                if den.is_finite() && den > 0.0 && acc[0].is_finite() && acc[1].is_finite() {
+                    // Always accumulate raw look-count-weighted sums (including denominator power
+                    // even when the complex look sum cancels to zero).
+                    row = [0, 1, 2, 3].map(|j| row[j] + acc[j]);
+                    if acc[0] * acc[0] + acc[1] * acc[1] > 0.0 {
+                        // Normalize in f64 before casting to Complex32 so Goldstein FFTs
+                        // never underflow/overflow on extreme DN scales.
+                        ml_c[idx] = Complex32::new((acc[0] / den) as f32, (acc[1] / den) as f32);
+                        wph[idx] = acc[1].atan2(acc[0]) as f32;
+                        amp_db[idx] = (10.0 * (0.5 * (acc[2] + acc[3]) / n as f64).log10()) as f32;
+                        valid += 1;
+                    }
                 }
             }
             let up = sat[mr * st + mc + 1];
@@ -1064,8 +1631,19 @@ fn compute_ifg(
     })
 }
 
+fn wrap_lon_180(lon_deg: f64) -> f64 {
+    let mut l = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
+    if l == -180.0 && lon_deg > 0.0 {
+        l = 180.0;
+    }
+    l
+}
+
 /// Inverse Transverse Mercator from WGS84 UTM (`32601..=32660` / `32701..=32760`) to `(lat, lon)` deg.
 fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
+    if !e_m.is_finite() || !n_m.is_finite() {
+        return Err(inv("non-finite UTM coordinates"));
+    }
     let (zone, south) = match epsg {
         32_601..=32_660 => ((epsg - 32_600) as i32, false),
         32_701..=32_760 => ((epsg - 32_700) as i32, true),
@@ -1098,29 +1676,300 @@ fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
     let lat = phi1 - (n1 * tp / r1) * (d * d / 2.0 - l4 + k6 * d.powi(6) / 720.0);
     let lon0 = (((zone - 1) * 6 - 177) as f64).to_radians();
     let lon = lon0 + (d - (1.0 + 2.0 * t1 + c1) * d.powi(3) / 6.0 + k5 * d.powi(5) / 120.0) / cp;
-    Ok((lat.to_degrees(), lon.to_degrees()))
+    let lat_deg = lat.to_degrees();
+    let lon_deg = wrap_lon_180(lon.to_degrees());
+    if !lat_deg.is_finite() || !lon_deg.is_finite() {
+        return Err(inv("UTM-to-WGS84 projection diverged"));
+    }
+    Ok((lat_deg, lon_deg))
 }
 
+/// Forward 6th-order Transverse Mercator from WGS84 `(lat, lon)` deg to UTM `(easting, northing)` m.
+fn wgs84_to_utm(epsg: u32, lat_deg: f64, lon_deg: f64) -> Res<(f64, f64)> {
+    if !lat_deg.is_finite() || !lon_deg.is_finite() || !(-85.0..=85.0).contains(&lat_deg) {
+        return Err(inv("invalid WGS84 coordinates for UTM projection"));
+    }
+    let (zone, south) = match epsg {
+        32_601..=32_660 => ((epsg - 32_600) as i32, false),
+        32_701..=32_760 => ((epsg - 32_700) as i32, true),
+        _ => return Err(inv(format!("unsupported UTM EPSG {epsg}"))),
+    };
+    let (a, e2, k0) = (6_378_137.0_f64, 6.694_379_990_141_316e-3_f64, 0.9996_f64);
+    let ep2 = e2 / (1.0 - e2);
+    let lon0_deg = ((zone - 1) * 6 - 177) as f64;
+    let dlon = wrap_lon_180(lon_deg - lon0_deg).to_radians();
+    let phi = lat_deg.to_radians();
+    let (sp, cp) = phi.sin_cos();
+    let tp = sp / cp;
+    let t = tp * tp;
+    let c = ep2 * cp * cp;
+    let aa = cp * dlon;
+    let n = a / (1.0 - e2 * sp * sp).sqrt();
+    let m = a
+        * ((1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0 - 5.0 * e2.powi(3) / 256.0) * phi
+            - (3.0 * e2 / 8.0 + 3.0 * e2 * e2 / 32.0 + 45.0 * e2.powi(3) / 1024.0)
+                * (2.0 * phi).sin()
+            + (15.0 * e2 * e2 / 256.0 + 45.0 * e2.powi(3) / 1024.0) * (4.0 * phi).sin()
+            - (35.0 * e2.powi(3) / 3072.0) * (6.0 * phi).sin());
+    let e_m = 500_000.0
+        + k0 * n
+            * (aa
+                + (1.0 - t + c) * aa.powi(3) / 6.0
+                + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * ep2) * aa.powi(5) / 120.0);
+    let mut n_m = k0
+        * (m + n
+            * tp
+            * (aa * aa / 2.0
+                + (5.0 - t + 9.0 * c + 4.0 * c * c) * aa.powi(4) / 24.0
+                + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * ep2) * aa.powi(6) / 720.0));
+    if south {
+        n_m += 10_000_000.0;
+    }
+    if !e_m.is_finite() || !n_m.is_finite() {
+        return Err(inv("WGS84-to-UTM projection diverged"));
+    }
+    Ok((e_m, n_m))
+}
+
+fn bilinear_scalar(
+    buf: &[f32],
+    w: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    wt: [f64; 4],
+) -> f32 {
+    let vals = [
+        buf[r0 * w + c0],
+        buf[r0 * w + c1],
+        buf[r1 * w + c0],
+        buf[r1 * w + c1],
+    ];
+    let (mut sum, mut wsum) = (0.0f64, 0.0f64);
+    for (v, k) in vals.into_iter().zip(wt) {
+        if v.is_finite() && k > 0.0 {
+            sum += v as f64 * k;
+            wsum += k;
+        }
+    }
+    if wsum > 0.0 {
+        (sum / wsum) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+fn bilinear_wrapped_phase(
+    buf: &[f32],
+    w: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    wt: [f64; 4],
+) -> f32 {
+    let vals = [
+        buf[r0 * w + c0],
+        buf[r0 * w + c1],
+        buf[r1 * w + c0],
+        buf[r1 * w + c1],
+    ];
+    let (mut sc, mut ss, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+    for (v, k) in vals.into_iter().zip(wt) {
+        if v.is_finite() && k > 0.0 {
+            let (sv, cv) = (v as f64).sin_cos();
+            sc += cv * k;
+            ss += sv * k;
+            wsum += k;
+        }
+    }
+    if wsum > 0.0 && (sc * sc + ss * ss) > 0.0 {
+        ss.atan2(sc) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+/// Resamples North-up UTM rasters onto an axis-aligned WGS84 `EPSG:4326` grid via
+/// forward `wgs84_to_utm` projection so WebMercator preview overlays are free of
+/// UTM meridian-convergence skew and transparent outside the UTM footprint.
+#[allow(clippy::too_many_arguments)]
+fn resample_utm_to_geocoded(
+    epsg: u32,
+    origin_x: f64,
+    origin_y: f64,
+    sc: [f64; 2],
+    w: usize,
+    h: usize,
+    bbox: [f64; 4],
+    los: &[f32],
+    unw: &[f32],
+    wph: &[f32],
+    coh: &[f32],
+    valid_ratio: f64,
+) -> Res<GeocodedProduct> {
+    let [west, south, east, north] = bbox;
+    let n = w * h;
+    let mut g_los = vec![f32::NAN; n];
+    let mut g_unw = vec![f32::NAN; n];
+    let mut g_wph = vec![f32::NAN; n];
+    let mut g_coh = vec![f32::NAN; n];
+    let dlon = (east - west) / w.max(1) as f64;
+    let dlat = (north - south) / h.max(1) as f64;
+    let max_c = (w.saturating_sub(1)) as f64;
+    let max_r = (h.saturating_sub(1)) as f64;
+    for r in 0..h {
+        let lat = north - (r as f64 + 0.5) * dlat;
+        for c in 0..w {
+            let lon = west + (c as f64 + 0.5) * dlon;
+            let (e, n_m) = wgs84_to_utm(epsg, lat, lon)?;
+            let fc = (e - origin_x) / sc[0] - 0.5;
+            let fr = (origin_y - n_m) / sc[1] - 0.5;
+            if fc < 0.0 || fr < 0.0 || fc > max_c || fr > max_r {
+                continue;
+            }
+            let c0 = (fc.floor() as usize).min(w - 1);
+            let r0 = (fr.floor() as usize).min(h - 1);
+            let c1 = (c0 + 1).min(w - 1);
+            let r1 = (r0 + 1).min(h - 1);
+            let tx = (fc - c0 as f64).clamp(0.0, 1.0);
+            let ty = (fr - r0 as f64).clamp(0.0, 1.0);
+            let wt = [
+                (1.0 - tx) * (1.0 - ty),
+                tx * (1.0 - ty),
+                (1.0 - tx) * ty,
+                tx * ty,
+            ];
+            let idx = r * w + c;
+            g_los[idx] = bilinear_scalar(los, w, r0, r1, c0, c1, wt);
+            g_unw[idx] = bilinear_scalar(unw, w, r0, r1, c0, c1, wt);
+            g_coh[idx] = bilinear_scalar(coh, w, r0, r1, c0, c1, wt);
+            g_wph[idx] = bilinear_wrapped_phase(wph, w, r0, r1, c0, c1, wt);
+        }
+    }
+    Ok(GeocodedProduct {
+        width: w,
+        height: h,
+        west_deg: west,
+        south_deg: south,
+        east_deg: east,
+        north_deg: north,
+        resolution_deg: dlon.abs().max(1e-6),
+        los_displacement_mm: g_los,
+        unwrapped_phase: g_unw,
+        wrapped_phase: g_wph,
+        coherence: g_coh,
+        conn_comp: None,
+        dem_hae_m: None,
+        lv_theta_rad: None,
+        lv_phi_rad: None,
+        valid_pixel_ratio: valid_ratio,
+        dem_fallback_ratio: 0.0,
+    })
+}
+
+fn days_in_month(yr: i64, mo: i64) -> i64 {
+    let leap = (yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0);
+    match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(m <= 2);
+    (yr, m as i64, d as i64)
+}
+
+fn parse_uint_exact(s: &str, len: usize) -> Option<i64> {
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Strictly parses an ISO-8601 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
 /// Returns `(YYYYMMDD, YYYYMMDDTHHMMSS, epoch_seconds, utc_seconds_of_day)`.
 fn parse_iso8601_utc(raw: &str) -> Res<(String, String, i64, f64)> {
-    let s = raw
-        .trim()
-        .trim_end_matches('Z')
-        .split('.')
-        .next()
-        .unwrap_or("");
-    let err = || inv(format!("invalid ISO-8601 '{raw}'"));
-    let (mut nums, mut k) = ([0i64; 6], 0usize);
-    for p in s.split(['-', 'T', ' ', ':']).filter(|p| !p.is_empty()) {
-        if k < 6 {
-            nums[k] = p.parse().map_err(|_| err())?;
-        }
-        k += 1;
-    }
-    if k < 3 || !(1..=12).contains(&nums[1]) || !(1..=31).contains(&nums[2]) {
+    let err = || inv(format!("invalid ISO-8601 timestamp '{raw}'"));
+    let s = raw.trim();
+    if s.len() < 19 {
         return Err(err());
     }
-    let [yr, mo, dy, h, m, sec] = nums;
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b' ' {
+        return Err(err());
+    }
+    let date_part = &s[..10];
+    let rest = &s[11..];
+    if date_part.as_bytes()[4] != b'-' || date_part.as_bytes()[7] != b'-' {
+        return Err(err());
+    }
+    let yr = parse_uint_exact(&date_part[0..4], 4).ok_or_else(err)?;
+    let mo = parse_uint_exact(&date_part[5..7], 2).ok_or_else(err)?;
+    let dy = parse_uint_exact(&date_part[8..10], 2).ok_or_else(err)?;
+    if !(1900..=2999).contains(&yr) || !(1..=12).contains(&mo) {
+        return Err(err());
+    }
+    let dim = days_in_month(yr, mo);
+    if dy < 1 || dy > dim {
+        return Err(err());
+    }
+    if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
+        return Err(err());
+    }
+    let h = parse_uint_exact(&rest[0..2], 2).ok_or_else(err)?;
+    let m = parse_uint_exact(&rest[3..5], 2).ok_or_else(err)?;
+    let sec = parse_uint_exact(&rest[6..8], 2).ok_or_else(err)?;
+    if h >= 24 || m >= 60 || sec > 60 {
+        return Err(err());
+    }
+    let mut tail = &rest[8..];
+    let frac = if let Some(after_dot) = tail.strip_prefix('.') {
+        let n_digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if n_digits == 0 {
+            return Err(err());
+        }
+        let frac_str = format!("0.{}", &after_dot[..n_digits]);
+        tail = &after_dot[n_digits..];
+        frac_str.parse::<f64>().map_err(|_| err())?
+    } else {
+        0.0
+    };
+    let offset_secs: i64 = if tail.is_empty() || tail == "Z" || tail == "z" {
+        0
+    } else if (tail.starts_with('+') || tail.starts_with('-'))
+        && tail.len() == 6
+        && tail.as_bytes()[3] == b':'
+    {
+        let sign = if tail.starts_with('+') { 1 } else { -1 };
+        let oh = parse_uint_exact(&tail[1..3], 2).ok_or_else(err)?;
+        let om = parse_uint_exact(&tail[4..6], 2).ok_or_else(err)?;
+        if oh >= 24 || om >= 60 {
+            return Err(err());
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return Err(err());
+    };
     let y = yr - i64::from(mo <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let (yoe, m_adj) = (
@@ -1129,13 +1978,18 @@ fn parse_iso8601_utc(raw: &str) -> Res<(String, String, i64, f64)> {
     );
     let doy = (153 * m_adj + 2) / 5 + (dy - 1) as u64;
     let days = era * 146_097 + ((yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64) - 719_468;
-    let (day_s, d8) = (h * 3600 + m * 60 + sec, format!("{yr:04}{mo:02}{dy:02}"));
-    Ok((
-        d8.clone(),
-        format!("{d8}T{h:02}{m:02}{sec:02}"),
-        days * 86_400 + day_s,
-        day_s as f64,
-    ))
+    let sec_civil = sec.min(59);
+    let epoch_secs = days * 86_400 + h * 3600 + m * 60 + sec_civil - offset_secs;
+    let utc_days = epoch_secs.div_euclid(86_400);
+    let utc_sod = epoch_secs.rem_euclid(86_400);
+    let (uy, umo, udy) = civil_from_days(utc_days);
+    let uh = utc_sod / 3600;
+    let um = (utc_sod % 3600) / 60;
+    let us = utc_sod % 60;
+    let d8 = format!("{uy:04}{umo:02}{udy:02}");
+    let ts = format!("{d8}T{uh:02}{um:02}{us:02}");
+    let utc_s = (utc_sod as f64) + frac + if sec == 60 { 1.0 } else { 0.0 };
+    Ok((d8, ts, epoch_secs, utc_s))
 }
 
 #[cfg(test)]
@@ -1198,8 +2052,8 @@ mod tests {
     fn read_f32(p: &Path, n: usize) -> Vec<f32> {
         let b = fs::read(p).unwrap();
         let mut out = Vec::with_capacity(n);
-        for c in b[b.len() - n * 4..].chunks_exact(4) {
-            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for &c in b[b.len() - n * 4..].as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(c));
         }
         out
     }
@@ -1241,7 +2095,24 @@ mod tests {
         let out = &res.output_dir;
         assert!(res.qc_report.unwrap_qc.unwrapped_valid_ratio > 0.99 && res.qc_json_path.is_file());
         assert!(out.join("los_displacement_map_3857.png").is_file());
-        assert!(res.mintpy_pair_dir.as_ref().unwrap().is_dir());
+        let mp_dir = res.mintpy_pair_dir.as_ref().unwrap();
+        assert!(mp_dir.is_dir());
+        let stem = res.qc_report.mintpy_pair_stem.as_ref().unwrap();
+        // Verify [P0-1] MintPy L-band .rsc sidecar, JSON metadata, and {stem}_dem_clip.tif.
+        let rsc_text =
+            fs::read_to_string(mp_dir.join(format!("{stem}_unw_phase_clip.tif.rsc"))).unwrap();
+        assert!(rsc_text.contains("WAVELENGTH            0.2384035"));
+        assert!(rsc_text.contains("PLATFORM              NISAR"));
+        assert!(rsc_text.contains("UTM_ZONE              45N"));
+        let dem_vals = read_f32(&mp_dir.join(format!("{stem}_dem_clip.tif")), w * h);
+        assert!(dem_vals.iter().all(|&v| v == 0.0));
+        let meta_val: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(mp_dir.join(format!("{stem}_nisar_mintpy_meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_val["platform"], "NISAR");
+        assert_eq!(meta_val["dem_source"], DEM_SOURCE_PLACEHOLDER);
+
         let unw = read_f32(&out.join("unwrapped_phase_utm.tif"), w * h);
         let los = read_f32(&out.join("los_displacement_mm_utm.tif"), w * h);
         let valid: Vec<usize> = (0..w * h).filter(|&i| unw[i].is_finite()).collect();
@@ -1354,7 +2225,7 @@ mod tests {
         let out = tmp.join("sbas");
         let j = serde_json::json!({
             "epochs": epochs, "output_dir": out, "max_temporal_baseline_days": 36.0, "k_nearest": 2,
-            "coherence_window": [3, 3], "overwrite": true
+            "coherence_window": [3, 3], "overwrite": false, "resume_skip_valid": true
         });
         let mut req: NisarGslcSbasRequest = serde_json::from_value(j).unwrap();
         req.goldstein.enabled = false;
@@ -1364,12 +2235,173 @@ mod tests {
         assert_eq!((r1.epoch_count, r1.pair_count), (3, 3));
         assert_eq!((r1.completed_pairs, r1.resumed_pairs), (3, 0));
         assert!(out.join(NISAR_GSLC_SBAS_QC_FILENAME).is_file());
+        // With overwrite=false and resume_skip_valid=true, all 3 pairs resume cleanly.
         let r2 = run_nisar_gslc_sbas(&req, None).unwrap();
         assert_eq!(
             (r2.pair_count, r2.completed_pairs, r2.resumed_pairs),
             (3, 0, 3)
         );
         assert!(r2.pairs.iter().all(|p| p.resumed));
+        // With overwrite=true, resume cache MUST be bypassed (recompute all 3 pairs).
+        req.overwrite = true;
+        let r3 = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!(
+            (r3.pair_count, r3.completed_pairs, r3.resumed_pairs),
+            (3, 3, 0)
+        );
+        assert!(r3.pairs.iter().all(|p| !p.resumed));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_shifted_epochs_enforce_global_congruent_mintpy_grid() {
+        let tmp = tmp_dir("sbas_global_grid");
+        let (w, h) = (64usize, 64usize);
+        let dates = [
+            "2026-01-12T01:00:00Z",
+            "2026-01-24T01:00:00Z",
+            "2026-02-05T01:00:00Z",
+        ];
+        // Epoch 0: (500000, 3400000); Epoch 1: identical; Epoch 2: shifted (+4 cols, +6 rows).
+        let shifts = [(0usize, 0usize), (0, 0), (4, 6)];
+        let mut epochs = Vec::new();
+        for (i, (d, (sc, sr))) in dates.iter().zip(shifts).enumerate() {
+            let mut m = meta(w, h, d);
+            m.origin_x += sc as f64 * m.dx;
+            m.origin_y -= sr as f64 * (-m.dy);
+            let mut data = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    let (gx, gy) = (c + sc, r + sr);
+                    data.push(c32(-0.02 * i as f64 * (gx + gy) as f64));
+                }
+            }
+            epochs.push(stage(&tmp, &format!("ep_{i}"), &m, &data));
+        }
+        let out = tmp.join("sbas");
+        let j = serde_json::json!({
+            "epochs": epochs, "output_dir": out, "max_temporal_baseline_days": 36.0, "k_nearest": 2,
+            "multilook_x": 2, "multilook_y": 2, "coherence_window": [3, 3], "overwrite": true
+        });
+        let mut req: NisarGslcSbasRequest = serde_json::from_value(j).unwrap();
+        req.goldstein.enabled = false;
+        req.unwrap.coherence_threshold = 0.25;
+        req.unwrap.min_component_pixels = 16;
+        let plan = preflight_nisar_gslc_sbas(&req).unwrap();
+        assert_eq!(
+            (plan.global_overlap.width, plan.global_overlap.height),
+            (60, 58)
+        );
+        assert_eq!(plan.global_overlap.origin_x, 500_080.0);
+        assert_eq!(plan.global_overlap.origin_y, 3_399_880.0);
+        let rep = run_nisar_gslc_sbas(&req, None).unwrap();
+        assert_eq!(rep.pair_count, 3);
+        let mp_root = out.join("mintpy_ready");
+        // Verify ALL pairs in mintpy_ready/ share identical width, length, X_FIRST, Y_FIRST, WAVELENGTH.
+        for p in &rep.pairs {
+            let meta_path = mp_root
+                .join(&p.pair_stem)
+                .join(format!("{}_nisar_mintpy_meta.json", p.pair_stem));
+            let v: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+            assert_eq!(v["width"], 30);
+            assert_eq!(v["length"], 29);
+            assert_eq!(v["x_first"], 500_080.0);
+            assert_eq!(v["y_first"], 3_399_880.0);
+            assert_eq!(v["wavelength_m"], NISAR_L_BAND_DEFAULT_WAVELENGTH_M);
+            assert!(mp_root
+                .join(&p.pair_stem)
+                .join(format!("{}_dem_clip.tif", p.pair_stem))
+                .is_file());
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn utm_wgs84_round_trip_north_south_and_antimeridian_under_1mm() {
+        let cases = [
+            // Northern hemisphere (Zone 45N, Himalaya)
+            (32_645u32, 540_000.0_f64, 3_120_000.0_f64),
+            // Southern hemisphere (Zone 19S, Atacama)
+            (32_719u32, 480_000.0_f64, 7_450_000.0_f64),
+            // Zone 1N across antimeridian (west of -180 deg, wraps into +179.x E)
+            (32_601u32, 150_000.0_f64, 2_000_000.0_f64),
+        ];
+        for (epsg, e0, n0) in cases {
+            let (lat, lon) = utm_to_wgs84(epsg, e0, n0).unwrap();
+            assert!((-180.0..=180.0).contains(&lon), "lon={lon} not wrapped");
+            if epsg == 32_601 {
+                assert!(
+                    lon > 175.0,
+                    "expected antimeridian wrap to > 175E, got {lon}"
+                );
+            }
+            let (e1, n1) = wgs84_to_utm(epsg, lat, lon).unwrap();
+            let err_m = (e1 - e0).hypot(n1 - n0);
+            assert!(
+                err_m < 1e-3,
+                "EPSG:{epsg} round-trip error {err_m:.6} m exceeds 1 mm"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_south_up_dy_and_extreme_origin_shift_without_panic() {
+        let mut m = meta(64, 64, "2026-01-12T00:00:00Z");
+        let mut s = meta(64, 64, "2026-01-24T00:00:00Z");
+        // South-up (dy > 0) rejected in both public APIs.
+        m.dy = 20.0;
+        s.dy = 20.0;
+        assert_eq!(
+            validate_gslc_grid_pair(&m, &s).unwrap_err().code,
+            NisarGslcErrorCode::SpacingMismatch
+        );
+        assert_eq!(
+            compute_overlap_window(&m, &s).unwrap_err().code,
+            NisarGslcErrorCode::SpacingMismatch
+        );
+        // Extreme origin shift (1e20) fails closed as LowOverlap without ULP/i64 panic.
+        m.dy = -20.0;
+        s.dy = -20.0;
+        s.origin_x = 1e20;
+        assert_eq!(
+            validate_gslc_grid_pair(&m, &s).unwrap_err().code,
+            NisarGslcErrorCode::LowOverlap
+        );
+        assert_eq!(
+            compute_overlap_window(&m, &s).unwrap_err().code,
+            NisarGslcErrorCode::LowOverlap
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_bin_preread_invalid_calendar_and_wavelength_mismatch() {
+        let tmp = tmp_dir("guards");
+        let mm = meta(16, 16, "2026-01-12T00:00:00Z");
+        let mut sm = meta(16, 16, "2026-01-24T00:00:00Z");
+        // Secondary wavelength mismatch rejected with PassOrFreqMismatch.
+        sm.wavelength_m = 0.055_465_76;
+        assert_eq!(
+            validate_gslc_grid_pair(&mm, &sm).unwrap_err().code,
+            NisarGslcErrorCode::PassOrFreqMismatch
+        );
+        // Invalid calendar date (Feb 31) rejected cleanly.
+        assert!(parse_iso8601_utc("2026-02-31T00:00:00Z").is_err());
+        assert!(parse_iso8601_utc("2026-01-12T25:00:00Z").is_err());
+        // Valid timezone offset + fractional seconds parsed accurately.
+        let (d8, ts, ep_s, sod) = parse_iso8601_utc("2026-01-12T02:30:15.5+02:00").unwrap();
+        assert_eq!((d8.as_str(), ts.as_str()), ("20260112", "20260112T003015"));
+        assert!((sod - 1815.5).abs() < 1e-9);
+        assert_eq!(ep_s, parse_iso8601_utc("2026-01-12T00:30:15Z").unwrap().2);
+        // Oversized complex_bin rejected pre-read by metadata size check.
+        let m_json = tmp.join("m.json");
+        let m_bin = tmp.join("m.bin");
+        fs::write(&m_json, serde_json::to_vec(&mm).unwrap()).unwrap();
+        fs::write(&m_bin, vec![0u8; 16 * 16 * 8 + 1024]).unwrap();
+        let err = GslcExtractedLayer::load_from_files(&m_json, &m_bin)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match expected"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

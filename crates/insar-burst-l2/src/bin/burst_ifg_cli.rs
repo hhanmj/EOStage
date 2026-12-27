@@ -297,6 +297,20 @@ fn run_nisar_gslc_subcommand(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let path = cfg.ok_or("missing --config <JSON_PATH> for nisar-gslc subcommand")?;
+    let md = fs::symlink_metadata(&path).map_err(|e| format!("stat '{}': {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.file_type().is_file() {
+        return Err(format!(
+            "config '{}' must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    if md.len() == 0 || md.len() > 16 * 1024 * 1024 {
+        return Err(format!(
+            "config '{}' size {} bytes exceeds 16 MiB limit or is empty",
+            path.display(),
+            md.len()
+        ));
+    }
     let raw = fs::read_to_string(&path).map_err(|e| format!("read '{}': {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let def = if val.get("epochs").is_some() {
