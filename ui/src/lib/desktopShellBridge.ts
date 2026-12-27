@@ -2035,6 +2035,9 @@ export type DesktopApplicationBridge = {
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
   openGeodataSubmitDownloadBatch?(request: any): Promise<any>;
+  xyzTilesSubmitTask?(
+    spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+  ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;
@@ -2537,6 +2540,9 @@ export type DesktopUnifiedBridge = {
     request: import("../shell/api/types.ts").BatchAllMatchCreateTaskRequest,
   ): Promise<import("../shell/api/types.ts").BatchAllMatchTaskOutcome>;
   taskAction(taskId: string, revision: number, action: "pause" | "resume" | "retry" | "cancel" | "archive"): Promise<TaskRef>;
+  xyzTilesSubmitTask?(
+    spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+  ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
   taskItemAction?(
     taskId: string,
     revision: number | null,

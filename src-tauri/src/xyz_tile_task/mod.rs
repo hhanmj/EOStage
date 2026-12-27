@@ -21,7 +21,7 @@ pub mod writers;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -37,8 +37,8 @@ use tauri::{Emitter, Manager};
 use crate::xyz_tile_task::cursor::XyzTileCursor;
 use crate::xyz_tile_task::registry::{ResumeOrRearmAction, XyzTileTaskRegistry};
 use crate::xyz_tile_task::spec::{
-    is_tianditu_source_spec, ResolvedXyzTileSpec, XyzExportFormat, XyzTileTaskSpec,
-    XYZ_TILE_TASK_DATASET,
+    human_xyz_provider_label, is_tianditu_source_spec, ResolvedXyzTileSpec, XyzExportFormat,
+    XyzTileTaskSpec, XYZ_TILE_TASK_DATASET,
 };
 use crate::xyz_tile_task::telemetry::{
     ProgressSink, TileDownloadPhase, TileDownloadProgress, TileProgressTracker,
@@ -52,6 +52,15 @@ use crate::xyz_tile_task::writers::cleanup_offline_xyz_sidecars;
 /// Estimated average compressed tile payload size (bytes) used to project
 /// initial Download Center byte estimates before transfers start.
 const ESTIMATED_BYTES_PER_TILE: u64 = 24 * 1024;
+
+static DEFAULT_PROGRESS_SINK: OnceLock<ProgressSink> = OnceLock::new();
+
+/// Return the global Tauri event progress sink installed at startup, if any.
+/// Used by Agent non-blocking tile submissions so Download Center receives live
+/// 2 Hz `eostage://xyz-tile-progress` updates without threading `AppHandle`.
+pub fn default_progress_sink() -> Option<ProgressSink> {
+    DEFAULT_PROGRESS_SINK.get().cloned()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitXyzTileTaskResponse {
@@ -145,7 +154,7 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
 
     let pending_req = PendingExternalDownloadTaskRequest {
         dataset: XYZ_TILE_TASK_DATASET.to_owned(),
-        provider_label: format!("XYZ Tiles ({})", resolved.effective_source_key),
+        provider_label: human_xyz_provider_label(&resolved.effective_source_key),
         item_id: item_id.clone(),
         display_name: resolved.display_name.clone(),
         acquisition_datetime: None,
@@ -350,6 +359,13 @@ fn spawn_coordinator_for_task(
 pub fn install_xyz_tile_hooks(app: tauri::AppHandle, service: Arc<ApplicationService>) {
     let app_for_dir = app.clone();
     let app_for_sink = app;
+    let shared_sink: ProgressSink = {
+        let app_handle = app_for_sink.clone();
+        Arc::new(move |progress: &TileDownloadProgress| {
+            let _ = app_handle.emit(XYZ_TILE_PROGRESS_EVENT, progress);
+        })
+    };
+    let _ = DEFAULT_PROGRESS_SINK.set(Arc::clone(&shared_sink));
     install_xyz_tile_hooks_for_service_and_registry(
         service,
         Arc::new(move || {
@@ -357,13 +373,7 @@ pub fn install_xyz_tile_hooks(app: tauri::AppHandle, service: Arc<ApplicationSer
                 &app_for_dir.state::<crate::application::ApplicationServiceState>(),
             )
         }),
-        Arc::new(move || {
-            let app_handle = app_for_sink.clone();
-            let sink: ProgressSink = Arc::new(move |progress: &TileDownloadProgress| {
-                let _ = app_handle.emit(XYZ_TILE_PROGRESS_EVENT, progress);
-            });
-            Some(sink)
-        }),
+        Arc::new(move || Some(Arc::clone(&shared_sink))),
         XyzTileTaskRegistry::global(),
     );
 }
@@ -451,7 +461,7 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
                 });
             let pending_req = PendingExternalDownloadTaskRequest {
                 dataset: XYZ_TILE_TASK_DATASET.to_owned(),
-                provider_label: format!("XYZ Tiles ({})", resolved.effective_source_key),
+                provider_label: human_xyz_provider_label(&resolved.effective_source_key),
                 item_id: item.item_id.clone(),
                 display_name: item.display_name.clone(),
                 acquisition_datetime: None,

@@ -4937,6 +4937,41 @@ impl DesktopGeeAgentService {
                 }
             }
         }
+        if is_xyz_tiles && wants_download {
+            if let Some(spec_result) =
+                crate::xyz_tile_task::spec::try_build_agent_xyz_tile_spec(&req)
+            {
+                return match spec_result.and_then(|spec| {
+                    crate::xyz_tile_task::submit_xyz_tile_download_task(
+                        Arc::clone(&self.inner.0),
+                        app_data_dir.to_path_buf(),
+                        spec,
+                        crate::xyz_tile_task::default_progress_sink(),
+                    )
+                }) {
+                    Ok(submitted) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "open_geodata_query",
+                        "dataset": req.dataset,
+                        "queued": true,
+                        "async_task": true,
+                        "task_id": submitted.task_id,
+                        "revision": submitted.revision,
+                        "status": submitted.status,
+                        "total_tiles": submitted.total_tiles,
+                        "output_path": submitted.output_path,
+                        "export_format": submitted.export_format.as_str(),
+                        "message": "已创建后台瓦片下载任务并在下载中心实时追踪进度，可随时查看进度、暂停或取消。",
+                    })),
+                    Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "open_geodata_query",
+                        "dataset": req.dataset,
+                        "error": err,
+                    })),
+                };
+            }
+        }
         let started = std::time::Instant::now();
         match crate::geodata_tools::execute_open_geodata_query_with_cancel(
             app_data_dir,

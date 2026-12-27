@@ -927,3 +927,216 @@ pub fn is_safe_existing_file(path: &Path) -> Result<bool, String> {
     }
     Ok(meta.is_file())
 }
+
+/// Map an internal XYZ / Wayback source key to a clean human-readable provider label
+/// for Download Center persistence so raw snake_case tokens never leak into UI cards.
+pub fn human_xyz_provider_label(source_key: &str) -> String {
+    let trimmed = source_key.trim();
+    if wayback::parse_wayback_version_id(trimmed).is_some()
+        || trimmed.eq_ignore_ascii_case("esri_wayback")
+    {
+        return "Esri Wayback".to_owned();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "arcgis_satellite" | "arcgissatellite" | "esri_satellite" | "esri" => {
+            "Esri World Imagery".to_owned()
+        }
+        "arcgis_topo" | "arcgistopo" | "esri_topo" => "Esri World Topo".to_owned(),
+        "arcgis_street" | "arcgisstreet" | "esri_street" => "Esri World Street".to_owned(),
+        "eox_sentinel2_2024" | "eoxsentinel22024" | "eox_sentinel2" | "eoxsentinel2"
+        | "s2cloudless" => "EOX Sentinel-2 Cloudless".to_owned(),
+        "nasa_blue_marble" | "nasabluemarble" | "blue_marble" => "NASA Blue Marble".to_owned(),
+        "opentopomap" | "opentopo" => "OpenTopoMap".to_owned(),
+        "carto_light" | "cartolight" => "CARTO Positron".to_owned(),
+        "carto_dark" | "cartodark" => "CARTO Dark Matter".to_owned(),
+        "google_satellite" | "googlesatellite" | "google_sat" => "Google Satellite".to_owned(),
+        "google_hybrid" | "googlehybrid" => "Google Hybrid".to_owned(),
+        "google_map" | "googlemap" => "Google Map".to_owned(),
+        "gaode_satellite" | "gaodesatellite" => "Gaode Satellite".to_owned(),
+        "gaode_map" | "gaodemap" => "Gaode Map".to_owned(),
+        "tianditu_satellite" | "tianditusatellite" | "tianditu_img" => {
+            "Tianditu Imagery".to_owned()
+        }
+        "tianditu_vector" | "tiandituvector" | "tianditu_vec" => "Tianditu Vector".to_owned(),
+        "osm" | "osm_standard" | "openstreetmap" => "OpenStreetMap".to_owned(),
+        "custom" | "custom_xyz" | "custom_tms" => "Custom XYZ".to_owned(),
+        _ => "XYZ Tiles".to_owned(),
+    }
+}
+
+/// Convert an Agent `open_geodata_query` request for `xyz_satellite_tiles` into an
+/// async `XyzTileTaskSpec` when the target export format is natively supported by
+/// the Slice 1 streaming engine (`pmtiles`, `mbtiles`, `raw_folder`).
+///
+/// Returns `None` for mosaic / `gtiff` / `zip` / `vrt` requests so they stay on the
+/// existing synchronous path until Slice 3 streaming mosaic parity lands.
+pub fn try_build_agent_xyz_tile_spec(
+    req: &crate::geodata_tools::OpenGeodataQueryRequest,
+) -> Option<Result<XyzTileTaskSpec, String>> {
+    let raw_spec = req
+        .keyword
+        .as_deref()
+        .or(req.dem_product.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("arcgis_satellite:13");
+    let parts: Vec<&str> = raw_spec.split(':').map(str::trim).collect();
+    let first_token = parts.first().copied().unwrap_or("arcgis_satellite");
+    let source_key = first_token
+        .split('|')
+        .next()
+        .unwrap_or(first_token)
+        .trim()
+        .to_ascii_lowercase();
+
+    // Detect requested export format and mosaic flag from colon-separated tokens
+    // (e.g. `wayback_3692:15:nomosaic:pmtiles` or `arcgis_satellite:14:nomosaic:raw_folder`).
+    let mut explicit_format: Option<XyzExportFormat> = None;
+    let mut explicitly_nomosaic = false;
+    let mut explicitly_mosaic = false;
+    let mut parsed_zooms: Vec<u32> = Vec::new();
+
+    for (idx, token) in parts.iter().enumerate().skip(1) {
+        let lower = token.to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower == "nomosaic" || lower == "raw" || lower == "tiles" {
+            explicitly_nomosaic = true;
+            if lower == "raw" || lower == "tiles" {
+                explicit_format = Some(XyzExportFormat::RawFolder);
+            }
+            continue;
+        }
+        if lower == "mosaic" {
+            explicitly_mosaic = true;
+            continue;
+        }
+        if matches!(lower.as_str(), "pmtiles" | "pmtiles_v2" | "pmtiles_v3") {
+            explicit_format = Some(XyzExportFormat::Pmtiles);
+            continue;
+        }
+        if lower == "mbtiles" {
+            explicit_format = Some(XyzExportFormat::Mbtiles);
+            continue;
+        }
+        if matches!(lower.as_str(), "raw_folder" | "folder" | "directory") {
+            explicit_format = Some(XyzExportFormat::RawFolder);
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "gtiff" | "geotiff" | "tif" | "tiff" | "cog" | "png" | "jpg" | "jpeg" | "vrt" | "zip"
+        ) {
+            return None;
+        }
+        // Parse zoom list token (e.g. "15" or "12,13,14" or "12-14")
+        if idx == 1 || parsed_zooms.is_empty() {
+            let mut token_zooms = Vec::new();
+            let mut all_zoom_parts_valid = true;
+            for piece in lower.split(',') {
+                let piece = piece.trim().trim_start_matches('z');
+                if let Some((a, b)) = piece.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+                    {
+                        if start <= end && end <= XYZ_TILE_MAX_ZOOM_LIMIT && end - start <= 10 {
+                            for z in start..=end {
+                                token_zooms.push(z);
+                            }
+                            continue;
+                        }
+                    }
+                    all_zoom_parts_valid = false;
+                    break;
+                } else if let Ok(z) = piece.parse::<u32>() {
+                    if z <= XYZ_TILE_MAX_ZOOM_LIMIT {
+                        token_zooms.push(z);
+                        continue;
+                    }
+                    all_zoom_parts_valid = false;
+                    break;
+                } else {
+                    all_zoom_parts_valid = false;
+                    break;
+                }
+            }
+            if all_zoom_parts_valid && !token_zooms.is_empty() {
+                parsed_zooms.extend(token_zooms);
+            }
+        }
+    }
+
+    let export_format = match explicit_format {
+        Some(fmt) if fmt.is_slice1_native() => fmt,
+        None if explicitly_nomosaic && !explicitly_mosaic => XyzExportFormat::RawFolder,
+        _ => return None,
+    };
+
+    if parsed_zooms.is_empty() {
+        if let Some(y) = req.year {
+            if (1..=XYZ_TILE_MAX_ZOOM_LIMIT).contains(&y) {
+                parsed_zooms.push(y);
+            }
+        }
+    }
+    if parsed_zooms.is_empty() {
+        parsed_zooms.push(13);
+    }
+
+    let bbox = match req.bbox {
+        Some(b) => b,
+        None => {
+            return Some(Err(
+                "XYZ_MISSING_BBOX: xyz_satellite_tiles download requires a valid WGS84 bbox"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let output_dir = match req
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => dir.to_owned(),
+        None => {
+            return Some(Err(
+                "XYZ_MISSING_OUTPUT_DIR: output_path is required for xyz_satellite_tiles download"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let wayback_release = wayback::parse_wayback_version_id(&source_key).map(|id| id.to_string());
+    let zoom_tag = parsed_zooms
+        .iter()
+        .map(|z| format!("Z{z}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let provider_name = human_xyz_provider_label(&source_key);
+    let display_name = if let Some(ref rel) = wayback_release {
+        format!("{provider_name} #{rel} · {zoom_tag}")
+    } else {
+        format!("{provider_name} · {zoom_tag}")
+    };
+
+    Some(Ok(XyzTileTaskSpec {
+        source_key,
+        wayback_release,
+        custom_url_template: None,
+        bbox,
+        aoi_polygon_rings: None,
+        aoi_geojson: req.aoi_geojson.clone(),
+        zoom_levels: parsed_zooms,
+        export_format,
+        output_dir,
+        output_name: None,
+        max_qps: None,
+        concurrency: None,
+        resume: true,
+        custom_headers: None,
+        display_name: Some(display_name),
+        allow_loopback_for_test: false,
+    }))
+}

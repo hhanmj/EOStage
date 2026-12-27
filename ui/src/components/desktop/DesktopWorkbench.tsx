@@ -408,6 +408,11 @@ import {
   setPreferredActiveResourceId,
 } from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
+import { planXyzTileAsyncSubmission } from "@/lib/xyzTileSubmitPlanner";
+import {
+  seedXyzTileProgress,
+  subscribeXyzTilePhaseTransition,
+} from "@/lib/xyzTileProgressStore";
 import type {
   AgentSessionSummary,
   AgentStopAllResult,
@@ -3190,6 +3195,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     },
     [c1Tasks, taskOverviewSource]
   );
+
+  useEffect(() => {
+    let lastRefreshAt = 0;
+    let pendingTimer: number | null = null;
+    const unsubscribe = subscribeXyzTilePhaseTransition(() => {
+      const now = Date.now();
+      const elapsed = now - lastRefreshAt;
+      if (elapsed >= 300) {
+        lastRefreshAt = now;
+        void taskOverviewSource.refreshNow().catch(() => {});
+        return;
+      }
+      if (pendingTimer === null && typeof window !== "undefined") {
+        pendingTimer = window.setTimeout(() => {
+          pendingTimer = null;
+          lastRefreshAt = Date.now();
+          void taskOverviewSource.refreshNow().catch(() => {});
+        }, 300 - elapsed);
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (pendingTimer !== null && typeof window !== "undefined") {
+        window.clearTimeout(pendingTimer);
+      }
+    };
+  }, [taskOverviewSource]);
   const [creatingItemIds, setCreatingItemIds] = useState<Set<string>>(new Set());
   const [batchCreating, setBatchCreating] = useState<boolean>(false);
   const [taskOutcomeNotice, setTaskOutcomeNotice] = useState<TaskOutcomeNotice | null>(null);
@@ -16700,6 +16732,76 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   singleXyzSnap?.resourceId ||
                   multiXyzSnaps?.[0]?.resourceId ||
                   activeResourceIdRef.current;
+                const plannerSnaps = multiXyzSnaps ?? (singleXyzSnap ? [singleXyzSnap] : []);
+                const asyncPlan = planXyzTileAsyncSubmission(plannerSnaps, cleanOut);
+                let submitXyzTaskFn:
+                  | ((
+                      spec: import("@/lib/xyzTileProgressStore").XyzTileTaskSpec,
+                    ) => Promise<import("@/lib/xyzTileProgressStore").SubmitXyzTileTaskResponse>)
+                  | undefined;
+                try {
+                  submitXyzTaskFn = getDesktopShellBridge().application.xyzTilesSubmitTask;
+                } catch {
+                  submitXyzTaskFn = undefined;
+                }
+                if (asyncPlan.mode === "async" && typeof submitXyzTaskFn === "function") {
+                  const submitFn = submitXyzTaskFn;
+                  const runAsyncXyzSubmit = async (
+                    dirToken: ReturnType<typeof beginOptimisticLastDownloadDir> | null,
+                  ) => {
+                    let createdCount = 0;
+                    setDownloadBusy(true);
+                    try {
+                      for (const spec of asyncPlan.specs) {
+                        const resp = await submitFn(spec);
+                        createdCount += 1;
+                        seedXyzTileProgress(resp.progress);
+                      }
+                      rememberLastDownloadDir(cleanOut);
+                      void taskOverviewSource.refreshNow().catch(() => {});
+                    } catch (cause) {
+                      if (createdCount === 0 && dirToken) {
+                        rollbackLastDownloadDirIfEpoch(dirToken.epoch, dirToken.previousDir);
+                      }
+                      const message =
+                        cause instanceof Error && cause.message.trim()
+                          ? cause.message
+                          : formatBridgeErrorValue(cause);
+                      const accountAction = resolveAccountActionFromError(cause, xyzResourceId);
+                      const errPrepId = `prep-xyz-err-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                      const failedPrep: DesktopPendingDownloadPreparation = {
+                        id: errPrepId,
+                        title: humanPreparationTitle(xyzResourceId),
+                        count: asyncPlan.specs.length,
+                        outputRoot: cleanOut,
+                        status: "failed",
+                        createdAtMs: Date.now(),
+                        baselineTaskIds: snapshotBaselineTaskIds(),
+                        resourceId: xyzResourceId,
+                        error: message,
+                        actionAccountId: accountAction.actionAccountId,
+                        actionLabel: accountAction.actionLabel,
+                        onRetry: () => {
+                          setPendingDownloadPreparations((prev) =>
+                            prev.filter((item) => item.id !== errPrepId),
+                          );
+                          const retryToken = cleanOut
+                            ? beginOptimisticLastDownloadDir(cleanOut)
+                            : null;
+                          void runAsyncXyzSubmit(retryToken);
+                        },
+                      };
+                      setPendingDownloadPreparations((prev) => [failedPrep, ...prev]);
+                      setTaskOutcomeNotice({ tone: "danger", text: message });
+                    } finally {
+                      setDownloadBusy(false);
+                    }
+                  };
+                  setDownloadConfirmationDraft(null);
+                  setDownloadDrawerOpen(true);
+                  void runAsyncXyzSubmit(dedicatedOptimisticDirToken);
+                  return;
+                }
                 const prepId = `prep-xyz-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
                 const xyzCount = multiXyzSnaps?.length || targetIds.length || 1;
                 let xyzAttemptCount = 0;

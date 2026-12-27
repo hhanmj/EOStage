@@ -2257,3 +2257,73 @@ fn codex_p2_vector_tile_pbf_format_propagated_to_mbtiles_and_raw_folder() {
     let _ = srv_handle.join();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn human_xyz_provider_label_maps_known_sources_without_leaking_snake_case() {
+    use crate::xyz_tile_task::spec::human_xyz_provider_label;
+    assert_eq!(human_xyz_provider_label("wayback_43291"), "Esri Wayback");
+    assert_eq!(human_xyz_provider_label("esri_wayback"), "Esri Wayback");
+    assert_eq!(
+        human_xyz_provider_label("arcgis_satellite"),
+        "Esri World Imagery"
+    );
+    assert_eq!(
+        human_xyz_provider_label("google_satellite"),
+        "Google Satellite"
+    );
+    assert_eq!(
+        human_xyz_provider_label("tianditu_satellite"),
+        "Tianditu Imagery"
+    );
+    assert_eq!(human_xyz_provider_label("osm"), "OpenStreetMap");
+    assert_eq!(human_xyz_provider_label("custom_xyz"), "Custom XYZ");
+}
+
+#[test]
+fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() {
+    use crate::xyz_tile_task::spec::try_build_agent_xyz_tile_spec;
+    let base_req = |keyword: &str| -> crate::geodata_tools::OpenGeodataQueryRequest {
+        serde_json::from_value(serde_json::json!({
+            "dataset": "xyz_satellite_tiles",
+            "keyword": keyword,
+            "bbox": [114.2, 30.5, 114.3, 30.6],
+            "output_path": "/tmp/eostage-test-xyz-agent",
+            "tool_name": "download"
+        }))
+        .expect("valid OpenGeodataQueryRequest json")
+    };
+
+    // PMTiles Wayback -> native async spec
+    let wb_req = base_req("wayback_3692:15:nomosaic:pmtiles");
+    let wb_spec = try_build_agent_xyz_tile_spec(&wb_req)
+        .expect("pmtiles should route to async engine")
+        .expect("valid wayback spec");
+    assert_eq!(wb_spec.source_key, "wayback_3692");
+    assert_eq!(wb_spec.wayback_release.as_deref(), Some("3692"));
+    assert_eq!(wb_spec.zoom_levels, vec![15]);
+    assert_eq!(wb_spec.export_format, XyzExportFormat::Pmtiles);
+    assert!(wb_spec
+        .display_name
+        .as_deref()
+        .unwrap_or("")
+        .contains("Esri Wayback #3692"));
+
+    // MBTiles multi-zoom -> native async spec
+    let mb_req = base_req("arcgis_satellite:13-14:nomosaic:mbtiles");
+    let mb_spec = try_build_agent_xyz_tile_spec(&mb_req)
+        .expect("mbtiles should route to async engine")
+        .expect("valid mbtiles spec");
+    assert_eq!(mb_spec.zoom_levels, vec![13, 14]);
+    assert_eq!(mb_spec.export_format, XyzExportFormat::Mbtiles);
+
+    // Raw folder nomosaic -> native async spec
+    let raw_req = base_req("osm:14:nomosaic");
+    let raw_spec = try_build_agent_xyz_tile_spec(&raw_req)
+        .expect("nomosaic should route to raw_folder async engine")
+        .expect("valid raw spec");
+    assert_eq!(raw_spec.export_format, XyzExportFormat::RawFolder);
+
+    // Mosaic / GeoTIFF / ZIP -> None (stays on legacy path until Slice 3)
+    assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:mosaic:gtiff")).is_none());
+    assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:zip")).is_none());
+}

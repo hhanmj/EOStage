@@ -1,5 +1,6 @@
 import { isOrbitTaskRecord } from "../../shell/api/orbitTask.ts";
 import { t } from "../../i18n/index.ts";
+import { humanXyzSourceLabel } from "../../lib/xyzTileSubmitPlanner.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import type {
   TaskCardSummaryStitchOutcome,
@@ -1534,6 +1535,9 @@ export function normalizeTaskProviderLabel(
   }
   const raw = (provider || "").trim();
   if (!raw) return "";
+  if (/^XYZ Tiles \(/i.test(raw) || raw.toLowerCase() === "open_geodata.xyz_tiles") {
+    return raw.toLowerCase() === "open_geodata.xyz_tiles" ? "XYZ Tiles" : humanXyzSourceLabel(raw);
+  }
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
   if (mapped) return mapped;
   if (isInternalDatasetId(raw)) return "";

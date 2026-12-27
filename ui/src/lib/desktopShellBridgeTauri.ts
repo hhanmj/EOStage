@@ -697,6 +697,7 @@ type ApplicationCommand =
   | "application_create_task"
   | "application_preview_all_match_task"
   | "application_create_all_match_task"
+  | "application_xyz_tiles_submit_task"
   | "application_task_action"
   | "application_task_overview"
   | "application_account_session_statuses"
@@ -5762,6 +5763,12 @@ export function createTauriDesktopShellBridge(
         },
         taskAction: (taskId: string, revision: number, action: "pause" | "resume" | "retry" | "cancel" | "archive") =>
           dependencies.invoke("application_task_action", { taskId, revision, action }) as Promise<TaskRef>,
+        xyzTilesSubmitTask: (
+          spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+        ) =>
+          dependencies.invoke("application_xyz_tiles_submit_task", {
+            spec,
+          }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>,
         taskItemAction: (
           taskId: string,
           revision: number | null,
