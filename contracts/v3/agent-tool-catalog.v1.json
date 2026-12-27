@@ -1418,7 +1418,7 @@
   {
    "tool_id": "export_spatial_vector",
    "version": 1,
-   "description": "Write a new GeoJSON, KML, KMZ or Shapefile bundle of WGS84 features into the authorized export folder; an existing bundle stem is never overwritten",
+   "description": "Write a new GeoJSON, KML, KMZ or Shapefile bundle of WGS84 features (or the bound full-precision working_aoi via use_working_aoi: true) into the authorized export folder; an existing bundle stem is never overwritten",
    "target_command": "application_export_spatial_vector",
    "input_ref": "AgentExportVectorInput",
    "output_ref": "AgentVectorExportOutput",

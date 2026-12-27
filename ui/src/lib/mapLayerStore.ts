@@ -585,6 +585,37 @@ export function selectActiveSwipePair(
   };
 }
 
+function isDeepEqualJsonValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null) return a == null && b == null;
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== "object") return false;
+  if (depth > 32) return false;
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray !== bIsArray) return false;
+  if (aIsArray) {
+    const arrA = a as unknown[];
+    const arrB = b as unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!isDeepEqualJsonValue(arrA[i], arrB[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!isDeepEqualJsonValue(objA[key], objB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
 /**
  * Synchronizes derived Workbench layers (AOI, search footprints, pinned previews,
  * GEE overlays, Agent synced layers, DEM/geodata, local PMTiles) into the workspace
@@ -676,6 +707,7 @@ export function syncDerivedMapLayers(
         const b = nextLayersById[id];
         if (!a || !b) return false;
         return (
+          a.kind === b.kind &&
           a.title === b.title &&
           a.subtitle === b.subtitle &&
           a.visible === b.visible &&
@@ -689,7 +721,8 @@ export function syncDerivedMapLayers(
           a.source.bbox?.west === b.source.bbox?.west &&
           a.source.bbox?.east === b.source.bbox?.east &&
           a.source.bbox?.south === b.source.bbox?.south &&
-          a.source.bbox?.north === b.source.bbox?.north
+          a.source.bbox?.north === b.source.bbox?.north &&
+          isDeepEqualJsonValue(a.source.geojson, b.source.geojson)
         );
       })
     ) {

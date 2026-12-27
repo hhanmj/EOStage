@@ -12648,22 +12648,132 @@ pub async fn application_export_spatial_vector(
     window: tauri::WebviewWindow,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, ShellError> {
+    use insar_agent::host::UnifiedApplication as _;
+
     validate_application_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
             .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
+        insar_agent::local_files::validate_vector_export_source_exclusivity(&request).map_err(
+            |error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_VECTOR_FAILED",
+                    error.to_string(),
+                )
+            },
+        )?;
         let app = window.app_handle().clone();
         let default_root = crate::agent::default_agent_export_root(
             &app.state::<crate::application::ApplicationServiceState>(),
         );
-        insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
-            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+        let result = if request.use_working_aoi == Some(true) {
+            let working_aoi = app
+                .state::<crate::agent::AgentHostState>()
+                .application()
+                .application_working_aoi()
+                .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_FAILED"))?;
+            insar_agent::local_files::export_spatial_vector_with_working_aoi(
+                &request,
+                &working_aoi,
+                default_root.as_deref(),
+            )
+        } else {
+            insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
+        };
+        result
+            .map(|(primary_path, exported)| {
+                app.state::<crate::agent::AgentHostState>()
+                    .record_exported_file(primary_path);
+                serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null)
+            })
             .map_err(|error| {
                 ShellError::application_service_with_context(
                     "V3_EXPORT_VECTOR_FAILED",
                     error.to_string(),
                 )
             })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// User-initiated one-click vector export from the Layer Stack UI (AOI or
+/// loaded local vector overlays) into the authorized export directory.
+#[tauri::command]
+pub async fn application_export_workbench_vector(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
+        if request.use_working_aoi == Some(true) {
+            return Err(ShellError::application_service_with_context(
+                "V3_EXPORT_VECTOR_FAILED",
+                "use_working_aoi: workbench export requires explicit features for the active workspace"
+                    .to_string(),
+            ));
+        }
+        if request
+            .batch_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(ShellError::application_service_with_context(
+                "V3_EXPORT_VECTOR_FAILED",
+                "batch_id: workbench export requires explicit features for the active workspace"
+                    .to_string(),
+            ));
+        }
+        insar_agent::local_files::validate_vector_export_source_exclusivity(&request).map_err(
+            |error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_VECTOR_FAILED",
+                    error.to_string(),
+                )
+            },
+        )?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        let resolved_dir = crate::local_file_actions::resolve_workbench_export_directory(
+            request.output_dir.as_deref(),
+            default_root.as_deref(),
+        )
+        .map_err(|code| ShellError::application_service_with_context("V3_EXPORT_VECTOR_FAILED", code))?;
+        let confined_request = insar_agent::local_files::ExportVectorInput {
+            filename: request.filename,
+            format: request.format,
+            features: request.features,
+            output_dir: Some(resolved_dir.to_string_lossy().to_string()),
+            batch_id: None,
+            selected_only: request.selected_only,
+            use_working_aoi: None,
+        };
+        let (primary_path, exported) = insar_agent::local_files::export_spatial_vector(
+            &confined_request,
+            default_root.as_deref(),
+        )
+        .map_err(|error| {
+            ShellError::application_service_with_context(
+                "V3_EXPORT_VECTOR_FAILED",
+                error.to_string(),
+            )
+        })?;
+        app.state::<crate::agent::AgentHostState>()
+            .record_exported_file(primary_path);
+        Ok(serde_json::json!({
+            "ok": true,
+            "path": exported.path,
+            "filename": exported.filename,
+            "format": exported.format,
+            "feature_count": exported.feature_count,
+            "size_bytes": exported.size_bytes,
+            "renamed_from_existing": exported.renamed_from_existing,
+            "companion_files": exported.companion_files,
+        }))
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -17,11 +18,18 @@ import {
   MapPinned,
   Palette,
   PencilRuler,
+  Download,
+  FolderOpen,
   Pin,
   PinOff,
   Trash2,
+  X,
 } from "lucide-react";
-import type { Bbox } from "@/lib/bridge";
+import type {
+  Bbox,
+  ExportWorkbenchVectorResult,
+  SpatialVectorExportFormat,
+} from "@/lib/bridge";
 import { useI18n } from "@/i18n";
 import { splitFilenameMiddle } from "@/lib/filenameTruncate";
 import {
@@ -119,6 +127,14 @@ export interface GisLayerManagerPanelProps {
    * with the colorbar card.
    */
   hasColorbarLegend?: boolean;
+  /** Exports an AOI or local/GEE vector layer to GeoJSON / KML / KMZ / Shapefile. */
+  onExportVectorLayer?: (
+    layer: MapLayerRecord,
+    format: SpatialVectorExportFormat,
+    features: Record<string, unknown>[],
+  ) => Promise<ExportWorkbenchVectorResult>;
+  /** Reveals an exported file in Finder / File Explorer. */
+  onRevealExportedFile?: (path: string) => Promise<unknown> | void;
 }
 
 type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector";
@@ -386,6 +402,203 @@ const FOOTER_MANAGED_KINDS = new Set<MapLayerRecord["kind"]>(["basemap", "place_
  * opacity slider, one-click Zoom to Layer & Set as AOI actions, conditional L/R
  * swipe slots, pixel probe toggle, and collapsible basemap footer.
  */
+
+const SPATIAL_VECTOR_EXPORT_FORMATS = [
+  { format: "geojson", labelKey: "panels.map.layerManagerExportFormatGeojson", ext: ".geojson" },
+  { format: "kml", labelKey: "panels.map.layerManagerExportFormatKml", ext: ".kml" },
+  { format: "kmz", labelKey: "panels.map.layerManagerExportFormatKmz", ext: ".kmz" },
+  { format: "shp", labelKey: "panels.map.layerManagerExportFormatShp", ext: ".shp" },
+] as const;
+
+const NON_EXPORTABLE_VECTOR_KINDS = new Set<string>([
+  "gee_raster",
+  "local_raster",
+  "preview",
+  "dem_geodata",
+  "local_pmtiles",
+  "basemap",
+  "terrain",
+  "scene_footprint",
+  "agent_synced",
+  "place_labels",
+]);
+
+const BASE_GEOJSON_GEOMETRY_DEPTH: Record<string, number> = {
+  Point: 0,
+  MultiPoint: 1,
+  LineString: 1,
+  MultiLineString: 2,
+  Polygon: 2,
+  MultiPolygon: 3,
+};
+
+const MAX_EXPORT_FILENAME_STEM_BYTES = 96;
+
+function truncateUtf8ByCodePoints(input: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  let out = "";
+  let byteCount = 0;
+  for (const ch of Array.from(input)) {
+    const chBytes = encoder.encode(ch).length;
+    if (byteCount + chBytes > maxBytes) break;
+    out += ch;
+    byteCount += chBytes;
+  }
+  return out;
+}
+
+export function deriveVectorExportFilenameStem(title: string): string {
+  const stripped = title
+    .trim()
+    .replace(/\.(geojson|json|kml|kmz|shp|zip)$/i, "")
+    .replace(/[\\/:*?"<>|\s]+/g, "_")
+    .replace(/^[_.-]+|[_.-]+$/g, "");
+  const bounded = truncateUtf8ByCodePoints(stripped, MAX_EXPORT_FILENAME_STEM_BYTES).replace(
+    /[_.-]+$/g,
+    "",
+  );
+  return bounded.length > 0 ? bounded : "layer_export";
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasValidCoordinatesAtDepth(value: unknown, depth: number): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  if (depth === 0) {
+    return (
+      value.length >= 2 &&
+      typeof value[0] === "number" &&
+      Number.isFinite(value[0]) &&
+      typeof value[1] === "number" &&
+      Number.isFinite(value[1])
+    );
+  }
+  return value.every((child) => hasValidCoordinatesAtDepth(child, depth - 1));
+}
+
+function flattenExportableBaseGeometries(
+  geometry: unknown,
+  nestingDepth = 0,
+): Record<string, unknown>[] {
+  if (nestingDepth > 16 || !isPlainRecord(geometry)) return [];
+  const geomType = typeof geometry.type === "string" ? geometry.type : "";
+  if (geomType === "GeometryCollection") {
+    if (!Array.isArray(geometry.geometries)) return [];
+    const flattened: Record<string, unknown>[] = [];
+    for (const child of geometry.geometries) {
+      flattened.push(...flattenExportableBaseGeometries(child, nestingDepth + 1));
+    }
+    return flattened;
+  }
+  const coordDepth = BASE_GEOJSON_GEOMETRY_DEPTH[geomType];
+  if (coordDepth === undefined) return [];
+  if (!hasValidCoordinatesAtDepth(geometry.coordinates, coordDepth)) return [];
+  return [geometry];
+}
+
+export function buildExportableVectorFeatures(
+  layer: MapLayerRecord,
+  geeLayer?: GeeMapLayerItem | null,
+): Record<string, unknown>[] {
+  const rawGeojson = layer.source?.geojson ?? geeLayer?.vectorGeoJson ?? null;
+  const baseProps: Record<string, unknown> = { name: layer.title };
+  if (layer.subtitle) baseProps.subtitle = layer.subtitle;
+  if (layer.kind === "aoi" || layer.origin === "aoi") baseProps.source = "working_aoi";
+
+  if (isPlainRecord(rawGeojson)) {
+    const rawType = typeof rawGeojson.type === "string" ? rawGeojson.type : "";
+    if (rawType === "FeatureCollection" && Array.isArray(rawGeojson.features)) {
+      const features: Record<string, unknown>[] = [];
+      for (const item of rawGeojson.features) {
+        if (!isPlainRecord(item) || !isPlainRecord(item.geometry)) continue;
+        const existingProps = isPlainRecord(item.properties) ? item.properties : {};
+        const mergedProps = existingProps.name
+          ? existingProps
+          : { ...baseProps, ...existingProps };
+        for (const baseGeom of flattenExportableBaseGeometries(item.geometry)) {
+          features.push({
+            type: "Feature",
+            properties: mergedProps,
+            geometry: baseGeom,
+          });
+        }
+      }
+      if (features.length > 0) return features;
+    } else if (rawType === "Feature" && isPlainRecord(rawGeojson.geometry)) {
+      const existingProps = isPlainRecord(rawGeojson.properties) ? rawGeojson.properties : {};
+      const mergedProps = existingProps.name
+        ? existingProps
+        : { ...baseProps, ...existingProps };
+      const flattened = flattenExportableBaseGeometries(rawGeojson.geometry).map((baseGeom) => ({
+        type: "Feature",
+        properties: mergedProps,
+        geometry: baseGeom,
+      }));
+      if (flattened.length > 0) return flattened;
+    } else {
+      const flattened = flattenExportableBaseGeometries(rawGeojson).map((baseGeom) => ({
+        type: "Feature",
+        properties: baseProps,
+        geometry: baseGeom,
+      }));
+      if (flattened.length > 0) return flattened;
+    }
+  }
+
+  const bbox = layer.source?.bbox;
+  if (
+    (layer.kind === "aoi" || layer.origin === "aoi") &&
+    bbox &&
+    Number.isFinite(bbox.west) &&
+    Number.isFinite(bbox.south) &&
+    Number.isFinite(bbox.east) &&
+    Number.isFinite(bbox.north) &&
+    bbox.west < bbox.east &&
+    bbox.south < bbox.north
+  ) {
+    return [
+      {
+        type: "Feature",
+        properties: {
+          ...baseProps,
+          bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [bbox.west, bbox.south],
+              [bbox.east, bbox.south],
+              [bbox.east, bbox.north],
+              [bbox.west, bbox.north],
+              [bbox.west, bbox.south],
+            ],
+          ],
+        },
+      },
+    ];
+  }
+
+  return [];
+}
+
+export function isVectorLayerExportable(
+  layer: MapLayerRecord,
+  geeLayer?: GeeMapLayerItem | null,
+): boolean {
+  if (NON_EXPORTABLE_VECTOR_KINDS.has(layer.kind)) return false;
+  const isCandidate =
+    layer.kind === "aoi" ||
+    layer.origin === "aoi" ||
+    layer.kind === "gee_vector" ||
+    layer.kind === "external_vector" ||
+    layer.group === "vector";
+  if (!isCandidate) return false;
+  return buildExportableVectorFeatures(layer, geeLayer).length > 0;
+}
+
 export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   const { t } = useI18n();
   const panelId = useId();
@@ -562,13 +775,255 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   const restyleOpenIdRef = useRef<string | null>(null);
   restyleOpenIdRef.current = restyleOpenId;
   const sessionId = resolveSessionIdFromWorkspaceId(props.workspaceId);
+  const [exportMenuLayerId, setExportMenuLayerId] = useState<string | null>(null);
+  const [exportMenuPosition, setExportMenuPosition] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    placement: "down" | "up";
+  } | null>(null);
+  const [exportBusyByLayerId, setExportBusyByLayerId] = useState<Record<string, boolean>>({});
+  const [exportFeedbackByLayerId, setExportFeedbackByLayerId] = useState<
+    Record<string, { ok: boolean; message: string; outputPath?: string }>
+  >({});
+  const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const exportMenuPortalRef = useRef<HTMLDivElement | null>(null);
+  const exportBusyRef = useRef<Record<string, boolean>>({});
+  const exportEpochRef = useRef(0);
+
+  const activeAoiLayer = workspace.layersById["aoi:active"];
+  const activeAoiFingerprint = useMemo(() => {
+    if (!activeAoiLayer) return "";
+    const bbox = activeAoiLayer.source?.bbox;
+    const bboxKey = bbox ? `${bbox.west},${bbox.south},${bbox.east},${bbox.north}` : "";
+    const geojson = activeAoiLayer.source?.geojson;
+    let geomKey = "";
+    if (isPlainRecord(geojson)) {
+      const rawType = typeof geojson.type === "string" ? geojson.type : "";
+      const serialized = JSON.stringify(geojson);
+      let hash = 2166136261;
+      for (let i = 0; i < serialized.length; i += 1) {
+        hash ^= serialized.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      geomKey = `${rawType}:${serialized.length}:${(hash >>> 0).toString(16)}`;
+    }
+    return `${activeAoiLayer.title}|${activeAoiLayer.subtitle ?? ""}|${bboxKey}|${geomKey}`;
+  }, [activeAoiLayer]);
+  const activeAoiFingerprintRef = useRef(activeAoiFingerprint);
+
+  useEffect(() => {
+    const prev = activeAoiFingerprintRef.current;
+    activeAoiFingerprintRef.current = activeAoiFingerprint;
+    if (prev !== activeAoiFingerprint) {
+      setExportFeedbackByLayerId((current) => {
+        if (!current["aoi:active"]) return current;
+        const next = { ...current };
+        delete next["aoi:active"];
+        return next;
+      });
+    }
+  }, [activeAoiFingerprint]);
 
   useEffect(() => {
     restyleReqSeqRef.current += 1;
+    exportEpochRef.current += 1;
+    exportBusyRef.current = {};
     setRestyleOpenId(null);
     setRestyleBusyId(null);
     setRestyleError(null);
+    setExportMenuLayerId(null);
+    setExportMenuPosition(null);
+    setExportBusyByLayerId({});
+    setExportFeedbackByLayerId({});
   }, [props.workspaceId]);
+
+  const activeExportMenuLayer = useMemo(() => {
+    if (exportMenuLayerId === null) return null;
+    if (expandedId !== exportMenuLayerId) return null;
+    const targetLayer = orderedLayers.find((item) => item.id === exportMenuLayerId);
+    if (!targetLayer) return null;
+    const groupKey = resolveLayerSourceKindGroup(targetLayer);
+    if (collapsedGroups[groupKey]) return null;
+    const targetGeeLayer = targetLayer.source.geeLayerId
+      ? workspace.cloud.layers.find((item) => item.id === targetLayer.source.geeLayerId) ?? null
+      : null;
+    if (!props.onExportVectorLayer || !isVectorLayerExportable(targetLayer, targetGeeLayer)) {
+      return null;
+    }
+    return targetLayer;
+  }, [
+    collapsedGroups,
+    expandedId,
+    exportMenuLayerId,
+    orderedLayers,
+    props.onExportVectorLayer,
+    workspace.cloud.layers,
+  ]);
+  const effectiveExportMenuLayerId = activeExportMenuLayer?.id ?? null;
+
+  useEffect(() => {
+    if (exportMenuLayerId !== null && effectiveExportMenuLayerId === null) {
+      setExportMenuLayerId(null);
+      setExportMenuPosition(null);
+    }
+  }, [effectiveExportMenuLayerId, exportMenuLayerId]);
+
+  useLayoutEffect(() => {
+    if (effectiveExportMenuLayerId === null) {
+      setExportMenuPosition(null);
+      return;
+    }
+    const computePosition = () => {
+      const trigger = exportMenuTriggerRef.current;
+      if (!trigger) {
+        setExportMenuPosition(null);
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const menuWidth = 160;
+      const menuEstHeight = 136;
+      const pad = 8;
+      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+      const spaceBelow = viewportHeight - rect.bottom;
+      const flipUp = spaceBelow < menuEstHeight + pad && rect.top > spaceBelow;
+      const left = Math.max(pad, Math.min(rect.left, viewportWidth - menuWidth - pad));
+      if (flipUp) {
+        setExportMenuPosition({
+          bottom: Math.max(pad, viewportHeight - rect.top + 4),
+          left,
+          placement: "up",
+        });
+      } else {
+        setExportMenuPosition({
+          top: Math.max(pad, rect.bottom + 4),
+          left,
+          placement: "down",
+        });
+      }
+    };
+    computePosition();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setExportMenuLayerId(null);
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node) {
+        if (exportMenuTriggerRef.current?.contains(target)) return;
+        if (exportMenuPortalRef.current?.contains(target)) return;
+      }
+      setExportMenuLayerId(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", computePosition);
+    window.addEventListener("scroll", computePosition, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", computePosition);
+      window.removeEventListener("scroll", computePosition, true);
+    };
+  }, [effectiveExportMenuLayerId]);
+
+  const handleExportVectorFormat = async (
+    layer: MapLayerRecord,
+    geeLayer: GeeMapLayerItem | null,
+    format: SpatialVectorExportFormat,
+  ) => {
+    setExportMenuLayerId(null);
+    if (exportBusyRef.current[layer.id]) {
+      return;
+    }
+    const features = buildExportableVectorFeatures(layer, geeLayer);
+    if (features.length === 0) {
+      setExportFeedbackByLayerId((prev) => ({
+        ...prev,
+        [layer.id]: {
+          ok: false,
+          message: t("panels.map.layerManagerExportNoGeometry"),
+        },
+      }));
+      return;
+    }
+    if (!props.onExportVectorLayer) {
+      setExportFeedbackByLayerId((prev) => ({
+        ...prev,
+        [layer.id]: {
+          ok: false,
+          message: t("panels.map.layerManagerExportDesktopOnly"),
+        },
+      }));
+      return;
+    }
+    const reqEpoch = exportEpochRef.current;
+    const reqAoiFingerprint = layer.id === "aoi:active" ? activeAoiFingerprintRef.current : null;
+    exportBusyRef.current[layer.id] = true;
+    setExportBusyByLayerId((prev) => ({ ...prev, [layer.id]: true }));
+    try {
+      const result = await props.onExportVectorLayer(layer, format, features);
+      if (exportEpochRef.current !== reqEpoch) return;
+      if (reqAoiFingerprint !== null && activeAoiFingerprintRef.current !== reqAoiFingerprint) {
+        return;
+      }
+      if (result.ok) {
+        const outputPath = typeof result.path === "string" ? result.path : undefined;
+        setExportFeedbackByLayerId((prev) => ({
+          ...prev,
+          [layer.id]: {
+            ok: true,
+            message: t("panels.map.layerManagerExportSuccess", {
+              path: outputPath ?? "",
+            }),
+            outputPath,
+          },
+        }));
+      } else {
+        const detail =
+          typeof result.error === "string" && result.error.trim().length > 0
+            ? result.error.trim()
+            : "Unknown error";
+        setExportFeedbackByLayerId((prev) => ({
+          ...prev,
+          [layer.id]: {
+            ok: false,
+            message: t("panels.map.layerManagerExportFailed", { error: detail }),
+          },
+        }));
+      }
+    } catch (error) {
+      if (exportEpochRef.current !== reqEpoch) return;
+      if (reqAoiFingerprint !== null && activeAoiFingerprintRef.current !== reqAoiFingerprint) {
+        return;
+      }
+      const detail =
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message.trim()
+          : "Unknown error";
+      setExportFeedbackByLayerId((prev) => ({
+        ...prev,
+        [layer.id]: {
+          ok: false,
+          message: t("panels.map.layerManagerExportFailed", { error: detail }),
+        },
+      }));
+    } finally {
+      if (exportEpochRef.current === reqEpoch) {
+        delete exportBusyRef.current[layer.id];
+        setExportBusyByLayerId((prev) => {
+          if (!prev[layer.id]) return prev;
+          const next = { ...prev };
+          delete next[layer.id];
+          return next;
+        });
+      }
+    }
+  };
 
   const openRestyleFor = (geeLayer: GeeMapLayerItem) => {
     if (geeLayer.operation === "before" || geeLayer.operation === "after") return;
@@ -1084,6 +1539,85 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </button>
               )}
 
+              {Boolean(props.onExportVectorLayer) && isVectorLayerExportable(layer, geeLayer) && (
+                <div className="relative">
+                  <button
+                    ref={effectiveExportMenuLayerId === layer.id ? exportMenuTriggerRef : undefined}
+                    type="button"
+                    data-testid={`gis-layer-export-trigger-${layer.id}`}
+                    disabled={Boolean(exportBusyByLayerId[layer.id])}
+                    aria-haspopup="menu"
+                    aria-expanded={effectiveExportMenuLayerId === layer.id}
+                    aria-label={t("panels.map.layerManagerExportAria", { title: displayTitle })}
+                    onClick={() => {
+                      setExportMenuPosition(null);
+                      setExportMenuLayerId((current) => (current === layer.id ? null : layer.id));
+                    }}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50",
+                      effectiveExportMenuLayerId === layer.id
+                        ? "border-sp-accent-line bg-sp-accent-bg text-sp-accent-text"
+                        : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                    )}
+                  >
+                    <Download className="h-3 w-3 shrink-0" />
+                    <span>
+                      {exportBusyByLayerId[layer.id]
+                        ? t("panels.map.layerManagerExportBusy")
+                        : t("panels.map.layerManagerExport")}
+                    </span>
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+                  </button>
+                  {effectiveExportMenuLayerId === layer.id &&
+                    exportMenuPosition !== null &&
+                    (() => {
+                      const menuNode = (
+                        <div
+                          ref={exportMenuPortalRef}
+                          role="menu"
+                          data-testid={`gis-layer-export-menu-${layer.id}`}
+                          data-placement={exportMenuPosition.placement}
+                          style={{
+                            position: "fixed",
+                            left: `${exportMenuPosition.left}px`,
+                            top:
+                              exportMenuPosition.top !== undefined
+                                ? `${exportMenuPosition.top}px`
+                                : undefined,
+                            bottom:
+                              exportMenuPosition.bottom !== undefined
+                                ? `${exportMenuPosition.bottom}px`
+                                : undefined,
+                            zIndex: 1600,
+                          }}
+                          className="min-w-[152px] rounded-sp-md border border-sp-line bg-sp-surface py-1 shadow-lg"
+                        >
+                          {SPATIAL_VECTOR_EXPORT_FORMATS.map((entry) => (
+                            <button
+                              key={entry.format}
+                              type="button"
+                              role="menuitem"
+                              data-testid={`gis-layer-export-format-${layer.id}-${entry.format}`}
+                              onClick={() => {
+                                void handleExportVectorFormat(layer, geeLayer ?? null, entry.format);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:bg-sp-hover"
+                            >
+                              <span>{t(entry.labelKey)}</span>
+                              <span className="font-mono text-[11px] text-sp-text-tertiary">
+                                {entry.ext}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                      return typeof document !== "undefined"
+                        ? createPortal(menuNode, document.body)
+                        : menuNode;
+                    })()}
+                </div>
+              )}
+
               {layer.removable && (
                 <button
                   type="button"
@@ -1095,6 +1629,53 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </button>
               )}
             </div>
+
+            {exportFeedbackByLayerId[layer.id] && (
+              <div
+                role={exportFeedbackByLayerId[layer.id].ok ? "status" : "alert"}
+                data-testid={`gis-layer-export-feedback-${layer.id}`}
+                className={cn(
+                  "flex items-start justify-between gap-1.5 rounded-sp-sm border px-2 py-1.5 text-[11px] leading-snug",
+                  exportFeedbackByLayerId[layer.id].ok
+                    ? "border-sp-accent-line bg-sp-accent-bg/60 text-sp-text"
+                    : "border-sp-danger-text/30 bg-sp-surface text-sp-danger-text",
+                )}
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="break-all">{exportFeedbackByLayerId[layer.id].message}</p>
+                  {exportFeedbackByLayerId[layer.id].ok &&
+                    exportFeedbackByLayerId[layer.id].outputPath &&
+                    props.onRevealExportedFile && (
+                      <button
+                        type="button"
+                        data-testid={`gis-layer-export-reveal-${layer.id}`}
+                        onClick={() => {
+                          const targetPath = exportFeedbackByLayerId[layer.id]?.outputPath;
+                          if (targetPath) void props.onRevealExportedFile?.(targetPath);
+                        }}
+                        className="inline-flex items-center gap-1 font-medium text-sp-accent-text hover:underline cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                      >
+                        <FolderOpen className="h-3 w-3 shrink-0" />
+                        <span>{t("panels.map.layerManagerExportReveal")}</span>
+                      </button>
+                    )}
+                </div>
+                <button
+                  type="button"
+                  aria-label={t("panels.map.layerManagerExportDismiss")}
+                  onClick={() =>
+                    setExportFeedbackByLayerId((prev) => {
+                      const next = { ...prev };
+                      delete next[layer.id];
+                      return next;
+                    })
+                  }
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-tertiary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
 
             {canRestyleGeeLayer && geeLayer && restyleOpenId === geeLayer.id && (
               <div
