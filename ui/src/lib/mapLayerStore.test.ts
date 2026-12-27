@@ -30,10 +30,17 @@ import {
   subscribeMapLayerStore,
   syncDerivedMapLayers,
   truncateWorkspaceCloudLayersFromSeq,
+  nextFocusSequence,
   unregisterExternalMapLayer,
   updateWorkspaceCloudLayer,
   type DerivedMapLayerInput,
 } from "./mapLayerStore.ts";
+import {
+  getMapLayerRegistrySnapshot,
+  registerLayer,
+  selectRegistryOrderedLayers,
+  setBlendMode,
+} from "./mapLayers/mapLayerRegistry.ts";
 
 const BBOX = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" as const };
 
@@ -902,4 +909,228 @@ test("single-source-of-truth: legacy cloud facade derives from the registry with
   removeWorkspaceCloudLayer("drift-ndvi", "manual");
   removeWorkspaceCloudLayer("drift-extra", "manual");
   assert.deepEqual(getWorkspaceCloudSnapshot("manual").layers, []);
+});
+
+test("P0-1: subscribers observe FRESH snapshots because registry mutations precede emission", () => {
+  const mk = (id: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31] as [number, number, number, number],
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+
+  // setWorkspaceCloudSwipeState must surface the hydrated pair immediately
+  pushWorkspaceCloudLayer(mk("s1"), false, "manual");
+  pushWorkspaceCloudLayer(mk("s2"), false, "manual");
+  // Seed unified-stack rows so store-side reorder/remove have counterparts
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:s1",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "s1",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "s1" },
+    },
+    {
+      id: "gee:s2",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "s2",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "s2" },
+    },
+  ]);
+  let seenSwipe: { enabled: boolean; leftLayerId: string | null; positionPct: number } | null = null;
+  const unsubA = subscribeMapLayerStore(() => {
+    seenSwipe = getWorkspaceCloudSnapshot("manual").swipe;
+  });
+  setWorkspaceCloudSwipeState(
+    { enabled: true, leftLayerId: "s1", rightLayerId: "s2", positionPct: 72 },
+    "manual",
+  );
+  assert.ok(seenSwipe);
+  assert.equal(seenSwipe.enabled, true);
+  assert.equal(seenSwipe.leftLayerId, "s1");
+  assert.equal(seenSwipe.rightLayerId, "s2");
+  assert.equal(seenSwipe.positionPct, 72);
+  unsubA();
+
+  // reorderLayer must surface the new cloud order immediately
+  let seenOrder: string[] = [];
+  const unsubB = subscribeMapLayerStore(() => {
+    seenOrder = getWorkspaceCloudSnapshot("manual").layers.map((layer) => layer.id);
+  });
+  reorderLayer("manual", "gee:s2", "gee:s1");
+  assert.deepEqual(seenOrder, ["s2", "s1"]);
+  unsubB();
+
+  // removeLayer must drop the layer from the derived view immediately
+  let seenAfterRemove: string[] = [];
+  const unsubC = subscribeMapLayerStore(() => {
+    seenAfterRemove = getWorkspaceCloudSnapshot("manual").layers.map((layer) => layer.id);
+  });
+  removeLayer("manual", "gee:s1");
+  assert.deepEqual(seenAfterRemove, ["s2"]);
+  unsubC();
+});
+
+test("P0-1: direct MapLayerRegistry writes notify unified-store subscribers with fresh state", () => {
+  let notifications = 0;
+  let observedOpacity = -1;
+  let observedBlend: string | undefined;
+  const unsub = subscribeMapLayerStore(() => {
+    notifications += 1;
+    const records = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
+    observedOpacity = records[0]?.opacity ?? -1;
+    observedBlend = records[0]?.style.blendMode;
+  });
+
+  registerLayer("manual", {
+    id: "native-raster",
+    title: "Native Raster",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/native.tif",
+    opacity: 0.42,
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "/mock-images/native.png",
+      bounds: [116.8, 31.5, 117.6, 32.1],
+    },
+  });
+  assert.ok(notifications > 0, "direct registerLayer must notify store subscribers");
+  assert.equal(observedOpacity, 0.42);
+
+  const toggled = setBlendMode("manual", "native-raster", "multiply");
+  assert.equal(toggled, true);
+  assert.equal(observedBlend, "multiply");
+  unsub();
+});
+
+test("P0-1: clearEphemeralLayers sweeps unpinned registry layers (no resurrection)", () => {
+  const mk = (id: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31] as [number, number, number, number],
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+  pushWorkspaceCloudLayer(mk("ephemeral-1"), false, "manual");
+  pushWorkspaceCloudLayer(mk("ephemeral-2"), false, "manual");
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:ephemeral-1",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "ephemeral-1",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "ephemeral-1" },
+    },
+    {
+      id: "gee:ephemeral-2",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "ephemeral-2",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "ephemeral-2" },
+    },
+  ]);
+
+  const cleared = clearEphemeralLayers("manual");
+  assert.deepEqual(cleared.sort(), ["gee:ephemeral-1", "gee:ephemeral-2"]);
+
+  // Registry truth is swept too, so a derived re-sync can never resurrect them
+  assert.equal(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length, 0);
+  assert.equal(getWorkspaceCloudSnapshot("manual").layers.length, 0);
+});
+
+test("P1-3: setWorkspaceCloudSwipePair zoom nonce continues the shared focus sequence", () => {
+  // The shared counter is monotonic across the whole module; assert the
+  // swipe-pair request continues it rather than restarting from the registry's
+  // independent counter (the old bug produced a stale low nonce).
+  const seqBefore = nextFocusSequence();
+  setWorkspaceCloudSwipePair(
+    {
+      id: "zoom-before",
+      title: "before",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "before",
+      bbox: [116, 31, 117, 32],
+      tileUrlTemplate: "/tiles/before/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    {
+      id: "zoom-after",
+      title: "after",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "after",
+      bbox: [116, 31, 117, 32],
+      tileUrlTemplate: "/tiles/after/{z}/{x}/{y}.png",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#d73027", "#1a9850"],
+      unit: "NDVI",
+    },
+    [116, 31, 117, 32],
+    "manual",
+    true,
+  );
+  assert.equal(getWorkspaceCloudSnapshot("manual").zoomTarget?.nonce, seqBefore + 1);
 });

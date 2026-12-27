@@ -20,6 +20,7 @@ import {
   getMapLayerRegistrySnapshot,
   registerLayer,
   resetMapLayerRegistryForTest,
+  selectRegistryOrderedLayers,
   selectWorkspaceBucket,
 } from "../../lib/mapLayers/mapLayerRegistry";
 
@@ -167,7 +168,7 @@ test("production layer manager renders grouped stack rows and hides footer-manag
   assert.equal(view.queryByTestId("gis-layer-row-system:place-labels"), null);
   assert.equal(view.queryByTestId("gis-layer-row-system:terrain"), null);
   assert.ok(view.getByTestId("gis-layer-group-gee_cloud"));
-  assert.ok(view.getByTestId("gis-layer-group-catalog_overlay"));
+  assert.ok(view.getByTestId("gis-layer-group-geo_catalog"));
   assert.equal(view.queryByTestId("gis-layer-group-local_file"), null);
 });
 
@@ -875,11 +876,11 @@ test("Slice 2: groups cleanly by sourceKind, preserves file extensions via middl
     />,
   );
 
-  // All 4 canonical sourceKind groups render with localized Chinese labels
+  // All canonical sections render with localized Chinese labels; geo-compute
+  // and catalog rows fold into the merged GeoCompute & Catalog section.
   assert.ok(view.getByTestId("gis-layer-group-local_file").textContent?.includes("本地文件"));
   assert.ok(view.getByTestId("gis-layer-group-gee_cloud").textContent?.includes("GEE 云端"));
-  assert.ok(view.getByTestId("gis-layer-group-geo_compute").textContent?.includes("地理计算"));
-  assert.ok(view.getByTestId("gis-layer-group-catalog_overlay").textContent?.includes("检索结果"));
+  assert.ok(view.getByTestId("gis-layer-group-geo_catalog").textContent?.includes("科学计算与目录叠加"));
 
   // Middle-ellipsis preserves .geojson / .tif extensions in non-shrinking tail span
   const vecTitle = view.getByTestId("gis-layer-title-gee:local-long-vec");
@@ -1467,9 +1468,9 @@ test("Visual QC R1 P1-1: suppresses duplicate continuous colorbar inside layer m
 
 test("Visual QC R1 P1-3: separates AOI into Study Area & Vectors group across zh-CN/en/ja and prevents right-edge zoom icon clipping", () => {
   const localeChecks = [
-    { locale: "zh-CN", groupLabel: "研究区与矢量", catalogLabel: "检索结果" },
-    { locale: "en", groupLabel: "Study Area & Vectors", catalogLabel: "Search Results" },
-    { locale: "ja", groupLabel: "研究範囲・ベクタ", catalogLabel: "検索結果" },
+    { locale: "zh-CN", groupLabel: "研究区与矢量", catalogLabel: "科学计算与目录叠加" },
+    { locale: "en", groupLabel: "Study Area & Vectors", catalogLabel: "GeoCompute & Catalog" },
+    { locale: "ja", groupLabel: "研究範囲・ベクタ", catalogLabel: "地理計算・カタログ" },
   ] as const;
 
   for (const check of localeChecks) {
@@ -1481,7 +1482,7 @@ test("Visual QC R1 P1-3: separates AOI into Study Area & Vectors group across zh
 
     const view = render(<GisLayerManagerPanel workspaceId="manual" />);
     const studyAreaGroup = view.getByTestId("gis-layer-group-study_area_vector");
-    const catalogGroup = view.getByTestId("gis-layer-group-catalog_overlay");
+    const catalogGroup = view.getByTestId("gis-layer-group-geo_catalog");
     const aoiRow = view.getByTestId("gis-layer-row-aoi:active");
     const footprintRow = view.getByTestId("gis-layer-row-workbench:scene-footprints");
 
@@ -1568,4 +1569,180 @@ test("Slice I2-A: registry raster rows expose a restrained Multiply blend toggle
   const vectorRow = vectorView.getByTestId("gis-layer-row-boundary-vec");
   fireEvent.click(vectorRow.querySelector("button[aria-expanded]") as HTMLElement);
   assert.equal(vectorView.queryByTestId("gis-layer-blend-boundary-vec"), null);
+});
+
+test("Slice I2-A R1 P0-2: registry-only workspace gets full CRUD, merged counts, export menu and safe PMTiles guard", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  // Workspace contains ONLY native MapLayerRegistry rows: an InSAR deck layer
+  // and two local files (raster + vector) — no unified-store counterparts.
+  registerLayer("manual", {
+    id: "insar-los",
+    title: "los_velocity.h5",
+    subtitle: "MintPy LOS (mm/yr)",
+    sourceKind: "insar_deck",
+    renderKind: "deck_layer",
+    insarProjectId: "p1",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "deck_layer",
+      deckLayerId: "d1",
+      deckLayerType: "BitmapLayer",
+      deckProps: {},
+    },
+  });
+  registerLayer("manual", {
+    id: "boundary-vec",
+    title: "boundary.geojson",
+    sourceKind: "local_file",
+    renderKind: "vector_geojson",
+    localSubkind: "local_vector",
+    localPath: "/data/boundary.geojson",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "vector_geojson",
+      data: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { name: "boundary" },
+            geometry: {
+              type: "LineString",
+              coordinates: [
+                [116.9, 31.6],
+                [117.5, 32.0],
+              ],
+            },
+          },
+        ],
+      },
+    },
+  });
+  registerLayer("manual", {
+    id: "dem-raster",
+    title: "hefei_dem.tif",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/hefei_dem.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/dem.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+
+  const pmTilesCalls: string[] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      onClearLocalPmTiles={() => pmTilesCalls.push("cleared")}
+      onExportVectorLayer={async () => ({ ok: true, path: "/tmp/x.geojson" })}
+    />,
+  );
+
+  // Count covers the merged full stack (native registry rows included)
+  assert.equal(view.getByTestId("gis-layer-manager-count").textContent?.trim(), "3/3");
+
+  const insarRow = view.getByTestId("gis-layer-row-insar-los");
+  assert.equal(insarRow.getAttribute("data-source-kind"), "insar_deck");
+
+  // Visibility toggle mutates the registry
+  fireEvent.click(rowButton(insarRow, "los_velocity.h5"));
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-los"]?.visible,
+    false,
+  );
+
+  // Opacity slider mutates the registry
+  fireEvent.click(insarRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const slider = view.getByTestId("gis-layer-opacity-insar-los") as HTMLInputElement;
+  fireEvent.change(slider, { target: { value: "40" } });
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-los"]?.opacity,
+    0.4,
+  );
+
+  // Pin mutates the registry
+  fireEvent.click(rowButton(insarRow, "固定"));
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-los"]?.pinned,
+    true,
+  );
+
+  // Keyboard reorder within the local_file section mutates registry z-order
+  const beforeOrder = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((l) => l.id);
+  const vecIdx = beforeOrder.indexOf("boundary-vec");
+  const demIdx = beforeOrder.indexOf("dem-raster");
+  const demHandle = view.getByTestId("gis-layer-drag-dem-raster");
+  fireEvent.keyDown(demHandle, { key: vecIdx < demIdx ? "ArrowUp" : "ArrowDown" });
+  const afterOrder = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((l) => l.id);
+  if (vecIdx < demIdx) {
+    assert.ok(afterOrder.indexOf("dem-raster") < afterOrder.indexOf("boundary-vec"));
+  } else {
+    assert.ok(afterOrder.indexOf("dem-raster") > afterOrder.indexOf("boundary-vec"));
+  }
+
+  // Removing the InSAR deck layer removes it from the registry and NEVER
+  // triggers the local PMTiles teardown
+  fireEvent.click(rowButton(insarRow, "移除"));
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-los"],
+    undefined,
+  );
+  assert.deepEqual(pmTilesCalls, []);
+
+  // Vector export menu opens for the native local vector row
+  const vecRow = view.getByTestId("gis-layer-row-boundary-vec");
+  fireEvent.click(vecRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const exportTrigger = view.getByTestId("gis-layer-export-trigger-boundary-vec");
+  fireEvent.click(exportTrigger);
+  assert.ok(view.getByTestId("gis-layer-export-menu-boundary-vec"));
+});
+
+test("Slice I2-A R1 P1-2: native local_file keeps honest identity labels; bare insar_deck keeps canonical group", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  registerLayer("manual", {
+    id: "local-dem",
+    title: "hefei_dem.tif",
+    subtitle: "dem_elevation",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/hefei_dem.tif",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/dem.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+  registerLayer("manual", {
+    id: "los-1",
+    title: "velocity.h5",
+    subtitle: "MintPy LOS (mm/yr)",
+    sourceKind: "insar_deck",
+    renderKind: "raster_image",
+    insarProjectId: "p1",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: { renderKind: "raster_image", imageUrl: "/los.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+
+  // Local raster with an unknown snake_case subtitle falls back to the honest
+  // local kind label — never "GEE 栅格"
+  const localRow = view.getByTestId("gis-layer-row-local-dem");
+  fireEvent.click(localRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const subtitleEl = view.getByTestId("gis-layer-subtitle-local-dem");
+  assert.equal(subtitleEl.textContent?.trim(), "本地栅格");
+  assert.equal(subtitleEl.textContent?.includes("GEE"), false);
+
+  // Bare-id InSAR deck row keeps its canonical group + InSAR origin badge
+  const insarRow = view.getByTestId("gis-layer-row-los-1");
+  assert.equal(insarRow.getAttribute("data-source-kind"), "insar_deck");
+  assert.ok(view.getByTestId("gis-layer-group-insar_deck").contains(insarRow));
+  const badge = view.getByTestId("gis-layer-origin-badge-los-1");
+  assert.equal(badge.textContent?.trim(), "InSAR 成果");
 });

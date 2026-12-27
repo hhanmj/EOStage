@@ -601,3 +601,32 @@ describe("Canonical Anchor Stack & MapLayerReconciler", () => {
     assert.ok(ids.indexOf(pinnedId) < ids.indexOf(ANCHOR_RASTER_TOP));
   });
 });
+
+describe("hillshade_mdow terrain basemap (Slice I2-A R1 P2-2)", () => {
+  it("mounts an MDOW hillshade image source and layer anchored at raster bottom", () => {
+    const map = new FakeMapLibreMap();
+    const reconciler = new MapLayerReconciler();
+    const record: MapLayerRecord = {
+      ...makeRasterRecord("mdow-1", 0),
+      sourceKind: "local_file",
+      renderKind: "hillshade_mdow",
+      anchorSlot: "raster_bottom",
+      renderSpec: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "/mock-images/mdow.png",
+        bounds: [116.8, 31.5, 117.6, 32.1],
+        azimuths: [225, 270, 315, 360],
+        altitudeDeg: 35,
+        zFactor: 1.5,
+      },
+    };
+    reconciler.reconcile(map, [record]);
+    assert.ok(map.sources.has(makeReconcilerSourceId("mdow-1")), "MDOW image source must mount");
+    assert.ok(
+      map.layers.some((item) => item.id === makeReconcilerBaseLayerId("mdow-1")),
+      "MDOW raster layer must mount",
+    );
+    const ids = map.layerIds();
+    assert.ok(ids.indexOf(makeReconcilerBaseLayerId("mdow-1")) < ids.indexOf(ANCHOR_RASTER_TOP));
+  });
+});

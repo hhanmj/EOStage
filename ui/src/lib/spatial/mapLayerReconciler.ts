@@ -15,6 +15,7 @@
 import type { BboxTuple, MapLayerRecord, MapLayerRenderKind } from "../mapLayers/types.ts";
 import {
   ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_RASTER_BOTTOM,
   ANCHOR_RASTER_TOP,
   ANCHOR_VECTOR_TOP,
   ensureMapLayerAnchors,
@@ -122,7 +123,11 @@ export function computeOrderedRasterLayerIds(
     const offset = legacyImages.length;
     for (let i = 0; i < registryLayers.length; i += 1) {
       const record = registryLayers[i]!;
-      if (record.renderKind !== "raster_tiles" && record.renderKind !== "raster_image") {
+      if (
+        record.renderKind !== "raster_tiles" &&
+        record.renderKind !== "raster_image" &&
+        record.renderKind !== "hillshade_mdow"
+      ) {
         continue;
       }
       const hasStoreZ = typeof record.zIndex === "number" && Number.isFinite(record.zIndex);
@@ -222,8 +227,16 @@ function computeSourceSignature(record: MapLayerRecord): string {
 }
 
 function resolveAnchorForRecord(record: MapLayerRecord): MapLayerAnchorId {
-  if (record.renderKind === "raster_tiles" || record.renderKind === "raster_image") {
-    return ANCHOR_RASTER_TOP;
+  // MDOW terrain hillshade basemap anchors at the very bottom of the raster
+  // band so deformation rasters composite above it.
+  if (
+    record.renderKind === "raster_tiles" ||
+    record.renderKind === "raster_image" ||
+    record.renderKind === "hillshade_mdow"
+  ) {
+    return record.renderKind === "hillshade_mdow"
+      ? ANCHOR_RASTER_BOTTOM
+      : ANCHOR_RASTER_TOP;
   }
   if (record.renderKind === "vector_geojson") {
     return record.anchorSlot === "catalog_footprints"
@@ -434,7 +447,10 @@ export class MapLayerReconciler {
       };
     }
 
-    if (record.renderSpec.renderKind === "raster_image") {
+    if (
+      record.renderSpec.renderKind === "raster_image" ||
+      record.renderSpec.renderKind === "hillshade_mdow"
+    ) {
       if (!record.renderSpec.imageUrl) return null;
       const imageUrl = record.renderSpec.imageUrl;
       const coordinates =
@@ -585,7 +601,11 @@ export class MapLayerReconciler {
     const visibility = record.visible ? "visible" : "none";
     const opacity = Math.max(0, Math.min(1, record.opacity));
 
-    if (record.renderSpec.renderKind === "raster_tiles" || record.renderSpec.renderKind === "raster_image") {
+    if (
+      record.renderSpec.renderKind === "raster_tiles" ||
+      record.renderSpec.renderKind === "raster_image" ||
+      record.renderSpec.renderKind === "hillshade_mdow"
+    ) {
       const layerId = entry.layerIds[0];
       map.setLayoutProperty(layerId, "visibility", visibility);
       map.setPaintProperty(layerId, "raster-opacity", opacity);

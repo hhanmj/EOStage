@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -68,9 +68,15 @@ import {
 import {
   getMapLayerRegistrySnapshot,
   isRegistryRasterLayer,
+  removeLayer as removeRegistryLayer,
+  reorderLayer as reorderRegistryLayer,
+  requestZoomToLayer as requestRegistryZoomToLayer,
   selectRegistryGroupedLayers,
   selectWorkspaceBucket,
   setBlendMode,
+  setOpacity as setRegistryOpacity,
+  setPinned as setRegistryPinned,
+  setVisibility as setRegistryVisibility,
   subscribeMapLayerRegistry,
 } from "@/lib/mapLayers/mapLayerRegistry";
 import type { MapLayerBlendMode, MapLayerRecord as RegistryMapLayerRecord } from "@/lib/mapLayers/types";
@@ -149,38 +155,32 @@ export interface GisLayerManagerPanelProps {
   onRevealExportedFile?: (path: string) => Promise<unknown> | void;
 }
 
-type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector" | "geo_catalog";
+type LayerManagerGroupKey =
+  | "study_area_vector"
+  | MapLayerSourceKind
+  | "geo_catalog";
 
 const SOURCE_KIND_GROUP_ORDER: readonly LayerManagerGroupKey[] = [
+  "study_area_vector",
   "insar_deck",
   "local_file",
   "gee_cloud",
-  "geo_compute",
-  "study_area_vector",
-  "catalog_overlay",
   "geo_catalog",
 ];
 
 function resolveLayerSourceKindGroup(layer: MapLayerRecord): LayerManagerGroupKey {
+  if (layer.origin === "aoi" || layer.kind === "aoi") {
+    return "study_area_vector";
+  }
   if (layer.origin === "local" || layer.kind === "local_artifact") {
     return "local_file";
   }
   if (layer.origin === "gee") {
     return "gee_cloud";
   }
-  if (layer.origin === "geo_compute") {
-    return "geo_compute";
-  }
-  if (layer.origin === "aoi" || layer.kind === "aoi") {
-    return "study_area_vector";
-  }
-  if (
-    layer.id.startsWith("insar:") ||
-    (layer.subtitle ?? "").trim().toLowerCase() === "insar_deck"
-  ) {
-    return "insar_deck";
-  }
-  return "catalog_overlay";
+  // Geo-compute outputs and catalog overlays fold into the canonical merged
+  // "GeoCompute & Catalog" group.
+  return "geo_catalog";
 }
 
 function sourceKindGroupLabelKey(sourceKind: LayerManagerGroupKey) {
@@ -205,13 +205,17 @@ function sourceKindGroupLabelKey(sourceKind: LayerManagerGroupKey) {
 /**
  * Adapts a registry-native record into the legacy unified-stack row shape so
  * the panel renders one consistent row model. Registry rows keep their bare
- * id (never a `gee:` shell) and are classified by explicit sourceKind.
+ * id (never a `gee:` shell). Identity (`kind` / `origin`) is assigned by the
+ * record's explicit sourceKind so local, InSAR and compute/catalog layers are
+ * NEVER labeled as GEE or as generic external overlays.
  */
 function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecord {
   const spec = record.renderSpec;
   const isVector = spec.renderKind === "vector_geojson";
-  const isRasterImage = spec.renderKind === "raster_image";
-  const isRasterTiles = spec.renderKind === "raster_tiles";
+  const isRaster =
+    spec.renderKind === "raster_tiles" ||
+    spec.renderKind === "raster_image" ||
+    spec.renderKind === "hillshade_mdow";
   const bbox = record.bbox
     ? {
         west: record.bbox[0],
@@ -221,19 +225,35 @@ function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecor
         crs: "EPSG:4326",
       }
     : null;
+  let kind: MapLayerRecord["kind"];
+  let origin: MapLayerOrigin;
+  switch (record.sourceKind) {
+    case "local_file":
+      kind = isVector ? "local_vector" : "local_raster";
+      origin = "local";
+      break;
+    case "insar_deck":
+      kind = "insar_deck";
+      origin = "insar";
+      break;
+    case "geo_compute":
+      kind = isVector ? "external_vector" : "external_raster";
+      origin = "geo_compute";
+      break;
+    case "catalog_overlay":
+      kind = isVector ? "external_vector" : "external_raster";
+      origin = "external";
+      break;
+    default:
+      kind = isVector ? "gee_vector" : "gee_raster";
+      origin = "gee";
+  }
   return {
     id: record.id,
     workspaceId: record.workspaceId,
-    kind: isVector ? "gee_vector" : isRasterTiles || isRasterImage ? "gee_raster" : "local_artifact",
+    kind,
     group: isVector ? "vector" : "overlay",
-    origin:
-      record.sourceKind === "local_file"
-        ? "local"
-        : record.sourceKind === "geo_compute"
-          ? "geo_compute"
-          : record.sourceKind === "gee_cloud"
-            ? "gee"
-            : "external",
+    origin,
     title: record.title,
     subtitle: record.subtitle ?? record.sourceKind,
     persistence: "ephemeral",
@@ -242,15 +262,15 @@ function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecor
     pinned: record.pinned,
     removable: record.removable,
     reorderable: record.reorderable,
-    swipeEligible: isRasterTiles || isRasterImage,
+    swipeEligible: isRaster,
     status: record.status,
     errorMessage: record.error ?? null,
     capabilities: { flat: true, globe: true },
     legend: record.legend,
     source: {
       bbox,
-      imageUrl: isRasterImage ? spec.imageUrl : null,
-      tileUrlTemplate: isRasterTiles ? spec.tileUrlTemplate : null,
+      imageUrl: spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow" ? spec.imageUrl : null,
+      tileUrlTemplate: spec.renderKind === "raster_tiles" ? spec.tileUrlTemplate : null,
       geojson: isVector ? (spec.data as Record<string, unknown>) : null,
     },
     external: false,
@@ -301,6 +321,8 @@ function originLabelKey(origin: MapLayerOrigin) {
       return "panels.map.layerManagerOriginGeoCompute" as const;
     case "external":
       return "panels.map.layerManagerOriginExternal" as const;
+    case "insar":
+      return "panels.map.layerManagerOriginInsar" as const;
   }
 }
 
@@ -310,6 +332,8 @@ function originBadgeToneClass(origin: MapLayerOrigin): string {
       return "border-sp-token-aoi-border bg-sp-token-aoi-bg text-sp-token-aoi-ink";
     case "geo_compute":
       return "border-sp-token-skill-border bg-sp-token-skill-bg text-sp-token-skill-ink";
+    case "insar":
+      return "border-sp-accent/35 bg-sp-accent/15 text-sp-accent";
     case "gee":
       return "border-sp-accent/35 bg-sp-accent/15 text-sp-accent";
     case "preview":
@@ -490,6 +514,7 @@ const SPATIAL_VECTOR_EXPORT_FORMATS = [
 const NON_EXPORTABLE_VECTOR_KINDS = new Set<string>([
   "gee_raster",
   "local_raster",
+  "insar_deck",
   "preview",
   "dem_geodata",
   "local_pmtiles",
@@ -723,13 +748,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   // popover opens laser-focused on the active map-layer stack.
   const [basemapOpen, setBasemapOpen] = useState(false);
 
-  const visibleCount = orderedLayers.filter((layer) =>
-    isLayerEffectivelyVisible(workspace, layer),
-  ).length;
-  const ephemeralUnpinnedCount = orderedLayers.filter(
-    (layer) => layer.persistence === "ephemeral" && !layer.pinned,
-  ).length;
-
   const swipeLeftLayer = workspace.swipe.leftLayerId
     ? workspace.layersById[workspace.swipe.leftLayerId] ?? null
     : null;
@@ -751,7 +769,12 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
   const applyLayerVisibility = (layer: MapLayerRecord, nextVisible: boolean) => {
     if (layer.visible === nextVisible) return;
-    setLayerVisibility(props.workspaceId, layer.id, nextVisible);
+    if (isRegistryNativeRow(layer)) {
+      // Registry-native rows mutate MapLayerRegistry directly.
+      setRegistryVisibility(props.workspaceId, layer.id, nextVisible);
+    } else {
+      setLayerVisibility(props.workspaceId, layer.id, nextVisible);
+    }
     if (layer.source.geeLayerId) {
       props.onToggleGeeLayer?.(layer.source.geeLayerId, nextVisible);
     }
@@ -774,7 +797,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   const handleOpacityChange = (layer: MapLayerRecord, nextOpacity: number) => {
-    setLayerOpacity(props.workspaceId, layer.id, nextOpacity);
+    if (isRegistryNativeRow(layer)) {
+      setRegistryOpacity(props.workspaceId, layer.id, nextOpacity);
+    } else {
+      setLayerOpacity(props.workspaceId, layer.id, nextOpacity);
+    }
     if (layer.source.geeLayerId) {
       props.onOpacityGeeLayer?.(layer.source.geeLayerId, nextOpacity);
     }
@@ -782,7 +809,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
   const handleTogglePin = (layer: MapLayerRecord) => {
     const nextPinned = !layer.pinned;
-    setLayerPinned(props.workspaceId, layer.id, nextPinned);
+    if (isRegistryNativeRow(layer)) {
+      setRegistryPinned(props.workspaceId, layer.id, nextPinned);
+    } else {
+      setLayerPinned(props.workspaceId, layer.id, nextPinned);
+    }
     if (layer.source.geeLayerId) {
       props.onPinGeeLayer?.(layer.source.geeLayerId, nextPinned);
     }
@@ -790,7 +821,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
   const handleFocusLayer = (layer: MapLayerRecord) => {
     if (!layer.source.bbox) return;
-    requestZoomToLayer(props.workspaceId, layer.id);
+    if (isRegistryNativeRow(layer)) {
+      requestRegistryZoomToLayer(props.workspaceId, layer.id);
+    } else {
+      requestZoomToLayer(props.workspaceId, layer.id);
+    }
     props.onFocusBounds?.(layer.source.bbox);
     if (layer.source.geeLayerId) {
       props.onZoomGeeBbox?.(layer.source.bbox);
@@ -798,7 +833,12 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   const handleRemoveLayer = (layer: MapLayerRecord) => {
-    removeLayer(props.workspaceId, layer.id);
+    if (isRegistryNativeRow(layer)) {
+      // Registry-native rows are removed from MapLayerRegistry directly.
+      removeRegistryLayer(props.workspaceId, layer.id);
+    } else {
+      removeLayer(props.workspaceId, layer.id);
+    }
     if (layer.source.geeLayerId) {
       props.onRemoveGeeLayer?.(layer.source.geeLayerId);
     }
@@ -808,7 +848,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     if (layer.kind === "dem_geodata") {
       props.onClearGeodataOverlay?.();
     }
-    if (layer.kind === "local_artifact") {
+    // PMTiles teardown is strictly id-bound: removing an InSAR / registry
+    // layer must NEVER unload the user's loaded local .pmtiles package.
+    if (layer.id === "local:pmtiles") {
       props.onClearLocalPmTiles?.();
     }
     if (expandedId === layer.id) setExpandedId(null);
@@ -933,99 +975,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     setExportBusyByLayerId({});
     setExportFeedbackByLayerId({});
   }, [props.workspaceId]);
-
-  const activeExportMenuLayer = useMemo(() => {
-    if (exportMenuLayerId === null) return null;
-    if (expandedId !== exportMenuLayerId) return null;
-    const targetLayer = orderedLayers.find((item) => item.id === exportMenuLayerId);
-    if (!targetLayer) return null;
-    const groupKey = resolveLayerSourceKindGroup(targetLayer);
-    if (collapsedGroups[groupKey]) return null;
-    const targetGeeLayer = targetLayer.source.geeLayerId
-      ? cloudLayersById.get(targetLayer.source.geeLayerId) ?? null
-      : null;
-    if (!props.onExportVectorLayer || !isVectorLayerExportable(targetLayer, targetGeeLayer)) {
-      return null;
-    }
-    return targetLayer;
-  }, [
-    collapsedGroups,
-    expandedId,
-    exportMenuLayerId,
-    orderedLayers,
-    props.onExportVectorLayer,
-    cloudLayersById,
-  ]);
-  const effectiveExportMenuLayerId = activeExportMenuLayer?.id ?? null;
-
-  useEffect(() => {
-    if (exportMenuLayerId !== null && effectiveExportMenuLayerId === null) {
-      setExportMenuLayerId(null);
-      setExportMenuPosition(null);
-    }
-  }, [effectiveExportMenuLayerId, exportMenuLayerId]);
-
-  useLayoutEffect(() => {
-    if (effectiveExportMenuLayerId === null) {
-      setExportMenuPosition(null);
-      return;
-    }
-    const computePosition = () => {
-      const trigger = exportMenuTriggerRef.current;
-      if (!trigger) {
-        setExportMenuPosition(null);
-        return;
-      }
-      const rect = trigger.getBoundingClientRect();
-      const menuWidth = 160;
-      const menuEstHeight = 136;
-      const pad = 8;
-      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
-      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-      const spaceBelow = viewportHeight - rect.bottom;
-      const flipUp = spaceBelow < menuEstHeight + pad && rect.top > spaceBelow;
-      const left = Math.max(pad, Math.min(rect.left, viewportWidth - menuWidth - pad));
-      if (flipUp) {
-        setExportMenuPosition({
-          bottom: Math.max(pad, viewportHeight - rect.top + 4),
-          left,
-          placement: "up",
-        });
-      } else {
-        setExportMenuPosition({
-          top: Math.max(pad, rect.bottom + 4),
-          left,
-          placement: "down",
-        });
-      }
-    };
-    computePosition();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setExportMenuLayerId(null);
-      }
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node) {
-        if (exportMenuTriggerRef.current?.contains(target)) return;
-        if (exportMenuPortalRef.current?.contains(target)) return;
-      }
-      setExportMenuLayerId(null);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("resize", computePosition);
-    window.addEventListener("scroll", computePosition, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("resize", computePosition);
-      window.removeEventListener("scroll", computePosition, true);
-    };
-  }, [effectiveExportMenuLayerId]);
 
   const handleExportVectorFormat = async (
     layer: MapLayerRecord,
@@ -1189,22 +1138,29 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
   // Registry-native rows (directly registered local / GEE / compute / InSAR deck
   // layers without a legacy unified-stack counterpart) are grouped via the
-  // canonical 4-group selector, then merged into matching sections. Geo-compute
-  // and catalog rows fold into the merged "GeoCompute & Catalog" section.
+  // canonical selector and merged into the matching sections. Geo-compute and
+  // catalog rows fold into the merged "GeoCompute & Catalog" section.
   const registryGroups = useMemo(
     () => selectRegistryGroupedLayers(registrySnapshot, props.workspaceId),
     [registrySnapshot, props.workspaceId],
   );
+  const registryBucket = useMemo(
+    () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
+    [registrySnapshot, props.workspaceId],
+  );
   const registryAdaptedRows = useMemo(() => {
-    const storeRowIds = new Set(orderedLayers.map((layer) => layer.id));
+    // Store rows that already render a cloud-backed registry record (via
+    // source.geeLayerId) must not be duplicated by their native twin.
+    const backingRowByRegistryId = new Map<string, string>();
+    for (const layer of orderedLayers) {
+      const registryId = resolveRegistryBackingId(layer);
+      if (registryId) backingRowByRegistryId.set(registryId, layer.id);
+    }
     const rows: MapLayerRecord[] = [];
     const groupByRowId = new Map<string, LayerManagerGroupKey>();
     for (const group of registryGroups) {
       for (const record of group.layers) {
-        if (storeRowIds.has(record.id)) continue;
-        if (orderedLayers.some((layer) => layer.source.geeLayerId === record.id)) {
-          continue;
-        }
+        if (backingRowByRegistryId.has(record.id)) continue;
         rows.push(registryRecordToPanelRow(record));
         // Canonical selector groups drive placement: geo-compute + catalog
         // rows fold into the merged GeoCompute & Catalog section.
@@ -1214,10 +1170,41 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     return { rows, groupByRowId };
   }, [registryGroups, orderedLayers]);
 
+  /** True when the row lives natively in MapLayerRegistry (no store row). */
+  const isRegistryNativeRow = useCallback(
+    (layer: MapLayerRecord) => !workspace.layersById[layer.id],
+    [workspace.layersById],
+  );
+
+  /** Authoritative section key for any rendered row. */
+  const sectionKeyOfRow = useCallback(
+    (layer: MapLayerRecord): LayerManagerGroupKey =>
+      registryAdaptedRows.groupByRowId.get(layer.id) ?? resolveLayerSourceKindGroup(layer),
+    [registryAdaptedRows.groupByRowId],
+  );
+
+  // Merged full stack in real z-order: registry truth where a row has a
+  // registry counterpart, unified-store order otherwise (store-only rows keep
+  // their relative order after registry-ranked rows).
+  const mergedRows = useMemo(() => {
+    const registryOrder = registryBucket.order;
+    const rankOf = (layer: MapLayerRecord): number => {
+      const registryId = resolveRegistryBackingId(layer);
+      if (registryId) {
+        const idx = registryOrder.indexOf(registryId);
+        if (idx >= 0) return idx;
+      }
+      const storeIdx = orderedLayers.findIndex((item) => item.id === layer.id);
+      return registryOrder.length + (storeIdx >= 0 ? storeIdx : registryOrder.length);
+    };
+    return [...orderedLayers, ...registryAdaptedRows.rows].slice().sort(
+      (a, b) => rankOf(a) - rankOf(b),
+    );
+  }, [orderedLayers, registryAdaptedRows.rows, registryBucket.order]);
+
   // Multiply blend mode is registry-owned: eligible raster / InSAR deck rows
   // resolve to a registry raster record; the toggle writes setBlendMode there.
   const blendState = useMemo(() => {
-    const bucket = selectWorkspaceBucket(registrySnapshot, props.workspaceId);
     const modes = new Map<string, MapLayerBlendMode>();
     const eligibleIds = new Set<string>();
     const consider = (record: RegistryMapLayerRecord, rowId: string) => {
@@ -1225,30 +1212,137 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       eligibleIds.add(rowId);
       modes.set(rowId, record.style.blendMode ?? "normal");
     };
-    for (const id of bucket.order) {
-      const record = bucket.layersById[id];
+    for (const id of registryBucket.order) {
+      const record = registryBucket.layersById[id];
       if (!record) continue;
-      if (orderedLayers.some((layer) => layer.source.geeLayerId === id)) continue;
       consider(record, id);
     }
     for (const layer of orderedLayers) {
       const registryId = resolveRegistryBackingId(layer);
       if (!registryId) continue;
-      const record = bucket.layersById[registryId];
+      const record = registryBucket.layersById[registryId];
       if (record) consider(record, layer.id);
     }
-    return { modes, eligibleIds };
-  }, [registrySnapshot, props.workspaceId, orderedLayers]);
+    // Honest label support: only claim terrain hillshade blending when an
+    // MDOW hillshade basemap is actually mounted in this workspace.
+    const hasMdowBasemap = registryBucket.order.some((id) => {
+      const record = registryBucket.layersById[id];
+      return record?.renderSpec.renderKind === "hillshade_mdow";
+    });
+    return { modes, eligibleIds, hasMdowBasemap };
+  }, [registryBucket, orderedLayers]);
+
+  const activeExportMenuLayer = useMemo(() => {
+    if (exportMenuLayerId === null) return null;
+    if (expandedId !== exportMenuLayerId) return null;
+    // Search the MERGED full stack so registry-native vector rows open the menu.
+    const targetLayer = mergedRows.find((item) => item.id === exportMenuLayerId);
+    if (!targetLayer) return null;
+    const groupKey = sectionKeyOfRow(targetLayer);
+    if (collapsedGroups[groupKey]) return null;
+    const targetGeeLayer = targetLayer.source.geeLayerId
+      ? cloudLayersById.get(targetLayer.source.geeLayerId) ?? null
+      : null;
+    if (!props.onExportVectorLayer || !isVectorLayerExportable(targetLayer, targetGeeLayer)) {
+      return null;
+    }
+    return targetLayer;
+  }, [
+    collapsedGroups,
+    expandedId,
+    exportMenuLayerId,
+    mergedRows,
+    sectionKeyOfRow,
+    props.onExportVectorLayer,
+    cloudLayersById,
+  ]);
+  const effectiveExportMenuLayerId = activeExportMenuLayer?.id ?? null;
+
+  useEffect(() => {
+    if (exportMenuLayerId !== null && effectiveExportMenuLayerId === null) {
+      setExportMenuLayerId(null);
+      setExportMenuPosition(null);
+    }
+  }, [effectiveExportMenuLayerId, exportMenuLayerId]);
+
+  useLayoutEffect(() => {
+    if (effectiveExportMenuLayerId === null) {
+      setExportMenuPosition(null);
+      return;
+    }
+    const computePosition = () => {
+      const trigger = exportMenuTriggerRef.current;
+      if (!trigger) {
+        setExportMenuPosition(null);
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const menuWidth = 160;
+      const menuEstHeight = 136;
+      const pad = 8;
+      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+      const spaceBelow = viewportHeight - rect.bottom;
+      const flipUp = spaceBelow < menuEstHeight + pad && rect.top > spaceBelow;
+      const left = Math.max(pad, Math.min(rect.left, viewportWidth - menuWidth - pad));
+      if (flipUp) {
+        setExportMenuPosition({
+          bottom: Math.max(pad, viewportHeight - rect.top + 4),
+          left,
+          placement: "up",
+        });
+      } else {
+        setExportMenuPosition({
+          top: Math.max(pad, rect.bottom + 4),
+          left,
+          placement: "down",
+        });
+      }
+    };
+    computePosition();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setExportMenuLayerId(null);
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node) {
+        if (exportMenuTriggerRef.current?.contains(target)) return;
+        if (exportMenuPortalRef.current?.contains(target)) return;
+      }
+      setExportMenuLayerId(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", computePosition);
+    window.addEventListener("scroll", computePosition, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", computePosition);
+      window.removeEventListener("scroll", computePosition, true);
+    };
+  }, [effectiveExportMenuLayerId]);
 
   const groupedEntries = SOURCE_KIND_GROUP_ORDER.map((sourceKind) => ({
     sourceKind,
-    layers: [
-      ...orderedLayers.filter((layer) => resolveLayerSourceKindGroup(layer) === sourceKind),
-      ...registryAdaptedRows.rows.filter(
-        (record) => registryAdaptedRows.groupByRowId.get(record.id) === sourceKind,
-      ),
-    ],
+    layers: mergedRows.filter((layer) => sectionKeyOfRow(layer) === sourceKind),
   })).filter((entry) => entry.layers.length > 0);
+
+  // Header stats + gating are computed over the MERGED full stack (including
+  // native MapLayerRegistry rows) so a registry-only workspace never shows
+  // 0/0 or hides the probe / clear-ephemeral controls.
+  const visibleCount = mergedRows.filter((layer) =>
+    isRegistryNativeRow(layer)
+      ? layer.visible
+      : isLayerEffectivelyVisible(workspace, layer),
+  ).length;
+  const ephemeralUnpinnedCount = mergedRows.filter(
+    (layer) => layer.persistence === "ephemeral" && !layer.pinned,
+  ).length;
 
   const handleMoveLayer = (
     layer: MapLayerRecord,
@@ -1260,11 +1354,20 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const neighborInGroup =
       idxInGroup >= 0 ? groupLayers[idxInGroup + delta] : undefined;
     if (neighborInGroup?.reorderable) {
-      reorderLayer(props.workspaceId, layer.id, neighborInGroup.id);
+      if (isRegistryNativeRow(layer)) {
+        // Registry-native rows reorder inside MapLayerRegistry directly.
+        reorderRegistryLayer(props.workspaceId, layer.id, neighborInGroup.id);
+      } else {
+        reorderLayer(props.workspaceId, layer.id, neighborInGroup.id);
+      }
     }
   };
 
-  const renderLayerRow = (layer: MapLayerRecord, groupLayers: MapLayerRecord[]) => {
+  const renderLayerRow = (
+    layer: MapLayerRecord,
+    groupLayers: MapLayerRecord[],
+    sectionSourceKind: LayerManagerGroupKey,
+  ) => {
     const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const expanded = expandedId === layer.id;
     const effectivelyVisible = isLayerEffectivelyVisible(workspace, layer);
@@ -1279,7 +1382,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       idxInGroup >= 0 &&
       idxInGroup < groupLayers.length - 1 &&
       Boolean(groupLayers[idxInGroup + 1]?.reorderable);
-    const rowSourceKind = resolveLayerSourceKindGroup(layer);
+    const rowSourceKind = sectionSourceKind;
     const geeLayer = layer.source.geeLayerId
       ? cloudLayersById.get(layer.source.geeLayerId) ?? null
       : null;
@@ -1342,7 +1445,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           if (
             !draggedLayer ||
             !draggedLayer.reorderable ||
-            resolveLayerSourceKindGroup(draggedLayer) !== rowSourceKind
+            sectionKeyOfRow(draggedLayer) !== rowSourceKind
           ) {
             return;
           }
@@ -1363,9 +1466,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             if (
               sourceLayer &&
               sourceLayer.reorderable &&
-              resolveLayerSourceKindGroup(sourceLayer) === rowSourceKind
+              sectionKeyOfRow(sourceLayer) === rowSourceKind
             ) {
-              reorderLayer(props.workspaceId, sourceId, layer.id);
+              if (isRegistryNativeRow(sourceLayer)) {
+                reorderRegistryLayer(props.workspaceId, sourceId, layer.id);
+              } else {
+                reorderLayer(props.workspaceId, sourceId, layer.id);
+              }
             }
           }
         }}
@@ -1637,7 +1744,10 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   className={cn(
                     "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                     blendMode === "multiply"
-                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      ? // WCAG AA: solid accent fill + accent ink matches the L/R swipe
+                        // active buttons (>= 5.5:1 light & dark) instead of the
+                        // low-contrast 15% tint (< 4.5:1 in light themes).
+                        "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-medium"
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                   )}
                 >
@@ -1646,7 +1756,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </button>
                 {blendMode === "multiply" && (
                   <span className="text-xs text-sp-text-muted">
-                    {t("panels.map.layerManagerBlendActive")}
+                    {blendState.hasMdowBasemap
+                      ? t("panels.map.layerManagerBlendActive")
+                      : t("panels.map.layerManagerBlendReady")}
                   </span>
                 )}
               </div>
@@ -2003,7 +2115,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             data-testid="gis-layer-manager-count"
             className="shrink-0 whitespace-nowrap rounded-full bg-sp-surface px-1.5 py-0.5 text-xs font-mono tabular-nums text-sp-text-muted"
           >
-            {visibleCount}/{orderedLayers.length}
+            {visibleCount}/{mergedRows.length}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -2142,7 +2254,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </div>
                 {!isCollapsed && (
                   <div>
-                    {groupLayers.map((layer) => renderLayerRow(layer, groupLayers))}
+                    {groupLayers.map((layer) => renderLayerRow(layer, groupLayers, sourceKind))}
                   </div>
                 )}
               </div>

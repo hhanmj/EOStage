@@ -439,6 +439,25 @@ export function registerLayer(
     const mergedLayersById = recomputeZIndices(nextOrder, nextLayersById);
     stored = mergedLayersById[storedId];
 
+    // When a legacy `gee:<id>` shell record migrates to its bare id, rewrite
+    // every bucket reference (swipe L/R, inspector, probe) so an active swipe
+    // or probe session survives the migration instead of being wiped by
+    // sanitizeBucketRefs.
+    let refs = bucket.swipe;
+    let inspectedLayerId = bucket.inspectedLayerId;
+    let probeLayerId = bucket.probeLayerId;
+    if (legacyShellRecord && legacyShellRecord.id !== storedId) {
+      const rewrite = (id: string | null): string | null =>
+        id === rawId ? storedId : id;
+      refs = {
+        ...refs,
+        leftLayerId: rewrite(refs.leftLayerId),
+        rightLayerId: rewrite(refs.rightLayerId),
+      };
+      inspectedLayerId = rewrite(inspectedLayerId);
+      probeLayerId = rewrite(probeLayerId);
+    }
+
     const zoomCommand =
       autoZoom && isValidBbox(record.bbox)
         ? {
@@ -452,6 +471,9 @@ export function registerLayer(
       ...bucket,
       order: nextOrder,
       layersById: mergedLayersById,
+      swipe: refs,
+      inspectedLayerId,
+      probeLayerId,
       zoomCommand,
     };
   });
@@ -465,9 +487,12 @@ export function updateLayer(
   patch: MapLayerUpdatePatch,
 ): boolean {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  // Legacy callers may still hold persisted `gee:<id>` shells; registry keys
+  // are bare so normalize before lookup.
+  const normalizedId = normalizeRegistryLayerId(layerId);
   let updated = false;
   commitWorkspace(key, (bucket) => {
-    const existing = bucket.layersById[layerId];
+    const existing = bucket.layersById[normalizedId];
     if (!existing) return bucket;
     updated = true;
     const nextVisible = patch.visible ?? existing.visible;
@@ -492,7 +517,7 @@ export function updateLayer(
       ...bucket,
       layersById: {
         ...bucket.layersById,
-        [layerId]: nextLayer,
+        [normalizedId]: nextLayer,
       },
     };
   });
@@ -539,14 +564,15 @@ export function setBlendMode(
 
 export function removeLayer(workspaceId: MapWorkspaceId, layerId: string): boolean {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = normalizeRegistryLayerId(layerId);
   let removed = false;
   commitWorkspace(key, (bucket) => {
-    const existing = bucket.layersById[layerId];
+    const existing = bucket.layersById[normalizedId];
     if (!existing || !existing.removable) return bucket;
     removed = true;
-    const nextOrder = bucket.order.filter((id) => id !== layerId);
+    const nextOrder = bucket.order.filter((id) => id !== normalizedId);
     const nextLayersById = { ...bucket.layersById };
-    delete nextLayersById[layerId];
+    delete nextLayersById[normalizedId];
     return {
       ...bucket,
       order: nextOrder,
@@ -563,13 +589,15 @@ export function reorderLayer(
 ): boolean {
   if (sourceId === targetId) return false;
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedSourceId = normalizeRegistryLayerId(sourceId);
+  const normalizedTargetId = normalizeRegistryLayerId(targetId);
   let moved = false;
   commitWorkspace(key, (bucket) => {
-    const src = bucket.layersById[sourceId];
-    const dst = bucket.layersById[targetId];
+    const src = bucket.layersById[normalizedSourceId];
+    const dst = bucket.layersById[normalizedTargetId];
     if (!src || !dst || !src.reorderable || !dst.reorderable) return bucket;
-    const fromIdx = bucket.order.indexOf(sourceId);
-    const toIdx = bucket.order.indexOf(targetId);
+    const fromIdx = bucket.order.indexOf(normalizedSourceId);
+    const toIdx = bucket.order.indexOf(normalizedTargetId);
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return bucket;
     const nextOrder = [...bucket.order];
     const [item] = nextOrder.splice(fromIdx, 1);
@@ -593,9 +621,11 @@ export function syncWorkspaceLayerOrder(
   desiredTopDownOrder: readonly string[],
 ): boolean {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  // Normalize every caller-supplied id (legacy `gee:` shells included).
+  const normalizedDesired = desiredTopDownOrder.map(normalizeRegistryLayerId);
   let changed = false;
   commitWorkspace(key, (bucket) => {
-    const validDesired = desiredTopDownOrder.filter((id) => Boolean(bucket.layersById[id]));
+    const validDesired = normalizedDesired.filter((id) => Boolean(bucket.layersById[id]));
     if (validDesired.length < 2) return bucket;
     const desiredSet = new Set(validDesired);
     let cursor = 0;
@@ -621,17 +651,19 @@ export function syncWorkspaceLayerOrder(
 /** Moves a layer 1 step toward the top of the visual stack (index - 1 in top-down order). */
 export function moveLayerUp(workspaceId: MapWorkspaceId, layerId: string): boolean {
   const bucket = getBucket(workspaceId);
-  const idx = bucket.order.indexOf(layerId);
+  const normalizedId = normalizeRegistryLayerId(layerId);
+  const idx = bucket.order.indexOf(normalizedId);
   if (idx <= 0) return false;
-  return reorderLayer(workspaceId, layerId, bucket.order[idx - 1]);
+  return reorderLayer(workspaceId, normalizedId, bucket.order[idx - 1]);
 }
 
 /** Moves a layer 1 step toward the bottom of the visual stack (index + 1 in top-down order). */
 export function moveLayerDown(workspaceId: MapWorkspaceId, layerId: string): boolean {
   const bucket = getBucket(workspaceId);
-  const idx = bucket.order.indexOf(layerId);
+  const normalizedId = normalizeRegistryLayerId(layerId);
+  const idx = bucket.order.indexOf(normalizedId);
   if (idx < 0 || idx >= bucket.order.length - 1) return false;
-  return reorderLayer(workspaceId, layerId, bucket.order[idx + 1]);
+  return reorderLayer(workspaceId, normalizedId, bucket.order[idx + 1]);
 }
 
 export function clearUnpinned(workspaceId: MapWorkspaceId): string[] {
@@ -851,9 +883,13 @@ export function setSwipeState(
     const nextSwipe: MapWorkspaceSwipeState = {
       enabled: patch.enabled ?? bucket.swipe.enabled,
       leftLayerId:
-        patch.leftLayerId !== undefined ? patch.leftLayerId : bucket.swipe.leftLayerId,
+        patch.leftLayerId !== undefined
+          ? (patch.leftLayerId ? normalizeRegistryLayerId(patch.leftLayerId) : null)
+          : bucket.swipe.leftLayerId,
       rightLayerId:
-        patch.rightLayerId !== undefined ? patch.rightLayerId : bucket.swipe.rightLayerId,
+        patch.rightLayerId !== undefined
+          ? (patch.rightLayerId ? normalizeRegistryLayerId(patch.rightLayerId) : null)
+          : bucket.swipe.rightLayerId,
       positionPct:
         patch.positionPct !== undefined
           ? clampSwipePct(patch.positionPct)
@@ -879,9 +915,10 @@ export function setInspectedLayer(
   layerId: string | null,
 ): void {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = layerId ? normalizeRegistryLayerId(layerId) : null;
   commitWorkspace(key, (bucket) => ({
     ...bucket,
-    inspectedLayerId: layerId && bucket.layersById[layerId] ? layerId : null,
+    inspectedLayerId: normalizedId && bucket.layersById[normalizedId] ? normalizedId : null,
   }));
 }
 
@@ -890,9 +927,10 @@ export function setProbeLayer(
   layerId: string | null,
 ): void {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = layerId ? normalizeRegistryLayerId(layerId) : null;
   commitWorkspace(key, (bucket) => ({
     ...bucket,
-    probeLayerId: layerId && bucket.layersById[layerId] ? layerId : null,
+    probeLayerId: normalizedId && bucket.layersById[normalizedId] ? normalizedId : null,
   }));
 }
 
@@ -901,14 +939,15 @@ export function requestZoomToLayer(
   layerId: string,
 ): boolean {
   const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = normalizeRegistryLayerId(layerId);
   const bucket = getBucket(key);
-  const layer = bucket.layersById[layerId];
+  const layer = bucket.layersById[normalizedId];
   if (!layer || !isValidBbox(layer.bbox)) return false;
   commitWorkspace(key, (cur) => ({
     ...cur,
     zoomCommand: {
       nonce: zoomNonce++,
-      layerId,
+      layerId: normalizedId,
       bbox: [...layer.bbox!] as BboxTuple,
     },
   }));

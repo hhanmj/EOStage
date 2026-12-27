@@ -37,14 +37,17 @@ import {
 import {
   assignSwipeSlot,
   clearSwipe,
+  getMapLayerStoreSnapshot,
   getWorkspaceCloudSnapshot,
   moveLayerByDelta,
   pushWorkspaceCloudLayer,
+  removeWorkspaceCloudLayer,
   reorderLayer as reorderStoreLayer,
   resetMapLayerStoreForTest,
   setLayerOpacity,
   setLayerVisibility,
   setSwipePosition,
+  setWorkspaceCloudSwipePair,
   syncDerivedMapLayers,
   truncateWorkspaceCloudLayersFromSeq,
   updateWorkspaceCloudLayer,
@@ -856,5 +859,124 @@ describe("MapLayerRegistry (Slice 1 Single Source of Truth)", () => {
     assert.equal(records.length, 1, "prefixed shell must migrate to the bare id without duplicating");
     assert.equal(records[0]?.title, "second");
     assert.equal(after.length, before.length);
+  });
+});
+
+describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
+  beforeEach(() => {
+    resetMapLayerRegistryForTest();
+    resetMapLayerStoreForTest();
+  });
+
+  it("updateWorkspaceCloudLayer / removeWorkspaceCloudLayer normalize legacy gee: ids", () => {
+    pushWorkspaceCloudLayer(
+      {
+        id: "gee:ndvi-1",
+        title: "NDVI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "ndvi",
+        bbox: [116.8, 31.5, 117.6, 32.1],
+        tileUrlTemplate: "/tiles/ndvi/{z}/{x}/{y}.png",
+        visMin: -0.2,
+        visMax: 0.8,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    // Registry is keyed by the bare id even when pushed through the shell spelling
+    assert.equal(
+      selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual")[0]?.id,
+      "ndvi-1",
+    );
+
+    updateWorkspaceCloudLayer("gee:ndvi-1", { opacity: 0.35 }, "manual");
+    assert.equal(
+      selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual")[0]?.opacity,
+      0.35,
+    );
+
+    removeWorkspaceCloudLayer("gee:ndvi-1", "manual");
+    assert.equal(getWorkspaceCloudSnapshot("manual").layers.length, 0);
+    assert.equal(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length, 0);
+  });
+
+  it("setWorkspaceCloudSwipePair never double-prefixes legacy gee: ids", () => {
+    setWorkspaceCloudSwipePair(
+      {
+        id: "gee:pre",
+        title: "Before",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "before",
+        bbox: [110, 30, 111, 31],
+        visible: true,
+        opacity: 0.9,
+        pinned: true,
+        tileUrlTemplate: "/tiles/pre/{z}/{x}/{y}.png",
+        visMin: -1,
+        visMax: 1,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      {
+        id: "gee:post",
+        title: "After",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "after",
+        bbox: [110, 30, 111, 31],
+        visible: true,
+        opacity: 0.9,
+        pinned: true,
+        tileUrlTemplate: "/tiles/post/{z}/{x}/{y}.png",
+        visMin: -1,
+        visMax: 1,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      [110, 30, 111, 31],
+      "manual",
+      false,
+    );
+    const ws = getMapLayerStoreSnapshot().workspaces.manual;
+    // Single prefix only — never "gee:gee:pre"
+    assert.equal(ws.swipe.leftLayerId, "gee:pre");
+    assert.equal(ws.swipe.rightLayerId, "gee:post");
+    const cloudSwipe = getWorkspaceCloudSnapshot("manual").swipe;
+    assert.equal(cloudSwipe.enabled, true);
+    assert.equal(cloudSwipe.leftLayerId, "pre");
+    assert.equal(cloudSwipe.rightLayerId, "post");
+  });
+
+  it("registerLayer migrates persisted gee: shell keys without wiping active swipe refs", () => {
+    const mk = (id: string) => ({
+      id,
+      title: id,
+      sourceKind: "gee_cloud" as const,
+      renderKind: "raster_tiles" as const,
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      unit: "",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: {
+        renderKind: "raster_tiles" as const,
+        tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+      },
+    });
+    registerLayer("manual", mk("gee:a"));
+    registerLayer("manual", mk("gee:b"));
+    setSwipeState("manual", {
+      enabled: true,
+      leftLayerId: "gee:a",
+      rightLayerId: "gee:b",
+    });
+    // Re-register layer "a" through its bare twin (persisted-shell caller)
+    registerLayer("manual", { ...mk("a"), title: "a-migrated" });
+    const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(bucket.swipe.enabled, true);
+    assert.equal(bucket.swipe.leftLayerId, "a");
+    assert.equal(bucket.swipe.rightLayerId, "b");
+    assert.equal(bucket.layersById["gee:a"], undefined);
+    assert.equal(bucket.layersById["a"]?.title, "a-migrated");
   });
 });
