@@ -24,7 +24,14 @@ const COMPASS_MINTPY_BLOCK: &str = "COMPASS s1_cslc.py produces L2 coregistered 
 
 // Must remain free of single quotes so it embeds verbatim inside bash `python3 -c '...'`.
 const ORBIT_MATCH_PY_FN: &str = r#"import json,os,pathlib,re,sys
-def find_orb(odir,dt,exts,sat=""):
+def orb_prec(fn):
+ u=fn.upper()
+ if "_POEORB_" in u or "_POE_" in u: return 4
+ if "_NOE_" in u: return 3
+ if "_MOE_" in u: return 2
+ if "_RESORB_" in u: return 1
+ return 0
+def find_orb(odir,dt,exts,sat="",sc=""):
  if not odir or not os.path.isdir(odir): return None
  cands=[]; bd=odir.rstrip(os.sep).count(os.sep)
  for r,dirs,files in os.walk(odir):
@@ -32,19 +39,31 @@ def find_orb(odir,dt,exts,sat=""):
   else: dirs.sort()
   for fn in sorted(files):
    if fn.lower().endswith(exts): cands.append(os.path.join(r,fn))
+ ts=re.findall(r"\d{8}T\d{6}",os.path.basename(sc)) if sc else []
+ s0=ts[0] if ts else ""
+ s1=ts[1] if len(ts)>1 and ts[1]>=s0 else s0
+ win_hits=[]; fb_hits=[]
  for p in sorted(cands):
   fn=os.path.basename(p)
   if sat and not fn.upper().startswith(sat): continue
-  ws=re.findall(r"(?=V?(\d{8})T\d{6}_(\d{8})T\d{6})",fn)
+  pr=orb_prec(fn)
+  ws=re.findall(r"(?=V?(\d{8}T\d{6})_(\d{8}T\d{6}))",fn)
   if ws:
-   if ws[-1][0]<=dt<=ws[-1][1]: return p
-  elif dt and dt in fn: return p
+   w0,w1=ws[-1]
+   if ts:
+    if w0<=s0 and s1<=w1: win_hits.append(((pr,int(w0[:8]<s0[:8] and s1[:8]<w1[:8]),fn),p))
+   elif dt and w0[:8]<=dt<=w1[:8]:
+    win_hits.append(((int(w0[:8]<dt<w1[:8]),pr,fn),p))
+  elif dt and dt in fn:
+   fb_hits.append(((pr,fn),p))
+ if win_hits: return max(win_hits)[1]
+ if fb_hits: return max(fb_hits)[1]
  return None
 "#;
 
 const NISAR_RC_TAIL_PY: &str = r#"t=pathlib.Path(sys.argv[1]).read_text()
-ro=find_orb(sys.argv[5],sys.argv[6],(".xml",".eof"))
-so=find_orb(sys.argv[5],sys.argv[7],(".xml",".eof"))
+ro=find_orb(sys.argv[5],sys.argv[6],(".xml",".eof"),"",sys.argv[2])
+so=find_orb(sys.argv[5],sys.argv[7],(".xml",".eof"),"",sys.argv[3])
 t=(t.replace("\"__EOSTAGE_REF_RSLC__\"",json.dumps(sys.argv[2]))
  .replace("\"__EOSTAGE_SEC_RSLC__\"",json.dumps(sys.argv[3]))
  .replace("\"__EOSTAGE_SAS_OUT__\"",json.dumps(sys.argv[4]))
@@ -55,7 +74,7 @@ pathlib.Path(sys.argv[8]).write_text(t)"#;
 const COMPASS_RC_TAIL_PY: &str = r#"sc,odir,dt=sys.argv[2],sys.argv[3],sys.argv[4]
 m=re.match(r"^(S1[ABCD])(?:[^A-Z0-9]|$)",os.path.basename(sc).upper())
 sat=m.group(1) if m else ""
-orb=find_orb(odir,dt,(".eof",),sat)
+orb=find_orb(odir,dt,(".eof",),sat,sc)
 if not orb:
  sat_lbl=sat or "any"
  sys.stderr.write(f"ERROR: No covering Sentinel-1 .EOF orbit in {odir} for date={dt} sat={sat_lbl}\n")
@@ -845,13 +864,19 @@ mod tests {
         std::fs::create_dir_all(&s1_orbs).unwrap();
         std::fs::create_dir_all(&nisar_orbs).unwrap();
 
-        // 1. Sentinel-1 cross-day validity window + satellite disambiguation (S1A vs S1B).
+        // 1. Sentinel-1 archive with D-1 boundary-touching POEORB, same-day non-covering RESORB,
+        //    and D true covering POEORB for both S1A and S1B.
+        let s1a_d_minus_1 =
+            "S1A_OPER_AUX_POEORB_OPOD_20230225T081812_V20230204T225942_20230206T005942.EOF";
+        let s1a_resorb_short =
+            "S1A_OPER_AUX_RESORB_OPOD_20230206T040000_V20230206T000000_20230206T031700.EOF";
         let s1a_eof =
             "S1A_OPER_AUX_POEORB_OPOD_20230226T081812_V20230205T225942_20230207T005942.EOF";
         let s1b_eof =
             "S1B_OPER_AUX_POEORB_OPOD_20230226T081812_V20230205T225942_20230207T005942.EOF";
-        std::fs::write(s1_orbs.join(s1a_eof), b"eof_a").unwrap();
-        std::fs::write(s1_orbs.join(s1b_eof), b"eof_b").unwrap();
+        for f in [s1a_d_minus_1, s1a_resorb_short, s1a_eof, s1b_eof] {
+            std::fs::write(s1_orbs.join(f), b"eof").unwrap();
+        }
 
         let pre_c = preflight_ok(
             I3,
@@ -891,6 +916,7 @@ mod tests {
 
         let comp_py = format!("{ORBIT_MATCH_PY_FN}{COMPASS_RC_TAIL_PY}");
         assert!(!comp_py.contains('\''));
+        // Second-level timestamped S1A scene (03:34:45 > D-1 00:59:42 & RESORB 03:17:00) -> day D POEORB.
         let comp_out_a = root.join("compass_s1a.yaml");
         let run_a = std::process::Command::new("python3")
             .args([
@@ -910,7 +936,30 @@ mod tests {
             String::from_utf8_lossy(&run_a.stderr)
         );
         let yaml_a = std::fs::read_to_string(&comp_out_a).unwrap();
-        assert!(yaml_a.contains(s1a_eof) && !yaml_a.contains(s1b_eof));
+        assert!(
+            yaml_a.contains(s1a_eof)
+                && !yaml_a.contains(s1a_d_minus_1)
+                && !yaml_a.contains(s1a_resorb_short)
+                && !yaml_a.contains(s1b_eof)
+        );
+
+        // 8-digit-only fallback S1A scene -> interior straddling day D POEORB still beats D-1 & RESORB.
+        let comp_out_a8 = root.join("compass_s1a_8digit.yaml");
+        let run_a8 = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &comp_py,
+                comp_tpl.to_str().unwrap(),
+                "/gpfs/slc/S1A_IW_SLC_20230206.zip",
+                s1_orbs.to_str().unwrap(),
+                "20230206",
+                comp_out_a8.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(run_a8.status.success());
+        let yaml_a8 = std::fs::read_to_string(&comp_out_a8).unwrap();
+        assert!(yaml_a8.contains(s1a_eof) && !yaml_a8.contains(s1a_d_minus_1));
 
         let comp_out_b = root.join("compass_s1b.yaml");
         let run_b = std::process::Command::new("python3")
@@ -948,9 +997,15 @@ mod tests {
         assert!(miss_err.contains("No covering Sentinel-1 .EOF") && miss_err.contains("20230226"));
         assert!(!comp_out_miss.exists());
 
-        // 3. NISAR cross-day validity window matches D1=20260617; uncovered D2=20260629 -> YAML null.
+        // 3. NISAR archive with D-1 POE, lower-precision D FOE (newer gen time), and true D POE.
+        //    Both second-level timestamped and 8-digit-only scenes select D POE; uncovered D2 -> null.
+        let nisar_d_minus_1 =
+            "NISAR_ANC_J_PR_POE_20260701T171304_20260615T205942_20260617T025942.xml";
+        let nisar_foe = "NISAR_ANC_J_PR_FOE_20260702T180000_20260616T205942_20260618T025942.xml";
         let nisar_poe = "NISAR_ANC_J_PR_POE_20260702T171304_20260616T205942_20260618T025942.xml";
-        std::fs::write(nisar_orbs.join(nisar_poe), b"<xml/>").unwrap();
+        for f in [nisar_d_minus_1, nisar_foe, nisar_poe] {
+            std::fs::write(nisar_orbs.join(f), b"<xml/>").unwrap();
+        }
         let pre_n = preflight_ok(
             I3,
             &[
@@ -987,31 +1042,44 @@ mod tests {
         .unwrap();
         let nisar_py = format!("{ORBIT_MATCH_PY_FN}{NISAR_RC_TAIL_PY}");
         assert!(!nisar_py.contains('\''));
-        let nisar_out = root.join("nisar_pair.yaml");
-        let run_n = std::process::Command::new("python3")
-            .args([
-                "-c",
-                &nisar_py,
-                nisar_tpl.to_str().unwrap(),
-                "/gpfs/slc/NISAR_L1_PR_RSLC_20260617.h5",
-                "/gpfs/slc/NISAR_L1_PR_RSLC_20260629.h5",
-                "/gpfs/out/NISAR_L2_GUNW_20260617_20260629.h5",
-                nisar_orbs.to_str().unwrap(),
-                "20260617",
-                "20260629",
-                nisar_out.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            run_n.status.success(),
-            "nisar render failed: {}",
-            String::from_utf8_lossy(&run_n.stderr)
-        );
-        let yaml_n = std::fs::read_to_string(&nisar_out).unwrap();
-        assert!(yaml_n.contains(nisar_poe));
-        assert!(yaml_n.contains("secondary_orbit_file: null"));
-        assert!(!yaml_n.contains("secondary_orbit_file: \"\""));
+        for (tag, ref_rslc) in [
+            (
+                "ts",
+                "/gpfs/slc/NISAR_L1_PR_RSLC_20260617T230235_20260617T230310.h5",
+            ),
+            ("d8", "/gpfs/slc/NISAR_L1_PR_RSLC_20260617.h5"),
+        ] {
+            let nisar_out = root.join(format!("nisar_pair_{tag}.yaml"));
+            let run_n = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    &nisar_py,
+                    nisar_tpl.to_str().unwrap(),
+                    ref_rslc,
+                    "/gpfs/slc/NISAR_L1_PR_RSLC_20260629.h5",
+                    "/gpfs/out/NISAR_L2_GUNW_20260617_20260629.h5",
+                    nisar_orbs.to_str().unwrap(),
+                    "20260617",
+                    "20260629",
+                    nisar_out.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                run_n.status.success(),
+                "nisar render ({tag}) failed: {}",
+                String::from_utf8_lossy(&run_n.stderr)
+            );
+            let yaml_n = std::fs::read_to_string(&nisar_out).unwrap();
+            assert!(
+                yaml_n.contains(nisar_poe)
+                    && !yaml_n.contains(nisar_d_minus_1)
+                    && !yaml_n.contains(nisar_foe),
+                "nisar ({tag}) selected wrong orbit:\n{yaml_n}"
+            );
+            assert!(yaml_n.contains("secondary_orbit_file: null"));
+            assert!(!yaml_n.contains("secondary_orbit_file: \"\""));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
