@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use insar_burst_l2::GeoTiffDem;
 use serde::{Deserialize, Serialize};
-use tauri::WebviewWindow;
+use serde_json::Value;
+use tauri::{Manager, WebviewWindow};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -17,9 +17,14 @@ use crate::commands::validate_application_window;
 use crate::error::ShellError;
 use crate::hyp3::shell_err;
 use crate::insar_burst_l2_cmd::{validate_input_file_path, validate_optional_input_file};
-use crate::terrain_shading::validate_output_dir_path;
+use crate::terrain_shading::{
+    estimate_geotiff_p98_abs, read_geotiff_meta, validate_output_dir_path_with_root,
+};
 
 const DEFAULT_FALLBACK_V_MAX: f64 = 20.0;
+const MIN_V_MAX: f64 = 1e-4;
+const MAX_V_MAX: f64 = 1e6;
+const MAX_GEOJSON_BYTES: u64 = 4 * 1024 * 1024;
 const QGIS_BLEND_MODE_NORMAL: u8 = 0;
 const QGIS_BLEND_MODE_MULTIPLY: u8 = 6;
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -62,7 +67,7 @@ pub struct QgisExportResponse {
     pub included_layers: Vec<String>,
 }
 
-/// Escapes all 5 XML special characters (`&`, `<`, `>`, `"`, `'`).
+/// Strips illegal XML 1.0 control/non-characters and escapes XML special chars + `\t`, `\n`, `\r`.
 pub fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -72,7 +77,11 @@ pub fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            c if (c as u32) < 0x20 || matches!(c, '\u{007F}' | '\u{FFFE}' | '\u{FFFF}') => {}
+            c => out.push(c),
         }
     }
     out
@@ -97,34 +106,126 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn estimate_p98_abs_from_geotiff(path: &Path) -> f64 {
-    let Ok(dem) = GeoTiffDem::open(path) else {
-        return DEFAULT_FALLBACK_V_MAX;
+fn collect_wgs84_point_coords(val: &Value, pts: &mut Vec<[f64; 2]>) -> Result<(), ShellError> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| err("QGIS_EXPORT_INVALID_GEOJSON", "GeoJSON must be an object."))?;
+    let ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("QGIS_EXPORT_INVALID_GEOJSON", "GeoJSON missing 'type'."))?;
+
+    let push_pair = |arr: &[Value], out: &mut Vec<[f64; 2]>| -> Result<(), ShellError> {
+        if arr.len() < 2 {
+            return Err(err(
+                "QGIS_EXPORT_INVALID_GEOJSON",
+                "Point coordinate must have [lon, lat].",
+            ));
+        }
+        let lon = arr[0]
+            .as_f64()
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+            .ok_or_else(|| err("QGIS_EXPORT_INVALID_GEOJSON", "Invalid WGS84 longitude."))?;
+        let lat = arr[1]
+            .as_f64()
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+            .ok_or_else(|| err("QGIS_EXPORT_INVALID_GEOJSON", "Invalid WGS84 latitude."))?;
+        out.push([lon, lat]);
+        Ok(())
     };
-    let [west, south, east, north] = dem.bbox_wgs84();
-    let (sw, sh) = (dem.width().clamp(1, 128), dem.height().clamp(1, 128));
-    let mut vals = Vec::with_capacity(sw * sh);
-    for r in 0..sh {
-        let lat = north - ((r as f64 + 0.5) / sh as f64) * (north - south);
-        for c in 0..sw {
-            let lon = west + ((c as f64 + 0.5) / sw as f64) * (east - west);
-            if let Ok(Some(v)) = dem.sample_bilinear(lat, lon) {
-                if v.is_finite() {
-                    vals.push(v.abs());
-                }
+
+    match ty {
+        "Point" => {
+            let coords = obj
+                .get("coordinates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    err(
+                        "QGIS_EXPORT_INVALID_GEOJSON",
+                        "Point missing coordinates array.",
+                    )
+                })?;
+            push_pair(coords, pts)?;
+        }
+        "MultiPoint" => {
+            let coords = obj
+                .get("coordinates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    err(
+                        "QGIS_EXPORT_INVALID_GEOJSON",
+                        "MultiPoint missing coordinates array.",
+                    )
+                })?;
+            for item in coords {
+                let pair = item.as_array().ok_or_else(|| {
+                    err(
+                        "QGIS_EXPORT_INVALID_GEOJSON",
+                        "MultiPoint element must be an array.",
+                    )
+                })?;
+                push_pair(pair, pts)?;
             }
         }
+        "Feature" => {
+            let geom = obj
+                .get("geometry")
+                .filter(|g| !g.is_null())
+                .ok_or_else(|| err("QGIS_EXPORT_INVALID_GEOJSON", "Feature missing geometry."))?;
+            collect_wgs84_point_coords(geom, pts)?;
+        }
+        "FeatureCollection" => {
+            let feats = obj
+                .get("features")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    err(
+                        "QGIS_EXPORT_INVALID_GEOJSON",
+                        "FeatureCollection missing features array.",
+                    )
+                })?;
+            for f in feats {
+                collect_wgs84_point_coords(f, pts)?;
+            }
+        }
+        other => {
+            return Err(err(
+                "QGIS_EXPORT_INVALID_GEOJSON",
+                format!("Reference GeoJSON must be Point/MultiPoint, got '{other}'."),
+            ));
+        }
     }
-    if vals.is_empty() {
-        return DEFAULT_FALLBACK_V_MAX;
+    Ok(())
+}
+
+fn validate_reference_geojson_file(path: &Path) -> Result<[f64; 4], ShellError> {
+    let meta = fs::metadata(path).map_err(|e| err("QGIS_EXPORT_INVALID_GEOJSON", e))?;
+    if meta.len() == 0 || meta.len() > MAX_GEOJSON_BYTES {
+        return Err(err(
+            "QGIS_EXPORT_INVALID_GEOJSON",
+            "Reference GeoJSON file is empty or exceeds 4 MiB limit.",
+        ));
     }
-    vals.sort_by(f64::total_cmp);
-    let p98 = vals[(((vals.len() - 1) as f64 * 0.98).round() as usize).min(vals.len() - 1)];
-    if p98.is_finite() && p98 > 1e-4 {
-        p98
-    } else {
-        DEFAULT_FALLBACK_V_MAX
+    let bytes = fs::read(path).map_err(|e| err("QGIS_EXPORT_INVALID_GEOJSON", e))?;
+    let val: Value =
+        serde_json::from_slice(&bytes).map_err(|e| err("QGIS_EXPORT_INVALID_GEOJSON", e))?;
+    let mut pts = Vec::new();
+    collect_wgs84_point_coords(&val, &mut pts)?;
+    if pts.is_empty() {
+        return Err(err(
+            "QGIS_EXPORT_INVALID_GEOJSON",
+            "Reference GeoJSON contains no Point coordinates.",
+        ));
     }
+    let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for [lon, lat] in pts {
+        xmin = xmin.min(lon);
+        xmax = xmax.max(lon);
+        ymin = ymin.min(lat);
+        ymax = ymax.max(lat);
+    }
+    Ok([xmin, ymin, xmax, ymax])
 }
 
 fn wrap_qml(inner: &str) -> String {
@@ -166,8 +267,12 @@ fn build_symmetric_rdbu_renderer_xml(v_max: f64, unit_label: &str) -> String {
 }
 
 pub fn build_symmetric_rdbu_qml(v_max: f64, unit_label: &str) -> String {
+    build_symmetric_rdbu_qml_with_blend(v_max, unit_label, QGIS_BLEND_MODE_NORMAL)
+}
+
+pub fn build_symmetric_rdbu_qml_with_blend(v_max: f64, unit_label: &str, blend_mode: u8) -> String {
     wrap_qml(&format!(
-        "  <pipe>\n{}\n  </pipe>",
+        "  <pipe>\n{}\n  </pipe>\n  <blendMode>{blend_mode}</blendMode>",
         build_symmetric_rdbu_renderer_xml(v_max, unit_label)
     ))
 }
@@ -190,17 +295,32 @@ pub fn build_viridis_coherence_qml() -> String {
     ))
 }
 
+fn build_mdow_gray_renderer_xml() -> &'static str {
+    "    <rasterrenderer opacity=\"1\" alphaBand=\"-1\" grayBand=\"1\" type=\"singlebandgray\" gradient=\"BlackToWhite\">\n\
+     \x20     <contrastEnhancement><minValue>0</minValue><maxValue>255</maxValue><algorithm>NoEnhancement</algorithm></contrastEnhancement>\n\
+     \x20   </rasterrenderer>"
+}
+
+pub fn build_mdow_hillshade_qml() -> String {
+    wrap_qml(&format!(
+        "  <pipe>\n{}\n  </pipe>",
+        build_mdow_gray_renderer_xml()
+    ))
+}
+
+fn build_reference_star_renderer_xml() -> &'static str {
+    "      <renderer-v2 type=\"singleSymbol\"><symbols><symbol type=\"marker\" name=\"0\" alpha=\"1\">\
+     <layer class=\"SimpleMarker\" enabled=\"1\"><Option type=\"Map\">\
+     <Option name=\"name\" type=\"QString\" value=\"star\"/>\
+     <Option name=\"color\" type=\"QString\" value=\"250,204,21,255\"/>\
+     <Option name=\"outline_color\" type=\"QString\" value=\"17,24,39,255\"/>\
+     <Option name=\"outline_width\" type=\"QString\" value=\"0.6\"/>\
+     <Option name=\"size\" type=\"QString\" value=\"5.0\"/>\
+     </Option></layer></symbol></symbols></renderer-v2>"
+}
+
 pub fn build_reference_star_qml() -> String {
-    wrap_qml(
-        "  <renderer-v2 type=\"singleSymbol\"><symbols><symbol type=\"marker\" name=\"0\" alpha=\"1\">\
-         <layer class=\"SimpleMarker\" enabled=\"1\"><Option type=\"Map\">\
-         <Option name=\"name\" type=\"QString\" value=\"star\"/>\
-         <Option name=\"color\" type=\"QString\" value=\"250,204,21,255\"/>\
-         <Option name=\"outline_color\" type=\"QString\" value=\"17,24,39,255\"/>\
-         <Option name=\"outline_width\" type=\"QString\" value=\"0.6\"/>\
-         <Option name=\"size\" type=\"QString\" value=\"5.0\"/>\
-         </Option></layer></symbol></symbols></renderer-v2>",
-    )
+    wrap_qml(build_reference_star_renderer_xml())
 }
 
 struct LayerSpec {
@@ -208,35 +328,75 @@ struct LayerSpec {
     name: String,
     rel: String,
     is_vec: bool,
+    checked: bool,
     blend: u8,
+    epsg: u32,
+    extent: [f64; 4],
     pipe: Option<String>,
+    vector_renderer: Option<String>,
 }
 
-fn build_project_qgs_xml(title: &str, layers: &[LayerSpec]) -> String {
+fn build_project_qgs_xml(
+    title: &str,
+    project_epsg: u32,
+    project_extent: [f64; 4],
+    layers: &[LayerSpec],
+) -> String {
     let t = escape_xml(title);
+    let units = if project_epsg == 4326 {
+        "degrees"
+    } else {
+        "meters"
+    };
     let (mut tree, mut mls) = (String::new(), String::new());
     for l in layers {
         let (id, name, src) = (escape_xml(&l.id), escape_xml(&l.name), escape_xml(&l.rel));
-        let (prov, kind) = if l.is_vec {
-            ("ogr", "vector")
+        let (prov, kind, vec_attrs) = if l.is_vec {
+            ("ogr", "vector", " geometry=\"Point\" wkbType=\"Point\"")
         } else {
-            ("gdal", "raster")
+            ("gdal", "raster", "")
         };
-        tree.push_str(&format!("    <layer-tree-layer id=\"{id}\" name=\"{name}\" source=\"{src}\" providerKey=\"{prov}\" checked=\"Qt::Checked\"/>\n"));
+        let checked_attr = if l.checked {
+            "Qt::Checked"
+        } else {
+            "Qt::Unchecked"
+        };
+        tree.push_str(&format!(
+            "    <layer-tree-layer id=\"{id}\" name=\"{name}\" source=\"{src}\" providerKey=\"{prov}\" checked=\"{checked_attr}\"/>\n"
+        ));
         let pipe = l.pipe.as_deref().map_or_else(String::new, |x| {
             format!("      <pipe>\n{x}\n      </pipe>\n")
         });
+        let vec_rend = l
+            .vector_renderer
+            .as_deref()
+            .map_or_else(String::new, |x| format!("{x}\n"));
+        let [xmin, ymin, xmax, ymax] = l.extent;
         mls.push_str(&format!(
-            "    <maplayer type=\"{kind}\" hasScaleBasedVisibilityFlag=\"0\"><id>{id}</id><datasource>{src}</datasource>\
-             <layername>{name}</layername><provider>{prov}</provider><blendMode>{}</blendMode>\n{pipe}    </maplayer>\n",
-            l.blend
+            "    <maplayer type=\"{kind}\"{vec_attrs} hasScaleBasedVisibilityFlag=\"0\">\
+             <id>{id}</id><datasource>{src}</datasource><layername>{name}</layername>\
+             <extent><xmin>{xmin:.6}</xmin><ymin>{ymin:.6}</ymin><xmax>{xmax:.6}</xmax><ymax>{ymax:.6}</ymax></extent>\
+             <srs><spatialrefsys><authid>EPSG:{epsg}</authid></spatialrefsys></srs>\
+             <provider>{prov}</provider><blendMode>{blend}</blendMode>\n{pipe}{vec_rend}    </maplayer>\n",
+            epsg = l.epsg,
+            blend = l.blend
         ));
     }
+    let [pxmin, pymin, pxmax, pymax] = project_extent;
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>\n\
-         <qgis projectname=\"{t}\" version=\"3.34.0\"><title>{t}</title>\
-         <projectCrs><spatialrefsys><authid>EPSG:4326</authid><description>WGS 84</description></spatialrefsys></projectCrs>\n\
-         \x20 <layer-tree-group>\n{tree}  </layer-tree-group>\n  <projectlayers>\n{mls}  </projectlayers>\n</qgis>\n"
+         <qgis projectname=\"{t}\" version=\"3.34.0\">\n\
+         \x20 <title>{t}</title>\n\
+         \x20 <projectCrs><spatialrefsys><authid>EPSG:{project_epsg}</authid></spatialrefsys></projectCrs>\n\
+         \x20 <mapcanvas name=\"theMapCanvas\">\n\
+         \x20   <units>{units}</units>\n\
+         \x20   <extent><xmin>{pxmin:.6}</xmin><ymin>{pymin:.6}</ymin><xmax>{pxmax:.6}</xmax><ymax>{pymax:.6}</ymax></extent>\n\
+         \x20   <destinationsrs><spatialrefsys><authid>EPSG:{project_epsg}</authid></spatialrefsys></destinationsrs>\n\
+         \x20 </mapcanvas>\n\
+         \x20 <layer-tree-group>\n{tree}  </layer-tree-group>\n\
+         \x20 <projectlayers>\n{mls}  </projectlayers>\n\
+         \x20 <properties><Paths><Absolute type=\"bool\">false</Absolute></Paths></properties>\n\
+         </qgis>\n"
     )
 }
 
@@ -297,6 +457,13 @@ fn commit_staging_dir(staging: &Path, target: &Path, overwrite: bool) -> Result<
 pub fn export_insar_qgis_project_sync(
     req: &QgisExportRequest,
 ) -> Result<QgisExportResponse, ShellError> {
+    export_insar_qgis_project_sync_with_root(req, None)
+}
+
+pub(crate) fn export_insar_qgis_project_sync_with_root(
+    req: &QgisExportRequest,
+    data_root: Option<&Path>,
+) -> Result<QgisExportResponse, ShellError> {
     let slug = sanitize_slug(&req.project_slug);
     let title = req
         .project_title
@@ -305,7 +472,7 @@ pub fn export_insar_qgis_project_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&slug)
         .to_owned();
-    let out_dir = validate_output_dir_path("output_dir", &req.output_dir)?;
+    let out_dir = validate_output_dir_path_with_root("output_dir", &req.output_dir, data_root)?;
     let def_src = validate_input_file_path("deformation_tif", &req.deformation_tif)?;
     let coh_src = validate_optional_input_file("coherence_tif", req.coherence_tif.as_deref())?;
     let mdow_src =
@@ -330,16 +497,23 @@ pub fn export_insar_qgis_project_sync(
             ))
         }
     };
+
+    // Fail closed on invalid/non-GeoTIFF raster inputs and extract real CRS & extents.
+    let def_meta = read_geotiff_meta(&def_src)?;
+    let coh_meta = coh_src.as_deref().map(read_geotiff_meta).transpose()?;
+    let mdow_meta = mdow_src.as_deref().map(read_geotiff_meta).transpose()?;
+
     let v_max = match req.deformation_v_max {
-        Some(v) if v.is_finite() && v > 0.0 => v,
+        Some(v) if v.is_finite() && (MIN_V_MAX..=MAX_V_MAX).contains(&v) => v,
         Some(_) => {
             return Err(err(
                 "QGIS_EXPORT_INVALID_VMAX",
-                "deformation_v_max must be > 0.",
+                format!("deformation_v_max must be in [{MIN_V_MAX}, {MAX_V_MAX}]."),
             ))
         }
-        None => estimate_p98_abs_from_geotiff(&def_src),
+        None => estimate_geotiff_p98_abs(&def_src)?.unwrap_or(DEFAULT_FALLBACK_V_MAX),
     };
+
     if let Some([lat, lon]) = req.reference_lat_lon {
         if !lat.is_finite()
             || !lon.is_finite()
@@ -352,6 +526,11 @@ pub fn export_insar_qgis_project_sync(
             ));
         }
     }
+    let ref_extent = if let Some(ref gj_path) = ref_gj_src {
+        Some(validate_reference_geojson_file(gj_path)?)
+    } else {
+        req.reference_lat_lon.map(|[lat, lon]| [lon, lat, lon, lat])
+    };
 
     fs::create_dir_all(&out_dir).map_err(|e| err("QGIS_EXPORT_IO_ERROR", e))?;
     let package_dir = out_dir.join(format!("{slug}_qgis"));
@@ -365,33 +544,33 @@ pub fn export_insar_qgis_project_sync(
     fs::create_dir_all(&layers_dir).map_err(|e| err("QGIS_EXPORT_IO_ERROR", e))?;
 
     let res = (|| -> Result<QgisExportResponse, ShellError> {
+        let blend = if mdow_src.is_some() {
+            QGIS_BLEND_MODE_MULTIPLY
+        } else {
+            QGIS_BLEND_MODE_NORMAL
+        };
         let (def_tif, def_qml) = (format!("{stem}.tif"), format!("{stem}.qml"));
         let (def_rel, def_qml_rel) = (format!("./layers/{def_tif}"), format!("./layers/{def_qml}"));
         copy_synced(&def_src, &layers_dir.join(&def_tif))?;
         write_synced(
             &layers_dir.join(&def_qml),
-            build_symmetric_rdbu_qml(v_max, unit).as_bytes(),
+            build_symmetric_rdbu_qml_with_blend(v_max, unit, blend).as_bytes(),
         )?;
 
         let (mut specs, mut included) = (Vec::new(), Vec::new());
-        let mut push_l =
-            |id: String, name: &str, rel: &str, is_vec: bool, blend: u8, pipe: Option<String>| {
-                included.push(rel.to_owned());
-                specs.push(LayerSpec {
-                    id,
-                    name: name.into(),
-                    rel: rel.into(),
-                    is_vec,
-                    blend,
-                    pipe,
-                });
-            };
 
-        if ref_gj_src.is_some() || req.reference_lat_lon.is_some() {
+        if let Some(ref_ext) = ref_extent {
             if let Some(ref src) = ref_gj_src {
                 copy_synced(src, &layers_dir.join("reference_point.geojson"))?;
             } else if let Some([lat, lon]) = req.reference_lat_lon {
-                let gj = serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"name": "Reference Point", "lat": lat, "lon": lon}, "geometry": {"type": "Point", "coordinates": [lon, lat]}}]});
+                let gj = serde_json::json!({
+                    "type": "FeatureCollection",
+                    "features": [{
+                        "type": "Feature",
+                        "properties": {"name": "Reference Point", "lat": lat, "lon": lon},
+                        "geometry": {"type": "Point", "coordinates": [lon, lat]}
+                    }]
+                });
                 let bytes =
                     serde_json::to_vec_pretty(&gj).map_err(|e| err("QGIS_EXPORT_IO_ERROR", e))?;
                 write_synced(&layers_dir.join("reference_point.geojson"), &bytes)?;
@@ -400,58 +579,81 @@ pub fn export_insar_qgis_project_sync(
                 &layers_dir.join("reference_point.qml"),
                 build_reference_star_qml().as_bytes(),
             )?;
-            push_l(
-                "insar_reference_point".into(),
-                "Reference Point",
-                "./layers/reference_point.geojson",
-                true,
-                QGIS_BLEND_MODE_NORMAL,
-                None,
-            );
+            let rel = "./layers/reference_point.geojson";
+            included.push(rel.to_owned());
+            specs.push(LayerSpec {
+                id: "insar_reference_point".into(),
+                name: "Reference Point".into(),
+                rel: rel.into(),
+                is_vec: true,
+                checked: true,
+                blend: QGIS_BLEND_MODE_NORMAL,
+                epsg: 4326,
+                extent: ref_ext,
+                pipe: None,
+                vector_renderer: Some(build_reference_star_renderer_xml().into()),
+            });
         }
 
-        let blend = if mdow_src.is_some() {
-            QGIS_BLEND_MODE_MULTIPLY
-        } else {
-            QGIS_BLEND_MODE_NORMAL
-        };
-        push_l(
-            format!("insar_{stem}"),
-            label,
-            &def_rel,
-            false,
+        included.push(def_rel.clone());
+        specs.push(LayerSpec {
+            id: format!("insar_{stem}"),
+            name: label.into(),
+            rel: def_rel.clone(),
+            is_vec: false,
+            checked: true,
             blend,
-            Some(build_symmetric_rdbu_renderer_xml(v_max, unit)),
-        );
+            epsg: def_meta.epsg,
+            extent: def_meta.extent,
+            pipe: Some(build_symmetric_rdbu_renderer_xml(v_max, unit)),
+            vector_renderer: None,
+        });
 
-        if let Some(ref src) = coh_src {
+        if let (Some(ref src), Some(ref meta)) = (coh_src, coh_meta) {
             copy_synced(src, &layers_dir.join("coherence.tif"))?;
             write_synced(
                 &layers_dir.join("coherence.qml"),
                 build_viridis_coherence_qml().as_bytes(),
             )?;
-            push_l(
-                "insar_coherence".into(),
-                "Coherence (0-1)",
-                "./layers/coherence.tif",
-                false,
-                QGIS_BLEND_MODE_NORMAL,
-                Some(build_viridis_renderer_xml().into()),
-            );
-        }
-        if let Some(ref src) = mdow_src {
-            copy_synced(src, &layers_dir.join("mdow_hillshade.tif"))?;
-            push_l(
-                "insar_mdow_hillshade".into(),
-                "MDOW Terrain Hillshade",
-                "./layers/mdow_hillshade.tif",
-                false,
-                QGIS_BLEND_MODE_NORMAL,
-                None,
-            );
+            let rel = "./layers/coherence.tif";
+            included.push(rel.to_owned());
+            specs.push(LayerSpec {
+                id: "insar_coherence".into(),
+                name: "Coherence (0-1)".into(),
+                rel: rel.into(),
+                is_vec: false,
+                checked: false, // Unchecked by default so Multiply composites onto MDOW immediately
+                blend: QGIS_BLEND_MODE_NORMAL,
+                epsg: meta.epsg,
+                extent: meta.extent,
+                pipe: Some(build_viridis_renderer_xml().into()),
+                vector_renderer: None,
+            });
         }
 
-        let qgs = build_project_qgs_xml(&title, &specs);
+        if let (Some(ref src), Some(ref meta)) = (mdow_src, mdow_meta) {
+            copy_synced(src, &layers_dir.join("mdow_hillshade.tif"))?;
+            write_synced(
+                &layers_dir.join("mdow_hillshade.qml"),
+                build_mdow_hillshade_qml().as_bytes(),
+            )?;
+            let rel = "./layers/mdow_hillshade.tif";
+            included.push(rel.to_owned());
+            specs.push(LayerSpec {
+                id: "insar_mdow_hillshade".into(),
+                name: "MDOW Terrain Hillshade".into(),
+                rel: rel.into(),
+                is_vec: false,
+                checked: true,
+                blend: QGIS_BLEND_MODE_NORMAL,
+                epsg: meta.epsg,
+                extent: meta.extent,
+                pipe: Some(build_mdow_gray_renderer_xml().into()),
+                vector_renderer: None,
+            });
+        }
+
+        let qgs = build_project_qgs_xml(&title, def_meta.epsg, def_meta.extent, &specs);
         let qgz_name = format!("{slug}.qgz");
         {
             let file = File::create(staging.join(&qgz_name))
@@ -494,9 +696,15 @@ pub async fn export_insar_qgis_project(
     request: QgisExportRequest,
 ) -> Result<QgisExportResponse, ShellError> {
     validate_application_window(&window)?;
-    tauri::async_runtime::spawn_blocking(move || export_insar_qgis_project_sync(&request))
-        .await
-        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    let data_root = window
+        .app_handle()
+        .try_state::<crate::agent::AgentHostState>()
+        .and_then(|s| s.application().data_root());
+    tauri::async_runtime::spawn_blocking(move || {
+        export_insar_qgis_project_sync_with_root(&request, data_root.as_deref())
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[cfg(test)]
@@ -540,6 +748,79 @@ mod tests {
         s
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_test_utm_float32_geotiff(
+        path: &Path,
+        width: usize,
+        height: usize,
+        pixels: &[f32],
+        epsg: u16,
+        xmin: f64,
+        ymax: f64,
+        dx: f64,
+        dy: f64,
+    ) {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let num_entries: u16 = 14;
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        let ifd_start = buf.len();
+        buf.resize(ifd_start + usize::from(num_entries) * 12 + 4, 0);
+
+        let scale_off = buf.len() as u32;
+        for v in [dx, dy, 0.0_f64] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = buf.len() as u32;
+        for v in [0.0_f64, 0.0, 0.0, xmin, ymax, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let gk_off = buf.len() as u32;
+        for v in [
+            1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, epsg,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let nodata_str = b"-9999\0";
+        let nodata_off = buf.len() as u32;
+        buf.extend_from_slice(nodata_str);
+        if buf.len() % 2 == 1 {
+            buf.push(0);
+        }
+        let data_off = buf.len() as u32;
+        for &p in pixels {
+            buf.extend_from_slice(&p.to_le_bytes());
+        }
+        let byte_count = (pixels.len() * 4) as u32;
+
+        let entries: [(u16, u16, u32, u32); 14] = [
+            (256, 4, 1, width as u32),
+            (257, 4, 1, height as u32),
+            (258, 3, 1, 32),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, data_off),
+            (277, 3, 1, 1),
+            (278, 4, 1, height as u32),
+            (279, 4, 1, byte_count),
+            (339, 3, 1, 3), // IEEE FP
+            (33550, 12, 3, scale_off),
+            (33922, 12, 6, tie_off),
+            (34735, 3, 16, gk_off),
+            (42113, 2, nodata_str.len() as u32, nodata_off),
+        ];
+        for (i, (tag, ty, cnt, val)) in entries.into_iter().enumerate() {
+            let p = ifd_start + i * 12;
+            buf[p..p + 2].copy_from_slice(&tag.to_le_bytes());
+            buf[p + 2..p + 4].copy_from_slice(&ty.to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&cnt.to_le_bytes());
+            buf[p + 8..p + 12].copy_from_slice(&val.to_le_bytes());
+        }
+        fs::write(path, &buf).expect("write utm geotiff");
+    }
+
     #[test]
     fn qgz_export_with_mdow_coherence_and_ref_point_is_valid_portable_and_multiply_blended() {
         let dir = tmp_dir("full");
@@ -567,6 +848,15 @@ mod tests {
         let qgs = read_qgs(&resp.qgz_path);
         assert_xml_ok(&qgs);
         assert!(qgs.contains("<blendMode>6</blendMode>") && !qgs.contains('\\'));
+        // P0-1: Coherence must be unchecked by default so Multiply composites onto MDOW immediately
+        assert!(
+            qgs.contains("id=\"insar_coherence\"") && qgs.contains("checked=\"Qt::Unchecked\"")
+        );
+        // P1-1: Relative paths flag, inline vector renderer-v2, and singlebandgray MDOW renderer
+        assert!(qgs.contains("<Absolute type=\"bool\">false</Absolute>"));
+        assert!(qgs.contains("type=\"vector\" geometry=\"Point\" wkbType=\"Point\""));
+        assert!(qgs.contains("<renderer-v2 type=\"singleSymbol\">"));
+        assert!(qgs.contains("type=\"singlebandgray\" gradient=\"BlackToWhite\""));
         for rel in [
             "./layers/velocity_mm_yr.tif",
             "./layers/coherence.tif",
@@ -580,6 +870,7 @@ mod tests {
         let pkg = PathBuf::from(&resp.package_dir);
         let qml = fs::read_to_string(pkg.join("layers/velocity_mm_yr.qml")).expect("qml");
         assert_xml_ok(&qml);
+        assert!(qml.contains("<blendMode>6</blendMode>"));
         assert!(qml.contains("value=\"0.000000\" label=\"0.0 mm/yr\" color=\"#FFFFFF\""));
         assert!(qml.contains(&format!(
             "classificationMin=\"{:.6}\"",
@@ -590,7 +881,145 @@ mod tests {
             resp.deformation_v_max
         )));
         assert_xml_ok(&fs::read_to_string(pkg.join("layers/coherence.qml")).expect("cqml"));
+        assert_xml_ok(&fs::read_to_string(pkg.join("layers/mdow_hillshade.qml")).expect("mqml"));
         assert_xml_ok(&fs::read_to_string(pkg.join("layers/reference_point.qml")).expect("sqml"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utm_geotiff_estimates_real_p98_emits_crs_extent_mapcanvas_and_rejects_corrupt_tiff() {
+        let dir = tmp_dir("utm_p98");
+        let (vel, coh, mdow) = (
+            dir.join("utm_vel.tif"),
+            dir.join("coh.tif"),
+            dir.join("mdow.tif"),
+        );
+        // 16x16 UTM EPSG:32645 raster with values up to 85 mm/yr plus -9999 nodata sentinels
+        let mut vdata = Vec::with_capacity(256);
+        for i in 0..256 {
+            if i % 17 == 0 {
+                vdata.push(-9999.0_f32);
+            } else {
+                vdata.push(((i as f32 / 255.0) * 170.0) - 85.0);
+            }
+        }
+        write_test_utm_float32_geotiff(
+            &vel,
+            16,
+            16,
+            &vdata,
+            32645,
+            500_000.0,
+            3_500_000.0,
+            30.0,
+            30.0,
+        );
+        write_wgs84_float32_geotiff(&coh, 8, 8, &[0.75_f32; 64], 87.0, 31.6, 0.01, 0.01)
+            .expect("coh");
+        write_wgs84_u8_geotiff(&mdow, 8, 8, &[146_u8; 64], 87.0, 31.6, 0.01, 0.01).expect("mdow");
+
+        let resp = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "tibet_utm".into(),
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            deformation_tif: vel.to_string_lossy().into_owned(),
+            coherence_tif: Some(coh.to_string_lossy().into_owned()),
+            mdow_hillshade_tif: Some(mdow.to_string_lossy().into_owned()),
+            reference_lat_lon: Some([31.55, 87.04]),
+            ..Default::default()
+        })
+        .expect("utm export");
+
+        // P0-3: P98 must reflect ~85 mm/yr (NOT hardcoded fallback 20.0, and ignoring -9999 nodata!)
+        assert!(
+            resp.deformation_v_max > 75.0 && resp.deformation_v_max <= 85.5,
+            "unexpected P98: {}",
+            resp.deformation_v_max
+        );
+
+        let qgs = read_qgs(&resp.qgz_path);
+        assert_xml_ok(&qgs);
+        // P0-2: Real CRS & mapcanvas for UTM deformation + WGS84 for MDOW & reference point
+        assert!(qgs.contains(
+            "<projectCrs><spatialrefsys><authid>EPSG:32645</authid></spatialrefsys></projectCrs>"
+        ));
+        assert!(qgs.contains("<mapcanvas name=\"theMapCanvas\">"));
+        assert!(qgs.contains("<units>meters</units>"));
+        assert!(qgs.contains("<xmin>500000.000000</xmin>"));
+        assert!(qgs.contains("<ymax>3500000.000000</ymax>"));
+        assert!(qgs.contains("<authid>EPSG:4326</authid>"));
+
+        // Corrupt non-TIFF must fail closed with QGIS_EXPORT_INVALID_TIFF
+        let fake = dir.join("fake.tif");
+        fs::write(&fake, b"not a geotiff at all").expect("fake");
+        let err = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "bad_tif".into(),
+            output_dir: dir.join("out2").to_string_lossy().into_owned(),
+            deformation_tif: fake.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "QGIS_EXPORT_INVALID_TIFF");
+
+        // Sub-floor deformation_v_max must be rejected
+        let vmax_err = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "bad_vmax".into(),
+            output_dir: dir.join("out3").to_string_lossy().into_owned(),
+            deformation_tif: vel.to_string_lossy().into_owned(),
+            deformation_v_max: Some(1e-9),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(vmax_err.code, "QGIS_EXPORT_INVALID_VMAX");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_reference_point_geojson_and_accepts_valid_point() {
+        let dir = tmp_dir("geojson");
+        let vel = dir.join("v.tif");
+        write_wgs84_float32_geotiff(&vel, 4, 4, &[5.0_f32; 16], 100.0, 31.0, 0.01, 0.01)
+            .expect("v");
+
+        let bad_gj = dir.join("bad.geojson");
+        fs::write(&bad_gj, b"{not json").expect("bad");
+        let err1 = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "bad_gj".into(),
+            output_dir: dir.join("out1").to_string_lossy().into_owned(),
+            deformation_tif: vel.to_string_lossy().into_owned(),
+            reference_point_geojson: Some(bad_gj.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, "QGIS_EXPORT_INVALID_GEOJSON");
+
+        let poly_gj = dir.join("poly.geojson");
+        fs::write(
+            &poly_gj,
+            r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#,
+        )
+        .expect("poly");
+        let err2 = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "poly_gj".into(),
+            output_dir: dir.join("out2").to_string_lossy().into_owned(),
+            deformation_tif: vel.to_string_lossy().into_owned(),
+            reference_point_geojson: Some(poly_gj.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, "QGIS_EXPORT_INVALID_GEOJSON");
+
+        let ok_gj = dir.join("ok.geojson");
+        fs::write(&ok_gj, r#"{"type":"Point","coordinates":[100.02,30.98]}"#).expect("ok");
+        assert!(export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "ok_gj".into(),
+            output_dir: dir.join("out3").to_string_lossy().into_owned(),
+            deformation_tif: vel.to_string_lossy().into_owned(),
+            reference_point_geojson: Some(ok_gj.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .is_ok());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -620,10 +1049,10 @@ mod tests {
     }
 
     #[test]
-    fn xml_escape_handles_all_five_special_characters() {
+    fn xml_escape_handles_special_chars_and_scrubs_illegal_control_chars() {
         assert_eq!(
-            escape_xml(r#"A & B <C> "D" 'E'"#),
-            "A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;"
+            escape_xml("A & B <C> \"D\" 'E'\t\n\r\x00\x0B\x1F\x7F\u{FFFE}\u{FFFF}"),
+            "A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;&#x9;&#xA;&#xD;"
         );
     }
 

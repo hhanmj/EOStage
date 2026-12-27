@@ -7,6 +7,8 @@ export interface MdowHillshadeRequest {
   output_dir: string;
   target_wgs84_bbox?: [number, number, number, number];
   max_dim_px?: number;
+  target_width?: number;
+  target_height?: number;
   z_factor?: number;
   write_geotiff?: boolean;
 }
