@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Unit tests for src-tauri/resources/python/nisar_gslc_extract.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+try:
+    import h5py  # type: ignore
+    import numpy as np  # type: ignore
+
+    HAS_H5PY_NUMPY = True
+except ImportError:
+    h5py = None
+    np = None
+    HAS_H5PY_NUMPY = False
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "src-tauri" / "resources" / "python" / "nisar_gslc_extract.py"
+
+
+def _load_extractor_module():
+    spec = importlib.util.spec_from_file_location("nisar_gslc_extract", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_synthetic_gslc_h5(
+    path: Path,
+    *,
+    epsg: int = 32645,
+    width: int = 64,
+    height: int = 48,
+    origin_x: float = 500_000.0,
+    origin_y: float = 3_100_000.0,
+    dx: float = 20.0,
+    dy: float = -20.0,
+    center_freq_hz: float = 1.2575e9,
+    frequency: str = "A",
+    pol_data: dict | None = None,
+    sensor: str = "LSAR",
+) -> None:
+    """Create a synthetic NISAR L2 GSLC HDF5 file matching the official layout."""
+    x_coords = origin_x + np.arange(width, dtype=np.float64) * dx
+    y_coords = origin_y + np.arange(height, dtype=np.float64) * dy
+
+    if pol_data is None:
+        yy, xx = np.mgrid[0:height, 0:width]
+        re = (xx * 0.25 - yy * 0.125 + 1.0).astype(np.float32)
+        im = (-xx * 0.05 + yy * 0.30 - 0.5).astype(np.float32)
+        pol_data = {"HH": (re + 1j * im).astype(np.complex64)}
+
+    with h5py.File(str(path), "w") as h5:
+        ident = h5.create_group(f"/science/{sensor}/identification")
+        ident.create_dataset("zeroDopplerStartTime", data=b"2026-01-12T00:15:30.000000Z")
+        ident.create_dataset("zeroDopplerEndTime", data=b"2026-01-12T00:16:00.000000Z")
+        ident.create_dataset("orbitPassDirection", data=b"Ascending")
+        ident.create_dataset("trackNumber", data=np.int32(172))
+        ident.create_dataset("frameNumber", data=np.int32(42))
+        ident.create_dataset("listOfFrequencies", data=np.array([frequency.encode("ascii")]))
+        ident.create_dataset("productType", data=b"GSLC")
+
+        grid = h5.create_group(f"/science/{sensor}/GSLC/grids/frequency{frequency}")
+        grid.create_dataset("xCoordinates", data=x_coords)
+        grid.create_dataset("yCoordinates", data=y_coords)
+        grid.create_dataset("projection", data=np.int32(epsg))
+        grid.create_dataset("centerFrequency", data=np.float64(center_freq_hz))
+        for pol, arr in pol_data.items():
+            grid.create_dataset(pol, data=arr, chunks=(min(16, height), min(16, width)))
+
+
+def _run_cli(args: list[str]) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout.strip()) if proc.stdout.strip() else {}
+    return proc.returncode, payload
+
+
+class PureMathUtmFallbackTests(unittest.TestCase):
+    """Tests that do not require h5py/numpy to verify pure-math UTM math."""
+
+    def test_wgs84_to_utm_zone_45n_reference_point(self) -> None:
+        mod = _load_extractor_module()
+        # Central meridian of UTM Zone 45N (EPSG:32645) is 87.0 deg E.
+        easting, northing = mod._wgs84_to_utm_math(87.0, 28.0, 32645)
+        self.assertAlmostEqual(easting, 500_000.0, delta=0.5)
+        # 28 deg N on WGS84 ellipsoid (k0=0.9996) is 3,097,202.37 m northing.
+        self.assertAlmostEqual(northing, 3_097_202.37, delta=1.0)
+        self.assertTrue(mod.is_valid_utm_epsg(32645))
+        self.assertTrue(mod.is_valid_utm_epsg(32718))
+        self.assertFalse(mod.is_valid_utm_epsg(4326))
+
+
+@unittest.skipUnless(HAS_H5PY_NUMPY, "h5py and numpy are required for HDF5 tests")
+class NisarGslcExtractTests(unittest.TestCase):
+    def test_inspect_metadata_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "NISAR_L2_PR_GSLC_test.h5"
+            _write_synthetic_gslc_h5(h5_path)
+            rc, out = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["epsg"], 32645)
+            self.assertAlmostEqual(out["origin_x"], 500_000.0, places=6)
+            self.assertAlmostEqual(out["origin_y"], 3_100_000.0, places=6)
+            self.assertAlmostEqual(out["dx"], 20.0, places=6)
+            self.assertAlmostEqual(out["dy"], -20.0, places=6)
+            self.assertAlmostEqual(out["wavelength_m"], 0.2384035, places=5)
+            self.assertEqual(out["track"], 172)
+            self.assertEqual(out["frame"], 42)
+            self.assertEqual(out["pass_direction"], "Ascending")
+            self.assertEqual(out["acq_time_utc"], "2026-01-12T00:15:30.000000Z")
+            self.assertEqual(out["width"], 64)
+            self.assertEqual(out["height"], 48)
+
+    def test_extract_with_wgs84_aoi_hyperslab_bit_exact_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_c64.h5"
+            out_dir = Path(tmp) / "staging"
+            yy, xx = np.mgrid[0:48, 0:64]
+            expected_full = (
+                (xx * 0.5 + 1.25).astype(np.float32)
+                + 1j * (yy * -0.25 + 0.75).astype(np.float32)
+            ).astype(np.complex64)
+            # Grid covers UTM 45N easting 500000..501260, northing 3099060..3100000
+            # At 87.0 E, lat ~28.015..28.022 falls cleanly inside the grid.
+            _write_synthetic_gslc_h5(h5_path, pol_data={"HH": expected_full})
+            rc, out = _run_cli(
+                [
+                    "--mode",
+                    "extract",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--output-dir",
+                    str(out_dir),
+                    "--aoi-wgs84",
+                    "87.002,28.018,87.008,28.023",
+                ]
+            )
+            self.assertEqual(rc, 0, msg=str(out))
+            self.assertTrue(out["ok"])
+            self.assertLess(out["width"], 64)
+            self.assertLess(out["height"], 48)
+            self.assertGreater(out["width"], 0)
+            self.assertGreater(out["height"], 0)
+
+            meta_path = out_dir / "meta.json"
+            bin_path = out_dir / "complex_f32.bin"
+            self.assertTrue(meta_path.is_file())
+            self.assertTrue(bin_path.is_file())
+
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            r0, r1 = meta["slice_row_start"], meta["slice_row_end"]
+            c0, c1 = meta["slice_col_start"], meta["slice_col_end"]
+            expected_slice = expected_full[r0:r1, c0:c1]
+
+            raw = bin_path.read_bytes()
+            self.assertEqual(len(raw), expected_slice.size * 8)
+            # Verify explicit little-endian [re: f32, im: f32] packing on first pixel
+            re0, im0 = struct.unpack("<ff", raw[:8])
+            self.assertEqual(re0, float(expected_slice[0, 0].real))
+            self.assertEqual(im0, float(expected_slice[0, 0].imag))
+
+            roundtrip = np.frombuffer(raw, dtype=np.dtype("<c8")).reshape(
+                (meta["height"], meta["width"])
+            )
+            np.testing.assert_array_equal(roundtrip, expected_slice)
+
+    def test_extract_structured_compound_float32_and_float16(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for tag, scalar_dt in (("f32", "<f4"), ("f16", "<f2")):
+                h5_path = Path(tmp) / f"gslc_compound_{tag}.h5"
+                out_dir = Path(tmp) / f"staging_{tag}"
+                compound_dt = np.dtype([("r", scalar_dt), ("i", scalar_dt)])
+                arr = np.zeros((16, 20), dtype=compound_dt)
+                arr["r"] = np.arange(16 * 20, dtype=np.float32).reshape(16, 20) * 0.25
+                arr["i"] = -np.arange(16 * 20, dtype=np.float32).reshape(16, 20) * 0.125
+                _write_synthetic_gslc_h5(
+                    h5_path, width=20, height=16, pol_data={"VV": arr}
+                )
+                rc, out = _run_cli(
+                    [
+                        "--mode",
+                        "extract",
+                        "--input",
+                        str(h5_path),
+                        "--frequency",
+                        "A",
+                        "--polarization",
+                        "VV",
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+                self.assertEqual(rc, 0, msg=f"{tag}: {out}")
+                raw = (out_dir / "complex_f32.bin").read_bytes()
+                got = np.frombuffer(raw, dtype=np.dtype("<c8")).reshape((16, 20))
+                expected = arr["r"].astype(np.float32) + 1j * arr["i"].astype(np.float32)
+                np.testing.assert_array_equal(got, expected)
+
+    def test_fail_closed_cross_pol_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_pol.h5"
+            out_dir = Path(tmp) / "staging"
+            _write_synthetic_gslc_h5(h5_path)
+            for cross_pol in ("HV", "VH"):
+                rc, out = _run_cli(
+                    [
+                        "--mode",
+                        "extract",
+                        "--input",
+                        str(h5_path),
+                        "--frequency",
+                        "A",
+                        "--polarization",
+                        cross_pol,
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["error_code"], "NISAR_GSLC_POL_UNSUPPORTED")
+                self.assertFalse(out_dir.exists())
+
+    def test_fail_closed_non_utm_crs_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_wgs84.h5"
+            _write_synthetic_gslc_h5(h5_path, epsg=4326)
+            rc, out = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(out["error_code"], "NISAR_GSLC_CRS_MISMATCH")
+
+    def test_fail_closed_disjoint_aoi_and_invalid_aoi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_aoi.h5"
+            _write_synthetic_gslc_h5(h5_path)
+            rc, out = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--aoi-wgs84",
+                    "86.0,27.0,86.1,27.1",
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(out["error_code"], "NISAR_GSLC_LOW_OVERLAP")
+
+            rc_bad, out_bad = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--aoi-wgs84",
+                    "88.0,28.0,87.0,29.0",
+                ]
+            )
+            self.assertNotEqual(rc_bad, 0)
+            self.assertEqual(out_bad["error_code"], "NISAR_GSLC_INVALID_AOI")
+
+    def test_fail_closed_missing_dataset_oom_guard_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_guard.h5"
+            _write_synthetic_gslc_h5(h5_path, width=64, height=48)
+
+            # Missing frequency B
+            rc_freq, out_freq = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "B",
+                    "--polarization",
+                    "HH",
+                ]
+            )
+            self.assertNotEqual(rc_freq, 0)
+            self.assertEqual(out_freq["error_code"], "NISAR_GSLC_MISSING_DATASET")
+
+            # OOM guard cap
+            rc_oom, out_oom = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--max-pixels",
+                    "1000",
+                ]
+            )
+            self.assertNotEqual(rc_oom, 0)
+            self.assertEqual(out_oom["error_code"], "NISAR_GSLC_OOM_GUARD")
+
+            # Symlink input rejection
+            link_path = Path(tmp) / "symlink_gslc.h5"
+            os.symlink(h5_path, link_path)
+            rc_sym, out_sym = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(link_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                ]
+            )
+            self.assertNotEqual(rc_sym, 0)
+            self.assertEqual(out_sym["error_code"], "NISAR_GSLC_INVALID_AOI")
+
+
+if __name__ == "__main__":
+    unittest.main()
