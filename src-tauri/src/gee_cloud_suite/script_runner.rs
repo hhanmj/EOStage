@@ -1049,9 +1049,11 @@ pub fn ensure_gee_python_env(
 
 /// Executes an already-validated canonical script with at most 1 silent retry strictly limited
 /// to whitelisted computational parameters (`tileScale`), re-verified through the static safety gate.
+/// Never retries cancelled or timed-out runs.
 fn execute_script_with_single_whitelist_retry<F>(
     app_data_dir: &Path,
     canonical_script: &str,
+    cancel_flag: Option<&Arc<AtomicBool>>,
     mut run_once: F,
 ) -> Result<(Value, Vec<super::resilience::HealingEvent>), String>
 where
@@ -1060,6 +1062,12 @@ where
     match run_once(canonical_script) {
         Ok(res) => Ok((res, Vec::new())),
         Err(first_err) => {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+                || first_err.starts_with("GEE_SCRIPT_CANCELLED")
+                || first_err.starts_with("GEE_SCRIPT_TIMEOUT")
+            {
+                return Err(first_err);
+            }
             let Some((patched_script, ev)) =
                 super::resilience::build_whitelisted_script_retry(canonical_script, &first_err)
             else {
@@ -1138,9 +1146,14 @@ pub fn execute_approved_gee_script_with_options(
     // 2. Ensure venv is bootstrapped
     let py = ensure_gee_python_env(app_data_dir, proxy_url)?;
 
-    // 3. Execute with at most 1 whitelisted computational retry (`tileScale`), recording healing_log[]
-    let (mut out, healing_log) =
-        execute_script_with_single_whitelist_retry(app_data_dir, &canonical_script, |src| {
+    // 3. Execute with at most 1 whitelisted computational retry (`tileScale`), sharing one total deadline
+    let secs = timeout_secs.unwrap_or(SCRIPT_TIMEOUT_SECS).clamp(5, 600);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let (mut out, healing_log) = execute_script_with_single_whitelist_retry(
+        app_data_dir,
+        &canonical_script,
+        cancel_flag.as_ref(),
+        |src| {
             run_approved_gee_script_once(
                 app_data_dir,
                 approval_id,
@@ -1152,10 +1165,12 @@ pub fn execute_approved_gee_script_with_options(
                 &py,
                 &report,
                 cancel_flag.as_ref(),
-                timeout_secs,
+                deadline,
+                secs,
                 log_sink.as_ref(),
             )
-        })?;
+        },
+    )?;
     out["healing_log"] = serde_json::to_value(&healing_log).unwrap_or_else(|_| json!([]));
     Ok(out)
 }
@@ -1164,11 +1179,9 @@ fn scrub_gee_token(raw: &str, token: &str) -> String {
     let s = if token.is_empty() {
         raw.to_owned()
     } else {
-        raw.replace(token, "<redacted-token>")
+        raw.replace(token, "[REDACTED_TOKEN]")
     };
-    crate::external_gis_bridge::redact_sensitive_text(
-        &s.replace("EOSTAGE_GEE_ACCESS_TOKEN", "<redacted-env>"),
-    )
+    crate::code_runner_commands::redact_code_runner_log(&s, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1183,7 +1196,8 @@ fn run_approved_gee_script_once(
     py: &Path,
     report: &ScriptInspectionReport,
     cancel_flag: Option<&Arc<AtomicBool>>,
-    timeout_secs: Option<u64>,
+    deadline: Instant,
+    total_timeout_secs: u64,
     log_sink: Option<&crate::compute_local::StreamLogSink>,
 ) -> Result<Value, String> {
     // Prepare isolated working directory
@@ -1422,13 +1436,12 @@ if __name__ == "__main__":
     });
 
     let start = Instant::now();
-    let secs = timeout_secs.unwrap_or(SCRIPT_TIMEOUT_SECS).clamp(5, 600);
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 let cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
-                if cancelled || start.elapsed() > Duration::from_secs(secs) {
+                if cancelled || Instant::now() >= deadline {
                     crate::compute_local::terminate_child_with_grace(
                         &mut child,
                         Duration::from_millis(500),
@@ -1437,7 +1450,9 @@ if __name__ == "__main__":
                     return Err(if cancelled {
                         "GEE_SCRIPT_CANCELLED: 用户已取消脚本执行".into()
                     } else {
-                        format!("GEE_SCRIPT_TIMEOUT: 脚本运行超过 {secs} 秒安全时限已终止")
+                        format!(
+                            "GEE_SCRIPT_TIMEOUT: 脚本运行超过 {total_timeout_secs} 秒安全时限已终止"
+                        )
                     });
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -1471,6 +1486,18 @@ if __name__ == "__main__":
                 .unwrap_or("自定义 GEE 脚本执行失败"),
             access_token,
         );
+        let tb = parsed_res["traceback"]
+            .as_str()
+            .map(|t| scrub_gee_token(t.trim(), access_token))
+            .unwrap_or_default();
+        if !tb.is_empty() {
+            if let Some(sink) = log_sink {
+                for line in tb.lines() {
+                    sink("stderr", line);
+                }
+            }
+            return Err(format!("GEE_SCRIPT_RUNTIME_ERROR: {msg}\n{tb}"));
+        }
         return Err(format!("GEE_SCRIPT_RUNTIME_ERROR: {msg}"));
     }
 
@@ -1872,15 +1899,16 @@ Export.image.toDrive(image=avg_cls, description='out')
 
         // 1. Memory error retries ONCE with tileScale=4 and records healing_log
         let mut attempts = Vec::new();
-        let (ok_val, log) = execute_script_with_single_whitelist_retry(&tmp, base_script, |src| {
-            attempts.push(src.to_owned());
-            if attempts.len() == 1 {
-                Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
-            } else {
-                Ok(json!({"ok": true}))
-            }
-        })
-        .expect("single whitelisted retry should succeed");
+        let (ok_val, log) =
+            execute_script_with_single_whitelist_retry(&tmp, base_script, None, |src| {
+                attempts.push(src.to_owned());
+                if attempts.len() == 1 {
+                    Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            })
+            .expect("single whitelisted retry should succeed");
         assert_eq!(ok_val["ok"], true);
         assert_eq!(attempts.len(), 2);
         assert!(attempts[1].contains("tileScale=4"));
@@ -1889,7 +1917,7 @@ Export.image.toDrive(image=avg_cls, description='out')
 
         // 2. Persistent memory error caps strictly at 2 total executions (1 retry)
         let mut total_calls = 0usize;
-        let cap_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+        let cap_err = execute_script_with_single_whitelist_retry(&tmp, base_script, None, |_src| {
             total_calls += 1;
             Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
         })
@@ -1897,15 +1925,39 @@ Export.image.toDrive(image=avg_cls, description='out')
         assert_eq!(total_calls, 2);
         assert!(cap_err.contains("after 1 whitelisted retry"), "{cap_err}");
 
-        // 3. Non-retryable error performs ZERO retries
+        // 3. Non-retryable error, timeout, or cancellation performs ZERO retries
         let mut nr_calls = 0usize;
-        let nr_err = execute_script_with_single_whitelist_retry(&tmp, base_script, |_src| {
+        let nr_err = execute_script_with_single_whitelist_retry(&tmp, base_script, None, |_src| {
             nr_calls += 1;
             Err("GEE_SCRIPT_RUNTIME_ERROR: HTTP 403 Permission denied".into())
         })
         .expect_err("403 must not retry");
         assert_eq!(nr_calls, 1);
         assert!(nr_err.contains("403"));
+
+        let mut to_calls = 0usize;
+        let to_err = execute_script_with_single_whitelist_retry(&tmp, base_script, None, |_src| {
+            to_calls += 1;
+            Err("GEE_SCRIPT_TIMEOUT: timed out".into())
+        })
+        .expect_err("timeout must not retry");
+        assert_eq!(to_calls, 1);
+        assert!(to_err.contains("GEE_SCRIPT_TIMEOUT"));
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let mut cancel_calls = 0usize;
+        let cancel_err = execute_script_with_single_whitelist_retry(
+            &tmp,
+            base_script,
+            Some(&cancelled),
+            |_src| {
+                cancel_calls += 1;
+                Err("GEE_SCRIPT_RUNTIME_ERROR: User memory limit exceeded".into())
+            },
+        )
+        .expect_err("cancelled run must not retry");
+        assert_eq!(cancel_calls, 1);
+        assert!(cancel_err.contains("User memory limit exceeded"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

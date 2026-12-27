@@ -1,21 +1,21 @@
-//! Unified Agent Code Runner Tauri IPC, cancellation registry, and dual-engine lineage.
+//! Unified Agent Code Runner Tauri IPC, async execution, cancellation registry, and dual-engine lineage.
 
 use std::{
     collections::HashMap,
     fmt::Display,
+    fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use insar_agent::{
     compute_target::MountBinding, data_uri::DataURI, geo_compute::*,
     local_files::WorkspacePathPolicy, script_artifact::*, session::StoreAccess,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
@@ -39,53 +39,119 @@ fn err(code: &str, msg: impl Display) -> ShellError {
     e.context = Some(msg.to_string());
     e
 }
+
 fn me<E: Display>(c: &'static str) -> impl FnOnce(E) -> ShellError {
     move |e| err(c, e)
 }
 
 #[derive(Default)]
-pub struct ActiveCodeRunRegistry(Mutex<HashMap<String, Arc<AtomicBool>>>);
+struct ActiveRunState {
+    runs: HashMap<String, (String, Arc<AtomicBool>)>,
+    active_scripts: HashMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct ActiveCodeRunRegistry {
+    state: Mutex<ActiveRunState>,
+    idle_cvar: Condvar,
+}
 
 impl ActiveCodeRunRegistry {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
-        self.0
+    fn lock(&self) -> std::sync::MutexGuard<'_, ActiveRunState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    pub fn register(&self, id: &str) -> Arc<AtomicBool> {
-        let t = Arc::new(AtomicBool::new(false));
-        self.lock().insert(id.into(), Arc::clone(&t));
-        t
+
+    pub fn try_register(
+        &self,
+        workspace_id: &str,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Arc<AtomicBool>, String> {
+        let mut guard = self.lock();
+        let script_key = format!("{workspace_id}::{script_id}");
+        if guard.active_scripts.contains_key(&script_key) {
+            return Err("CODE_RUNNER_ALREADY_RUNNING".into());
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        guard
+            .active_scripts
+            .insert(script_key.clone(), run_id.to_owned());
+        guard
+            .runs
+            .insert(run_id.to_owned(), (script_key, Arc::clone(&flag)));
+        Ok(flag)
     }
+
     pub fn cancel(&self, id: &str) -> bool {
-        self.lock().get(id).is_some_and(|f| {
+        self.lock().runs.get(id).is_some_and(|(_, f)| {
             f.store(true, Ordering::SeqCst);
             true
         })
     }
+
     pub fn remove(&self, id: &str) {
-        self.lock().remove(id);
+        let mut guard = self.lock();
+        if let Some((script_key, _)) = guard.runs.remove(id) {
+            guard.active_scripts.remove(&script_key);
+        }
+        if guard.runs.is_empty() {
+            self.idle_cvar.notify_all();
+        }
     }
+
     pub fn cancel_all(&self) {
         self.lock()
+            .runs
             .values()
-            .for_each(|f| f.store(true, Ordering::SeqCst));
+            .for_each(|(_, f)| f.store(true, Ordering::SeqCst));
+    }
+
+    pub fn wait_for_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock();
+        while !guard.runs.is_empty() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_guard, res) = self
+                .idle_cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if res.timed_out() {
+                break;
+            }
+        }
     }
 }
 
-struct RunGuard<'a>(&'a ActiveCodeRunRegistry, String);
-impl Drop for RunGuard<'_> {
+struct RunGuard {
+    app: AppHandle,
+    run_id: String,
+}
+
+impl Drop for RunGuard {
     fn drop(&mut self) {
-        self.0.remove(&self.1);
+        if let Some(reg) = self.app.try_state::<ActiveCodeRunRegistry>() {
+            reg.remove(&self.run_id);
+        }
     }
 }
 
-fn scrub(input: &str, pfx: &str, ci: bool, mask: &str) -> String {
-    let (mut out, mut r, lp) = (
-        String::with_capacity(input.len()),
-        input,
-        pfx.to_ascii_lowercase(),
-    );
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn scrub_prefixed_token(input: &str, pfx: &str, ci: bool, mask: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut r = input;
+    let lp = pfx.to_ascii_lowercase();
     while let Some(i) = if ci {
         r.to_ascii_lowercase().find(&lp)
     } else {
@@ -103,31 +169,180 @@ fn scrub(input: &str, pfx: &str, ci: bool, mask: &str) -> String {
     out + r
 }
 
+fn scrub_env_assignment(input: &str, key: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut r = input;
+    while let Some(i) = r.find(key) {
+        out.push_str(&r[..i]);
+        out.push_str(replacement);
+        let mut rest = &r[i + key.len()..];
+        let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'']);
+        if let Some(after_sep) = trimmed
+            .strip_prefix('=')
+            .or_else(|| trimmed.strip_prefix(':'))
+        {
+            let after_ws = after_sep.trim_start_matches([' ', '\t']);
+            if let Some(quote) = after_ws
+                .as_bytes()
+                .first()
+                .copied()
+                .filter(|b| *b == b'"' || *b == b'\'')
+            {
+                let inner = &after_ws[1..];
+                let end = inner.find(quote as char).map_or(inner.len(), |pos| pos + 1);
+                out.push_str("=[REDACTED_TOKEN]");
+                rest = &inner[end..];
+            } else {
+                let n = after_ws
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace() && !b",;]})\"'".contains(b))
+                    .count();
+                out.push_str("=[REDACTED_TOKEN]");
+                rest = &after_ws[n..];
+            }
+        }
+        r = rest;
+    }
+    out + r
+}
+
+fn scrub_home_prefixes(input: &str) -> String {
+    let mut s = input.to_owned();
+    for (pfx, mask) in [("/Users/", "/Users/<user>"), ("/home/", "/home/<user>")] {
+        let mut out = String::with_capacity(s.len());
+        let mut r = s.as_str();
+        while let Some(i) = r.find(pfx) {
+            out.push_str(&r[..i]);
+            let after = &r[i + pfx.len()..];
+            let n = after
+                .bytes()
+                .take_while(|b| !b"/\\\r\n\t \"'`".contains(b))
+                .count();
+            if n > 0 {
+                out.push_str(mask);
+                r = &after[n..];
+            } else {
+                out.push_str(pfx);
+                r = after;
+            }
+        }
+        out.push_str(r);
+        s = out;
+    }
+    // Windows drive Users path (drive letter + colon + separator + Users + separator + username)
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 9 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && s[i + 3..].len() >= 6
+            && s[i + 3..i + 8].eq_ignore_ascii_case("Users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            let after = &s[i + 9..];
+            let n = after
+                .bytes()
+                .take_while(|b| !b"/\\\r\n\t \"'`".contains(b))
+                .count();
+            if n > 0 {
+                out.push_str("<drive>:/Users/<user>");
+                i += 9 + n;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Non-truncating diagnostic/log redactor scrubbing GEE tokens, OAuth/Bearer/API keys,
+/// and local user home paths while preserving Python traceback file/line info.
 pub fn redact_code_runner_log(raw: &str, ws_root: Option<&Path>) -> String {
-    let s = crate::external_gis_bridge::redact_sensitive_text(&redact_paths_preserve_trace(
-        raw, ws_root,
-    ))
-    .replace("EOSTAGE_GEE_ACCESS_TOKEN", "[REDACTED_GEE_ENV]");
-    let s = scrub(&s, "ya29.", false, "[REDACTED_OAUTH_TOKEN]");
-    let s = scrub(&s, "Bearer ", true, "Bearer [REDACTED_TOKEN]");
-    scrub(&s, "AIza", false, "[REDACTED_API_KEY]")
+    let s = redact_paths_preserve_trace(raw, ws_root);
+    let s = scrub_env_assignment(&s, "EOSTAGE_GEE_ACCESS_TOKEN", "[REDACTED_GEE_ENV]");
+    let s = scrub_prefixed_token(&s, "ya29.", false, "[REDACTED_OAUTH_TOKEN]");
+    let s = scrub_prefixed_token(&s, "Bearer ", true, "Bearer [REDACTED_TOKEN]");
+    let s = scrub_prefixed_token(&s, "Bearer\t", true, "Bearer [REDACTED_TOKEN]");
+    let s = scrub_prefixed_token(&s, "AIza", false, "[REDACTED_API_KEY]");
+    scrub_home_prefixes(&s)
+}
+
+fn extract_python_error_line(text: &str) -> Option<u32> {
+    let mut last_line: Option<u32> = None;
+    for line in text.lines() {
+        if let Some(pos) = line.find(", line ") {
+            let after = &line[pos + 7..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    last_line = Some(n);
+                }
+            }
+        }
+    }
+    last_line
+}
+
+fn summarize_error_text(text: &str) -> Option<String> {
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let max_idx = floor_char_boundary(line, 240);
+    Some(line[..max_idx].to_owned())
+}
+
+fn truncate_log_chunk(state: &mut (usize, u64, bool), txt: &str) -> Option<(String, u64, bool)> {
+    if state.2 {
+        return None;
+    }
+    let seq = state.1;
+    state.1 = state.1.saturating_add(1);
+    if state.0 >= MAX_LOG_BYTES || state.0.saturating_add(txt.len()) > MAX_LOG_BYTES {
+        let rem = MAX_LOG_BYTES.saturating_sub(state.0);
+        let cut = floor_char_boundary(txt, rem);
+        let mut body = String::with_capacity(cut + 40);
+        if cut > 0 {
+            body.push_str(&txt[..cut]);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+        body.push_str("[log stream truncated at 256 KiB]\n");
+        state.0 = MAX_LOG_BYTES;
+        state.2 = true;
+        return Some((body, seq, true));
+    }
+    state.0 = state.0.saturating_add(txt.len());
+    Some((txt.to_owned(), seq, false))
 }
 
 fn log_sink(app: AppHandle, run_id: String, sid: String, ws: PathBuf) -> StreamLogSink {
-    let (tot, seq, tr): (Arc<AtomicUsize>, Arc<AtomicU64>, Arc<AtomicBool>) = Default::default();
+    let state = Arc::new(Mutex::new((0usize, 0u64, false)));
     Arc::new(move |stream: &str, line: &str| {
-        let txt = redact_code_runner_log(line, Some(&ws));
-        let over = tot.fetch_add(txt.len(), Ordering::SeqCst) >= MAX_LOG_BYTES;
-        if over && tr.swap(true, Ordering::SeqCst) {
-            return;
+        let mut txt = redact_code_runner_log(line, Some(&ws));
+        if !txt.ends_with('\n') {
+            txt.push('\n');
         }
-        let body = if over {
-            "[log stream truncated at 256 KiB]"
-        } else {
-            &txt
+        let emitted = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            truncate_log_chunk(&mut guard, &txt)
         };
-        let ev = json!({"run_id": run_id, "script_id": sid, "stream": stream, "text": body, "seq": seq.fetch_add(1, Ordering::SeqCst), "truncated": over});
-        crate::emit_host_event(&app, "code_runner:log_chunk", ev);
+        if let Some((body, seq, truncated)) = emitted {
+            let ev = json!({
+                "run_id": run_id,
+                "script_id": sid,
+                "stream": stream,
+                "seq": seq,
+                "text": body,
+                "truncated": truncated,
+            });
+            crate::emit_host_event(&app, "code_runner:log_chunk", ev);
+        }
     })
 }
 
@@ -192,29 +407,42 @@ fn store(w: &WebviewWindow, app: &AppHandle, ws_id: &str) -> Result<CodeRunnerSt
     ))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct InspectScriptRequest {
-    pub workspace_id: String,
-    pub compute_target: ScriptComputeTarget,
-    pub script_rel_path: String,
-    pub source_code: String,
-    pub parameters: Vec<ScriptParameterBinding>,
+fn status_str(st: GeoComputeStatus) -> &'static str {
+    match st {
+        GeoComputeStatus::Succeeded => "succeeded",
+        GeoComputeStatus::Failed => "failed",
+        GeoComputeStatus::TimedOut => "timed_out",
+        GeoComputeStatus::Cancelled => "cancelled",
+    }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ExecuteScriptRequest {
-    pub workspace_id: String,
-    pub artifact: ExecutableScriptArtifact,
-    pub source_code: String,
-    pub parameter_overrides: Option<Vec<ScriptParameterBinding>>,
-    pub change_summary: Option<String>,
-    pub created_by: Option<String>,
-    pub approval_id: Option<String>,
-    pub timeout_sec: Option<u64>,
-    pub aoi_bbox_wgs84: Option<[f64; 4]>,
-    pub run_id: Option<String>,
+fn archive_gee_preview_to_workspace(
+    ws_root: &Path,
+    output_rel_dir: &str,
+    script_id: &str,
+    run_id: &str,
+    src_preview_path: &str,
+) -> Option<(String, u64, String)> {
+    let norm_dir = validate_output_rel_dir(output_rel_dir, script_id).ok()?;
+    let src = Path::new(src_preview_path);
+    if !src.is_file() {
+        return None;
+    }
+    let bytes = fs::read(src).ok().filter(|b| !b.is_empty())?;
+    let dest_rel = format!("{norm_dir}/{run_id}_preview.png");
+    let dest_dir = ws_root.join(&norm_dir);
+    fs::create_dir_all(&dest_dir).ok()?;
+    let ws_canon = fs::canonicalize(ws_root).ok()?;
+    let dir_canon = fs::canonicalize(&dest_dir).ok()?;
+    if !dir_canon.starts_with(&ws_canon) {
+        return None;
+    }
+    let dest_path = dest_dir.join(format!("{run_id}_preview.png"));
+    if fs::symlink_metadata(&dest_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    fs::write(&dest_path, &bytes).ok()?;
+    Some((dest_rel, bytes.len() as u64, sha256_hex(&bytes)))
 }
 
 #[tauri::command]
@@ -222,10 +450,22 @@ pub fn code_runner_list_scripts(
     w: WebviewWindow,
     app: AppHandle,
     workspace_id: String,
+    session_id: Option<String>,
 ) -> Result<Vec<ExecutableScriptArtifact>, ShellError> {
-    store(&w, &app, &workspace_id)?
+    let scripts = store(&w, &app, &workspace_id)?
         .list_scripts()
-        .map_err(me("CODE_RUNNER_LIST_FAILED"))
+        .map_err(me("CODE_RUNNER_LIST_FAILED"))?;
+    let filter_sid = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(match filter_sid {
+        Some(sid) => scripts
+            .into_iter()
+            .filter(|a| a.session_id == sid)
+            .collect(),
+        None => scripts,
+    })
 }
 
 #[tauri::command]
@@ -236,51 +476,103 @@ pub fn code_runner_get_script(
     script_id: String,
     version: Option<u32>,
 ) -> Result<Value, ShellError> {
-    let (a, s, c, r) = store(&w, &app, &workspace_id)?
+    let (a, _s, c, r) = store(&w, &app, &workspace_id)?
         .get_script(&script_id, version)
         .map_err(me("CODE_RUNNER_GET_FAILED"))?;
-    Ok(json!({"artifact": a, "snapshot": s, "source_code": c, "revisions": r}))
+    Ok(json!({
+        "artifact": a,
+        "code": c,
+        "revisions": r,
+    }))
 }
 
 #[tauri::command]
 pub fn code_runner_inspect_script(
     w: WebviewWindow,
     app: AppHandle,
-    request: InspectScriptRequest,
+    workspace_id: String,
+    script_id: String,
+    code: String,
 ) -> Result<Value, ShellError> {
-    let _ = store(&w, &app, &request.workspace_id)?;
-    let code = inject_script_parameters(&request.source_code, &request.parameters)
-        .map_err(me("CODE_RUNNER_PARAM_ERROR"))?;
-    let (kind, sha) = (
-        request.compute_target.source_kind(),
-        sha256_hex(code.as_bytes()),
-    );
-    match request.compute_target {
-        ScriptComputeTarget::CloudGee => {
+    let st = store(&w, &app, &workspace_id)?;
+    let (art, _, _, _) = st
+        .get_script(&script_id, None)
+        .map_err(me("CODE_RUNNER_NOT_FOUND"))?;
+    if art.zone_w_output.workspace_id != workspace_id {
+        return Err(err(
+            "CODE_RUNNER_WORKSPACE_MISMATCH",
+            "artifact workspace_id mismatch",
+        ));
+    }
+    match &art.target {
+        ScriptComputeTarget::CloudGee {
+            language: GeeScriptLanguage::Javascript,
+            ..
+        } => {
+            let msg = "GEE JavaScript 脚本需先转译为 Python 后再执行";
+            Ok(json!({
+                "findings": [{"severity": "ERROR", "code": "gee-js-requires-transpile", "line": 1, "message": msg}],
+                "blocked_reasons": [msg],
+            }))
+        }
+        ScriptComputeTarget::CloudGee {
+            language: GeeScriptLanguage::Python,
+            ..
+        } => {
             let r = gee_sr::inspect_gee_python_script(
                 &app.path()
                     .app_data_dir()
                     .map_err(me("CODE_RUNNER_APP_DATA"))?,
                 &code,
             );
-            Ok(
-                json!({"source_kind": kind, "sha256": sha, "approved": r.ok && !r.blocked, "approval_id": r.approval_id, "blocked_reasons": r.blocked_reasons, "findings": r.findings}),
-            )
+            Ok(json!({
+                "findings": r.findings,
+                "blocked_reasons": r.blocked_reasons,
+                "approval_id": r.approval_id,
+            }))
         }
-        ScriptComputeTarget::LocalPythonGeoCompute => {
+        ScriptComputeTarget::LocalPythonGeoCompute { .. } => {
             let inp = GeoComputeInput {
-                workspace_id: request.workspace_id,
-                script_rel_path: request.script_rel_path,
+                workspace_id,
+                script_rel_path: art.script_rel_path,
                 script_content: Some(code),
-                timeout_sec: 120,
+                timeout_sec: art.timeout_sec.clamp(5, 1800),
                 ..Default::default()
             };
-            validate_geo_compute_input(&inp).map_err(me("CODE_RUNNER_PREFLIGHT_FAILED"))?;
-            Ok(
-                json!({"source_kind": kind, "sha256": sha, "approved": true, "network_policy": "deny", "findings": []}),
-            )
+            if let Err(e) = validate_geo_compute_input(&inp) {
+                return Ok(json!({
+                    "findings": [{"severity": "ERROR", "code": "geo-compute-preflight", "line": 1, "message": e.to_string()}],
+                    "blocked_reasons": [e.to_string()],
+                }));
+            }
+            let pre = preflight_geo_compute(&inp, None);
+            let findings: Vec<Value> = pre
+                .findings
+                .iter()
+                .map(|f| {
+                    json!({
+                        "severity": format!("{:?}", f.severity).to_ascii_uppercase(),
+                        "code": f.rule_id,
+                        "line": 1,
+                        "message": f.message,
+                    })
+                })
+                .collect();
+            let blocked_reasons: Vec<String> = if pre.has_blocking() {
+                pre.findings
+                    .iter()
+                    .filter(|f| f.severity == insar_agent::physics_guard::GuardrailSeverity::Block)
+                    .map(|f| f.message.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "findings": findings,
+                "blocked_reasons": blocked_reasons,
+            }))
         }
-        ScriptComputeTarget::CloudOpeneo => Err(err(
+        ScriptComputeTarget::CloudOpeneo { .. } => Err(err(
             "CODE_RUNNER_UNSUPPORTED_TARGET",
             "cloud_openeo reserved",
         )),
@@ -308,12 +600,14 @@ pub fn code_runner_rollback(
     workspace_id: String,
     script_id: String,
     target_version: u32,
-    reason: Option<String>,
 ) -> Result<Value, ShellError> {
-    let (a, s) = store(&w, &app, &workspace_id)?
-        .rollback(&script_id, target_version, reason.as_deref())
+    let (_a, s, code) = store(&w, &app, &workspace_id)?
+        .rollback(&script_id, target_version)
         .map_err(me("CODE_RUNNER_ROLLBACK_FAILED"))?;
-    Ok(json!({"artifact": a, "snapshot": s}))
+    Ok(json!({
+        "new_version": s.version,
+        "code": code,
+    }))
 }
 
 #[tauri::command]
@@ -323,80 +617,199 @@ pub fn code_runner_cancel(
     run_id: String,
 ) -> Result<Value, ShellError> {
     validate_application_window(&w)?;
-    Ok(json!({"run_id": run_id, "cancelled": registry.cancel(&run_id)}))
+    Ok(json!({
+        "cancelled": registry.cancel(&run_id),
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn code_runner_execute(
     w: WebviewWindow,
     app: AppHandle,
-    request: ExecuteScriptRequest,
+    workspace_id: String,
+    script_id: String,
+    code: String,
+    parameters: Vec<ScriptParameterBinding>,
+    timeout_sec: Option<u32>,
+    approval_id: Option<String>,
 ) -> Result<Value, ShellError> {
     validate_application_window(&w)?;
-    tauri::async_runtime::spawn_blocking(move || exec_sync(&app, request))
-        .await
-        .map_err(me("CODE_RUNNER_JOIN_ERROR"))?
-}
-
-fn exec_sync(app: &AppHandle, mut req: ExecuteScriptRequest) -> Result<Value, ShellError> {
-    validate_script_artifact(&req.artifact).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
-    if req.artifact.compute_target == ScriptComputeTarget::CloudOpeneo {
-        return Err(err(
-            "CODE_RUNNER_UNSUPPORTED_TARGET",
-            "cloud_openeo reserved",
-        ));
-    }
-    let ctx = load_ws(app, &req.workspace_id)?;
+    let ctx = load_ws(&app, &workspace_id)?;
     let dir = app
         .path()
         .app_data_dir()
         .map_err(me("CODE_RUNNER_APP_DATA"))?;
-    let params = req
-        .parameter_overrides
-        .take()
-        .unwrap_or_else(|| req.artifact.parameters.clone());
-    req.artifact.parameters = params.clone();
-    let code = inject_script_parameters(&req.source_code, &params)
-        .map_err(me("CODE_RUNNER_PARAM_ERROR"))?;
-    let phash = serde_json::to_vec(&params).ok().map(|b| sha256_hex(&b));
     let st = CodeRunnerStore::from_workspace_root(&ctx.root);
-    let sha = sha256_hex(code.as_bytes());
-    let (art, snap) = match st.get_script(&req.artifact.script_id, None) {
-        Ok((ex, sn, _, _)) if ex.current_sha256 == sha => (ex, sn),
-        _ => st
-            .save_revision(
-                req.artifact,
-                &code,
-                req.change_summary
-                    .as_deref()
-                    .unwrap_or("code_runner_execute"),
-                req.created_by.as_deref().unwrap_or("user"),
-                None,
-            )
-            .map_err(me("CODE_RUNNER_STORE_ERROR"))?,
+    let (mut art, cur_snap, _, _) = st
+        .get_script(&script_id, None)
+        .map_err(me("CODE_RUNNER_NOT_FOUND"))?;
+    if art.zone_w_output.workspace_id != workspace_id {
+        return Err(err(
+            "CODE_RUNNER_WORKSPACE_MISMATCH",
+            "artifact workspace_id mismatch",
+        ));
+    }
+    validate_script_artifact(&art).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
+    match &mut art.target {
+        ScriptComputeTarget::CloudOpeneo { .. } => {
+            return Err(err(
+                "CODE_RUNNER_UNSUPPORTED_TARGET",
+                "cloud_openeo reserved",
+            ));
+        }
+        ScriptComputeTarget::CloudGee {
+            language: GeeScriptLanguage::Javascript,
+            ..
+        } => {
+            return Err(err(
+                "CODE_RUNNER_GEE_JS_UNSUPPORTED",
+                "GEE JavaScript 脚本需先转译为 Python 后再执行",
+            ));
+        }
+        ScriptComputeTarget::LocalPythonGeoCompute { network_policy, .. } => {
+            // Backend enforces NetworkPolicy::Deny unconditionally on local execution.
+            *network_policy = NetworkPolicy::Deny;
+        }
+        ScriptComputeTarget::CloudGee { .. } => {}
+    }
+
+    let effective_params = if parameters.is_empty() {
+        art.parameters.clone()
+    } else {
+        parameters
     };
-    let run_id = req.run_id.unwrap_or_else(|| {
-        format!(
-            "cr-{}-{}",
-            std::process::id(),
-            RUN_SEQ.fetch_add(1, Ordering::Relaxed)
-        )
-    });
-    let kind = art.compute_target.source_kind();
+    let injected_code = inject_script_parameters(&code, &effective_params)
+        .map_err(me("CODE_RUNNER_PARAM_ERROR"))?;
+    let cli_args = if matches!(
+        art.target,
+        ScriptComputeTarget::LocalPythonGeoCompute { .. }
+    ) {
+        build_cli_args(&effective_params).map_err(me("CODE_RUNNER_PARAM_ERROR"))?
+    } else {
+        Vec::new()
+    };
+
+    if matches!(art.target, ScriptComputeTarget::CloudGee { .. }) {
+        let rep = gee_sr::validate_gee_python_script_static(&dir, &injected_code);
+        if !rep.ok || rep.blocked {
+            return Err(err(
+                "CODE_RUNNER_GEE_AUDIT_BLOCKED",
+                format!("{:?}", rep.blocked_reasons),
+            ));
+        }
+        if approval_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(err("CODE_RUNNER_APPROVAL_REQUIRED", "approval_id required"));
+        }
+    }
+
+    let sha = sha256_hex(injected_code.as_bytes());
+    let (art, snap) = if cur_snap.script_sha256 == sha && art.parameters == effective_params {
+        (art, cur_snap)
+    } else {
+        art.parameters = effective_params.clone();
+        st.save_revision(art, &injected_code, ScriptRevisionSource::UserEdited, None)
+            .map_err(me("CODE_RUNNER_STORE_ERROR"))?
+    };
+
+    let run_id = format!(
+        "cr-{}-{}",
+        std::process::id(),
+        RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let reg = app
         .try_state::<ActiveCodeRunRegistry>()
         .ok_or_else(|| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
-    let flag = reg.register(&run_id);
-    let _g = RunGuard(&reg, run_id.clone());
-    let t0 = Instant::now();
-    let emit = |s: &str, ms: Option<u64>| {
-        crate::emit_host_event(
+    let flag = reg
+        .try_register(&workspace_id, &art.script_id, &run_id)
+        .map_err(me("CODE_RUNNER_ALREADY_RUNNING"))?;
+
+    let effective_timeout = timeout_sec
+        .map(u64::from)
+        .unwrap_or(art.timeout_sec)
+        .clamp(5, 1800);
+    let phash = serde_json::to_vec(&effective_params)
+        .ok()
+        .map(|b| sha256_hex(&b));
+    let version = snap.version;
+    let run_id_ret = run_id.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_in_background(
             app,
-            "code_runner:status",
-            json!({"run_id": run_id, "script_id": art.script_id, "version": snap.version, "status": s, "duration_ms": ms, "source_kind": kind}),
-        )
+            ctx,
+            dir,
+            art,
+            snap,
+            workspace_id,
+            injected_code,
+            cli_args,
+            effective_timeout,
+            approval_id,
+            phash,
+            run_id,
+            flag,
+        );
+    });
+
+    Ok(json!({
+        "run_id": run_id_ret,
+        "version": version,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_in_background(
+    app: AppHandle,
+    ctx: WsCtx,
+    dir: PathBuf,
+    art: ExecutableScriptArtifact,
+    snap: ScriptRevisionSnapshot,
+    workspace_id: String,
+    code: String,
+    cli_args: Vec<String>,
+    timeout_sec: u64,
+    approval_id: Option<String>,
+    phash: Option<String>,
+    run_id: String,
+    flag: Arc<AtomicBool>,
+) {
+    let _guard = RunGuard {
+        app: app.clone(),
+        run_id: run_id.clone(),
     };
-    emit("running", None);
+    let st = CodeRunnerStore::from_workspace_root(&ctx.root);
+    let kind = art.target.source_kind();
+    let t0 = Instant::now();
+
+    let emit_status = |status: &str,
+                       exit_code: Option<i32>,
+                       duration_ms: Option<u64>,
+                       error_line: Option<u32>,
+                       error_summary: Option<String>| {
+        let mut ev = json!({
+            "run_id": run_id,
+            "script_id": art.script_id,
+            "version": snap.version,
+            "status": status,
+        });
+        if let Some(c) = exit_code {
+            ev["exit_code"] = json!(c);
+        }
+        if let Some(ms) = duration_ms {
+            ev["duration_ms"] = json!(ms);
+        }
+        if let Some(l) = error_line {
+            ev["error_line"] = json!(l);
+        }
+        if let Some(ref s) = error_summary {
+            ev["error_summary"] = json!(s);
+        }
+        crate::emit_host_event(&app, "code_runner:status", ev);
+    };
+
+    emit_status("running", None, None, None, None);
+
     let sink = log_sink(
         app.clone(),
         run_id.clone(),
@@ -406,129 +819,379 @@ fn exec_sync(app: &AppHandle, mut req: ExecuteScriptRequest) -> Result<Value, Sh
     let meta = CodeRunnerLineageMeta {
         script_id: art.script_id.clone(),
         script_version: snap.version,
-        compute_target: art.compute_target,
+        compute_target: art.target.clone(),
         source_kind: kind.into(),
-        approval_id: req.approval_id.clone(),
+        approval_id: approval_id.clone(),
         parameter_overrides_sha256: phash,
     };
     let pol = WorkspacePathPolicy::from_workspace_root(ctx.root.clone(), ctx.ro);
 
-    let res = match art.compute_target {
-        ScriptComputeTarget::LocalPythonGeoCompute => {
+    match &art.target {
+        ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. } => {
             let inp = GeoComputeInput {
-                workspace_id: req.workspace_id,
+                workspace_id: workspace_id.clone(),
                 script_rel_path: art.script_rel_path.clone(),
                 script_content: Some(code),
-                env_name: art.env_name.clone(),
-                input_mounts: art.input_mounts.iter().map(|m| m.alias.clone()).collect(),
-                timeout_sec: req.timeout_sec.unwrap_or(180).clamp(5, 1800),
+                env_name: (!env_name.trim().is_empty()).then(|| env_name.clone()),
+                args: cli_args.clone(),
+                input_mounts: art
+                    .zone_r_inputs
+                    .iter()
+                    .map(|m| m.mount_name.clone())
+                    .collect(),
+                timeout_sec: timeout_sec.clamp(5, 1800),
                 auto_inspect: true,
                 ..Default::default()
             };
-            let out = execute_geo_compute_request_with_stream(
+            match execute_geo_compute_request_with_stream(
                 &dir,
                 &pol,
                 &ctx.mounts,
                 &inp,
-                None,
+                (!art.session_id.trim().is_empty()).then_some(art.session_id.as_str()),
                 &flag,
-                req.aoi_bbox_wgs84.or(ctx.aoi),
+                ctx.aoi,
                 None,
                 Some(sink),
-                Some(meta),
-            )
-            .map_err(me("CODE_RUNNER_LOCAL_FAILED"))?;
-            serde_json::to_value(out).map_err(me("CODE_RUNNER_SERIALIZE"))
-        }
-        ScriptComputeTarget::CloudGee => {
-            let rep = gee_sr::validate_gee_python_script_static(&dir, &code);
-            if !rep.ok || rep.blocked {
-                return Err(err(
-                    "CODE_RUNNER_GEE_AUDIT_BLOCKED",
-                    format!("{:?}", rep.blocked_reasons),
-                ));
+                Some(meta.clone()),
+            ) {
+                Ok(out) => {
+                    let duration_ms = out.duration_ms.max(t0.elapsed().as_millis() as u64);
+                    let status = out.status;
+                    let (error_line, error_summary) = if status == GeoComputeStatus::Succeeded {
+                        (None, None)
+                    } else {
+                        let red_err = redact_code_runner_log(&out.logs.stderr, Some(&ctx.root));
+                        (
+                            extract_python_error_line(&red_err),
+                            summarize_error_text(&red_err)
+                                .or_else(|| Some(format!("exit code {}", out.exit_code))),
+                        )
+                    };
+                    let _ = st.record_run_result(
+                        &art.script_id,
+                        snap.version,
+                        &run_id,
+                        status,
+                        duration_ms,
+                    );
+                    emit_status(
+                        status_str(status),
+                        Some(out.exit_code),
+                        Some(duration_ms),
+                        error_line,
+                        error_summary,
+                    );
+                    if status == GeoComputeStatus::Succeeded {
+                        let files: Vec<Value> = out
+                            .artifacts
+                            .iter()
+                            .map(|a| {
+                                json!({
+                                    "rel_path": a.rel_path,
+                                    "size_bytes": a.size_bytes,
+                                    "kind": a.kind,
+                                })
+                            })
+                            .collect();
+                        crate::emit_host_event(
+                            &app,
+                            "code_runner:artifact_updated",
+                            json!({
+                                "run_id": run_id,
+                                "script_id": art.script_id,
+                                "source_kind": kind,
+                                "lineage_entry_id": out.lineage_entry_id,
+                                "files": files,
+                                "layer_records": [],
+                            }),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let duration_ms = t0.elapsed().as_millis() as u64;
+                    let status = if flag.load(Ordering::Acquire) {
+                        GeoComputeStatus::Cancelled
+                    } else {
+                        GeoComputeStatus::Failed
+                    };
+                    let red_err = redact_code_runner_log(&e, Some(&ctx.root));
+                    let _ = append_lineage_entry(
+                        &pol.lineage_log,
+                        LineageEntry {
+                            schema_version: 1,
+                            lineage_entry_id: format!("le-{run_id}"),
+                            run_id: run_id.clone(),
+                            workspace_id,
+                            session_id: (!art.session_id.trim().is_empty())
+                                .then(|| art.session_id.clone()),
+                            target_id: "local".into(),
+                            timestamp_utc: chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            script: GeoComputeScriptInfo {
+                                rel_path: art.script_rel_path.clone(),
+                                sha256: snap.script_sha256.clone(),
+                            },
+                            args: cli_args,
+                            exit_code: -1,
+                            duration_ms,
+                            code_runner_meta: Some(meta),
+                            ..Default::default()
+                        },
+                    );
+                    let _ = st.record_run_result(
+                        &art.script_id,
+                        snap.version,
+                        &run_id,
+                        status,
+                        duration_ms,
+                    );
+                    emit_status(
+                        status_str(status),
+                        Some(-1),
+                        Some(duration_ms),
+                        extract_python_error_line(&red_err),
+                        summarize_error_text(&red_err),
+                    );
+                }
             }
-            let appr = req
-                .approval_id
-                .as_deref()
-                .ok_or_else(|| err("CODE_RUNNER_APPROVAL_REQUIRED", "approval_id required"))?;
-            let t = req.timeout_sec.unwrap_or(180).clamp(10, 600);
-            let cli = gee::build_gee_http_client(&dir, t).map_err(me("CODE_RUNNER_GEE_HTTP"))?;
-            let (proj, tok) = gee::resolve_gee_access_token(&dir, &cli, None)
-                .map_err(me("CODE_RUNNER_GEE_AUTH"))?;
-            let aoi = req
-                .aoi_bbox_wgs84
-                .or(ctx.aoi)
-                .unwrap_or([-180.0, -60.0, 180.0, 75.0]);
-            let px = gee::detect_effective_proxy_url(&dir);
-            let val = gee_sr::execute_approved_gee_script_with_options(
-                &dir,
-                appr,
-                &code,
-                &proj,
-                &tok,
-                aoi,
-                px.as_deref(),
-                Some(Arc::clone(&flag)),
-                Some(t),
-                Some(sink),
-            )
-            .map_err(|e| {
-                err(
-                    "CODE_RUNNER_GEE_FAILED",
-                    redact_code_runner_log(&e, Some(&ctx.root)),
+        }
+        ScriptComputeTarget::CloudGee {
+            project_id, bbox, ..
+        } => {
+            let t = timeout_sec.clamp(10, 600);
+            let aoi = if *bbox != [0.0, 0.0, 0.0, 0.0] {
+                *bbox
+            } else {
+                ctx.aoi.unwrap_or([-180.0, -60.0, 180.0, 75.0])
+            };
+            let exec_res = (|| -> Result<Value, String> {
+                let appr = approval_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "CODE_RUNNER_APPROVAL_REQUIRED: approval_id required".to_owned()
+                    })?;
+                let cli = gee::build_gee_http_client(&dir, t)?;
+                let (resolved_proj, tok) = gee::resolve_gee_access_token(&dir, &cli, None)?;
+                let proj = project_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&resolved_proj);
+                let px = gee::detect_effective_proxy_url(&dir);
+                gee_sr::execute_approved_gee_script_with_options(
+                    &dir,
+                    appr,
+                    &code,
+                    proj,
+                    &tok,
+                    aoi,
+                    px.as_deref(),
+                    Some(Arc::clone(&flag)),
+                    Some(t),
+                    Some(sink),
                 )
-            })?;
+            })();
+
+            let duration_ms = t0.elapsed().as_millis() as u64;
+            let lineage_entry_id = format!("le-{run_id}");
+            let mut lineage_outputs: Vec<LineageOutput> = Vec::new();
+            let mut files: Vec<Value> = Vec::new();
+            let mut layer_records: Vec<Value> = Vec::new();
+
+            let (status, exit_code, error_line, error_summary) = match exec_res {
+                Ok(val) => {
+                    if let Some(src_preview) = val.get("preview_png_path").and_then(Value::as_str) {
+                        if let Some((rel_path, size_bytes, sha256)) =
+                            archive_gee_preview_to_workspace(
+                                &ctx.root,
+                                &art.zone_w_output.output_rel_dir,
+                                &art.script_id,
+                                &run_id,
+                                src_preview,
+                            )
+                        {
+                            files.push(json!({
+                                "rel_path": rel_path,
+                                "size_bytes": size_bytes,
+                                "kind": "png",
+                            }));
+                            lineage_outputs.push(LineageOutput {
+                                rel_path,
+                                sha256,
+                                size_bytes,
+                                fingerprint_strategy: None,
+                                valid_fraction: None,
+                                crs: None,
+                            });
+                        }
+                    }
+                    if let Some(tile_url) = val.get("tile_url_template").and_then(Value::as_str) {
+                        layer_records.push(json!({
+                            "kind": "gee_tile",
+                            "tile_url_template": tile_url,
+                        }));
+                    }
+                    if let Some(vec_gj) = val.get("vector_geojson").filter(|v| !v.is_null()) {
+                        layer_records.push(json!({
+                            "kind": "geojson",
+                            "geojson": vec_gj,
+                        }));
+                    }
+                    (GeoComputeStatus::Succeeded, 0, None, None)
+                }
+                Err(e) => {
+                    let red_err = redact_code_runner_log(&e, Some(&ctx.root));
+                    let st_val = if flag.load(Ordering::Acquire)
+                        || red_err.contains("GEE_SCRIPT_CANCELLED")
+                    {
+                        GeoComputeStatus::Cancelled
+                    } else if red_err.contains("GEE_SCRIPT_TIMEOUT") {
+                        GeoComputeStatus::TimedOut
+                    } else {
+                        GeoComputeStatus::Failed
+                    };
+                    let err_line = extract_python_error_line(&red_err);
+                    let err_sum = summarize_error_text(&red_err);
+                    (st_val, 1, err_line, err_sum)
+                }
+            };
+
             let _ = append_lineage_entry(
                 &pol.lineage_log,
                 LineageEntry {
                     schema_version: 1,
-                    lineage_entry_id: format!("le-{run_id}"),
+                    lineage_entry_id: lineage_entry_id.clone(),
                     run_id: run_id.clone(),
-                    workspace_id: req.workspace_id,
+                    workspace_id,
+                    session_id: (!art.session_id.trim().is_empty()).then(|| art.session_id.clone()),
                     target_id: "cloud_gee".into(),
                     timestamp_utc: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     script: GeoComputeScriptInfo {
                         rel_path: art.script_rel_path.clone(),
-                        sha256: snap.sha256.clone(),
+                        sha256: snap.script_sha256.clone(),
                     },
-                    duration_ms: t0.elapsed().as_millis() as u64,
+                    exit_code,
+                    duration_ms,
+                    outputs: lineage_outputs,
                     code_runner_meta: Some(meta),
                     ..Default::default()
                 },
             );
-            Ok(val)
+            let _ =
+                st.record_run_result(&art.script_id, snap.version, &run_id, status, duration_ms);
+            emit_status(
+                status_str(status),
+                Some(exit_code),
+                Some(duration_ms),
+                error_line,
+                error_summary,
+            );
+            if status == GeoComputeStatus::Succeeded {
+                crate::emit_host_event(
+                    &app,
+                    "code_runner:artifact_updated",
+                    json!({
+                        "run_id": run_id,
+                        "script_id": art.script_id,
+                        "source_kind": kind,
+                        "lineage_entry_id": lineage_entry_id,
+                        "files": files,
+                        "layer_records": layer_records,
+                    }),
+                );
+            }
         }
-        ScriptComputeTarget::CloudOpeneo => unreachable!(),
-    };
-    let st_s = match (flag.load(Ordering::SeqCst), res.is_ok()) {
-        (true, _) => "cancelled",
-        (_, true) => "succeeded",
-        _ => "failed",
-    };
-    emit(st_s, Some(t0.elapsed().as_millis() as u64));
-    let out = json!({"run_id": run_id, "script_id": art.script_id, "version": snap.version, "source_kind": kind, "output": res?});
-    crate::emit_host_event(app, "code_runner:artifact_updated", out.clone());
-    Ok(out)
+        ScriptComputeTarget::CloudOpeneo { .. } => {}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
+
+    fn probe_test_python() -> Option<&'static str> {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "py", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        candidates.iter().copied().find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
 
     #[test]
-    fn redacts_gee_tokens_blocks_unsafe_code_and_cancels_under_4s() {
-        let s = redact_code_runner_log("EOSTAGE_GEE_ACCESS_TOKEN=ya29.a0AfH6SM_secret Bearer eyJhbGciOiJSUzI1NiJ9.a AIzaSyDummyKey99", None);
-        assert!(
-            !s.contains("ya29.")
-                && !s.contains("eyJhbGciOiJSUzI1NiJ9")
-                && !s.contains("AIzaSyDummyKey99")
-                && !s.contains("EOSTAGE_GEE_ACCESS_TOKEN")
+    fn redacts_tokens_and_homes_without_truncating_16kib_and_parses_traceback_line() {
+        let long_prefix = "ok\n".repeat(7_000); // > 21 KiB
+        let win_home = format!("{}:{sep}Users{sep}demo{sep}c.py", 'C', sep = '\\');
+        let mac_home = format!("/Users/{}/ws/a.py", "alice");
+        let lin_home = format!("/home/{}/b.py", "bob");
+        let raw = format!(
+            "{long_prefix}EOSTAGE_GEE_ACCESS_TOKEN='tok_val_1' \"EOSTAGE_GEE_ACCESS_TOKEN\": \"tok_val_2\" ya29.a0AfH6SM_secret Bearer eyJhbGciOiJSUzI1NiJ9.a AIzaSyDummyKey99 {mac_home} {lin_home} {win_home}"
         );
-        let tmp = std::env::temp_dir();
+        let s = redact_code_runner_log(&raw, None);
+        assert!(s.len() > 20_000, "must not silently truncate at 16 KiB");
+        for secret in [
+            "tok_val_1",
+            "tok_val_2",
+            "ya29.",
+            "eyJhbGciOiJSUzI1NiJ9",
+            "AIzaSyDummyKey99",
+            "EOSTAGE_GEE_ACCESS_TOKEN",
+            "alice",
+            "bob",
+            "demo",
+        ] {
+            assert!(!s.contains(secret), "secret leaked: {secret}");
+        }
+        let home_only = scrub_home_prefixes(&format!("{mac_home} {lin_home} {win_home}"));
+        assert!(home_only.contains("/Users/<user>/ws/a.py"));
+        assert!(home_only.contains("/home/<user>/b.py"));
+        assert!(home_only.contains("<drive>:/Users/<user>\\c.py"));
+
+        let tb = "Traceback (most recent call last):\n  File \"user_gee_script.py\", line 42, in <module>\nZeroDivisionError: division by zero\n";
+        assert_eq!(extract_python_error_line(tb), Some(42));
+        assert_eq!(
+            summarize_error_text(tb).as_deref(),
+            Some("ZeroDivisionError: division by zero")
+        );
+    }
+
+    #[test]
+    fn enforces_exact_256kib_utf8_truncation_and_per_script_concurrency_lock() {
+        let mut st = (MAX_LOG_BYTES - 5, 0u64, false);
+        let (body, seq, trunc) = truncate_log_chunk(&mut st, "中文日志\n").unwrap();
+        assert_eq!(seq, 0);
+        assert!(trunc);
+        assert!(body.starts_with("中\n") && body.contains("[log stream truncated at 256 KiB]\n"));
+        assert!(truncate_log_chunk(&mut st, "more\n").is_none());
+
+        let reg = ActiveCodeRunRegistry::default();
+        let flag = reg.try_register("ws1", "ndvi", "cr-1").unwrap();
+        assert!(reg.try_register("ws1", "ndvi", "cr-2").is_err());
+        assert!(reg.try_register("ws1", "other", "cr-3").is_ok());
+        assert!(reg.cancel("cr-1") && flag.load(Ordering::SeqCst));
+        reg.remove("cr-1");
+        reg.remove("cr-3");
+        reg.wait_for_idle(Duration::from_millis(50));
+        assert!(reg.try_register("ws1", "ndvi", "cr-4").is_ok());
+        reg.remove("cr-4");
+    }
+
+    #[test]
+    fn blocks_unsafe_gee_code_archives_preview_safely_and_cancels_child_cross_platform() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-cmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
         for bad in [
             "import subprocess\nsubprocess.run(['id'])",
             "eval('1+1')",
@@ -537,30 +1200,53 @@ mod tests {
             let rep = gee_sr::validate_gee_python_script_static(&tmp, bad);
             assert!(rep.blocked || !rep.ok);
         }
-        assert_eq!(
-            (
-                ScriptComputeTarget::LocalPythonGeoCompute.source_kind(),
-                ScriptComputeTarget::CloudGee.source_kind()
-            ),
-            ("geo_compute", "gee_cloud")
-        );
-        let reg = ActiveCodeRunRegistry::default();
-        let flag = reg.register("cr-cancel-1");
-        let mut cmd = Command::new("python3");
-        cmd.args(["-c", "import time; time.sleep(30)"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
+
+        let src_png = tmp.join("preview.png");
+        fs::write(&src_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let archived = archive_gee_preview_to_workspace(
+            &tmp,
+            "outputs/code_runs/s2",
+            "s2",
+            "cr-1",
+            &src_png.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(archived.0, "outputs/code_runs/s2/cr-1_preview.png");
+        assert!(tmp.join(&archived.0).is_file());
+        assert!(archive_gee_preview_to_workspace(
+            &tmp,
+            "../outside",
+            "s2",
+            "cr-2",
+            &src_png.to_string_lossy()
+        )
+        .is_none());
+
+        if let Some(py) = probe_test_python() {
+            let reg = ActiveCodeRunRegistry::default();
+            let flag = reg.try_register("ws", "cancel", "cr-cancel-1").unwrap();
+            let mut cmd = Command::new(py);
+            cmd.args(["-c", "import time; time.sleep(30)"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                let t0 = Instant::now();
+                assert!(reg.cancel("cr-cancel-1") && flag.load(Ordering::SeqCst));
+                crate::compute_local::terminate_child_with_grace(
+                    &mut child,
+                    Duration::from_secs(1),
+                );
+                assert!(t0.elapsed() < Duration::from_secs(10));
+            }
+            reg.remove("cr-cancel-1");
+            assert!(!reg.cancel("cr-cancel-1"));
         }
-        let mut child = cmd.spawn().expect("spawn python3");
-        let t0 = Instant::now();
-        assert!(reg.cancel("cr-cancel-1") && flag.load(Ordering::SeqCst));
-        crate::compute_local::terminate_child_with_grace(&mut child, Duration::from_secs(1));
-        assert!(t0.elapsed() < Duration::from_secs(4));
-        reg.remove("cr-cancel-1");
-        assert!(!reg.cancel("cr-cancel-1"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

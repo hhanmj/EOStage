@@ -1462,7 +1462,7 @@ mod tests {
         assert!(next.code_runner_meta.is_none() && verify_lineage_chain(&path).unwrap() == 1);
         next.lineage_entry_id = "lin-2".into();
         next.prev_entry_sha256.clear();
-        next.code_runner_meta = Some(serde_json::from_value(json!({"script_id":"ndvi","script_version":1,"compute_target":"cloud_gee","source_kind":"gee_cloud","approval_id":"gee-appr-1"})).unwrap());
+        next.code_runner_meta = Some(serde_json::from_value(json!({"script_id":"ndvi","script_version":1,"compute_target":{"kind":"cloud_gee","language":"python","bbox":[117.0,31.0,118.0,32.0]},"source_kind":"gee_cloud","approval_id":"gee-appr-1"})).unwrap());
         let app = append_lineage_entry(&path, next).unwrap();
         assert_eq!(
             (app.prev_entry_sha256, verify_lineage_chain(&path).unwrap()),

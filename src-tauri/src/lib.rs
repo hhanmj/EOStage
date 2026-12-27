@@ -2485,48 +2485,6 @@ fn run_desktop_with_application_service(
                         return;
                     }
                     let _ = window.hide();
-                    let app_handle = window.app_handle().clone();
-                    let spawn_result = std::thread::Builder::new()
-                        .name("eostage-shutdown".to_owned())
-                        .spawn(move || {
-                            #[cfg(target_os = "macos")]
-                            macos_cdp_bridge::shutdown();
-                            if let Some(state) =
-                                app_handle.try_state::<application::ApplicationServiceState>()
-                            {
-                                let _ = state
-                                    .shutdown_with_timeout(std::time::Duration::from_secs(3));
-                            }
-                            if let Some(worker) = app_handle
-                                .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
-                            {
-                                let _ = worker
-                                    .shutdown_with_timeout(std::time::Duration::from_secs(2));
-                            }
-                            app_handle.exit(0);
-                        });
-                    if spawn_result.is_err() {
-                        // Never leave an invisible zombie process if thread spawn fails
-                        // after `prevent_close()` and `window.hide()`.
-                        let fallback_handle = window.app_handle().clone();
-                        #[cfg(target_os = "macos")]
-                        macos_cdp_bridge::shutdown_with_timeout(
-                            std::time::Duration::from_millis(250),
-                        );
-                        if let Some(state) =
-                            fallback_handle.try_state::<application::ApplicationServiceState>()
-                        {
-                            let _ = state
-                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
-                        }
-                        if let Some(worker) = fallback_handle
-                            .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
-                        {
-                            let _ = worker
-                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
-                        }
-                        fallback_handle.exit(0);
-                    }
                     if let Some(hyp3_state) = window
                         .app_handle()
                         .try_state::<hyp3::Hyp3RuntimeState>()
@@ -2550,6 +2508,58 @@ fn run_desktop_with_application_service(
                         .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
                     {
                         cr_state.cancel_all();
+                    }
+                    let app_handle = window.app_handle().clone();
+                    let spawn_result = std::thread::Builder::new()
+                        .name("eostage-shutdown".to_owned())
+                        .spawn(move || {
+                            if let Some(cr_state) = app_handle
+                                .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                            {
+                                cr_state.wait_for_idle(std::time::Duration::from_millis(800));
+                            }
+                            #[cfg(target_os = "macos")]
+                            macos_cdp_bridge::shutdown();
+                            if let Some(state) =
+                                app_handle.try_state::<application::ApplicationServiceState>()
+                            {
+                                let _ = state
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(3));
+                            }
+                            if let Some(worker) = app_handle
+                                .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                            {
+                                let _ = worker
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(2));
+                            }
+                            app_handle.exit(0);
+                        });
+                    if spawn_result.is_err() {
+                        // Never leave an invisible zombie process if thread spawn fails
+                        // after `prevent_close()` and `window.hide()`.
+                        let fallback_handle = window.app_handle().clone();
+                        if let Some(cr_state) = fallback_handle
+                            .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                        {
+                            cr_state.wait_for_idle(std::time::Duration::from_millis(250));
+                        }
+                        #[cfg(target_os = "macos")]
+                        macos_cdp_bridge::shutdown_with_timeout(
+                            std::time::Duration::from_millis(250),
+                        );
+                        if let Some(state) =
+                            fallback_handle.try_state::<application::ApplicationServiceState>()
+                        {
+                            let _ = state
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        if let Some(worker) = fallback_handle
+                            .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                        {
+                            let _ = worker
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        fallback_handle.exit(0);
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
