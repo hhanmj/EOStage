@@ -176,7 +176,7 @@ fn scrub_env_assignment(input: &str, key: &str, replacement: &str) -> String {
         out.push_str(&r[..i]);
         out.push_str(replacement);
         let mut rest = &r[i + key.len()..];
-        let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'']);
+        let trimmed = rest.trim_start_matches([' ', '\t', '"', '\'', ']']);
         if let Some(after_sep) = trimmed
             .strip_prefix('=')
             .or_else(|| trimmed.strip_prefix(':'))
@@ -260,32 +260,117 @@ fn scrub_home_prefixes(input: &str) -> String {
     out
 }
 
+fn scrub_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_word_start && i + 6 < bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+            let ws_start = i + 6;
+            let ws_len = bytes[ws_start..]
+                .iter()
+                .take_while(|b| **b == b' ' || **b == b'\t')
+                .count();
+            if ws_len > 0 {
+                let tok_start = ws_start + ws_len;
+                let tok_len = bytes[tok_start..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"._-~+/=".contains(b))
+                    .count();
+                if tok_len > 0 {
+                    out.push_str("Bearer [REDACTED_TOKEN]");
+                    i = tok_start + tok_len;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Non-truncating diagnostic/log redactor scrubbing GEE tokens, OAuth/Bearer/API keys,
 /// and local user home paths while preserving Python traceback file/line info.
 pub fn redact_code_runner_log(raw: &str, ws_root: Option<&Path>) -> String {
     let s = redact_paths_preserve_trace(raw, ws_root);
     let s = scrub_env_assignment(&s, "EOSTAGE_GEE_ACCESS_TOKEN", "[REDACTED_GEE_ENV]");
     let s = scrub_prefixed_token(&s, "ya29.", false, "[REDACTED_OAUTH_TOKEN]");
-    let s = scrub_prefixed_token(&s, "Bearer ", true, "Bearer [REDACTED_TOKEN]");
-    let s = scrub_prefixed_token(&s, "Bearer\t", true, "Bearer [REDACTED_TOKEN]");
+    let s = scrub_bearer_tokens(&s);
     let s = scrub_prefixed_token(&s, "AIza", false, "[REDACTED_API_KEY]");
     scrub_home_prefixes(&s)
 }
 
-fn extract_python_error_line(text: &str) -> Option<u32> {
-    let mut last_line: Option<u32> = None;
+fn is_non_user_traceback_frame(file_path: &str) -> bool {
+    let trimmed = file_path.trim();
+    let norm = trimmed.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "<string>"
+        || lower == "<stdin>"
+        || lower == "<path>"
+        || lower.starts_with("<frozen ")
+        || lower == "_eostage_runner.py"
+        || lower.ends_with("/_eostage_runner.py")
+        || lower.contains("site-packages")
+        || lower.contains("dist-packages")
+        || lower.contains("/lib/python")
+        || trimmed.contains("\\Lib\\")
+        || norm.contains("/Lib/")
+}
+
+fn is_preferred_user_frame(file_path: &str, script_rel_path: &str) -> bool {
+    let norm_frame = file_path.trim().replace('\\', "/");
+    let norm_script = script_rel_path.trim().replace('\\', "/");
+    let script_name = norm_script
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !norm_script.is_empty()
+        && (norm_frame == norm_script || norm_frame.ends_with(&format!("/{norm_script}")))
+    {
+        return true;
+    }
+    if !script_name.is_empty()
+        && (norm_frame == script_name || norm_frame.ends_with(&format!("/{script_name}")))
+    {
+        return true;
+    }
+    matches!(
+        norm_frame.rsplit('/').next().unwrap_or(""),
+        "user_gee_script.py" | "user_script.py"
+    )
+}
+
+fn extract_python_error_line(text: &str, script_rel_path: &str) -> Option<u32> {
+    let mut preferred_line: Option<u32> = None;
+    let mut fallback_user_line: Option<u32> = None;
     for line in text.lines() {
-        if let Some(pos) = line.find(", line ") {
-            let after = &line[pos + 7..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<u32>() {
-                if n > 0 {
-                    last_line = Some(n);
-                }
-            }
+        let trimmed = line.trim();
+        let Some(after_file) = trimmed.strip_prefix("File \"") else {
+            continue;
+        };
+        let Some((file_path, rest)) = after_file.split_once("\", line ") else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(n) = digits.parse::<u32>() else {
+            continue;
+        };
+        if n == 0 || is_non_user_traceback_frame(file_path) {
+            continue;
+        }
+        if is_preferred_user_frame(file_path, script_rel_path) {
+            preferred_line = Some(n);
+        } else {
+            fallback_user_line = Some(n);
         }
     }
-    last_line
+    preferred_line.or(fallback_user_line)
 }
 
 fn summarize_error_text(text: &str) -> Option<String> {
@@ -429,6 +514,16 @@ fn archive_gee_preview_to_workspace(
         return None;
     }
     let bytes = fs::read(src).ok().filter(|b| !b.is_empty())?;
+    if fs::symlink_metadata(ws_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let mut ancestor = ws_root.to_path_buf();
+    for seg in norm_dir.split('/') {
+        ancestor.push(seg);
+        if fs::symlink_metadata(&ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+    }
     let dest_rel = format!("{norm_dir}/{run_id}_preview.png");
     let dest_dir = ws_root.join(&norm_dir);
     fs::create_dir_all(&dest_dir).ok()?;
@@ -494,7 +589,9 @@ pub fn code_runner_inspect_script(
     script_id: String,
     code: String,
 ) -> Result<Value, ShellError> {
-    let st = store(&w, &app, &workspace_id)?;
+    validate_application_window(&w)?;
+    let ctx = load_ws(&app, &workspace_id)?;
+    let st = CodeRunnerStore::from_workspace_root(&ctx.root);
     let (art, _, _, _) = st
         .get_script(&script_id, None)
         .map_err(me("CODE_RUNNER_NOT_FOUND"))?;
@@ -545,13 +642,22 @@ pub fn code_runner_inspect_script(
                     "blocked_reasons": [e.to_string()],
                 }));
             }
-            let pre = preflight_geo_compute(&inp, None);
+            let preflight_ctx = insar_agent::physics_guard::PhysicsPreflightContext {
+                aoi_bbox_wgs84: ctx.aoi,
+                ..Default::default()
+            };
+            let pre = preflight_geo_compute(&inp, Some(&preflight_ctx));
             let findings: Vec<Value> = pre
                 .findings
                 .iter()
                 .map(|f| {
+                    let sev = match f.severity {
+                        insar_agent::physics_guard::GuardrailSeverity::Block => "ERROR",
+                        insar_agent::physics_guard::GuardrailSeverity::Warn => "WARN",
+                        insar_agent::physics_guard::GuardrailSeverity::AutoRepairHint => "INFO",
+                    };
                     json!({
-                        "severity": format!("{:?}", f.severity).to_ascii_uppercase(),
+                        "severity": sev,
                         "code": f.rule_id,
                         "line": 1,
                         "message": f.message,
@@ -852,18 +958,46 @@ fn run_in_background(
                 &flag,
                 ctx.aoi,
                 None,
-                Some(sink),
+                Some(Arc::clone(&sink)),
                 Some(meta.clone()),
             ) {
                 Ok(out) => {
                     let duration_ms = out.duration_ms.max(t0.elapsed().as_millis() as u64);
                     let status = out.status;
+                    if out.lineage_entry_id.is_empty() {
+                        if !out.logs.stderr.trim().is_empty() {
+                            sink("stderr", &out.logs.stderr);
+                        }
+                        let _ = append_lineage_entry(
+                            &pol.lineage_log,
+                            LineageEntry {
+                                schema_version: 1,
+                                lineage_entry_id: format!("le-{run_id}"),
+                                run_id: run_id.clone(),
+                                workspace_id: workspace_id.clone(),
+                                session_id: (!art.session_id.trim().is_empty())
+                                    .then(|| art.session_id.clone()),
+                                target_id: "local".into(),
+                                timestamp_utc: chrono::Utc::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                script: GeoComputeScriptInfo {
+                                    rel_path: art.script_rel_path.clone(),
+                                    sha256: snap.script_sha256.clone(),
+                                },
+                                args: cli_args.clone(),
+                                exit_code: out.exit_code,
+                                duration_ms,
+                                code_runner_meta: Some(meta.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     let (error_line, error_summary) = if status == GeoComputeStatus::Succeeded {
                         (None, None)
                     } else {
                         let red_err = redact_code_runner_log(&out.logs.stderr, Some(&ctx.root));
                         (
-                            extract_python_error_line(&red_err),
+                            extract_python_error_line(&red_err, &art.script_rel_path),
                             summarize_error_text(&red_err)
                                 .or_else(|| Some(format!("exit code {}", out.exit_code))),
                         )
@@ -950,7 +1084,7 @@ fn run_in_background(
                         status_str(status),
                         Some(-1),
                         Some(duration_ms),
-                        extract_python_error_line(&red_err),
+                        extract_python_error_line(&red_err, &art.script_rel_path),
                         summarize_error_text(&red_err),
                     );
                 }
@@ -1051,7 +1185,7 @@ fn run_in_background(
                     } else {
                         GeoComputeStatus::Failed
                     };
-                    let err_line = extract_python_error_line(&red_err);
+                    let err_line = extract_python_error_line(&red_err, &art.script_rel_path);
                     let err_sum = summarize_error_text(&red_err);
                     (st_val, 1, err_line, err_sum)
                 }
@@ -1135,15 +1269,17 @@ mod tests {
         let mac_home = format!("/Users/{}/ws/a.py", "alice");
         let lin_home = format!("/home/{}/b.py", "bob");
         let raw = format!(
-            "{long_prefix}EOSTAGE_GEE_ACCESS_TOKEN='tok_val_1' \"EOSTAGE_GEE_ACCESS_TOKEN\": \"tok_val_2\" ya29.a0AfH6SM_secret Bearer eyJhbGciOiJSUzI1NiJ9.a AIzaSyDummyKey99 {mac_home} {lin_home} {win_home}"
+            "{long_prefix}EOSTAGE_GEE_ACCESS_TOKEN='tok_val_1' \"EOSTAGE_GEE_ACCESS_TOKEN\": \"tok_val_2\" os.environ[\"EOSTAGE_GEE_ACCESS_TOKEN\"] = \"s3cr3t\" ya29.a0AfH6SM_secret Authorization: Bearer   eyJhbGciOiJSUzI1NiJ9.secret Bearer\t\ttab_secret_99 AIzaSyDummyKey99 {mac_home} {lin_home} {win_home}"
         );
         let s = redact_code_runner_log(&raw, None);
         assert!(s.len() > 20_000, "must not silently truncate at 16 KiB");
         for secret in [
             "tok_val_1",
             "tok_val_2",
+            "s3cr3t",
             "ya29.",
             "eyJhbGciOiJSUzI1NiJ9",
+            "tab_secret_99",
             "AIzaSyDummyKey99",
             "EOSTAGE_GEE_ACCESS_TOKEN",
             "alice",
@@ -1157,11 +1293,19 @@ mod tests {
         assert!(home_only.contains("/home/<user>/b.py"));
         assert!(home_only.contains("<drive>:/Users/<user>\\c.py"));
 
-        let tb = "Traceback (most recent call last):\n  File \"user_gee_script.py\", line 42, in <module>\nZeroDivisionError: division by zero\n";
-        assert_eq!(extract_python_error_line(tb), Some(42));
+        let multi_tb = "Traceback (most recent call last):\n  File \"_eostage_runner.py\", line 99, in main\n  File \"user_gee_script.py\", line 6, in <module>\n  File \"/opt/env/site-packages/ee/computedobject.py\", line 107, in getInfo\n  File \"/opt/env/site-packages/ee/data.py\", line 412, in computeValue\nEEException: bad band\n";
         assert_eq!(
-            summarize_error_text(tb).as_deref(),
-            Some("ZeroDivisionError: division by zero")
+            extract_python_error_line(multi_tb, "scripts/gee/s2.py"),
+            Some(6)
+        );
+        let internal_only_tb = "Traceback (most recent call last):\n  File \"<string>\", line 215, in _audit_hook\n  File \"<path>\", line 308, in open\nPermissionError: blocked\n";
+        assert_eq!(
+            extract_python_error_line(internal_only_tb, "scripts/ndvi.py"),
+            None
+        );
+        assert_eq!(
+            summarize_error_text(multi_tb).as_deref(),
+            Some("EEException: bad band")
         );
     }
 

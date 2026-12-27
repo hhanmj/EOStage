@@ -1,6 +1,9 @@
 //! Unified executable script artifact contract, parameter injection, and bounded diff.
 
-use std::path::{Component, Path};
+use std::{
+    collections::HashMap,
+    path::{Component, Path},
+};
 
 use crate::{
     compute_target::DataUri,
@@ -559,13 +562,172 @@ fn find_code_comment_byte(line: &str, in_triple: &mut Option<char>) -> Option<us
     None
 }
 
-fn parse_param_directive_key(comment: &str) -> Option<&str> {
-    let rest = comment.strip_prefix("# @param ")?.trim_start();
+fn parse_param_directive(comment: &str) -> Option<(&str, &str)> {
+    let after_hash = comment.strip_prefix('#')?.trim_start_matches([' ', '\t']);
+    let after_tag = after_hash.strip_prefix("@param")?;
+    if !after_tag.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = after_tag.trim_start_matches([' ', '\t']);
     let key_len = rest
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
         .count();
-    (key_len > 0).then(|| &rest[..key_len])
+    (key_len > 0).then(|| (&rest[..key_len], &rest[key_len..]))
+}
+
+fn parse_python_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    if s.starts_with('"') && s.ends_with('"') {
+        return serde_json::from_str::<String>(s).ok();
+    }
+    if s.starts_with('\'') && s.ends_with('\'') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else if ch == '\'' {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn split_python_list_items(raw: &str) -> Option<Vec<&str>> {
+    let s = raw.trim();
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .or_else(|| s.strip_prefix('(').and_then(|x| x.strip_suffix(')')))?;
+    let mut items = Vec::new();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b',' => {
+                items.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() {
+        return None;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    Some(items)
+}
+
+fn floats_close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12_f64.max(a.abs().max(b.abs()) * 1e-12)
+}
+
+pub fn rhs_semantically_equals_param(existing_rhs: &str, param: &ScriptParameterBinding) -> bool {
+    let existing = existing_rhs.trim();
+    match param.value_type {
+        ParameterValueType::Integer => {
+            let Some(target) = param.value.as_i64() else {
+                return false;
+            };
+            if existing.parse::<i64>().ok() == Some(target) {
+                return true;
+            }
+            existing
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|f| f.is_finite() && f.fract() == 0.0 && f == target as f64)
+        }
+        ParameterValueType::Number => {
+            let Some(target) = param.value.as_f64().filter(|n| n.is_finite()) else {
+                return false;
+            };
+            existing
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|f| floats_close(f, target))
+        }
+        ParameterValueType::Boolean => match param.value.as_bool() {
+            Some(true) => existing == "True",
+            Some(false) => existing == "False",
+            None => false,
+        },
+        ParameterValueType::String => {
+            let Some(target) = param.value.as_str() else {
+                return false;
+            };
+            parse_python_string_literal(existing).as_deref() == Some(target)
+        }
+        ParameterValueType::Bbox => {
+            let Some(arr) = param.value.as_array().filter(|a| a.len() == 4) else {
+                return false;
+            };
+            let Some(items) = split_python_list_items(existing).filter(|v| v.len() == 4) else {
+                return false;
+            };
+            arr.iter().zip(items.iter()).all(|(tv, raw_item)| {
+                let (Some(tf), Ok(ef)) = (
+                    tv.as_f64().filter(|n| n.is_finite()),
+                    raw_item.parse::<f64>(),
+                ) else {
+                    return false;
+                };
+                floats_close(ef, tf)
+            })
+        }
+        ParameterValueType::DateRange => {
+            let Some(arr) = param.value.as_array().filter(|a| a.len() == 2) else {
+                return false;
+            };
+            let Some(items) = split_python_list_items(existing).filter(|v| v.len() == 2) else {
+                return false;
+            };
+            arr.iter().zip(items.iter()).all(|(tv, raw_item)| {
+                let Some(ts) = tv.as_str() else {
+                    return false;
+                };
+                parse_python_string_literal(raw_item).as_deref() == Some(ts)
+            })
+        }
+    }
 }
 
 pub fn inject_script_parameters(
@@ -575,7 +737,7 @@ pub fn inject_script_parameters(
     if src.contains('\0') {
         return Err("NUL forbidden".into());
     }
-    let mut inline = Vec::new();
+    let mut inline: HashMap<&str, (&ScriptParameterBinding, String)> = HashMap::new();
     for b in bindings {
         validate_param_key(&b.key)?;
         if b.bind_mode == ParameterBindMode::InlineConst {
@@ -583,7 +745,7 @@ pub fn inject_script_parameters(
             if lit.contains(['\n', '\r']) {
                 return Err("newline forbidden".into());
             }
-            inline.push((b.key.as_str(), lit));
+            inline.insert(b.key.as_str(), (b, lit));
         }
     }
     if inline.is_empty() {
@@ -592,26 +754,54 @@ pub fn inject_script_parameters(
 
     let mut out: Vec<String> = Vec::new();
     let mut in_triple: Option<char> = None;
-    let mut pending_two_line: Option<(&str, &str)> = None;
+    // Tracks standalone `# @param KEY` declarations awaiting their first matching assignment.
+    let mut pending: HashMap<&str, (&ScriptParameterBinding, &str, usize)> = HashMap::new();
 
     for line in src.lines() {
         let was_in_triple = in_triple.is_some();
         let comment_idx = find_code_comment_byte(line, &mut in_triple);
         if was_in_triple {
-            pending_two_line = None;
             out.push(line.into());
             continue;
         }
         let ind_len = line.len() - line.trim_start_matches([' ', '\t']).len();
         let (ind, tr) = line.split_at(ind_len);
 
-        // Handle assignment on the next non-empty line after `# @param KEY ...`
-        if let Some((pk, plit)) = pending_two_line {
-            if tr.is_empty() {
-                out.push(line.into());
-                continue;
+        if let Some(ci) = comment_idx {
+            let code_before = &line[ind_len..ci];
+            let comment = &line[ci..];
+            if let Some((tk, after_key)) = parse_param_directive(comment) {
+                if let Some((binding, lit)) = inline.get(tk) {
+                    if code_before.trim().is_empty() {
+                        pending.insert(tk, (*binding, lit.as_str(), ind_len));
+                        if let Some(eq_rest) = after_key.trim_start().strip_prefix('=') {
+                            if rhs_semantically_equals_param(eq_rest, binding) {
+                                out.push(line.into());
+                            } else {
+                                out.push(format!("{ind}# @param {tk} = {lit}"));
+                            }
+                        } else {
+                            out.push(line.into());
+                        }
+                        continue;
+                    } else if let Some((lhs, rhs)) = code_before.split_once('=') {
+                        if !rhs.starts_with('=') && lhs.trim() == tk {
+                            pending.remove(tk);
+                            if rhs_semantically_equals_param(rhs, binding) {
+                                out.push(line.into());
+                            } else {
+                                let trailing_ws_len = rhs.len() - rhs.trim_end().len();
+                                let trailing_ws = &rhs[rhs.len() - trailing_ws_len..];
+                                out.push(format!("{ind}{tk} = {lit}{trailing_ws}{comment}"));
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
-            pending_two_line = None;
+        }
+
+        if !pending.is_empty() && !tr.is_empty() {
             let code_part = match comment_idx {
                 Some(ci) => &line[ind_len..ci],
                 None => tr,
@@ -621,52 +811,19 @@ pub fn inject_script_parameters(
                 None => "",
             };
             if let Some((lhs, rhs)) = code_part.split_once('=') {
-                if !rhs.starts_with('=') && lhs.trim() == pk {
-                    let trimmed_rhs = rhs.trim();
-                    if trimmed_rhs == plit {
-                        out.push(line.into());
-                    } else {
-                        let trailing_ws_len = rhs.len() - rhs.trim_end().len();
-                        let trailing_ws = &rhs[rhs.len() - trailing_ws_len..];
-                        out.push(format!("{ind}{pk} = {plit}{trailing_ws}{suffix}"));
-                    }
-                    continue;
-                }
-            }
-        }
-
-        if let Some(ci) = comment_idx {
-            let code_before = &line[ind_len..ci];
-            let comment = &line[ci..];
-            if let Some(tk) = parse_param_directive_key(comment) {
-                if let Some((k, lit)) = inline.iter().find(|(k, _)| *k == tk) {
-                    if code_before.trim().is_empty() {
-                        // Standalone `# @param KEY ...` line (may also precede `KEY = ...` on next line)
-                        pending_two_line = Some((k, lit.as_str()));
-                        let after_key = comment
-                            .strip_prefix("# @param ")
-                            .unwrap_or("")
-                            .trim_start()
-                            .strip_prefix(k)
-                            .unwrap_or("");
-                        if let Some(eq_rest) = after_key.trim_start().strip_prefix('=') {
-                            if eq_rest.trim() == lit.as_str() {
-                                out.push(line.into());
-                            } else {
-                                out.push(format!("{ind}# @param {k} = {lit}"));
-                            }
-                        } else {
-                            out.push(line.into());
-                        }
-                        continue;
-                    } else if let Some((lhs, rhs)) = code_before.split_once('=') {
-                        if !rhs.starts_with('=') && lhs.trim() == *k {
-                            if rhs.trim() == lit.as_str() {
+                let lhs_key = lhs.trim();
+                if !rhs.starts_with('=') {
+                    let should_match = pending
+                        .get(lhs_key)
+                        .is_some_and(|(_, _, decl_ind)| ind_len == 0 || ind_len == *decl_ind);
+                    if should_match {
+                        if let Some((binding, plit, _)) = pending.remove(lhs_key) {
+                            if rhs_semantically_equals_param(rhs, binding) {
                                 out.push(line.into());
                             } else {
                                 let trailing_ws_len = rhs.len() - rhs.trim_end().len();
                                 let trailing_ws = &rhs[rhs.len() - trailing_ws_len..];
-                                out.push(format!("{ind}{k} = {lit}{trailing_ws}{comment}"));
+                                out.push(format!("{ind}{lhs_key} = {plit}{trailing_ws}{suffix}"));
                             }
                             continue;
                         }
@@ -841,6 +998,30 @@ DATES = [\"2024-01-01\", \"2024-12-31\"]  # @param DATES
         ]))
         .unwrap();
         assert!(build_cli_args(&bad_cli).is_err());
+
+        // Multi-param header block + import between header and assignments
+        let multi_b: Vec<ScriptParameterBinding> = serde_json::from_value(json!([
+            {"key":"CLOUD_MAX","label":"Cloud","value_type":"integer","value":15,"default_value":20,"bind_mode":"inline_const"},
+            {"key":"SCALE_M","label":"Scale","value_type":"number","value":30,"default_value":10,"bind_mode":"inline_const"}
+        ]))
+        .unwrap();
+        let multi_src = "# @param CLOUD_MAX = 20\n# @param SCALE_M = 10\nimport ee\nCLOUD_MAX = 20\nSCALE_M = 10\n";
+        let multi_out = inject_script_parameters(multi_src, &multi_b).unwrap();
+        assert!(multi_out.contains("# @param CLOUD_MAX = 15\n"));
+        assert!(multi_out.contains("# @param SCALE_M = 30\n"));
+        assert!(multi_out.contains("import ee\nCLOUD_MAX = 15\nSCALE_M = 30\n"));
+
+        // Semantic equivalence preserves exact bytes (0 diff / identical SHA-256 for GEE approval_id)
+        let eq_b: Vec<ScriptParameterBinding> = serde_json::from_value(json!([
+            {"key":"DATES","label":"Dates","value_type":"date_range","value":["2025-01-01","2025-06-30"],"default_value":["2025-01-01","2025-06-30"],"bind_mode":"inline_const"},
+            {"key":"SENSOR","label":"Sensor","value_type":"string","value":"S2_SR","default_value":"S2_SR","bind_mode":"inline_const"},
+            {"key":"SCALE","label":"Scale","value_type":"number","value":10,"default_value":10,"bind_mode":"inline_const"},
+            {"key":"AOI","label":"AOI","value_type":"bbox","value":[117.1,31.2,117.3,31.4],"default_value":[117.1,31.2,117.3,31.4],"bind_mode":"inline_const"},
+            {"key":"MASK","label":"Mask","value_type":"boolean","value":true,"default_value":true,"bind_mode":"inline_const"}
+        ]))
+        .unwrap();
+        let eq_src = "DATES = [\"2025-01-01\",\"2025-06-30\"]  # @param DATES\nSENSOR = 'S2_SR'  # @param SENSOR\nSCALE = 10.0  # @param SCALE\nAOI = [117.1,31.2,117.3,31.4]  # @param AOI\nMASK = True  # @param MASK\n";
+        assert_eq!(inject_script_parameters(eq_src, &eq_b).unwrap(), eq_src);
 
         let d = compute_line_diff("a\nb\nc\n", "a\nb2\nc\nd\n");
         assert!(!d.truncated && d.added_lines == 2 && d.removed_lines == 1 && d.hunks.len() == 1);
