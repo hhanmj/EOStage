@@ -32,7 +32,7 @@ const MAX_DIM_PX: usize = 4096;
 const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128_78;
 const FLAT_SLOPE_EPS: f64 = 1e-12;
 const MAX_TIFF_BLOCK_BYTES: usize = 32 * 1024 * 1024;
-const MAX_UINT16_DEM_PIXELS: usize = 64_000_000;
+const MAX_PARSED_DEM_PIXELS: usize = 64_000_000;
 const P98_TARGET_SAMPLES: usize = 220_000;
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,7 +81,7 @@ pub(crate) struct GeoTiffMeta {
 
 // ---------------------------------------------------------------------------
 // Pure-Rust CRS-agnostic GeoTIFF parser (Classic TIFF + BigTIFF, LE/BE,
-// uncompressed & Deflate, predictors 1/2/3, strips & tiles, U8/U16/I16/F32/F64).
+// uncompressed, LZW & Deflate, predictors 1/2/3, strips & tiles, U8/U16/I16/F32/F64).
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -207,17 +207,17 @@ fn read_u64_vec(
     match entry.field_type {
         1 => out.extend(raw.iter().take(n).map(|&b| u64::from(b))),
         3 => {
-            for c in raw.chunks_exact(2).take(n) {
+            for c in raw.as_chunks::<2>().0.iter().take(n) {
                 out.push(u64::from(endian.u16(c)));
             }
         }
         4 => {
-            for c in raw.chunks_exact(4).take(n) {
+            for c in raw.as_chunks::<4>().0.iter().take(n) {
                 out.push(u64::from(endian.u32(c)));
             }
         }
         16 => {
-            for c in raw.chunks_exact(8).take(n) {
+            for c in raw.as_chunks::<8>().0.iter().take(n) {
                 out.push(endian.u64(c));
             }
         }
@@ -242,12 +242,12 @@ fn read_f64_vec(
     let mut out = Vec::with_capacity(n);
     match entry.field_type {
         12 => {
-            for c in raw.chunks_exact(8).take(n) {
+            for c in raw.as_chunks::<8>().0.iter().take(n) {
                 out.push(endian.f64(c));
             }
         }
         11 => {
-            for c in raw.chunks_exact(4).take(n) {
+            for c in raw.as_chunks::<4>().0.iter().take(n) {
                 let bits = endian.u32(c);
                 out.push(f64::from(f32::from_bits(bits)));
             }
@@ -268,10 +268,133 @@ fn read_u16_vec(
     if entry.field_type != 3 {
         return Err("Expected SHORT TIFF tag".to_owned());
     }
-    Ok(raw.chunks_exact(2).take(n).map(|c| endian.u16(c)).collect())
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(n)
+        .map(|c| endian.u16(c))
+        .collect())
 }
 
-fn unapply_predictor(buf: &mut [u8], row_pixels: usize, spp: usize, bps: u16, predictor: u16) {
+/// Bounded pure-Rust MSB-first TIFF 6.0 LZW decoder (Compression = 5, early-change bit widths).
+fn decode_tiff_lzw(input: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    const CLEAR_CODE: u16 = 256;
+    const EOI_CODE: u16 = 257;
+    const MAX_TABLE: usize = 4096;
+    const NO_PREFIX: u16 = u16::MAX;
+
+    let mut prefix = [NO_PREFIX; MAX_TABLE];
+    let mut suffix = [0u8; MAX_TABLE];
+    let mut first_byte = [0u8; MAX_TABLE];
+    for i in 0..256usize {
+        suffix[i] = i as u8;
+        first_byte[i] = i as u8;
+    }
+
+    let mut next_code: usize = 258;
+    let mut code_width: u8 = 9;
+    let mut prev_code: Option<u16> = None;
+
+    let mut byte_pos = 0usize;
+    let mut bit_buf = 0u32;
+    let mut bits_in_buf = 0u8;
+    let mut read_code = |width: u8| -> Option<u16> {
+        while bits_in_buf < width {
+            if byte_pos >= input.len() {
+                return None;
+            }
+            bit_buf = (bit_buf << 8) | u32::from(input[byte_pos]);
+            byte_pos += 1;
+            bits_in_buf += 8;
+        }
+        bits_in_buf -= width;
+        Some(((bit_buf >> bits_in_buf) & ((1u32 << width) - 1)) as u16)
+    };
+
+    let mut out = Vec::with_capacity(expected);
+    let mut stack = Vec::with_capacity(256);
+
+    while out.len() < expected {
+        let Some(code) = read_code(code_width) else {
+            break;
+        };
+        if code == EOI_CODE {
+            break;
+        }
+        if code == CLEAR_CODE {
+            next_code = 258;
+            code_width = 9;
+            prev_code = None;
+            continue;
+        }
+
+        let code_idx = usize::from(code);
+        let first: u8;
+        stack.clear();
+
+        if code_idx < next_code {
+            first = first_byte[code_idx];
+            let mut cur = code;
+            while cur != NO_PREFIX {
+                if stack.len() >= MAX_TABLE {
+                    return Err("Corrupt TIFF LZW dictionary cycle".to_owned());
+                }
+                let idx = usize::from(cur);
+                stack.push(suffix[idx]);
+                cur = prefix[idx];
+            }
+        } else if code_idx == next_code {
+            let prev = prev_code
+                .ok_or_else(|| "Invalid TIFF LZW KwKwK code without previous entry".to_owned())?;
+            first = first_byte[usize::from(prev)];
+            stack.push(first);
+            let mut cur = prev;
+            while cur != NO_PREFIX {
+                if stack.len() >= MAX_TABLE {
+                    return Err("Corrupt TIFF LZW dictionary cycle".to_owned());
+                }
+                let idx = usize::from(cur);
+                stack.push(suffix[idx]);
+                cur = prefix[idx];
+            }
+        } else {
+            return Err(format!(
+                "Invalid TIFF LZW code {code} (table size {next_code})"
+            ));
+        }
+
+        let rem = expected - out.len();
+        out.extend(stack.iter().rev().take(rem).copied());
+
+        if let Some(prev) = prev_code {
+            if next_code < MAX_TABLE {
+                prefix[next_code] = prev;
+                suffix[next_code] = first;
+                first_byte[next_code] = first_byte[usize::from(prev)];
+                next_code += 1;
+                match next_code {
+                    511 => code_width = 10,
+                    1023 => code_width = 11,
+                    2047 => code_width = 12,
+                    _ => {}
+                }
+            }
+        }
+        prev_code = Some(code);
+    }
+
+    Ok(out)
+}
+
+fn unapply_predictor(
+    buf: &mut [u8],
+    row_pixels: usize,
+    spp: usize,
+    bps: u16,
+    predictor: u16,
+    endian: Endian,
+) {
     let bytes_per_sample = (bps as usize) / 8;
     let row_bytes = row_pixels * spp * bytes_per_sample;
     if row_bytes == 0 || buf.len() < row_bytes {
@@ -288,24 +411,35 @@ fn unapply_predictor(buf: &mut [u8], row_pixels: usize, spp: usize, bps: u16, pr
                 }
                 2 => {
                     for i in (stride..row.len()).step_by(2) {
-                        let prev = u16::from_ne_bytes([row[i - stride], row[i - stride + 1]]);
-                        let cur = u16::from_ne_bytes([row[i], row[i + 1]]);
-                        let sum = prev.wrapping_add(cur).to_ne_bytes();
-                        row[i] = sum[0];
-                        row[i + 1] = sum[1];
+                        let prev = endian.u16(&row[i - stride..i - stride + 2]);
+                        let cur = endian.u16(&row[i..i + 2]);
+                        let sum = match endian {
+                            Endian::Le => prev.wrapping_add(cur).to_le_bytes(),
+                            Endian::Be => prev.wrapping_add(cur).to_be_bytes(),
+                        };
+                        row[i..i + 2].copy_from_slice(&sum);
                     }
                 }
                 4 => {
                     for i in (stride..row.len()).step_by(4) {
-                        let prev = u32::from_ne_bytes([
-                            row[i - stride],
-                            row[i - stride + 1],
-                            row[i - stride + 2],
-                            row[i - stride + 3],
-                        ]);
-                        let cur = u32::from_ne_bytes([row[i], row[i + 1], row[i + 2], row[i + 3]]);
-                        let sum = prev.wrapping_add(cur).to_ne_bytes();
+                        let prev = endian.u32(&row[i - stride..i - stride + 4]);
+                        let cur = endian.u32(&row[i..i + 4]);
+                        let sum = match endian {
+                            Endian::Le => prev.wrapping_add(cur).to_le_bytes(),
+                            Endian::Be => prev.wrapping_add(cur).to_be_bytes(),
+                        };
                         row[i..i + 4].copy_from_slice(&sum);
+                    }
+                }
+                8 => {
+                    for i in (stride..row.len()).step_by(8) {
+                        let prev = endian.u64(&row[i - stride..i - stride + 8]);
+                        let cur = endian.u64(&row[i..i + 8]);
+                        let sum = match endian {
+                            Endian::Le => prev.wrapping_add(cur).to_le_bytes(),
+                            Endian::Be => prev.wrapping_add(cur).to_be_bytes(),
+                        };
+                        row[i..i + 8].copy_from_slice(&sum);
                     }
                 }
                 _ => {}
@@ -321,7 +455,7 @@ fn unapply_predictor(buf: &mut [u8], row_pixels: usize, spp: usize, bps: u16, pr
             for s in 0..samples_in_row {
                 for b in 0..bytes_per_sample {
                     let byte = row[b * samples_in_row + s];
-                    let dst_idx = if cfg!(target_endian = "little") {
+                    let dst_idx = if matches!(endian, Endian::Le) {
                         s * bytes_per_sample + (bytes_per_sample - 1 - b)
                     } else {
                         s * bytes_per_sample + b
@@ -431,6 +565,12 @@ impl ParsedGeoTiff {
         let bps = get_first_u64(&mut file, 258)?.unwrap_or(8) as u16;
         let compression = get_first_u64(&mut file, 259)?.unwrap_or(1) as u16;
         let samples_per_pixel = get_first_u64(&mut file, 277)?.unwrap_or(1) as u16;
+        let planar_config = get_first_u64(&mut file, 284)?.unwrap_or(1) as u16;
+        if planar_config != 1 && !(planar_config == 2 && samples_per_pixel <= 1) {
+            return Err(format!(
+                "Unsupported TIFF PlanarConfiguration {planar_config} for {samples_per_pixel} samples/pixel"
+            ));
+        }
         let predictor = get_first_u64(&mut file, 317)?.unwrap_or(1) as u16;
         let sample_format = get_first_u64(&mut file, 339)?.unwrap_or(1) as u16;
 
@@ -549,8 +689,15 @@ impl ParsedGeoTiff {
                     as usize;
                 let offs = read_u64_vec(&mut file, file_len, endian, to)?;
                 let cnts = read_u64_vec(&mut file, file_len, endian, tc)?;
-                if offs.len() != cnts.len() || offs.is_empty() {
-                    return Err("Mismatched TileOffsets/TileByteCounts".to_owned());
+                let expected_blocks = width
+                    .div_ceil(tw)
+                    .checked_mul(height.div_ceil(th))
+                    .ok_or_else(|| "TIFF tile count overflow".to_owned())?;
+                if offs.len() != cnts.len()
+                    || offs.len() < expected_blocks
+                    || !cnts.iter().any(|&c| c > 0)
+                {
+                    return Err("Invalid or truncated TileOffsets/TileByteCounts".to_owned());
                 }
                 (true, tw, th, height, offs, cnts)
             } else if let (Some(so), Some(sc)) = (tags.get(&273), tags.get(&279)) {
@@ -559,8 +706,12 @@ impl ParsedGeoTiff {
                     .clamp(1, height as u64) as usize;
                 let offs = read_u64_vec(&mut file, file_len, endian, so)?;
                 let cnts = read_u64_vec(&mut file, file_len, endian, sc)?;
-                if offs.len() != cnts.len() || offs.is_empty() {
-                    return Err("Mismatched StripOffsets/StripByteCounts".to_owned());
+                let expected_blocks = height.div_ceil(rps);
+                if offs.len() != cnts.len()
+                    || offs.len() < expected_blocks
+                    || !cnts.iter().any(|&c| c > 0)
+                {
+                    return Err("Invalid or truncated StripOffsets/StripByteCounts".to_owned());
                 }
                 (false, width, rps, rps, offs, cnts)
             } else {
@@ -629,6 +780,7 @@ impl ParsedGeoTiff {
         let raw = read_exact_at(&mut self.file, off, cnt as usize, self.file_len)?;
         let mut decoded = match self.compression {
             1 => raw,
+            5 => decode_tiff_lzw(&raw, expected)?,
             8 | 32946 => {
                 let mut dec = ZlibDecoder::new(raw.as_slice()).take((expected as u64) + 1);
                 let mut out = Vec::with_capacity(expected);
@@ -643,7 +795,7 @@ impl ParsedGeoTiff {
         }
         decoded.truncate(expected);
         if self.predictor == 2 || self.predictor == 3 {
-            unapply_predictor(&mut decoded, bw, spp, self.bps, self.predictor);
+            unapply_predictor(&mut decoded, bw, spp, self.bps, self.predictor, self.endian);
         }
         Ok((decoded, bw, bh))
     }
@@ -699,9 +851,6 @@ pub(crate) fn estimate_geotiff_p98_abs(path: &Path) -> Result<Option<f64>, Shell
     let mut global_idx = 0usize;
 
     for b_idx in 0..tiff.block_offsets.len() {
-        let (buf, bw, bh) = tiff
-            .decode_block(b_idx)
-            .map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
         let (x_origin, y_origin) = if tiff.is_tiled {
             (
                 (b_idx % tiles_x) * tiff.tile_w,
@@ -710,6 +859,26 @@ pub(crate) fn estimate_geotiff_p98_abs(path: &Path) -> Result<Option<f64>, Shell
         } else {
             (0, b_idx * tiff.rows_per_strip)
         };
+        let (bw_est, bh_est) = if tiff.is_tiled {
+            (tiff.tile_w, tiff.tile_h)
+        } else {
+            (
+                tiff.meta.width,
+                tiff.meta
+                    .height
+                    .saturating_sub(y_origin)
+                    .min(tiff.rows_per_strip),
+            )
+        };
+        let valid_w = tiff.meta.width.saturating_sub(x_origin).min(bw_est);
+        let valid_h = tiff.meta.height.saturating_sub(y_origin).min(bh_est);
+        if tiff.block_counts[b_idx] == 0 {
+            global_idx += valid_w * valid_h;
+            continue;
+        }
+        let (buf, bw, bh) = tiff
+            .decode_block(b_idx)
+            .map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
         let valid_w = tiff.meta.width.saturating_sub(x_origin).min(bw);
         let valid_h = tiff.meta.height.saturating_sub(y_origin).min(bh);
 
@@ -745,12 +914,12 @@ pub(crate) fn estimate_geotiff_p98_abs(path: &Path) -> Result<Option<f64>, Shell
 }
 
 // ---------------------------------------------------------------------------
-// DEM Source wrapper (insar_burst_l2::GeoTiffDem + UInt16 WGS84 fallback)
+// DEM Source wrapper (insar_burst_l2::GeoTiffDem + ParsedGeoTiff WGS84 fallback)
 // ---------------------------------------------------------------------------
 
 enum DemSource {
     BurstDem(Box<GeoTiffDem>),
-    UInt16Wgs84 {
+    ParsedWgs84 {
         width: usize,
         height: usize,
         bbox: [f64; 4],
@@ -770,7 +939,10 @@ impl DemSource {
                 format!("DEM must be EPSG:4326 (found EPSG:{}).", tiff.meta.epsg),
             ));
         }
-        if !(tiff.sample_format == 1 && tiff.bps == 16) {
+        if !matches!(
+            (tiff.sample_format, tiff.bps),
+            (1, 8) | (1, 16) | (2, 16) | (3, 32) | (3, 64)
+        ) {
             return Err(err(
                 "MDOW_DEM_READ_FAILED",
                 format!(
@@ -782,22 +954,26 @@ impl DemSource {
         let (w, h) = (tiff.meta.width, tiff.meta.height);
         let total = w
             .checked_mul(h)
-            .filter(|&n| n > 0 && n <= MAX_UINT16_DEM_PIXELS)
+            .filter(|&n| n > 0 && n <= MAX_PARSED_DEM_PIXELS)
             .ok_or_else(|| {
                 err(
                     "MDOW_DEM_READ_FAILED",
-                    "UInt16 DEM dimensions exceed limit.",
+                    "DEM dimensions exceed fallback buffer limit.",
                 )
             })?;
         let mut data = vec![f32::NAN; total];
         let spp = usize::from(tiff.samples_per_pixel.max(1));
-        let pixel_bytes = spp * 2;
+        let bps_bytes = usize::from(tiff.bps / 8);
+        let pixel_bytes = spp * bps_bytes;
         let tiles_x = if tiff.is_tiled {
             w.div_ceil(tiff.tile_w)
         } else {
             1
         };
         for b_idx in 0..tiff.block_offsets.len() {
+            if tiff.block_counts[b_idx] == 0 {
+                continue;
+            }
             let (buf, bw, bh) = tiff
                 .decode_block(b_idx)
                 .map_err(|e| err("MDOW_DEM_READ_FAILED", e))?;
@@ -817,7 +993,7 @@ impl DemSource {
                 for c in 0..valid_w {
                     let off = row_off + c * pixel_bytes;
                     let v = tiff
-                        .decode_sample(&buf[off..off + 2])
+                        .decode_sample(&buf[off..off + bps_bytes])
                         .map_err(|e| err("MDOW_DEM_READ_FAILED", e))?;
                     if !tiff.is_nodata(v) {
                         data[dst_row + c] = v as f32;
@@ -825,7 +1001,7 @@ impl DemSource {
                 }
             }
         }
-        Ok(Self::UInt16Wgs84 {
+        Ok(Self::ParsedWgs84 {
             width: w,
             height: h,
             bbox: tiff.meta.extent,
@@ -836,25 +1012,25 @@ impl DemSource {
     fn bbox_wgs84(&self) -> [f64; 4] {
         match self {
             Self::BurstDem(d) => d.bbox_wgs84(),
-            Self::UInt16Wgs84 { bbox, .. } => *bbox,
+            Self::ParsedWgs84 { bbox, .. } => *bbox,
         }
     }
 
     fn width(&self) -> usize {
         match self {
             Self::BurstDem(d) => d.width(),
-            Self::UInt16Wgs84 { width, .. } => *width,
+            Self::ParsedWgs84 { width, .. } => *width,
         }
     }
 
     fn height(&self) -> usize {
         match self {
             Self::BurstDem(d) => d.height(),
-            Self::UInt16Wgs84 { height, .. } => *height,
+            Self::ParsedWgs84 { height, .. } => *height,
         }
     }
 
-    fn sample_uint16_bilinear(
+    fn sample_parsed_bilinear(
         width: usize,
         height: usize,
         bbox: [f64; 4],
@@ -1120,23 +1296,34 @@ fn normalize_cmp_key(path: &Path) -> String {
     norm
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    for ancestor in path.ancestors() {
+        if let Ok(mut canon) = fs::canonicalize(ancestor) {
+            for comp in suffix.iter().rev() {
+                canon.push(comp);
+            }
+            return Some(canon);
+        }
+        if let Some(name) = ancestor.file_name() {
+            suffix.push(name);
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
     let mut c_keys = vec![normalize_cmp_key(candidate)];
-    if let Ok(canon) = fs::canonicalize(candidate) {
+    if let Some(canon) = canonicalize_existing_prefix(candidate) {
         let k = normalize_cmp_key(&canon);
         if !c_keys.contains(&k) {
             c_keys.push(k);
         }
-    } else if let Some(parent) = candidate.parent() {
-        if let (Ok(canon_p), Some(name)) = (fs::canonicalize(parent), candidate.file_name()) {
-            let k = normalize_cmp_key(&canon_p.join(name));
-            if !c_keys.contains(&k) {
-                c_keys.push(k);
-            }
-        }
     }
     let mut a_keys = vec![normalize_cmp_key(ancestor)];
-    if let Ok(canon) = fs::canonicalize(ancestor) {
+    if let Some(canon) = canonicalize_existing_prefix(ancestor) {
         let k = normalize_cmp_key(&canon);
         if !a_keys.contains(&k) {
             a_keys.push(k);
@@ -1248,7 +1435,7 @@ pub(crate) fn validate_output_dir_path_with_root(
             }
         }
     }
-    if let Ok(canon) = fs::canonicalize(&path) {
+    if let Some(canon) = canonicalize_existing_prefix(&path) {
         let canon_str = strip_windows_verbatim_disk_prefix(&canon.to_string_lossy())
             .unwrap_or_else(|_| canon.to_string_lossy().into_owned());
         let canon_clean = PathBuf::from(&canon_str);
@@ -1319,7 +1506,7 @@ fn sample_dem_grid(
                 }
             }
         }
-        DemSource::UInt16Wgs84 {
+        DemSource::ParsedWgs84 {
             width,
             height,
             bbox: db,
@@ -1335,7 +1522,7 @@ fn sample_dem_grid(
                 for c in 0..w {
                     let lon = west + ((c as f64 + 0.5) / w as f64) * lon_span;
                     if let Some(v) =
-                        DemSource::sample_uint16_bilinear(*width, *height, *db, data, lat, lon)
+                        DemSource::sample_parsed_bilinear(*width, *height, *db, data, lat, lon)
                     {
                         elev[r * w + c] = v as f32;
                     }
@@ -1884,6 +2071,477 @@ mod tests {
             Some(&vault)
         )
         .is_err());
+        // 2-level non-existent output_dir inside data_root (including canonicalized root mismatch)
+        let nested_two_lvl = vault.join("new_lvl1").join("new_lvl2");
+        assert!(validate_output_dir_path_with_root(
+            "output_dir",
+            &nested_two_lvl.to_string_lossy(),
+            Some(&vault)
+        )
+        .is_err());
+        let canon_vault = fs::canonicalize(&vault).expect("canon vault");
+        assert!(validate_output_dir_path_with_root(
+            "output_dir",
+            &nested_two_lvl.to_string_lossy(),
+            Some(&canon_vault)
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal MSB-first TIFF 6.0 LZW encoder (early-change bit widths) for unit testing.
+    fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
+        const CLEAR_CODE: u16 = 256;
+        const EOI_CODE: u16 = 257;
+        const MAX_TABLE: usize = 4096;
+
+        let mut out = Vec::new();
+        let mut bit_buf: u32 = 0;
+        let mut bits_in_buf: u8 = 0;
+        let mut write_code = |code: u16, width: u8| {
+            bit_buf = (bit_buf << width) | u32::from(code);
+            bits_in_buf += width;
+            while bits_in_buf >= 8 {
+                bits_in_buf -= 8;
+                out.push(((bit_buf >> bits_in_buf) & 0xFF) as u8);
+            }
+        };
+
+        let mut table: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+        let mut next_code: usize = 258;
+        let mut code_width: u8 = 9;
+        write_code(CLEAR_CODE, code_width);
+
+        if let Some(&first) = data.first() {
+            let mut cur = u16::from(first);
+            for &b in &data[1..] {
+                if let Some(&existing) = table.get(&(cur, b)) {
+                    cur = existing;
+                } else {
+                    write_code(cur, code_width);
+                    if next_code < MAX_TABLE {
+                        table.insert((cur, b), next_code as u16);
+                        next_code += 1;
+                        match next_code {
+                            512 => code_width = 10,
+                            1024 => code_width = 11,
+                            2048 => code_width = 12,
+                            _ => {}
+                        }
+                    } else {
+                        write_code(CLEAR_CODE, code_width);
+                        table.clear();
+                        next_code = 258;
+                        code_width = 9;
+                    }
+                    cur = u16::from(b);
+                }
+            }
+            write_code(cur, code_width);
+        }
+        write_code(EOI_CODE, code_width);
+        if bits_in_buf > 0 {
+            out.push(((bit_buf << (8 - bits_in_buf)) & 0xFF) as u8);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_custom_geotiff(
+        path: &Path,
+        big_endian: bool,
+        width: usize,
+        height: usize,
+        bps: u16,
+        sample_format: u16,
+        spp: u16,
+        planar_config: u16,
+        compression: u16,
+        predictor: u16,
+        tile_dims: Option<(usize, usize)>,
+        blocks: &[Option<Vec<u8>>],
+    ) {
+        let put_u16 = |b: &mut Vec<u8>, v: u16| {
+            if big_endian {
+                b.extend_from_slice(&v.to_be_bytes());
+            } else {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_u32 = |b: &mut Vec<u8>, v: u32| {
+            if big_endian {
+                b.extend_from_slice(&v.to_be_bytes());
+            } else {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let put_f64 = |b: &mut Vec<u8>, v: f64| {
+            if big_endian {
+                b.extend_from_slice(&v.to_be_bytes());
+            } else {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        put_u16(&mut buf, 42);
+        put_u32(&mut buf, 8);
+
+        // Entries: Width, Height, BPS, Compression, Photometric, SPP, PlanarConfig,
+        // Predictor, SampleFormat, Scale, Tie, GeoKeys + (tiled: 4 tags | stripped: 3 tags)
+        let num_entries: u16 = if tile_dims.is_some() { 16 } else { 15 };
+        put_u16(&mut buf, num_entries);
+        let ifd_start = buf.len();
+        buf.resize(ifd_start + usize::from(num_entries) * 12 + 4, 0);
+
+        let scale_off = buf.len() as u32;
+        for v in [0.001_f64, 0.001, 0.0] {
+            put_f64(&mut buf, v);
+        }
+        let tie_off = buf.len() as u32;
+        for v in [0.0_f64, 0.0, 0.0, 100.0, 31.0, 0.0] {
+            put_f64(&mut buf, v);
+        }
+        let gk_off = buf.len() as u32;
+        for v in [
+            1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326,
+        ] {
+            put_u16(&mut buf, v);
+        }
+
+        let mut offs = Vec::with_capacity(blocks.len());
+        let mut cnts = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            if let Some(bytes) = blk {
+                offs.push(buf.len() as u32);
+                cnts.push(bytes.len() as u32);
+                buf.extend_from_slice(bytes);
+            } else {
+                offs.push(0);
+                cnts.push(0);
+            }
+        }
+        let offs_val = if offs.len() == 1 {
+            offs[0]
+        } else {
+            let p = buf.len() as u32;
+            for &o in &offs {
+                put_u32(&mut buf, o);
+            }
+            p
+        };
+        let cnts_val = if cnts.len() == 1 {
+            cnts[0]
+        } else {
+            let p = buf.len() as u32;
+            for &c in &cnts {
+                put_u32(&mut buf, c);
+            }
+            p
+        };
+
+        let inline_u16 = |v: u16| -> [u8; 4] {
+            let b = if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            [b[0], b[1], 0, 0]
+        };
+        let inline_u32 = |v: u32| -> [u8; 4] {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+
+        let mut entries: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (256, 4, 1, inline_u32(width as u32)),
+            (257, 4, 1, inline_u32(height as u32)),
+            (258, 3, 1, inline_u16(bps)),
+            (259, 3, 1, inline_u16(compression)),
+            (262, 3, 1, inline_u16(1)),
+            (277, 3, 1, inline_u16(spp)),
+            (284, 3, 1, inline_u16(planar_config)),
+            (317, 3, 1, inline_u16(predictor)),
+            (339, 3, 1, inline_u16(sample_format)),
+            (33550, 12, 3, inline_u32(scale_off)),
+            (33922, 12, 6, inline_u32(tie_off)),
+            (34735, 3, 16, inline_u32(gk_off)),
+        ];
+        if let Some((tw, th)) = tile_dims {
+            entries.push((322, 4, 1, inline_u32(tw as u32)));
+            entries.push((323, 4, 1, inline_u32(th as u32)));
+            entries.push((324, 4, offs.len() as u32, inline_u32(offs_val)));
+            entries.push((325, 4, cnts.len() as u32, inline_u32(cnts_val)));
+        } else {
+            entries.push((273, 4, offs.len() as u32, inline_u32(offs_val)));
+            entries.push((278, 4, 1, inline_u32(height as u32)));
+            entries.push((279, 4, cnts.len() as u32, inline_u32(cnts_val)));
+        }
+        entries.sort_by_key(|e| e.0);
+
+        for (i, (tag, ty, cnt, val)) in entries.into_iter().enumerate() {
+            let p = ifd_start + i * 12;
+            let mut rec = Vec::with_capacity(12);
+            put_u16(&mut rec, tag);
+            put_u16(&mut rec, ty);
+            put_u32(&mut rec, cnt);
+            rec.extend_from_slice(&val);
+            buf[p..p + 12].copy_from_slice(&rec);
+        }
+        fs::write(path, &buf).expect("write custom geotiff");
+    }
+
+    #[test]
+    fn supports_tiff_lzw_compression_for_dem_and_p98() {
+        let dir = tmp_dir("lzw");
+        let dem = dir.join("dem_lzw.tif");
+        let (w, h) = (32usize, 32usize);
+        let mut raw = Vec::with_capacity(w * h * 4);
+        for r in 0..h {
+            for c in 0..w {
+                let elev = 500.0_f32 + (r as f32) * 12.0 + (c as f32) * 8.0;
+                raw.extend_from_slice(&elev.to_le_bytes());
+            }
+        }
+        let lzw_bytes = encode_tiff_lzw(&raw);
+        assert!(lzw_bytes.len() < raw.len());
+        write_custom_geotiff(
+            &dem,
+            false,
+            w,
+            h,
+            32,
+            3,
+            1,
+            1,
+            5,
+            1,
+            None,
+            &[Some(lzw_bytes)],
+        );
+
+        let p98 = estimate_geotiff_p98_abs(&dem)
+            .expect("p98 ok")
+            .expect("some p98");
+        assert!(
+            (p98 - 1076.0).abs() < 40.0,
+            "unexpected LZW P98 value: {p98}"
+        );
+
+        let resp = generate_mdow_hillshade_sync(&MdowHillshadeRequest {
+            dem_path: dem.to_string_lossy().into_owned(),
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            target_width: Some(32),
+            target_height: Some(32),
+            ..Default::default()
+        })
+        .expect("lzw dem mdow");
+        assert_eq!((resp.width, resp.height), (32, 32));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_sparse_zero_byte_tiles_and_rejects_all_empty_block_tables() {
+        let dir = tmp_dir("sparse");
+        let sparse_tif = dir.join("sparse_tiled.tif");
+        let (w, h, tw, th) = (32usize, 32usize, 16usize, 16usize);
+        let mut tile1 = Vec::with_capacity(tw * th * 4);
+        let mut tile2 = Vec::with_capacity(tw * th * 4);
+        for r in 0..th {
+            for c in 0..tw {
+                tile1.extend_from_slice(&(100.0_f32 + (r + c) as f32).to_le_bytes());
+                tile2.extend_from_slice(&(-(50.0_f32 + (r * 2 + c) as f32)).to_le_bytes());
+            }
+        }
+        // Tiles 0 and 3 are GDAL sparse zero-byte tiles (cnt == 0).
+        write_custom_geotiff(
+            &sparse_tif,
+            false,
+            w,
+            h,
+            32,
+            3,
+            1,
+            1,
+            1,
+            1,
+            Some((tw, th)),
+            &[None, Some(tile1), Some(tile2), None],
+        );
+
+        let p98 = estimate_geotiff_p98_abs(&sparse_tif)
+            .expect("sparse p98 ok")
+            .expect("some p98");
+        assert!(
+            (p98 - 128.0).abs() < 5.0,
+            "unexpected sparse tiled P98: {p98}"
+        );
+
+        let resp = generate_mdow_hillshade_sync(&MdowHillshadeRequest {
+            dem_path: sparse_tif.to_string_lossy().into_owned(),
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            target_width: Some(32),
+            target_height: Some(32),
+            ..Default::default()
+        })
+        .expect("sparse dem mdow");
+        assert_eq!((resp.width, resp.height), (32, 32));
+
+        // All-empty block table must fail closed
+        let empty_tif = dir.join("all_empty.tif");
+        write_custom_geotiff(
+            &empty_tif,
+            false,
+            w,
+            h,
+            32,
+            3,
+            1,
+            1,
+            1,
+            1,
+            Some((tw, th)),
+            &[None, None, None, None],
+        );
+        assert!(ParsedGeoTiff::open(&empty_tif).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_big_endian_predictor2_16_32_64_and_predictor3_float32() {
+        // Direct Big-Endian Predictor 2 round-trip for 16-bit, 32-bit, and 64-bit samples
+        let u16_vals: [u16; 4] = [100, 125, 110, 400];
+        let mut b16 = Vec::new();
+        for i in 0..u16_vals.len() {
+            let d = if i == 0 {
+                u16_vals[0]
+            } else {
+                u16_vals[i].wrapping_sub(u16_vals[i - 1])
+            };
+            b16.extend_from_slice(&d.to_be_bytes());
+        }
+        unapply_predictor(&mut b16, 4, 1, 16, 2, Endian::Be);
+        let decoded16: Vec<u16> = b16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| Endian::Be.u16(c))
+            .collect();
+        assert_eq!(decoded16, u16_vals);
+
+        let u32_vals: [u32; 4] = [1000, 50_000, 49_000, 1_000_000];
+        let mut b32 = Vec::new();
+        for i in 0..u32_vals.len() {
+            let d = if i == 0 {
+                u32_vals[0]
+            } else {
+                u32_vals[i].wrapping_sub(u32_vals[i - 1])
+            };
+            b32.extend_from_slice(&d.to_be_bytes());
+        }
+        unapply_predictor(&mut b32, 4, 1, 32, 2, Endian::Be);
+        let decoded32: Vec<u32> = b32
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| Endian::Be.u32(c))
+            .collect();
+        assert_eq!(decoded32, u32_vals);
+
+        let u64_vals: [u64; 4] = [10, 1_000_000_000_000, 999_999_999_500, 5_000_000_000_000];
+        let mut b64 = Vec::new();
+        for i in 0..u64_vals.len() {
+            let d = if i == 0 {
+                u64_vals[0]
+            } else {
+                u64_vals[i].wrapping_sub(u64_vals[i - 1])
+            };
+            b64.extend_from_slice(&d.to_be_bytes());
+        }
+        unapply_predictor(&mut b64, 4, 1, 64, 2, Endian::Be);
+        let decoded64: Vec<u64> = b64
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| Endian::Be.u64(c))
+            .collect();
+        assert_eq!(decoded64, u64_vals);
+
+        // Full Big-Endian ("MM") Deflate + Predictor 3 Float32 GeoTIFF
+        let dir = tmp_dir("be_pred3");
+        let tif = dir.join("be_pred3_f32.tif");
+        let (w, h) = (16usize, 16usize);
+        let mut pred_bytes = Vec::with_capacity(w * h * 4);
+        for r in 0..h {
+            let row_vals: Vec<f32> = (0..w).map(|c| (r * 5 + c) as f32 * 0.5 - 20.0).collect();
+            let mut planar = vec![0u8; w * 4];
+            for (s, &v) in row_vals.iter().enumerate() {
+                let be = v.to_be_bytes();
+                for b in 0..4 {
+                    planar[b * w + s] = be[b];
+                }
+            }
+            for i in (1..planar.len()).rev() {
+                planar[i] = planar[i].wrapping_sub(planar[i - 1]);
+            }
+            pred_bytes.extend_from_slice(&planar);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&pred_bytes).expect("deflate");
+        let deflated = enc.finish().expect("finish");
+
+        write_custom_geotiff(&tif, true, w, h, 32, 3, 1, 1, 8, 3, None, &[Some(deflated)]);
+        let p98 = estimate_geotiff_p98_abs(&tif)
+            .expect("be pred3 p98 ok")
+            .expect("some p98");
+        assert!((p98 - 23.0).abs() < 2.0, "unexpected BE pred3 P98: {p98}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_truncated_block_tables_and_planar_config_2_multiband() {
+        let dir = tmp_dir("bad_tables");
+        let trunc_tif = dir.join("truncated_tiles.tif");
+        // 32x32 with 16x16 tiles expects 4 tiles, but only 2 are provided.
+        let tile = vec![0u8; 16 * 16 * 4];
+        write_custom_geotiff(
+            &trunc_tif,
+            false,
+            32,
+            32,
+            32,
+            3,
+            1,
+            1,
+            1,
+            1,
+            Some((16, 16)),
+            &[Some(tile.clone()), Some(tile)],
+        );
+        assert!(ParsedGeoTiff::open(&trunc_tif).is_err());
+
+        // Multi-sample TIFF with PlanarConfiguration = 2 (band-separate) must fail closed.
+        let planar2_tif = dir.join("planar2_spp2.tif");
+        let strip = vec![0u8; 8 * 8 * 2 * 4];
+        write_custom_geotiff(
+            &planar2_tif,
+            false,
+            8,
+            8,
+            32,
+            3,
+            2,
+            2,
+            1,
+            1,
+            None,
+            &[Some(strip)],
+        );
+        assert!(ParsedGeoTiff::open(&planar2_tif).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
