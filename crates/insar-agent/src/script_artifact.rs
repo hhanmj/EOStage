@@ -33,7 +33,7 @@ pub enum GeeScriptLanguage {
     Javascript,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptComputeTarget {
     LocalPythonGeoCompute {
@@ -58,6 +58,87 @@ pub enum ScriptComputeTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collection_id: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for ScriptComputeTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct LocalPythonGeoComputeHelper {
+            #[serde(default)]
+            env_name: String,
+            #[serde(default)]
+            network_policy: NetworkPolicy,
+        }
+
+        #[derive(Deserialize)]
+        struct CloudGeeHelper {
+            #[serde(default)]
+            language: GeeScriptLanguage,
+            #[serde(default)]
+            project_id: Option<String>,
+            #[serde(default)]
+            bbox: [f64; 4],
+            #[serde(default)]
+            scale_m: Option<f64>,
+        }
+
+        #[derive(Deserialize)]
+        struct CloudOpeneoHelper {
+            #[serde(default)]
+            backend_url: String,
+            #[serde(default)]
+            collection_id: Option<String>,
+        }
+
+        const VARIANTS: &[&str] = &["local_python_geo_compute", "cloud_gee", "cloud_openeo"];
+
+        let value = Value::deserialize(deserializer)?;
+        let Some(obj) = value.as_object() else {
+            return Err(serde::de::Error::custom(
+                "expected map for ScriptComputeTarget",
+            ));
+        };
+        let Some(kind_val) = obj.get("kind") else {
+            return Err(serde::de::Error::missing_field("kind"));
+        };
+        let Some(kind) = kind_val.as_str() else {
+            return Err(serde::de::Error::custom(
+                "invalid type for ScriptComputeTarget.kind, expected string",
+            ));
+        };
+        match kind {
+            "local_python_geo_compute" => {
+                let h: LocalPythonGeoComputeHelper =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::LocalPythonGeoCompute {
+                    env_name: h.env_name,
+                    network_policy: h.network_policy,
+                })
+            }
+            "cloud_gee" => {
+                let h: CloudGeeHelper =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::CloudGee {
+                    language: h.language,
+                    project_id: h.project_id,
+                    bbox: h.bbox,
+                    scale_m: h.scale_m,
+                })
+            }
+            "cloud_openeo" => {
+                let h: CloudOpeneoHelper =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::CloudOpeneo {
+                    backend_url: h.backend_url,
+                    collection_id: h.collection_id,
+                })
+            }
+            other => Err(serde::de::Error::unknown_variant(other, VARIANTS)),
+        }
+    }
 }
 
 impl Default for ScriptComputeTarget {
@@ -1026,5 +1107,32 @@ DATES = [\"2024-01-01\", \"2024-12-31\"]  # @param DATES
         let d = compute_line_diff("a\nb\nc\n", "a\nb2\nc\nd\n");
         assert!(!d.truncated && d.added_lines == 2 && d.removed_lines == 1 && d.hunks.len() == 1);
         assert!(compute_line_diff(&"x\n".repeat(MAX_DIFF_LINES_PER_SIDE + 5), "y\n").truncated);
+    }
+
+    #[test]
+    fn round_trips_all_script_compute_target_variants_under_arbitrary_precision() {
+        let variants = [
+            ScriptComputeTarget::LocalPythonGeoCompute {
+                env_name: "geopy".into(),
+                network_policy: NetworkPolicy::Deny,
+            },
+            ScriptComputeTarget::CloudGee {
+                language: GeeScriptLanguage::Python,
+                project_id: Some("demo-project".into()),
+                bbox: [116.25, 39.75, 116.75, 40.25],
+                scale_m: Some(30.0),
+            },
+            ScriptComputeTarget::CloudOpeneo {
+                backend_url: "https://openeo.example.org".into(),
+                collection_id: Some("SENTINEL2_L2A".into()),
+            },
+        ];
+        for target in variants {
+            let encoded = serde_json::to_string(&target).unwrap();
+            let decoded: ScriptComputeTarget = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, target);
+        }
+        assert!(serde_json::from_str::<ScriptComputeTarget>("{}").is_err());
+        assert!(serde_json::from_str::<ScriptComputeTarget>(r#"{"kind":"unknown"}"#).is_err());
     }
 }
