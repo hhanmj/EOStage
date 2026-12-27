@@ -1152,6 +1152,26 @@ export type SaveLocalFileAsResult =
       bytes_written: number;
     }
   | ApiError;
+export type SpatialVectorExportFormat = "geojson" | "kml" | "kmz" | "shp";
+export type ExportWorkbenchVectorRequest = {
+  filename: string;
+  format: SpatialVectorExportFormat;
+  features?: unknown;
+  output_dir?: string;
+  use_working_aoi?: boolean;
+};
+export type ExportWorkbenchVectorResult =
+  | {
+      ok: true;
+      path: string;
+      filename: string;
+      format: SpatialVectorExportFormat;
+      feature_count: number;
+      size_bytes: number;
+      renamed_from_existing: boolean;
+      companion_files: string[];
+    }
+  | ApiError;
 export type CopyLocalFilesResult =
   | { ok: true; count: number; paths: string[] }
   | ApiError;
@@ -4389,6 +4409,31 @@ export async function saveLocalFileAs(path: string): Promise<SaveLocalFileAsResu
     return applicationError(result);
   }
   return { ok: false, error: "仅桌面端支持另存为本机文件", code: "GUI003" };
+}
+
+/** Export an AOI or local vector overlay into GeoJSON / KML / KMZ / Shapefile. */
+export async function exportWorkbenchVector(
+  request: ExportWorkbenchVectorRequest,
+): Promise<ExportWorkbenchVectorResult> {
+  const filename = request.filename.trim();
+  if (!filename) return { ok: false, error: "导出文件名不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.exportWorkbenchVector;
+    if (!route) return demProtocolError("export_workbench_vector");
+    const result = await route({
+      filename,
+      format: request.format,
+      ...(request.features !== undefined ? { features: request.features } : {}),
+      ...(request.output_dir ? { output_dir: request.output_dir } : {}),
+      ...(request.use_working_aoi ? { use_working_aoi: true } : {}),
+    });
+    const record = recordValue(result);
+    if (record?.ok === true && typeof record.path === "string" && record.path.length > 0) {
+      return record as ExportWorkbenchVectorResult;
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持导出矢量文件到本地目录", code: "GUI003" };
 }
 
 /** Copy the canonical OS path of a verified local file to the clipboard. */

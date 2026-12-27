@@ -313,6 +313,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_preview_file_artifact",
         "application_open_local_file_with",
         "application_save_local_file_as",
+        "application_export_workbench_vector",
         "application_copy_local_file_path",
         "application_copy_local_files_to_clipboard",
         "application_open_local_dir_in_terminal",

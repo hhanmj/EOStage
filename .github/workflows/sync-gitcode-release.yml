@@ -143,7 +143,7 @@ jobs:
           # A manual dispatch must not expose an unpublished tag.
           gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" |
             jq -e --arg tag "${RELEASE_TAG}" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null' >/dev/null
-          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          git fetch --force --no-tags origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           ASKPASS_SCRIPT="$(mktemp)"
           trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
           cat <<'EOF' > "${ASKPASS_SCRIPT}"

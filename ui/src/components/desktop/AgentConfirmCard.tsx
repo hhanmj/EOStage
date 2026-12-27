@@ -443,10 +443,15 @@ export function AgentConfirmCard({
   const hasReasons = approvalProj.kind === "reasons";
   const suppressedTaskIdSet = useMemo(() => {
     if (!suppressedTaskIds) return null;
-    return suppressedTaskIds instanceof Set ? suppressedTaskIds : new Set(suppressedTaskIds);
+    const normalized = new Set<string>();
+    for (const id of suppressedTaskIds) {
+      const trimmed = typeof id === "string" ? id.trim() : "";
+      if (trimmed) normalized.add(trimmed);
+    }
+    return normalized;
   }, [suppressedTaskIds]);
   const ownedTaskIds = suppressedTaskIdSet
-    ? effectiveCreatedTaskIds.filter((id) => !suppressedTaskIdSet.has(id))
+    ? effectiveCreatedTaskIds.filter((id) => !suppressedTaskIdSet.has(id.trim()))
     : effectiveCreatedTaskIds;
   const approvedTaskModels =
     proj.state === "approved"

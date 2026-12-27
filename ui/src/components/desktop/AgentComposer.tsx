@@ -74,12 +74,9 @@ import {
   readSessionModelSelection,
   SESSION_MODEL_SELECTIONS_STORAGE_KEY,
 } from "@/shell/api/agentModelSelectionMemory";
-import {
-  getPerformanceAndUsagePrefs,
-  subscribePerformanceAndUsagePrefs,
-  type ContextHudMode,
-  type ContextTelemetryEventLike,
-  type ContextTelemetryRunSummary,
+import type {
+  ContextTelemetryEventLike,
+  ContextTelemetryRunSummary,
 } from "@/lib/performanceAndUsagePrefs";
 import {
   popoverPlacement,
@@ -279,9 +276,6 @@ export function AgentComposer({
   const [localAttachmentError, setLocalAttachmentError] = useState<string | null>(null);
   const effectiveAttachments = controlledAttachments ?? localAttachments;
   const effectiveAttachmentError = controlledAttachmentError ?? localAttachmentError;
-  const [hudMode, setHudMode] = useState<ContextHudMode>(
-    () => getPerformanceAndUsagePrefs().hudMode
-  );
   const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
     try {
       return typeof window !== "undefined"
@@ -335,12 +329,6 @@ export function AgentComposer({
       setTriedSubmitWithoutModel(false);
     }
   }, [channelReadiness.ready]);
-
-  useEffect(() => {
-    return subscribePerformanceAndUsagePrefs((prefs) => {
-      setHudMode(prefs.hudMode);
-    });
-  }, []);
 
   const [skillHydrationVersion, setSkillHydrationVersion] = useState(0);
   useEffect(
@@ -1324,10 +1312,10 @@ export function AgentComposer({
             </div>
           )}
 
-          {/* Bottom `ComposerToolbar` — 单行不换行 */}
+          {/* Bottom `ComposerToolbar` — 窄栏下允许优雅折行，避免挤扁模型选择器 */}
           <div
             data-testid="agent-composer-toolbar"
-            className="flex flex-nowrap items-center justify-between gap-2 pt-1 min-w-0"
+            className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-1 min-w-0"
           >
             {/* Left: `+` Attach, `[/]` Slash Skills, `SlidersHorizontal + Agent` Permission */}
             <div className="flex items-center gap-0.5 shrink-0">
@@ -1624,8 +1612,11 @@ export function AgentComposer({
               )}
             </div>
 
-            {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
-            <div className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 flex-1">
+            {/* Right: Minimal Context Ring HUD + Model Picker + Single Circular Send Button */}
+            <div
+              data-testid="agent-composer-right-cluster"
+              className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 max-w-full"
+            >
               <AgentContextHud
                 sessionId={sessionId}
                 runs={contextRuns}
@@ -1641,7 +1632,7 @@ export function AgentComposer({
                 channels={channels}
                 sessionId={sessionId}
                 ready={channelReadiness.ready}
-                compact={compact || hudMode === "pro"}
+                compact={compact}
                 closeNonce={pickerCloseNonce}
                 onGoSettings={onChannelGoSettings}
                 onChange={(sel) => {

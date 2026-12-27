@@ -761,3 +761,70 @@ test("R1 P1-3: moveLayerByDelta and reorderLayer keep cloud.layers synced with o
     ["cloud-a", "cloud-b"],
   );
 });
+
+test("syncDerivedMapLayers updates AOI source.geojson even when name, kind, and bbox are unchanged", () => {
+  const sharedBbox = { west: 102.0, south: 22.0, east: 104.0, north: 24.0 };
+  const polygonA = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [102.0, 22.0],
+        [104.0, 22.0],
+        [104.0, 24.0],
+        [102.0, 22.0],
+      ],
+    ],
+  };
+  const polygonB = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [102.0, 22.0],
+        [104.0, 24.0],
+        [102.0, 24.0],
+        [102.0, 22.0],
+      ],
+    ],
+  };
+
+  const makeAoiLayer = (geojson: unknown): DerivedMapLayerInput => ({
+    id: "aoi:active",
+    kind: "aoi",
+    group: "vector",
+    origin: "aoi",
+    title: "Study Area",
+    subtitle: "Polygon",
+    persistence: "system",
+    visible: true,
+    opacity: 1,
+    pinned: true,
+    removable: false,
+    reorderable: true,
+    swipeEligible: false,
+    status: "ready",
+    capabilities: { flat: true, globe: true },
+    legend: { items: [{ label: "AOI", color: "#facc15" }] },
+    source: { bbox: sharedBbox, geojson },
+  });
+
+  syncDerivedMapLayers("manual", [makeAoiLayer(polygonA)]);
+  const firstSnapshot = getMapLayerStoreSnapshot();
+  assert.deepEqual(
+    selectWorkspaceState(firstSnapshot, "manual").layersById["aoi:active"]?.source.geojson,
+    polygonA,
+  );
+
+  // Syncing a structurally identical copy must avoid unnecessary state churn
+  const polygonAClone = JSON.parse(JSON.stringify(polygonA));
+  syncDerivedMapLayers("manual", [makeAoiLayer(polygonAClone)]);
+  assert.equal(getMapLayerStoreSnapshot(), firstSnapshot);
+
+  // Syncing a different polygon with identical title, kind, and bbox MUST update source.geojson
+  syncDerivedMapLayers("manual", [makeAoiLayer(polygonB)]);
+  const updatedSnapshot = getMapLayerStoreSnapshot();
+  assert.notEqual(updatedSnapshot, firstSnapshot);
+  assert.deepEqual(
+    selectWorkspaceState(updatedSnapshot, "manual").layersById["aoi:active"]?.source.geojson,
+    polygonB,
+  );
+});

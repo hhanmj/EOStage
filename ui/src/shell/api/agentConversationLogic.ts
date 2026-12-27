@@ -665,13 +665,18 @@ export function buildTaskCardModels(
   const seenTaskIds = new Set<string>();
 
   for (const ref of refs) {
+    const refId = typeof ref.id === "string" ? ref.id.trim() : "";
+    if (!refId) continue;
     const matchedTask = tasks.find(
-      (t) => t.task_id === ref.id || (t as any).id === ref.id
+      (t) =>
+        (typeof t.task_id === "string" && t.task_id.trim() === refId) ||
+        (typeof (t as any).id === "string" && (t as any).id.trim() === refId)
     );
     if (!matchedTask) continue;
 
-    const taskId = matchedTask.task_id || (matchedTask as any).id;
-    if (seenTaskIds.has(taskId)) continue;
+    const rawTaskId = matchedTask.task_id || (matchedTask as any).id;
+    const taskId = typeof rawTaskId === "string" ? rawTaskId.trim() : "";
+    if (!taskId || seenTaskIds.has(taskId)) continue;
     seenTaskIds.add(taskId);
 
     const hasTotal =

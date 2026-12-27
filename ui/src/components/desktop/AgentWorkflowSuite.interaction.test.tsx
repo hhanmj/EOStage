@@ -13,7 +13,6 @@ import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
 import { AgentContextHud } from "./AgentContextHud";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { SettingsModal } from "../SettingsModal";
-import { PerformanceUsageSettingsTab } from "@/shell/components/settings/PerformanceUsageSettingsTab";
 import { WorkStepsSettingsTab } from "@/shell/components/settings/WorkStepsSettingsTab";
 import { ModelChannelsSettingsTab } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import { PluginsAndSkillsPage } from "./PluginsAndSkillsPage";
@@ -91,69 +90,43 @@ test("1. SettingsModal 采用三分组导航，并将「性能与用量」与「
   assert.equal(view.queryByRole("button", { name: "性能与用量" }), null);
   assert.equal(view.queryByRole("button", { name: "工作步骤显示" }), null);
 
-  // 2. 当前处于「外观」面板：同时包含工作步骤显示与性能与用量设置项
+  // 2. 当前处于「外观」面板：包含工作步骤显示设置项，且已移除「性能与用量」底栏 HUD 切换区
   assert.ok(view.getByTestId("appearance-merged-settings"));
-  assert.ok(view.getByTestId("performance-usage-settings-tab"));
+  assert.equal(view.queryByTestId("performance-usage-settings-tab"), null);
   assert.ok(view.getByTestId("work-steps-settings-tab"));
 
-  // 切换到详细 HUD 模式 (pro)
-  fireEvent.click(view.getByTestId("perf-hud-mode-pro"));
-  assert.equal(getPerformanceOnlyPrefs().hudMode, "pro");
+  // 验证 AgentContextHud 仅渲染极简圆环（无活动/用量额外胶囊、无模式切换开关）
+  assert.equal(getPerformanceOnlyPrefs().hudMode, "minimal");
   assert.equal(getWorkStepsPrefs().stepDetailMode, "concise");
-
-  // 验证 AgentContextHud 详细模式底栏去重：仅展示核心指标（轮步 / 总用量 / 纯圆环），砍掉重复的 tok/s、平均缓存与圆环旁数字
-  const activityPillText = view.getByTestId("pulse-pill-activity").textContent || "";
-  assert.ok(activityPillText.includes("1轮 1步"));
-  assert.ok(!activityPillText.includes("tok/s"), "详细模式底栏砍掉重复的 token 速率");
-  const usagePillText = view.getByTestId("pulse-pill-usage").textContent || "";
-  assert.ok(usagePillText.includes("8.4k tok"));
-  assert.ok(!usagePillText.includes("平均缓存"), "详细模式底栏砍掉重复的平均缓存");
+  assert.equal(view.queryByTestId("pulse-pill-activity"), null);
+  assert.equal(view.queryByTestId("pulse-pill-usage"), null);
   assert.equal(
     (view.getByTestId("pulse-pill-context").textContent || "").trim(),
     "",
-    "详细模式圆环旁不显示重复数字"
+    "底栏圆环旁不显示多余文字"
   );
+  assert.ok(view.getByTestId("pulse-context-ring-svg"));
 
-  // 点击会话统计胶囊：输出速度 (100 tok/s) 仅在对应浮层中展示
-  fireEvent.click(view.getByTestId("pulse-pill-activity"));
-  assert.ok(view.getByTestId("pulse-panel-activity").textContent?.includes("100 tok/s"));
-
-  // 点击 Token 用量胶囊：详细输入/输出与缓存命中率仅在 Token 用量浮层展示
-  fireEvent.click(view.getByTestId("pulse-pill-usage"));
-  assert.ok(view.getByTestId("pulse-hud-popover"));
-  assert.ok(view.getByTestId("pulse-panel-usage"));
-  assert.ok(view.getByText("8,400"));
-
-  // 点击上下文圆环：详细模式下上下文浮层只展示容量分解与自动压缩水位，不重复平均缓存/tok/s/累计用量
+  // 点击上下文圆环：展示完整上下文容量分解与平均缓存命中率（无模式切换开关）
   fireEvent.click(view.getByTestId("pulse-pill-context"));
-  const proContextPanel = view.getByTestId("pulse-panel-context");
-  assert.ok(proContextPanel);
-  assert.ok(view.getByTestId("pulse-mode-toggle"));
+  const contextPanel = view.getByTestId("pulse-panel-context");
+  assert.ok(contextPanel);
+  assert.equal(view.queryByTestId("pulse-mode-toggle"), null);
   assert.ok(view.getByTestId("pulse-context-segmented-bar"));
   assert.ok(view.getByTestId("pulse-context-legend"));
-  assert.ok(proContextPanel.textContent?.includes("自动压缩水位"));
-  assert.equal(view.queryByTestId("pulse-context-cache-hit-rate"), null);
-  assert.ok(!(proContextPanel.textContent || "").includes("tok/s"));
-  assert.ok(!(proContextPanel.textContent || "").includes("累计"));
-
-  // 右键胶囊切换回极简模式：工具栏仅保留纯圆圈 SVG 进度环，上下文浮层保留平均缓存命中率
-  fireEvent.contextMenu(view.getByTestId("pulse-pill-activity"));
-  assert.equal(getPerformanceOnlyPrefs().hudMode, "minimal");
-  assert.equal(view.queryByTestId("pulse-pill-activity"), null);
-  assert.equal(view.queryByTestId("pulse-pill-usage"), null);
-  assert.equal((view.getByTestId("pulse-pill-context").textContent || "").trim(), "");
-  assert.ok(view.getByTestId("pulse-context-ring-svg"));
-  assert.ok(view.getByTestId("pulse-panel-context").textContent?.includes("已用 0.8%"));
+  assert.ok(contextPanel.textContent?.includes("已用 0.8%"));
   assert.ok(view.getByTestId("pulse-context-cache-hit-rate"));
   assert.equal(
     (view.getByTestId("pulse-context-cache-hit-rate").textContent || "").trim(),
     "未上报",
     "未上报缓存字段的渠道必须诚实显示「未上报」而非 0.0%"
   );
+
+  // 右键上下文圆环不会切换到已移除的详细模式
   fireEvent.contextMenu(view.getByTestId("pulse-pill-context"));
-  assert.equal(getPerformanceOnlyPrefs().hudMode, "pro");
-  assert.ok(view.getByTestId("perf-hud-right-click-hint"));
-  assert.ok(view.getByTestId("pulse-panel-context").textContent?.includes("自动压缩水位"));
+  assert.equal(getPerformanceOnlyPrefs().hudMode, "minimal");
+  assert.equal(view.queryByTestId("pulse-pill-activity"), null);
+  assert.equal(view.queryByTestId("pulse-pill-usage"), null);
 
   // 3. 在同一个「外观」面板内操作工作步骤显示设置项
   fireEvent.click(view.getByTestId("work-step-collapse-next-input"));
@@ -175,18 +148,16 @@ test("1. SettingsModal 采用三分组导航，并将「性能与用量」与「
   assert.ok(view.getByTestId("usage-stats-settings-tab"));
 });
 
-test("2. PerformanceUsageSettingsTab 与 WorkStepsSettingsTab 在英文 (en) 与日文 (ja) 下完整本地化且无残留硬编码中文", () => {
+test("2. WorkStepsSettingsTab 在英文 (en) 与日文 (ja) 下完整本地化且无残留硬编码中文", () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
   const enView = render(
     <I18nProvider>
       <div>
-        <PerformanceUsageSettingsTab />
         <WorkStepsSettingsTab />
       </div>
     </I18nProvider>
   );
 
-  assert.ok(enView.getAllByText("Performance & usage").length >= 1);
   assert.ok(enView.getAllByText("Work details").length >= 1);
   assert.equal(
     /[\u4e00-\u9fff]/.test(enView.container.textContent || ""),
@@ -199,13 +170,11 @@ test("2. PerformanceUsageSettingsTab 与 WorkStepsSettingsTab 在英文 (en) 与
   const jaView = render(
     <I18nProvider>
       <div>
-        <PerformanceUsageSettingsTab />
         <WorkStepsSettingsTab />
       </div>
     </I18nProvider>
   );
 
-  assert.ok(jaView.getAllByText("パフォーマンスと使用状況").length >= 1);
   assert.ok(jaView.getAllByText("作業の詳細").length >= 1);
   assert.equal(
     jaView.container.textContent?.includes("当前为简洁模式"),

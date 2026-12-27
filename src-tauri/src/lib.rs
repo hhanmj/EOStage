@@ -2627,6 +2627,7 @@ fn run_desktop_with_application_service(
             commands::application_preview_file_artifact,
             commands::application_open_local_file_with,
             commands::application_save_local_file_as,
+            commands::application_export_workbench_vector,
             commands::application_copy_local_file_path,
             commands::application_copy_local_files_to_clipboard,
             commands::application_open_local_dir_in_terminal,

@@ -17,7 +17,6 @@ export const SCOPED_FILES = [
   "shell/components/settings/ChannelReasoningNote.tsx",
   "shell/components/settings/NetworkProxySettingsTab.tsx",
   "shell/components/settings/AccountsSettingsTab.tsx",
-  "shell/components/settings/PerformanceUsageSettingsTab.tsx",
   "shell/components/settings/AgentWebSearchSettingsTab.tsx",
   "shell/components/settings/WorkStepsSettingsTab.tsx",
   "shell/components/InplaceLoginCard.tsx",

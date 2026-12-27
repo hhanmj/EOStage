@@ -112,10 +112,10 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
       workStepsNotifyCount += 1;
     });
 
-    // 修改「性能与用量」不应触发「工作步骤显示」监听器
-    setPerformanceOnlyPrefs({ hudMode: "pro" });
+    // Compact-only HUD: legacy "pro" input silently coerces to "minimal" and does not trigger WorkSteps listeners
+    setPerformanceOnlyPrefs({ hudMode: "pro" as any });
     assert.equal(workStepsNotifyCount, 0);
-    assert.deepEqual(getPerformanceOnlyPrefs(), { hudMode: "pro" });
+    assert.deepEqual(getPerformanceOnlyPrefs(), { hudMode: "minimal" });
 
     setWorkStepsPrefs({
       stepDetailMode: "detailed",

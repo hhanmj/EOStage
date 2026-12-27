@@ -682,15 +682,24 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                     crate::local_files::VECTOR_FORMATS.contains(&r.format.as_str()),
                     "format must be geojson, kml, kmz or shp",
                 )?;
+                let has_features = r.features.is_object() || r.features.is_array();
+                let has_batch = r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+                let use_working_aoi = r.use_working_aoi == Some(true);
                 require(
-                    (r.features.is_object() || r.features.is_array())
-                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
-                    "pass features to export hand-built geometries, or batch_id to export a frozen session batch",
+                    !(use_working_aoi && has_batch),
+                    "use_working_aoi and batch_id cannot be given together; use use_working_aoi alone, batch_id alone, or features alone",
                 )?;
                 require(
-                    !(r.features.is_object() || r.features.is_array())
-                        || r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()),
+                    !(use_working_aoi && has_features),
+                    "use_working_aoi and features cannot be given together; use use_working_aoi alone, batch_id alone, or features alone",
+                )?;
+                require(
+                    !(has_batch && has_features),
                     "batch_id and features cannot be given together; use batch_id alone or features alone",
+                )?;
+                require(
+                    use_working_aoi || has_features || has_batch,
+                    "pass use_working_aoi: true to export the bound working AOI, features to export hand-built geometries, or batch_id to export a frozen session batch",
                 )?;
                 Ok(())
             }),
@@ -923,6 +932,7 @@ fn local_file_export<S: UnifiedApplication>(
     tool_id: &str,
     input: &Value,
     batch_items: Option<&[Value]>,
+    working_aoi: Option<&Value>,
 ) -> Result<ToolResult, ErrorClass> {
     let mut input = input.clone();
     if let Some(object) = input.as_object_mut() {
@@ -974,17 +984,30 @@ fn local_file_export<S: UnifiedApplication>(
         _ => {
             let request: crate::local_files::ExportVectorInput =
                 serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
-            let (_path, exported) = match batch_items {
-                Some(items) => crate::local_files::export_spatial_vector_from_batch(
-                    &request.filename,
-                    &request.format,
-                    request.output_dir.as_deref(),
-                    items,
-                    request.selected_only.unwrap_or(false),
+            crate::local_files::validate_vector_export_source_exclusivity(&request)?;
+            let (_path, exported) = if request.use_working_aoi == Some(true) {
+                let Some(aoi) = working_aoi else {
+                    return Err(ErrorClass::InvalidParameters);
+                };
+                crate::local_files::export_spatial_vector_with_working_aoi(
+                    &request,
+                    aoi,
                     default_root.as_deref(),
-                )?,
-                None => {
-                    crate::local_files::export_spatial_vector(&request, default_root.as_deref())?
+                )?
+            } else {
+                match batch_items {
+                    Some(items) => crate::local_files::export_spatial_vector_from_batch(
+                        &request.filename,
+                        &request.format,
+                        request.output_dir.as_deref(),
+                        items,
+                        request.selected_only.unwrap_or(false),
+                        default_root.as_deref(),
+                    )?,
+                    None => crate::local_files::export_spatial_vector(
+                        &request,
+                        default_root.as_deref(),
+                    )?,
                 }
             };
             json!({"ok": true, "export": exported})
@@ -1208,6 +1231,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 &tool.tool_id,
                 &local_export_input,
                 context.batch_items,
+                context.working_aoi,
             );
         }
         if !bounded_input(&tool.tool_id, input) {

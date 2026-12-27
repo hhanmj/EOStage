@@ -4,7 +4,6 @@ export const settings: Messages["settings"] = {
   language: { label: "Language" },
   categories: {
     appearance: "General", auth: "Provider accounts", networkProxy: "Network & proxy", models: "Models",
-    performanceUsage: "Performance & usage",
     workSteps: "Work details",
     storage: "Storage & paths", network: "Transfer & concurrency", components: "Optional components",
     pluginsSkills: "Plugins & skills",
@@ -16,17 +15,6 @@ export const settings: Messages["settings"] = {
     basic: "Basic settings",
     agent: "Agent features",
     data: "Data & statistics",
-  },
-  performance: {
-    title: "Performance & usage",
-    description: "Choose the bottom monitor bar display mode",
-    compact: "Minimal",
-    detailed: "Detailed",
-    compactSummaryTitle: "Minimal mode active: ",
-    compactSummaryBody: "Shows only the context capacity ring; hover for details.",
-    detailedSummaryTitle: "Detailed mode active: ",
-    detailedSummaryBody: "Shows all three monitor pills (session activity & TPS, total tokens, and context capacity ring) in a dedicated strip without crowding composer controls.",
-    rightClickHint: "Tip: right-click any monitor pill at the bottom of the chat box to switch modes.",
   },
   webSearch: {
     title: "Web Search",
@@ -156,7 +144,6 @@ export const settings: Messages["settings"] = {
     contextTitle: "Context watermark",
     contextDesc: "Calculated dynamically per model context window",
     contextBadge: "80% auto-compaction warning",
-    modeHint: "Switch between minimal and detailed display modes under Basic settings → General.",
     otherModels: "Other ({count} models)",
     dailyChartTitle: "30-day usage trend",
     dailyChartAria: "30-day usage bar chart",
