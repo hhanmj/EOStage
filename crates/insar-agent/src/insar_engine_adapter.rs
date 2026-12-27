@@ -127,7 +127,7 @@ pub(crate) fn posix_dirname(path: &str) -> Option<&str> {
     }
 }
 
-fn paths_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     let na = a.trim_end_matches('/');
     let nb = b.trim_end_matches('/');
     if na.is_empty() || nb.is_empty() {
@@ -513,9 +513,9 @@ pub fn verify_engine_plan_digest(s: &Spec, p: &Plan) -> Res<()> {
                 f.remote_abs_path, scripts_prefix
             )));
         };
-        if rel.is_empty() {
+        if rel.is_empty() || rel.contains('/') {
             return Err(AdapterError::SecurityRejected(
-                "upload path must name a file under scripts/".into(),
+                "upload path must name a direct file under scripts/ (no nested subdirs)".into(),
             ));
         }
         if !seen_paths.insert(f.remote_abs_path.as_str()) {
@@ -713,10 +713,64 @@ pub(crate) fn build_safe_path_export(
     Ok(format!("export PATH={}", sq(&dirs.join(":"))))
 }
 
+pub(crate) fn build_isce_stack_env_exports(
+    detected_binaries: &BTreeMap<String, String>,
+    conda_env_dir: Option<&str>,
+) -> Res<String> {
+    let mut isce_stack: Option<String> = None;
+    let mut py_paths: Vec<String> = Vec::new();
+    let mut push_py = |p: String| {
+        if !py_paths.contains(&p) {
+            py_paths.push(p);
+        }
+    };
+    for key in ["stackSentinel.py", "create_cmds.py", "stackStripMap.py"] {
+        if let Some(bin_path) = detected_binaries.get(key) {
+            if bin_path.starts_with('/') && vpath(bin_path, "detected_binary").is_ok() {
+                if let Some(bin_dir) = posix_dirname(bin_path) {
+                    let is_stack_subdir = ["/topsStack", "/alosStack", "/stripmapStack"]
+                        .iter()
+                        .any(|sfx| bin_dir.ends_with(sfx));
+                    if is_stack_subdir {
+                        if let Some(parent) = posix_dirname(bin_dir) {
+                            if isce_stack.is_none() {
+                                isce_stack = Some(parent.to_owned());
+                            }
+                            push_py(parent.to_owned());
+                        }
+                    }
+                    push_py(bin_dir.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(env_dir) = conda_env_dir {
+        vpath(env_dir, "conda_env_dir")
+            .map_err(|e| AdapterError::SecurityRejected(e.to_string()))?;
+        let share_isce2 = format!("{}/share/isce2", env_dir.trim_end_matches('/'));
+        if isce_stack.is_none() {
+            isce_stack = Some(share_isce2.clone());
+        }
+        push_py(share_isce2);
+    }
+    let mut out = String::new();
+    if let Some(stack_root) = isce_stack {
+        out.push_str(&format!("export ISCE_STACK={}\n", sq(&stack_root)));
+    }
+    if !py_paths.is_empty() {
+        out.push_str(&format!(
+            "export PYTHONPATH={}\"${{PYTHONPATH:+:$PYTHONPATH}}\"\n",
+            sq(&py_paths.join(":"))
+        ));
+    }
+    Ok(out)
+}
+
 pub(crate) fn render_sbatch_preamble(
     s: &Spec,
     pre: &Pre,
     conda_env_dir: Option<&str>,
+    extra_env: &str,
     job_name: &str,
     log_prefix: &str,
 ) -> Res<String> {
@@ -751,7 +805,7 @@ pub(crate) fn render_sbatch_preamble(
          #SBATCH --cpus-per-task={c}\n#SBATCH --mem={m}G\n{gpu}#SBATCH --time={w:02}:00:00\n\
          #SBATCH --export=NONE\n#SBATCH --output={zw}/logs/{log_prefix}_%j.out\n\
          #SBATCH --error={zw}/logs/{log_prefix}_%j.err\n\nset -euo pipefail\n\
-         {path_export}\n\
+         {path_export}\n{extra_env}\
          export PROJ_NETWORK=OFF\nexport NO_PROXY='*'\nexport CPL_VSIL_CURL_ALLOWED_EXTENSIONS=NONE\n\
          EOSTAGE_RUN_ID={run_q}\nEOSTAGE_LOGS_DIR={logs_q}\n\
          eostage_write_exit_sentinel() {{\n  local rc=$?; local jid=\"${{SLURM_JOB_ID:-unknown}}\"\n\
@@ -770,7 +824,7 @@ pub(crate) fn render_post_qc_script(
     s: &Spec,
     engine_tag: &str,
     work_dir: &str,
-    export_dolphin_hyp3: bool,
+    dolphin_pol: Option<&str>,
     mintpy_dir: Option<&str>,
 ) -> String {
     let run_id_json = serde_json::to_string(&s.run_id).unwrap_or_else(|_| "\"\"".into());
@@ -778,18 +832,25 @@ pub(crate) fn render_post_qc_script(
     let sensor_json = serde_json::to_string(&s.sensor).unwrap_or_else(|_| "\"\"".into());
     let zw_json = serde_json::to_string(&s.zone_w_run_dir).unwrap_or_else(|_| "\"\"".into());
     let work_json = serde_json::to_string(work_dir).unwrap_or_else(|_| "\"\"".into());
+    let dem_json = serde_json::to_string(&s.zone_r_dem_path).unwrap_or_else(|_| "\"\"".into());
     let mintpy_json = match mintpy_dir {
         Some(d) => serde_json::to_string(d).unwrap_or_else(|_| "None".into()),
         None => "None".into(),
     };
-    let export_flag = if export_dolphin_hyp3 { "True" } else { "False" };
+    let pol_json = match dolphin_pol {
+        Some(pol) => serde_json::to_string(pol).unwrap_or_else(|_| "\"HH\"".into()),
+        None => "None".into(),
+    };
     format!(
         r#"#!/usr/bin/env python3
 """EOStage deterministic post-run QC packager."""
 import hashlib
 import json
 import os
+import re
 import shutil
+import struct
+import subprocess
 from pathlib import Path
 
 RUN_ID = {run_id_json}
@@ -797,11 +858,24 @@ ENGINE = {engine_json}
 SENSOR = {sensor_json}
 ZONE_W = Path({zw_json})
 WORK_DIR = Path({work_json})
+ZONE_R_DEM = Path({dem_json})
 QC_DIR = ZONE_W / "qc"
 MINTPY_DIR = Path({mintpy_json}) if {mintpy_json} is not None else None
-EXPORT_DOLPHIN_HYP3 = {export_flag}
+DOLPHIN_POL = {pol_json}
 MAX_PULLBACK_BYTES = {max_bytes}
-ALLOWED_EXTS = {{".json", ".txt", ".csv", ".log", ".png"}}
+MIN_PNG_BYTES = 45
+MAX_QUICKLOOK_PNG_BYTES = 512 * 1024
+MAX_QUICKLOOK_PNG_DIM = 2048
+MAX_DERIVED_H5_BYTES = 128 * 1024 * 1024
+ALLOWED_EXTS = {{".json", ".txt", ".cfg", ".yaml", ".yml", ".png", ".tif", ".tiff", ".vrt", ".csv", ".log"}}
+DENYLIST_EXTS = {{"slc", "rslc", "cslc", "zip", "safe", "tar", "gz", "tgz", "bz2", "xz", "nc", "raw", "bin", "img"}}
+DERIVED_H5_ALLOWLIST = {{"velocity.h5", "temporalcoherence.h5"}}
+WINDOWS_RESERVED_STEMS = {{
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+}}
+VALID_REL_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 def sha256_file(path: Path) -> str:
@@ -812,41 +886,206 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def export_dolphin_pairs() -> int:
+def is_valid_pullback_rel_path(rel: str) -> bool:
+    if not rel or rel.startswith("/") or rel.endswith("/") or not VALID_REL_RE.fullmatch(rel):
+        return False
+    segs = rel.split("/")
+    for seg in segs:
+        if not seg or seg in (".", "..") or seg.startswith("-") or seg.endswith("."):
+            return False
+        stem = seg.split(".", 1)[0].lower()
+        if stem in WINDOWS_RESERVED_STEMS:
+            return False
+    tokens = segs[-1].split(".")
+    if len(tokens) < 2:
+        return False
+    for tok in tokens[1:]:
+        if tok.lower() in DENYLIST_EXTS:
+            return False
+    for tok in tokens[1:-1]:
+        if tok.lower() in ("h5", "he5", "hdf5"):
+            return False
+    return True
+
+
+def is_valid_quicklook_png(path: Path, size: int) -> bool:
+    if size < MIN_PNG_BYTES or size > MAX_QUICKLOOK_PNG_BYTES:
+        return False
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) != size or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    if data[8:12] != b"\x00\x00\x00\x0d" or data[12:16] != b"IHDR":
+        return False
+    w, h = struct.unpack(">II", data[16:24])
+    if not (1 <= w <= MAX_QUICKLOOK_PNG_DIM and 1 <= h <= MAX_QUICKLOOK_PNG_DIM):
+        return False
+    if data[-12:-8] != b"\x00\x00\x00\x00" or data[-8:-4] != b"IEND":
+        return False
+    return True
+
+
+def write_zero_placeholder_tif(dst: Path, ref_unw: Path) -> None:
+    try:
+        import numpy as np
+        import rasterio
+        with rasterio.open(ref_unw) as src:
+            prof = src.profile.copy()
+            prof.update(dtype="float32", count=1, driver="GTiff")
+            with rasterio.open(dst, "w", **prof) as out:
+                out.write(np.zeros((1, src.height, src.width), dtype=np.float32))
+            return
+    except Exception:
+        pass
+    # Minimal valid 1x1 Float32 uncompressed TIFF fallback when GDAL/rasterio is absent.
+    ifd_offset = 8
+    num_entries = 10
+    data_offset = ifd_offset + 2 + num_entries * 12 + 4
+    entries = [
+        (256, 4, 1, 1),          # ImageWidth
+        (257, 4, 1, 1),          # ImageLength
+        (258, 3, 1, 32),         # BitsPerSample
+        (259, 3, 1, 1),          # Compression = None
+        (262, 3, 1, 1),          # PhotometricInterpretation = MinIsBlack
+        (273, 4, 1, data_offset),# StripOffsets
+        (277, 3, 1, 1),          # SamplesPerPixel
+        (278, 4, 1, 1),          # RowsPerStrip
+        (279, 4, 1, 4),          # StripByteCounts
+        (339, 3, 1, 3),          # SampleFormat = IEEEFloat
+    ]
+    buf = bytearray(struct.pack("<2sHI", b"II", 42, ifd_offset))
+    buf.extend(struct.pack("<H", num_entries))
+    for tag, typ, cnt, val in entries:
+        buf.extend(struct.pack("<HHII", tag, typ, cnt, val))
+    buf.extend(struct.pack("<I", 0))
+    buf.extend(struct.pack("<f", 0.0))
+    dst.write_bytes(bytes(buf))
+
+
+def build_utm_dem_for_hyp3(first_unw: Path, dst_dem: Path) -> str:
+    if shutil.which("gdalwarp") and shutil.which("gdalinfo") and ZONE_R_DEM.is_file():
+        info = subprocess.run(
+            ["gdalinfo", "-json", str(first_unw)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if info.returncode == 0:
+            try:
+                meta = json.loads(info.stdout)
+                w, h = meta["size"]
+                ul = meta["cornerCoordinates"]["upperLeft"]
+                lr = meta["cornerCoordinates"]["lowerRight"]
+                wkt = meta.get("coordinateSystem", {{}}).get("wkt", "")
+                if wkt and w > 0 and h > 0:
+                    warp = subprocess.run(
+                        [
+                            "gdalwarp", "-overwrite", "-r", "bilinear",
+                            "-t_srs", wkt,
+                            "-te", str(ul[0]), str(lr[1]), str(lr[0]), str(ul[1]),
+                            "-ts", str(w), str(h),
+                            "-of", "GTiff", str(ZONE_R_DEM), str(dst_dem),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if warp.returncode == 0 and dst_dem.is_file():
+                        return "gdalwarp_resampled"
+            except Exception:
+                pass
+    write_zero_placeholder_tif(dst_dem, first_unw)
+    return "zero_elevation_placeholder_no_gdalwarp"
+
+
+def replace_symlink(src: Path, dst: Path) -> None:
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    os.symlink(src, dst)
+
+
+def export_dolphin_pairs() -> tuple[int, str, list[str]]:
     export_dir = WORK_DIR / "mintpy_export"
     export_dir.mkdir(parents=True, exist_ok=True)
     unw_files = sorted(WORK_DIR.glob("unwrapped/*.unw.tif"))
     cor_candidates = sorted(WORK_DIR.glob("interferograms/**/*.cor.tif"))
-    cor_by_stem = {{p.name.replace(".cor.tif", ""): p for p in cor_candidates}}
+    cor_by_stem = {{re.sub(r"(?:\.int)?\.cor\.tif$", "", p.name): p for p in cor_candidates}}
+    similarity_files = [
+        p.relative_to(WORK_DIR).as_posix()
+        for p in sorted(WORK_DIR.glob("interferograms/**/similarity_*.tif"))
+    ]
+    pol = DOLPHIN_POL or "HH"
+    is_nisar = SENSOR.upper().startswith("NISAR")
+    prefix = "NISAR" if is_nisar else (re.sub(r"[^A-Za-z0-9]", "", SENSOR.upper()) or "SAR")
+    band = "L" if is_nisar else "C"
+    wavelength = 0.24000000 if is_nisar else 0.05546576
+    sat_height = 747000.000 if is_nisar else 693000.000
     paired = 0
-    for unw in unw_files:
-        stem = unw.name.replace(".unw.tif", "")
-        dst_unw = export_dir / unw.name
-        if not dst_unw.exists():
-            os.symlink(unw, dst_unw)
+    dem_mode = "not_applicable"
+    first_dem_path = None
+    for idx, unw in enumerate(unw_files, start=1):
+        stem = re.sub(r"\.unw\.tif$", "", unw.name)
+        m = re.match(r"^(\d{{8}})_(\d{{8}})$", stem)
+        d1, d2 = (m.group(1), m.group(2)) if m else ("19700101", "19700102")
+        job_id = f"{{prefix}}_{{d1}}T000000_{{d2}}T000000_{{band}}_INT20_{{pol}}_{{idx:04d}}"
+        replace_symlink(unw, export_dir / f"{{job_id}}_unw_phase.tif")
         cor_src = cor_by_stem.get(stem)
         if cor_src is not None:
-            dst_cor = export_dir / f"{{stem}}.cor.tif"
-            if not dst_cor.exists():
-                os.symlink(cor_src, dst_cor)
+            replace_symlink(cor_src, export_dir / f"{{job_id}}_corr.tif")
             paired += 1
-    return paired
+        dem_dst = export_dir / f"{{job_id}}_dem.tif"
+        if first_dem_path is None:
+            dem_mode = build_utm_dem_for_hyp3(unw, dem_dst)
+            first_dem_path = dem_dst
+        else:
+            replace_symlink(first_dem_path, dem_dst)
+        sidecar = (
+            f"Reference Granule: {{prefix}}_{{d1}}T000000_{{pol}}\n"
+            f"Secondary Granule: {{prefix}}_{{d2}}T000000_{{pol}}\n"
+            "Baseline: 0.000\n"
+            "UTC time: 0.000000\n"
+            "Heading: -12.000000\n"
+            f"Spacecraft height: {{sat_height:.3f}}\n"
+            "Earth radius at nadir: 6371000.000\n"
+            "Slant range near: 850000.000\n"
+            f"Radar wavelength: {{wavelength:.8f}}\n"
+        )
+        (export_dir / f"{{job_id}}.txt").write_text(sidecar, encoding="utf-8")
+    return paired, dem_mode, similarity_files
 
 
 def main() -> None:
     QC_DIR.mkdir(parents=True, exist_ok=True)
     unw_count = len(list(WORK_DIR.rglob("*.unw"))) + len(list(WORK_DIR.rglob("*.unw.tif")))
     cor_count = len(list(WORK_DIR.rglob("*.cor"))) + len(list(WORK_DIR.rglob("*.cor.tif")))
-    paired_hyp3 = export_dolphin_pairs() if EXPORT_DOLPHIN_HYP3 else 0
+    if DOLPHIN_POL is not None:
+        paired_hyp3, dem_export_mode, similarity_files = export_dolphin_pairs()
+    else:
+        paired_hyp3, dem_export_mode, similarity_files = 0, "not_applicable", []
     mintpy_velocity = False
     if MINTPY_DIR is not None and MINTPY_DIR.is_dir():
-        for name in ("velocity.h5", "geo/geo_velocity.tif", "velocity.png"):
+        for name in ("velocity.h5", "temporalCoherence.h5", "geo/geo_velocity.tif", "velocity.png"):
             src = MINTPY_DIR / name
-            if src.is_file():
+            if src.is_file() and not src.is_symlink():
+                size = src.stat().st_size
                 if name.endswith(".tif") or name.endswith(".h5"):
                     mintpy_velocity = True
-                if src.suffix.lower() in ALLOWED_EXTS and src.stat().st_size <= MAX_PULLBACK_BYTES:
+                if src.name.lower() in DERIVED_H5_ALLOWLIST:
+                    if size <= min(MAX_DERIVED_H5_BYTES, MAX_PULLBACK_BYTES):
+                        shutil.copy2(src, QC_DIR / src.name)
+                elif src.suffix.lower() in ALLOWED_EXTS and size <= MAX_PULLBACK_BYTES:
                     shutil.copy2(src, QC_DIR / src.name)
+
+    skipped_oversized_pngs = []
+    for path in sorted(QC_DIR.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(QC_DIR).as_posix()
+        if path.suffix.lower() == ".png" and not is_valid_quicklook_png(path, path.stat().st_size):
+            skipped_oversized_pngs.append(rel)
+
     metrics = {{
         "schema_version": 1,
         "run_id": RUN_ID,
@@ -855,7 +1094,11 @@ def main() -> None:
         "unw_count": unw_count,
         "cor_count": cor_count,
         "paired_hyp3_count": paired_hyp3,
+        "dem_export_mode": dem_export_mode,
+        "similarity_count": len(similarity_files),
+        "similarity_files": similarity_files,
         "mintpy_velocity_present": mintpy_velocity,
+        "skipped_oversized_pngs": skipped_oversized_pngs,
         "status": "ok",
     }}
     metrics_path = QC_DIR / "qc_metrics.json"
@@ -867,20 +1110,37 @@ def main() -> None:
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(QC_DIR).as_posix()
-        if rel == "{manifest_name}":
+        if rel in ("{manifest_name}", ".{manifest_name}.tmp"):
             continue
-        if path.suffix.lower() not in ALLOWED_EXTS:
+        if not is_valid_pullback_rel_path(rel):
             continue
         size = path.stat().st_size
-        if total_bytes + size > MAX_PULLBACK_BYTES:
+        lower_name = path.name.lower()
+        ext = path.suffix.lower()
+        if lower_name in DERIVED_H5_ALLOWLIST:
+            if size > MAX_DERIVED_H5_BYTES or total_bytes + size > MAX_PULLBACK_BYTES:
+                continue
+            is_png = False
+            allow_h5 = True
+        elif ext == ".png":
+            if not is_valid_quicklook_png(path, size) or total_bytes + size > MAX_PULLBACK_BYTES:
+                continue
+            is_png = True
+            allow_h5 = False
+        elif ext in ALLOWED_EXTS:
+            if total_bytes + size > MAX_PULLBACK_BYTES:
+                continue
+            is_png = False
+            allow_h5 = False
+        else:
             continue
         total_bytes += size
         entries.append({{
             "rel_path": rel,
             "byte_size": size,
             "sha256": sha256_file(path),
-            "is_quicklook_png": path.suffix.lower() == ".png",
-            "allow_derived_h5": False,
+            "is_quicklook_png": is_png,
+            "allow_derived_h5": allow_h5,
         }})
     manifest = {{"schema_version": 1, "run_id": RUN_ID, "files": entries}}
     tmp = QC_DIR / ".{manifest_name}.tmp"
@@ -1425,5 +1685,138 @@ mod tests {
         ));
         let raw = r#"{"target_profile_id":"p","project_id":"p","run_id":"r","engine":"opera_dolphin","sensor":"NISAR","aoi_bbox_snwe":[0,1,0,1],"zone_r_slc_dir":"/a","zone_r_dem_path":"/b","zone_w_run_dir":"/c","slurm_partition":"cpu","cpus_per_task":4,"mem_gb":16,"walltime_hours":4,"unknown":1}"#;
         assert!(serde_json::from_str::<Spec>(raw).is_err());
+    }
+
+    #[test]
+    fn r2_p2_1_verify_engine_plan_digest_rejects_nested_scripts_subdirectory() {
+        let spec = spec_with(Tops, "S1", "{}");
+        let nested = GeneratedScriptFile::new(
+            "/gpfs/scratch/proj_insar/run_01/scripts/sub/a.sbatch".into(),
+            "#!/usr/bin/env bash\necho hi\n".into(),
+            0o750,
+        );
+        let plan = Plan {
+            engine: Tops,
+            plan_digest_sha256: compute_engine_plan_digest(
+                &spec,
+                &nested.remote_abs_path,
+                std::slice::from_ref(&nested),
+            )
+            .unwrap(),
+            entry_sbatch_path: nested.remote_abs_path.clone(),
+            files_to_upload: vec![nested],
+            slurm_submit_argv: vec![],
+            stage_chain_count: 1,
+            estimated_disk_gb: 1.0,
+            empirical_guardrails_applied: vec![],
+            warnings: vec![],
+        };
+        assert_sec(verify_engine_plan_digest(&spec, &plan));
+    }
+
+    #[test]
+    fn r2_p1_2_post_qc_script_enforces_pullback_validator_contract_parity() {
+        let root = std::env::temp_dir().join(format!("eostage_r2_p1_2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let zw = root.join("run_01");
+        let work = zw.join("work");
+        let mintpy = work.join("mintpy");
+        let qc = zw.join("qc");
+        fs::create_dir_all(mintpy.join("geo")).unwrap();
+        fs::create_dir_all(&qc).unwrap();
+
+        // Build a minimal valid 45-byte 1x1 PNG (sig + IHDR(13) + IEND(0)).
+        let mut valid_png = Vec::new();
+        valid_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        valid_png.extend_from_slice(&13u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IHDR");
+        valid_png.extend_from_slice(&1u32.to_be_bytes());
+        valid_png.extend_from_slice(&1u32.to_be_bytes());
+        valid_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        valid_png.extend_from_slice(&[0, 0, 0, 0]); // IHDR CRC placeholder
+        valid_png.extend_from_slice(&0u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IEND");
+        valid_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        assert_eq!(valid_png.len(), 45);
+        fs::write(mintpy.join("velocity.png"), &valid_png).unwrap();
+        fs::write(mintpy.join("velocity.h5"), b"mock_vel_h5").unwrap();
+        fs::write(mintpy.join("temporalCoherence.h5"), b"mock_tcoh_h5").unwrap();
+        fs::write(mintpy.join("geo/geo_velocity.tif"), b"II*\0mock_tif").unwrap();
+
+        // Plant invalid/oversized PNG + unsafe/denylisted filenames directly in qc/.
+        let mut bad_dim_png = valid_png.clone();
+        bad_dim_png[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        fs::write(qc.join("huge_plot.png"), &bad_dim_png).unwrap();
+        fs::write(qc.join("con.txt"), b"reserved").unwrap();
+        fs::write(qc.join("-dash.log"), b"leading_dash").unwrap();
+        fs::write(qc.join("raw.slc.txt"), b"compound_deny").unwrap();
+        fs::write(qc.join("nested.h5.txt"), b"mid_h5").unwrap();
+        fs::write(qc.join("bad space.txt"), b"space").unwrap();
+
+        let mut spec = spec_with(Tops, "S1", "{}");
+        spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
+        let script_src = render_post_qc_script(
+            &spec,
+            "isce2_tops_stack",
+            &work.to_string_lossy(),
+            None,
+            Some(&mintpy.to_string_lossy()),
+        );
+        let script_path = root.join("eostage_post_qc.py");
+        fs::write(&script_path, &script_src).unwrap();
+
+        let out = std::process::Command::new("python3")
+            .arg(&script_path)
+            .output()
+            .expect("python3 must run eostage_post_qc.py");
+        assert!(
+            out.status.success(),
+            "post_qc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let metrics: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(qc.join("qc_metrics.json")).unwrap()).unwrap();
+        assert_eq!(
+            metrics["skipped_oversized_pngs"],
+            serde_json::json!(["huge_plot.png"])
+        );
+
+        let manifest: PullbackManifest =
+            serde_json::from_str(&fs::read_to_string(qc.join(PULLBACK_MANIFEST_REL_PATH)).unwrap())
+                .unwrap();
+        let validator = PullbackValidator::new(PullbackPolicy::default());
+        validator
+            .validate_manifest(&manifest)
+            .expect("generated manifest must pass PullbackValidator");
+        for entry in &manifest.files {
+            validator
+                .verify_pulled_file_under_root(&qc, entry)
+                .expect("every manifest entry must pass PullbackValidator file verification");
+        }
+        let names: Vec<&str> = manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(names.contains(&"velocity.png"));
+        assert!(names.contains(&"geo_velocity.tif"));
+        assert!(names.contains(&"velocity.h5"));
+        assert!(names.contains(&"temporalCoherence.h5"));
+        assert!(manifest
+            .files
+            .iter()
+            .find(|f| f.rel_path == "velocity.h5")
+            .is_some_and(|f| f.allow_derived_h5));
+        for forbidden in [
+            "huge_plot.png",
+            "con.txt",
+            "-dash.log",
+            "raw.slc.txt",
+            "nested.h5.txt",
+            "bad space.txt",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "forbidden '{forbidden}' leaked into manifest"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

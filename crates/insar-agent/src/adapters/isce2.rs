@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::compute_target::{shell_single_quote as q, validate_abs_posix_path as vpath};
 use crate::insar_engine_adapter::{
-    finalize_mintpy_bridge, finalize_plan, finalize_preflight, parse_params, probe_bins,
-    probe_python_pkg, render_post_qc_script, render_sbatch_preamble, AdapterError as Err,
+    build_isce_stack_env_exports, canonicalize_f64, finalize_mintpy_bridge, finalize_plan,
+    finalize_preflight, parse_params, paths_overlap, probe_bins, probe_python_pkg,
+    render_post_qc_script, render_sbatch_preamble, AdapterError as Err,
     AdapterPreflightReport as Pre, GeneratedEnginePlan as Plan, GeneratedScriptFile,
     InsarEngineAdapter, InsarRemoteEngineKind as Kind, InsarStackJobSpec as Spec,
     MintpyBridgeOutput as Bridge, SubmittedJobHandle as Hdl,
@@ -57,6 +58,7 @@ pub struct Isce2Params {
     pub ion_coherence_threshold: Option<f64>,
     #[serde(default)]
     pub do_rubbersheeting_azimuth: bool,
+    pub wbd_path: Option<String>,
     pub conda_env_dir: Option<String>,
 }
 
@@ -96,6 +98,14 @@ impl Isce2Params {
         }
         if let Some(ion) = p.ion_param_file.as_deref() {
             vpath(ion, "ion_param_file").map_err(|e| Err::SecurityRejected(e.to_string()))?;
+        }
+        if let Some(wbd) = p.wbd_path.as_deref() {
+            vpath(wbd, "wbd_path").map_err(|e| Err::SecurityRejected(e.to_string()))?;
+            if paths_overlap(&s.zone_w_run_dir, wbd) {
+                return Err(Err::SecurityRejected(
+                    "zone_w_run_dir overlaps wbd_path".into(),
+                ));
+            }
         }
         if let Some(env_dir) = p.conda_env_dir.as_deref() {
             vpath(env_dir, "conda_env_dir").map_err(|e| Err::SecurityRejected(e.to_string()))?;
@@ -147,7 +157,7 @@ impl Isce2Adapter {
                 if p.ion_param_file.is_some() {
                     cfg.push_str(&format!(
                         "mintpy.load.ionUnwFile        = {work_dir}/ion/*/ion_cal/filt.ion\n\
-                         mintpy.load.ionCorFile        = {work_dir}/ion/*/ion_cal/filt.ion.cor\n\
+                         mintpy.load.ionCorFile        = {work_dir}/ion/*/ion_cal/raw_no_projection.cor\n\
                          mintpy.ionosphericDelay.method = split_spectrum\n"
                     ));
                 }
@@ -182,13 +192,17 @@ impl Isce2Adapter {
                      mintpy.load.lookupYFile       = {work_dir}/dates_resampled/*/insar/*_{tag}.lat\n\
                      mintpy.load.lookupXFile       = {work_dir}/dates_resampled/*/insar/*_{tag}.lon\n\
                      mintpy.load.incAngleFile      = {work_dir}/dates_resampled/*/insar/*_{tag}.los\n\
-                     mintpy.load.azAngleFile       = {work_dir}/dates_resampled/*/insar/*_{tag}.los\n\
-                     mintpy.load.waterMaskFile     = {work_dir}/dates_resampled/*/insar/*_{tag}.wbd\n"
+                     mintpy.load.azAngleFile       = {work_dir}/dates_resampled/*/insar/*_{tag}.los\n"
                 );
+                if p.wbd_path.is_some() {
+                    cfg.push_str(&format!(
+                        "mintpy.load.waterMaskFile     = {work_dir}/dates_resampled/*/insar/*_{tag}.wbd\n"
+                    ));
+                }
                 if p.enable_ionosphere.unwrap_or(true) {
                     cfg.push_str(&format!(
-                        "mintpy.load.ionUnwFile        = {work_dir}/pairs/*-*/ion/ion_cal/filt_ion_{tag}.ion\n\
-                         mintpy.load.ionCorFile        = {work_dir}/pairs/*-*/ion/ion_cal/filt_ion_{tag}.ion.cor\n\
+                        "mintpy.load.ionUnwFile        = {work_dir}/pairs_ion/*-*/ion/ion_cal/filt_ion_*.ion\n\
+                         mintpy.load.ionCorFile        = {work_dir}/pairs_ion/*-*/ion/ion_cal/diff_*.cor\n\
                          mintpy.ionosphericDelay.method = split_spectrum\n"
                     ));
                 }
@@ -237,6 +251,15 @@ impl InsarEngineAdapter for Isce2Adapter {
         if !det.contains_key(unw) {
             blk.push(format!("unwrapper '{unw}' not found"));
         }
+        if s.run_remote_mintpy {
+            probe_bins(tx, c, &["smallbaselineApp.py"], &mut det)?;
+            if !det.contains_key("smallbaselineApp.py") {
+                blk.push(
+                    "smallbaselineApp.py not found in remote PATH (required when run_remote_mintpy=true)"
+                        .into(),
+                );
+            }
+        }
         let w = vec![
             "Verify Zone-R DEM uses WGS84 ellipsoidal heights (not EGM96/EGM2008 geoid).".into(),
         ];
@@ -279,9 +302,18 @@ impl InsarEngineAdapter for Isce2Adapter {
                 let (rlks, alks) = (p.range_looks.unwrap_or(9), p.azimuth_looks.unwrap_or(3));
                 let esd = q(&format!("{:.2}", p.esd_coherence_threshold.unwrap_or(0.85)));
                 let conn = q(p.num_connections.as_deref().unwrap_or("3"));
-                let (a_q, o_q, cg_q) = (q(aux), q(orb), q(cg));
+                let work_orbits = format!("{work}/orbits");
+                let (a_q, orb_ro_q, orb_rw_q, orb_rw_dir_q, cg_q) = (
+                    q(aux),
+                    q(orb),
+                    q(&work_orbits),
+                    q(&format!("{work_orbits}/")),
+                    q(cg),
+                );
                 let mut cmd = format!(
-                    "stackSentinel.py -s {slc_q} -d {dem_q} -a {a_q} -o {o_q} -w {work_q} \
+                    "mkdir -p -- {orb_rw_q}\n\
+                     find {orb_ro_q} -maxdepth 1 -type f -exec ln -sf -- {{}} {orb_rw_dir_q} \\;\n\
+                     stackSentinel.py -s {slc_q} -d {dem_q} -a {a_q} -o {orb_rw_q} -w {work_q} \
                      -b {bbox_q} -W {wf_q} -C {cg_q} -e {esd} -c {conn} -r '{rlks}' -z '{alks}' \
                      -f {f_q} -u {u_q}"
                 );
@@ -298,7 +330,7 @@ impl InsarEngineAdapter for Isce2Adapter {
                     "mapfile -t stage_files < <(find {work_q}/run_files -maxdepth 1 -type f -name 'run_*' | LC_ALL=C sort -V)\n\
                      if [ \"${{#stage_files[@]}}\" -eq 0 ]; then\n  echo 'No ISCE2 run_files/run_* stage scripts generated' >&2\n  exit 1\nfi\n\
                      for stage_file in \"${{stage_files[@]}}\"; do\n\
-                       grep -v '^[[:space:]]*$' \"$stage_file\" | grep -v '^[[:space:]]*#' | xargs -r -d '\\n' -P \"${{SLURM_CPUS_PER_TASK:-1}}\" -I '{{}}' bash -euo pipefail -c '{{}}'\n\
+                       awk '!/^[[:space:]]*($|#)/' \"$stage_file\" | xargs -r -d '\\n' -P \"${{SLURM_CPUS_PER_TASK:-1}}\" -I '{{}}' bash -c 'set -euo pipefail; eval \"$1\" || exit 255' _ '{{}}'\n\
                      done"
                 );
                 (cmd, run_block, 16u32)
@@ -314,7 +346,7 @@ impl InsarEngineAdapter for Isce2Adapter {
                     "mapfile -t stage_files < <(find {work_q}/run_files -maxdepth 1 -type f -name 'run_*' | LC_ALL=C sort -V)\n\
                      if [ \"${{#stage_files[@]}}\" -eq 0 ]; then\n  echo 'No stripmapStack run_files/run_* stage scripts generated' >&2\n  exit 1\nfi\n\
                      for stage_file in \"${{stage_files[@]}}\"; do\n\
-                       grep -v '^[[:space:]]*$' \"$stage_file\" | grep -v '^[[:space:]]*#' | xargs -r -d '\\n' -P \"${{SLURM_CPUS_PER_TASK:-1}}\" -I '{{}}' bash -euo pipefail -c '{{}}'\n\
+                       awk '!/^[[:space:]]*($|#)/' \"$stage_file\" | xargs -r -d '\\n' -P \"${{SLURM_CPUS_PER_TASK:-1}}\" -I '{{}}' bash -c 'set -euo pipefail; eval \"$1\" || exit 255' _ '{{}}'\n\
                      done"
                 );
                 (cmd, run_block, 12u32)
@@ -329,6 +361,17 @@ impl InsarEngineAdapter for Isce2Adapter {
                 let xml_path = format!("{zw}/scripts/alosStack.xml");
                 let slc_xml = xml_escape(&s.zone_r_slc_dir);
                 let dem_xml = xml_escape(&s.zone_r_dem_path);
+                let [s_lat, n_lat, w_lon, e_lon] = s.aoi_bbox_snwe.map(canonicalize_f64);
+                let wbd_xml_props = match p.wbd_path.as_deref() {
+                    Some(wbd) => {
+                        let wbd_xml = xml_escape(wbd);
+                        format!(
+                            "    <property name=\"wbd for coregistration\">{wbd_xml}</property>\n\
+                             \x20   <property name=\"wbd for geocoding\">{wbd_xml}</property>\n"
+                        )
+                    }
+                    None => String::new(),
+                };
                 let ion_py = if enable_ion { "True" } else { "False" };
                 let rs_py = if p.do_rubbersheeting_azimuth {
                     "True"
@@ -340,6 +383,8 @@ impl InsarEngineAdapter for Isce2Adapter {
                      \x20   <property name=\"data directory\">{slc_xml}</property>\n\
                      \x20   <property name=\"dem for coregistration\">{dem_xml}</property>\n\
                      \x20   <property name=\"dem for geocoding\">{dem_xml}</property>\n\
+                     {wbd_xml_props}\
+                     \x20   <property name=\"area of interest\">{s_lat:.6}, {n_lat:.6}, {w_lon:.6}, {e_lon:.6}</property>\n\
                      \x20   <property name=\"number of range looks1\">{rlks}</property>\n\
                      \x20   <property name=\"number of azimuth looks1\">{alks}</property>\n\
                      \x20   <property name=\"filter strength\">{f_s}</property>\n\
@@ -394,7 +439,7 @@ impl InsarEngineAdapter for Isce2Adapter {
             s,
             &self.engine_id().to_string(),
             &work,
-            false,
+            None,
             mintpy_dir_opt.as_deref(),
         );
         files.push(GeneratedScriptFile::new(
@@ -403,10 +448,13 @@ impl InsarEngineAdapter for Isce2Adapter {
             0o750,
         ));
 
+        let extra_env =
+            build_isce_stack_env_exports(&pre.detected_binaries, p.conda_env_dir.as_deref())?;
         let preamble = render_sbatch_preamble(
             s,
             pre,
             p.conda_env_dir.as_deref(),
+            &extra_env,
             &format!("eo_{}", s.run_id),
             "isce2",
         )?;
@@ -450,8 +498,15 @@ mod tests {
         let pre = preflight_ok(
             Tops,
             &[
-                ("stackSentinel.py", "/opt/isce2/bin/stackSentinel.py"),
+                (
+                    "stackSentinel.py",
+                    "/opt/isce2/contrib/stack/topsStack/stackSentinel.py",
+                ),
                 ("snaphu", "/opt/isce2/bin/snaphu"),
+                (
+                    "smallbaselineApp.py",
+                    "/opt/mamba/envs/mintpy/bin/smallbaselineApp.py",
+                ),
             ],
             true,
         );
@@ -465,17 +520,21 @@ mod tests {
             .iter()
             .find(|f| f.remote_abs_path == p.entry_sbatch_path)
             .unwrap();
-        let exp = "stackSentinel.py -s '/gpfs/sar/slc' -d '/gpfs/dem/cop30_wgs84.dem' -a '/gpfs/aux/cal' -o '/gpfs/aux/poeorb' -w '/gpfs/scratch/proj_insar/run_01/work' -b '36.500000 38.000000 36.000000 38.200000' -W 'interferogram' -C 'NESD' -e '0.40' -c '4' -r '15' -z '5' -f '0.40' -u 'snaphu' --useGPU --param_ion '/gpfs/aux/s1_ion.cfg'";
+        let exp = "stackSentinel.py -s '/gpfs/sar/slc' -d '/gpfs/dem/cop30_wgs84.dem' -a '/gpfs/aux/cal' -o '/gpfs/scratch/proj_insar/run_01/work/orbits' -w '/gpfs/scratch/proj_insar/run_01/work' -b '36.500000 38.000000 36.000000 38.200000' -W 'interferogram' -C 'NESD' -e '0.40' -c '4' -r '15' -z '5' -f '0.40' -u 'snaphu' --useGPU --param_ion '/gpfs/aux/s1_ion.cfg'";
         assert_has(
             &entry.content,
             &[
                 "#SBATCH --export=NONE",
-                "export PATH='/opt/mamba/envs/isce2/bin:/opt/isce2/bin:/usr/local/bin:/usr/bin:/bin'",
+                "export PATH='/opt/mamba/envs/isce2/bin:/opt/mamba/envs/mintpy/bin:/opt/isce2/bin:/opt/isce2/contrib/stack/topsStack:/usr/local/bin:/usr/bin:/bin'",
+                "export ISCE_STACK='/opt/isce2/contrib/stack'",
+                "export PYTHONPATH='/opt/isce2/contrib/stack:/opt/isce2/contrib/stack/topsStack:/opt/mamba/envs/isce2/share/isce2'\"${PYTHONPATH:+:$PYTHONPATH}\"",
                 "test -r '/gpfs/sar/slc'",
                 "test -r '/gpfs/aux/poeorb'",
+                "mkdir -p -- '/gpfs/scratch/proj_insar/run_01/work/orbits'",
+                "find '/gpfs/aux/poeorb' -maxdepth 1 -type f -exec ln -sf -- {} '/gpfs/scratch/proj_insar/run_01/work/orbits/' \\;",
                 exp,
                 "LC_ALL=C sort -V",
-                "xargs -r -d '\\n' -P \"${SLURM_CPUS_PER_TASK:-1}\"",
+                "awk '!/^[[:space:]]*($|#)/' \"$stage_file\" | xargs -r -d '\\n' -P \"${SLURM_CPUS_PER_TASK:-1}\" -I '{}' bash -c 'set -euo pipefail; eval \"$1\" || exit 255' _ '{}'",
                 "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
                 "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
             ],
@@ -499,7 +558,7 @@ mod tests {
             Err(Err::InvalidEngineParams(_))
         ));
 
-        // P0-4: ALOS-2 ScanSAR generates alosStack.xml and invokes create_cmds.py -> cmd_*.sh
+        // P0-4 + R2-P1-1: ALOS-2 ScanSAR generates alosStack.xml with AOI & conditional wbd_path
         let aj = r#"{"alos_mode":"scansar","do_rubbersheeting_azimuth":true}"#;
         let apre = preflight_ok(
             Alos,
@@ -523,6 +582,7 @@ mod tests {
         assert_has(
             &xml.content,
             &[
+                "<property name=\"area of interest\">36.500000, 38.000000, 36.000000, 38.200000</property>",
                 "<property name=\"number of range looks1\">5</property>",
                 "<property name=\"number of azimuth looks1\">28</property>",
                 "<property name=\"do ionospheric phase estimation\">True</property>",
@@ -530,6 +590,7 @@ mod tests {
                 "<property name=\"do rubbersheetingAzimuth\">True</property>",
             ],
         );
+        assert!(!xml.content.contains("wbd for coregistration"));
         let a_entry = ap
             .files_to_upload
             .iter()
@@ -538,17 +599,53 @@ mod tests {
         assert_has(
             &a_entry.content,
             &[
+                "export ISCE_STACK='/opt/isce2/contrib/stack'",
                 "create_cmds.py -stack_par '/gpfs/scratch/proj_insar/run_01/scripts/alosStack.xml'",
                 "cmd_*.sh",
             ],
         );
         assert!(!a_entry.content.contains("alos2App.py"));
 
-        // P0-4: ALOS-2 Stripmap uses --bbox and -a (never -b for bbox, never -z, never --param_ion).
+        // With explicit wbd_path, alosStack.xml emits wbd properties; overlapping zone_w rejected.
+        let ap_wbd = Isce2Adapter::alos_stack()
+            .plan_and_generate_scripts(
+                &spec_with(
+                    Alos,
+                    "ALOS2",
+                    r#"{"alos_mode":"scansar","wbd_path":"/gpfs/dem/swbd.wbd"}"#,
+                ),
+                &apre,
+            )
+            .unwrap();
+        let xml_wbd = ap_wbd
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path.ends_with("/scripts/alosStack.xml"))
+            .unwrap();
+        assert_has(
+            &xml_wbd.content,
+            &[
+                "<property name=\"wbd for coregistration\">/gpfs/dem/swbd.wbd</property>",
+                "<property name=\"wbd for geocoding\">/gpfs/dem/swbd.wbd</property>",
+            ],
+        );
+        assert_sec(Isce2Adapter::alos_stack().plan_and_generate_scripts(
+            &spec_with(
+                Alos,
+                "ALOS2",
+                r#"{"alos_mode":"scansar","wbd_path":"/gpfs/scratch/proj_insar/run_01/swbd.wbd"}"#,
+            ),
+            &apre,
+        ));
+
+        // P0-4: ALOS-2 Stripmap uses --bbox, -a, and awk+xargs fail-fast pipeline.
         let spre = preflight_ok(
             Alos,
             &[
-                ("stackStripMap.py", "/opt/isce2/bin/stackStripMap.py"),
+                (
+                    "stackStripMap.py",
+                    "/opt/isce2/contrib/stack/stripmapStack/stackStripMap.py",
+                ),
                 ("snaphu", "/usr/bin/snaphu"),
             ],
             false,
@@ -570,6 +667,7 @@ mod tests {
                 "stackStripMap.py",
                 "--bbox '36.500000 38.000000 36.000000 38.200000'",
                 "-r '4' -a '8'",
+                "awk '!/^[[:space:]]*($|#)/' \"$stage_file\" | xargs -r -d '\\n' -P \"${SLURM_CPUS_PER_TASK:-1}\" -I '{}' bash -c 'set -euo pipefail; eval \"$1\" || exit 255' _ '{}'",
             ],
         );
         assert!(!s_entry.content.contains(" -b '36.500000"));
@@ -582,17 +680,19 @@ mod tests {
         let (dir, mock, ctrl) = setup_mock_ctrl("isce2_life");
         let c = Arc::new(AtomicBool::new(false));
         let ad = Isce2Adapter::tops_stack();
-        let spec = spec_with(Tops, "S1", r#"{"ion_param_file":"/gpfs/aux/ion.cfg"}"#);
-        // which stackSentinel.py, python3 -c <probe> isce, which snaphu, which icu (fail)
+        let mut spec = spec_with(Tops, "S1", r#"{"ion_param_file":"/gpfs/aux/ion.cfg"}"#);
+        spec.run_remote_mintpy = true;
+        // which stackSentinel.py, python3 -c <probe> isce, which snaphu, which icu (fail), which smallbaselineApp.py
         push_outs(
             &mock,
             &[
-                "/opt/isce2/bin/stackSentinel.py\n",
+                "/opt/isce2/contrib/stack/topsStack/stackSentinel.py\n",
                 "2.6.3\n",
                 "/usr/bin/snaphu\n",
             ],
         );
         push_fail(&mock);
+        push_outs(&mock, &["/opt/mintpy/bin/smallbaselineApp.py\n"]);
         // 4 Zone-R paths (slc, dem, aux, orbit): test -r (0), test -w (1)
         for _ in 0..4 {
             push_outs(&mock, &[""]);
@@ -609,6 +709,7 @@ mod tests {
             pre.passed
                 && pre.zone_r_readonly_verified
                 && pre.gpu_available
+                && pre.detected_binaries.contains_key("smallbaselineApp.py")
                 && pre.warnings.iter().any(|w| w.contains("WGS84 ellipsoidal"))
         );
         let plan = ad.plan_and_generate_scripts(&spec, &pre).unwrap();
@@ -636,12 +737,13 @@ mod tests {
             &br.recommended_mintpy_cfg,
             &[
                 "mintpy.load.processor         = isce",
-                "mintpy.load.ionUnwFile",
+                "mintpy.load.ionUnwFile        = /gpfs/scratch/proj_insar/run_01/work/ion/*/ion_cal/filt.ion",
+                "mintpy.load.ionCorFile        = /gpfs/scratch/proj_insar/run_01/work/ion/*/ion_cal/raw_no_projection.cor",
                 "mintpy.ionosphericDelay.method = split_spectrum",
             ],
         );
 
-        // ALOS-2 ScanSAR MintPy paths align with upstream alosStack dir_structure.
+        // ALOS-2 ScanSAR MintPy paths align with upstream alosStack dir_structure (and omit waterMaskFile without wbd_path).
         let alos_spec = spec_with(Alos, "ALOS2", r#"{"alos_mode":"scansar"}"#);
         let alos_h = Hdl {
             engine: Alos,
@@ -655,9 +757,24 @@ mod tests {
             &[
                 "dates_resampled/*/*.track.xml",
                 "pairs/*-*/insar/filt_*-*_5rlks_28alks.unw",
+                "pairs_ion/*-*/ion/ion_cal/filt_ion_*.ion",
+                "pairs_ion/*-*/ion/ion_cal/diff_*.cor",
                 "mintpy.ionosphericDelay.method = split_spectrum",
             ],
         );
+        assert!(!alos_br.recommended_mintpy_cfg.contains("waterMaskFile"));
+
+        let alos_wbd_spec = spec_with(
+            Alos,
+            "ALOS2",
+            r#"{"alos_mode":"scansar","wbd_path":"/gpfs/dem/swbd.wbd"}"#,
+        );
+        let alos_wbd_br = Isce2Adapter::alos_stack()
+            .collect_mintpy_compatible_outputs(&alos_h, &alos_wbd_spec, mock.as_ref(), &dir, &c)
+            .unwrap();
+        assert!(alos_wbd_br
+            .recommended_mintpy_cfg
+            .contains("mintpy.load.waterMaskFile"));
 
         assert_sec(ad.plan_and_generate_scripts(
             &spec_with(Tops, "S1", r#"{"ion_param_file":"/gpfs/ion.cfg;id"}"#),
@@ -671,5 +788,93 @@ mod tests {
             Err(Err::InvalidEngineParams(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p0_3_isce2_preflight_blocks_when_remote_mintpy_missing() {
+        let (_dir, mock, _ctrl) = setup_mock_ctrl("isce2_nomintpy");
+        let c = Arc::new(AtomicBool::new(false));
+        let ad = Isce2Adapter::tops_stack();
+        let mut spec = spec_with(Tops, "S1", "{}");
+        spec.run_remote_mintpy = true;
+        // stackSentinel.py ok, isce ver ok, snaphu ok, icu fail, smallbaselineApp.py FAIL
+        push_outs(
+            &mock,
+            &[
+                "/opt/isce2/bin/stackSentinel.py\n",
+                "2.6.3\n",
+                "/usr/bin/snaphu\n",
+            ],
+        );
+        push_fail(&mock);
+        push_fail(&mock);
+        for _ in 0..4 {
+            push_outs(&mock, &[""]);
+            push_fail(&mock);
+        }
+        let df = "FS 1024-blocks Used Available Cap Mounted\n/dev/gpfs 1000000000 1000 524288000 1% /gpfs\n";
+        push_outs(&mock, &["", "", df, "NVIDIA A100, 81920 MiB\n"]);
+        let pre = ad.preflight(&spec, mock.as_ref(), &c).unwrap();
+        assert!(!pre.passed);
+        assert!(pre
+            .blockers
+            .iter()
+            .any(|b| b.contains("smallbaselineApp.py")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_p0_2_bash_stage_pipeline_empty_ok_and_fail_fast_aborts_line_two() {
+        let root = std::env::temp_dir().join(format!("eostage_r2_p0_2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let empty_stage = root.join("run_01_empty");
+        std::fs::write(&empty_stage, "\n  # comment only\n   \n").unwrap();
+        let fail_stage = root.join("run_02_fail");
+        let sentinel = root.join("should_never_exist");
+        std::fs::write(
+            &fail_stage,
+            format!("false\ntouch '{}'\n", sentinel.display()),
+        )
+        .unwrap();
+
+        // Use GNU xargs -r -d '\n' when available (Linux HPC/CI), else portable tr/xargs -0 on BSD/macOS.
+        let run_script = r#"set -euo pipefail
+stage_file="$1"
+if xargs --version 2>/dev/null | grep -qi gnu; then
+  awk '!/^[[:space:]]*($|#)/' "$stage_file" | xargs -r -d '\n' -P 1 -I '{}' bash -c 'set -euo pipefail; eval "$1" || exit 255' _ '{}'
+else
+  awk '!/^[[:space:]]*($|#)/' "$stage_file" | tr '\n' '\0' | xargs -0 -P 1 -I '{}' bash -c 'set -euo pipefail; eval "$1" || exit 255' _ '{}'
+fi
+"#;
+        let ok_empty = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(run_script)
+            .arg("_")
+            .arg(&empty_stage)
+            .output()
+            .expect("bash must execute empty stage check");
+        assert!(
+            ok_empty.status.success(),
+            "empty/comment-only stage must exit 0 under pipefail, stderr={}",
+            String::from_utf8_lossy(&ok_empty.stderr)
+        );
+
+        let fail_out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(run_script)
+            .arg("_")
+            .arg(&fail_stage)
+            .output()
+            .expect("bash must execute fail-fast stage check");
+        assert!(
+            !fail_out.status.success(),
+            "failing line 1 must abort stage"
+        );
+        assert!(
+            !sentinel.exists(),
+            "line 2 must NEVER execute after line 1 fails"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
