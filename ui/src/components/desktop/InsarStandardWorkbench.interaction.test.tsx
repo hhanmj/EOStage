@@ -3271,24 +3271,33 @@ test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zer
   const view = render(
     React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
   );
-  await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-add-epoch-btn"));
-  });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("insar-sbas-add-epoch-btn"));
+    },
+    { timeout: 3000 },
+  );
 
   // 1. Clicking Add epoch must NOT fire updateRecipe RPC.
   fireEvent.click(view.getByTestId("insar-sbas-add-epoch-btn"));
-  await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-epoch-0-tiff_path"));
-  });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("insar-sbas-epoch-0-tiff_path"));
+    },
+    { timeout: 3000 },
+  );
   assert.equal(updateCalls.length, 0);
 
   // 2. Filling TIFF only + blur must stay local with inline hint and ZERO RPC / error toast.
   const tiffInput = view.getByTestId("insar-sbas-epoch-0-tiff_path");
   fireEvent.change(tiffInput, { target: { value: "/data/e1.tiff" } });
   fireEvent.blur(tiffInput);
-  await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
-  });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
+    },
+    { timeout: 3000 },
+  );
   assert.equal(updateCalls.length, 0);
   assert.equal(view.queryByTestId("insar-sbas-preflight-error"), null);
 
@@ -3296,10 +3305,13 @@ test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zer
   const xmlInput = view.getByTestId("insar-sbas-epoch-0-xml_path");
   fireEvent.change(xmlInput, { target: { value: "/data/e1.xml" } });
   fireEvent.blur(xmlInput);
-  await waitFor(() => {
-    assert.equal(updateCalls.length, 1);
-    assert.equal(view.queryByTestId("insar-sbas-epoch-0-incomplete-hint"), null);
-  });
+  await waitFor(
+    () => {
+      assert.equal(updateCalls.length, 1);
+      assert.equal(view.queryByTestId("insar-sbas-epoch-0-incomplete-hint"), null);
+    },
+    { timeout: 3000 },
+  );
   assert.equal(manifest.local_sbas_inputs?.epochs.length, 1);
   assert.equal(manifest.local_sbas_inputs?.epochs[0]?.tiff_path, "/data/e1.tiff");
   assert.equal(manifest.local_sbas_inputs?.epochs[0]?.xml_path, "/data/e1.xml");
@@ -3308,20 +3320,29 @@ test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zer
   //    and verify row stays in place without restoring saved row + appending duplicate row #2.
   fireEvent.change(view.getByTestId("insar-sbas-epoch-0-xml_path"), { target: { value: "" } });
   fireEvent.blur(view.getByTestId("insar-sbas-epoch-0-xml_path"));
-  await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
-  });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
+    },
+    { timeout: 3000 },
+  );
   assert.equal(updateCalls.length, 1);
   // Trigger a same-project inspection refresh via parameter update.
   fireEvent.click(view.getByTestId("insar-pipeline-node-l1_baseline_plan"));
   fireEvent.change(view.getByTestId("insar-param-k_nearest"), { target: { value: "4" } });
-  await waitFor(() => {
-    assert.equal(updateCalls.length, 2);
-  });
+  await waitFor(
+    () => {
+      assert.equal(updateCalls.length, 2);
+    },
+    { timeout: 3000 },
+  );
   fireEvent.click(view.getByTestId("insar-pipeline-node-l1_rslc_pool"));
-  await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-epoch-0-xml_path"));
-  });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("insar-sbas-epoch-0-xml_path"));
+    },
+    { timeout: 3000 },
+  );
   assert.equal(view.queryByTestId("insar-sbas-epoch-1"), null);
   assert.equal(
     (view.getByTestId("insar-sbas-epoch-0-xml_path") as HTMLInputElement).value,

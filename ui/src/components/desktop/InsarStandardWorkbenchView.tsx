@@ -1682,6 +1682,7 @@ export function InsarStandardWorkbenchView({
           )}
         >
           <InsarNodeInspector
+            key={activeProjectId ?? "none"}
             projectId={activeProjectId}
             recipe={activeRecipe}
             node={activeNode}
