@@ -6518,6 +6518,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6541,6 +6544,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6564,6 +6570,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6590,6 +6599,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6662,6 +6674,9 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6686,6 +6701,9 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
