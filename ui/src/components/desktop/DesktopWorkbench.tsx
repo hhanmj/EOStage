@@ -5010,8 +5010,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             prev
               ? {
                   ...rebuilt,
+                  id: prev.id,
                   visible: prev.visible,
                   opacity: prev.opacity,
+                  deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                  coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 }
               : null,
           );
@@ -5097,6 +5100,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 id: prev.id,
                 visible: prev.visible,
                 opacity: prev.opacity,
+                deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 provenance: prev.provenance,
               }
             : prev,

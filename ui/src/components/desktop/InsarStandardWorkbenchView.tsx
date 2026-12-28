@@ -1387,6 +1387,17 @@ export function InsarStandardWorkbenchView({
           : layerKind === "coherence"
             ? "Coherence"
             : "LOS (mm)";
+      const pairQcPath =
+        coregQc.evidence_paths.find((p) => /[\\/]burst_ifg_qc\.json$/i.test(p)) ??
+        coregQc.evidence_paths.find((p) => /[\\/]03_Ifg_Stacks[\\/]/i.test(p)) ??
+        null;
+      const pairDir = pairQcPath ? pairQcPath.replace(/[\\/][^\\/]+$/, "") : null;
+      const sep = pairDir && pairDir.includes("\\") && !pairDir.includes("/") ? "\\" : "/";
+      const hasLosProduct =
+        layerKind === "los_displacement" &&
+        pairDir !== null &&
+        typeof m.map_overlay_los_3857_data_url === "string";
+
       return buildInsarMapOverlayFromLocalBurst({
         projectId: targetInsp.manifest.project_id,
         title: `${targetInsp.manifest.name} · ${suffix}`,
@@ -1412,6 +1423,8 @@ export function InsarStandardWorkbenchView({
             : null,
         referenceLat: refLl ? refLl[0] : null,
         referenceLon: refLl ? refLl[1] : null,
+        deformationTifPath: hasLosProduct ? `${pairDir}${sep}los_displacement_wgs84.tif` : null,
+        coherenceTifPath: pairDir ? `${pairDir}${sep}coherence_wgs84.tif` : null,
       });
     },
     [],

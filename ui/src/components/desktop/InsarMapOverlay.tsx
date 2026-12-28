@@ -1,9 +1,12 @@
-import { useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   Crosshair,
+  Download,
   Eye,
   EyeOff,
+  FolderOpen,
   Loader2,
   LocateFixed,
   Maximize2,
@@ -21,12 +24,21 @@ import {
 } from "./FloatingMapCard";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { revealLocalFile } from "@/lib/bridge";
+import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import type { MapProviderCrs } from "@/lib/mapProviderGeometry";
 import {
   formatInsarMetricNumber,
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import {
+  canExportInsarQgisBundle,
+  exportInsarQgisBundle,
+  isNonDeformationAuxiliaryLayer,
+  type MintpyGeotiffExporter,
+} from "@/lib/insarQgisExportActions";
+import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import {
   buildMintpyTimeSeriesGeometry,
   getVelocityColormapGradient,
@@ -169,6 +181,14 @@ export function buildInsarOverlayMarkerGeoJson(
 export interface InsarMapHudAndInspectorProps {
   layer: InsarMapOverlayLayer | null;
   providerCrs: MapProviderCrs;
+  qgisInvoker?: QgisInteropInvoker;
+  mintpyExporter?: MintpyGeotiffExporter;
+  onRevealExportPath?: (
+    path: string,
+  ) =>
+    | Promise<{ ok: boolean; error?: string | null } | void>
+    | { ok: boolean; error?: string | null }
+    | void;
   inspectMode: InsarMapInspectMode;
   pixelData: MintpyPixelData | null;
   queryingPixel: boolean;
@@ -234,6 +254,9 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
 export function InsarMapHudAndInspector({
   layer,
   providerCrs,
+  qgisInvoker,
+  mintpyExporter,
+  onRevealExportPath,
   inspectMode,
   pixelData,
   queryingPixel,
@@ -258,8 +281,72 @@ export function InsarMapHudAndInspector({
 }: InsarMapHudAndInspectorProps) {
   const { t } = useI18n();
   const [cardCollapsed, setCardCollapsed] = useState(false);
+  const [qgisPending, setQgisPending] = useState(false);
+  const [qgisError, setQgisError] = useState<string | null>(null);
+  const [qgisResult, setQgisResult] = useState<QgisExportResponse | null>(null);
+
+  const showQgisSpinner = useDelayedFlag(qgisPending, 300, 300);
+
+  const layerId = layer?.id ?? null;
+  const qgisGenRef = useRef(0);
+  const activeLayerIdRef = useRef<string | null>(layerId);
+
+  useEffect(() => {
+    qgisGenRef.current += 1;
+    activeLayerIdRef.current = layerId;
+    setQgisPending(false);
+    setQgisError(null);
+    setQgisResult(null);
+    return () => {
+      qgisGenRef.current += 1;
+    };
+  }, [layerId]);
 
   if (!layer) return null;
+
+  const isAuxLayer = isNonDeformationAuxiliaryLayer(layer);
+  const canExportQgis = canExportInsarQgisBundle(layer);
+
+  const handleExportQgis = async () => {
+    if (qgisPending) return;
+    const gen = ++qgisGenRef.current;
+    const targetLayerId = layer.id;
+    const isCurrent = () =>
+      qgisGenRef.current === gen && activeLayerIdRef.current === targetLayerId;
+    setQgisError(null);
+    setQgisPending(true);
+    try {
+      const res = await exportInsarQgisBundle({
+        layer,
+        invoker: qgisInvoker,
+        mintpyExporter,
+      });
+      if (isCurrent()) {
+        setQgisResult(res);
+      }
+    } catch (err) {
+      if (isCurrent()) {
+        setQgisError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (qgisGenRef.current === gen) {
+        setQgisPending(false);
+      }
+    }
+  };
+
+  const handleRevealExport = async (targetPath: string) => {
+    try {
+      const res = onRevealExportPath
+        ? await onRevealExportPath(targetPath)
+        : await revealLocalFile(targetPath);
+      if (res && typeof res === "object" && "ok" in res && !res.ok) {
+        setQgisError(res.error || t("panels.hyp3.mapQgisExportErrorPrefix"));
+      }
+    } catch (err) {
+      setQgisError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const p98 = layer.p98AbsMmYr;
   const prov = layer.provenance;
@@ -1025,6 +1112,126 @@ export function InsarMapHudAndInspector({
             )}
           </>
         )}
+
+        {/* One-Click QGIS (.qgz/.qml) Project Bundle Export */}
+        <div
+          data-testid="insar-map-qgis-export-actions"
+          className="space-y-1.5 border-t border-sp-line pt-2"
+        >
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="insar-map-qgis-export-btn"
+              disabled={!canExportQgis || qgisPending}
+              title={
+                !canExportQgis && isAuxLayer
+                  ? t("panels.hyp3.mapQgisNonDeformationTooltip")
+                  : undefined
+              }
+              onClick={() => void handleExportQgis()}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+                !canExportQgis || qgisPending
+                  ? "cursor-not-allowed opacity-45 border-sp-line bg-sp-card text-sp-text-muted"
+                  : "cursor-pointer border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink hover:opacity-90",
+              )}
+            >
+              {showQgisSpinner ? (
+                <Loader2
+                  data-testid="insar-map-qgis-spinner"
+                  className="h-3.5 w-3.5 animate-spin shrink-0"
+                />
+              ) : (
+                <Download className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>
+                {qgisPending
+                  ? t("panels.hyp3.mapQgisExportingBtn")
+                  : t("panels.hyp3.mapQgisExportBtn")}
+              </span>
+            </button>
+          </div>
+
+          {qgisError && (
+            <div
+              role="alert"
+              data-testid="insar-map-qgis-error"
+              className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
+            >
+              <div className="flex items-start gap-1.5 min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span className="break-words">
+                  {t("panels.hyp3.mapQgisExportErrorPrefix")}: {qgisError}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="insar-map-qgis-retry-btn"
+                onClick={() => void handleExportQgis()}
+                className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                {t("panels.hyp3.mapActionRetryBtn")}
+              </button>
+            </div>
+          )}
+
+          {qgisResult && (
+            <div
+              data-testid="insar-map-qgis-export-card"
+              className="rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-1.5 space-y-1 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-sp-text min-w-0">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                  <span className="truncate">{t("panels.hyp3.mapQgisExportTitle")}</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="insar-map-qgis-card-dismiss-btn"
+                  onClick={() => setQgisResult(null)}
+                  aria-label={t("panels.map.close")}
+                  className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="text-xs text-sp-text-secondary">
+                {t("panels.hyp3.mapQgisExportMeta", {
+                  count: qgisResult.included_layers.length,
+                  vmax: qgisResult.deformation_v_max.toFixed(1),
+                  unit: layer.unit || "mm/yr",
+                })}
+              </div>
+              {(() => {
+                const qgzName =
+                  qgisResult.qgz_path.split(/[\\/]/).pop() || qgisResult.qgz_path;
+                const fullPathTitle = qgisResult.deformation_qml_rel
+                  ? `${qgisResult.qgz_path} · ${qgisResult.deformation_qml_rel}`
+                  : qgisResult.qgz_path;
+                return (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span
+                      data-testid="insar-map-qgis-export-path"
+                      title={fullPathTitle}
+                      className="font-mono text-xs text-sp-text-muted truncate min-w-0"
+                    >
+                      {qgzName}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="insar-map-qgis-reveal-btn"
+                      onClick={() => void handleRevealExport(qgisResult.qgz_path)}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                    >
+                      <FolderOpen className="h-3 w-3 shrink-0" />
+                      <span>{t("panels.hyp3.mapQgisExportRevealBtn")}</span>
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+        </div>
       </div>
     </FloatingMapCard>
   );
