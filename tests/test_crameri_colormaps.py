@@ -167,6 +167,86 @@ class TestCrameriColormaps(unittest.TestCase):
             got = WORKER.sample_lut_rgb(lut, np.array([u_val]))[0]
             np.testing.assert_array_equal(got, expected)
 
+    def test_deleted_cwd_does_not_crash_ssot_loading_or_rendering(self) -> None:
+        import os
+        import tempfile
+
+        orig_cwd = os.getcwd()
+        td = tempfile.TemporaryDirectory()
+        try:
+            os.chdir(td.name)
+            td.cleanup()
+            ssot = WORKER.load_crameri_ssot(SSOT_PATH)
+            self.assertIsNotNone(ssot)
+            vals = np.array([[-15.0, 0.0, 15.0]], dtype=np.float64)
+            valid = np.ones((1, 3), dtype=bool)
+            rgba = WORKER.render_velocity_rgba(
+                vals, valid, vabs=15.0, colormap="vik_r", ssot_path=SSOT_PATH
+            )
+            self.assertEqual(rgba.shape, (1, 3, 4))
+            self.assertGreater(float(rgba[0, 0, 0]), float(rgba[0, 0, 2]))
+            self.assertGreater(float(rgba[0, 2, 2]), float(rgba[0, 2, 0]))
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_ssot_missing_fallback_aliases_canonical_polarity_and_reversals(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(WORKER, "load_crameri_ssot", return_value=None):
+            # All 13 legacy aliases match SSOT 100%
+            expected_aliases = {
+                "rdbu_r": "vik_r",
+                "rdbu": "vik_r",
+                "redblue": "vik_r",
+                "turbo_r": "roma",
+                "turbo": "roma",
+                "jet_r": "roma",
+                "jet": "roma",
+                "rainbow": "roma",
+                "viridis": "batlow",
+                "twilight_shifted": "romaO",
+                "twilight": "romaO",
+                "hsv": "romaO",
+                "hydro": "oslo",
+            }
+            for raw, canonical in expected_aliases.items():
+                got, _ = WORKER.normalize_velocity_colormap(raw)
+                self.assertEqual(got, canonical, f"fallback alias {raw!r} -> {canonical!r}, got {got!r}")
+
+            # Case-preserving 19 canonical bases + generic _r suffix
+            for name in ("romaO", "batlowW", "bamO", "brocO", "oleron", "bukavu", "fes"):
+                got, _ = WORKER.normalize_velocity_colormap(name.lower())
+                self.assertEqual(got, name)
+                got_r, _ = WORKER.normalize_velocity_colormap(f"{name.lower()}_r")
+                self.assertEqual(got_r, f"{name}_r")
+
+            # Zero-anchored set includes oleron, bukavu, fes
+            for base in ("roma", "vik_r", "berlin_r", "broc_r", "cork_r", "bam", "oleron", "bukavu", "fes"):
+                self.assertTrue(WORKER.is_zero_anchored_colormap(base))
+
+            # Diverging fallback polarity & exact _r reversal (requires matplotlib)
+            if importlib.util.find_spec("matplotlib") is not None:
+                for cmap_id in ("roma", "vik_r", "berlin_r"):
+                    lut = WORKER.get_crameri_lut(cmap_id)
+                    self.assertGreater(int(lut[0, 0]), int(lut[0, 2]), f"{cmap_id} neg must be red")
+                    self.assertGreater(int(lut[255, 2]), int(lut[255, 0]), f"{cmap_id} pos must be blue")
+
+                roma_lut = WORKER.get_crameri_lut("roma")
+                roma_r_lut = WORKER.get_crameri_lut("roma_r")
+                np.testing.assert_array_equal(roma_lut[::-1], roma_r_lut)
+
+                vik_lut = WORKER.get_crameri_lut("vik")
+                vik_r_lut = WORKER.get_crameri_lut("vik_r")
+                np.testing.assert_array_equal(vik_lut[::-1], vik_r_lut)
+                self.assertGreater(int(vik_lut[0, 2]), int(vik_lut[0, 0]))  # vik unreversed: neg=blue
+                self.assertGreater(int(vik_r_lut[0, 0]), int(vik_r_lut[0, 2]))  # vik_r: neg=red
+
+                # Cyclic fallback uses twilight_shifted (endpoints wrap cleanly) and supports _r
+                romao_lut = WORKER.get_crameri_lut("romaO")
+                romao_r_lut = WORKER.get_crameri_lut("romaO_r")
+                np.testing.assert_allclose(romao_lut[0].astype(int), romao_lut[255].astype(int), atol=2)
+                np.testing.assert_array_equal(romao_lut[::-1], romao_r_lut)
+
 
 if __name__ == "__main__":
     unittest.main()

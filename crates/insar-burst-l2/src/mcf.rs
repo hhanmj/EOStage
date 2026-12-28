@@ -2030,6 +2030,7 @@ fn integrate_mcf_solution(
         let p98 = abs_vals[p98_idx.min(abs_vals.len() - 1)] as f64;
         (los_min, los_max, los_sum / (los_vals.len() as f64), p98)
     };
+    let los_robust_clip_abs_mm = crate::unwrap::estimate_los_robust_clip_abs_mm(&los_vals);
 
     Ok(UnwrapProduct {
         unwrapped_phase,
@@ -2047,5 +2048,6 @@ fn integrate_mcf_solution(
         los_max_mm,
         los_mean_mm,
         los_p98_abs_mm,
+        los_robust_clip_abs_mm,
     })
 }

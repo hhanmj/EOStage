@@ -403,7 +403,7 @@ export function InsarInversionTab({
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
-  const [velocityColormap, setVelocityColormap] = useState<InsarVelocityColormap>("turbo_r");
+  const [velocityColormap, setVelocityColormap] = useState<InsarVelocityColormap>("roma");
   const [velocityMinSpatialCoh, setVelocityMinSpatialCoh] = useState<number>(0.4);
   const [velocityVabsOverride, setVelocityVabsOverride] = useState<number | null>(null);
   const velocityDisplayGenRef = useRef<number>(0);
@@ -411,7 +411,7 @@ export function InsarInversionTab({
     colormap: InsarVelocityColormap;
     minSpatialCoh: number;
     vabsOverrideMmYr: number | null;
-  }>({ colormap: "turbo_r", minSpatialCoh: 0.4, vabsOverrideMmYr: null });
+  }>({ colormap: "roma", minSpatialCoh: 0.4, vabsOverrideMmYr: null });
   const activeWorkspaceRef = useRef<string>("");
   useEffect(() => {
     return () => {
@@ -1668,7 +1668,7 @@ export function InsarInversionTab({
         const trimmed = wsDir?.trim() ?? "";
         activeWorkspaceRef.current = trimmed;
         requestedVelocityDisplayRef.current = {
-          colormap: "turbo_r",
+          colormap: "roma",
           minSpatialCoh: 0.4,
           vabsOverrideMmYr: null,
         };

@@ -677,12 +677,16 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn materialize_colormap_ssot(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+    let desired = insar_colormap::CRAMERI_V801_JSON.as_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(desired);
+    let hex_digest = bytes_to_hex(&hasher.finalize());
+    let short_tag = &hex_digest[..12];
     let target = app_data_dir
         .join(WORKER_CACHE_DIR)
-        .join("crameri-v8.0.1.json");
-    let desired = insar_colormap::CRAMERI_V801_JSON.as_bytes();
-    let needs_write = match fs::metadata(&target) {
-        Ok(meta) => meta.len() != desired.len() as u64,
+        .join(format!("crameri-v8.0.1.{short_tag}.json"));
+    let needs_write = match fs::read(&target) {
+        Ok(existing) => existing != desired,
         Err(_) => true,
     };
     if needs_write {

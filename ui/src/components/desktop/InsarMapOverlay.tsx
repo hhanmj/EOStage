@@ -929,7 +929,12 @@ export function InsarMapHudAndInspector({
               </div>
               {!isSinglePairLocal && (() => {
                 const resolved = normalizeVelocityColormap(layer.colormap);
-                const isClassic = resolved === "turbo_r" || resolved === "jet_r";
+                const isClassic =
+                  resolved !== "vik" &&
+                  resolved !== "roma_r" &&
+                  resolved !== "berlin" &&
+                  resolved !== "broc" &&
+                  resolved !== "cork";
                 return (
                   <div className="flex items-center justify-between text-xs text-sp-text-muted leading-tight">
                     <span className="truncate">
@@ -968,9 +973,8 @@ export function InsarMapHudAndInspector({
               >
                 {(
                   [
-                    ["turbo_r", "panels.insarWorkbench.colormapTurboR"],
-                    ["jet_r", "panels.insarWorkbench.colormapJetR"],
-                    ["rdbu_r", "panels.insarWorkbench.colormapRdbuR"],
+                    ["roma", "panels.insarWorkbench.colormapTurboR"],
+                    ["vik_r", "panels.insarWorkbench.colormapRdbuR"],
                   ] as const
                 ).map(([id, labelKey]) => {
                   const active = normalizeVelocityColormap(layer.colormap) === id;

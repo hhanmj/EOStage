@@ -142,7 +142,7 @@ export function InsarStandardWorkbenchView({
   workspaceDir,
   overviewPreviewDataUrl = null,
   overviewStats = null,
-  velocityColormap = "turbo_r",
+  velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
   onChangeVelocityDisplay,

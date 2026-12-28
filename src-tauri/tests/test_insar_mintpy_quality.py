@@ -1582,19 +1582,19 @@ class AppleDoubleSafetyTests(unittest.TestCase):
         self.assertAlmostEqual(float(out_v[1, 0]), 0.10, places=6)
         self.assertFalse(bool(out_m[1, 1]))
 
-        # (b) Colormap polarity: turbo_r/jet_r negative=red, positive=blue; rdbu_r negative=blue, positive=red.
+        # (b) Crameri colormap polarity: turbo_r/jet_r -> roma and rdbu_r -> vik_r all map negative=red, positive=blue.
         vals = np.array([[-20.0, 0.0, 20.0]], dtype=np.float64)
         vmask = np.ones((1, 3), dtype=bool)
         rgba_turbo = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="turbo_r")
-        self.assertGreater(float(rgba_turbo[0, 0, 0]), float(rgba_turbo[0, 0, 2]))  # red > blue at -20
-        self.assertGreater(float(rgba_turbo[0, 1, 1]), float(rgba_turbo[0, 1, 0]))  # green dominates at 0
-        self.assertGreater(float(rgba_turbo[0, 2, 2]), float(rgba_turbo[0, 2, 0]))  # blue > red at +20
+        self.assertGreater(float(rgba_turbo[0, 0, 0]), float(rgba_turbo[0, 0, 2]))  # red > blue at -20 (roma)
+        self.assertGreater(float(rgba_turbo[0, 1, 1]), float(rgba_turbo[0, 1, 0]))  # bright neutral midpoint at 0
+        self.assertGreater(float(rgba_turbo[0, 2, 2]), float(rgba_turbo[0, 2, 0]))  # blue > red at +20 (roma)
         rgba_jet = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="jet_r")
         self.assertGreater(float(rgba_jet[0, 0, 0]), float(rgba_jet[0, 0, 2]))
         self.assertGreater(float(rgba_jet[0, 2, 2]), float(rgba_jet[0, 2, 0]))
         rgba_rdbu = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="rdbu_r")
-        self.assertGreater(float(rgba_rdbu[0, 0, 2]), float(rgba_rdbu[0, 0, 0]))  # blue > red at -20
-        self.assertGreater(float(rgba_rdbu[0, 2, 0]), float(rgba_rdbu[0, 2, 2]))  # red > blue at +20
+        self.assertGreater(float(rgba_rdbu[0, 0, 0]), float(rgba_rdbu[0, 0, 2]))  # red > blue at -20 (vik_r)
+        self.assertGreater(float(rgba_rdbu[0, 2, 2]), float(rgba_rdbu[0, 2, 0]))  # blue > red at +20 (vik_r)
 
         # (c) Full query_result noise masking (avgSpatialCoh + velocityStd) + full_valid_pixels + relaxation.
         with tempfile.TemporaryDirectory() as td:
@@ -1639,7 +1639,7 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 res_std = WORKER.mode_query_result(
                     {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
                 )
-                self.assertEqual(res_std["colormap"], "turbo_r")
+                self.assertEqual(res_std["colormap"], "roma")
                 self.assertEqual(res_std["stats"]["full_valid_pixels"], 600)
                 self.assertFalse(res_std["stats"]["filter_relaxed"])
                 self.assertAlmostEqual(res_std["stats"]["applied_min_spatial_coh"], 0.40, places=3)
@@ -1660,7 +1660,7 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                         "vabs_override_mm_yr": 50.0,
                     }
                 )
-                self.assertEqual(res_jet["colormap"], "jet_r")
+                self.assertEqual(res_jet["colormap"], "roma")
                 self.assertEqual(Path(res_jet["preview_png_path"]), custom_prev)
                 self.assertTrue(custom_prev.is_file())
                 self.assertAlmostEqual(res_jet["stats"]["p98_abs_mm_yr"], 50.0, places=3)
@@ -1679,14 +1679,14 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertEqual(res_relax["stats"]["applied_min_spatial_coh"], 0.25)
                 self.assertEqual(res_relax["stats"]["full_valid_pixels"], 600)
 
-                # Codex m2: raw p95_abs_mm_yr (2.0) is reported truthfully without 10 mm/yr display floor.
+                # Crameri Slice C1: raw p95_abs_mm_yr (2.0) and display_vabs_mm_yr respect the 2.0 mm/yr noise floor.
                 with h5py.File(mintpy_dir / "velocity.h5", "r+") as fv:
                     fv["velocity"][:20, :] = 0.002
                 res_low = WORKER.mode_query_result(
                     {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
                 )
                 self.assertAlmostEqual(res_low["stats"]["p95_abs_mm_yr"], 2.0, places=2)
-                self.assertAlmostEqual(res_low["stats"]["display_vabs_mm_yr"], 10.0, places=2)
+                self.assertAlmostEqual(res_low["stats"]["display_vabs_mm_yr"], 2.0, places=2)
 
     @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
     def test_query_result_r2_2_r2_3_uniform_sampling_and_no_shared_backing_memory(self) -> None:

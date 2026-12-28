@@ -3318,6 +3318,21 @@ def _ensure_finite_height_reference_point_impl(
 
 
 def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        prev_cwd: str | None = os.getcwd()
+    except OSError:
+        prev_cwd = None
+    try:
+        return _mode_run_stage_impl(cfg)
+    finally:
+        if prev_cwd is not None:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+
+
+def _mode_run_stage_impl(cfg: dict[str, Any]) -> dict[str, Any]:
     import shutil
 
     mintpy_dir = Path(cfg["mintpy_dir"])
@@ -5214,45 +5229,84 @@ NOISE_FLOOR_DISPLACEMENT_MM = 2.0
 ACTIVE_EPSILON_VELOCITY_MM_YR = 0.5
 ACTIVE_EPSILON_DISPLACEMENT_MM = 1.0
 
+_CANONICAL_CRAMERI_BASES: dict[str, str] = {
+    name.lower(): name
+    for name in (
+        "roma",
+        "vik",
+        "berlin",
+        "broc",
+        "cork",
+        "bam",
+        "batlow",
+        "batlowW",
+        "lajolla",
+        "bilbao",
+        "oslo",
+        "lipari",
+        "glasgow",
+        "romaO",
+        "bamO",
+        "brocO",
+        "oleron",
+        "bukavu",
+        "fes",
+    )
+}
 _DIVERGING_CRAMERI_BASES: frozenset[str] = frozenset(
-    {"roma", "vik", "broc", "cork", "bam", "berlin"}
+    {"roma", "vik", "broc", "cork", "bam", "berlin", "oleron", "bukavu", "fes"}
 )
+_BLUE_FIRST_DIVERGING_BASES: frozenset[str] = frozenset(
+    {"vik", "berlin", "broc", "cork"}
+)
+_CYCLIC_CRAMERI_BASES: frozenset[str] = frozenset({"romaO", "bamO", "brocO"})
 _LEGACY_COLORMAP_ALIASES_FALLBACK: dict[str, str] = {
     "rdbu_r": "vik_r",
-    "rdbu": "vik",
+    "rdbu": "vik_r",
+    "redblue": "vik_r",
     "turbo_r": "roma",
+    "turbo": "roma",
     "jet_r": "roma",
     "jet": "roma",
-    "turbo": "roma",
+    "rainbow": "roma",
     "viridis": "batlow",
     "twilight_shifted": "romaO",
     "twilight": "romaO",
     "hsv": "romaO",
-    "gray": "oslo",
-    "grey": "oslo",
-    "terrain": "oleron",
+    "hydro": "oslo",
 }
 _CRAMERI_SSOT_CACHE: dict[str, dict[str, Any]] = {}
 
 
-def _candidate_ssot_paths(ssot_path: str | Path | None = None) -> list[Path]:
-    cands: list[Path] = []
+def _candidate_ssot_paths(ssot_path: str | Path | None = None):
     if ssot_path is not None and str(ssot_path).strip():
-        cands.append(Path(str(ssot_path).strip()))
+        yield Path(str(ssot_path).strip())
     env_path = os.environ.get("EOSTAGE_COLORMAP_SSOT_PATH", "").strip()
     if env_path:
-        cands.append(Path(env_path))
-    here = Path(__file__).resolve()
-    cands.append(here.parent / "crameri-v8.0.1.json")
-    if len(here.parents) >= 3:
-        cands.append(here.parents[2] / "contracts" / "colormaps" / "crameri-v8.0.1.json")
-    cands.append(Path.cwd() / "contracts" / "colormaps" / "crameri-v8.0.1.json")
-    return cands
+        yield Path(env_path)
+    try:
+        here = Path(__file__).resolve()
+    except OSError:
+        here = None
+    if here is not None:
+        yield here.parent / "crameri-v8.0.1.json"
+        if len(here.parents) >= 3:
+            yield here.parents[2] / "contracts" / "colormaps" / "crameri-v8.0.1.json"
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        cwd = None
+    if cwd is not None:
+        yield cwd / "contracts" / "colormaps" / "crameri-v8.0.1.json"
 
 
 def load_crameri_ssot(ssot_path: str | Path | None = None) -> dict[str, Any] | None:
     for cand in _candidate_ssot_paths(ssot_path):
-        if cand.is_file():
+        try:
+            is_file = cand.is_file()
+        except OSError:
+            is_file = False
+        if is_file:
             key = str(cand.resolve())
             cached = _CRAMERI_SSOT_CACHE.get(key)
             if cached is not None:
@@ -5276,7 +5330,9 @@ def normalize_velocity_colormap(
         else _LEGACY_COLORMAP_ALIASES_FALLBACK
     )
     aliases = {k.lower(): v for k, v in aliases_raw.items()}
-    base_by_lower = {k.lower(): k for k in base_luts.keys()}
+    base_by_lower = (
+        {k.lower(): k for k in base_luts.keys()} if base_luts else _CANONICAL_CRAMERI_BASES
+    )
     presets_by_lower = {
         str(p.get("id", "")).lower(): str(p.get("id", ""))
         for p in (ssot.get("presets", []) if ssot else [])
@@ -5298,10 +5354,6 @@ def normalize_velocity_colormap(
                 return f"{base_by_lower[base_key]}_r"
         if lower in base_by_lower:
             return base_by_lower[lower]
-        if not base_by_lower:
-            # Minimal fallback when SSOT JSON is absent in an isolated script run.
-            if lower in {"roma", "vik_r", "broc_r", "cork_r", "bam", "berlin_r", "oslo", "batlow", "romao"}:
-                return "romaO" if lower == "romao" else lower
         return None
 
     resolved = _resolve_one(str(raw or "")) or _resolve_one(fallback) or DEFAULT_VELOCITY_COLORMAP
@@ -5323,11 +5375,11 @@ def get_crameri_lut(colormap_id: str, ssot_path: str | Path | None = None) -> An
     import numpy as np
 
     canonical, _ = normalize_velocity_colormap(colormap_id, ssot_path=ssot_path)
+    reversed_flag = canonical.endswith("_r")
+    base_name = canonical[:-2] if reversed_flag else canonical
     ssot = load_crameri_ssot(ssot_path)
     if ssot:
         base_luts = ssot.get("base_luts", {})
-        reversed_flag = canonical.endswith("_r")
-        base_name = canonical[:-2] if reversed_flag else canonical
         entry = base_luts.get(base_name)
         if isinstance(entry, dict) and isinstance(entry.get("rgb_hex"), str):
             raw_bytes = bytes.fromhex(entry["rgb_hex"])
@@ -5341,11 +5393,21 @@ def get_crameri_lut(colormap_id: str, ssot_path: str | Path | None = None) -> An
     # Safe fallback if SSOT JSON is not available on disk.
     import matplotlib.pyplot as plt
 
-    mpl_fallback = "RdBu" if is_zero_anchored_colormap(canonical, ssot_path=ssot_path) else "viridis"
+    if base_name in _CYCLIC_CRAMERI_BASES:
+        mpl_fallback = "twilight_shifted"
+        should_flip = reversed_flag
+    elif is_zero_anchored_colormap(canonical, ssot_path=ssot_path):
+        # Matplotlib RdBu runs red -> white -> blue (negative=red, positive=blue).
+        mpl_fallback = "RdBu"
+        should_flip = reversed_flag ^ (base_name in _BLUE_FIRST_DIVERGING_BASES)
+    else:
+        mpl_fallback = "viridis"
+        should_flip = reversed_flag
     cmap = plt.get_cmap(mpl_fallback)
     xs = np.linspace(0.0, 1.0, 256)
     rgb = np.floor(cmap(xs)[:, :3] * 255.0 + 0.5)
-    return np.clip(rgb, 0, 255).astype(np.uint8)
+    lut = np.clip(rgb, 0, 255).astype(np.uint8)
+    return lut[::-1].copy() if should_flip else lut
 
 
 def sample_lut_rgb(lut: Any, u: Any) -> Any:

@@ -65,7 +65,9 @@ describe("qgisInteropClient", () => {
       qgz_path: "/proj/exports/hefei_qgis/hefei.qgz",
       deformation_layer_rel: "./layers/velocity_mm_yr.tif",
       deformation_qml_rel: "./layers/velocity_mm_yr.qml",
+      deformation_v_min: -28.5,
       deformation_v_max: 28.5,
+      colormap_id: "roma",
       blend_mode: 6,
       included_layers: [
         "./layers/reference_point.geojson",

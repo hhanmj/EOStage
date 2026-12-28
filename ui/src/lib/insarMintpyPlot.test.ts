@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   PINNED_SERIES_COLORS,
+  ROMA_LEGEND_GRADIENT,
+  VIK_R_LEGEND_GRADIENT,
   buildMintpyTimeSeriesGeometry,
   extractPairDatesFromFilename,
   formatPixelSeriesTsv,
+  getVelocityColormapGradient,
   normalizeDateKey,
+  normalizeVelocityColormap,
   selectTimeSeriesXAxisLabelIndexes,
 } from "./insarMintpyPlot.ts";
 
@@ -117,4 +121,27 @@ test("selectTimeSeriesXAxisLabelIndexes suppresses colliding final date ticks fo
   }
   assert.equal(indexes.includes(9), false, "penultimate 20250323 label must be suppressed next to 20250404");
   assert.deepEqual(indexes, [0, 3, 6, 10]);
+});
+
+test("normalizeVelocityColormap & getVelocityColormapGradient stay lockstepped with Crameri SSOT", () => {
+  assert.equal(normalizeVelocityColormap(undefined), "roma");
+  assert.equal(normalizeVelocityColormap("roma"), "roma");
+  assert.equal(normalizeVelocityColormap("vik_r"), "vik_r");
+  assert.equal(normalizeVelocityColormap("berlin_r"), "berlin_r");
+  assert.equal(normalizeVelocityColormap("romao"), "romaO");
+  assert.equal(normalizeVelocityColormap("batloww"), "batlowW");
+  assert.equal(normalizeVelocityColormap("turbo_r"), "roma");
+  assert.equal(normalizeVelocityColormap("jet_r"), "roma");
+  assert.equal(normalizeVelocityColormap("rdbu_r"), "vik_r");
+  assert.equal(normalizeVelocityColormap("rdbu"), "vik_r");
+
+  const romaGrad = getVelocityColormapGradient("roma");
+  assert.equal(romaGrad, ROMA_LEGEND_GRADIENT);
+  assert.ok(romaGrad.includes("#7e1700 0%") && romaGrad.includes("#033198 100%"));
+  assert.equal(romaGrad.includes("#a4fc3c"), false, "must not contain legacy turbo green midpoint");
+
+  const vikRGrad = getVelocityColormapGradient("vik_r");
+  assert.equal(vikRGrad, VIK_R_LEGEND_GRADIENT);
+  assert.ok(vikRGrad.includes("#590008 0%") && vikRGrad.includes("#ebe6e2 50%") && vikRGrad.includes("#001261 100%"));
+  assert.equal(getVelocityColormapGradient("rdbu_r"), VIK_R_LEGEND_GRADIENT);
 });

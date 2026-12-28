@@ -67,7 +67,9 @@ pub struct QgisExportResponse {
     pub qgz_path: String,
     pub deformation_layer_rel: String,
     pub deformation_qml_rel: String,
+    pub deformation_v_min: f64,
     pub deformation_v_max: f64,
+    pub colormap_id: String,
     pub blend_mode: u8,
     pub included_layers: Vec<String>,
 }
@@ -559,33 +561,59 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
         req.colormap_id.as_deref(),
         insar_colormap::DEFAULT_DEFORMATION_COLORMAP,
     );
-    let v_max = match req.deformation_v_max {
-        Some(v) if v.is_finite() && (MIN_V_MAX..=MAX_V_MAX).contains(&v) => v,
-        Some(_) => {
-            return Err(err(
-                "QGIS_EXPORT_INVALID_VMAX",
-                format!("deformation_v_max must be in [{MIN_V_MAX}, {MAX_V_MAX}]."),
-            ))
-        }
-        None => estimate_geotiff_robust_bounds(&def_src, bounds_kind)?
-            .map(|est| est.vabs_auto)
-            .unwrap_or(DEFAULT_FALLBACK_V_MAX),
-    };
     let def_stretch = match req.deformation_v_min {
-        Some(v_min) if v_min.is_finite() && v_min < v_max && v_min.abs() <= MAX_V_MAX => {
+        None => {
+            // Symmetric mode: deformation_v_max defines [-v_max, +v_max] with v_max in [MIN_V_MAX, MAX_V_MAX].
+            let v_max = match req.deformation_v_max {
+                Some(v) if v.is_finite() && (MIN_V_MAX..=MAX_V_MAX).contains(&v) => v,
+                Some(_) => {
+                    return Err(err(
+                        "QGIS_EXPORT_INVALID_VMAX",
+                        format!("deformation_v_max must be in [{MIN_V_MAX}, {MAX_V_MAX}]."),
+                    ))
+                }
+                None => estimate_geotiff_robust_bounds(&def_src, bounds_kind)?
+                    .map(|est| est.vabs_auto)
+                    .unwrap_or(DEFAULT_FALLBACK_V_MAX),
+            };
+            insar_colormap::ZeroAnchoredStretch::symmetric(v_max)
+        }
+        Some(v_min) => {
+            // Explicit dual-bound mode: allow all-negative or zero-upper-bound intervals (e.g. [-80, -5], [-80, 0]).
+            if !v_min.is_finite() || v_min.abs() > MAX_V_MAX {
+                return Err(err(
+                    "QGIS_EXPORT_INVALID_VMIN",
+                    format!(
+                        "deformation_v_min must be finite and within [-{MAX_V_MAX}, {MAX_V_MAX}]."
+                    ),
+                ));
+            }
+            let v_max = match req.deformation_v_max {
+                Some(v) if v.is_finite() && v.abs() <= MAX_V_MAX => v,
+                Some(_) => {
+                    return Err(err(
+                        "QGIS_EXPORT_INVALID_VMAX",
+                        format!(
+                        "deformation_v_max must be finite and within [-{MAX_V_MAX}, {MAX_V_MAX}]."
+                    ),
+                    ))
+                }
+                None => estimate_geotiff_robust_bounds(&def_src, bounds_kind)?
+                    .map(|est| est.vabs_auto)
+                    .unwrap_or(DEFAULT_FALLBACK_V_MAX),
+            };
+            if v_max - v_min < MIN_V_MAX {
+                return Err(err(
+                    "QGIS_EXPORT_INVALID_VMIN",
+                    format!("deformation_v_max - deformation_v_min must be at least {MIN_V_MAX}."),
+                ));
+            }
             if insar_colormap::is_zero_anchored(&colormap_id) && v_min < 0.0 && v_max > 0.0 {
                 insar_colormap::ZeroAnchoredStretch::asymmetric(v_min, v_max)
             } else {
                 insar_colormap::ZeroAnchoredStretch::linear(v_min, v_max)
             }
         }
-        Some(_) => {
-            return Err(err(
-                "QGIS_EXPORT_INVALID_VMIN",
-                format!("deformation_v_min must be finite, < deformation_v_max, and within [-{MAX_V_MAX}, {MAX_V_MAX}]."),
-            ))
-        }
-        None => insar_colormap::ZeroAnchoredStretch::symmetric(v_max),
     };
 
     if let Some([lat, lon]) = req.reference_lat_lon {
@@ -756,7 +784,9 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
             qgz_path: package_dir.join(&qgz_name).to_string_lossy().into_owned(),
             deformation_layer_rel: def_rel,
             deformation_qml_rel: def_qml_rel,
-            deformation_v_max: v_max,
+            deformation_v_min: def_stretch.vmin,
+            deformation_v_max: def_stretch.vmax,
+            colormap_id: colormap_id.clone(),
             blend_mode: blend,
             included_layers: included,
         })
@@ -1236,6 +1266,47 @@ mod tests {
             })
             .is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_dual_bound_allows_all_negative_and_zero_upper_bound_and_returns_metadata() {
+        let dir = tmp_dir("dual_bound");
+        let def_tif = dir.join("vel.tif");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        write_wgs84_float32_geotiff(&def_tif, 4, 4, &[-25.0_f32; 16], 100.0, 31.0, 0.01, 0.01)
+            .expect("tif");
+
+        for (slug, vmin, vmax) in [("all_neg", -80.0, -5.0), ("zero_top", -80.0, 0.0)] {
+            let resp = export_insar_qgis_project_sync(&QgisExportRequest {
+                project_slug: slug.into(),
+                output_dir: out_dir.to_string_lossy().into_owned(),
+                deformation_tif: def_tif.to_string_lossy().into_owned(),
+                deformation_v_min: Some(vmin),
+                deformation_v_max: Some(vmax),
+                colormap_id: Some("rdbu_r".into()),
+                ..Default::default()
+            })
+            .expect("all-negative / zero-upper-bound dual range must succeed");
+            assert!((resp.deformation_v_min - vmin).abs() < 1e-9);
+            assert!((resp.deformation_v_max - vmax).abs() < 1e-9);
+            assert_eq!(resp.colormap_id, "vik_r");
+        }
+
+        // Degenerate / too-narrow span (< MIN_V_MAX = 1e-4) must fail closed
+        for (vmin, vmax) in [(-5.0, -4.99999), (-5.0, -80.0)] {
+            let err = export_insar_qgis_project_sync(&QgisExportRequest {
+                project_slug: "narrow".into(),
+                output_dir: out_dir.to_string_lossy().into_owned(),
+                deformation_tif: def_tif.to_string_lossy().into_owned(),
+                deformation_v_min: Some(vmin),
+                deformation_v_max: Some(vmax),
+                ..Default::default()
+            });
+            assert!(err.is_err(), "expected error for [{vmin}, {vmax}]");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
