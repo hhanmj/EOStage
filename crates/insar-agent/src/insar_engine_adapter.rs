@@ -1744,17 +1744,32 @@ def main(argv: list[str] | None = None) -> None:
         paired_hyp3, dem_export_mode, similarity_files = 0, "not_applicable", []
     mintpy_velocity = False
     if MINTPY_DIR is not None and MINTPY_DIR.is_dir():
-        for name in ("velocity.h5", "temporalCoherence.h5", "geo/geo_velocity.tif", "velocity.png"):
+        copied_lower = set()
+        for name in (
+            "geo/geo_velocity.h5",
+            "geo_velocity.h5",
+            "velocity.h5",
+            "geo/geo_temporalCoherence.h5",
+            "geo_temporalCoherence.h5",
+            "temporalCoherence.h5",
+            "geo/geo_velocity.tif",
+            "velocity.png",
+        ):
             src = MINTPY_DIR / name
             if src.is_file() and not src.is_symlink():
+                lname = src.name.lower()
+                if lname in copied_lower:
+                    continue
                 size = src.stat().st_size
                 if name.endswith(".tif") or name.endswith(".h5"):
                     mintpy_velocity = True
-                if src.name.lower() in DERIVED_H5_ALLOWLIST:
+                if lname in DERIVED_H5_ALLOWLIST:
                     if size <= min(MAX_DERIVED_H5_BYTES, MAX_PULLBACK_BYTES):
                         shutil.copy2(src, QC_DIR / src.name)
+                        copied_lower.add(lname)
                 elif src.suffix.lower() in ALLOWED_EXTS and size <= MAX_PULLBACK_BYTES:
                     shutil.copy2(src, QC_DIR / src.name)
+                    copied_lower.add(lname)
 
     skipped_oversized_pngs = []
     for path in sorted(QC_DIR.rglob("*")):
@@ -2394,6 +2409,77 @@ mod tests {
             warnings: vec![],
         };
         assert_sec(verify_engine_plan_digest(&spec, &plan));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_p1_2_post_qc_script_copies_geo_velocity_and_geo_temporal_coherence() {
+        let root = std::env::temp_dir().join(format!("eostage_r2_p1_2_geo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let zw = root.join("run_geo");
+        let work = zw.join("work");
+        let mintpy = work.join("mintpy");
+        let qc = zw.join("qc");
+        fs::create_dir_all(mintpy.join("geo")).unwrap();
+        fs::create_dir_all(&qc).unwrap();
+
+        fs::write(mintpy.join("geo/geo_velocity.h5"), b"mock_geo_vel_h5").unwrap();
+        fs::write(
+            mintpy.join("geo/geo_temporalCoherence.h5"),
+            b"mock_geo_tcoh_h5",
+        )
+        .unwrap();
+        // Also place a root-level duplicate to verify geo/ takes precedence without error.
+        fs::write(mintpy.join("geo_velocity.h5"), b"root_dup_vel_h5").unwrap();
+
+        let mut spec = spec_with(Tops, "S1", "{}");
+        spec.zone_w_run_dir = zw.to_string_lossy().into_owned();
+        let script_src = render_post_qc_script(
+            &spec,
+            "isce2_tops_stack",
+            &work.to_string_lossy(),
+            None,
+            Some(&mintpy.to_string_lossy()),
+        );
+        assert!(script_src.contains("\"geo/geo_velocity.h5\""));
+        assert!(script_src.contains("\"geo/geo_temporalCoherence.h5\""));
+        let script_path = root.join("post_qc_geo.py");
+        fs::write(&script_path, &script_src).unwrap();
+
+        let out = std::process::Command::new("python3")
+            .arg(&script_path)
+            .output()
+            .expect("python3 should run post-QC script");
+        assert!(
+            out.status.success(),
+            "post_qc_geo.py failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert_eq!(
+            fs::read(qc.join("geo_velocity.h5")).unwrap(),
+            b"mock_geo_vel_h5"
+        );
+        assert_eq!(
+            fs::read(qc.join("geo_temporalCoherence.h5")).unwrap(),
+            b"mock_geo_tcoh_h5"
+        );
+        let manifest: PullbackManifest =
+            serde_json::from_str(&fs::read_to_string(qc.join(PULLBACK_MANIFEST_REL_PATH)).unwrap())
+                .unwrap();
+        let names: Vec<&str> = manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(names.contains(&"geo_velocity.h5"));
+        assert!(names.contains(&"geo_temporalCoherence.h5"));
+        let validator = PullbackValidator::new(PullbackPolicy::default());
+        validator.validate_manifest(&manifest).expect(
+            "geo_velocity.h5 and geo_temporalCoherence.h5 manifest must pass PullbackValidator",
+        );
+        for entry in &manifest.files {
+            validator
+                .verify_pulled_file_under_root(&qc, entry)
+                .expect("every geo manifest entry must pass PullbackValidator file verification");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

@@ -4078,12 +4078,28 @@ pub fn register_remote_pullback_run(
     linked_mintpy_workspace_dir: Option<&str>,
     binding: RemoteComputeProjectBinding,
     run_entry: InsarProjectRunEntry,
+    recipe_id: InsarSopRecipeId,
 ) -> Result<InsarProjectManifest, ShellError> {
     let _guard = state
         .io_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut manifest = load_manifest_from_root(project_root)?;
+    let current_allows_remote = find_recipe(manifest.active_recipe_id)
+        .allowed_l2_engines
+        .iter()
+        .any(|o| o.engine == InsarL2EngineKind::RemoteSshSlurm);
+    if !current_allows_remote {
+        let requested_allows_remote = find_recipe(recipe_id)
+            .allowed_l2_engines
+            .iter()
+            .any(|o| o.engine == InsarL2EngineKind::RemoteSshSlurm);
+        manifest.active_recipe_id = if requested_allows_remote {
+            recipe_id
+        } else {
+            InsarSopRecipeId::Sop03Hyp3MintpySbas
+        };
+    }
     manifest.active_l2_engine = InsarL2EngineKind::RemoteSshSlurm;
     manifest.linked_manifest_id = Some(linked_manifest_id.to_owned());
     if let Some(ws) = linked_mintpy_workspace_dir {
@@ -10375,5 +10391,111 @@ mod tests {
             .blocking_error
             .as_deref()
             .is_some_and(|e| e.contains("NISAR_GUNW_UNSUPPORTED_CRS")));
+    }
+
+    #[test]
+    fn remote_pullback_switches_sop01_to_sop03_and_preserves_remote_engine_on_recipe_update() {
+        let tmp = std::env::temp_dir().join(format!("eostage_r2_p2_1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let app_data = tmp.join("app_data");
+        let proj_root = tmp.join("proj_sop01");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&proj_root).unwrap();
+
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "SOP01 Remote Pullback Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().to_string(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.active_recipe_id, InsarSopRecipeId::Sop01LocalDinsar);
+        assert_eq!(created.active_l2_engine, InsarL2EngineKind::RustLocal);
+
+        let binding = RemoteComputeProjectBinding {
+            profile_id: "hpc-1".to_owned(),
+            engine_kind: "isce2_tops_stack".to_owned(),
+            remote_work_root: "/scratch/u/run1".to_owned(),
+            last_run_id: Some("run1".to_owned()),
+            last_slurm_job_id: Some("9001".to_owned()),
+        };
+        let run_entry = InsarProjectRunEntry {
+            run_id: "remote_run1".to_owned(),
+            recipe_id: InsarSopRecipeId::Sop03Hyp3MintpySbas,
+            l2_engine: InsarL2EngineKind::RemoteSshSlurm,
+            created_at: now_rfc3339(),
+            finished_at: Some(now_rfc3339()),
+            final_state: "completed".to_owned(),
+            workspace_dir: None,
+            mintpy_dir: None,
+            snapshot_dir: None,
+            param_overrides_snapshot: BTreeMap::new(),
+            metrics: InsarRunMetricsSnapshot::default(),
+            mode_quality_status: None,
+            mode_quality_verdict_id: None,
+            preview_png_path: None,
+            preview_png_data_url: None,
+            map_overlay_png_path: None,
+            map_overlay_bounds_latlon: None,
+            timeseries_base_sha256: None,
+        };
+
+        // Even if Sop01LocalDinsar is passed as recipe_id, it must fall back to Sop03Hyp3MintpySbas
+        // because SOP-01 does not allow RemoteSshSlurm.
+        let updated = register_remote_pullback_run(
+            &state,
+            &app_data,
+            &proj_root,
+            "stack_remote_1",
+            None,
+            binding,
+            run_entry,
+            InsarSopRecipeId::Sop01LocalDinsar,
+        )
+        .unwrap();
+        assert_eq!(
+            updated.active_recipe_id,
+            InsarSopRecipeId::Sop03Hyp3MintpySbas
+        );
+        assert_eq!(updated.active_l2_engine, InsarL2EngineKind::RemoteSshSlurm);
+
+        // Subsequent update_project_recipe without changing recipe or engine must preserve RemoteSshSlurm.
+        let insp = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(updated.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            insp.manifest.active_recipe_id,
+            InsarSopRecipeId::Sop03Hyp3MintpySbas
+        );
+        assert_eq!(
+            insp.manifest.active_l2_engine,
+            InsarL2EngineKind::RemoteSshSlurm
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

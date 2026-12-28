@@ -525,14 +525,15 @@ pub fn verify_pullback_job_in_ledger(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn pullback_with_profile(
+fn pullback_with_transport_inner(
     rc: &RcS,
     d: &Path,
-    p: &RemoteSshProfileRecord,
+    profile_id: &str,
     r: RemotePullbackIpcRequest,
     ifg: &IfgS,
     proj: &ProjS,
     emit: Option<&InsarEventEmitter>,
+    make_tx: impl FnOnce() -> Res<Arc<dyn RemoteTransportExecutor>>,
     c: &Arc<AtomicBool>,
 ) -> Res<RemotePullbackLandReceipt> {
     let rid = r.spec.run_id.trim();
@@ -546,7 +547,7 @@ pub fn pullback_with_profile(
         r.handle.client_submission_token.trim()
     };
     let (ledger_token, verified_handle) =
-        verify_pullback_job_in_ledger(rc, d, &p.profile_id, lookup_job_id, rid, r.spec.engine)?;
+        verify_pullback_job_in_ledger(rc, d, profile_id, lookup_job_id, rid, r.spec.engine)?;
 
     let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     let stg = d
@@ -557,7 +558,7 @@ pub fn pullback_with_profile(
 
     let a = adapter_for_engine(r.spec.engine)
         .ok_or_else(|| rc_err("REMOTE_ENGINE_UNSUPPORTED", "e"))?;
-    let tx = open_tx(p)?;
+    let tx = make_tx()?;
     let _tx_guard = TransportCloseGuard(Arc::clone(&tx));
     let out = a
         .collect_mintpy_compatible_outputs(&verified_handle, &r.spec, tx.as_ref(), &stg, c)
@@ -584,7 +585,7 @@ pub fn pullback_with_profile(
         &r.spec,
         &verified_handle.slurm_job_id,
         &canon_project_root,
-        &stg,
+        &out.local_qc_dir,
         &m,
         &out,
         rec_recipe,
@@ -600,6 +601,35 @@ pub fn pullback_with_profile(
         });
 
     Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pullback_with_transport(
+    rc: &RcS,
+    d: &Path,
+    profile_id: &str,
+    r: RemotePullbackIpcRequest,
+    ifg: &IfgS,
+    proj: &ProjS,
+    emit: Option<&InsarEventEmitter>,
+    tx: Arc<dyn RemoteTransportExecutor>,
+    c: &Arc<AtomicBool>,
+) -> Res<RemotePullbackLandReceipt> {
+    pullback_with_transport_inner(rc, d, profile_id, r, ifg, proj, emit, || Ok(tx), c)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pullback_with_profile(
+    rc: &RcS,
+    d: &Path,
+    p: &RemoteSshProfileRecord,
+    r: RemotePullbackIpcRequest,
+    ifg: &IfgS,
+    proj: &ProjS,
+    emit: Option<&InsarEventEmitter>,
+    c: &Arc<AtomicBool>,
+) -> Res<RemotePullbackLandReceipt> {
+    pullback_with_transport_inner(rc, d, &p.profile_id, r, ifg, proj, emit, || open_tx(p), c)
 }
 
 pub fn reconcile_active_jobs_with_transport(
@@ -1095,6 +1125,166 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(reconciled.len(), 1);
         assert_eq!(reconciled[0].state, ComputeJobState::Running);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pullback_with_transport_lands_manifest_and_cleans_staging_dir() {
+        use insar_agent::pullback_validator::PULLBACK_MANIFEST_REL_PATH;
+        use sha2::{Digest, Sha256};
+
+        let sha256_hex = |bytes: &[u8]| -> String {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            format!("{:x}", h.finalize())
+        };
+
+        let tmp = std::env::temp_dir().join(format!("eostage_rc_pb_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let app_data = tmp.join("app_data");
+        let project_root = tmp.join("project");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&project_root).unwrap();
+
+        let rc = RcS::new();
+        let ifg = IfgS::new();
+        let proj = ProjS::new();
+        let created = crate::insar_project::create_project(
+            &proj,
+            &app_data,
+            &crate::insar_project::InsarProjectCreateRequest {
+                name: "Pullback E2E".to_owned(),
+                root_dir: project_root.to_string_lossy().to_string(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: Some(crate::insar_project::InsarL2EngineKind::RemoteSshSlurm),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let zone_w = "/gpfs/scratch/u/run_pb_e2e";
+        let tok = RemoteJobLedger::compute_submission_token(
+            &created.project_id,
+            "run_pb_e2e",
+            "deadbeef",
+        );
+        let rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"{}","run_id":"run_pb_e2e","profile_id":"hpc1","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"777001","dependent_job_ids":[],"zone_w_run_dir":"{zone_w}","state":"succeeded","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            created.project_id,
+            &tok[..12]
+        ))
+        .unwrap();
+        rc.shared_ledger(&app_data)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(rec)
+            .unwrap();
+
+        let qc_metrics_bytes = br#"{"schema_version":1,"run_id":"run_pb_e2e","engine":"isce2_tops_stack","sensor":"sentinel-1","unw_count":2,"cor_count":2,"mintpy_velocity_ready":true}"#;
+        let vel_bytes = b"MOCK_GEO_VELOCITY_H5_PAYLOAD";
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "run_id": "run_pb_e2e",
+            "files": [
+                {
+                    "rel_path": "qc_metrics.json",
+                    "byte_size": qc_metrics_bytes.len(),
+                    "sha256": sha256_hex(qc_metrics_bytes),
+                    "is_quicklook_png": false,
+                    "allow_derived_h5": false
+                },
+                {
+                    "rel_path": "geo_velocity.h5",
+                    "byte_size": vel_bytes.len(),
+                    "sha256": sha256_hex(vel_bytes),
+                    "is_quicklook_png": false,
+                    "allow_derived_h5": true
+                }
+            ]
+        });
+
+        let mock = Arc::new(MockSshTransport::new("hpc1", ComputeTargetKind::SlurmHpc));
+        mock.seed_remote_file(
+            format!("{zone_w}/qc/{PULLBACK_MANIFEST_REL_PATH}"),
+            serde_json::to_vec(&manifest_json).unwrap(),
+        );
+        mock.seed_remote_file(
+            format!("{zone_w}/qc/qc_metrics.json"),
+            qc_metrics_bytes.to_vec(),
+        );
+        mock.seed_remote_file(format!("{zone_w}/qc/geo_velocity.h5"), vel_bytes.to_vec());
+
+        let spec: InsarStackJobSpec = serde_json::from_value(serde_json::json!({
+            "engine": "isce2_tops_stack",
+            "project_id": created.project_id,
+            "run_id": "run_pb_e2e",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [24.8, 25.2, 121.3, 121.7],
+            "target_profile_id": "hpc1",
+            "zone_r_slc_dir": "/gpfs/raw/slc",
+            "zone_r_dem_path": "/gpfs/raw/dem.wgs84",
+            "zone_w_run_dir": zone_w,
+            "slurm_partition": "cpu",
+            "slurm_account": null,
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 0,
+            "walltime_hours": 4,
+            "max_pullback_bytes": 524288000,
+            "engine_params": {}
+        }))
+        .unwrap();
+        let handle = SubmittedJobHandle {
+            client_submission_token: tok,
+            slurm_job_id: "777001".to_owned(),
+            slurm_job_name: "eostage_pb".to_owned(),
+            dependent_job_ids: vec![],
+            plan_digest_sha256: "deadbeef".to_owned(),
+            zone_w_run_dir: zone_w.to_owned(),
+            was_reused_existing_job: false,
+        };
+        let req = RemotePullbackIpcRequest {
+            spec,
+            handle,
+            project_root: project_root.clone(),
+            recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+        };
+
+        let receipt = pullback_with_transport(
+            &rc,
+            &app_data,
+            "hpc1",
+            req,
+            &ifg,
+            &proj,
+            None,
+            mock,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .expect("pullback_with_transport must land qc/manifest.json and geo_velocity.h5");
+
+        assert!(receipt.project_updated);
+        assert!(receipt.manifest_registered);
+        assert!(receipt.qc_summary_path.is_file());
+        let vel_landed = receipt
+            .direct_velocity_h5_path
+            .as_ref()
+            .expect("geo_velocity.h5 must be landed");
+        assert!(vel_landed.is_file());
+        assert_eq!(fs::read(vel_landed).unwrap(), vel_bytes);
+
+        // Verify StagingDirGuard cleaned up the temporary staging subdirectory.
+        let staging_root = app_data.join("remote_pullback_staging");
+        if staging_root.is_dir() {
+            assert_eq!(
+                fs::read_dir(&staging_root).unwrap().count(),
+                0,
+                "StagingDirGuard must remove temporary staging directory"
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -505,6 +505,7 @@ pub fn land_validated_pullback(
             Some(&h_dir_str),
             binding,
             run_entry,
+            recipe_id,
         )?;
         Some(updated_manifest.project_id)
     } else {

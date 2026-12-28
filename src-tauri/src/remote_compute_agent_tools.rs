@@ -107,6 +107,23 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         "gpus",
         "walltime_hours",
     ];
+    let submit_req = &[
+        "profile_id",
+        "engine",
+        "project_id",
+        "run_id",
+        "sensor",
+        "aoi_bbox_snwe",
+        "zone_r_slc_dir",
+        "zone_r_dem_path",
+        "zone_w_run_dir",
+        "slurm_partition",
+        "cpus_per_task",
+        "mem_gb",
+        "gpus",
+        "walltime_hours",
+        "expected_plan_digest_sha256",
+    ];
     vec![
         mk_tool(
             "remote_compute_list_profiles",
@@ -130,7 +147,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
             "remote_compute_submit_slurm",
             "Confirm-gated (propose_plan required): submit idempotent SLURM job on remote HPC.",
             spec_props,
-            req,
+            submit_req,
         ),
         mk_tool(
             "remote_compute_cancel_slurm",
@@ -263,13 +280,28 @@ fn parse_spec(i: &Value, t: &str) -> Result<InsarStackJobSpec, Value> {
     })
 }
 
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn validate_input(t: &str, i: &Value) -> Option<Value> {
     if !is_remote_compute_tool(t) {
         return None;
     }
     let r = match t {
         "remote_compute_list_profiles" => Ok(()),
-        "remote_compute_preflight" | "remote_compute_submit_slurm" => parse_spec(i, t).map(|_| ()),
+        "remote_compute_preflight" => parse_spec(i, t).map(|_| ()),
+        "remote_compute_submit_slurm" => parse_spec(i, t).and_then(|_| {
+            let digest = req_s(i, "expected_plan_digest_sha256", t)?;
+            if !is_valid_sha256_hex(digest) {
+                return Err(err_val(
+                    t,
+                    "TOOL_ARGS_INVALID",
+                    "expected_plan_digest_sha256 must be a 64-character lowercase hexadecimal SHA-256 digest",
+                ));
+            }
+            Ok(())
+        }),
         "remote_compute_poll_slurm" | "remote_compute_cancel_slurm" => req_s(i, "profile_id", t)
             .and_then(|_| req_s(i, "client_submission_token", t).map(|_| ())),
         "remote_compute_pullback_results" => [
@@ -681,7 +713,7 @@ mod tests {
             "mem_gb": 32,
             "gpus": 1,
             "walltime_hours": 6,
-            "expected_plan_digest_sha256": "abc123"
+            "expected_plan_digest_sha256": "a".repeat(64)
         });
         assert!(validate_input("remote_compute_submit_slurm", &valid_submit).is_none());
         // Without frozen plan digest, execution validation must reject!
@@ -697,7 +729,7 @@ mod tests {
         assert_eq!(ann["raw_slc_pullback_forbidden"], json!(true));
         assert_eq!(ann["estimated_core_hours"], json!(48.0));
         assert_eq!(ann["estimated_gpu_hours"], json!(6.0));
-        assert_eq!(ann["expected_plan_digest_sha256"], json!("abc123"));
+        assert_eq!(ann["expected_plan_digest_sha256"], json!("a".repeat(64)));
         assert!(ann.contains_key(REMOTE_COMPUTE_PLAN_DIGEST_FIELD));
 
         let mut approved = valid_submit.clone();
@@ -756,6 +788,82 @@ mod tests {
         assert_eq!(
             redacted["direct_velocity_h5_rel_path"],
             json!("03_Ifg_Stacks/remote_isce2_r1/derived/geo_velocity.h5")
+        );
+    }
+
+    #[test]
+    fn submit_slurm_schema_and_validation_require_64_char_lowercase_hex_digest() {
+        let submit_tool = extension_tools()
+            .into_iter()
+            .find(|t| t.name == "remote_compute_submit_slurm")
+            .expect("remote_compute_submit_slurm must be registered");
+        let required = submit_tool.input_schema["required"]
+            .as_array()
+            .expect("required array");
+        assert!(
+            required
+                .iter()
+                .any(|v| v.as_str() == Some("expected_plan_digest_sha256")),
+            "remote_compute_submit_slurm schema must require expected_plan_digest_sha256"
+        );
+
+        let base_submit = json!({
+            "profile_id": "hpc-a",
+            "engine": "isce2_tops_stack",
+            "project_id": "proj-1",
+            "run_id": "run-1",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [30.0, 31.0, 100.0, 101.0],
+            "zone_r_slc_dir": "/data/slc",
+            "zone_r_dem_path": "/data/dem.wgs84",
+            "zone_w_run_dir": "/scratch/u/run-1",
+            "slurm_partition": "gpu",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 1,
+            "walltime_hours": 6
+        });
+        // Missing digest must be rejected in validate_input, annotate_plan_step, and validate_execution_input.
+        let err_missing = validate_input("remote_compute_submit_slurm", &base_submit)
+            .expect("missing digest must be rejected");
+        assert_eq!(err_missing["code"], "TOOL_ARGS_INVALID");
+        assert!(annotate_plan_step("remote_compute_submit_slurm", &base_submit).is_err());
+        let exec_missing = validate_execution_input("remote_compute_submit_slurm", &base_submit)
+            .expect("missing digest must be rejected at execution");
+        assert_eq!(exec_missing["code"], "TOOL_ARGS_INVALID");
+
+        // Malformed digests (empty, short, uppercase hex, non-hex) must all be rejected.
+        for bad in [
+            "".to_owned(),
+            "abc123".to_owned(),
+            "A".repeat(64),
+            format!("{}g", "0".repeat(63)),
+            "0".repeat(63),
+            "0".repeat(65),
+        ] {
+            let mut payload = base_submit.clone();
+            payload
+                .as_object_mut()
+                .unwrap()
+                .insert("expected_plan_digest_sha256".into(), json!(bad));
+            let err = validate_input("remote_compute_submit_slurm", &payload)
+                .expect("malformed digest must be rejected");
+            assert_eq!(err["code"], "TOOL_ARGS_INVALID");
+            assert!(annotate_plan_step("remote_compute_submit_slurm", &payload).is_err());
+        }
+
+        // Valid 64-char lowercase hex digest is accepted.
+        let valid_digest = "0123456789abcdef".repeat(4);
+        let mut valid_payload = base_submit;
+        valid_payload
+            .as_object_mut()
+            .unwrap()
+            .insert("expected_plan_digest_sha256".into(), json!(valid_digest));
+        assert!(validate_input("remote_compute_submit_slurm", &valid_payload).is_none());
+        assert!(
+            annotate_plan_step("remote_compute_submit_slurm", &valid_payload)
+                .unwrap()
+                .is_some()
         );
     }
 }

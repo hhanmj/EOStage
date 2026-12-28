@@ -916,6 +916,7 @@ fn run_worker_sync_with_logs(
             "MINTPY_TROPO_STAGE_FAILED" => "MINTPY_TROPO_STAGE_FAILED",
             "MINTPY_TROPO_OUTPUT_MISSING" => "MINTPY_TROPO_OUTPUT_MISSING",
             "RESULT_NOT_READY" => "RESULT_NOT_READY",
+            "REMOTE_TIMESERIES_NOT_PULLED_BACK" => "REMOTE_TIMESERIES_NOT_PULLED_BACK",
             "EXPORT_EMPTY_DATA" => "EXPORT_EMPTY_DATA",
             "NISAR_GUNW_EMPTY_STACK" => "NISAR_GUNW_EMPTY_STACK",
             "NISAR_GUNW_INVALID_FREQUENCY" => "NISAR_GUNW_INVALID_FREQUENCY",
@@ -3845,6 +3846,83 @@ pub fn run_pipeline_with_events(
     }
 }
 
+/// Safely validates a `mintpy_handoff.json` landed by a remote HPC pullback inside `ws`
+/// (or its enclosing EOStage InSAR project root) without allowing symlink or path-traversal escape.
+fn resolve_safe_remote_handoff_velocity(ws: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let handoff_path = ws.join("mintpy_handoff.json");
+    let handoff_meta = fs::symlink_metadata(&handoff_path).ok()?;
+    if handoff_meta.file_type().is_symlink() || !handoff_meta.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&handoff_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let vel_str = val
+        .get("direct_velocity_h5")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let vel_path = PathBuf::from(vel_str);
+    if !vel_path.is_absolute()
+        || vel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let vel_meta = fs::symlink_metadata(&vel_path).ok()?;
+    if vel_meta.file_type().is_symlink() || !vel_meta.is_file() {
+        return None;
+    }
+    let vel_dir = vel_path.parent()?.to_path_buf();
+    let dir_meta = fs::symlink_metadata(&vel_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let canon_ws = fs::canonicalize(ws).ok()?;
+    let canon_vel = fs::canonicalize(&vel_path).ok()?;
+    let mut allowed = canon_vel.starts_with(&canon_ws);
+    if !allowed {
+        // Remote pullback workspaces live under `<project_root>/04_Inversion_Runs/<run_dir>`
+        // and reference landed velocity products under `<project_root>/03_Ifg_Stacks/<stack>/derived/`.
+        if let Some(runs_dir) = canon_ws.parent() {
+            if runs_dir.file_name().and_then(|n| n.to_str()) == Some("04_Inversion_Runs") {
+                if let Some(project_root) = runs_dir.parent() {
+                    let manifest_path =
+                        project_root.join(crate::insar_project::INSAR_PROJECT_MANIFEST_FILENAME);
+                    if let Ok(m) = fs::symlink_metadata(&manifest_path) {
+                        if !m.file_type().is_symlink() && m.is_file() {
+                            if let Ok(canon_root) = fs::canonicalize(project_root) {
+                                allowed = canon_vel.starts_with(&canon_root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !allowed {
+        return None;
+    }
+    let run_id = val
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("remote_hpc")
+        .to_owned();
+    Some((canon_vel, vel_dir, run_id))
+}
+
+fn resolve_mintpy_dir_for_query(ws: &Path) -> PathBuf {
+    let standard = ws.join("mintpy");
+    if standard.is_dir() {
+        return standard;
+    }
+    resolve_safe_remote_handoff_velocity(ws)
+        .map(|(_, vel_dir, _)| vel_dir)
+        .unwrap_or(standard)
+}
+
 pub fn get_run_status(
     runtime: &InsarMintpyRuntimeState,
     workspace_dir: &str,
@@ -3874,6 +3952,47 @@ pub fn get_run_status(
         .join(EOSTAGE_META_DIR)
         .join(RUN_STATUS_FILENAME);
     if !persisted_path.is_file() {
+        if let Some((vel_path, vel_dir, run_id)) = resolve_safe_remote_handoff_velocity(&ws) {
+            let updated_at = fs::metadata(&vel_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let cfg_candidate = ws.join("recommended_mintpy.cfg");
+            let cfg_path = if cfg_candidate.is_file() {
+                cfg_candidate.to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+            let synthesized_run_id = if run_id.starts_with("remote_") {
+                run_id
+            } else {
+                format!("remote_{run_id}")
+            };
+            let status = InsarPipelineRunStatus {
+                run_id: synthesized_run_id,
+                workspace_dir: key.clone(),
+                mintpy_dir: vel_dir.to_string_lossy().to_string(),
+                state: "completed".to_owned(),
+                current_step: None,
+                stages: Vec::new(),
+                cfg_path,
+                timeseries_base_path: None,
+                timeseries_base_sha256: None,
+                peak_memory_bytes: None,
+                mode_quality: None,
+                custom_cfg_hash: None,
+                custom_cfg_tropo: None,
+                updated_at,
+                error: None,
+                logs_tail: vec![format!(
+                    "Remote HPC pullback ready: direct velocity product landed at {}",
+                    vel_path.display()
+                )],
+            };
+            runtime.record_status(&key, &status);
+            return Ok(status);
+        }
         return Err(insar_err(
             "INSAR_RUN_NOT_FOUND",
             "该工作区尚无 MintPy 运行状态记录。",
@@ -3993,24 +4112,7 @@ pub fn query_result(
 
     let allow_temp = cfg!(test);
     let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
-    let mintpy_dir = {
-        let standard = ws.join("mintpy");
-        if standard.is_dir() {
-            standard
-        } else {
-            fs::read_to_string(ws.join("mintpy_handoff.json"))
-                .ok()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .and_then(|val| {
-                    val.get("direct_velocity_h5")
-                        .and_then(|v| v.as_str())
-                        .map(PathBuf::from)
-                        .and_then(|p| p.parent().map(Path::to_path_buf))
-                        .filter(|p| p.is_dir())
-                })
-                .unwrap_or(standard)
-        }
-    };
+    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
     let derived_dir = mintpy_dir.join("derived");
     let req_uid = format!(
         "{}_{}",
@@ -4104,7 +4206,7 @@ pub fn query_pixel(
     req: &InsarQueryPixelRequest,
 ) -> Result<serde_json::Value, ShellError> {
     let ws = validate_insar_dir(&req.workspace_dir, true, "工作区目录")?;
-    let mintpy_dir = ws.join("mintpy");
+    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
@@ -6532,5 +6634,141 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert_eq!(err.code, "INSAR_UNSAFE_PATH");
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn get_run_status_synthesizes_completed_for_landed_remote_handoff_and_rejects_escape() {
+        let project_root = temp_test_dir("remote_handoff_proj");
+        let outside_dir = temp_test_dir("remote_handoff_outside");
+        let ws = project_root.join("04_Inversion_Runs").join("remote_run_01");
+        let derived = project_root
+            .join("03_Ifg_Stacks")
+            .join("remote_isce2_run_01")
+            .join("derived");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&derived).unwrap();
+        fs::write(
+            project_root.join(crate::insar_project::INSAR_PROJECT_MANIFEST_FILENAME),
+            "{}",
+        )
+        .unwrap();
+        let vel_h5 = derived.join("geo_velocity.h5");
+        fs::write(&vel_h5, b"mock_h5").unwrap();
+        fs::write(
+            ws.join("mintpy_handoff.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_id": "run_01",
+                "direct_velocity_h5": vel_h5.to_string_lossy().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let runtime = InsarMintpyRuntimeState::new();
+        let status = get_run_status(&runtime, &ws.to_string_lossy())
+            .expect("remote handoff should synthesize completed status");
+        assert_eq!(status.state, "completed");
+        assert_eq!(status.run_id, "remote_run_01");
+        assert_eq!(PathBuf::from(&status.mintpy_dir), derived);
+        assert!(status
+            .logs_tail
+            .iter()
+            .any(|l| l.contains("Remote HPC pullback ready")));
+
+        // Verify outside-of-project direct_velocity_h5 is rejected.
+        let outside_vel = outside_dir.join("geo_velocity.h5");
+        fs::write(&outside_vel, b"outside_h5").unwrap();
+        let escape_ws = project_root.join("04_Inversion_Runs").join("remote_escape");
+        fs::create_dir_all(&escape_ws).unwrap();
+        fs::write(
+            escape_ws.join("mintpy_handoff.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_id": "escape_01",
+                "direct_velocity_h5": outside_vel.to_string_lossy().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = get_run_status(&runtime, &escape_ws.to_string_lossy())
+            .expect_err("outside direct_velocity_h5 must not synthesize completed status");
+        assert_eq!(err.code, "INSAR_RUN_NOT_FOUND");
+
+        let _ = fs::remove_dir_all(&project_root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn worker_supports_remote_geo_velocity_without_timeseries_and_errors_on_pixel_query() {
+        let tmp = temp_test_dir("worker_remote_geo_vel");
+        let worker_path = tmp.join("insar_mintpy_worker.py");
+        fs::write(&worker_path, WORKER_PY).unwrap();
+        let mintpy_dir = tmp.join("derived");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+
+        let script = concat!(
+            "import importlib.util, json, sys\n",
+            "from pathlib import Path\n",
+            "worker_path = Path(sys.argv[1])\n",
+            "mintpy_dir = Path(sys.argv[2])\n",
+            "spec = importlib.util.spec_from_file_location('insar_mintpy_worker', worker_path)\n",
+            "mod = importlib.util.module_from_spec(spec)\n",
+            "spec.loader.exec_module(mod)\n",
+            "geo_dir = mintpy_dir / 'geo'\n",
+            "geo_dir.mkdir(parents=True, exist_ok=True)\n",
+            "vel_file = mintpy_dir / 'geo_velocity.h5'\n",
+            "tcoh_file = geo_dir / 'geo_temporalCoherence.h5'\n",
+            "vel_file.write_bytes(b'placeholder')\n",
+            "tcoh_file.write_bytes(b'placeholder')\n",
+            "vel_p, ts_p, msk_p = mod.resolve_active_result_files(mintpy_dir, require_timeseries=False)\n",
+            "assert vel_p == vel_file, f'expected {vel_file}, got {vel_p}'\n",
+            "assert ts_p is None, f'expected None ts_p, got {ts_p}'\n",
+            "assert msk_p is None\n",
+            "assert mod.resolve_temporal_coherence_file(mintpy_dir) == tcoh_file\n",
+            "try:\n",
+            "    import h5py, matplotlib, numpy as np, pyproj\n",
+            "except ImportError:\n",
+            "    print(json.dumps({'pure_python_ok': True, 'h5py_tested': False}))\n",
+            "    sys.exit(0)\n",
+            "with h5py.File(vel_file, 'w') as f:\n",
+            "    f.create_dataset('velocity', data=np.full((8, 8), 0.015, dtype=np.float32))\n",
+            "    f.attrs['X_FIRST'] = '121.0'\n",
+            "    f.attrs['Y_FIRST'] = '25.1'\n",
+            "    f.attrs['X_STEP'] = '0.001'\n",
+            "    f.attrs['Y_STEP'] = '-0.001'\n",
+            "    f.attrs['EPSG'] = '4326'\n",
+            "    f.attrs['UNIT'] = 'm/year'\n",
+            "preview = mintpy_dir / 'preview.png'\n",
+            "overlay = mintpy_dir / 'overlay.png'\n",
+            "res = mod.mode_query_result({'mintpy_dir': str(mintpy_dir), 'preview_path': str(preview), 'map_overlay_path': str(overlay)})\n",
+            "assert res['ok'] is True\n",
+            "assert res['dates'] == []\n",
+            "assert res['epoch_count'] == 0\n",
+            "assert res['timeseries_h5_path'] is None\n",
+            "assert preview.is_file()\n",
+            "try:\n",
+            "    mod.mode_query_pixel({'mintpy_dir': str(mintpy_dir), 'row': 2, 'col': 2})\n",
+            "    raise AssertionError('mode_query_pixel must fail when timeseries.h5 is absent')\n",
+            "except mod.WorkerError as exc:\n",
+            "    assert exc.code == 'REMOTE_TIMESERIES_NOT_PULLED_BACK', f'unexpected code {exc.code}'\n",
+            "    assert 'remote HPC' in exc.message\n",
+            "print(json.dumps({'pure_python_ok': True, 'h5py_tested': True}))\n"
+        );
+        let py = std::env::var("INSAR_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let out = std::process::Command::new(&py)
+            .arg("-c")
+            .arg(script)
+            .arg(&worker_path)
+            .arg(&mintpy_dir)
+            .output()
+            .expect("python3 should execute worker unit test");
+        assert!(
+            out.status.success(),
+            "worker remote geo_velocity test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
