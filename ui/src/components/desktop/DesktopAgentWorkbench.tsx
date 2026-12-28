@@ -39,6 +39,26 @@ import type {
   SteerItem,
   WorkspaceDetailView,
 } from "@/shell/api/workspaceComputeTypes";
+import { codeRunnerListScripts } from "@/lib/codeRunnerClient";
+import type {
+  CodeRunnerArtifactUpdatedEvent,
+  CodeRunnerFixContext,
+  ExecutableScriptArtifact,
+} from "@/shell/api/codeRunnerTypes";
+import {
+  formatCodeRunnerFixPrompt,
+  resolveWorkspaceRootDir,
+  upsertCodeRunnerArtifactsToMapLayerRegistry,
+} from "./codeRunner/codeRunnerMapBridge";
+import {
+  setScriptRegisteredLayers,
+  subscribeGlobalCodeRunnerArtifactUpdated,
+} from "./codeRunner/codeRunnerSessionStore";
+import {
+  getMapLayerRegistrySnapshot,
+  selectWorkspaceBucket,
+} from "@/lib/mapLayers/mapLayerRegistry";
+import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -158,7 +178,7 @@ import {
   hasHydratedSessionArtifact,
   hydrateSessionArtifactsOnLoad,
 } from "@/lib/sessionArtifactHydration";
-import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
+import { GeeScriptConfirmCard, type GeeOpenInCodeRunnerPayload } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
@@ -1845,11 +1865,6 @@ export function DesktopAgentWorkbench({
     startUnifiedPanelDrag(e, { startCollapsed: false });
   };
 
-  const handleExpandHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (panelMode !== "docked") return;
-    startUnifiedPanelDrag(e, { startCollapsed: true });
-  };
-
   const handleSeparatorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const currentW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
     const sidebar = splitContainerRef.current
@@ -1886,6 +1901,10 @@ export function DesktopAgentWorkbench({
     return "map";
   });
   const [filesPanelSelectedPath, setFilesPanelSelectedPath] = useState<string | null>(null);
+  const [sessionScripts, setSessionScripts] = useState<ExecutableScriptArtifact[]>([]);
+  const [filesPanelSelectedScriptId, setFilesPanelSelectedScriptId] = useState<string | null>(null);
+  const [inlineCodeRunnerScript, setInlineCodeRunnerScript] = useState<InlineCodeRunnerScriptOverride | null>(null);
+  const [lineageRefreshNonce, setLineageRefreshNonce] = useState(0);
   const [auxPaneTabs, setAuxPaneTabs] = useState<McpAuxPaneDescriptor[]>([]);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
@@ -2083,6 +2102,7 @@ export function DesktopAgentWorkbench({
       if (file.path) {
         setFilesPanelSelectedPath(file.path);
       }
+      setFilesPanelSelectedScriptId(null);
       setPanelTab("files");
       setDragPanelCollapsed(false);
       setPanelIntent("file-preview");
@@ -2091,6 +2111,8 @@ export function DesktopAgentWorkbench({
     },
     [onPanelOpenChange]
   );
+
+
 
   const handleOpenAuxPane = useCallback(
     (descriptor: {
@@ -2853,8 +2875,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }) => {
       openSplitPanel("map");
       if (opts?.preferGeeLayerZoom) {
+        if (opts.bbox) {
+          triggerFocusBounds(opts.bbox);
+          return;
+        }
+        const registryBucket = selectWorkspaceBucket(
+          getMapLayerRegistrySnapshot(),
+          agentMapWorkspaceId
+        );
+        let registryBbox: [number, number, number, number] | null = null;
+        for (const layerId of registryBucket.order) {
+          const layer = registryBucket.layersById[layerId];
+          if (
+            !layer ||
+            (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
+          ) {
+            continue;
+          }
+          const candidate =
+            layer.bbox ??
+            (layer.renderSpec.renderKind === "raster_image" ||
+            layer.renderSpec.renderKind === "raster_tiles"
+              ? layer.renderSpec.bounds
+              : null);
+          if (candidate && candidate.every(Number.isFinite)) {
+            registryBbox = candidate;
+            break;
+          }
+        }
+        if (!registryBbox && registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
+          registryBbox = registryBucket.zoomCommand.bbox;
+        }
         const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
-        const targetBbox = geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
+        const targetBbox =
+          registryBbox ?? geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
         if (targetBbox && targetBbox.every(Number.isFinite)) {
           triggerFocusBounds({
             west: targetBbox[0],
@@ -2863,10 +2917,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
             north: targetBbox[3],
             crs: "EPSG:4326",
           });
-          return;
-        }
-        if (opts.bbox) {
-          triggerFocusBounds(opts.bbox);
           return;
         }
         if (workbenchAoi) {
@@ -3732,6 +3782,166 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  const activeWorkspaceRootDir = resolveWorkspaceRootDir(
+    activeWorkspaceV2?.workspace.root_dir,
+    activeWorkspaceV2?.workspace.scratch_root
+  );
+  const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
+  codeRunnerScriptsRef.current = sessionScripts;
+  const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
+  inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
+  const codeRunnerScriptRegistryRef = useRef<
+    Map<string, { artifact: ExecutableScriptArtifact; workspaceRootDir: string | null }>
+  >(new Map());
+  const upsertedCodeRunnerKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const wsKey = activeWorkspaceV2Id ?? "__inline__";
+    for (const s of sessionScripts) {
+      codeRunnerScriptRegistryRef.current.set(`${wsKey}::${s.script_id}`, {
+        artifact: s,
+        workspaceRootDir: activeWorkspaceRootDir,
+      });
+    }
+    if (inlineCodeRunnerScript) {
+      codeRunnerScriptRegistryRef.current.set(
+        `${wsKey}::${inlineCodeRunnerScript.artifact.script_id}`,
+        {
+          artifact: inlineCodeRunnerScript.artifact,
+          workspaceRootDir: activeWorkspaceRootDir,
+        }
+      );
+    }
+  }, [activeWorkspaceV2Id, activeWorkspaceRootDir, sessionScripts, inlineCodeRunnerScript]);
+
+  useEffect(() => {
+    setInlineCodeRunnerScript(null);
+    setFilesPanelSelectedScriptId(null);
+  }, [activeSessionId, activeWorkspaceV2Id]);
+
+  useEffect(() => {
+    if (!activeWorkspaceV2Id) {
+      setSessionScripts([]);
+      return;
+    }
+    let cancelled = false;
+    void codeRunnerListScripts(activeWorkspaceV2Id, activeSessionId)
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setSessionScripts(list);
+      })
+      .catch(() => {
+        // Non-fatal outside Tauri runtime or when workspace has no scripts yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceV2Id, activeSessionId, panelTab]);
+
+  const handleCodeRunnerArtifactUpdated = useCallback(
+    (
+      artifact: ExecutableScriptArtifact,
+      event: CodeRunnerArtifactUpdatedEvent,
+      sourceWorkspaceId?: string,
+      sourceWorkspaceRootDir?: string | null
+    ) => {
+      const wsKey = sourceWorkspaceId ?? activeWorkspaceV2Id ?? "__inline__";
+      const dedupeKey = `${wsKey}::${event.script_id}::${event.run_id}::${event.lineage_entry_id ?? ""}`;
+      if (upsertedCodeRunnerKeysRef.current.has(dedupeKey)) return;
+      upsertedCodeRunnerKeysRef.current.add(dedupeKey);
+      const targetMapWorkspaceId: MapWorkspaceId = artifact.session_id
+        ? `agent:${artifact.session_id}`
+        : agentMapWorkspaceId;
+      void upsertCodeRunnerArtifactsToMapLayerRegistry(targetMapWorkspaceId, artifact, event, {
+        autoZoom: false,
+        workspaceRootDir: sourceWorkspaceRootDir ?? activeWorkspaceRootDir,
+      })
+        .then((res) => {
+          setScriptRegisteredLayers(wsKey, artifact.script_id, res.count, res.bounds);
+        })
+        .catch(() => {
+          setScriptRegisteredLayers(wsKey, artifact.script_id, 0, null);
+        });
+      setLineageRefreshNonce((n) => n + 1);
+    },
+    [activeWorkspaceV2Id, activeWorkspaceRootDir, agentMapWorkspaceId]
+  );
+
+  useEffect(() => {
+    return subscribeGlobalCodeRunnerArtifactUpdated((event, wsId) => {
+      const registered = codeRunnerScriptRegistryRef.current.get(`${wsId}::${event.script_id}`);
+      if (registered) {
+        handleCodeRunnerArtifactUpdated(
+          registered.artifact,
+          event,
+          wsId,
+          registered.workspaceRootDir
+        );
+        return;
+      }
+      const activeWsKey = activeWorkspaceV2Id ?? "__inline__";
+      if (wsId !== activeWsKey) return;
+      const matched =
+        codeRunnerScriptsRef.current.find((s) => s.script_id === event.script_id) ??
+        (inlineCodeRunnerScriptRef.current?.artifact.script_id === event.script_id
+          ? inlineCodeRunnerScriptRef.current.artifact
+          : null);
+      if (!matched) return;
+      handleCodeRunnerArtifactUpdated(matched, event, wsId, activeWorkspaceRootDir);
+    });
+  }, [activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
+
+  const handleOpenGeeInCodeRunner = useCallback(
+    (payload: GeeOpenInCodeRunnerPayload) => {
+      const existing = payload.scriptId
+        ? codeRunnerScriptsRef.current.find((s) => s.script_id === payload.scriptId) ?? null
+        : null;
+      if (existing) {
+        setInlineCodeRunnerScript(null);
+        setFilesPanelSelectedScriptId(existing.script_id);
+        setFilesPanelSelectedPath(existing.script_rel_path);
+      } else {
+        const scriptId =
+          payload.scriptId ||
+          (payload.approvalId ? `gee_${payload.approvalId}` : `gee_inline_${Date.now()}`);
+        const ext = payload.language === "javascript" ? "js" : "py";
+        const relPath = `scripts/gee/${scriptId.replace(/[^a-zA-Z0-9_-]+/g, "_")}.${ext}`;
+        const artifact: ExecutableScriptArtifact = {
+          schema_version: 1,
+          script_id: scriptId,
+          title: payload.title,
+          session_id: activeSessionId,
+          target: {
+            kind: "cloud_gee",
+            language: payload.language,
+            project_id: payload.projectId ?? null,
+            bbox: payload.bbox ?? [-180, -85, 180, 85],
+            scale_m: payload.scaleM ?? null,
+          },
+          script_rel_path: relPath,
+          current_version: 1,
+          parameters: [],
+          zone_r_inputs: [],
+          zone_w_output: {
+            workspace_id: activeWorkspaceV2Id ?? "__inline__",
+            output_rel_dir: `outputs/code_runs/${scriptId}`,
+            expected_layers: [],
+          },
+          timeout_sec: 120,
+          created_at_utc: new Date().toISOString(),
+          updated_at_utc: new Date().toISOString(),
+        };
+        setInlineCodeRunnerScript({ artifact, code: payload.code, revisions: [] });
+        setFilesPanelSelectedScriptId(scriptId);
+        setFilesPanelSelectedPath(relPath);
+      }
+      setPanelTab("files");
+      setDragPanelCollapsed(false);
+      setPanelIntent("file-preview");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [activeSessionId, activeWorkspaceV2Id, onPanelOpenChange]
+  );
   useEffect(() => {
     setLineageDrawerState((prev) => {
       if (!prev.open && prev.workspaceId === null && prev.runId === null) {
@@ -8132,15 +8342,56 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
           {panelTab === "files" && (
             <div className="flex h-full min-h-0 flex-col">
-              <div className="min-h-0 flex-1 overflow-auto">
+              <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
                 <ArtifactFilesPanel
                   files={sessionExportedFiles}
                   selectedPath={filesPanelSelectedPath}
                   onSelectPath={setFilesPanelSelectedPath}
+                  workspaceId={activeWorkspaceV2Id}
+                  sessionId={activeSessionId}
+                  scripts={sessionScripts}
+                  selectedScriptId={filesPanelSelectedScriptId}
+                  onSelectScriptId={setFilesPanelSelectedScriptId}
+                  inlineScriptOverride={inlineCodeRunnerScript}
+                  onNavigateToMap={(bounds) =>
+                    void handleFocusScenesOnMap({
+                      preferGeeLayerZoom: true,
+                      bbox: bounds
+                        ? {
+                            west: bounds[0],
+                            south: bounds[1],
+                            east: bounds[2],
+                            north: bounds[3],
+                            crs: "EPSG:4326",
+                          }
+                        : undefined,
+                    })
+                  }
+                  onArtifactUpdated={(art, ev) =>
+                    handleCodeRunnerArtifactUpdated(art, ev, activeWorkspaceV2Id ?? "__inline__", activeWorkspaceRootDir)
+                  }
+                  onScriptVersionChanged={(scriptId, ver) => {
+                    setSessionScripts((prev) =>
+                      prev.map((s) => (s.script_id === scriptId ? { ...s, current_version: ver } : s))
+                    );
+                  }}
+                  onSendErrorToAgent={(ctx: CodeRunnerFixContext) => {
+                    const prompt = formatCodeRunnerFixPrompt(ctx);
+                    if (
+                      (!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) &&
+                      !isSteering &&
+                      !channelReadiness.disabled
+                    ) {
+                      void handleSendText(prompt);
+                    } else {
+                      setInputText(prompt);
+                    }
+                  }}
                 />
               </div>
               <GeoComputeLineagePanel
-                workspaceId={activeWorkspaceV2?.workspace.workspace_id ?? null}
+                key={lineageRefreshNonce}
+                workspaceId={activeWorkspaceV2Id}
                 onOpenLineageDrawer={(wsId, runId) =>
                   setLineageDrawerState({ open: true, workspaceId: wsId, runId: runId ?? null })
                 }
@@ -9407,6 +9658,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onViewOnMap={() =>
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
                                 }
+                                onOpenInCodeRunner={handleOpenGeeInCodeRunner}
                               />
                             </div>
                           );
@@ -9874,27 +10126,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
           {/* 右侧面板 */}
           {renderSidePanel()}
-
-          {/* 地图收起后的一键展开入口（带 Magnetic Peek 磁吸微探出） */}
-          {!isPanelOpen && (
-            <button
-              type="button"
-              data-testid="agent-expand-map-handle"
-              onPointerDown={handleExpandHandlePointerDown}
-              onClick={() => {
-                if (suppressNextExpandClickRef.current) {
-                  suppressNextExpandClickRef.current = false;
-                  return;
-                }
-                handleOpenPanel("button");
-              }}
-              aria-label={t("shell.titlebar.expandMap")}
-              title={t("shell.titlebar.expandMap")}
-              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-ew-resize transition-colors group"
-            >
-              <ChevronLeft className="w-3.5 h-3.5 sp-peek-arrow" />
-            </button>
-          )}
         </div>
       </div>
 

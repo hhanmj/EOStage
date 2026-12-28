@@ -996,11 +996,17 @@ pub struct NisarMintpyCfgOptions<'a> {
     pub ref_lalo: &'a str,
     pub unwrap_method: &'a str,
     pub unwrap_conn_comp_min_area: Option<f64>,
+    pub unwrap_error_bridge_pts_radius: Option<u32>,
+    pub unwrap_error_ramp: Option<&'a str>,
     pub weight_func: &'a str,
     pub mask_dataset: &'a str,
     pub mask_thresh: f64,
     pub tropo_method: &'a str,
     pub is_gslc: bool,
+    pub solid_earth_tides: bool,
+    pub deramp: &'a str,
+    pub topographic_residual: bool,
+    pub topographic_residual_step_func_date: Option<&'a str>,
 }
 
 /// Generates a portable relative-path MintPy `smallbaselineApp.cfg` for an adapted NISAR L2 GUNW stack.
@@ -1093,7 +1099,23 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(100.0)
         ));
-        lines.push("mintpy.unwrapError.bridgePtsRadius = 5".to_owned());
+        let radius = opts
+            .unwrap_error_bridge_pts_radius
+            .filter(|v| *v > 0)
+            .unwrap_or(5);
+        lines.push(format!("mintpy.unwrapError.bridgePtsRadius = {radius}"));
+    }
+    if unwrap_method != "no" {
+        if let Some(ramp) = opts
+            .unwrap_error_ramp
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+        {
+            lines.push(format!(
+                "mintpy.unwrapError.ramp       = {}",
+                ramp.to_ascii_lowercase()
+            ));
+        }
     }
     let tropo_lines = match tropo_method {
         "pyaps" => vec![
@@ -1110,18 +1132,40 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
         }
         _ => vec!["mintpy.troposphericDelay.method = no".to_owned()],
     };
+    let solid_earth_tides = if opts.solid_earth_tides { "yes" } else { "no" };
+    let deramp = match opts.deramp.trim().to_ascii_lowercase().as_str() {
+        "linear" => "linear",
+        "quadratic" => "quadratic",
+        _ => "no",
+    };
+    let topo_residual = if opts.topographic_residual {
+        "yes"
+    } else {
+        "no"
+    };
     lines.extend([
         format!("mintpy.networkInversion.weightFunc = {weight_func}"),
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        "mintpy.solidEarthTides        = no".to_owned(),
+        format!("mintpy.solidEarthTides        = {solid_earth_tides}"),
     ]);
     lines.extend(tropo_lines);
     lines.extend([
-        "mintpy.deramp                 = no".to_owned(),
-        "mintpy.topographicResidual    = no".to_owned(),
+        format!("mintpy.deramp                 = {deramp}"),
+        format!("mintpy.topographicResidual    = {topo_residual}"),
     ]);
+    if opts.topographic_residual {
+        if let Some(step_dates) = opts
+            .topographic_residual_step_func_date
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!(
+                "mintpy.topographicResidual.stepFuncDate = {step_dates}"
+            ));
+        }
+    }
     lines.join("\n") + "\n"
 }
 
@@ -1542,11 +1586,17 @@ mod tests {
             ref_lalo: "auto",
             unwrap_method: "no",
             unwrap_conn_comp_min_area: None,
+            unwrap_error_bridge_pts_radius: None,
+            unwrap_error_ramp: None,
             weight_func: "var",
             mask_dataset: "coherence",
             mask_thresh: 0.4,
             tropo_method: "no",
             is_gslc: false,
+            solid_earth_tides: false,
+            deramp: "no",
+            topographic_residual: false,
+            topographic_residual_step_func_date: None,
         });
         assert!(cfg.contains("mintpy.load.processor         = nisar"));
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gunw"));
@@ -1564,11 +1614,17 @@ mod tests {
             ref_lalo: "auto",
             unwrap_method: "no",
             unwrap_conn_comp_min_area: None,
+            unwrap_error_bridge_pts_radius: None,
+            unwrap_error_ramp: None,
             weight_func: "var",
             mask_dataset: "coherence",
             mask_thresh: 0.4,
             tropo_method: "no",
             is_gslc: true,
+            solid_earth_tides: false,
+            deramp: "no",
+            topographic_residual: false,
+            topographic_residual_step_func_date: None,
         });
         assert!(gslc_cfg.contains("# EOStage-Source: nisar_l2_gslc"));
         assert!(!gslc_cfg.contains("# EOStage-Source: nisar_l2_gunw"));

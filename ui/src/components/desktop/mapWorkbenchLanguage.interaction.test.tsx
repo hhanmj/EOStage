@@ -128,7 +128,7 @@ test("English map workbench labels cover search, column strips, and result rows"
   assert.ok(view.getByRole("region", { name: "Map" }));
 
   fireEvent.click(view.getByRole("button", { name: "Collapse results" }));
-  assert.ok(view.getByRole("button", { name: "Expand results" }));
+  assert.ok(view.getByRole("button", { name: /^Show results sidebar/ }));
   assert.equal(document.documentElement.lang, "en");
 });
 
@@ -143,7 +143,7 @@ test("Japanese map workbench labels cover search, column strips, and result rows
   assert.ok(view.getByRole("region", { name: "地図" }));
 
   fireEvent.click(view.getByRole("button", { name: "結果を折りたたむ" }));
-  assert.ok(view.getByRole("button", { name: "結果を展開" }));
+  assert.ok(view.getByRole("button", { name: /^検索結果サイドバーを表示/ }));
   assert.equal(document.documentElement.lang, "ja");
 });
 

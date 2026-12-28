@@ -99,6 +99,13 @@ export interface InsarPipelineConfigParams {
   nisar_apply_ionosphere_correction?: boolean;
   nisar_frequency?: "A" | "B" | string;
   nisar_polarization?: string | null;
+  solid_earth_tides?: boolean;
+  deramp?: "no" | "linear" | "quadratic" | string;
+  topographic_residual?: boolean;
+  topographic_residual_step_func_date?: string | null;
+  unwrap_error_ramp?: "no" | "linear" | "quadratic" | string;
+  unwrap_error_bridge_pts_radius?: number;
+  study_area_preset_id?: string | null;
 }
 
 export type InsarPipelineEvent =
@@ -172,6 +179,7 @@ const PIPELINE_STAGE_STEPS = new Set([
   "reference_point",
   "correct_unwrap_error",
   "invert_network",
+  "correct_SET",
   "correct_troposphere",
 ]);
 
@@ -454,6 +462,8 @@ export interface InsarApplyCorrectionsRequest {
   deramp?: "no" | "linear" | "quadratic" | string;
   troposphere?: "no" | "height_correlation" | string;
   topographic_residual?: boolean;
+  step_func_date?: string | null;
+  study_area_preset_id?: string | null;
   temporal_coherence_threshold?: number;
   memory_budget_mb?: number;
   signal_mask?: string | null;
@@ -494,6 +504,9 @@ export interface InsarExportRequest {
   lon?: number;
   row?: number;
   col?: number;
+  ref_row?: number;
+  ref_col?: number;
+  compare_reference_lalo?: string;
   fit_model?: "linear" | "linear_seasonal";
 }
 

@@ -685,7 +685,10 @@ test("Phase 3 (P1-2): InsarInversionTab ignores stale concurrent pixel queries a
       fit_rms_mm: 0.5,
     });
     await waitFor(() => {
-      assert.ok(view.getByTestId("insar-pixel-timeseries-card").textContent?.includes("40, 42"));
+      assert.ok(
+        view.getByTestId("insar-ts-drawer-coord").textContent?.includes("19.5000, -99.0500"),
+      );
+      assert.equal(view.queryByTestId("insar-pixel-timeseries-card"), null);
     });
 
     // Resolve stale first request -> must be ignored
@@ -705,9 +708,10 @@ test("Phase 3 (P1-2): InsarInversionTab ignores stale concurrent pixel queries a
       fit_rms_mm: 0.4,
     });
     await new Promise((r) => setTimeout(r, 30));
-    const cardText = view.getByTestId("insar-pixel-timeseries-card").textContent ?? "";
-    assert.ok(cardText.includes("40, 42"));
-    assert.ok(!cardText.includes("10, 12"));
+    const drawerCoordText = view.getByTestId("insar-ts-drawer-coord").textContent ?? "";
+    assert.ok(drawerCoordText.includes("19.5000, -99.0500"));
+    assert.ok(!drawerCoordText.includes("19.3000, -99.1000"));
+    assert.equal(view.queryByTestId("insar-pixel-timeseries-card"), null);
   } finally {
     setInsarMintpyTestAdapterForTests(null);
     setIfgManifestTestAdapterForTests(null);

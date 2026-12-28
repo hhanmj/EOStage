@@ -808,4 +808,22 @@ export const mapWorkbench = {
     orbitDesc: "降轨",
     cloudPct: "云量 {cloud}%",
   },
+  panelToggles: {
+    showLeftPanel: "展开检索条件侧栏",
+    hideLeftPanel: "收起检索条件侧栏",
+    showRightPanel: "展开检索结果侧栏",
+    hideRightPanel: "收起检索结果侧栏",
+    resultsCountBadge: "{count} 条结果",
+  },
+  floatingCard: {
+    dragToMove: "拖动移动浮卡",
+    doubleClickReset: "拖动移动 · 双击复位角落",
+    resetPosition: "复位默认位置",
+    collapseCard: "收纳浮卡",
+    expandCard: "展开浮卡",
+    collapseLegend: "收纳图例",
+    expandLegend: "展开图例",
+    collapseLayerStack: "收纳图层栈",
+    expandLayerStack: "展开图层栈",
+  },
 } as const;

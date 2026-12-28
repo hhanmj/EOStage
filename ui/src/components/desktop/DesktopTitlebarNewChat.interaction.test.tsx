@@ -52,5 +52,42 @@ test("DesktopTitlebar 新对话按钮交互测试套件 (W5-8 R4b / R4c-2)", asy
 
     const omittedRender = render(<DesktopTitlebar />);
     assert.strictEqual(omittedRender.queryByRole("button", { name: "新对话" }), null);
+    omittedRender.unmount();
+  });
+
+  await suite.test("3. 顶栏面板切换按钮显式携带 data-no-drag 与 WebkitAppRegion: no-drag", () => {
+    const view = render(
+      <DesktopTitlebar
+        workbenchPanelToggles={{
+          leftOpen: true,
+          rightOpen: false,
+          rightBadgeCount: 12,
+          onToggleLeft: () => {},
+          onToggleRight: () => {},
+        }}
+        panelToggle={{
+          open: true,
+          onToggle: () => {},
+        }}
+      />,
+    );
+    try {
+      for (const testId of [
+        "workbench-toggle-left-panel-btn",
+        "workbench-toggle-right-panel-btn",
+        "titlebar-panel-toggle",
+      ]) {
+        const btn = view.getByTestId(testId);
+        assert.strictEqual(btn.getAttribute("data-no-drag"), "true", `${testId} must declare data-no-drag="true"`);
+        assert.strictEqual(
+          (btn.style as unknown as Record<string, string>).WebkitAppRegion ||
+            btn.style.getPropertyValue("-webkit-app-region"),
+          "no-drag",
+          `${testId} must set WebkitAppRegion: no-drag`,
+        );
+      }
+    } finally {
+      view.unmount();
+    }
   });
 });

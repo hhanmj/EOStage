@@ -49,6 +49,7 @@ const STAGE_ORDER: &[&str] = &[
     "reference_point",
     "correct_unwrap_error",
     "invert_network",
+    "correct_SET",
     "correct_troposphere",
 ];
 
@@ -226,6 +227,20 @@ pub struct InsarPipelineConfigParams {
     pub nisar_frequency: Option<String>,
     #[serde(default)]
     pub nisar_polarization: Option<String>,
+    #[serde(default)]
+    pub solid_earth_tides: Option<bool>,
+    #[serde(default)]
+    pub deramp: Option<String>,
+    #[serde(default)]
+    pub topographic_residual: Option<bool>,
+    #[serde(default)]
+    pub topographic_residual_step_func_date: Option<String>,
+    #[serde(default)]
+    pub unwrap_error_ramp: Option<String>,
+    #[serde(default)]
+    pub unwrap_error_bridge_pts_radius: Option<u32>,
+    #[serde(default)]
+    pub study_area_preset_id: Option<String>,
 }
 
 pub type InsarPipelineEventSink = Arc<dyn Fn(InsarPipelineEvent) + Send + Sync>;
@@ -379,7 +394,7 @@ pub struct InsarModeQualityVerdict {
     pub inputs: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InsarApplyCorrectionsRequest {
     pub workspace_dir: String,
     #[serde(default)]
@@ -394,6 +409,10 @@ pub struct InsarApplyCorrectionsRequest {
     pub troposphere: Option<String>,
     #[serde(default = "default_true")]
     pub topographic_residual: bool,
+    #[serde(default)]
+    pub step_func_date: Option<String>,
+    #[serde(default)]
+    pub study_area_preset_id: Option<String>,
     #[serde(default)]
     pub temporal_coherence_threshold: Option<f64>,
     #[serde(default)]
@@ -465,6 +484,12 @@ pub struct InsarExportRequest {
     pub row: Option<i64>,
     #[serde(default)]
     pub col: Option<i64>,
+    #[serde(default)]
+    pub ref_row: Option<i64>,
+    #[serde(default)]
+    pub ref_col: Option<i64>,
+    #[serde(default)]
+    pub compare_reference_lalo: Option<String>,
     #[serde(default)]
     pub fit_model: Option<String>,
     #[serde(default)]
@@ -1445,6 +1470,255 @@ fn resolve_tropo_method(params: &InsarPipelineConfigParams) -> String {
         .to_ascii_lowercase()
 }
 
+fn resolve_solid_earth_tides(params: &InsarPipelineConfigParams) -> bool {
+    params.solid_earth_tides.unwrap_or(false)
+}
+
+fn resolve_deramp(params: &InsarPipelineConfigParams) -> String {
+    match params
+        .deramp
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("linear") => "linear".to_owned(),
+        Some("quadratic") => "quadratic".to_owned(),
+        _ => "no".to_owned(),
+    }
+}
+
+fn resolve_topographic_residual(params: &InsarPipelineConfigParams) -> bool {
+    params.topographic_residual.unwrap_or(false)
+}
+
+fn is_valid_calendar_date(year: u32, month: u32, day: u32) -> bool {
+    if !(1990..=2100).contains(&year) || !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+/// Normalizes comma-separated `stepFuncDate` tokens into MintPy's strict compact
+/// `YYYYMMDD[,YYYYMMDD...]` / `YYYYMMDDTHHMM` form.
+pub fn normalize_step_func_date_for_mintpy(
+    raw: Option<&str>,
+) -> Result<Option<String>, ShellError> {
+    reject_cfg_control_chars("step_func_date", raw)?;
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut normalized = Vec::new();
+    for raw_token in trimmed.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                "step_func_date contains an empty comma-separated token.",
+            ));
+        }
+        let bytes = token.as_bytes();
+        let (compact, time_part): (String, Option<(&str, &str)>) = if bytes.len() == 10
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            (
+                format!("{}{}{}", &token[0..4], &token[5..7], &token[8..10]),
+                None,
+            )
+        } else if bytes.len() == 8 && bytes.iter().all(u8::is_ascii_digit) {
+            (token.to_owned(), None)
+        } else if bytes.len() == 13
+            && bytes[8] == b'T'
+            && bytes[0..8].iter().all(u8::is_ascii_digit)
+            && bytes[9..13].iter().all(u8::is_ascii_digit)
+        {
+            (token.to_owned(), Some((&token[9..11], &token[11..13])))
+        } else {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!(
+                    "step_func_date token `{token}` must be strict YYYY-MM-DD, YYYYMMDD, or YYYYMMDDTHHMM."
+                ),
+            ));
+        };
+        let year: u32 = compact[0..4].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid year."),
+            )
+        })?;
+        let month: u32 = compact[4..6].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid month."),
+            )
+        })?;
+        let day: u32 = compact[6..8].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid day."),
+            )
+        })?;
+        if !is_valid_calendar_date(year, month, day) {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!(
+                    "step_func_date token `{token}` is not a valid calendar date within 1990..=2100."
+                ),
+            ));
+        }
+        if let Some((hh, mm)) = time_part {
+            let hour: u32 = hh.parse().unwrap_or(99);
+            let minute: u32 = mm.parse().unwrap_or(99);
+            if hour > 23 || minute > 59 {
+                return Err(insar_err(
+                    "INSAR_PRESET_CONFIG_INVALID",
+                    &format!("step_func_date token `{token}` has an invalid HHMM time component."),
+                ));
+            }
+        }
+        normalized.push(compact);
+    }
+    Ok(Some(normalized.join(",")))
+}
+
+fn resolve_topographic_residual_step_func_date(
+    params: &InsarPipelineConfigParams,
+) -> Option<String> {
+    normalize_step_func_date_for_mintpy(params.topographic_residual_step_func_date.as_deref())
+        .ok()
+        .flatten()
+}
+
+fn resolve_unwrap_error_ramp(params: &InsarPipelineConfigParams) -> Option<String> {
+    params
+        .unwrap_error_ramp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn resolve_unwrap_bridge_pts_radius(params: &InsarPipelineConfigParams) -> u32 {
+    params
+        .unwrap_error_bridge_pts_radius
+        .filter(|v| *v > 0)
+        .unwrap_or(5)
+}
+
+fn reject_cfg_control_chars(field: &str, value: Option<&str>) -> Result<(), ShellError> {
+    if let Some(raw) = value {
+        if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("{field} contains forbidden newline or control characters."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_unwrap_for_whitelist(raw: Option<&str>) -> Result<Option<String>, ShellError> {
+    reject_cfg_control_chars("unwrap_error_method", raw)?;
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let norm = trimmed.to_ascii_lowercase().replace('-', "_");
+    if norm == "auto" {
+        return Ok(None);
+    }
+    if norm == "bridging_phase_closure" || norm == "bridging+phase_closure" {
+        return Ok(Some("bridging+phase_closure".to_owned()));
+    }
+    Ok(Some(norm))
+}
+
+fn normalize_lowercase_field(field: &str, raw: Option<&str>) -> Result<Option<String>, ShellError> {
+    reject_cfg_control_chars(field, raw)?;
+    Ok(raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase))
+}
+
+fn enforce_coseismic_deramp_redline(
+    preset_id: Option<&str>,
+    deramp: &str,
+) -> Result<(), ShellError> {
+    if let Some(pid) = preset_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if pid == "earthquake_co_postseismic" && deramp != "no" {
+            return Err(insar_err(
+                "INSAR_PRESET_REDLINE_VIOLATION",
+                "Coseismic/postseismic preset forbids deramp != no because linear/quadratic ramp removal destroys the far-field elastic tectonic signal.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates preset-driven MintPy config parameters against the strict SSOT whitelist
+/// and enforces physical redlines (e.g., blocking `deramp != no` on coseismic presets).
+pub fn validate_pipeline_preset_params(
+    params: &InsarPipelineConfigParams,
+) -> Result<(), ShellError> {
+    reject_cfg_control_chars("reference_lalo", params.reference_lalo.as_deref())?;
+    reject_cfg_control_chars(
+        "inversion_weight_func",
+        params.inversion_weight_func.as_deref(),
+    )?;
+    reject_cfg_control_chars(
+        "inversion_mask_dataset",
+        params.inversion_mask_dataset.as_deref(),
+    )?;
+    reject_cfg_control_chars("nisar_frequency", params.nisar_frequency.as_deref())?;
+    reject_cfg_control_chars("nisar_polarization", params.nisar_polarization.as_deref())?;
+    reject_cfg_control_chars(
+        "study_area_preset_id",
+        params.study_area_preset_id.as_deref(),
+    )?;
+
+    let tropo = normalize_lowercase_field(
+        "tropo_method",
+        params
+            .tropo_method
+            .as_deref()
+            .or(params.troposphere.as_deref()),
+    )?;
+    let deramp = normalize_lowercase_field("deramp", params.deramp.as_deref())?;
+    let unwrap_ramp =
+        normalize_lowercase_field("unwrap_error_ramp", params.unwrap_error_ramp.as_deref())?;
+    let unwrap_method = normalize_unwrap_for_whitelist(params.unwrap_error_method.as_deref())?;
+    let step_func_date =
+        normalize_step_func_date_for_mintpy(params.topographic_residual_step_func_date.as_deref())?;
+    let input = crate::insar_presets::PresetConfigWhitelistInput {
+        deramp: deramp.clone(),
+        unwrap_error_ramp: unwrap_ramp,
+        unwrap_error_method: unwrap_method,
+        tropo_method: tropo,
+        step_func_date,
+        time_func_periodic: None,
+    };
+    crate::insar_presets::validate_preset_config_whitelist(&input)
+        .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+
+    enforce_coseismic_deramp_redline(
+        params.study_area_preset_id.as_deref(),
+        deramp.as_deref().unwrap_or("no"),
+    )
+}
+
 fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
     for raw_line in cfg_text.lines() {
         let active = raw_line.split('#').next().unwrap_or("").trim();
@@ -1466,6 +1740,22 @@ fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
 
 fn parse_cfg_tropo_method(cfg_text: &str) -> Option<String> {
     parse_cfg_key_value(cfg_text, "mintpy.troposphericDelay.method").map(|s| s.to_ascii_lowercase())
+}
+
+pub(crate) fn parse_cfg_solid_earth_tides(cfg_text: &str) -> Option<bool> {
+    parse_cfg_key_value(cfg_text, "mintpy.solidEarthTides").map(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "yes" | "true" | "1"
+        )
+    })
+}
+
+pub(crate) fn resolve_effective_solid_earth_tides(
+    params: &InsarPipelineConfigParams,
+    custom_cfg_set: Option<bool>,
+) -> bool {
+    custom_cfg_set.unwrap_or_else(|| resolve_solid_earth_tides(params))
 }
 
 pub(crate) fn compute_custom_cfg_context(cfg_text: &str) -> (String, String) {
@@ -1705,7 +1995,15 @@ pub fn generate_hyp3_mintpy_cfg(
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(100.0)
         ));
-        lines.push("mintpy.unwrapError.bridgePtsRadius = 5".to_owned());
+        let radius = resolve_unwrap_bridge_pts_radius(params);
+        lines.push(format!("mintpy.unwrapError.bridgePtsRadius = {radius}"));
+    }
+    if unwrap_method != "no" {
+        if let Some(ramp) = resolve_unwrap_error_ramp(params) {
+            if ramp != "no" {
+                lines.push(format!("mintpy.unwrapError.ramp       = {ramp}"));
+            }
+        }
     }
     let tropo_method = resolve_tropo_method(params);
     let tropo_lines = match tropo_method.as_str() {
@@ -1723,18 +2021,33 @@ pub fn generate_hyp3_mintpy_cfg(
         }
         _ => vec!["mintpy.troposphericDelay.method = no".to_owned()],
     };
+    let solid_earth_tides = if resolve_solid_earth_tides(params) {
+        "yes"
+    } else {
+        "no"
+    };
+    let deramp = resolve_deramp(params);
+    let topo_residual_enabled = resolve_topographic_residual(params);
+    let topo_residual = if topo_residual_enabled { "yes" } else { "no" };
     lines.extend([
         format!("mintpy.networkInversion.weightFunc = {weight_func}"),
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        "mintpy.solidEarthTides        = no".to_owned(),
+        format!("mintpy.solidEarthTides        = {solid_earth_tides}"),
     ]);
     lines.extend(tropo_lines);
     lines.extend([
-        "mintpy.deramp                 = no".to_owned(),
-        "mintpy.topographicResidual    = no".to_owned(),
+        format!("mintpy.deramp                 = {deramp}"),
+        format!("mintpy.topographicResidual    = {topo_residual}"),
     ]);
+    if topo_residual_enabled {
+        if let Some(step_dates) = resolve_topographic_residual_step_func_date(params) {
+            lines.push(format!(
+                "mintpy.topographicResidual.stepFuncDate = {step_dates}"
+            ));
+        }
+    }
     lines.join("\n") + "\n"
 }
 
@@ -1934,6 +2247,14 @@ pub fn compute_portable_stage_fingerprint(
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "default".to_owned());
             hasher.update(format!("|unwrap={norm_method}|area={min_area}").as_bytes());
+            if let Some(bpr) = params.unwrap_error_bridge_pts_radius.filter(|v| *v > 0) {
+                hasher.update(format!("|bpr={bpr}").as_bytes());
+            }
+            if let Some(uramp) = resolve_unwrap_error_ramp(params) {
+                if uramp != "no" {
+                    hasher.update(format!("|uramp={uramp}").as_bytes());
+                }
+            }
         }
         "invert_network" => {
             let w = params
@@ -1945,6 +2266,10 @@ pub fn compute_portable_stage_fingerprint(
                 resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), w);
             let mt = params.inversion_mask_threshold.unwrap_or(0.4);
             hasher.update(format!("|w={w}|mask={mask_ds}|mt={mt:.4}").as_bytes());
+        }
+        "correct_SET" => {
+            let solid_earth_tides = resolve_solid_earth_tides(params);
+            hasher.update(format!("|set={solid_earth_tides}").as_bytes());
         }
         "correct_troposphere" => {
             let tropo_method = resolve_tropo_method(params);
@@ -3121,6 +3446,7 @@ pub fn run_pipeline_with_events(
     event_sink: Option<InsarPipelineEventSink>,
 ) -> Result<InsarPipelineRunStatus, ShellError> {
     let allow_temp = cfg!(test);
+    validate_pipeline_preset_params(&req.params)?;
     let input_dir = validate_insar_dir(&req.input_dir, allow_temp, "输入目录")?;
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     reject_symlinked_mintpy_subtrees(&workspace_dir)?;
@@ -3528,18 +3854,19 @@ pub fn run_pipeline_with_events(
         };
 
         let coh_table = workspace_dir.join("coherenceSpatialAvg.txt");
-        let (custom_cfg_hash, custom_cfg_tropo) = if let Some(custom_cfg) =
+        let (custom_cfg_hash, custom_cfg_tropo, custom_cfg_set) = if let Some(custom_cfg) =
             req.params.custom_cfg_path.as_deref()
         {
             let text = fs::read_to_string(custom_cfg)
                 .map_err(|e| insar_err("INSAR_CFG_READ", &format!("读取自定义模板失败: {e}")))?;
             write_atomic_bytes(&cfg_path, text.as_bytes())?;
             let (cfg_hash, cfg_tropo) = compute_custom_cfg_context(&text);
+            let cfg_set = parse_cfg_solid_earth_tides(&text).unwrap_or(false);
             status.custom_cfg_hash = Some(cfg_hash.clone());
             status.custom_cfg_tropo = Some(cfg_tropo.clone());
             persist_run_status(&mintpy_dir, &status);
             runtime.record_status(&run_key, &status);
-            (Some(cfg_hash), Some(cfg_tropo))
+            (Some(cfg_hash), Some(cfg_tropo), Some(cfg_set))
         } else if is_nisar_gunw_input || is_nisar_gslc_input {
             let rel_root = compute_relative_glob_root(&mintpy_dir, &effective_input);
             let manifest = crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
@@ -3571,6 +3898,11 @@ pub fn run_pipeline_with_events(
             );
             let mask_thresh = req.params.inversion_mask_threshold.unwrap_or(0.4);
             let tropo_method = resolve_tropo_method(&req.params);
+            let solid_earth_tides = resolve_solid_earth_tides(&req.params);
+            let deramp = resolve_deramp(&req.params);
+            let topographic_residual = resolve_topographic_residual(&req.params);
+            let step_func_date = resolve_topographic_residual_step_func_date(&req.params);
+            let unwrap_ramp = resolve_unwrap_error_ramp(&req.params);
             let cfg_text = crate::nisar_l2_adapter::generate_nisar_mintpy_cfg(
                 &crate::nisar_l2_adapter::NisarMintpyCfgOptions {
                     rel_root: &rel_root,
@@ -3583,15 +3915,21 @@ pub fn run_pipeline_with_events(
                     ref_lalo,
                     unwrap_method: &resolved_unwrap_method,
                     unwrap_conn_comp_min_area: req.params.unwrap_conn_comp_min_area,
+                    unwrap_error_bridge_pts_radius: req.params.unwrap_error_bridge_pts_radius,
+                    unwrap_error_ramp: unwrap_ramp.as_deref(),
                     weight_func,
                     mask_dataset: &mask_dataset,
                     mask_thresh,
                     tropo_method: &tropo_method,
                     is_gslc: is_nisar_gslc_input,
+                    solid_earth_tides,
+                    deramp: &deramp,
+                    topographic_residual,
+                    topographic_residual_step_func_date: step_func_date.as_deref(),
                 },
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
-            (None, None)
+            (None, None, None)
         } else {
             let cfg_text = generate_hyp3_mintpy_cfg(
                 &mintpy_dir,
@@ -3600,7 +3938,7 @@ pub fn run_pipeline_with_events(
                 &req.params,
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
-            (None, None)
+            (None, None, None)
         };
 
         if req.params.force_restart {
@@ -3608,6 +3946,8 @@ pub fn run_pipeline_with_events(
         }
 
         let effective_unwrap_is_no = resolved_unwrap_method == "no";
+        let effective_set_enabled =
+            resolve_effective_solid_earth_tides(&effective_params, custom_cfg_set);
         let resolved_tropo_method = custom_cfg_tropo
             .clone()
             .unwrap_or_else(|| resolve_tropo_method(&req.params));
@@ -3643,6 +3983,7 @@ pub fn run_pipeline_with_events(
                         }
                         let is_disabled_step = (*step == "correct_unwrap_error"
                             && effective_unwrap_is_no)
+                            || (*step == "correct_SET" && !effective_set_enabled)
                             || (*step == "correct_troposphere" && effective_tropo_is_no);
                         let (rec_status, rec_skipped_cached, rec_message) =
                             if *step == "correct_unwrap_error" && effective_unwrap_is_no {
@@ -3650,6 +3991,12 @@ pub fn run_pipeline_with_events(
                                     "skipped_disabled".to_owned(),
                                     false,
                                     Some("unwrap_error_method=no，跳过解缠误差改正".to_owned()),
+                                )
+                            } else if *step == "correct_SET" && !effective_set_enabled {
+                                (
+                                    "skipped_disabled".to_owned(),
+                                    false,
+                                    Some("solidEarthTides=no，跳过固体潮改正".to_owned()),
                                 )
                             } else if *step == "correct_troposphere" && effective_tropo_is_no {
                                 (
@@ -3710,7 +4057,17 @@ pub fn run_pipeline_with_events(
                 invalidate_stage_and_downstream(&mintpy_dir, idx);
             }
 
-            if *step == "correct_unwrap_error" && effective_unwrap_is_no {
+            if (*step == "correct_unwrap_error" && effective_unwrap_is_no)
+                || (*step == "correct_SET" && !effective_set_enabled)
+            {
+                let (msg, log_reason) = if *step == "correct_SET" {
+                    ("solidEarthTides=no，跳过固体潮改正", "solidEarthTides=no")
+                } else {
+                    (
+                        "unwrap_error_method=no，跳过解缠误差改正",
+                        "unwrap_error_method=no",
+                    )
+                };
                 let marker = StageDoneMarker {
                     schema_version: STAGE_MARKER_SCHEMA_VERSION,
                     step: (*step).to_owned(),
@@ -3728,7 +4085,7 @@ pub fn run_pipeline_with_events(
                     duration_ms: 0,
                     skipped_cached: false,
                     finished_at: marker.completed_at.clone(),
-                    message: Some("unwrap_error_method=no，跳过解缠误差改正".to_owned()),
+                    message: Some(msg.to_owned()),
                 };
                 stages_out.push(rec.clone());
                 append_pipeline_lifecycle_log(
@@ -3737,7 +4094,7 @@ pub fn run_pipeline_with_events(
                     &run_id,
                     &ws_str,
                     step,
-                    format!("[{step}] skipped_disabled — unwrap_error_method=no"),
+                    format!("[{step}] skipped_disabled — {log_reason}"),
                 );
                 emit_pipeline_event(
                     event_sink.as_ref(),
@@ -3814,12 +4171,20 @@ pub fn run_pipeline_with_events(
                     );
                 }
             }
-            if *step == "correct_troposphere" && req.params.custom_cfg_path.is_none() {
+            if (*step == "correct_SET" || *step == "correct_troposphere")
+                && req.params.custom_cfg_path.is_none()
+            {
                 if let Some(obj) = stage_cfg.as_object_mut() {
                     obj.insert(
-                        "tropo_method".to_owned(),
-                        serde_json::json!(resolved_tropo_method),
+                        "solid_earth_tides".to_owned(),
+                        serde_json::json!(effective_set_enabled),
                     );
+                    if *step == "correct_troposphere" {
+                        obj.insert(
+                            "tropo_method".to_owned(),
+                            serde_json::json!(resolved_tropo_method),
+                        );
+                    }
                 }
             }
             let (stage_res, peak_mem) = run_worker_sync_with_logs(
@@ -4034,11 +4399,39 @@ pub fn get_run_status(
     Ok(status)
 }
 
+pub fn validate_apply_corrections_params(
+    req: &InsarApplyCorrectionsRequest,
+) -> Result<(), ShellError> {
+    reject_cfg_control_chars("reference_lalo", req.reference_lalo.as_deref())?;
+    reject_cfg_control_chars("reference_date", req.reference_date.as_deref())?;
+    reject_cfg_control_chars("study_area_preset_id", req.study_area_preset_id.as_deref())?;
+    let deramp = normalize_lowercase_field("deramp", req.deramp.as_deref())?;
+    let tropo = normalize_lowercase_field("troposphere", req.troposphere.as_deref())?;
+    let step_func_date = normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
+    let input = crate::insar_presets::PresetConfigWhitelistInput {
+        deramp: deramp.clone(),
+        unwrap_error_ramp: None,
+        unwrap_error_method: None,
+        tropo_method: tropo,
+        step_func_date,
+        time_func_periodic: None,
+    };
+    crate::insar_presets::validate_preset_config_whitelist(&input)
+        .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    enforce_coseismic_deramp_redline(
+        req.study_area_preset_id.as_deref(),
+        deramp.as_deref().unwrap_or("linear"),
+    )
+}
+
 pub fn apply_corrections(
     runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
     req: &InsarApplyCorrectionsRequest,
 ) -> Result<serde_json::Value, ShellError> {
+    validate_apply_corrections_params(req)?;
+    let normalized_step_func_date =
+        normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
     check_free_disk_space(&ws)?;
     let mintpy_dir = ws.join("mintpy");
@@ -4055,6 +4448,7 @@ pub fn apply_corrections(
         "deramp": req.deramp.as_deref().unwrap_or("linear"),
         "troposphere": req.troposphere.as_deref().unwrap_or("no"),
         "topographic_residual": req.topographic_residual,
+        "step_func_date": normalized_step_func_date,
         "temporal_coherence_threshold": req.temporal_coherence_threshold.unwrap_or(0.7),
         "memory_budget_mb": req.memory_budget_mb.unwrap_or(3072.0),
         "signal_mask": req.signal_mask,
@@ -4297,6 +4691,9 @@ pub fn export_result(
         "lon": req.lon,
         "row": req.row,
         "col": req.col,
+        "ref_row": req.ref_row,
+        "ref_col": req.ref_col,
+        "compare_reference_lalo": req.compare_reference_lalo,
         "fit_model": req.fit_model.as_deref().unwrap_or("linear"),
     });
     let res = run_worker_sync(
@@ -6186,6 +6583,8 @@ except module.WorkerError as we:
                     deramp: Some(deramp.to_owned()),
                     troposphere: Some(tropo.to_owned()),
                     topographic_residual: topo_res,
+                    step_func_date: None,
+                    study_area_preset_id: None,
                     temporal_coherence_threshold: Some(0.6),
                     memory_budget_mb: Some(1.0), // forces row_block_streaming path on real data!
                     signal_mask: None,
@@ -6281,6 +6680,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6304,6 +6706,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6327,6 +6732,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6353,6 +6761,9 @@ except module.WorkerError as we:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6425,6 +6836,9 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6449,6 +6863,9 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 row: None,
                 col: None,
                 fit_model: None,
+                ref_row: None,
+                ref_col: None,
+                compare_reference_lalo: None,
                 allow_temp_for_test: true,
             },
         )
@@ -6783,11 +7200,17 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 ref_lalo: "auto",
                 unwrap_method: "no",
                 unwrap_conn_comp_min_area: None,
+                unwrap_error_bridge_pts_radius: None,
+                unwrap_error_ramp: None,
                 weight_func: "var",
                 mask_dataset: "coherence",
                 mask_thresh: 0.4,
                 tropo_method: "no",
                 is_gslc: true,
+                solid_earth_tides: false,
+                deramp: "no",
+                topographic_residual: false,
+                topographic_residual_step_func_date: None,
             },
         );
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gslc"));
@@ -6818,5 +7241,442 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert_eq!(locate_effective_input_root(&input_dir, &ws), aligned);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generate_hyp3_mintpy_cfg_unlocks_solid_earth_tides_deramp_and_topo_residual() {
+        let ws = temp_test_dir("cfg_unlock_gaps");
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("aligned");
+        let pair_dir = input_dir.join("pair_01");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::write(pair_dir.join("pair_01_unw_phase.tif"), b"stub").unwrap();
+        fs::write(pair_dir.join("pair_01_conncomp.tif"), b"stub").unwrap();
+
+        // Backwards-compatible defaults preserve `no` when omitted.
+        let default_cfg = generate_hyp3_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            None,
+            &InsarPipelineConfigParams::default(),
+        );
+        assert!(default_cfg.contains("mintpy.solidEarthTides        = no"));
+        assert!(default_cfg.contains("mintpy.deramp                 = no"));
+        assert!(default_cfg.contains("mintpy.topographicResidual    = no"));
+        assert!(!default_cfg.contains("mintpy.topographicResidual.stepFuncDate"));
+
+        // Explicit fields emit typed MintPy keys.
+        let params = InsarPipelineConfigParams {
+            unwrap_error_method: Some("bridging".to_owned()),
+            unwrap_conn_comp_min_area: Some(2500.0),
+            unwrap_error_bridge_pts_radius: Some(50),
+            unwrap_error_ramp: Some("linear".to_owned()),
+            solid_earth_tides: Some(true),
+            deramp: Some("linear".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let cfg = generate_hyp3_mintpy_cfg(&mintpy_dir, &input_dir, None, &params);
+        assert!(cfg.contains("mintpy.solidEarthTides        = yes"));
+        assert!(cfg.contains("mintpy.deramp                 = linear"));
+        assert!(cfg.contains("mintpy.topographicResidual    = yes"));
+        assert!(cfg.contains("mintpy.topographicResidual.stepFuncDate = 20230206"));
+        assert!(cfg.contains("mintpy.unwrapError.bridgePtsRadius = 50"));
+        assert!(cfg.contains("mintpy.unwrapError.ramp       = linear"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stage_fingerprint_invalidates_correct_set_and_preserves_tropo_cache_on_post_params() {
+        let sigs = vec!["p1:100".to_owned()];
+        let base = InsarPipelineConfigParams {
+            tropo_method: Some("pyaps".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+
+        // 1. solidEarthTides invalidates `correct_SET` and naturally cascades into
+        // `correct_troposphere` via `prev_fp`.
+        let fp_set_off = compute_portable_stage_fingerprint("correct_SET", "inv_fp", &sigs, &base);
+        let with_set = InsarPipelineConfigParams {
+            solid_earth_tides: Some(true),
+            ..base.clone()
+        };
+        let fp_set_on =
+            compute_portable_stage_fingerprint("correct_SET", "inv_fp", &sigs, &with_set);
+        assert_ne!(
+            fp_set_off, fp_set_on,
+            "solidEarthTides must invalidate correct_SET stage fingerprint"
+        );
+        let fp_tropo_off =
+            compute_portable_stage_fingerprint("correct_troposphere", &fp_set_off, &sigs, &base);
+        let fp_tropo_on =
+            compute_portable_stage_fingerprint("correct_troposphere", &fp_set_on, &sigs, &with_set);
+        assert_ne!(
+            fp_tropo_off, fp_tropo_on,
+            "correct_SET change must cascade via prev_fp into correct_troposphere"
+        );
+
+        // 2. Downstream post-correction params (`deramp`, `topographic_residual`,
+        // `step_func_date`) MUST NOT invalidate the expensive `correct_troposphere` cache.
+        let fp_tropo_deramp = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            &fp_set_off,
+            &sigs,
+            &InsarPipelineConfigParams {
+                deramp: Some("quadratic".to_owned()),
+                ..base.clone()
+            },
+        );
+        assert_eq!(
+            fp_tropo_off, fp_tropo_deramp,
+            "deramp must NOT invalidate correct_troposphere cache"
+        );
+
+        let fp_tropo_topo = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            &fp_set_off,
+            &sigs,
+            &InsarPipelineConfigParams {
+                topographic_residual: Some(true),
+                topographic_residual_step_func_date: Some("20230206".to_owned()),
+                ..base.clone()
+            },
+        );
+        assert_eq!(
+            fp_tropo_off, fp_tropo_topo,
+            "topographicResidual / stepFuncDate must NOT invalidate correct_troposphere cache"
+        );
+
+        // 3. Unwrap error ramp & radius invalidate correct_unwrap_error.
+        let unwrap_base = InsarPipelineConfigParams {
+            unwrap_error_method: Some("bridging".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let fp_u0 =
+            compute_portable_stage_fingerprint("correct_unwrap_error", "prev", &sigs, &unwrap_base);
+        let fp_u1 = compute_portable_stage_fingerprint(
+            "correct_unwrap_error",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                unwrap_error_ramp: Some("linear".to_owned()),
+                unwrap_error_bridge_pts_radius: Some(50),
+                ..unwrap_base
+            },
+        );
+        assert_ne!(
+            fp_u0, fp_u1,
+            "unwrap ramp/radius must invalidate unwrap stage fingerprint"
+        );
+    }
+
+    #[test]
+    fn validate_pipeline_preset_params_blocks_coseismic_deramp_aliases_and_control_chars() {
+        let ok_coseismic = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("no".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(validate_pipeline_preset_params(&ok_coseismic).is_ok());
+
+        // Legacy underscore / hyphen / auto / uppercase aliases must be accepted cleanly.
+        for alias in [
+            "bridging_phase_closure",
+            "bridging+phase-closure",
+            "BRIDGING+PHASE_CLOSURE",
+            "auto",
+        ] {
+            let p = InsarPipelineConfigParams {
+                unwrap_error_method: Some(alias.to_owned()),
+                ..InsarPipelineConfigParams::default()
+            };
+            assert!(
+                validate_pipeline_preset_params(&p).is_ok(),
+                "alias `{alias}` must be accepted"
+            );
+        }
+
+        let bad_coseismic = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("linear".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let err = validate_pipeline_preset_params(&bad_coseismic).unwrap_err();
+        assert_eq!(err.code, "INSAR_PRESET_REDLINE_VIOLATION");
+
+        let bad_whitelist = InsarPipelineConfigParams {
+            deramp: Some("linear\nmalicious=1".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let err2 = validate_pipeline_preset_params(&bad_whitelist).unwrap_err();
+        assert_eq!(err2.code, "INSAR_PRESET_CONFIG_INVALID");
+
+        // Control chars in other cfg-interpolated strings must also be rejected.
+        let bad_ref = InsarPipelineConfigParams {
+            reference_lalo: Some("30.0,104.0\nmintpy.deramp = linear".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let err3 = validate_pipeline_preset_params(&bad_ref).unwrap_err();
+        assert_eq!(err3.code, "INSAR_PRESET_CONFIG_INVALID");
+
+        // Step 05 apply_corrections must enforce the same coseismic deramp redline & stepFuncDate syntax.
+        let bad_apply = InsarApplyCorrectionsRequest {
+            workspace_dir: "/tmp/ws".to_owned(),
+            deramp: Some("linear".to_owned()),
+            topographic_residual: true,
+            step_func_date: Some("20230206".to_owned()),
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        let err4 = validate_apply_corrections_params(&bad_apply).unwrap_err();
+        assert_eq!(err4.code, "INSAR_PRESET_REDLINE_VIOLATION");
+
+        let bad_apply_date = InsarApplyCorrectionsRequest {
+            workspace_dir: "/tmp/ws".to_owned(),
+            deramp: Some("no".to_owned()),
+            topographic_residual: true,
+            step_func_date: Some("not-a-date".to_owned()),
+            study_area_preset_id: None,
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        let err5 = validate_apply_corrections_params(&bad_apply_date).unwrap_err();
+        assert_eq!(err5.code, "INSAR_PRESET_CONFIG_INVALID");
+    }
+
+    #[test]
+    fn worker_correct_set_and_joint_ols_step_func_date_preserve_coseismic_step() {
+        let Some(py) = ["python3", "python"].into_iter().find(|bin| {
+            Command::new(bin)
+                .args(["-c", "import numpy"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }) else {
+            return;
+        };
+
+        let worker_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("insar_mintpy_worker.py");
+        let script = r#"
+import importlib.util, json, pathlib, sys, tempfile
+import numpy as np
+
+spec = importlib.util.spec_from_file_location("insar_mintpy_worker", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Verify read_solid_earth_tides_from_cfg & TROPO_SET_TIMESERIES_FILES mapping.
+with tempfile.TemporaryDirectory() as td:
+    cfg = pathlib.Path(td) / "smallbaselineApp.cfg"
+    cfg.write_text("mintpy.solidEarthTides = yes\n", encoding="utf-8")
+    assert mod.read_solid_earth_tides_from_cfg(cfg) is True
+    cfg.write_text("mintpy.solidEarthTides = no\n", encoding="utf-8")
+    assert mod.read_solid_earth_tides_from_cfg(cfg) is False
+    assert mod.TROPO_SET_TIMESERIES_FILES["pyaps"] == "timeseries_SET_ERA5.h5"
+    assert mod.TROPO_SET_TIMESERIES_FILES["gacos"] == "timeseries_SET_GACOS.h5"
+    assert mod.TROPO_SET_TIMESERIES_FILES["height_correlation"] == "timeseries_SET_tropHgt.h5"
+
+# 2. Verify build_dem_error_bp_weights recovers true DEM error coefficient and preserves
+#    a large coseismic step at step_func_date = 20230206.
+dates = [
+    "20220101", "20220401", "20220701", "20221001",
+    "20230101", "20230201", "20230301", "20230601",
+    "20230901", "20231201", "20240301", "20240601",
+]
+t_years = np.array(mod.dates_to_decimal_years(dates), dtype=np.float64)
+bperp = np.array([
+    -120.0, 80.0, -45.0, 110.0,
+    -95.0, 60.0, -30.0, 140.0,
+    -110.0, 50.0, -70.0, 95.0,
+], dtype=np.float64)
+step_vec = np.array([0.0 if int(d) < 20230206 else 1.0 for d in dates], dtype=np.float64)
+
+true_offset = 0.005
+true_vel = -0.020      # -20 mm/yr secular velocity
+true_step = 0.250      # +250 mm coseismic jump
+true_bp_coeff = 0.0003 # 0.3 mm per meter of Bperp -> ~42 mm DEM error
+
+y = true_offset + true_vel * (t_years - t_years[0]) + true_step * step_vec + true_bp_coeff * bperp
+res = mod.build_dem_error_bp_weights(t_years, bperp, dates, "20230206")
+assert res is not None, "joint OLS weights must be finite"
+bp_centered, w_bp = res
+est_bp_coeff = float(w_bp @ y)
+assert abs(est_bp_coeff - true_bp_coeff) < 1e-9, f"expected {true_bp_coeff}, got {est_bp_coeff}"
+y_corr = y - est_bp_coeff * bp_centered
+expected_signal = (
+    true_offset + true_bp_coeff * float(np.mean(bperp))
+    + true_vel * (t_years - t_years[0])
+    + true_step * step_vec
+)
+max_err = float(np.max(np.abs(y_corr - expected_signal)))
+assert max_err < 1e-9, f"coseismic step/velocity distorted: max_err={max_err}"
+
+# Verify FWL orthogonality: weights @ X == 0 to machine precision
+t_c = t_years - np.mean(t_years)
+X_full = np.column_stack([np.ones(len(dates)), t_c, step_vec])
+ortho_err = float(np.max(np.abs(w_bp @ X_full)))
+assert ortho_err < 1e-12, f"FWL orthogonality violated: ortho_err={ortho_err}"
+
+# 3. Underdetermined stacks (3 epochs + 1 step, 4 epochs + 2 steps) must return None.
+d3 = ["20230101", "20230201", "20230301"]
+t3 = np.array(mod.dates_to_decimal_years(d3), dtype=np.float64)
+bp3 = np.array([-80.0, 90.0, -10.0], dtype=np.float64)
+assert mod.build_dem_error_bp_weights(t3, bp3, d3, "20230206") is None
+
+d4 = ["20230101", "20230201", "20230301", "20230401"]
+t4 = np.array(mod.dates_to_decimal_years(d4), dtype=np.float64)
+bp4 = np.array([-80.0, 90.0, -30.0, 20.0], dtype=np.float64)
+assert mod.build_dem_error_bp_weights(t4, bp4, d4, "20230206,20230315") is None
+
+# 4. Collinear Bperp with coseismic step (12 epochs pure +250 mm step -> 0 mis-subtraction).
+bp_collinear = -40.0 + 15.0 * t_c + 120.0 * step_vec
+assert mod.build_dem_error_bp_weights(t_years, bp_collinear, dates, "20230206") is None
+
+print("OK")
+"#;
+
+        let out = Command::new(py)
+            .args(["-c", script, &worker_path.to_string_lossy()])
+            .output()
+            .expect("run python worker unit test");
+        assert!(
+            out.status.success(),
+            "worker python test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn normalize_step_func_date_for_mintpy_enforces_strict_syntax_and_flows_to_cfg_and_apply() {
+        assert_eq!(normalize_step_func_date_for_mintpy(None).unwrap(), None);
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("2023-02-06")).unwrap(),
+            Some("20230206".to_owned())
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("20230206, 2023-02-20")).unwrap(),
+            Some("20230206,20230220".to_owned())
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("20230206T0117")).unwrap(),
+            Some("20230206T0117".to_owned())
+        );
+
+        for bad in [
+            "1989-12-31",
+            "2023-2-6",
+            "20230230",
+            "\n",
+            "20230206\n",
+            "20230206,",
+            "20230-206",
+        ] {
+            let err = normalize_step_func_date_for_mintpy(Some(bad)).unwrap_err();
+            assert_eq!(
+                err.code, "INSAR_PRESET_CONFIG_INVALID",
+                "expected invalid for `{bad}`"
+            );
+        }
+
+        // Verify hyphenated + spaced list passes pipeline & apply validation and emits compact cfg.
+        let p = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("no".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206, 2023-02-20".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(validate_pipeline_preset_params(&p).is_ok());
+        assert_eq!(
+            resolve_topographic_residual_step_func_date(&p).as_deref(),
+            Some("20230206,20230220")
+        );
+
+        let ws =
+            std::env::temp_dir().join(format!("eostage_step_date_norm_{}", std::process::id()));
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("input");
+        let _ = fs::create_dir_all(&mintpy_dir);
+        let _ = fs::create_dir_all(&input_dir);
+        let cfg = generate_hyp3_mintpy_cfg(&mintpy_dir, &input_dir, None, &p);
+        assert!(
+            cfg.contains("mintpy.topographicResidual.stepFuncDate = 20230206,20230220"),
+            "cfg must contain compact normalized stepFuncDate:\n{cfg}"
+        );
+        let _ = fs::remove_dir_all(&ws);
+
+        let apply_ok = InsarApplyCorrectionsRequest {
+            workspace_dir: "/tmp/ws".to_owned(),
+            deramp: Some("no".to_owned()),
+            topographic_residual: true,
+            step_func_date: Some("2023-02-06, 20230220T0117".to_owned()),
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&apply_ok).is_ok());
+
+        for bad in ["1989-12-31", "2023-2-6", "20230230", "\n"] {
+            let apply_bad = InsarApplyCorrectionsRequest {
+                workspace_dir: "/tmp/ws".to_owned(),
+                deramp: Some("no".to_owned()),
+                topographic_residual: true,
+                step_func_date: Some(bad.to_owned()),
+                study_area_preset_id: None,
+                ..InsarApplyCorrectionsRequest::default()
+            };
+            let err = validate_apply_corrections_params(&apply_bad).unwrap_err();
+            assert_eq!(err.code, "INSAR_PRESET_CONFIG_INVALID");
+        }
+    }
+
+    #[test]
+    fn custom_cfg_solid_earth_tides_enables_correct_set_when_param_omitted() {
+        let omitted_params = InsarPipelineConfigParams {
+            solid_earth_tides: None,
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(!resolve_effective_solid_earth_tides(&omitted_params, None));
+
+        for enabled_cfg in [
+            "mintpy.solidEarthTides = yes\n",
+            "mintpy.solidEarthTides = YES # inline comment\n",
+            "mintpy.solidEarthTides = true\n",
+            "mintpy.solidEarthTides = 1\n",
+        ] {
+            let parsed = parse_cfg_solid_earth_tides(enabled_cfg);
+            assert_eq!(parsed, Some(true), "expected true for {enabled_cfg}");
+            assert!(
+                resolve_effective_solid_earth_tides(&omitted_params, Some(parsed.unwrap_or(false))),
+                "custom_cfg_path with SET enabled must not skip correct_SET when solid_earth_tides is None"
+            );
+        }
+
+        for disabled_cfg in [
+            "mintpy.solidEarthTides = no\n",
+            "mintpy.solidEarthTides = false\n",
+            "mintpy.solidEarthTides = 0\n",
+        ] {
+            let parsed = parse_cfg_solid_earth_tides(disabled_cfg);
+            assert_eq!(parsed, Some(false), "expected false for {disabled_cfg}");
+            assert!(!resolve_effective_solid_earth_tides(
+                &omitted_params,
+                Some(parsed.unwrap_or(false))
+            ));
+        }
+
+        assert_eq!(
+            parse_cfg_solid_earth_tides("mintpy.troposphericDelay.method = pyaps\n"),
+            None
+        );
     }
 }
