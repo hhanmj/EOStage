@@ -6894,7 +6894,15 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
         "remote compute",
         "ssh",
         "isce2",
+        "isce3",
+        "gamma",
+        "compass",
         "dolphin",
+        "超算",
+        "计算服务器",
+        "算力节点",
+        "远端作业",
+        "远程作业",
         "回传",
         "pullback",
     ]
@@ -10886,7 +10894,12 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                     if let Some(s) = item.as_str().map(str::trim) {
                                         if matches!(
                                             s,
-                                            "gee" | "nisar" | "local_gis" | "mcp" | "hyp3"
+                                            "gee"
+                                                | "nisar"
+                                                | "local_gis"
+                                                | "mcp"
+                                                | "hyp3"
+                                                | "remote_compute"
                                         ) {
                                             found.insert(s.to_owned());
                                         }
@@ -10898,8 +10911,15 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                             {
-                                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3")
-                                {
+                                if matches!(
+                                    single,
+                                    "gee"
+                                        | "nisar"
+                                        | "local_gis"
+                                        | "mcp"
+                                        | "hyp3"
+                                        | "remote_compute"
+                                ) {
                                     found.insert(single.to_owned());
                                 }
                             }

@@ -980,7 +980,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend([
             ToolDescription {
                 name: "toolset_activate".into(),
-                description: "按需激活专域工具包（gee / nisar / local_gis / mcp），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
+                description: "按需激活专域工具包（gee / nisar / local_gis / mcp / hyp3 / remote_compute），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -989,10 +989,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "toolsets": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 5,
+                            "maxItems": 6,
                             "items": {
                                 "type": "string",
-                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3"]
+                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3", "remote_compute"]
                             },
                             "description": "要解锁的专域工具包名称列表"
                         }
@@ -2424,11 +2424,12 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3`）：\n\
+         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3` / `remote_compute`）：\n\
          - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
     );
     prompt.push_str(local_gis_summary);
     prompt.push_str("- `hyp3`: `hyp3_account_status` / `hyp3_plan_jobs` / `hyp3_submit_jobs` / `hyp3_list_jobs` / `hyp3_download_job`\n");
+    prompt.push_str("- `remote_compute`: `remote_compute_list_profiles` / `remote_compute_preflight` / `remote_compute_poll_slurm` / `remote_compute_submit_slurm` / `remote_compute_cancel_slurm` / `remote_compute_pullback_results`\n");
     prompt.push_str("- `mcp`: `mcp__*`\n");
     if gee_active {
         prompt.push_str("- `gee`: GEE 算子已就绪\n");
