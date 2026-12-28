@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use insar_agent::insar_engine_adapter::{InsarStackJobSpec, SubmittedJobHandle};
+use insar_agent::pullback_validator::DEFAULT_MAX_PULLBACK_BYTES;
 use insar_agent_model::ToolDescription;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -16,7 +17,8 @@ use crate::insar_project::InsarSopRecipeId;
 use crate::remote_compute_commands::{
     engine_kind_from_str, get_profile, list_profiles, open_shared_ctrl, open_tx,
     preflight_with_transport, pullback_with_profile, submit_with_shared_ledger,
-    RemoteComputeRuntimeState, RemotePullbackIpcRequest, TransportCloseGuard,
+    verify_token_profile_binding, RemoteComputeRuntimeState, RemotePullbackIpcRequest,
+    RemoteSshProfileRecord, TransportCloseGuard,
 };
 use crate::remote_pullback_bridge::RemotePullbackLandReceipt;
 
@@ -34,7 +36,7 @@ pub const SIDE_EFFECT_TOOLS: &[&str] = &[
 ];
 pub const REMOTE_COMPUTE_SYSTEM_PROMPT: &str =
     "\n\n### Remote SSH/SLURM HPC InSAR Compute Bridge\n\
-- Data-gravity rule: Zone R (raw Sentinel-1/ALOS-2/NISAR SLC & DEM) stays on the remote cluster; Zone W holds scratch; only small Zone L QC/derived outputs (<500 MB) are pulled back.\n\
+- Data-gravity rule: Zone R (raw Sentinel-1/ALOS-2/NISAR SLC & DEM) stays on the remote cluster; Zone W holds scratch; only small Zone L QC/derived outputs (<=256 MiB) are pulled back.\n\
 - Tool tiers: Read (`remote_compute_list_profiles`, `remote_compute_preflight`, `remote_compute_poll_slurm`); Confirm via `propose_plan` (`remote_compute_submit_slurm`, `remote_compute_cancel_slurm`, `remote_compute_pullback_results`). Never call write tools directly; always pass `expected_plan_digest_sha256` from preflight into `propose_plan`.\n";
 
 pub fn is_remote_compute_tool(id: &str) -> bool {
@@ -55,6 +57,9 @@ fn i_prop(d: &str) -> Value {
 }
 fn n_prop(d: &str) -> Value {
     json!({"type": "number", "description": d})
+}
+fn b_prop(d: &str) -> Value {
+    json!({"type": "boolean", "description": d})
 }
 fn mk_tool(name: &str, desc: &str, props: Value, req: &[&str]) -> ToolDescription {
     ToolDescription {
@@ -86,7 +91,8 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         "mem_gb": i_prop("Memory in GB."),
         "gpus": i_prop("GPUs (0 for CPU)."),
         "walltime_hours": i_prop("Walltime in hours."),
-        "max_pullback_bytes": i_prop("Max Zone L pullback quota in bytes (<=500MB)."),
+        "run_remote_mintpy": b_prop("Whether to run remote MintPy time-series inversion after stack processing to export derived geocoded velocity (default false)."),
+        "max_pullback_bytes": json!({"type": "integer", "description": "Max Zone L pullback quota in bytes (<=256 MiB / 268435456 bytes).", "minimum": 1, "maximum": DEFAULT_MAX_PULLBACK_BYTES}),
         "expected_plan_digest_sha256": s_prop("SHA-256 plan digest returned by remote_compute_preflight."),
         "estimated_core_hours": n_prop("Estimated SLURM CPU core-hours for confirmation card."),
         "estimated_gpu_hours": n_prop("Estimated SLURM GPU-hours for confirmation card."),
@@ -158,7 +164,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         ),
         mk_tool(
             "remote_compute_pullback_results",
-            "Confirm-gated (propose_plan required): pull back validated Zone L QC/derived outputs (<500MB, never raw SLC).",
+            "Confirm-gated (propose_plan required): pull back validated Zone L QC/derived outputs (<=256 MiB, never raw SLC).", 
             json!({
                 "profile_id": s_prop("Profile ID."),
                 "engine": s_prop("Remote engine."),
@@ -305,8 +311,48 @@ fn parse_spec(i: &Value, t: &str) -> Result<InsarStackJobSpec, Value> {
             .get("run_remote_mintpy")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        max_pullback_bytes: u("max_pullback_bytes", 500 * 1024 * 1024),
+        max_pullback_bytes: u("max_pullback_bytes", DEFAULT_MAX_PULLBACK_BYTES),
     })
+}
+
+fn build_pullback_spec(
+    pid: &str,
+    eng: insar_agent::insar_engine_adapter::InsarRemoteEngineKind,
+    proj_id: &str,
+    rid: &str,
+    zw: &str,
+    p: &RemoteSshProfileRecord,
+    i: &Value,
+) -> InsarStackJobSpec {
+    InsarStackJobSpec {
+        target_profile_id: pid.into(),
+        project_id: proj_id.into(),
+        run_id: rid.into(),
+        engine: eng,
+        sensor: i
+            .get("sensor")
+            .and_then(Value::as_str)
+            .unwrap_or("sentinel-1")
+            .into(),
+        aoi_bbox_snwe: [0.0, 1.0, 0.0, 1.0],
+        zone_r_slc_dir: "/zone_r".into(),
+        zone_r_dem_path: "/zone_r/dem".into(),
+        zone_r_aux_dir: None,
+        zone_r_orbit_dir: None,
+        zone_w_run_dir: zw.into(),
+        slurm_partition: p
+            .default_partition
+            .clone()
+            .unwrap_or_else(|| "normal".into()),
+        slurm_account: p.default_account.clone(),
+        cpus_per_task: 8,
+        mem_gb: 32,
+        gpus: 0,
+        walltime_hours: 12,
+        engine_params: json!({}),
+        run_remote_mintpy: false,
+        max_pullback_bytes: DEFAULT_MAX_PULLBACK_BYTES,
+    }
 }
 
 fn is_valid_sha256_hex(raw: &str) -> bool {
@@ -416,7 +462,7 @@ pub fn annotate_plan_step(t: &str, i: &Value) -> Result<Option<Map<String, Value
         let max_pb_bytes = i
             .get("max_pullback_bytes")
             .and_then(Value::as_f64)
-            .unwrap_or((500 * 1024 * 1024) as f64);
+            .unwrap_or(DEFAULT_MAX_PULLBACK_BYTES as f64);
         let est_core_h = i
             .get("estimated_core_hours")
             .and_then(Value::as_f64)
@@ -595,6 +641,8 @@ pub fn execute(
             let (pid, sid) = (req_s(i, "profile_id", t)?, req_submission_id(i, t)?);
             let p = get_profile(rc, d, pid)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
+            verify_token_profile_binding(rc, d, &p.profile_id, sid)
+                .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let tx = open_tx(&p)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let _guard = TransportCloseGuard(Arc::clone(&tx));
@@ -608,6 +656,8 @@ pub fn execute(
         "remote_compute_cancel_slurm" => (|| -> Result<Value, Value> {
             let (pid, sid) = (req_s(i, "profile_id", t)?, req_submission_id(i, t)?);
             let p = get_profile(rc, d, pid)
+                .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
+            verify_token_profile_binding(rc, d, &p.profile_id, sid)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let tx = open_tx(&p)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
@@ -634,32 +684,7 @@ pub fn execute(
             let p = get_profile(rc, d, pid)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let project_root_path = Path::new(pr);
-            let spec = InsarStackJobSpec {
-                target_profile_id: pid.into(),
-                project_id: proj_id.into(),
-                run_id: rid.into(),
-                engine: eng,
-                sensor: i
-                    .get("sensor")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sentinel-1")
-                    .into(),
-                aoi_bbox_snwe: [0.0, 1.0, 0.0, 1.0],
-                zone_r_slc_dir: "/zone_r".into(),
-                zone_r_dem_path: "/zone_r/dem".into(),
-                zone_r_aux_dir: None,
-                zone_r_orbit_dir: None,
-                zone_w_run_dir: zw.into(),
-                slurm_partition: p.default_partition.clone().unwrap_or_else(|| "normal".into()),
-                slurm_account: p.default_account.clone(),
-                cpus_per_task: 8,
-                mem_gb: 32,
-                gpus: 0,
-                walltime_hours: 12,
-                engine_params: json!({}),
-                run_remote_mintpy: false,
-                max_pullback_bytes: 500 * 1024 * 1024,
-            };
+            let spec = build_pullback_spec(pid, eng, proj_id, rid, zw, &p, i);
             let handle = SubmittedJobHandle {
                 engine: eng,
                 project_id: proj_id.into(),
@@ -1020,5 +1045,88 @@ mod tests {
                 projected
             );
         }
+    }
+
+    #[test]
+    fn default_max_pullback_bytes_in_parse_spec_and_pullback_passes_validate_common() {
+        use insar_agent::insar_engine_adapter::InsarRemoteEngineKind;
+
+        let omitted_quota_input = json!({
+            "profile_id": "hpc-a",
+            "engine": "isce2_tops_stack",
+            "project_id": "proj-1",
+            "run_id": "run-1",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [30.0, 31.0, 100.0, 101.0],
+            "zone_r_slc_dir": "/data/slc",
+            "zone_r_dem_path": "/data/dem.wgs84",
+            "zone_w_run_dir": "/scratch/u/run-1",
+            "slurm_partition": "gpu",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 1,
+            "walltime_hours": 6
+        });
+        let parsed = parse_spec(&omitted_quota_input, "remote_compute_preflight")
+            .expect("parse_spec must succeed when max_pullback_bytes is omitted");
+        assert_eq!(parsed.max_pullback_bytes, DEFAULT_MAX_PULLBACK_BYTES);
+        parsed
+            .validate_common()
+            .expect("parse_spec default max_pullback_bytes must pass validate_common()");
+
+        let profile: RemoteSshProfileRecord = serde_json::from_str(
+            r#"{"profile_id":"hpc-a","display_name":"HPC A","host":"hpc.edu","user":"u","auth":{"mode":"ssh_agent"}}"#, 
+        )
+        .unwrap();
+        let pb_spec = build_pullback_spec(
+            "hpc-a",
+            InsarRemoteEngineKind::Isce2TopsStack,
+            "proj-1",
+            "run-1",
+            "/scratch/u/run-1",
+            &profile,
+            &json!({}),
+        );
+        assert_eq!(pb_spec.max_pullback_bytes, DEFAULT_MAX_PULLBACK_BYTES);
+        pb_spec
+            .validate_common()
+            .expect("pullback spec default max_pullback_bytes must pass validate_common()");
+    }
+
+    #[test]
+    fn preflight_and_submit_schemas_expose_run_remote_mintpy_boolean() {
+        let tools = extension_tools();
+        for tool_name in ["remote_compute_preflight", "remote_compute_submit_slurm"] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} must be registered"));
+            let prop = &tool.parameters["properties"]["run_remote_mintpy"];
+            assert_eq!(
+                prop["type"],
+                json!("boolean"),
+                "{tool_name} schema must expose boolean run_remote_mintpy"
+            );
+        }
+
+        let with_mintpy = json!({
+            "profile_id": "hpc-a",
+            "engine": "isce2_tops_stack",
+            "project_id": "proj-1",
+            "run_id": "run-1",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [30.0, 31.0, 100.0, 101.0],
+            "zone_r_slc_dir": "/data/slc",
+            "zone_r_dem_path": "/data/dem.wgs84",
+            "zone_w_run_dir": "/scratch/u/run-1",
+            "slurm_partition": "gpu",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 0,
+            "walltime_hours": 6,
+            "run_remote_mintpy": true
+        });
+        let parsed = parse_spec(&with_mintpy, "remote_compute_preflight").unwrap();
+        assert!(parsed.run_remote_mintpy);
     }
 }

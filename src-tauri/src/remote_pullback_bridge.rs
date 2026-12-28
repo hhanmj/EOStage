@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -276,19 +277,100 @@ pub struct RemotePullbackLandReceipt {
     pub project_id: Option<String>,
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Res<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(rc_err("REMOTE_PULLBACK_SYMLINK", "Symlink rejected"));
+/// Traverses `rel_dir` component-by-component under `root`, creating missing
+/// directories with `fs::create_dir` and rejecting any symlink or non-directory
+/// ancestor without following symlinks.
+fn ensure_dir_no_symlinks(root: &Path, rel_dir: &Path) -> Res<PathBuf> {
+    let root_meta = fs::symlink_metadata(root).map_err(pb_io)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_SYMLINK",
+            format!("local root '{}' must be a real directory", root.display()),
+        ));
     }
-    let dir = path
-        .parent()
-        .ok_or_else(|| rc_err("REMOTE_PULLBACK_IO", "parent"))?;
-    fs::create_dir_all(dir).map_err(pb_io)?;
+    let mut cur = root.to_path_buf();
+    for comp in rel_dir.components() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            Component::CurDir => continue,
+            _ => {
+                return Err(rc_err(
+                    "REMOTE_PULLBACK_POLICY_DENIED",
+                    format!(
+                        "unsafe local directory component in '{}'",
+                        rel_dir.display()
+                    ),
+                ));
+            }
+        };
+        let seg_str = seg.to_string_lossy();
+        if seg_str.is_empty()
+            || seg_str == "."
+            || seg_str == ".."
+            || seg_str.contains(['/', '\\', '\0'])
+        {
+            return Err(rc_err(
+                "REMOTE_PULLBACK_POLICY_DENIED",
+                format!("unsafe local path segment '{seg_str}'"),
+            ));
+        }
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err(rc_err(
+                        "REMOTE_PULLBACK_SYMLINK",
+                        format!(
+                            "symlink or non-directory ancestor rejected: '{}'",
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(pb_io)?;
+                let created_meta = fs::symlink_metadata(&cur).map_err(pb_io)?;
+                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                    return Err(rc_err(
+                        "REMOTE_PULLBACK_SYMLINK",
+                        format!(
+                            "symlink ancestor detected after create: '{}'",
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(pb_io(e)),
+        }
+    }
+    Ok(cur)
+}
+
+fn write_atomic(project_root: &Path, path: &Path, bytes: &[u8]) -> Res<()> {
+    let rel = path.strip_prefix(project_root).map_err(|_| {
+        rc_err(
+            "REMOTE_PULLBACK_POLICY_DENIED",
+            "Destination path escapes project_root",
+        )
+    })?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let dir = ensure_dir_no_symlinks(project_root, rel_parent)?;
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() || m.is_dir() {
+            return Err(rc_err("REMOTE_PULLBACK_SYMLINK", "Symlink rejected"));
+        }
+    }
     let tmp = dir.join(format!(
         ".tmp_{}_{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
         std::process::id()
     ));
+    if fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_SYMLINK",
+            "Symlink temp file rejected",
+        ));
+    }
     fs::write(&tmp, bytes).map_err(pb_io)?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -334,19 +416,14 @@ pub fn land_validated_pullback(
             .map_err(map_e("REMOTE_PULLBACK_VERIFY_FAILED"))?;
     }
 
-    let s_dir = canon_project_root
-        .join("03_Ifg_Stacks")
-        .join(format!("remote_{slug}_{rid}"));
-    let (qc_dir, der_dir, h_dir) = (
-        s_dir.join("qc"),
-        s_dir.join("derived"),
-        canon_project_root
-            .join("04_Inversion_Runs")
-            .join(format!("remote_{rid}")),
-    );
-    for d in [&qc_dir, &der_dir, &h_dir] {
-        fs::create_dir_all(d).map_err(pb_io)?;
-    }
+    let stack_rel = PathBuf::from("03_Ifg_Stacks").join(format!("remote_{slug}_{rid}"));
+    let qc_dir = ensure_dir_no_symlinks(&canon_project_root, &stack_rel.join("qc"))?;
+    let der_dir = ensure_dir_no_symlinks(&canon_project_root, &stack_rel.join("derived"))?;
+    let h_dir = ensure_dir_no_symlinks(
+        &canon_project_root,
+        &PathBuf::from("04_Inversion_Runs").join(format!("remote_{rid}")),
+    )?;
+    let s_dir = canon_project_root.join(&stack_rel);
 
     let (mut files, mut pngs, mut vel_h5) = (Vec::new(), Vec::new(), None);
     let mut seen_destinations: BTreeSet<PathBuf> = BTreeSet::new();
@@ -376,19 +453,21 @@ pub fn land_validated_pullback(
             ));
         }
         write_atomic(
+            &canon_project_root,
             &dst,
             &fs::read(staging_dir.join(&clean_rel)).map_err(pb_io)?,
         )?;
         files.push(e.rel_path.clone());
         if lo.ends_with(".png") {
             pngs.push(dst);
-        } else if matches!(lo.as_str(), "velocity.h5" | "geo_velocity.h5") {
+        } else if lo == "geo_velocity.h5" || (lo == "velocity.h5" && vel_h5.is_none()) {
             vel_h5 = Some(dst);
         }
     }
 
     let pullback_manifest_path = qc_dir.join(PULLBACK_MANIFEST_FILENAME);
     write_atomic(
+        &canon_project_root,
         &pullback_manifest_path,
         &serde_json::to_vec_pretty(manifest).map_err(pb_io)?,
     )?;
@@ -408,7 +487,11 @@ pub fn land_validated_pullback(
         "qc_metrics": bridge.qc_metrics,
         "qc_warnings": bridge.qc_warnings
     });
-    write_atomic(&qc_path, &serde_json::to_vec_pretty(&qc).map_err(pb_io)?)?;
+    write_atomic(
+        &canon_project_root,
+        &qc_path,
+        &serde_json::to_vec_pretty(&qc).map_err(pb_io)?,
+    )?;
 
     let (cfg_path, hint) = if bridge
         .mintpy_load_processor
@@ -427,7 +510,7 @@ pub fn land_validated_pullback(
             bridge.mintpy_load_processor.trim(),
             sanitized_bridge_cfg
         );
-        write_atomic(&cfg, body.as_bytes())?;
+        write_atomic(&canon_project_root, &cfg, body.as_bytes())?;
         (Some(cfg), None)
     };
     let hj = json!({
@@ -441,6 +524,7 @@ pub fn land_validated_pullback(
         "pullback_manifest": normalize_persisted_path(&pullback_manifest_path),
     });
     write_atomic(
+        &canon_project_root,
         &h_dir.join("mintpy_handoff.json"),
         &serde_json::to_vec_pretty(&hj).map_err(pb_io)?,
     )?;
@@ -718,6 +802,145 @@ mod tests {
             );
         }
         assert!(validate_project_root_dir(&tmp, true).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ancestor_before_landing_pullback_files() {
+        let sha = |b: &[u8]| {
+            Sha256::digest(b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        let tmp = std::env::temp_dir().join(format!("eostage_rpb_sym_anc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (d, p, s, outside) = (
+            tmp.join("d"),
+            tmp.join("p"),
+            tmp.join("s"),
+            tmp.join("outside"),
+        );
+        for dir in [&d, &p, &s.join("derived"), &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let h5 = b"HDF5_ESCAPE_TEST_PAYLOAD";
+        fs::write(s.join("derived/geo_velocity.h5"), h5).unwrap();
+
+        // Plant a symlink at destination ancestor `03_Ifg_Stacks/remote_isce2_run1/derived -> outside`.
+        let stack_parent = p.join("03_Ifg_Stacks/remote_isce2_run1");
+        fs::create_dir_all(&stack_parent).unwrap();
+        std::os::unix::fs::symlink(&outside, stack_parent.join("derived")).unwrap();
+
+        let (ifg, proj) = (IfgS::new(), ProjS::new());
+        let manifest: PullbackManifest = serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"run_id":"run1","files":[{{"rel_path":"derived/geo_velocity.h5","byte_size":{},"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":true}}]}}"#,
+            h5.len(),
+            sha(h5)
+        ))
+        .unwrap();
+        let sp: InsarStackJobSpec = serde_json::from_str(
+            r#"{"target_profile_id":"h1","project_id":"p1","run_id":"run1","engine":"isce2_tops_stack","sensor":"sentinel-1","aoi_bbox_snwe":[30.0,31.0,100.0,101.0],"zone_r_slc_dir":"/r","zone_r_dem_path":"/d","zone_w_run_dir":"/s","slurm_partition":"g","cpus_per_task":8,"mem_gb":32,"gpus":0,"walltime_hours":4,"max_pullback_bytes":1048576}"#, 
+        )
+        .unwrap();
+        let br: MintpyBridgeOutput = serde_json::from_str(&format!(
+            r#"{{"engine":"isce2_tops_stack","local_qc_dir":"{}","local_manifest_path":"{}","mintpy_load_processor":"isce","recommended_mintpy_cfg":"","pulled_files":[],"pulled_quicklooks":[],"total_pulled_bytes":24,"qc_metrics":{{}},"qc_warnings":[]}}"#,
+            s.join("qc").display(),
+            s.join("m.json").display()
+        ))
+        .unwrap();
+
+        let err = land_validated_pullback(
+            &d,
+            &ifg,
+            &proj,
+            None,
+            &sp,
+            "99",
+            &p,
+            &s,
+            &manifest,
+            &br,
+            InsarSopRecipeId::Sop03Hyp3MintpySbas,
+        )
+        .expect_err("symlink ancestor in destination must be rejected");
+        assert_eq!(err.code, "REMOTE_PULLBACK_SYMLINK");
+        assert!(
+            !outside.join("geo_velocity.h5").exists(),
+            "pullback must never write through symlink ancestor to outside dir"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "outside directory must remain completely untouched"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prefers_geo_velocity_over_radar_velocity_in_handoff_regardless_of_order() {
+        let sha = |b: &[u8]| {
+            Sha256::digest(b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        let tmp = std::env::temp_dir().join(format!("eostage_rpb_geovel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (d, p, s) = (tmp.join("d"), tmp.join("p"), tmp.join("s"));
+        for dir in [&d, &p, &s.join("derived")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let radar = b"HDF5_RADAR_VELOCITY";
+        let geo = b"HDF5_GEO_VELOCITY";
+        fs::write(s.join("derived/velocity.h5"), radar).unwrap();
+        fs::write(s.join("derived/geo_velocity.h5"), geo).unwrap();
+
+        let (ifg, proj) = (IfgS::new(), ProjS::new());
+        // Place geo_velocity.h5 BEFORE velocity.h5 so radar velocity is visited second.
+        let manifest: PullbackManifest = serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"run_id":"geopref","files":[{{"rel_path":"derived/geo_velocity.h5","byte_size":{},"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":true}},{{"rel_path":"derived/velocity.h5","byte_size":{},"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":true}}]}}"#,
+            geo.len(),
+            sha(geo),
+            radar.len(),
+            sha(radar)
+        ))
+        .unwrap();
+        let sp: InsarStackJobSpec = serde_json::from_str(
+            r#"{"target_profile_id":"h1","project_id":"p1","run_id":"geopref","engine":"isce2_tops_stack","sensor":"sentinel-1","aoi_bbox_snwe":[30.0,31.0,100.0,101.0],"zone_r_slc_dir":"/r","zone_r_dem_path":"/d","zone_w_run_dir":"/s","slurm_partition":"g","cpus_per_task":8,"mem_gb":32,"gpus":0,"walltime_hours":4,"max_pullback_bytes":1048576}"#,
+        )
+        .unwrap();
+        let br: MintpyBridgeOutput = serde_json::from_str(&format!(
+            r#"{{"engine":"isce2_tops_stack","local_qc_dir":"{}","local_manifest_path":"{}","mintpy_load_processor":"isce","recommended_mintpy_cfg":"","pulled_files":[],"pulled_quicklooks":[],"total_pulled_bytes":36,"qc_metrics":{{}},"qc_warnings":[]}}"#,
+            s.join("qc").display(),
+            s.join("m.json").display()
+        ))
+        .unwrap();
+
+        let receipt = land_validated_pullback(
+            &d,
+            &ifg,
+            &proj,
+            None,
+            &sp,
+            "99",
+            &p,
+            &s,
+            &manifest,
+            &br,
+            InsarSopRecipeId::Sop03Hyp3MintpySbas,
+        )
+        .unwrap();
+        assert_eq!(
+            receipt
+                .direct_velocity_h5_path
+                .as_deref()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str()),
+            Some("geo_velocity.h5"),
+            "handoff must prefer geo_velocity.h5 over radar velocity.h5 regardless of manifest order"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

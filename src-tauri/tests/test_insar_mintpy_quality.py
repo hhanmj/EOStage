@@ -1847,6 +1847,56 @@ class RemotePullbackExportTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "REMOTE_TIMESERIES_NOT_PULLED_BACK")
 
+    def test_prefers_geo_velocity_over_radar_velocity_for_remote_query_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            derived_dir = Path(tmp) / "03_Ifg_Stacks" / "remote_isce2_run1" / "derived"
+            derived_dir.mkdir(parents=True, exist_ok=True)
+            preview_path = Path(tmp) / "preview.png"
+
+            # Radar-coordinate velocity.h5 lacks X_FIRST/Y_FIRST/X_STEP/Y_STEP.
+            radar_vel = derived_dir / "velocity.h5"
+            with h5py.File(radar_vel, "w") as fv:
+                fv.attrs["FILE_TYPE"] = "velocity"
+                fv.attrs["UNIT"] = "m/yr"
+                fv.create_dataset(
+                    "velocity",
+                    data=np.array([[0.05, 0.05], [0.05, 0.05]], dtype=np.float32),
+                )
+
+            # Geocoded geo_velocity.h5 carries X_FIRST/Y_FIRST/X_STEP/Y_STEP.
+            geo_vel = self._write_geo_velocity_only(derived_dir)
+
+            vel_path, ts_path, _ = WORKER.resolve_active_result_files(
+                derived_dir, require_timeseries=False
+            )
+            self.assertEqual(vel_path.resolve(), geo_vel.resolve())
+            self.assertIsNone(ts_path)
+
+            class _IdentityTransformer:
+                def transform(self, xs, ys):
+                    return xs, ys
+
+            with (
+                mock.patch.object(WORKER, "build_web_mercator_overlay", return_value=None),
+                mock.patch.object(
+                    WORKER,
+                    "build_transformer_to_file_crs",
+                    return_value=(_IdentityTransformer(), None),
+                ),
+            ):
+                res = WORKER.mode_query_result(
+                    {
+                        "mintpy_dir": str(derived_dir),
+                        "preview_path": str(preview_path),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(Path(res["velocity_h5_path"]).resolve(), geo_vel.resolve())
+            self.assertEqual(res["provenance"]["active_velocity_file"], "geo_velocity.h5")
+            self.assertEqual(res["stats"]["full_valid_pixels"], 4)
+            self.assertEqual(len(res["bounds_latlon"]), 4)
+            self.assertTrue(preview_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

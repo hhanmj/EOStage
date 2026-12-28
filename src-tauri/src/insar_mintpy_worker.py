@@ -5204,9 +5204,9 @@ def resolve_active_result_files(
 
     vel_candidates = (
         vel_derived,
-        mintpy_dir / "velocity.h5",
         mintpy_dir / "geo_velocity.h5",
         mintpy_dir / "geo" / "geo_velocity.h5",
+        mintpy_dir / "velocity.h5",
     )
     vel_path = next((p for p in vel_candidates if p.is_file()), mintpy_dir / "velocity.h5")
     if not vel_path.is_file():

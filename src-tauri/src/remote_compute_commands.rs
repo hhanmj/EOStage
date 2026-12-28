@@ -389,6 +389,32 @@ fn open_tx_short_timeout(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransp
     Ok(Arc::new(tx))
 }
 
+pub(crate) fn verify_token_profile_binding(
+    rc: &RcS,
+    d: &Path,
+    profile_id: &str,
+    token: &str,
+) -> Res<()> {
+    let ledger = rc.shared_ledger(d)?;
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = guard.get(token).ok_or_else(|| {
+        rc_err(
+            "ERR_JOB_NOT_FOUND",
+            format!("No ledger record found for submission `{token}`"),
+        )
+    })?;
+    if rec.profile_id != profile_id {
+        return Err(rc_err(
+            "ERR_PROFILE_MISMATCH",
+            format!(
+                "Submission `{token}` belongs to profile `{}`, not selected profile `{profile_id}`",
+                rec.profile_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn open_shared_ctrl(
     rc: &RcS,
     d: &Path,
@@ -486,16 +512,30 @@ pub fn verify_pullback_job_in_ledger(
 ) -> Res<(String, SubmittedJobHandle)> {
     let ledger = rc.shared_ledger(d)?;
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    let rec = guard
-        .find_for_pullback(profile_id, job_id, run_id)
-        .ok_or_else(|| {
-            rc_err(
+    let rec = match guard.find_for_pullback(profile_id, job_id, run_id) {
+        Some(r) => r,
+        None => {
+            if let Some(other) = guard.list_all().into_iter().find(|r| {
+                r.run_id == run_id
+                    && (r.slurm_job_id.as_deref() == Some(job_id)
+                        || r.client_submission_token == job_id)
+            }) {
+                return Err(rc_err(
+                    "ERR_PROFILE_MISMATCH",
+                    format!(
+                        "Job `{job_id}` (run `{run_id}`) belongs to profile `{}`, not selected profile `{profile_id}`",
+                        other.profile_id
+                    ),
+                ));
+            }
+            return Err(rc_err(
                 "ERR_JOB_NOT_FOUND",
                 format!(
                     "No ledger record found for profile `{profile_id}`, job `{job_id}`, run `{run_id}`"
                 ),
-            )
-        })?;
+            ));
+        }
+    };
     if rec.state != ComputeJobState::Succeeded {
         return Err(rc_err(
             "ERR_JOB_NOT_SUCCEEDED",
@@ -790,6 +830,7 @@ pub async fn remote_compute_poll(
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let p = get_profile(&rc_state, &d, &profile_id)?;
+        verify_token_profile_binding(&rc_state, &d, &p.profile_id, &client_submission_token)?;
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
@@ -813,6 +854,7 @@ pub async fn remote_compute_cancel(
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let p = get_profile(&rc_state, &d, &profile_id)?;
+        verify_token_profile_binding(&rc_state, &d, &p.profile_id, &client_submission_token)?;
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
@@ -1288,6 +1330,79 @@ mod tests {
                 "StagingDirGuard must remove temporary staging directory"
             );
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_cross_profile_poll_cancel_and_pullback_without_mutating_ledger() {
+        let tmp = std::env::temp_dir().join(format!("eostage_rc_prof_bind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rc = RcS::new();
+        let profile_b: RemoteSshProfileRecord = serde_json::from_str(
+            r#"{"profile_id":"profile-b","display_name":"Cluster B","host":"hpc-b.edu","user":"ub","auth":{"mode":"ssh_agent"}}"#, 
+        )
+        .unwrap();
+        let tok = RemoteJobLedger::compute_submission_token("proj1", "run1", "deadbeef");
+        let rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"proj1","run_id":"run1","profile_id":"profile-a","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"555001","dependent_job_ids":[],"zone_w_run_dir":"/scratch/ua/run1","state":"running","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            &tok[..12]
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(rec.clone())
+            .unwrap();
+
+        // Pre-transport binding rejects profile-b targeting profile-a's token.
+        assert_eq!(
+            verify_token_profile_binding(&rc, &tmp, "profile-b", &tok)
+                .unwrap_err()
+                .code,
+            "ERR_PROFILE_MISMATCH"
+        );
+        assert!(verify_token_profile_binding(&rc, &tmp, "profile-a", &tok).is_ok());
+
+        // Controller-level defense-in-depth also rejects poll and cancel on profile-b.
+        let mock_b = Arc::new(MockSshTransport::new(
+            "profile-b",
+            ComputeTargetKind::SlurmHpc,
+        ));
+        let ctrl_b = open_shared_ctrl(&rc, &tmp, &profile_b, mock_b.clone()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(ctrl_b.poll_and_reconcile(&tok, &cancel).is_err());
+        assert!(ctrl_b.cancel(&tok, &cancel).is_err());
+        assert!(mock_b.recorded_calls().is_empty());
+
+        // Pullback lookup also rejects profile-b targeting profile-a's submission.
+        assert_eq!(
+            verify_pullback_job_in_ledger(
+                &rc,
+                &tmp,
+                "profile-b",
+                "555001",
+                "run1",
+                InsarRemoteEngineKind::Isce2TopsStack
+            )
+            .unwrap_err()
+            .code,
+            "ERR_PROFILE_MISMATCH"
+        );
+
+        // Verify profile-a's ledger record was never mutated.
+        let after = rc
+            .shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get(&tok)
+            .cloned()
+            .expect("profile-a record must still exist");
+        assert_eq!(after.profile_id, "profile-a");
+        assert_eq!(after.state, ComputeJobState::Running);
+        assert_eq!(after.updated_at_epoch_ms, 1000);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
