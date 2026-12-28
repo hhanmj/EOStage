@@ -918,7 +918,7 @@ pub fn resolve_gee_access_token(
         m
     } else {
         owned_mat = load_saved_gee_credentials(app_data_dir)?.ok_or_else(|| {
-            "GEE_ACCOUNT_NOT_CONFIGURED: 尚未配置 Google Earth Engine 账号，请在「设置 -> 数据服务账号 -> Google Earth Engine」中填入 Service Account JSON 密钥".to_owned()
+            "GEE_ACCOUNT_NOT_CONFIGURED: 尚未配置 Google Earth Engine 账号，请在「偏好设置 → 数据服务账号 → Google Earth Engine」中填入 Service Account JSON 密钥".to_owned()
         })?;
         &owned_mat
     };

@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   FileArchive,
+  FileCode2,
   FileImage,
   FileJson2,
   FileSpreadsheet,
@@ -75,6 +76,9 @@ export function artifactCategoryIcon(format: string): LucideIcon {
       return FileSpreadsheet;
     case "json":
       return FileJson2;
+    case "py":
+    case "js":
+      return FileCode2;
     case "zip":
     case "tar":
     case "gz":

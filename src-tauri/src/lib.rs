@@ -46,6 +46,7 @@ mod macos_cdp_bridge;
 pub mod macos_self_update;
 pub mod mcp_apps;
 pub mod mcp_client;
+mod nisar_gslc_cmd;
 mod nisar_l2_adapter;
 mod oauth_login;
 pub mod open_science_commands;
@@ -2525,6 +2526,7 @@ fn run_desktop_with_application_service(
                     {
                         cr_state.cancel_all();
                     }
+                    nisar_gslc_cmd::cancel_all_jobs();
                     let app_handle = window.app_handle().clone();
                     let spawn_result = std::thread::Builder::new()
                         .name("eostage-shutdown".to_owned())
@@ -2935,6 +2937,7 @@ fn run_desktop_with_application_service(
             code_runner_commands::code_runner_list_scripts,
             code_runner_commands::code_runner_get_script,
             code_runner_commands::code_runner_inspect_script,
+            code_runner_commands::code_runner_inspect_inline_gee,
             code_runner_commands::code_runner_execute,
             code_runner_commands::code_runner_cancel,
             code_runner_commands::code_runner_get_version_diff,
@@ -3043,6 +3046,10 @@ fn run_desktop_with_application_service(
             remote_compute_commands::remote_compute_cancel,
             remote_compute_commands::remote_compute_pullback,
             remote_compute_commands::remote_compute_list_jobs,
+            nisar_gslc_cmd::preflight_nisar_gslc_pair,
+            nisar_gslc_cmd::run_nisar_gslc_pair,
+            nisar_gslc_cmd::run_nisar_gslc_sbas,
+            nisar_gslc_cmd::cancel_nisar_gslc_job,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

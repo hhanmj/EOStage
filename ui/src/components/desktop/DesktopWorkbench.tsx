@@ -17,7 +17,7 @@ function dispatchPendingAccountCardFocus(accountId?: string) {
     window.dispatchEvent(new window.CustomEvent("eostage:focus-account-card", { detail: { accountId } }));
   }
 }
-import { DesktopTitlebar } from "./DesktopTitlebar";
+import { DesktopTitlebar, type WorkbenchPanelToggles } from "./DesktopTitlebar";
 import { DesktopWelcomeOnboarding, WELCOME_ONBOARDING_STORAGE_KEY } from "./DesktopWelcomeOnboarding";
 import {
   DesktopGuidedTour,
@@ -1798,6 +1798,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
   const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
+  const [manualPanelToggles, setManualPanelToggles] = useState<WorkbenchPanelToggles | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
     if (typeof window !== "undefined" && import.meta.env.DEV) {
       return window.location.search.includes("panel=open") || window.location.hash.includes("panel=open");
@@ -5009,8 +5010,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             prev
               ? {
                   ...rebuilt,
+                  id: prev.id,
                   visible: prev.visible,
                   opacity: prev.opacity,
+                  deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                  coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 }
               : null,
           );
@@ -5096,6 +5100,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 id: prev.id,
                 visible: prev.visible,
                 opacity: prev.opacity,
+                deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 provenance: prev.provenance,
               }
             : prev,
@@ -15454,6 +15460,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               }
             : undefined
         }
+        workbenchPanelToggles={
+          route !== "settings" && effectivePageRoute === "workbench"
+            ? (manualPanelToggles ?? undefined)
+            : undefined
+        }
         panelToggle={
           route !== "settings" && effectivePageRoute === "agent"
             ? {
@@ -15828,6 +15839,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
               <ManualWorkbench
               isVisible={route === "workbench"}
+              panelTogglesInTitlebar={true}
+              onPanelTogglesChange={setManualPanelToggles}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
               scientificMode={scientificMode}

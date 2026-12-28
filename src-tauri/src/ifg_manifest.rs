@@ -3619,7 +3619,12 @@ fn stage_extracted_dir_into_pair_dir(
             continue;
         }
         let lower = fname.to_ascii_lowercase();
-        if !(lower.ends_with(".tif") || lower.ends_with(".tiff") || lower.ends_with(".txt")) {
+        if !(lower.ends_with(".tif")
+            || lower.ends_with(".tiff")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".rsc")
+            || lower.ends_with("_nisar_mintpy_meta.json"))
+        {
             continue;
         }
         fs::copy(&src_path, dst_pair_dir.join(fname)).map_err(|e| {

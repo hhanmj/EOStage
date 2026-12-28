@@ -143,12 +143,12 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
   );
 
   try {
-    // Anchored at top-center, clear of all 4 reserved corners
+    // Anchored at top-right via FloatingMapCard (never top-center)
     const dock = view.getByTestId("insar-map-hud-dock");
-    assert.ok(dock.className.includes("top-2.5"));
-    assert.ok(dock.className.includes("left-1/2"));
-    assert.ok(!dock.className.includes("right-"));
-    assert.ok(!dock.className.includes("bottom-"));
+    assert.equal(dock.getAttribute("data-floating-anchor"), "top-right");
+    assert.ok(!dock.className.includes("left-1/2"), "must not anchor at top-center");
+    assert.ok(!dock.className.includes("-translate-x-1/2"), "must not translate-center");
+    assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
 
     // Alignment badge & GCJ-02 notice
     assert.ok(view.queryByTestId("insar-map-alignment-badge") !== null);
@@ -187,14 +187,25 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
     fireEvent.click(view.getByTestId("insar-map-reset-ref-btn"));
     assert.equal(refResetCalls, 1);
 
-    // Collapsing switches card to compact slim pill and hides slider
+    // Collapsing switches card to compact slim pill with mini colorbar, hides slider AND hides belowCard inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.getByTestId("insar-map-layer-card").className.includes("rounded-full"));
+    assert.ok(view.queryByTestId("insar-map-mini-colorbar") !== null, "collapsed pill must show mini colorbar");
+    assert.ok(view.queryByTestId("insar-map-visibility-btn") !== null, "collapsed pill must keep eye toggle");
     assert.ok(view.queryByTestId("insar-map-opacity-slider") === null);
+    assert.equal(
+      view.queryByTestId("insar-map-pixel-timeseries-svg"),
+      null,
+      "collapsed capsule must hide belowCard pixel inspector",
+    );
 
-    // Expanding restores slider
+    // Expanding restores slider and belowCard pixel inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.queryByTestId("insar-map-opacity-slider") !== null);
+    assert.ok(
+      view.queryByTestId("insar-map-pixel-timeseries-svg") !== null,
+      "expanding must restore belowCard pixel inspector",
+    );
 
     fireEvent.click(view.getByTestId("insar-map-remove-btn"));
     assert.equal(removed, 1);
@@ -705,4 +716,184 @@ test("R3-4: Twilight shifted and Viridis CSS gradients match preview.rs exact RG
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(68, 1, 84) 0%"));
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(38, 130, 142) 50%"));
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(253, 231, 37) 100%"));
+});
+
+test("InsarMapHudAndInspector exposes one-click QGIS export without any MDOW hillshade controls", async () => {
+  const revealedPaths: string[] = [];
+  const invokedCmds: Array<{ cmd: string; payload: Record<string, unknown> }> = [];
+  let mintpyExportCalls = 0;
+
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      mintpyExporter: async (req) => {
+        mintpyExportCalls += 1;
+        return { output_path: req.output_path };
+      },
+      qgisInvoker: async <T,>(cmd: string, payload: Record<string, unknown>) => {
+        invokedCmds.push({ cmd, payload });
+        return {
+          qgz_path: "/tmp/mintpy_hefei/exports/hyp3_basic_eostage-sbas-hefei.qgz",
+          output_dir: "/tmp/mintpy_hefei/exports",
+          deformation_qml_rel: "styles/velocity_mm_yr.qml",
+          included_layers: ["velocity_mm_yr", "reference_point"],
+          deformation_v_max: 45.0,
+        } as unknown as T;
+      },
+      onRevealExportPath: async (p) => {
+        revealedPaths.push(p);
+        return { ok: true };
+      },
+    }),
+  );
+
+  try {
+    // Must NOT expose any MDOW hillshade toggle or error chrome
+    assert.equal(view.queryByTestId("insar-map-mdow-toggle-btn"), null);
+    assert.equal(view.queryByTestId("insar-map-mdow-error"), null);
+
+    const exportBtn = view.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+    assert.equal(exportBtn.disabled, false);
+
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null);
+    });
+
+    assert.equal(mintpyExportCalls, 1);
+    assert.equal(invokedCmds.length, 1);
+    assert.equal(invokedCmds[0].cmd, "export_insar_qgis_project");
+    assert.equal(
+      view.getByTestId("insar-map-qgis-export-path").textContent,
+      "hyp3_basic_eostage-sbas-hefei.qgz",
+    );
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
+    await waitFor(() => {
+      assert.deepEqual(revealedPaths, [
+        "/tmp/mintpy_hefei/exports/hyp3_basic_eostage-sbas-hefei.qgz",
+      ]);
+    });
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-card-dismiss-btn"));
+    assert.equal(view.queryByTestId("insar-map-qgis-export-card"), null);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("InsarMapHudAndInspector disables QGIS export on auxiliary layers, retries errors, and isolates layer switches", async () => {
+  const phaseLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    id: "insar-burst:p1:wrapped_phase",
+    layerKind: "wrapped_phase",
+    unit: "rad",
+    provenance: { ...SAMPLE_LAYER.provenance, sourceKind: "rust_local" },
+  };
+  const auxView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: phaseLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const btn = auxView.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, true);
+    assert.ok(Boolean(btn.getAttribute("title")));
+  } finally {
+    auxView.unmount();
+    cleanup();
+  }
+
+  // Error + retry + stale layer-switch isolation
+  let attempt = 0;
+  let resolveSlow!: (val: unknown) => void;
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      mintpyExporter: async (req) => ({ output_path: req.output_path }),
+      qgisInvoker: async <T,>() => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error("Disk full");
+        }
+        return (await new Promise((resolve) => {
+          resolveSlow = resolve;
+        })) as T;
+      },
+    }),
+  );
+
+  try {
+    fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-map-qgis-error") !== null);
+    });
+    assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("Disk full"));
+
+    // Retry starts second export; switch layer before it resolves
+    fireEvent.click(view.getByTestId("insar-map-qgis-retry-btn"));
+    await waitFor(() => {
+      assert.equal(attempt, 2);
+    });
+
+    view.rerender(
+      React.createElement(InsarMapHudAndInspector, {
+        layer: { ...SAMPLE_LAYER, id: "insar-vel:other:99999999", title: "other-stack" },
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: null,
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
+      }),
+    );
+
+    await act(async () => {
+      resolveSlow({
+        qgz_path: "/tmp/stale.qgz",
+        output_dir: "/tmp",
+        deformation_qml_rel: "styles/velocity_mm_yr.qml",
+        included_layers: ["velocity_mm_yr"],
+        deformation_v_max: 45.0,
+      });
+      await Promise.resolve();
+    });
+
+    assert.equal(
+      view.queryByTestId("insar-map-qgis-export-card"),
+      null,
+      "stale QGIS export response from previous layer must be discarded",
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+  }
 });

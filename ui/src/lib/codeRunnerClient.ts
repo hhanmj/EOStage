@@ -23,8 +23,16 @@ export type CodeRunnerInvoker = <T = unknown>(command: string, args?: Record<str
 export interface CodeRunnerEventFilter { scriptId?: string | null; runId?: string | null; }
 
 let testOverrideInvoker: CodeRunnerInvoker | null = null;
+const testResetHooks = new Set<() => void>();
+export function registerCodeRunnerTestResetHook(hook: () => void): () => void {
+  testResetHooks.add(hook);
+  return () => { testResetHooks.delete(hook); };
+}
 export function setCodeRunnerInvokerForTest(invoker: CodeRunnerInvoker | null): void {
   testOverrideInvoker = invoker;
+  if (invoker === null) {
+    for (const hook of testResetHooks) hook();
+  }
 }
 
 function invokeCodeRunner<T>(command: string, args: Record<string, unknown>): Promise<T> {
@@ -39,6 +47,9 @@ export const codeRunnerGetScript = (workspaceId: string, scriptId: string, versi
 
 export const codeRunnerInspectScript = (workspaceId: string, scriptId: string, code: string) =>
   invokeCodeRunner<CodeRunnerInspectResponse>("code_runner_inspect_script", { workspaceId, scriptId, code });
+
+export const codeRunnerInspectInlineGee = (code: string) =>
+  invokeCodeRunner<CodeRunnerInspectResponse>("code_runner_inspect_inline_gee", { code });
 
 export const codeRunnerExecute = (
   workspaceId: string,

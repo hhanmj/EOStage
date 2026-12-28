@@ -40,6 +40,8 @@ export interface InsarMapOverlayLayer {
   title: string;
   workspaceDir: string;
   condaEnvPath: string | null;
+  deformationTifPath?: string | null;
+  coherenceTifPath?: string | null;
   pngDataUrl: string;
   boundsWgs84: Bbox;
   nativeCrsEpsg: number | null;
@@ -166,6 +168,8 @@ export interface BuildInsarMapOverlayParams {
   deramp?: string | null;
   troposphere?: string | null;
   topographicResidual?: boolean | null;
+  deformationTifPath?: string | null;
+  coherenceTifPath?: string | null;
 }
 
 /**
@@ -202,6 +206,8 @@ export function buildInsarMapOverlayFromResult(
     title: stackName,
     workspaceDir,
     condaEnvPath: params.condaEnvPath ?? null,
+    deformationTifPath: params.deformationTifPath ?? null,
+    coherenceTifPath: params.coherenceTifPath ?? null,
     pngDataUrl,
     boundsWgs84,
     nativeCrsEpsg: overview.crs_epsg ?? null,
@@ -294,6 +300,8 @@ export interface BuildLocalBurstOverlayParams {
   referenceLon?: number | null;
   dates?: string[];
   layerKind?: InsarLocalBurstLayerKind;
+  deformationTifPath?: string | null;
+  coherenceTifPath?: string | null;
 }
 
 /**
@@ -346,6 +354,8 @@ export function buildInsarMapOverlayFromLocalBurst(
     title: params.title.trim() || defaultTitle,
     workspaceDir: params.workspaceDir,
     condaEnvPath: null,
+    deformationTifPath: params.deformationTifPath ?? null,
+    coherenceTifPath: params.coherenceTifPath ?? null,
     pngDataUrl: params.pngDataUrl.trim(),
     boundsWgs84: { west, south, east, north },
     nativeCrsEpsg: 4326,

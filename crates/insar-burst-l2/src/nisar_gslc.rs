@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_complex::Complex32;
@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::atomic_io::{compute_file_artifact, write_synced_file, StagingDir};
 use crate::error::BurstL2Error;
 use crate::geocode::{write_mercator_overlay_pngs, GeocodedProduct};
-use crate::goldstein::{apply_goldstein_filter, GoldsteinConfig};
+use crate::goldstein::{apply_goldstein_filter_cancellable, GoldsteinConfig};
 use crate::tiff_out::{
     is_valid_utm_epsg, write_projected_float32_geotiff, write_projected_u8_geotiff,
 };
@@ -301,6 +301,8 @@ pub struct NisarGslcQcReport {
     pub origin_m: [f64; 2],
     pub pixel_scale_m: [f64; 2],
     pub output_shape: [usize; 2],
+    #[serde(default)]
+    pub multilook: Option<[usize; 2]>,
     pub overlap_ratio: f64,
     pub wavelength_m: f64,
     pub pass_direction: String,
@@ -885,12 +887,29 @@ pub fn preflight_nisar_gslc_pair(req: &NisarGslcIfgRequest) -> Res<NisarGslcPref
     })
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Res<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(inv("NISAR_GSLC_CANCELLED: job cancelled by user"));
+    }
+    Ok(())
+}
+
 /// Runs the single-pair NISAR L2 GSLC interferometry pipeline with fail-closed validation.
 pub fn run_nisar_gslc_pair(
     req: &NisarGslcIfgRequest,
     progress: Option<&dyn Fn(StageProgress)>,
 ) -> Res<NisarGslcPairResult> {
+    run_nisar_gslc_pair_cancellable(req, progress, None)
+}
+
+/// Runs the single-pair NISAR L2 GSLC interferometry pipeline with cooperative cancellation.
+pub fn run_nisar_gslc_pair_cancellable(
+    req: &NisarGslcIfgRequest,
+    progress: Option<&dyn Fn(StageProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Res<NisarGslcPairResult> {
     let t0 = Instant::now();
+    check_cancelled(cancel)?;
     emit(progress, "validate_grid", 0.05);
     let inputs = [
         req.master_meta_json.as_path(),
@@ -900,22 +919,36 @@ pub fn run_nisar_gslc_pair(
     ];
     check_safe_output_dir(&req.output_dir, &inputs, req.overwrite, false)?;
     let pre = preflight_nisar_gslc_pair(req)?;
+    check_cancelled(cancel)?;
     let (o, load) = (pre.overlap, GslcExtractedLayer::load_from_files);
     let master = load(&req.master_meta_json, &req.master_complex_bin)?;
     let sec = load(&req.secondary_meta_json, &req.secondary_complex_bin)?;
+    check_cancelled(cancel)?;
     emit(progress, "interferogram", 0.35);
-    let ifg = compute_ifg(&master, &sec, o, req)?;
+    let ifg = compute_ifg(&master, &sec, o, req, cancel)?;
     let (w, h) = (ifg.w, ifg.h);
     let mask: Vec<bool> = ifg.wph.iter().map(|v| v.is_finite()).collect();
+    check_cancelled(cancel)?;
     let (filt, alpha) = if req.goldstein.enabled {
-        let g = apply_goldstein_filter(w, h, &ifg.ml_c, &ifg.coh, &mask, &req.goldstein)?;
+        emit(progress, "goldstein", 0.55);
+        let g = apply_goldstein_filter_cancellable(
+            w,
+            h,
+            &ifg.ml_c,
+            &ifg.coh,
+            &mask,
+            &req.goldstein,
+            cancel,
+        )?;
         (Some(g.filtered_phase), g.mean_alpha)
     } else {
         (None, 0.0)
     };
+    check_cancelled(cancel)?;
     let phase = filt.as_deref().unwrap_or(&ifg.wph);
     emit(progress, "unwrap", 0.70);
     let (unw, uname, wopt) = unwrap_phase_2d(w, h, phase, &ifg.coh, pre.wavelength_m, &req.unwrap)?;
+    check_cancelled(cancel)?;
     let mut warnings = pre.warnings;
     let method = wopt.map_or(req.unwrap.method, |msg| {
         warnings.push(msg);
@@ -945,6 +978,7 @@ pub fn run_nisar_gslc_pair(
         los_mean_mm: unw.los_mean_mm,
         los_p98_abs_mm: unw.los_p98_abs_mm,
     };
+    check_cancelled(cancel)?;
     emit(progress, "export_geotiff", 0.85);
     let staging = StagingDir::create_sibling(&req.output_dir, "nisar_gslc")?;
     let sdir = staging.path();
@@ -978,6 +1012,7 @@ pub fn run_nisar_gslc_pair(
         phase,
         &ifg.coh,
         ifg.valid_ratio,
+        cancel,
     )?;
     write_mercator_overlay_pngs(sdir, &gp, unw.los_p98_abs_mm.max(1.0))?;
     let base = [
@@ -1023,6 +1058,7 @@ pub fn run_nisar_gslc_pair(
         origin_m: [o.origin_x, o.origin_y],
         pixel_scale_m: sc,
         output_shape: [h, w],
+        multilook: Some([req.multilook_x, req.multilook_y]),
         overlap_ratio: o.overlap_ratio,
         wavelength_m: pre.wavelength_m,
         pass_direction: pass.into(),
@@ -1157,6 +1193,7 @@ DEM source: {DEM_SOURCE_PLACEHOLDER}\n",
     write_synced_file(&dir.join(&txt_n), txt.as_bytes())?;
     out.push(txt_n);
 
+    let pass_dir = if desc { "DESCENDING" } else { "ASCENDING" };
     let rsc_n = format!("{stem}_unw_phase_clip.tif.rsc");
     let rsc = format!(
         "WIDTH                 {w}\n\
@@ -1171,6 +1208,8 @@ EPSG                  {epsg}\n\
 UTM_ZONE              {utm_zone}\n\
 PLATFORM              NISAR\n\
 SENSOR                NISAR\n\
+ORBIT_DIRECTION       {pass_dir}\n\
+CENTER_LINE_UTC       {utc_s:.6}\n\
 WAVELENGTH            {lam:.7}\n\
 DATE12                {date12}\n\
 ALOOKS                {ml_y}\n\
@@ -1186,6 +1225,9 @@ DEM_SOURCE            {DEM_SOURCE_PLACEHOLDER}\n",
         "schema_version": NISAR_GSLC_SCHEMA_VERSION,
         "platform": "NISAR",
         "sensor": "NISAR",
+        "pass_direction": pass_dir,
+        "center_line_utc": utc_s,
+        "lv_angle_convention": "hyp3_enu_elevation_radians",
         "wavelength_m": lam,
         "epsg": epsg,
         "utm_zone": utm_zone,
@@ -1224,7 +1266,17 @@ pub fn run_nisar_gslc_sbas(
     req: &NisarGslcSbasRequest,
     progress: Option<&dyn Fn(StageProgress)>,
 ) -> Res<NisarGslcSbasReport> {
+    run_nisar_gslc_sbas_cancellable(req, progress, None)
+}
+
+/// Runs multi-pair NISAR L2 GSLC SBAS interferometry with cooperative cancellation.
+pub fn run_nisar_gslc_sbas_cancellable(
+    req: &NisarGslcSbasRequest,
+    progress: Option<&dyn Fn(StageProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Res<NisarGslcSbasReport> {
     let t0 = Instant::now();
+    check_cancelled(cancel)?;
     let input_paths: Vec<&Path> = req
         .epochs
         .iter()
@@ -1232,6 +1284,7 @@ pub fn run_nisar_gslc_sbas(
         .collect();
     check_safe_output_dir(&req.output_dir, &input_paths, req.overwrite, true)?;
     let (epochs, plan) = build_sbas_plan(req)?;
+    check_cancelled(cancel)?;
     fs::create_dir_all(&req.output_dir).map_err(ioe("create SBAS dir"))?;
     let mp_root = req.output_dir.join("mintpy_ready");
     if req.export_mintpy_compat {
@@ -1265,6 +1318,7 @@ pub fn run_nisar_gslc_sbas(
     let (mut sums, mut done_n, mut res_n, mut warns) = (Vec::new(), 0usize, 0usize, Vec::new());
     let np = plan.pairs.len().max(1);
     for (i, p) in plan.pairs.iter().enumerate() {
+        check_cancelled(cancel)?;
         let pdir = req.output_dir.join(&p.pair_stem);
         check_no_symlink_ancestors(&pdir, "pair_dir")?;
         let done_p = pdir.join(NISAR_GSLC_PAIR_DONE_FILENAME);
@@ -1355,7 +1409,8 @@ pub fn run_nisar_gslc_sbas(
                 overwrite: req.overwrite || req.resume_skip_valid,
                 target_window: Some(g),
             };
-            let res = run_nisar_gslc_pair(&preq, None)?;
+            let res = run_nisar_gslc_pair_cancellable(&preq, None, cancel)?;
+            check_cancelled(cancel)?;
             if let Some(ref mp) = res.mintpy_pair_dir {
                 let dst = mp_root.join(&p.pair_stem);
                 check_no_symlink_ancestors(&dst, "mintpy_ready pair dir")?;
@@ -1379,7 +1434,13 @@ pub fn run_nisar_gslc_sbas(
         } else {
             "sbas_pair_done"
         };
-        emit(progress, st, (i + 1) as f64 / np as f64);
+        if let Some(cb) = progress {
+            cb(StageProgress {
+                stage: st.into(),
+                fraction: (i + 1) as f64 / np as f64,
+                message: format!("{}|{}|{}", p.pair_stem, i + 1, plan.pairs.len()),
+            });
+        }
         sums.push(NisarGslcSbasPairSummary {
             pair_stem: p.pair_stem.clone(),
             temporal_baseline_days: p.temporal_baseline_days,
@@ -1476,6 +1537,53 @@ fn compute_global_overlap_window(
     })
 }
 
+const TRANSIENT_META_PATH_KEYS: &[&str] = &[
+    "complex_bin_path",
+    "meta_json_path",
+    "output_dir",
+    "scratch_dir",
+    "staging_dir",
+];
+
+fn canonicalize_json_value(
+    v: &serde_json::Value,
+    strip_top_level_paths: bool,
+) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, val) in map {
+                if strip_top_level_paths && TRANSIENT_META_PATH_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json_value(val, false));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| canonicalize_json_value(item, false))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn canonical_epoch_meta_sha256(raw_meta: &str) -> Res<String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_meta).map_err(|e| inv(format!("parse GSLC meta: {e}")))?;
+    let canon = canonicalize_json_value(&val, true);
+    let bytes = serde_json::to_vec(&canon)
+        .map_err(|e| inv(format!("serialize canonical GSLC meta: {e}")))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGslcSbasPlan)> {
     let dt_max = req.max_temporal_baseline_days;
     let ok = req.epochs.len() >= 2
@@ -1509,8 +1617,7 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
                 bin_art.bytes
             )));
         }
-        let digest = Sha256::digest(raw_meta.as_bytes());
-        let meta_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let meta_sha = canonical_epoch_meta_sha256(&raw_meta)?;
         let epoch_fp = format!("{meta_sha}:{}", bin_art.sha256);
         let (date, _, secs, _) = parse_iso8601_utc(&m.acq_time_utc)?;
         loaded.push((ep.clone(), m, secs, date, bin_len, epoch_fp));
@@ -1580,6 +1687,7 @@ fn compute_ifg(
     s: &GslcExtractedLayer,
     ov: Ov,
     req: &NisarGslcIfgRequest,
+    cancel: Option<&AtomicBool>,
 ) -> Res<IfgProd> {
     let (mx, my, cw) = (req.multilook_x, req.multilook_y, req.coherence_window);
     validate_coherence_window(cw)?;
@@ -1590,6 +1698,9 @@ fn compute_ifg(
     let (mut wph, mut amp_db) = (vec![f32::NAN; tot], vec![f32::NAN; tot]);
     let mut sat = vec![[0.0f64; 4]; (oh + 1) * st];
     for mr in 0..oh {
+        if mr % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let mut row = [0.0f64; 4];
         for mc in 0..ow {
             let (mut acc, mut n) = ([0.0f64; 4], 0usize);
@@ -1636,6 +1747,9 @@ fn compute_ifg(
     let (hx, hy) = (cw[0] / 2, cw[1] / 2);
     let (mut coh, mut csum, mut cn) = (vec![f32::NAN; tot], 0.0f64, 0usize);
     for r in 0..oh {
+        if r % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let (r0, r1) = (r.saturating_sub(hy), (r + hy + 1).min(oh));
         for c in 0..ow {
             let i = r * ow + c;
@@ -1893,6 +2007,7 @@ fn resample_utm_to_geocoded(
     wph: &[f32],
     coh: &[f32],
     valid_ratio: f64,
+    cancel: Option<&AtomicBool>,
 ) -> Res<GeocodedProduct> {
     let [west, south, east, north] = bbox;
     let n = w * h;
@@ -1905,6 +2020,9 @@ fn resample_utm_to_geocoded(
     let max_c = (w.saturating_sub(1)) as f64;
     let max_r = (h.saturating_sub(1)) as f64;
     for r in 0..h {
+        if r % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let lat = north - (r as f64 + 0.5) * dlat;
         for c in 0..w {
             let lon = west + (c as f64 + 0.5) * dlon;
@@ -2522,6 +2640,7 @@ mod tests {
             &wph,
             &coh,
             1.0,
+            None,
         )
         .unwrap();
         let valid = geo
@@ -2663,6 +2782,143 @@ mod tests {
             assert_eq!((rr.completed_pairs, rr.resumed_pairs), (1, 0));
             assert!(target.is_file() && fs::metadata(&target).unwrap().len() > 0);
         }
+
+        // Verify P0-2 & P1-1 authoritative metadata fields in `.rsc` and `*_nisar_mintpy_meta.json`.
+        let rsc_text =
+            fs::read_to_string(mp_pair.join(format!("{stem}_unw_phase_clip.tif.rsc"))).unwrap();
+        assert!(rsc_text.contains("ORBIT_DIRECTION"));
+        assert!(rsc_text.contains("CENTER_LINE_UTC"));
+        let meta_val: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(mp_pair.join(format!("{stem}_nisar_mintpy_meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_val["lv_angle_convention"],
+            "hyp3_enu_elevation_radians"
+        );
+        assert!(meta_val["pass_direction"].is_string());
+        assert!(meta_val["center_line_utc"].is_f64());
+
+        // Verify P2-2 in-loop cancellation aborts cleanly inside Goldstein & resample loops.
+        let cancel = AtomicBool::new(true);
+        let gold_err = apply_goldstein_filter_cancellable(
+            32,
+            32,
+            &vec![Complex32::new(1.0, 0.0); 32 * 32],
+            &vec![0.9f32; 32 * 32],
+            &vec![true; 32 * 32],
+            &GoldsteinConfig::default(),
+            Some(&cancel),
+        )
+        .err()
+        .expect("goldstein must cancel");
+        assert!(gold_err.to_string().contains("NISAR_GSLC_CANCELLED"));
+
+        let res_err = resample_utm_to_geocoded(
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            [20.0, 20.0],
+            4,
+            4,
+            [87.0, 30.0, 87.1, 30.1],
+            &[0.0; 16],
+            &[0.0; 16],
+            &[0.0; 16],
+            &[0.9; 16],
+            1.0,
+            Some(&cancel),
+        )
+        .err()
+        .expect("resample must cancel");
+        assert!(res_err.to_string().contains("NISAR_GSLC_CANCELLED"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_resume_fingerprint_ignores_transient_scratch_paths() {
+        let tmp = tmp_dir("sbas_resume_scratch");
+        let (w, h) = (64usize, 64usize);
+        let dates = [
+            "2026-01-12T01:00:00Z",
+            "2026-01-24T01:00:00Z",
+            "2026-02-05T01:00:00Z",
+        ];
+        let stage_with_scratch = |scratch_tag: &str| -> Vec<NisarGslcEpochInput> {
+            fs::create_dir_all(tmp.join(scratch_tag)).unwrap();
+            let mut out = Vec::new();
+            for (i, d) in dates.iter().enumerate() {
+                let mut data = Vec::with_capacity(w * h);
+                for r in 0..h {
+                    for c in 0..w {
+                        data.push(c32(-0.03 * i as f64 * (r + c) as f64));
+                    }
+                }
+                let ep = stage(
+                    &tmp,
+                    &format!("{scratch_tag}/epoch_{i:03}"),
+                    &meta(w, h, d),
+                    &data,
+                );
+                // Inject transient extractor paths pointing at this specific scratch dir.
+                let mut mv: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&ep.meta_json).unwrap()).unwrap();
+                mv["complex_bin_path"] = serde_json::json!(ep.complex_bin.to_string_lossy());
+                mv["meta_json_path"] = serde_json::json!(ep.meta_json.to_string_lossy());
+                fs::write(&ep.meta_json, serde_json::to_string_pretty(&mv).unwrap()).unwrap();
+                out.push(ep);
+            }
+            out
+        };
+
+        let epochs_run1 = stage_with_scratch("scratch_run_1");
+        let epochs_run2 = stage_with_scratch("scratch_run_2");
+
+        // Verify canonical_epoch_meta_sha256 is identical across distinct scratch dirs
+        // even though raw meta.json bytes differ due to complex_bin_path / meta_json_path.
+        let raw1 = fs::read_to_string(&epochs_run1[0].meta_json).unwrap();
+        let raw2 = fs::read_to_string(&epochs_run2[0].meta_json).unwrap();
+        assert_ne!(raw1, raw2);
+        assert_eq!(
+            canonical_epoch_meta_sha256(&raw1).unwrap(),
+            canonical_epoch_meta_sha256(&raw2).unwrap()
+        );
+
+        // Run 1 populates SBAS outputs from scratch_run_1.
+        let out = tmp.join("sbas");
+        let mut req1: NisarGslcSbasRequest = serde_json::from_value(serde_json::json!({
+            "epochs": epochs_run1,
+            "output_dir": out,
+            "max_temporal_baseline_days": 36.0,
+            "k_nearest": 2,
+            "coherence_window": [3, 3],
+            "overwrite": false,
+            "resume_skip_valid": true
+        }))
+        .unwrap();
+        req1.goldstein.enabled = false;
+        req1.unwrap.coherence_threshold = 0.25;
+        req1.unwrap.min_component_pixels = 16;
+        let r1 = run_nisar_gslc_sbas(&req1, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (3, 0));
+
+        // Run 2 points at scratch_run_2 (different transient paths, same scientific inputs).
+        // All 3 pairs MUST resume cleanly without recomputation.
+        let mut req2 = req1.clone();
+        req2.epochs = epochs_run2;
+        let r2 = run_nisar_gslc_sbas(&req2, None).unwrap();
+        assert_eq!((r2.completed_pairs, r2.resumed_pairs), (0, 3));
+        assert!(r2.pairs.iter().all(|p| p.resumed));
+
+        // Changing a scientific metadata field MUST still invalidate the fingerprint.
+        let mut mv_changed: serde_json::Value = serde_json::from_str(&raw2).unwrap();
+        mv_changed["wavelength_m"] = serde_json::json!(0.0937);
+        assert_ne!(
+            canonical_epoch_meta_sha256(&raw1).unwrap(),
+            canonical_epoch_meta_sha256(&mv_changed.to_string()).unwrap()
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

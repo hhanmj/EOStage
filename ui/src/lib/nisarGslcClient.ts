@@ -1,7 +1,7 @@
 /**
  * Typed frontend client for NISAR L2 GSLC local interferometry IPC commands
- * (`preflight_nisar_gslc_pair`, `run_nisar_gslc_pair`, `run_nisar_gslc_sbas`)
- * and `insar:nisar-gslc-progress` streaming events.
+ * (`preflight_nisar_gslc_pair`, `run_nisar_gslc_pair`, `run_nisar_gslc_sbas`,
+ * `cancel_nisar_gslc_job`) and `insar:nisar-gslc-progress` streaming events.
  */
 
 export const NISAR_GSLC_PROGRESS_EVENT = "insar:nisar-gslc-progress" as const;
@@ -21,13 +21,27 @@ export const NISAR_GSLC_EXTRACTOR_ERROR_CODES = [
   "NISAR_GSLC_OOM_GUARD",
 ] as const;
 
+export const NISAR_GSLC_IPC_ERROR_CODES = [
+  "NISAR_GSLC_CANCELLED",
+  "NISAR_GSLC_BUSY",
+  "NISAR_GSLC_TIMEOUT",
+  "NISAR_GSLC_PYTHON_NOT_FOUND",
+  "NISAR_GSLC_ZERO_BASELINE",
+  "NISAR_GSLC_INVALID_INPUT",
+  "NISAR_GSLC_UNSAFE_PATH",
+  "NISAR_GSLC_INVALID_META",
+  "NISAR_GSLC_RUN_FAILED",
+] as const;
+
 export const NISAR_GSLC_ALL_ERROR_CODES = [
   ...NISAR_GSLC_ERROR_CODES,
   ...NISAR_GSLC_EXTRACTOR_ERROR_CODES,
+  ...NISAR_GSLC_IPC_ERROR_CODES,
 ] as const;
 
 export type NisarGslcErrorCode = (typeof NISAR_GSLC_ERROR_CODES)[number];
 export type NisarGslcExtractorErrorCode = (typeof NISAR_GSLC_EXTRACTOR_ERROR_CODES)[number];
+export type NisarGslcIpcErrorCode = (typeof NISAR_GSLC_IPC_ERROR_CODES)[number];
 export type NisarGslcAllErrorCode = (typeof NISAR_GSLC_ALL_ERROR_CODES)[number];
 export type NisarGslcFrequency = "A" | "B";
 export type NisarGslcPolarization = "HH" | "VV";
@@ -163,6 +177,15 @@ export interface NisarGslcSbasResponse {
   warnings: string[];
 }
 
+export interface NisarGslcCancelRequest {
+  project_id?: string;
+  root_dir?: string;
+}
+
+export interface NisarGslcCancelResponse {
+  cancelled: boolean;
+}
+
 export interface NisarGslcProgressEvent {
   stage: NisarGslcProgressStage;
   progress?: number;
@@ -197,9 +220,11 @@ export function extractNisarGslcErrorCode(error: unknown): NisarGslcAllErrorCode
     const rec = error as Record<string, unknown>;
     if (isNisarGslcAllErrorCode(rec.code)) return rec.code;
     if (isNisarGslcAllErrorCode(rec.error_code)) return rec.error_code;
-    if (typeof rec.message === "string") {
-      for (const code of NISAR_GSLC_ALL_ERROR_CODES) {
-        if (rec.message.includes(code)) return code;
+    for (const field of [rec.context, rec.message]) {
+      if (typeof field === "string") {
+        for (const code of NISAR_GSLC_ALL_ERROR_CODES) {
+          if (field.includes(code)) return code;
+        }
       }
     }
   }
@@ -312,6 +337,14 @@ export async function runNisarGslcSbas(
   }
   const client = await resolveTransport(transport);
   return client.invoke<NisarGslcSbasResponse>("run_nisar_gslc_sbas", { request });
+}
+
+export async function cancelNisarGslcJob(
+  request: NisarGslcCancelRequest,
+  transport?: NisarGslcTransport,
+): Promise<NisarGslcCancelResponse> {
+  const client = await resolveTransport(transport);
+  return client.invoke<NisarGslcCancelResponse>("cancel_nisar_gslc_job", { request });
 }
 
 export async function listenNisarGslcProgress(

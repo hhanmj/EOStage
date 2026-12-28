@@ -571,5 +571,314 @@ class NisarGslcExtractTests(unittest.TestCase):
             self.assertEqual(out_sym["error_code"], "NISAR_GSLC_INVALID_AOI")
 
 
+WORKER_PATH = REPO_ROOT / "src-tauri" / "src" / "insar_mintpy_worker.py"
+
+
+def _load_mintpy_worker_module():
+    spec = importlib.util.spec_from_file_location("insar_mintpy_worker", WORKER_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    from osgeo import gdal as _gdal  # type: ignore
+
+    HAS_GDAL_H5PY = HAS_H5PY_NUMPY and _gdal is not None
+except ImportError:
+    _gdal = None
+    HAS_GDAL_H5PY = False
+
+
+class NisarGslcMintpyLoaderTests(unittest.TestCase):
+    """Proves NISAR GSLC mintpy_ready stacks preserve L-band WAVELENGTH and PLATFORM=NISAR."""
+
+    def test_discover_nisar_gslc_mintpy_pairs_preserves_lband_meta_and_clip_tifs(self) -> None:
+        worker = _load_mintpy_worker_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            stem = "NISAR_20260112T001530_20260124T001530_A_HHP012"
+            pdir = root / stem
+            pdir.mkdir(parents=True)
+            (pdir / f"{stem}_unw_phase_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_corr_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "utm_zone": "45N",
+                        "date12": "20260112_20260124",
+                        "range_looks": 2,
+                        "azimuth_looks": 2,
+                        "pass_direction": "ASCENDING",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual(len(pairs), 1)
+            self.assertAlmostEqual(pairs[0]["wavelength_m"], 0.2384035, places=7)
+            self.assertGreater(abs(pairs[0]["wavelength_m"] - 0.05546576), 0.1)
+            self.assertEqual(pairs[0]["date1"], "20260112")
+            self.assertEqual(pairs[0]["date2"], "20260124")
+            self.assertTrue(pairs[0]["unw_phase"].name.endswith("_unw_phase_clip.tif"))
+            self.assertTrue(pairs[0]["corr"].name.endswith("_corr_clip.tif"))
+
+    @unittest.skipUnless(HAS_GDAL_H5PY, "GDAL, h5py, and numpy are required for MintPy HDF5 test")
+    def test_build_mintpy_inputs_from_nisar_gslc_preserves_lband_wavelength(self) -> None:
+        worker = _load_mintpy_worker_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            mintpy_dir = Path(tmp) / "mintpy"
+            mintpy_dir.mkdir(parents=True)
+            stem = "NISAR_20260112T001530_20260124T001530_A_HHP012"
+            pdir = root / stem
+            pdir.mkdir(parents=True)
+
+            drv = _gdal.GetDriverByName("GTiff")
+            lv_theta_rad = math.radians(90.0 - 38.0)
+            lv_phi_rad = math.radians(168.0)
+            for suffix, val in (
+                ("_unw_phase_clip.tif", 1.25),
+                ("_corr_clip.tif", 0.85),
+                ("_lv_theta_clip.tif", lv_theta_rad),
+                ("_lv_phi_clip.tif", lv_phi_rad),
+            ):
+                ds = drv.Create(str(pdir / f"{stem}{suffix}"), 8, 8, 1, _gdal.GDT_Float32)
+                ds.SetGeoTransform([500000.0, 20.0, 0.0, 3400000.0, 0.0, -20.0])
+                arr = np.full((8, 8), val, dtype=np.float32)
+                if suffix in ("_lv_theta_clip.tif", "_lv_phi_clip.tif"):
+                    arr[0, 0] = np.nan
+                ds.GetRasterBand(1).WriteArray(arr)
+                ds.FlushCache()
+                ds = None
+
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "utm_zone": "45N",
+                        "date12": "20260112-20260124",
+                        "range_looks": 2,
+                        "azimuth_looks": 2,
+                        "pass_direction": "ASCENDING",
+                        "center_line_utc": 43200.5,
+                        "lv_angle_convention": "hyp3_enu_elevation_radians",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            worker.build_mintpy_inputs_from_nisar_gslc(mintpy_dir, root)
+            ifgram_h5 = mintpy_dir / "inputs" / "ifgramStack.h5"
+            geom_h5 = mintpy_dir / "inputs" / "geometryGeo.h5"
+            self.assertTrue(ifgram_h5.is_file())
+            self.assertTrue(geom_h5.is_file())
+            with h5py.File(str(ifgram_h5), "r") as f:
+                self.assertEqual(str(f.attrs["PLATFORM"]), "NISAR")
+                self.assertEqual(str(f.attrs["PROCESSOR"]), "nisar")
+                self.assertEqual(str(f.attrs["ORBIT_DIRECTION"]), "ASCENDING")
+                self.assertAlmostEqual(float(f.attrs["CENTER_LINE_UTC"]), 43200.5, places=3)
+                lam = float(f.attrs["WAVELENGTH"])
+                self.assertAlmostEqual(lam, 0.2384035, places=7)
+                # Zero Sentinel-1 C-band 0.05546576 m corruption.
+                self.assertGreater(abs(lam - 0.05546576), 0.15)
+            with h5py.File(str(geom_h5), "r") as gf:
+                inc = gf["incidenceAngle"][:]
+                az = gf["azimuthAngle"][:]
+                self.assertTrue(np.isnan(inc[0, 0]))
+                self.assertTrue(np.isnan(az[0, 0]))
+                self.assertAlmostEqual(float(inc[4, 4]), 38.0, delta=1e-4)
+                self.assertAlmostEqual(float(az[4, 4]), 78.0, delta=1e-4)
+
+    def test_windows_verbatim_disk_prefix_allowed_while_unc_and_device_rejected(self) -> None:
+        extract_mod = _load_extractor_module()
+        self.assertEqual(
+            extract_mod._strip_windows_verbatim_disk_prefix(r"\\?\C:\Users\demo\gslc.h5"),
+            r"C:\Users\demo\gslc.h5",
+        )
+        self.assertEqual(
+            extract_mod._strip_windows_verbatim_disk_prefix(r"\\?\D:/data/gslc.h5"),
+            r"D:/data/gslc.h5",
+        )
+        # Verbatim disk prefix passes _validate_no_control_unc_or_symlink_ancestors.
+        cleaned = extract_mod._validate_no_control_unc_or_symlink_ancestors(
+            r"\\?\C:\Users\demo\gslc.h5", "Input HDF5"
+        )
+        self.assertFalse(str(cleaned).startswith("\\\\?\\"))
+        for bad in (
+            r"\\?\UNC\server\share\gslc.h5",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\gslc.h5",
+            "//server/share/gslc.h5",
+        ):
+            with self.assertRaises(extract_mod.NisarGslcError) as ctx:
+                extract_mod._validate_no_control_unc_or_symlink_ancestors(bad, "Input HDF5")
+            self.assertEqual(ctx.exception.code, extract_mod.ERR_INVALID_AOI)
+
+    def test_discover_depth2_appledouble_filter_and_hyphen_date12(self) -> None:
+        worker = _load_mintpy_worker_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            stem = "NISAR_20260112_20260124"
+            pdir = root / "interferograms" / stem
+            pdir.mkdir(parents=True)
+            (pdir / f"{stem}_unw_phase_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_corr_clip.tif").write_bytes(b"stub")
+            # AppleDouble sidecars must be ignored.
+            (pdir / f"._{stem}_nisar_mintpy_meta.json").write_bytes(b"\x00\x05\x16\x07garbage")
+            (pdir / f"._{stem}_unw_phase_clip.tif.rsc").write_bytes(b"\x00\x05\x16\x07garbage")
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "date12": "20260112-20260124",
+                        "pass_direction": "DESCENDING",
+                        "center_line_utc": 12345.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual(len(pairs), 1)
+            self.assertEqual(pairs[0]["date1"], "20260112")
+            self.assertEqual(pairs[0]["date2"], "20260124")
+            self.assertEqual(pairs[0]["pass_direction"], "DESCENDING")
+            self.assertAlmostEqual(pairs[0]["center_line_utc"], 12345.0, places=3)
+
+    @unittest.skipUnless(HAS_GDAL_H5PY, "GDAL, h5py, and numpy are required for cross-pair checks")
+    def test_build_mintpy_inputs_rejects_mixed_epsg_orbit_or_wavelength(self) -> None:
+        worker = _load_mintpy_worker_module()
+
+        def _make_pair(root: Path, stem: str, epsg: int, pass_dir: str, lam: float) -> None:
+            pdir = root / stem
+            pdir.mkdir(parents=True)
+            drv = _gdal.GetDriverByName("GTiff")
+            for suffix, val in (("_unw_phase_clip.tif", 1.0), ("_corr_clip.tif", 0.8)):
+                ds = drv.Create(str(pdir / f"{stem}{suffix}"), 4, 4, 1, _gdal.GDT_Float32)
+                ds.SetGeoTransform([500000.0, 20.0, 0.0, 3400000.0, 0.0, -20.0])
+                ds.GetRasterBand(1).WriteArray(np.full((4, 4), val, dtype=np.float32))
+                ds.FlushCache()
+                ds = None
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": lam,
+                        "epsg": epsg,
+                        "date12": "20260112-20260124",
+                        "pass_direction": pass_dir,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        cases = [
+            ("mixed_utm", (32645, "ASCENDING", 0.2384), (32646, "ASCENDING", 0.2384), "NISAR_GSLC_MIXED_UTM"),
+            ("mixed_orbit", (32645, "ASCENDING", 0.2384), (32645, "DESCENDING", 0.2384), "NISAR_GSLC_MIXED_ORBIT_DIRECTION"),
+            ("mixed_lam", (32645, "ASCENDING", 0.2384), (32645, "ASCENDING", 0.0937), "NISAR_GSLC_MIXED_WAVELENGTH"),
+        ]
+        for label, p1, p2, expected_code in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / label
+                mintpy_dir = Path(tmp) / "mintpy"
+                mintpy_dir.mkdir(parents=True)
+                _make_pair(root, "NISAR_20260101_20260113", *p1)
+                _make_pair(root, "NISAR_20260113_20260125", *p2)
+                with self.assertRaises(worker.WorkerError) as ctx:
+                    worker.build_mintpy_inputs_from_nisar_gslc(mintpy_dir, root)
+                self.assertEqual(ctx.exception.code, expected_code)
+
+    def test_discover_isolates_foreign_or_stale_aligned_dir_and_prevents_duplicates(self) -> None:
+        worker = _load_mintpy_worker_module()
+
+        def _write_stub_pair(parent: Path, stem: str, date12: str) -> None:
+            pdir = parent / stem
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / f"{stem}_unw_phase_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_corr_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "date12": date12,
+                        "pass_direction": "ASCENDING",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            foreign_src = Path(tmp) / "other_stack"
+            foreign_src.mkdir(parents=True)
+            cur_stem = "NISAR_20260112_20260124"
+            foreign_stem = "NISAR_20250101_20250113"
+            _write_stub_pair(root, cur_stem, "20260112_20260124")
+            # Populate aligned/ with both a foreign pair AND a duplicate of the current pair.
+            aligned = root / "aligned"
+            _write_stub_pair(aligned, foreign_stem, "20250101_20250113")
+            _write_stub_pair(aligned, cur_stem, "20260112_20260124")
+
+            # 1. Foreign source_input_dir in aligned/clip_manifest.json -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "nisar_gslc",
+                        "source_input_dir": str(foreign_src.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_foreign = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_foreign], [cur_stem])
+            self.assertEqual(pairs_foreign[0]["pair_dir"], root / cur_stem)
+
+            # 2. Wrong source_kind (hyp3) -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "hyp3",
+                        "source_input_dir": str(root.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_hyp3 = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_hyp3], [cur_stem])
+            self.assertEqual(pairs_hyp3[0]["pair_dir"], root / cur_stem)
+
+            # 3. Missing clip_manifest.json -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").unlink()
+            pairs_no_manifest = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_no_manifest], [cur_stem])
+            self.assertEqual(pairs_no_manifest[0]["pair_dir"], root / cur_stem)
+
+            # 4. Matching nisar_gslc clip_manifest.json -> select ONLY aligned/ (zero root duplicates).
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "nisar_gslc",
+                        "source_input_dir": str(root.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_aligned = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual(
+                sorted(p["pair_stem"] for p in pairs_aligned),
+                sorted([foreign_stem, cur_stem]),
+            )
+            self.assertTrue(all(p["pair_dir"].parent == aligned for p in pairs_aligned))
+
+
 if __name__ == "__main__":
     unittest.main()

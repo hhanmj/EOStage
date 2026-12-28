@@ -260,7 +260,7 @@ test("Idea Spark (灵光一闪) 动效套件：Dock Menu 地图图例 + Adaptive
       "prefers-reduced-motion: reduce 必须覆盖新增的 Dock 与 Adaptive Pill 动效类"
     );
 
-    const { getByTestId } = render(
+    const { queryByTestId } = render(
       <DesktopAgentWorkbench
         panelOpen={false}
         channelReadiness={mockChannelReadiness}
@@ -268,8 +268,7 @@ test("Idea Spark (灵光一闪) 动效套件：Dock Menu 地图图例 + Adaptive
         permissionView={mockPermissionView}
       />
     );
-    const expandHandle = getByTestId("agent-expand-map-handle");
-    assert.equal(expandHandle.classList.contains("sp-magnetic-peek-left"), true, "展开把手应具备磁吸探出类");
+    assert.equal(queryByTestId("agent-expand-map-handle"), null, "画布中腰悬浮白耳朵应已移除，改由顶栏面板按钮控制");
   });
 
   await t.test("4. Inspora 第二弹 · 地图左侧工具栏「共享流体提示胶囊」(Fluid Shared Tooltip)：沿 Y 轴弹簧跟随滑移", () => {

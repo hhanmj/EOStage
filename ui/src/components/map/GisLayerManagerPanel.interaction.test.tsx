@@ -1278,9 +1278,11 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
   assert.equal(demTitleEl.querySelectorAll("span").length, 1);
   assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30");
 
-  // F-2 Bounded max-height when colorbar legend is mounted, scrollable body, shrink-0 footer
+  // F-2 Bounded max-height on outer positioned dock when colorbar legend is mounted, scrollable body, shrink-0 footer
+  const dock = view.getByTestId("gis-layer-manager-dock");
   const root = view.getByTestId("gis-layer-manager");
-  assert.ok(root.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(dock.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(root.className.includes("min-h-0") && root.className.includes("flex-1"));
   const listBody = view.getByRole("list");
   assert.ok(listBody.className.includes("overflow-y-auto"));
   assert.ok(listBody.className.includes("overflow-x-hidden"));
@@ -1296,7 +1298,7 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
       footer={<div>Basemap controls</div>}
     />,
   );
-  assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
+  assert.ok(view.getByTestId("gis-layer-manager-dock").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
 });
 
 test("Visual QC R1 P1-1: colorbar tabs use crisp semantic short labels with zero ND... slicing and zero (median) on static DEM", async () => {
@@ -1944,4 +1946,57 @@ test("Slice I2-A R2 P1-2: gee:-mirrored insar_deck raster is enriched from autho
     view.getByTestId("gis-layer-subtitle-gee:los-mirrored").textContent?.trim(),
     "Ascending Track 40 (mm/yr)",
   );
+});
+
+test("GisLayerManagerPanel anchors at top-left via FloatingMapCard, supports dragging, and collapses to compact pill", () => {
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "aoi:active",
+      kind: "aoi",
+      group: "vector",
+      origin: "aoi",
+      title: "Active AOI",
+      persistence: "persistent",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX },
+    },
+  ]);
+
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" floatingClassName="sp-popover-blur-in" />,
+  );
+  const dock = view.getByTestId("gis-layer-manager-dock");
+  const surface = view.getByTestId("gis-layer-manager");
+  assert.equal(dock.getAttribute("data-floating-anchor"), "top-left");
+  assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
+  // Entrance animation lives on inner surfaceRef, never on outer transform wrapperRef
+  assert.ok(!dock.className.includes("sp-popover-blur-in"), "wrapperRef must not carry sp-popover-blur-in");
+  assert.ok(surface.className.includes("sp-popover-blur-in"), "surfaceRef must receive sp-popover-blur-in");
+  assert.ok(!dock.className.includes("transition-transform"), "wrapperRef must not carry transition-transform");
+  assert.ok(dock.className.includes("sp-floating-card-dock"), "wrapperRef must carry sp-floating-card-dock");
+  // Container-relative width (no 100vw)
+  assert.ok(dock.className.includes("w-[min(348px,calc(100%-4.5rem))]"));
+  assert.ok(!surface.className.includes("100vw"));
+
+  // Collapse to compact capsule showing title + count + expand button
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "true");
+  assert.ok(view.getByTestId("gis-layer-manager").className.includes("rounded-full"));
+  assert.equal(view.getByTestId("gis-layer-manager-count").textContent?.trim(), "1/1");
+  assert.equal(view.queryByTestId("gis-layer-group-study_area_vector"), null);
+
+  // Expand back to full grouped list
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "false");
+  assert.ok(view.queryByTestId("gis-layer-group-study_area_vector") !== null);
 });

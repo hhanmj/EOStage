@@ -301,3 +301,135 @@ test("stale rollback response is discarded when artifact.script_id switches mid-
   assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v1"));
   assert.equal(versionChangedCalls, 0);
 });
+
+test("renders error summary banner instead of empty log placeholder when non-traceback failure has no error_line", async () => {
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_err" } as T;
+    if (cmd === "code_runner_execute") return { run_id: "run_err_noline", version: 2 } as T;
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "running");
+  });
+
+  act(() => {
+    emitLocalCodeRunnerEvent("code_runner:status", {
+      run_id: "run_err_noline",
+      script_id: "scr_test001",
+      version: 2,
+      status: "failed",
+      exit_code: -1,
+      duration_ms: 4,
+      error_summary: "GEO_COMPUTE_WRITE_DENIED: refusing write to forbidden location",
+    });
+  });
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "failed");
+    const logBody = view.getByTestId("code-runner-log-body");
+    assert.equal(logBody.getAttribute("role"), "alert");
+    const summaryEl = view.getByTestId("code-runner-error-summary");
+    assert.ok(summaryEl.textContent?.includes("GEO_COMPUTE_WRITE_DENIED"));
+    assert.equal(view.queryByTestId("code-runner-jump-line-btn"), null);
+    assert.equal(logBody.textContent?.includes("暂无输出日志"), false);
+    assert.equal(logBody.textContent?.includes("No logs yet"), false);
+  });
+});
+
+test("rolling back from v2 to v1 synchronizes both editor code and parameter bar input values", async () => {
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_rollback") {
+      assert.equal(args?.targetVersion, 1);
+      return { new_version: 3, code: "# @param CLOUD_MAX = 20\nCLOUD_MAX = 20\nimport ee\nprint(CLOUD_MAX)" } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  const paramInput = view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement;
+  assert.equal(paramInput.value, "15");
+
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  fireEvent.click(view.getByTestId("code-runner-rollback-v1"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v3"));
+    const ta = view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement;
+    assert.ok(ta.value.includes("CLOUD_MAX = 20"));
+    assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "20");
+  });
+});
+
+test("rolling back restores cli_arg parameter values from backend rollback response", async () => {
+  const cliArtifact = makeArtifact({
+    target: { kind: "local_python_geo_compute", env_name: "geo", network_policy: "deny" },
+    script_rel_path: "scripts/ndvi_cli.py",
+    parameters: [
+      { key: "threshold", label: "threshold", value_type: "number", value: 0.45, default_value: 0.2, bind_mode: "cli_arg" },
+      { key: "CLOUD_MAX", label: "CLOUD_MAX", value_type: "integer", value: 15, default_value: 15, bind_mode: "inline_const" },
+    ],
+  });
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_rollback") {
+      assert.equal(args?.targetVersion, 1);
+      return {
+        new_version: 3,
+        code: "# @param CLOUD_MAX = 10\nCLOUD_MAX = 10\nprint(CLOUD_MAX)",
+        parameters: [
+          { key: "threshold", label: "threshold", value_type: "number", value: 0.2, default_value: 0.2, bind_mode: "cli_arg" },
+          { key: "CLOUD_MAX", label: "CLOUD_MAX", value_type: "integer", value: 10, default_value: 15, bind_mode: "inline_const" },
+        ],
+      } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={cliArtifact} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  assert.equal((view.getByTestId("code-runner-param-threshold") as HTMLInputElement).value, "0.45");
+  assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "15");
+
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  fireEvent.click(view.getByTestId("code-runner-rollback-v1"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v3"));
+    assert.equal((view.getByTestId("code-runner-param-threshold") as HTMLInputElement).value, "0.2");
+    assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "10");
+  });
+});
+
+test("single-line non-traceback error deduplicates stderr pre block and strips raw code prefix", async () => {
+  const rawError =
+    "GEE_ACCOUNT_NOT_CONFIGURED: 尚未配置 Google Earth Engine 账号，请在「偏好设置 → 数据服务账号 → Google Earth Engine」中填入 Service Account JSON 密钥";
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") {
+      return {
+        script_id: "scr_1",
+        target_kind: "cloud_gee",
+        allowed: true,
+        requires_approval: false,
+        approval_token: "tok_gee",
+        findings: [],
+        blocked_reasons: [],
+      } as T;
+    }
+    if (cmd === "code_runner_execute") {
+      throw new Error(rawError);
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+
+  await waitFor(() => {
+    const summary = view.getByTestId("code-runner-error-summary");
+    assert.equal(summary.getAttribute("title"), rawError);
+    assert.ok(summary.textContent?.includes("偏好设置 → 数据服务账号 → Google Earth Engine"));
+    assert.ok(summary.textContent?.includes("(GEE_ACCOUNT_NOT_CONFIGURED)"));
+    assert.equal(view.queryByTestId("code-runner-stderr-pre"), null);
+  });
+});

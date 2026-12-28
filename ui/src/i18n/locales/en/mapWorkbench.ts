@@ -816,4 +816,22 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     orbitDesc: "DESC",
     cloudPct: "Cloud {cloud}%",
   },
+  panelToggles: {
+    showLeftPanel: "Show search sidebar",
+    hideLeftPanel: "Hide search sidebar",
+    showRightPanel: "Show results sidebar",
+    hideRightPanel: "Hide results sidebar",
+    resultsCountBadge: "{count} results",
+  },
+  floatingCard: {
+    dragToMove: "Drag to move card",
+    doubleClickReset: "Drag to move · Double-click to reset",
+    resetPosition: "Reset position",
+    collapseCard: "Collapse card",
+    expandCard: "Expand card",
+    collapseLegend: "Collapse legend",
+    expandLegend: "Expand legend",
+    collapseLayerStack: "Collapse layer stack",
+    expandLayerStack: "Expand layer stack",
+  },
 };

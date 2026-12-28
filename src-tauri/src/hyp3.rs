@@ -4320,12 +4320,19 @@ gdal.UseExceptions()
 
 LAYER_SUFFIXES = (
     "_unw_phase.tif",
+    "_unw_phase_clip.tif",
     "_corr.tif",
+    "_corr_clip.tif",
     "_conncomp.tif",
+    "_conncomp_clip.tif",
     "_dem.tif",
+    "_dem_clip.tif",
     "_lv_theta.tif",
+    "_lv_theta_clip.tif",
     "_lv_phi.tif",
+    "_lv_phi_clip.tif",
     "_water_mask.tif",
+    "_water_mask_clip.tif",
 )
 
 
@@ -4677,12 +4684,20 @@ def main() -> None:
         d for d in args.input_dir.iterdir() if d.is_dir() and not is_ignored_name(d)
     )
     corrs = [
-        next((p for p in d.rglob("*_corr.tif") if not is_ignored_name(p)), None)
+        next(
+            (
+                p
+                for pat in ("*_corr.tif", "*_corr_clip.tif")
+                for p in d.rglob(pat)
+                if not is_ignored_name(p)
+            ),
+            None,
+        )
         for d in pair_dirs
     ]
     corrs = [p for p in corrs if p is not None]
     if not corrs:
-        raise SystemExit("No *_corr.tif found under ./interferograms.")
+        raise SystemExit("No *_corr.tif or *_corr_clip.tif found under ./interferograms.")
 
     source_fingerprints = {
         tif.relative_to(args.input_dir).as_posix(): file_sha256(tif)
@@ -4708,8 +4723,6 @@ def main() -> None:
     for d in pair_dirs:
         out_dir = args.aligned_dir / d.name
         out_dir.mkdir(parents=True, exist_ok=True)
-        # MintPy's HyP3 loader reads the colocated metadata sidecar for each
-        # aligned interferogram, not only from the original unpacked directory.
         for txt in sorted(d.rglob("*.txt")):
             if is_ignored_name(txt) or txt.name.lower().endswith("readme.md.txt"):
                 continue
@@ -4717,10 +4730,20 @@ def main() -> None:
             tmp_txt = out_txt.with_name(out_txt.name + ".tmp")
             shutil.copyfile(txt, tmp_txt)
             tmp_txt.replace(out_txt)
+        # Preserve colocated NISAR/ROI_PAC metadata sidecars (*.rsc, *_nisar_mintpy_meta.json).
+        for pattern in ("*.rsc", "*_nisar_mintpy_meta.json"):
+            for sidecar in sorted(d.rglob(pattern)):
+                if is_ignored_name(sidecar):
+                    continue
+                out_sidecar = out_dir / sidecar.name
+                tmp_sidecar = out_sidecar.with_name(out_sidecar.name + ".tmp")
+                shutil.copyfile(sidecar, tmp_sidecar)
+                tmp_sidecar.replace(out_sidecar)
         for tif in sorted(d.rglob("*.tif")):
             if is_ignored_name(tif) or not any(tif.name.endswith(sfx) for sfx in LAYER_SUFFIXES):
                 continue
-            out_tif = out_dir / tif.name.replace(".tif", "_clip.tif")
+            out_name = tif.name if tif.name.endswith("_clip.tif") else tif.name.replace(".tif", "_clip.tif")
+            out_tif = out_dir / out_name
             can_reuse = signature_matches and aligned_tif_matches(
                 out_tif, srs_wkt, common_bounds, xres, yres
             )
