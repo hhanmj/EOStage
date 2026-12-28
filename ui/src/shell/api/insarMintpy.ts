@@ -179,6 +179,7 @@ const PIPELINE_STAGE_STEPS = new Set([
   "reference_point",
   "correct_unwrap_error",
   "invert_network",
+  "correct_SET",
   "correct_troposphere",
 ]);
 
@@ -461,6 +462,8 @@ export interface InsarApplyCorrectionsRequest {
   deramp?: "no" | "linear" | "quadratic" | string;
   troposphere?: "no" | "height_correlation" | string;
   topographic_residual?: boolean;
+  step_func_date?: string | null;
+  study_area_preset_id?: string | null;
   temporal_coherence_threshold?: number;
   memory_budget_mb?: number;
   signal_mask?: string | null;

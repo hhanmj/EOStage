@@ -148,6 +148,7 @@ export interface InsarMintpyResultPanelProps {
   weatherReport: InsarTransitWeatherReport | null;
   queryingPixel: boolean;
   applyingCorrections: boolean;
+  applyCorrectionsDisabled?: boolean;
   checkingWeather: boolean;
   exportingFormat: string | null;
   deramp: "no" | "linear" | "quadratic";
@@ -189,6 +190,7 @@ export function InsarMintpyResultPanel({
   weatherReport,
   queryingPixel,
   applyingCorrections,
+  applyCorrectionsDisabled = false,
   checkingWeather,
   exportingFormat,
   deramp,
@@ -1489,7 +1491,7 @@ export function InsarMintpyResultPanel({
             <button
               type="button"
               data-testid="insar-apply-corrections-btn"
-              disabled={applyingCorrections}
+              disabled={applyingCorrections || applyCorrectionsDisabled}
               onClick={onApplyCorrections}
               className="eo-settings-btn-primary text-[13px] disabled:opacity-45"
             >

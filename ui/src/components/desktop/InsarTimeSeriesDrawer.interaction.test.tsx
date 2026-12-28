@@ -70,3 +70,55 @@ test("InsarTimeSeriesDrawer renders SVG chart, hover tooltip, reference-point de
   assert.equal(view.queryByTestId("insar-ts-active-ref-pill"), null);
   assert.match(view.getByTestId("insar-ts-drawer-velocity").textContent ?? "", /-5\.00 mm\/yr/);
 });
+
+test("computeReReferencedSeries normalizes hyphenated vs compact dates and drawer stays visible on empty overlap", () => {
+  const res = computeReReferencedSeries(
+    ["2024-01-01", "2024-07-01"],
+    [0, -4],
+    { dates: ["20240101", "20240701"], correctedMm: [0, -1] },
+  );
+  assert.deepEqual(res.valuesMm, [0, -3]);
+
+  let resetCalled = false;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok", row: 1, col: 2, lat: 35.1, lon: 139.2,
+          dates: ["20240101", "20240201"], corrected_mm: [0, -2],
+        }}
+        referencePixel={{
+          lat: 35.0, lon: 139.0,
+          dates: ["20250101", "20250201"], correctedMm: [0, -1],
+        }}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => { resetCalled = true; }}
+      />
+    </I18nProvider>,
+  );
+  assert.ok(view.getByTestId("insar-ts-drawer-empty-overlap"));
+  fireEvent.click(view.getByTestId("insar-ts-reset-ref-btn"));
+  assert.equal(resetCalled, true);
+});
+
+test("InsarTimeSeriesDrawer maps SVG X coordinates proportionally to real elapsed time", () => {
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok", row: 1, col: 2, lat: 35.1, lon: 139.2,
+          dates: ["20240101", "20240113", "20250101"], corrected_mm: [0, -1, -10],
+        }}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+      />
+    </I18nProvider>,
+  );
+  const cx0 = Number(view.getByTestId("insar-ts-point-0").getAttribute("cx"));
+  const cx1 = Number(view.getByTestId("insar-ts-point-1").getAttribute("cx"));
+  const cx2 = Number(view.getByTestId("insar-ts-point-2").getAttribute("cx"));
+  const frac = (cx1 - cx0) / (cx2 - cx0);
+  // 12 days out of 366 days is ~0.033 (not 0.5 for uniform index spacing)
+  assert.ok(frac > 0.01 && frac < 0.08, `Expected proportional elapsed-time fraction ~0.033, got ${frac}`);
+});

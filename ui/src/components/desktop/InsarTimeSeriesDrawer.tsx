@@ -22,6 +22,11 @@ export interface ReReferencedTimeSeriesResult {
   reReferenced: boolean;
 }
 
+export function normalizeDateKey(raw: string): string {
+  const digits = raw.replace(/[^0-9]/g, "");
+  return digits.length >= 8 ? digits.slice(0, 8) : raw.trim();
+}
+
 function parseEpochYearFraction(raw: string): number | null {
   const clean = raw.replace(/[^0-9]/g, "");
   if (clean.length < 8) return null;
@@ -32,7 +37,7 @@ function parseEpochYearFraction(raw: string): number | null {
   return Date.UTC(y, Math.max(0, m - 1), Math.max(1, d)) / (365.25 * 24 * 3600 * 1000);
 }
 
-/** Pure TS OLS linear trend (mm/yr) and delta re-referencing by exact date key. */
+/** Pure TS OLS linear trend (mm/yr) and delta re-referencing by normalized YYYYMMDD date key. */
 export function computeReReferencedSeries(
   dates: readonly string[],
   correctedMm: readonly number[],
@@ -47,7 +52,7 @@ export function computeReReferencedSeries(
     const rLen = Math.min(referencePixel.dates.length, referencePixel.correctedMm.length);
     for (let i = 0; i < rLen; i += 1) {
       if (Number.isFinite(referencePixel.correctedMm[i])) {
-        refByDate.set(referencePixel.dates[i], referencePixel.correctedMm[i]);
+        refByDate.set(normalizeDateKey(referencePixel.dates[i]), referencePixel.correctedMm[i]);
       }
     }
   }
@@ -58,7 +63,7 @@ export function computeReReferencedSeries(
     const v = correctedMm[i];
     if (!Number.isFinite(v)) continue;
     if (referencePixel) {
-      const refVal = refByDate.get(d);
+      const refVal = refByDate.get(normalizeDateKey(d));
       if (refVal === undefined) continue;
       outDates.push(d);
       outValues.push(v - refVal);
@@ -158,7 +163,14 @@ export function InsarTimeSeriesDrawer({
     const innerW = CHART_W - PAD_L - PAD_R;
     const innerH = CHART_H - PAD_T - PAD_B;
     const n = series.valuesMm.length;
-    const mapX = (i: number) => (n <= 1 ? PAD_L + innerW / 2 : PAD_L + (i / (n - 1)) * innerW);
+    const xs = series.dates.map((d, idx) => parseEpochYearFraction(d) ?? idx / 12);
+    const xSpan = n > 1 ? xs[n - 1] - xs[0] : 0;
+    const mapX = (i: number) =>
+      n <= 1
+        ? PAD_L + innerW / 2
+        : xSpan > 1e-9
+          ? PAD_L + ((xs[i] - xs[0]) / xSpan) * innerW
+          : PAD_L + (i / (n - 1)) * innerW;
     const mapY = (v: number) => PAD_T + ((maxY - v) / (maxY - minY)) * innerH;
     const points = series.valuesMm.map((v, i) => ({
       x: mapX(i),
@@ -172,10 +184,10 @@ export function InsarTimeSeriesDrawer({
     return { points, polyPath, trendPath, minY, maxY, zeroY: mapY(0) };
   }, [series]);
 
-  if (!isValidPixel || !pixelData || !series || !geometry) return null;
+  if (!isValidPixel || !pixelData || !series) return null;
 
   const activeHover =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < geometry.points.length
+    geometry && hoverIdx !== null && hoverIdx >= 0 && hoverIdx < geometry.points.length
       ? geometry.points[hoverIdx]
       : null;
 
@@ -286,48 +298,57 @@ export function InsarTimeSeriesDrawer({
         </div>
         <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
           <div className="text-xs text-sp-text-muted">{t("panels.hyp3.tsDrawerEpochsLabel")}</div>
-          <div className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-sp-text">{series.dates.length}</div>
+          <div data-testid="insar-ts-drawer-epochs" className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-sp-text">{series.dates.length}</div>
         </div>
       </div>
 
-      <div className="relative rounded-sp-sm border border-sp-line bg-sp-surface p-2">
-        <svg
-          data-testid="insar-ts-drawer-svg"
-          viewBox={`0 0 ${CHART_W} ${CHART_H}`}
-          className="w-full h-40 overflow-visible select-none"
-          role="img"
-          aria-label={t("panels.hyp3.tsDrawerChartAria")}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          <line x1={PAD_L} x2={CHART_W - PAD_R} y1={PAD_T} y2={PAD_T} stroke={MINTPY_PLOT_COLORS.grid} strokeWidth={1} />
-          <line x1={PAD_L} x2={CHART_W - PAD_R} y1={CHART_H - PAD_B} y2={CHART_H - PAD_B} stroke={MINTPY_PLOT_COLORS.grid} strokeWidth={1} />
-          {geometry.zeroY >= PAD_T && geometry.zeroY <= CHART_H - PAD_B && (
-            <line x1={PAD_L} x2={CHART_W - PAD_R} y1={geometry.zeroY} y2={geometry.zeroY} stroke={MINTPY_PLOT_COLORS.zeroLine} strokeDasharray="3,3" strokeWidth={1} />
-          )}
-          <text x={PAD_L - 6} y={PAD_T + 4} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{geometry.maxY.toFixed(1)}</text>
-          <text x={PAD_L - 6} y={CHART_H - PAD_B + 3} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{geometry.minY.toFixed(1)}</text>
-          <text x={PAD_L} y={CHART_H - 6} textAnchor="start" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{formatShortDate(series.dates[0])}</text>
-          <text x={CHART_W - PAD_R} y={CHART_H - 6} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{formatShortDate(series.dates[series.dates.length - 1])}</text>
-          <path data-testid="insar-ts-drawer-trend" d={geometry.trendPath} fill="none" stroke={MINTPY_PLOT_COLORS.fittedStroke} strokeDasharray="4,3" strokeWidth={1.5} />
-          <path data-testid="insar-ts-drawer-line" d={geometry.polyPath} fill="none" stroke={MINTPY_PLOT_COLORS.correctedStroke} strokeWidth={2} />
+      {geometry ? (
+        <div className="relative rounded-sp-sm border border-sp-line bg-sp-surface p-2">
+          <svg
+            data-testid="insar-ts-drawer-svg"
+            viewBox={`0 0 ${CHART_W} ${CHART_H}`}
+            className="w-full h-40 overflow-visible select-none"
+            role="img"
+            aria-label={t("panels.hyp3.tsDrawerChartAria")}
+            onMouseLeave={() => setHoverIdx(null)}
+          >
+            <line x1={PAD_L} x2={CHART_W - PAD_R} y1={PAD_T} y2={PAD_T} stroke={MINTPY_PLOT_COLORS.grid} strokeWidth={1} />
+            <line x1={PAD_L} x2={CHART_W - PAD_R} y1={CHART_H - PAD_B} y2={CHART_H - PAD_B} stroke={MINTPY_PLOT_COLORS.grid} strokeWidth={1} />
+            {geometry.zeroY >= PAD_T && geometry.zeroY <= CHART_H - PAD_B && (
+              <line x1={PAD_L} x2={CHART_W - PAD_R} y1={geometry.zeroY} y2={geometry.zeroY} stroke={MINTPY_PLOT_COLORS.zeroLine} strokeDasharray="3,3" strokeWidth={1} />
+            )}
+            <text x={PAD_L - 6} y={PAD_T + 4} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{geometry.maxY.toFixed(1)}</text>
+            <text x={PAD_L - 6} y={CHART_H - PAD_B + 3} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{geometry.minY.toFixed(1)}</text>
+            <text x={PAD_L} y={CHART_H - 6} textAnchor="start" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{formatShortDate(series.dates[0])}</text>
+            <text x={CHART_W - PAD_R} y={CHART_H - 6} textAnchor="end" fontSize={12} fill={MINTPY_PLOT_COLORS.axis}>{formatShortDate(series.dates[series.dates.length - 1])}</text>
+            <path data-testid="insar-ts-drawer-trend" d={geometry.trendPath} fill="none" stroke={MINTPY_PLOT_COLORS.fittedStroke} strokeDasharray="4,3" strokeWidth={1.5} />
+            <path data-testid="insar-ts-drawer-line" d={geometry.polyPath} fill="none" stroke={MINTPY_PLOT_COLORS.correctedStroke} strokeWidth={2} />
+            {activeHover && (
+              <line x1={activeHover.x} x2={activeHover.x} y1={PAD_T} y2={CHART_H - PAD_B} stroke={MINTPY_PLOT_COLORS.hoverLine} strokeDasharray="2,2" strokeWidth={1} />
+            )}
+            {geometry.points.map((pt, idx) => (
+              <circle
+                key={pt.date} data-testid={`insar-ts-point-${idx}`} cx={pt.x} cy={pt.y}
+                r={hoverIdx === idx ? 4.5 : 3} fill={MINTPY_PLOT_COLORS.correctedFill}
+                className="cursor-pointer" onMouseEnter={() => setHoverIdx(idx)} onFocus={() => setHoverIdx(idx)}
+              />
+            ))}
+          </svg>
           {activeHover && (
-            <line x1={activeHover.x} x2={activeHover.x} y1={PAD_T} y2={CHART_H - PAD_B} stroke={MINTPY_PLOT_COLORS.hoverLine} strokeDasharray="2,2" strokeWidth={1} />
+            <div data-testid="insar-ts-drawer-tooltip" className="mt-1 flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary">
+              <span>{formatShortDate(activeHover.date)}</span>
+              <span className="font-semibold text-sp-text">{activeHover.valueMm >= 0 ? "+" : ""}{activeHover.valueMm.toFixed(2)} mm</span>
+            </div>
           )}
-          {geometry.points.map((pt, idx) => (
-            <circle
-              key={pt.date} data-testid={`insar-ts-point-${idx}`} cx={pt.x} cy={pt.y}
-              r={hoverIdx === idx ? 4.5 : 3} fill={MINTPY_PLOT_COLORS.correctedFill}
-              className="cursor-pointer" onMouseEnter={() => setHoverIdx(idx)} onFocus={() => setHoverIdx(idx)}
-            />
-          ))}
-        </svg>
-        {activeHover && (
-          <div data-testid="insar-ts-drawer-tooltip" className="mt-1 flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary">
-            <span>{formatShortDate(activeHover.date)}</span>
-            <span className="font-semibold text-sp-text">{activeHover.valueMm >= 0 ? "+" : ""}{activeHover.valueMm.toFixed(2)} mm</span>
-          </div>
-        )}
-      </div>
+        </div>
+      ) : (
+        <div
+          data-testid="insar-ts-drawer-empty-overlap"
+          className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+        >
+          {t("panels.hyp3.tsDrawerEmptyOverlap")}
+        </div>
+      )}
     </section>
   );
 }

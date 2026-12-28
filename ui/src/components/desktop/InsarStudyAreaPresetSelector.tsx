@@ -19,7 +19,26 @@ const REDLINE_KEY_MAP: Record<InsarPresetRedlineCode, MessageKey> = {
   l_band_ionosphere_off: "panels.hyp3.redlineLBandIonoOff",
   nisar_zero_redundancy_coh: "panels.hyp3.redlineNisarZeroRedundancy",
   coseismic_missing_step_date: "panels.hyp3.redlineMissingStepDate",
+  invalid_step_func_date: "panels.hyp3.redlineInvalidStepFuncDate",
   mining_phase_closure_low_redundancy: "panels.hyp3.redlineMiningPhaseClosure",
+};
+
+const PRESET_LABEL_KEYS: Record<InsarStudyAreaPresetId, MessageKey> = {
+  urban_subsidence: "panels.hyp3.presetLabelUrbanSubsidence",
+  alpine_vegetated_landslide: "panels.hyp3.presetLabelAlpineLandslide",
+  mining_large_gradient_collapse: "panels.hyp3.presetLabelMiningCollapse",
+  volcanic_deformation: "panels.hyp3.presetLabelVolcanicDeformation",
+  permafrost_seasonal_freeze_thaw: "panels.hyp3.presetLabelPermafrostFreezeThaw",
+  earthquake_co_postseismic: "panels.hyp3.presetLabelEarthquakeCoseismic",
+};
+
+const PRESET_RATIONALE_KEYS: Record<InsarStudyAreaPresetId, MessageKey> = {
+  urban_subsidence: "panels.hyp3.presetRationaleUrbanSubsidence",
+  alpine_vegetated_landslide: "panels.hyp3.presetRationaleAlpineLandslide",
+  mining_large_gradient_collapse: "panels.hyp3.presetRationaleMiningCollapse",
+  volcanic_deformation: "panels.hyp3.presetRationaleVolcanicDeformation",
+  permafrost_seasonal_freeze_thaw: "panels.hyp3.presetRationalePermafrostFreezeThaw",
+  earthquake_co_postseismic: "panels.hyp3.presetRationaleEarthquakeCoseismic",
 };
 
 export interface InsarStudyAreaPresetSelectorProps {
@@ -37,6 +56,9 @@ export interface InsarStudyAreaPresetSelectorProps {
   tropoMethod: string;
   unwrapErrorMethod: string;
   coherenceThreshold: number;
+  inversionWeightFunc?: string | null;
+  inversionMaskDataset?: string | null;
+  inversionMaskThreshold?: number | null;
   sourceKind?: string | null;
   nisarApplyIonosphere?: boolean;
 }
@@ -56,11 +78,13 @@ export function InsarStudyAreaPresetSelector({
   tropoMethod,
   unwrapErrorMethod,
   coherenceThreshold,
+  inversionWeightFunc,
+  inversionMaskDataset,
+  inversionMaskThreshold,
   sourceKind,
   nisarApplyIonosphere,
 }: InsarStudyAreaPresetSelectorProps) {
-  const { locale, t } = useI18n();
-  const isZh = locale === "zh-CN";
+  const { t } = useI18n();
   const activePreset = selectedPresetId ? presets.find((p) => p.id === selectedPresetId) ?? null : null;
 
   const drift = activePreset
@@ -71,6 +95,11 @@ export function InsarStudyAreaPresetSelector({
         topographicResidual,
         tropoMethod: tropoMethod as InsarEmpiricalPresetSpec["mintpy"]["tropoMethod"],
         unwrapErrorMethod: unwrapErrorMethod as InsarEmpiricalPresetSpec["mintpy"]["unwrapErrorMethod"],
+        ...(inversionWeightFunc ? { inversionWeightFunc: inversionWeightFunc as InsarEmpiricalPresetSpec["mintpy"]["inversionWeightFunc"] } : {}),
+        ...(inversionMaskDataset ? { inversionMaskDataset: inversionMaskDataset as InsarEmpiricalPresetSpec["mintpy"]["inversionMaskDataset"] } : {}),
+        ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
+          ? { inversionMaskThreshold }
+          : {}),
       })
     : null;
 
@@ -81,6 +110,7 @@ export function InsarStudyAreaPresetSelector({
     unwrapErrorMethod,
     topographicResidual,
     topographicResidualStepFuncDate: stepFuncDate,
+    inversionMaskDataset,
     sourceKind,
     nisarApplyIonosphere,
   });
@@ -109,7 +139,7 @@ export function InsarStudyAreaPresetSelector({
       <div role="group" aria-label={t("panels.hyp3.presetSelectorTitle")} className="grid grid-cols-2 gap-1.5">
         {presets.map((preset) => {
           const isSelected = preset.id === selectedPresetId;
-          const label = isZh ? preset.labelZh : preset.labelEn;
+          const label = t(PRESET_LABEL_KEYS[preset.id]);
           return (
             <button
               key={preset.id}
@@ -144,7 +174,7 @@ export function InsarStudyAreaPresetSelector({
               </span>
             )}
           </div>
-          <p className="text-xs leading-relaxed text-sp-text-muted">{activePreset.physicsRationale}</p>
+          <p className="text-xs leading-relaxed text-sp-text-muted">{t(PRESET_RATIONALE_KEYS[activePreset.id])}</p>
         </div>
       )}
 

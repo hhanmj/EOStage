@@ -80,3 +80,29 @@ test("displays L-band NISAR ionosphere and zero-redundancy advisories when sourc
   assert.ok(view.getByTestId("insar-redline-l_band_ionosphere_off"));
   assert.ok(view.getByTestId("insar-redline-nisar_zero_redundancy_coh"));
 });
+
+test("renders localized Japanese preset labels and physics rationale under ja locale", () => {
+  const view = render(
+    <I18nProvider initialLocale="ja">
+      <InsarStudyAreaPresetSelector
+        presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
+        selectedPresetId="earthquake_co_postseismic"
+        onSelectPreset={() => {}}
+        solidEarthTides={true}
+        onChangeSolidEarthTides={() => {}}
+        deramp="no"
+        onChangeDeramp={() => {}}
+        topographicResidual={true}
+        onChangeTopographicResidual={() => {}}
+        stepFuncDate="bad-date"
+        onChangeStepFuncDate={() => {}}
+        tropoMethod="pyaps"
+        unwrapErrorMethod="bridging"
+        coherenceThreshold={0.45}
+      />
+    </I18nProvider>,
+  );
+  const btn = view.getByTestId("insar-preset-btn-earthquake_co_postseismic");
+  assert.match(btn.textContent ?? "", /地震/);
+  assert.ok(view.getByTestId("insar-redline-invalid_step_func_date"));
+});

@@ -2136,6 +2136,55 @@ TROPO_TIMESERIES_FILES = {
     "gacos": "timeseries_GACOS.h5",
     "height_correlation": "timeseries_tropHgt.h5",
 }
+TROPO_SET_TIMESERIES_FILES = {
+    "pyaps": "timeseries_SET_ERA5.h5",
+    "opera": "timeseries_SET_OPERA.h5",
+    "gacos": "timeseries_SET_GACOS.h5",
+    "height_correlation": "timeseries_SET_tropHgt.h5",
+}
+
+
+def read_solid_earth_tides_from_cfg(cfg_path: Path) -> bool:
+    val = (read_cfg_option(cfg_path, "mintpy.solidEarthTides") or "no").strip().lower()
+    return val in ("yes", "true", "1")
+
+
+def build_dem_error_bp_weights(
+    t_years: Any,
+    bperp: Any,
+    dates: list[str],
+    step_func_date: str | None,
+) -> tuple[Any, Any] | None:
+    """Build joint OLS projection weights for Bperp in A = [1, t, H(t-t_k), Bperp]."""
+    import numpy as np
+
+    n_dates = len(dates)
+    if n_dates < 3 or len(bperp) != n_dates or float(np.std(bperp)) <= 1e-3:
+        return None
+    bp_centered = bperp - np.mean(bperp)
+    if float(np.sum(bp_centered ** 2)) <= 1e-6:
+        return None
+    t_c = t_years - np.mean(t_years)
+    cols = [np.ones(n_dates, dtype=np.float64), t_c]
+    raw_steps = (step_func_date or "").strip()
+    if raw_steps:
+        parsed_tokens: list[str] = []
+        for tok in raw_steps.split(","):
+            clean = tok.strip().split("T")[0].replace("-", "")
+            if len(clean) == 8 and clean.isdigit():
+                parsed_tokens.append(clean)
+        if parsed_tokens:
+            step_years = dates_to_decimal_years(parsed_tokens)
+            t_min, t_max = float(np.min(t_years)), float(np.max(t_years))
+            for sy in step_years:
+                if t_min < sy <= t_max:
+                    step_col = (t_years >= sy).astype(np.float64)
+                    if 0.0 < float(np.sum(step_col)) < float(n_dates):
+                        cols.append(step_col)
+    cols.append(bp_centered)
+    A = np.column_stack(cols)
+    pinv_a = np.linalg.pinv(A)
+    return bp_centered, pinv_a[-1, :]
 PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
 MODE_QUALITY_CONTEXT_FILENAME = "mode_quality_context.json"
 NO_BASELINE_SOURCE = ".eostage/no_timeseries_source.h5"
@@ -2861,25 +2910,81 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
     from mintpy.cli import smallbaselineApp
 
     base_sha256: str | None = None
-    if step == "correct_troposphere":
-        tropo_method = str(
-            cfg.get("tropo_method") or read_tropo_method_from_cfg(cfg_path)
-        ).strip().lower() or "no"
+    if step == "correct_SET":
+        set_enabled = (
+            bool(cfg.get("solid_earth_tides"))
+            if cfg.get("solid_earth_tides") is not None
+            else read_solid_earth_tides_from_cfg(cfg_path)
+        )
+        if not set_enabled:
+            return {
+                "ok": True,
+                "step": step,
+                "status": "skipped_disabled",
+                "solid_earth_tides": False,
+                "timeseries_base_sha256": None,
+            }
         ensure_finite_height_reference_point(mintpy_dir, cfg_path)
         no_source = mintpy_dir / NO_BASELINE_SOURCE
         ts_path = mintpy_dir / "timeseries.h5"
         if not no_source.is_file() and not ts_path.is_file():
             raise WorkerError(
                 "MINTPY_OUTPUT_MISSING",
-                "correct_troposphere 执行前缺少未改正基底 timeseries.h5 / no_timeseries_source.h5",
+                "correct_SET 执行前缺少未改正基底 timeseries.h5 / no_timeseries_source.h5",
             )
         if not ts_path.is_file() and no_source.is_file():
             tmp_ts = mintpy_dir / f".timeseries.h5.{os.getpid()}.tmp"
             shutil.copy2(no_source, tmp_ts)
             os.replace(tmp_ts, ts_path)
             _stamp_h5_tropo(ts_path, "no")
+        smallbaselineApp.main([str(cfg_path), "--dostep", "correct_SET"])
+        set_ts = mintpy_dir / "timeseries_SET.h5"
+        if not set_ts.is_file():
+            raise WorkerError(
+                "MINTPY_OUTPUT_MISSING",
+                "correct_SET 执行完毕但未生成 timeseries_SET.h5",
+            )
+        _stamp_h5_tropo(set_ts, "no")
+        return {
+            "ok": True,
+            "step": step,
+            "status": "completed",
+            "solid_earth_tides": True,
+            "timeseries_base_sha256": None,
+        }
 
-        source_for_base = no_source if no_source.is_file() else ts_path
+    if step == "correct_troposphere":
+        tropo_method = str(
+            cfg.get("tropo_method") or read_tropo_method_from_cfg(cfg_path)
+        ).strip().lower() or "no"
+        set_enabled = (
+            bool(cfg.get("solid_earth_tides"))
+            if cfg.get("solid_earth_tides") is not None
+            else read_solid_earth_tides_from_cfg(cfg_path)
+        )
+        ensure_finite_height_reference_point(mintpy_dir, cfg_path)
+        no_source = mintpy_dir / NO_BASELINE_SOURCE
+        ts_path = mintpy_dir / "timeseries.h5"
+        set_ts_path = mintpy_dir / "timeseries_SET.h5"
+        if set_enabled:
+            if not set_ts_path.is_file():
+                raise WorkerError(
+                    "MINTPY_OUTPUT_MISSING",
+                    "已开启 solidEarthTides 但缺少 correct_SET 产物 timeseries_SET.h5",
+                )
+            source_for_base = set_ts_path
+        else:
+            if not no_source.is_file() and not ts_path.is_file():
+                raise WorkerError(
+                    "MINTPY_OUTPUT_MISSING",
+                    "correct_troposphere 执行前缺少未改正基底 timeseries.h5 / no_timeseries_source.h5",
+                )
+            if not ts_path.is_file() and no_source.is_file():
+                tmp_ts = mintpy_dir / f".timeseries.h5.{os.getpid()}.tmp"
+                shutil.copy2(no_source, tmp_ts)
+                os.replace(tmp_ts, ts_path)
+                _stamp_h5_tropo(ts_path, "no")
+            source_for_base = no_source if no_source.is_file() else ts_path
         corrected_path: Path | None = None
         if tropo_method != "no":
             if tropo_method == "pyaps":
@@ -2894,10 +2999,6 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                     weather_model = (
                         read_cfg_option(cfg_path, "mintpy.troposphericDelay.weatherModel") or "ERA5"
                     ).upper()
-                    # Only translate the known MintPy progressBar crash that
-                    # happens when zero GRIB files were downloaded; genuine
-                    # numerical ZeroDivisionError bugs with valid GRIBs must
-                    # keep their original message.
                     if (
                         "progressbar" in traceback.format_exc().lower()
                         or not _find_existing_grib_files(mintpy_dir, cfg_path, weather_model)
@@ -2915,7 +3016,8 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                     f"MintPy correct_troposphere ({tropo_method}) 执行失败: {exc}",
                     {"troposphere": tropo_method},
                 ) from exc
-            corrected_name = TROPO_TIMESERIES_FILES.get(tropo_method)
+            file_map = TROPO_SET_TIMESERIES_FILES if set_enabled else TROPO_TIMESERIES_FILES
+            corrected_name = file_map.get(tropo_method)
             corrected_path = mintpy_dir / corrected_name if corrected_name else None
             if corrected_path is None or not corrected_path.is_file():
                 raise WorkerError(
@@ -2937,6 +3039,7 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
             "step": step,
             "status": "skipped_disabled" if tropo_method == "no" else "completed",
             "tropo_method": tropo_method,
+            "solid_earth_tides": set_enabled,
             "timeseries_base_sha256": base_sha256,
         }
 
@@ -4474,24 +4577,22 @@ def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
 
                 ds_corr[ti, :, :] = epoch.astype(np.float32)
 
-            # Row-block topographic residual correction + linear velocity calculation
+            # Row-block topographic residual correction (joint OLS A=[1, t, H(t-t_k), Bperp]) + linear velocity
             vel_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
             vstd_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
-            has_bperp = topo_res_enabled and len(bperp) == n_dates and float(np.std(bperp)) > 1e-3
-            if has_bperp:
-                bp_centered = bperp - np.mean(bperp)
-                bp_denom = float(np.sum(bp_centered ** 2))
-            else:
-                bp_centered = None
-                bp_denom = 1.0
+            step_func_date = str(cfg.get("step_func_date") or "").strip() or None
+            bp_proj = (
+                build_dem_error_bp_weights(t_years, bperp, dates, step_func_date)
+                if topo_res_enabled
+                else None
+            )
 
             for r0 in range(0, n_rows, row_block):
                 r1 = min(n_rows, r0 + row_block)
                 blk = np.array(ds_corr[:, r0:r1, :], dtype=np.float64)
-                if has_bperp and bp_centered is not None and bp_denom > 1e-6:
-                    blk_mean = np.mean(blk, axis=0, keepdims=True)
-                    slope_bp = np.tensordot(bp_centered, blk - blk_mean, axes=(0, 0)) / bp_denom
-                    # Keep slope finite before subtracting
+                if bp_proj is not None:
+                    bp_centered, bp_weights = bp_proj
+                    slope_bp = np.tensordot(bp_weights, blk, axes=(0, 0))
                     slope_bp = np.where(np.isfinite(slope_bp), slope_bp, 0.0)
                     blk = blk - bp_centered[:, None, None] * slope_bp[None, :, :]
                     # Re-zero reference date slice after topo residual

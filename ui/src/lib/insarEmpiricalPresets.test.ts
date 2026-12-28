@@ -244,4 +244,28 @@ test('evaluateInsarPresetRedlines catches coseismic/volcano/permafrost deramp, h
     presetId: 'mining_large_gradient_collapse', unwrapErrorMethod: 'bridging+phase_closure',
   });
   assert.ok(m.some((w) => w.code === 'mining_phase_closure_low_redundancy'));
+
+  // Alias normalization: bridging_phase_closure matches bridging+phase_closure in both redlines and drift
+  const mAlias = evaluateInsarPresetRedlines({
+    presetId: 'mining_large_gradient_collapse', unwrapErrorMethod: 'bridging_phase_closure',
+  });
+  assert.ok(mAlias.some((w) => w.code === 'mining_phase_closure_low_redundancy'));
+  const urban = getInsarStudyAreaPresetById('urban_subsidence')!;
+  const aliasDrift = evaluatePresetDrift(urban, { unwrapErrorMethod: 'bridging_phase_closure' });
+  assert.equal(aliasDrift.hasOverrides, false);
+
+  // NISAR avgSpatialCoh suppresses nisar_zero_redundancy_coh info advisory
+  const nFixed = evaluateInsarPresetRedlines({
+    presetId: 'urban_subsidence', deramp: 'linear', tropoMethod: 'pyaps',
+    sourceKind: 'nisar_gunw', nisarApplyIonosphere: true, inversionMaskDataset: 'avgSpatialCoh',
+  });
+  assert.ok(!nFixed.some((w) => w.code === 'nisar_zero_redundancy_coh'));
+  assert.ok(!nFixed.some((w) => w.code === 'l_band_ionosphere_off'));
+
+  // Malformed stepFuncDate raises blocking invalid_step_func_date error
+  const badDate = evaluateInsarPresetRedlines({
+    presetId: 'earthquake_co_postseismic', deramp: 'no', tropoMethod: 'pyaps',
+    topographicResidual: true, topographicResidualStepFuncDate: '2024-05-01,bad',
+  });
+  assert.ok(badDate.some((w) => w.code === 'invalid_step_func_date' && w.severity === 'error'));
 });

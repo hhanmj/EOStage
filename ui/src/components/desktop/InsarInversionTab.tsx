@@ -100,10 +100,12 @@ import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
 import {
   InsarTimeSeriesDrawer,
+  computeReReferencedSeries,
   type InsarTimeSeriesReferencePixel,
 } from "./InsarTimeSeriesDrawer";
 import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
+  evaluateInsarPresetRedlines,
   listInsarStudyAreaPresets,
   type InsarEmpiricalPresetSpec,
   type InsarStudyAreaPresetId,
@@ -490,6 +492,8 @@ export function InsarInversionTab({
   const [unwrapErrorRamp, setUnwrapErrorRamp] = useState<"no" | "linear" | "quadratic">("no");
   const [unwrapConnCompMinArea, setUnwrapConnCompMinArea] = useState<number | undefined>(undefined);
   const [unwrapBridgePtsRadius, setUnwrapBridgePtsRadius] = useState<number | undefined>(undefined);
+  const [inversionMaskDataset, setInversionMaskDataset] = useState<string>("");
+  const [inversionMaskThreshold, setInversionMaskThreshold] = useState<number | undefined>(undefined);
   const [drawerReferencePixel, setDrawerReferencePixel] =
     useState<InsarTimeSeriesReferencePixel | null>(null);
 
@@ -517,10 +521,16 @@ export function InsarInversionTab({
       setCoherenceThresholdText(String(preset.mintpy.networkMinCoherence));
       setUnwrapErrorMethod(preset.mintpy.unwrapErrorMethod as Hyp3MintpyUnwrapErrorMethod);
       setTropoMethod(preset.mintpy.tropoMethod as Hyp3MintpyTropoMethod);
+      setInversionWeightFunc(preset.mintpy.inversionWeightFunc);
+      setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
+      setInversionMaskThreshold(preset.mintpy.inversionMaskThreshold);
       setSolidEarthTides(preset.mintpy.solidEarthTides);
       setCorrDeramp(toRamp(preset.mintpy.deramp));
       setCorrTopoRes(preset.mintpy.topographicResidual);
-      setUnwrapErrorRamp(toRamp(preset.mintpy.unwrapErrorRamp));
+      setStepFuncDate("");
+      setUnwrapErrorRamp(
+        toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
+      );
       setUnwrapBridgePtsRadius(preset.mintpy.unwrapErrorBridgePtsRadius);
       setUnwrapConnCompMinArea(
         isNisar
@@ -659,6 +669,7 @@ export function InsarInversionTab({
     setNisarApplyIono(true);
     setNisarFrequency("A");
     setNisarPolarization("AUTO");
+    setDrawerReferencePixel(null);
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -674,6 +685,31 @@ export function InsarInversionTab({
       null,
     [manifestStacks, selectedBatchName],
   );
+
+  const activeSourceKind = activeStack?.source_kind ?? null;
+  useEffect(() => {
+    if (!selectedPresetId) return;
+    const preset = studyAreaPresets.find((p) => p.id === selectedPresetId);
+    if (!preset) return;
+    const isNisar = activeSourceKind === "nisar_gunw";
+    const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
+      raw === "linear" || raw === "quadratic" ? raw : "no";
+    setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
+    setUnwrapConnCompMinArea(
+      isNisar
+        ? preset.lBandAdaptation.unwrapConnCompMinArea80m
+        : preset.mintpy.unwrapConnCompMinArea,
+    );
+    setTempCohText(
+      String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
+    );
+    setUnwrapErrorRamp(
+      toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
+    );
+    if (isNisar) {
+      setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
+    }
+  }, [activeSourceKind, selectedPresetId, studyAreaPresets]);
 
   // WS2: derive true readiness from layer completeness, not from a stack name.
   // A named stack with missing/incomplete/corrupt layers is not ready; a valid
@@ -1220,6 +1256,7 @@ export function InsarInversionTab({
     setOverviewData(null);
     setPixelData(null);
     setLastPickedCoords(null);
+    setDrawerReferencePixel(null);
     pixelQueryTrackerRef.current.resetOverlay();
     setWeatherReport(null);
     setLastExportInfo(null);
@@ -1288,8 +1325,18 @@ export function InsarInversionTab({
       network_keep_min_span_tree: effKeepMst,
       reference_lalo: effRefLalo ?? "",
       unwrap_error_method: effUnwrap,
+      unwrap_conn_comp_min_area: unwrapConnCompMinArea ?? null,
+      unwrap_error_ramp: unwrapErrorRamp !== "no" ? unwrapErrorRamp : "no",
+      unwrap_error_bridge_pts_radius: unwrapBridgePtsRadius ?? null,
       tropo_method: effTropo,
       inversion_weight_func: effWeightFunc,
+      inversion_mask_dataset: inversionMaskDataset || null,
+      inversion_mask_threshold: inversionMaskThreshold ?? null,
+      solid_earth_tides: solidEarthTides,
+      deramp: corrDeramp,
+      topographic_residual: corrTopoRes,
+      topographic_residual_step_func_date: stepFuncDate.trim() || null,
+      study_area_preset_id: selectedPresetId ?? null,
       ...nisarOpts,
     };
 
@@ -1434,6 +1481,8 @@ export function InsarInversionTab({
           troposphere: effTropo,
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
+          inversion_mask_dataset: inversionMaskDataset || undefined,
+          inversion_mask_threshold: inversionMaskThreshold,
           solid_earth_tides: solidEarthTides,
           deramp: corrDeramp,
           topographic_residual: corrTopoRes,
@@ -1485,6 +1534,8 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: effTropo,
         topographic_residual: corrTopoRes,
+        step_func_date: stepFuncDate.trim() || null,
+        study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
@@ -1622,6 +1673,7 @@ export function InsarInversionTab({
         setCorrectionsReport(null);
         setPixelData(null);
         setLastPickedCoords(null);
+        setDrawerReferencePixel(null);
         setWeatherReport(null);
         setLastExportInfo(null);
         setPipelineStatus(null);
@@ -1965,6 +2017,8 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: tropoMethod,
         topographic_residual: corrTopoRes,
+        step_func_date: stepFuncDate.trim() || null,
+        study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
@@ -1976,6 +2030,7 @@ export function InsarInversionTab({
         return;
       }
       setCorrectionsReport(corrRes);
+      setDrawerReferencePixel(null);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
@@ -2171,8 +2226,65 @@ export function InsarInversionTab({
     });
   };
 
+  const activePresetRedlines = useMemo(
+    () =>
+      evaluateInsarPresetRedlines({
+        presetId: selectedPresetId,
+        sourceKind: activeStack?.source_kind ?? null,
+        deramp: corrDeramp,
+        tropoMethod,
+        solidEarthTides,
+        topographicResidual: corrTopoRes,
+        stepFuncDate,
+        unwrapErrorMethod,
+        coherenceThreshold: Number.parseFloat(coherenceThresholdText),
+        nisarApplyIonosphere: nisarApplyIono,
+        inversionMaskDataset: inversionMaskDataset || null,
+      }),
+    [
+      selectedPresetId,
+      activeStack?.source_kind,
+      corrDeramp,
+      tropoMethod,
+      solidEarthTides,
+      corrTopoRes,
+      stepFuncDate,
+      unwrapErrorMethod,
+      coherenceThresholdText,
+      nisarApplyIono,
+      inversionMaskDataset,
+    ],
+  );
+  const hasBlockingRedline = useMemo(
+    () => activePresetRedlines.some((w) => w.severity === "error"),
+    [activePresetRedlines],
+  );
+  const effectiveStep05PixelData = useMemo<MintpyPixelData | null>(() => {
+    if (!pixelData) return null;
+    if (!drawerReferencePixel || !pixelData.dates?.length || !pixelData.corrected_mm?.length) {
+      return pixelData;
+    }
+    const reRef = computeReReferencedSeries(
+      pixelData.dates,
+      pixelData.corrected_mm,
+      drawerReferencePixel,
+    );
+    if (reRef.dates.length === 0) return pixelData;
+    return {
+      ...pixelData,
+      dates: reRef.dates,
+      corrected_mm: reRef.valuesMm,
+      fitted_mm: reRef.trendMm,
+      velocity_mm_yr: reRef.velocityMmYr,
+      fitted_velocity_mm_yr: reRef.velocityMmYr,
+      reference_lat: drawerReferencePixel.lat ?? pixelData.reference_lat,
+      reference_lon: drawerReferencePixel.lon ?? pixelData.reference_lon,
+    };
+  }, [pixelData, drawerReferencePixel]);
+
   const canRunMintpy =
     !runningPipeline &&
+    !hasBlockingRedline &&
     Boolean(activeStack && activeStack.mintpy_ready);
 
   const totalStageDurationMs = useMemo(
@@ -2996,6 +3108,9 @@ export function InsarInversionTab({
                 tropoMethod={tropoMethod}
                 unwrapErrorMethod={unwrapErrorMethod}
                 coherenceThreshold={Number.parseFloat(coherenceThresholdText)}
+                inversionWeightFunc={inversionWeightFunc}
+                inversionMaskDataset={inversionMaskDataset || null}
+                inversionMaskThreshold={inversionMaskThreshold ?? null}
                 sourceKind={activeStack?.source_kind ?? null}
                 nisarApplyIonosphere={nisarApplyIono}
               />
@@ -3544,11 +3659,12 @@ export function InsarInversionTab({
               <InsarMintpyResultPanel
               workspaceDir={activePipelineWs}
               overview={overviewData}
-              pixelData={pixelData}
+              pixelData={effectiveStep05PixelData}
               correctionsReport={correctionsReport}
               weatherReport={weatherReport}
               queryingPixel={queryingPixel}
               applyingCorrections={applyingCorrections}
+              applyCorrectionsDisabled={hasBlockingRedline}
               checkingWeather={checkingWeather}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}
