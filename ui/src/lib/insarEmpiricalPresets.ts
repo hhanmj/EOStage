@@ -761,3 +761,78 @@ export function formatPresetOverrideLabel(
     ? `${baseLabel} (已自定义 ${count} 项)`
     : `${baseLabel} (Custom: ${count} override${count === 1 ? '' : 's'})`;
 }
+
+export type InsarPresetRedlineSeverity = 'error' | 'warning' | 'info';
+
+export type InsarPresetRedlineCode =
+  | 'coseismic_deramp'
+  | 'volcano_deramp'
+  | 'permafrost_deramp'
+  | 'tropo_height_correlation_bias'
+  | 'l_band_ionosphere_off'
+  | 'nisar_zero_redundancy_coh'
+  | 'coseismic_missing_step_date'
+  | 'mining_phase_closure_low_redundancy';
+
+export interface InsarPresetRedlineWarning {
+  code: InsarPresetRedlineCode;
+  severity: InsarPresetRedlineSeverity;
+  field:
+    | 'deramp'
+    | 'tropoMethod'
+    | 'nisarApplyIonosphere'
+    | 'inversionMaskDataset'
+    | 'topographicResidualStepFuncDate'
+    | 'unwrapErrorMethod';
+}
+
+export interface InsarPresetRedlineInput {
+  presetId?: InsarStudyAreaPresetId | null;
+  deramp?: string | null;
+  tropoMethod?: string | null;
+  unwrapErrorMethod?: string | null;
+  topographicResidual?: boolean;
+  topographicResidualStepFuncDate?: string | null;
+  sourceKind?: 'hyp3' | 'nisar_gunw' | string | null;
+  nisarApplyIonosphere?: boolean;
+}
+
+/** Evaluates active MintPy parameters against physical redlines from the 6-scenario KB. */
+export function evaluateInsarPresetRedlines(
+  input: InsarPresetRedlineInput,
+): InsarPresetRedlineWarning[] {
+  const out: InsarPresetRedlineWarning[] = [];
+  const preset = input.presetId ?? null;
+  const deramp = (input.deramp ?? 'no').trim().toLowerCase();
+  const tropo = (input.tropoMethod ?? 'no').trim().toLowerCase();
+  const unwrap = (input.unwrapErrorMethod ?? 'no').trim().toLowerCase();
+  const isNisar = input.sourceKind === 'nisar_gunw';
+
+  if (preset === 'earthquake_co_postseismic' && deramp !== 'no') {
+    out.push({ code: 'coseismic_deramp', severity: 'error', field: 'deramp' });
+  } else if (preset === 'volcanic_deformation' && deramp !== 'no') {
+    out.push({ code: 'volcano_deramp', severity: 'warning', field: 'deramp' });
+  } else if (preset === 'permafrost_seasonal_freeze_thaw' && deramp !== 'no') {
+    out.push({ code: 'permafrost_deramp', severity: 'warning', field: 'deramp' });
+  }
+  if ((preset === 'urban_subsidence' || preset === 'volcanic_deformation') && tropo === 'height_correlation') {
+    out.push({ code: 'tropo_height_correlation_bias', severity: 'warning', field: 'tropoMethod' });
+  }
+  if (preset === 'mining_large_gradient_collapse' && unwrap.includes('phase_closure')) {
+    out.push({ code: 'mining_phase_closure_low_redundancy', severity: 'warning', field: 'unwrapErrorMethod' });
+  }
+  if (isNisar && input.nisarApplyIonosphere === false) {
+    out.push({ code: 'l_band_ionosphere_off', severity: 'warning', field: 'nisarApplyIonosphere' });
+  }
+  if (isNisar) {
+    out.push({ code: 'nisar_zero_redundancy_coh', severity: 'info', field: 'inversionMaskDataset' });
+  }
+  if (
+    (preset === 'earthquake_co_postseismic' || preset === 'volcanic_deformation') &&
+    input.topographicResidual &&
+    !(input.topographicResidualStepFuncDate ?? '').trim()
+  ) {
+    out.push({ code: 'coseismic_missing_step_date', severity: 'info', field: 'topographicResidualStepFuncDate' });
+  }
+  return out;
+}

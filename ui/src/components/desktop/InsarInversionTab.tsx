@@ -97,6 +97,17 @@ import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
+import {
+  InsarTimeSeriesDrawer,
+  type InsarTimeSeriesReferencePixel,
+} from "./InsarTimeSeriesDrawer";
+import {
+  INSAR_STUDY_AREA_PRESETS_FALLBACK,
+  listInsarStudyAreaPresets,
+  type InsarEmpiricalPresetSpec,
+  type InsarStudyAreaPresetId,
+} from "@/lib/insarEmpiricalPresets";
 import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
 import type { InsarL2EngineKind, InsarSopRecipeId } from "@/shell/api/insarProject";
 import {
@@ -470,9 +481,61 @@ export function InsarInversionTab({
   const [correctionsReport, setCorrectionsReport] = useState<MintpyCorrectionsSummary | null>(null);
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
 
+  const [studyAreaPresets, setStudyAreaPresets] = useState<readonly InsarEmpiricalPresetSpec[]>(
+    INSAR_STUDY_AREA_PRESETS_FALLBACK,
+  );
+  const [selectedPresetId, setSelectedPresetId] = useState<InsarStudyAreaPresetId | null>(null);
+  const [solidEarthTides, setSolidEarthTides] = useState<boolean>(false);
+  const [stepFuncDate, setStepFuncDate] = useState<string>("");
+  const [unwrapErrorRamp, setUnwrapErrorRamp] = useState<"no" | "linear" | "quadratic">("no");
+  const [unwrapConnCompMinArea, setUnwrapConnCompMinArea] = useState<number | undefined>(undefined);
+  const [unwrapBridgePtsRadius, setUnwrapBridgePtsRadius] = useState<number | undefined>(undefined);
+  const [drawerReferencePixel, setDrawerReferencePixel] =
+    useState<InsarTimeSeriesReferencePixel | null>(null);
+
   const [corrDeramp, setCorrDeramp] = useState<"no" | "linear" | "quadratic">("linear");
   const [corrTopoRes, setCorrTopoRes] = useState<boolean>(true);
   const [tempCohText, setTempCohText] = useState<string>("0.60");
+
+  useEffect(() => {
+    let cancelled = false;
+    void listInsarStudyAreaPresets().then((list) => {
+      if (!cancelled && list.length > 0) {
+        setStudyAreaPresets(list);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSelectStudyAreaPreset = useCallback(
+    (preset: InsarEmpiricalPresetSpec, isNisar: boolean) => {
+      const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
+        raw === "linear" || raw === "quadratic" ? raw : "no";
+      setSelectedPresetId(preset.id);
+      setCoherenceThresholdText(String(preset.mintpy.networkMinCoherence));
+      setUnwrapErrorMethod(preset.mintpy.unwrapErrorMethod as Hyp3MintpyUnwrapErrorMethod);
+      setTropoMethod(preset.mintpy.tropoMethod as Hyp3MintpyTropoMethod);
+      setSolidEarthTides(preset.mintpy.solidEarthTides);
+      setCorrDeramp(toRamp(preset.mintpy.deramp));
+      setCorrTopoRes(preset.mintpy.topographicResidual);
+      setUnwrapErrorRamp(toRamp(preset.mintpy.unwrapErrorRamp));
+      setUnwrapBridgePtsRadius(preset.mintpy.unwrapErrorBridgePtsRadius);
+      setUnwrapConnCompMinArea(
+        isNisar
+          ? preset.lBandAdaptation.unwrapConnCompMinArea80m
+          : preset.mintpy.unwrapConnCompMinArea,
+      );
+      setTempCohText(
+        String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
+      );
+      if (isNisar) {
+        setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
+      }
+    },
+    [],
+  );
   const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
   const [corrRefDate, setCorrRefDate] = useState<string>("auto");
   const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
@@ -1365,9 +1428,17 @@ export function InsarInversionTab({
           network_keep_min_span_tree: effKeepMst,
           reference_lalo: effRefLalo,
           unwrap_error_method: effUnwrap,
+          unwrap_conn_comp_min_area: unwrapConnCompMinArea,
+          unwrap_error_ramp: unwrapErrorRamp !== "no" ? unwrapErrorRamp : undefined,
+          unwrap_error_bridge_pts_radius: unwrapBridgePtsRadius,
           troposphere: effTropo,
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
+          solid_earth_tides: solidEarthTides,
+          deramp: corrDeramp,
+          topographic_residual: corrTopoRes,
+          topographic_residual_step_func_date: stepFuncDate.trim() || undefined,
+          study_area_preset_id: selectedPresetId ?? undefined,
           auto_clip_align: true,
           ...nisarOpts,
         },
@@ -2908,6 +2979,27 @@ export function InsarInversionTab({
                   : t("panels.hyp3.inversionNoBatchSelectedHint")}
               </div>
 
+              <InsarStudyAreaPresetSelector
+                presets={studyAreaPresets}
+                selectedPresetId={selectedPresetId}
+                onSelectPreset={(preset) =>
+                  handleSelectStudyAreaPreset(preset, activeStack?.source_kind === "nisar_gunw")
+                }
+                solidEarthTides={solidEarthTides}
+                onChangeSolidEarthTides={setSolidEarthTides}
+                deramp={corrDeramp}
+                onChangeDeramp={setCorrDeramp}
+                topographicResidual={corrTopoRes}
+                onChangeTopographicResidual={setCorrTopoRes}
+                stepFuncDate={stepFuncDate}
+                onChangeStepFuncDate={setStepFuncDate}
+                tropoMethod={tropoMethod}
+                unwrapErrorMethod={unwrapErrorMethod}
+                coherenceThreshold={Number.parseFloat(coherenceThresholdText)}
+                sourceKind={activeStack?.source_kind ?? null}
+                nisarApplyIonosphere={nisarApplyIono}
+              />
+
               {condaEnvs.length > 1 && (
                 <div className="space-y-1" data-testid="insar-conda-env-picker">
                   <label className="text-[12px] font-medium text-sp-text-secondary">
@@ -3442,7 +3534,14 @@ export function InsarInversionTab({
           className="flex-1 min-h-0 overflow-y-auto p-4 bg-sp-surface"
         >
           {overviewData && activePipelineWs ? (
-            <InsarMintpyResultPanel
+            <div className="space-y-3.5">
+              <InsarTimeSeriesDrawer
+                pixelData={pixelData}
+                referencePixel={drawerReferencePixel}
+                onSetReferencePixel={setDrawerReferencePixel}
+                onResetReferencePixel={() => setDrawerReferencePixel(null)}
+              />
+              <InsarMintpyResultPanel
               workspaceDir={activePipelineWs}
               overview={overviewData}
               pixelData={pixelData}
@@ -3512,6 +3611,7 @@ export function InsarInversionTab({
                   : undefined
               }
             />
+            </div>
           ) : (
             <div className="h-full flex items-center justify-center py-12">
               <EmptyState

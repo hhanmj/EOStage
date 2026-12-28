@@ -99,6 +99,13 @@ export interface InsarPipelineConfigParams {
   nisar_apply_ionosphere_correction?: boolean;
   nisar_frequency?: "A" | "B" | string;
   nisar_polarization?: string | null;
+  solid_earth_tides?: boolean;
+  deramp?: "no" | "linear" | "quadratic" | string;
+  topographic_residual?: boolean;
+  topographic_residual_step_func_date?: string | null;
+  unwrap_error_ramp?: "no" | "linear" | "quadratic" | string;
+  unwrap_error_bridge_pts_radius?: number;
+  study_area_preset_id?: string | null;
 }
 
 export type InsarPipelineEvent =

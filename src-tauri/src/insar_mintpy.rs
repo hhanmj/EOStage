@@ -226,6 +226,20 @@ pub struct InsarPipelineConfigParams {
     pub nisar_frequency: Option<String>,
     #[serde(default)]
     pub nisar_polarization: Option<String>,
+    #[serde(default)]
+    pub solid_earth_tides: Option<bool>,
+    #[serde(default)]
+    pub deramp: Option<String>,
+    #[serde(default)]
+    pub topographic_residual: Option<bool>,
+    #[serde(default)]
+    pub topographic_residual_step_func_date: Option<String>,
+    #[serde(default)]
+    pub unwrap_error_ramp: Option<String>,
+    #[serde(default)]
+    pub unwrap_error_bridge_pts_radius: Option<u32>,
+    #[serde(default)]
+    pub study_area_preset_id: Option<String>,
 }
 
 pub type InsarPipelineEventSink = Arc<dyn Fn(InsarPipelineEvent) + Send + Sync>;
@@ -1386,6 +1400,92 @@ fn resolve_tropo_method(params: &InsarPipelineConfigParams) -> String {
         .to_ascii_lowercase()
 }
 
+fn resolve_solid_earth_tides(params: &InsarPipelineConfigParams) -> bool {
+    params.solid_earth_tides.unwrap_or(false)
+}
+
+fn resolve_deramp(params: &InsarPipelineConfigParams) -> String {
+    match params
+        .deramp
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("linear") => "linear".to_owned(),
+        Some("quadratic") => "quadratic".to_owned(),
+        _ => "no".to_owned(),
+    }
+}
+
+fn resolve_topographic_residual(params: &InsarPipelineConfigParams) -> bool {
+    params.topographic_residual.unwrap_or(false)
+}
+
+fn resolve_topographic_residual_step_func_date(
+    params: &InsarPipelineConfigParams,
+) -> Option<String> {
+    params
+        .topographic_residual_step_func_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_unwrap_error_ramp(params: &InsarPipelineConfigParams) -> Option<String> {
+    params
+        .unwrap_error_ramp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn resolve_unwrap_bridge_pts_radius(params: &InsarPipelineConfigParams) -> u32 {
+    params
+        .unwrap_error_bridge_pts_radius
+        .filter(|v| *v > 0)
+        .unwrap_or(5)
+}
+
+/// Validates preset-driven MintPy config parameters against the strict SSOT whitelist
+/// and enforces physical redlines (e.g., blocking `deramp != no` on coseismic presets).
+pub fn validate_pipeline_preset_params(
+    params: &InsarPipelineConfigParams,
+) -> Result<(), ShellError> {
+    let tropo = params
+        .tropo_method
+        .clone()
+        .or_else(|| params.troposphere.clone());
+    let input = crate::insar_presets::PresetConfigWhitelistInput {
+        deramp: params.deramp.clone(),
+        unwrap_error_ramp: params.unwrap_error_ramp.clone(),
+        unwrap_error_method: params.unwrap_error_method.clone(),
+        tropo_method: tropo,
+        step_func_date: params.topographic_residual_step_func_date.clone(),
+        time_func_periodic: None,
+    };
+    crate::insar_presets::validate_preset_config_whitelist(&input)
+        .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+
+    if let Some(preset_id) = params
+        .study_area_preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let deramp = resolve_deramp(params);
+        if preset_id == "earthquake_co_postseismic" && deramp != "no" {
+            return Err(insar_err(
+                "INSAR_PRESET_REDLINE_VIOLATION",
+                "Coseismic/postseismic preset forbids deramp != no because linear/quadratic ramp removal destroys the far-field elastic tectonic signal.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
     for raw_line in cfg_text.lines() {
         let active = raw_line.split('#').next().unwrap_or("").trim();
@@ -1646,7 +1746,15 @@ pub fn generate_hyp3_mintpy_cfg(
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(100.0)
         ));
-        lines.push("mintpy.unwrapError.bridgePtsRadius = 5".to_owned());
+        let radius = resolve_unwrap_bridge_pts_radius(params);
+        lines.push(format!("mintpy.unwrapError.bridgePtsRadius = {radius}"));
+    }
+    if unwrap_method != "no" {
+        if let Some(ramp) = resolve_unwrap_error_ramp(params) {
+            if ramp != "no" {
+                lines.push(format!("mintpy.unwrapError.ramp       = {ramp}"));
+            }
+        }
     }
     let tropo_method = resolve_tropo_method(params);
     let tropo_lines = match tropo_method.as_str() {
@@ -1664,18 +1772,33 @@ pub fn generate_hyp3_mintpy_cfg(
         }
         _ => vec!["mintpy.troposphericDelay.method = no".to_owned()],
     };
+    let solid_earth_tides = if resolve_solid_earth_tides(params) {
+        "yes"
+    } else {
+        "no"
+    };
+    let deramp = resolve_deramp(params);
+    let topo_residual_enabled = resolve_topographic_residual(params);
+    let topo_residual = if topo_residual_enabled { "yes" } else { "no" };
     lines.extend([
         format!("mintpy.networkInversion.weightFunc = {weight_func}"),
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        "mintpy.solidEarthTides        = no".to_owned(),
+        format!("mintpy.solidEarthTides        = {solid_earth_tides}"),
     ]);
     lines.extend(tropo_lines);
     lines.extend([
-        "mintpy.deramp                 = no".to_owned(),
-        "mintpy.topographicResidual    = no".to_owned(),
+        format!("mintpy.deramp                 = {deramp}"),
+        format!("mintpy.topographicResidual    = {topo_residual}"),
     ]);
+    if topo_residual_enabled {
+        if let Some(step_dates) = resolve_topographic_residual_step_func_date(params) {
+            lines.push(format!(
+                "mintpy.topographicResidual.stepFuncDate = {step_dates}"
+            ));
+        }
+    }
     lines.join("\n") + "\n"
 }
 
@@ -1875,6 +1998,14 @@ pub fn compute_portable_stage_fingerprint(
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "default".to_owned());
             hasher.update(format!("|unwrap={norm_method}|area={min_area}").as_bytes());
+            if let Some(bpr) = params.unwrap_error_bridge_pts_radius.filter(|v| *v > 0) {
+                hasher.update(format!("|bpr={bpr}").as_bytes());
+            }
+            if let Some(uramp) = resolve_unwrap_error_ramp(params) {
+                if uramp != "no" {
+                    hasher.update(format!("|uramp={uramp}").as_bytes());
+                }
+            }
         }
         "invert_network" => {
             let w = params
@@ -1890,6 +2021,19 @@ pub fn compute_portable_stage_fingerprint(
         "correct_troposphere" => {
             let tropo_method = resolve_tropo_method(params);
             hasher.update(format!("|tropo={tropo_method}").as_bytes());
+            let solid_earth_tides = resolve_solid_earth_tides(params);
+            let deramp = resolve_deramp(params);
+            let topo_res = resolve_topographic_residual(params);
+            let step_date = resolve_topographic_residual_step_func_date(params);
+            if solid_earth_tides || deramp != "no" || topo_res || step_date.is_some() {
+                hasher.update(
+                    format!(
+                        "|set={solid_earth_tides}|deramp={deramp}|topo={topo_res}|step={}",
+                        step_date.as_deref().unwrap_or("none")
+                    )
+                    .as_bytes(),
+                );
+            }
         }
         _ => {}
     }
@@ -3337,6 +3481,7 @@ pub fn run_pipeline_with_events(
             );
         }
 
+        validate_pipeline_preset_params(&effective_params)?;
         let effective_input =
             locate_effective_input_root_for_source(&input_dir, &workspace_dir, is_nisar_gunw_input);
         if is_nisar_gunw_input && resolve_tropo_method(&effective_params) == "height_correlation" {
@@ -3418,6 +3563,11 @@ pub fn run_pipeline_with_events(
             );
             let mask_thresh = req.params.inversion_mask_threshold.unwrap_or(0.4);
             let tropo_method = resolve_tropo_method(&req.params);
+            let solid_earth_tides = resolve_solid_earth_tides(&req.params);
+            let deramp = resolve_deramp(&req.params);
+            let topographic_residual = resolve_topographic_residual(&req.params);
+            let step_func_date = resolve_topographic_residual_step_func_date(&req.params);
+            let unwrap_ramp = resolve_unwrap_error_ramp(&req.params);
             let cfg_text = crate::nisar_l2_adapter::generate_nisar_mintpy_cfg(
                 &crate::nisar_l2_adapter::NisarMintpyCfgOptions {
                     rel_root: &rel_root,
@@ -3430,10 +3580,16 @@ pub fn run_pipeline_with_events(
                     ref_lalo,
                     unwrap_method: &resolved_unwrap_method,
                     unwrap_conn_comp_min_area: req.params.unwrap_conn_comp_min_area,
+                    unwrap_error_bridge_pts_radius: req.params.unwrap_error_bridge_pts_radius,
+                    unwrap_error_ramp: unwrap_ramp.as_deref(),
                     weight_func,
                     mask_dataset: &mask_dataset,
                     mask_thresh,
                     tropo_method: &tropo_method,
+                    solid_earth_tides,
+                    deramp: &deramp,
+                    topographic_residual,
+                    topographic_residual_step_func_date: step_func_date.as_deref(),
                 },
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
@@ -6499,5 +6655,167 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert_eq!(err.code, "INSAR_UNSAFE_PATH");
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn generate_hyp3_mintpy_cfg_unlocks_solid_earth_tides_deramp_and_topo_residual() {
+        let ws = temp_test_dir("cfg_unlock_gaps");
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("aligned");
+        let pair_dir = input_dir.join("pair_01");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::write(pair_dir.join("pair_01_unw_phase.tif"), b"stub").unwrap();
+        fs::write(pair_dir.join("pair_01_conncomp.tif"), b"stub").unwrap();
+
+        // Backwards-compatible defaults preserve `no` when omitted.
+        let default_cfg = generate_hyp3_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            None,
+            &InsarPipelineConfigParams::default(),
+        );
+        assert!(default_cfg.contains("mintpy.solidEarthTides        = no"));
+        assert!(default_cfg.contains("mintpy.deramp                 = no"));
+        assert!(default_cfg.contains("mintpy.topographicResidual    = no"));
+        assert!(!default_cfg.contains("mintpy.topographicResidual.stepFuncDate"));
+
+        // Explicit fields emit typed MintPy keys.
+        let params = InsarPipelineConfigParams {
+            unwrap_error_method: Some("bridging".to_owned()),
+            unwrap_conn_comp_min_area: Some(2500.0),
+            unwrap_error_bridge_pts_radius: Some(50),
+            unwrap_error_ramp: Some("linear".to_owned()),
+            solid_earth_tides: Some(true),
+            deramp: Some("linear".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let cfg = generate_hyp3_mintpy_cfg(&mintpy_dir, &input_dir, None, &params);
+        assert!(cfg.contains("mintpy.solidEarthTides        = yes"));
+        assert!(cfg.contains("mintpy.deramp                 = linear"));
+        assert!(cfg.contains("mintpy.topographicResidual    = yes"));
+        assert!(cfg.contains("mintpy.topographicResidual.stepFuncDate = 20230206"));
+        assert!(cfg.contains("mintpy.unwrapError.bridgePtsRadius = 50"));
+        assert!(cfg.contains("mintpy.unwrapError.ramp       = linear"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stage_fingerprint_invalidates_on_solid_earth_tides_deramp_and_topo_residual() {
+        let sigs = vec!["p1:100".to_owned()];
+        let base = InsarPipelineConfigParams {
+            tropo_method: Some("pyaps".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let fp_base =
+            compute_portable_stage_fingerprint("correct_troposphere", "prev", &sigs, &base);
+
+        let fp_set = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                solid_earth_tides: Some(true),
+                ..base.clone()
+            },
+        );
+        assert_ne!(
+            fp_base, fp_set,
+            "solidEarthTides must invalidate stage fingerprint"
+        );
+
+        let fp_deramp = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                deramp: Some("quadratic".to_owned()),
+                ..base.clone()
+            },
+        );
+        assert_ne!(
+            fp_base, fp_deramp,
+            "deramp must invalidate stage fingerprint"
+        );
+
+        let fp_topo = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                topographic_residual: Some(true),
+                ..base.clone()
+            },
+        );
+        assert_ne!(
+            fp_base, fp_topo,
+            "topographicResidual must invalidate stage fingerprint"
+        );
+
+        let fp_step = compute_portable_stage_fingerprint(
+            "correct_troposphere",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                topographic_residual: Some(true),
+                topographic_residual_step_func_date: Some("20230206".to_owned()),
+                ..base.clone()
+            },
+        );
+        assert_ne!(
+            fp_topo, fp_step,
+            "stepFuncDate must invalidate stage fingerprint"
+        );
+
+        // Unwrap error ramp & radius invalidate correct_unwrap_error.
+        let unwrap_base = InsarPipelineConfigParams {
+            unwrap_error_method: Some("bridging".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let fp_u0 =
+            compute_portable_stage_fingerprint("correct_unwrap_error", "prev", &sigs, &unwrap_base);
+        let fp_u1 = compute_portable_stage_fingerprint(
+            "correct_unwrap_error",
+            "prev",
+            &sigs,
+            &InsarPipelineConfigParams {
+                unwrap_error_ramp: Some("linear".to_owned()),
+                unwrap_error_bridge_pts_radius: Some(50),
+                ..unwrap_base
+            },
+        );
+        assert_ne!(
+            fp_u0, fp_u1,
+            "unwrap ramp/radius must invalidate unwrap stage fingerprint"
+        );
+    }
+
+    #[test]
+    fn validate_pipeline_preset_params_blocks_coseismic_deramp_and_invalid_whitelist() {
+        let ok_coseismic = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("no".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(validate_pipeline_preset_params(&ok_coseismic).is_ok());
+
+        let bad_coseismic = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("linear".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let err = validate_pipeline_preset_params(&bad_coseismic).unwrap_err();
+        assert_eq!(err.code, "INSAR_PRESET_REDLINE_VIOLATION");
+
+        let bad_whitelist = InsarPipelineConfigParams {
+            deramp: Some("linear\nmalicious=1".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        let err2 = validate_pipeline_preset_params(&bad_whitelist).unwrap_err();
+        assert_eq!(err2.code, "INSAR_PRESET_CONFIG_INVALID");
     }
 }

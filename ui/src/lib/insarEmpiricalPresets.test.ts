@@ -8,6 +8,7 @@ import {
   C_BAND_MAX_GRADIENT_CM_PER_PX,
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   L_BAND_MAX_GRADIENT_CM_PER_PX,
+  evaluateInsarPresetRedlines,
   evaluatePresetDrift,
   formatPresetOverrideLabel,
   getInsarStudyAreaPresetById,
@@ -214,4 +215,33 @@ test('evaluatePresetDrift and formatPresetOverrideLabel track custom overrides',
     formatPresetOverrideLabel(quake, modifiedDrift, 'en'),
     `${quake.labelEn} (Custom: 2 overrides)`,
   );
+});
+
+test('evaluateInsarPresetRedlines catches coseismic/volcano/permafrost deramp, height_correlation, and NISAR L-band rules', () => {
+  const c = evaluateInsarPresetRedlines({
+    presetId: 'earthquake_co_postseismic', deramp: 'linear', tropoMethod: 'pyaps',
+    topographicResidual: true, topographicResidualStepFuncDate: '',
+  });
+  assert.ok(c.some((w) => w.code === 'coseismic_deramp' && w.severity === 'error'));
+  assert.ok(c.some((w) => w.code === 'coseismic_missing_step_date'));
+
+  const v = evaluateInsarPresetRedlines({
+    presetId: 'volcanic_deformation', deramp: 'quadratic', tropoMethod: 'height_correlation',
+    topographicResidual: true, topographicResidualStepFuncDate: '20240501',
+  });
+  assert.ok(v.some((w) => w.code === 'volcano_deramp' && w.severity === 'warning'));
+  assert.ok(v.some((w) => w.code === 'tropo_height_correlation_bias'));
+  assert.ok(!v.some((w) => w.code === 'coseismic_missing_step_date'));
+
+  const n = evaluateInsarPresetRedlines({
+    presetId: 'urban_subsidence', deramp: 'linear', tropoMethod: 'pyaps',
+    sourceKind: 'nisar_gunw', nisarApplyIonosphere: false,
+  });
+  assert.ok(n.some((w) => w.code === 'l_band_ionosphere_off' && w.severity === 'warning'));
+  assert.ok(n.some((w) => w.code === 'nisar_zero_redundancy_coh' && w.severity === 'info'));
+
+  const m = evaluateInsarPresetRedlines({
+    presetId: 'mining_large_gradient_collapse', unwrapErrorMethod: 'bridging+phase_closure',
+  });
+  assert.ok(m.some((w) => w.code === 'mining_phase_closure_low_redundancy'));
 });
