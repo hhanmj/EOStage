@@ -319,7 +319,7 @@ fn permission_matrix_redaction_path_security_and_windows_shim() {
         AcpHealthStatus::MissingAdapter
     );
 
-    let shim = Path::new("C:/Users/dev/AppData/Roaming/npm/gemini.cmd");
+    let shim = Path::new("C:/ProgramData/npm/gemini.cmd");
     let ok_cmd =
         "\"%dp0%\\node.exe\" \"%dp0%\\node_modules\\@google\\gemini-cli\\dist\\index.js\" %*";
     assert!(parse_windows_npm_cmd_shim(shim, ok_cmd)
