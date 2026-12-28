@@ -311,6 +311,18 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.insarRunLocalSbasAndMintpy");
     case "insar_push_result_to_map":
       return t("agent.tools.insarPushResultToMap");
+    case "remote_compute_list_profiles":
+      return t("agent.tools.remoteComputeListProfiles");
+    case "remote_compute_preflight":
+      return t("agent.tools.remoteComputePreflight");
+    case "remote_compute_poll_slurm":
+      return t("agent.tools.remoteComputePollSlurm");
+    case "remote_compute_submit_slurm":
+      return t("agent.tools.remoteComputeSubmitSlurm");
+    case "remote_compute_cancel_slurm":
+      return t("agent.tools.remoteComputeCancelSlurm");
+    case "remote_compute_pullback_results":
+      return t("agent.tools.remoteComputePullbackResults");
     case "gis_toolchains_status":
       return t("agent.tools.gisToolchainsStatus");
     case "gis_local_process":

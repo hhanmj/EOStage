@@ -5556,7 +5556,7 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(cfg["output_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mintpy_dir = Path(cfg["mintpy_dir"])
-    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir, require_timeseries=False)
 
     if fmt == "geotiff":
         from osgeo import gdal, osr
@@ -5606,6 +5606,12 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     if fmt in ("gpkg", "shp"):
+        if ts_path is None or not ts_path.is_file():
+            raise WorkerError(
+                "REMOTE_TIMESERIES_NOT_PULLED_BACK",
+                "Full time-series cube (timeseries.h5) remains on the remote HPC cluster; only the derived velocity product was pulled back locally.",
+                {"velocity_h5_path": str(vel_path)},
+            )
         from osgeo import gdal, ogr, osr
 
         gdal.UseExceptions()

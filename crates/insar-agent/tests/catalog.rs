@@ -395,13 +395,34 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "insar_run_local_sbas_and_mintpy",
         "insar_push_result_to_map",
         "geo_compute",
+        "remote_compute_list_profiles",
+        "remote_compute_preflight",
+        "remote_compute_poll_slurm",
+        "remote_compute_submit_slurm",
+        "remote_compute_cancel_slurm",
+        "remote_compute_pullback_results",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 35);
+    assert_eq!(runtime_ids.len(), 41);
+    for id in [
+        "remote_compute_list_profiles",
+        "remote_compute_preflight",
+        "remote_compute_poll_slurm",
+        "remote_compute_submit_slurm",
+        "remote_compute_cancel_slurm",
+        "remote_compute_pullback_results",
+    ] {
+        let desc = insar_agent::catalog::runtime_llm_description(id, "fallback");
+        assert_ne!(desc, "fallback", "missing runtime_llm_description for {id}");
+        assert!(
+            desc.contains("DO NOT USE FOR: "),
+            "remote_compute tool {id} description missing DO NOT USE FOR: {desc}"
+        );
+    }
     for tool in &catalog.runtime_tools {
         assert!(
             !tool.capability_boundaries.not_supported.is_empty(),

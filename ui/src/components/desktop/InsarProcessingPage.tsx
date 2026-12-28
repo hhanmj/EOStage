@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { resolveInsarMapSourceKindOverride } from "@/lib/insarMapSourceKind";
 import { cn } from "@/lib/utils";
 import {
   inspectExternalGis,
@@ -181,13 +182,7 @@ function suggestJobName(seed?: string | null): string {
   return cleanSeed ? `s1-${cleanSeed}-${today}` : `s1-hyp3-${today}`;
 }
 
-export function resolveInsarMapSourceKindOverride(
-  activeL2Engine?: string | null
-): "local_rust_sbas" | "remote_hpc" | null {
-  if (activeL2Engine === "rust_local") return "local_rust_sbas";
-  if (activeL2Engine === "remote_ssh_slurm") return "remote_hpc";
-  return null;
-}
+export { resolveInsarMapSourceKindOverride };
 
 export function InsarProcessingPage({
   scenes,

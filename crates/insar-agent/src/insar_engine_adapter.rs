@@ -1743,7 +1743,15 @@ def main(argv: list[str] | None = None) -> None:
     else:
         paired_hyp3, dem_export_mode, similarity_files = 0, "not_applicable", []
     mintpy_velocity = False
-    if MINTPY_DIR is not None and MINTPY_DIR.is_dir():
+    zone_w_resolved = ZONE_W.resolve()
+    qc_dir_resolved = QC_DIR.resolve()
+    if (
+        MINTPY_DIR is not None
+        and not MINTPY_DIR.is_symlink()
+        and MINTPY_DIR.is_dir()
+        and MINTPY_DIR.resolve().is_relative_to(zone_w_resolved)
+        and not QC_DIR.is_symlink()
+    ):
         copied_lower = set()
         for name in (
             "geo/geo_velocity.h5",
@@ -1756,20 +1764,57 @@ def main(argv: list[str] | None = None) -> None:
             "velocity.png",
         ):
             src = MINTPY_DIR / name
-            if src.is_file() and not src.is_symlink():
-                lname = src.name.lower()
-                if lname in copied_lower:
-                    continue
-                size = src.stat().st_size
-                if name.endswith(".tif") or name.endswith(".h5"):
-                    mintpy_velocity = True
-                if lname in DERIVED_H5_ALLOWLIST:
-                    if size <= min(MAX_DERIVED_H5_BYTES, MAX_PULLBACK_BYTES):
-                        shutil.copy2(src, QC_DIR / src.name)
-                        copied_lower.add(lname)
-                elif src.suffix.lower() in ALLOWED_EXTS and size <= MAX_PULLBACK_BYTES:
-                    shutil.copy2(src, QC_DIR / src.name)
-                    copied_lower.add(lname)
+            # Reject symlinks anywhere along MINTPY_DIR -> src (including intermediate dirs like geo/).
+            cur = src
+            has_symlink = False
+            while True:
+                if cur.is_symlink():
+                    has_symlink = True
+                    break
+                if cur == MINTPY_DIR or cur.parent == cur:
+                    break
+                cur = cur.parent
+            if has_symlink or not src.is_file():
+                continue
+            try:
+                src_resolved = src.resolve(strict=True)
+            except OSError:
+                continue
+            if not src_resolved.is_relative_to(zone_w_resolved):
+                continue
+            lname = src.name.lower()
+            if lname in copied_lower:
+                continue
+            size = src.stat().st_size
+            allowed_copy = (
+                lname in DERIVED_H5_ALLOWLIST
+                and size <= min(MAX_DERIVED_H5_BYTES, MAX_PULLBACK_BYTES)
+            ) or (
+                lname not in DERIVED_H5_ALLOWLIST
+                and src.suffix.lower() in ALLOWED_EXTS
+                and size <= MAX_PULLBACK_BYTES
+            )
+            if not allowed_copy:
+                continue
+            dst = QC_DIR / src.name
+            if dst.is_symlink() or dst.parent.resolve() != qc_dir_resolved:
+                continue
+            tmp_dst = QC_DIR / f".{{src.name}}.{{os.getpid()}}.tmp"
+            if tmp_dst.is_symlink():
+                continue
+            try:
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
+            except Exception:
+                try:
+                    if tmp_dst.exists() or tmp_dst.is_symlink():
+                        tmp_dst.unlink()
+                except OSError:
+                    pass
+                raise
+            copied_lower.add(lname)
+            if "velocity" in lname:
+                mintpy_velocity = True
 
     skipped_oversized_pngs = []
     for path in sorted(QC_DIR.rglob("*")):
@@ -2586,6 +2631,120 @@ mod tests {
                 "forbidden '{forbidden}' leaked into manifest"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_p1_1_post_qc_blocks_dir_symlink_escape_and_sets_mintpy_velocity_precisely() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("eostage_final_p1_1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let outside = root.join("outside_secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("geo_velocity.h5"), b"secret_outside_vel").unwrap();
+
+        // Case 1: mintpy/geo is a symlink escaping ZONE_W + only temporalCoherence.h5 is real.
+        let zw1 = root.join("run_escape");
+        let work1 = zw1.join("work");
+        let mintpy1 = work1.join("mintpy");
+        let qc1 = zw1.join("qc");
+        fs::create_dir_all(&mintpy1).unwrap();
+        fs::create_dir_all(&qc1).unwrap();
+        symlink(&outside, mintpy1.join("geo")).unwrap();
+        fs::write(mintpy1.join("temporalCoherence.h5"), b"real_tcoh").unwrap();
+        // Also plant a symlink destination in qc/ to ensure dst symlink is refused.
+        let victim = outside.join("victim.h5");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, qc1.join("velocity.h5")).unwrap();
+        fs::write(mintpy1.join("velocity.h5"), b"attacker_overwrite").unwrap();
+
+        let mut spec1 = spec_with(Tops, "S1", "{}");
+        spec1.zone_w_run_dir = zw1.to_string_lossy().into_owned();
+        let script1 = render_post_qc_script(
+            &spec1,
+            "isce2_tops_stack",
+            &work1.to_string_lossy(),
+            None,
+            Some(&mintpy1.to_string_lossy()),
+        );
+        let script1_path = root.join("post_qc_escape.py");
+        fs::write(&script1_path, &script1).unwrap();
+        let out1 = std::process::Command::new("python3")
+            .arg(&script1_path)
+            .output()
+            .expect("python3 should run post_qc_escape.py");
+        assert!(
+            out1.status.success(),
+            "post_qc_escape.py failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert!(
+            !qc1.join("geo_velocity.h5").exists(),
+            "symlinked geo/ directory escape must NOT be copied into qc/"
+        );
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"untouched",
+            "symlinked destination in qc/ must NOT be overwritten"
+        );
+        assert_eq!(
+            fs::read(qc1.join("temporalCoherence.h5")).unwrap(),
+            b"real_tcoh"
+        );
+        let m1: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(qc1.join("qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            m1["mintpy_velocity_present"],
+            serde_json::json!(false),
+            "mintpy_velocity_present must stay false when only temporalCoherence.h5 was copied"
+        );
+
+        // Case 2: real geo/geo_velocity.h5 copies atomically (no leftover .tmp) and sets mintpy_velocity=true.
+        let zw2 = root.join("run_ok");
+        let work2 = zw2.join("work");
+        let mintpy2 = work2.join("mintpy");
+        let qc2 = zw2.join("qc");
+        fs::create_dir_all(mintpy2.join("geo")).unwrap();
+        fs::create_dir_all(&qc2).unwrap();
+        fs::write(mintpy2.join("geo/geo_velocity.h5"), b"valid_geo_vel").unwrap();
+
+        let mut spec2 = spec_with(Tops, "S1", "{}");
+        spec2.zone_w_run_dir = zw2.to_string_lossy().into_owned();
+        let script2 = render_post_qc_script(
+            &spec2,
+            "isce2_tops_stack",
+            &work2.to_string_lossy(),
+            None,
+            Some(&mintpy2.to_string_lossy()),
+        );
+        let script2_path = root.join("post_qc_ok.py");
+        fs::write(&script2_path, &script2).unwrap();
+        let out2 = std::process::Command::new("python3")
+            .arg(&script2_path)
+            .output()
+            .expect("python3 should run post_qc_ok.py");
+        assert!(
+            out2.status.success(),
+            "post_qc_ok.py failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(
+            fs::read(qc2.join("geo_velocity.h5")).unwrap(),
+            b"valid_geo_vel"
+        );
+        let leftover_tmp = fs::read_dir(&qc2)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "no .tmp file should remain in qc/");
+        let m2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(qc2.join("qc_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(m2["mintpy_velocity_present"], serde_json::json!(true));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

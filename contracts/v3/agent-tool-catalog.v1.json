@@ -2460,7 +2460,7 @@
    }
   },
   {
-   "tool_id": "remote_compute_inspect_profiles",
+   "tool_id": "remote_compute_list_profiles",
    "primitive_group": "geo_inspect",
    "lifecycle": {
     "phase1": "active",
@@ -2485,7 +2485,7 @@
    }
   },
   {
-   "tool_id": "remote_compute_preflight_probe",
+   "tool_id": "remote_compute_preflight",
    "primitive_group": "geo_inspect",
    "lifecycle": {
     "phase1": "active",
@@ -2510,7 +2510,7 @@
    }
   },
   {
-   "tool_id": "remote_compute_poll_job",
+   "tool_id": "remote_compute_poll_slurm",
    "primitive_group": "geo_inspect",
    "lifecycle": {
     "phase1": "active",

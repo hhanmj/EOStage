@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveInsarMapSourceKindOverride } from "./InsarProcessingPage";
+import { resolveInsarMapSourceKindOverride } from "./insarMapSourceKind.ts";
 
 test("resolveInsarMapSourceKindOverride maps remote_ssh_slurm to remote_hpc", () => {
   assert.equal(resolveInsarMapSourceKindOverride("remote_ssh_slurm"), "remote_hpc");

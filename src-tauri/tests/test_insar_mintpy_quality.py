@@ -1736,5 +1736,117 @@ class AppleDoubleSafetyTests(unittest.TestCase):
         self.assertFalse(np.shares_memory(copied, strip))
 
 
+@unittest.skipIf(h5py is None or np is None, "h5py/numpy required")
+class RemotePullbackExportTests(unittest.TestCase):
+    def _write_geo_velocity_only(self, mintpy_dir: Path) -> Path:
+        vel_path = mintpy_dir / "geo_velocity.h5"
+        vel_m = np.array([[0.01, -0.02], [0.005, 0.0]], dtype=np.float32)
+        with h5py.File(vel_path, "w") as fv:
+            fv.attrs["X_FIRST"] = "116.0"
+            fv.attrs["Y_FIRST"] = "40.0"
+            fv.attrs["X_STEP"] = "0.001"
+            fv.attrs["Y_STEP"] = "-0.001"
+            fv.attrs["EPSG"] = "4326"
+            fv.create_dataset("velocity", data=vel_m)
+        return vel_path
+
+    def test_mode_export_geotiff_succeeds_without_timeseries_h5(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "remote_pullback"
+            mintpy_dir.mkdir(parents=True, exist_ok=True)
+            self._write_geo_velocity_only(mintpy_dir)
+            out_tif = Path(tmp) / "exports" / "vel.tif"
+
+            # Provide lightweight osgeo stub when GDAL is absent in the test interpreter.
+            class _FakeBand:
+                def __init__(self) -> None:
+                    self.arr = None
+
+                def SetNoDataValue(self, _v: float) -> None:
+                    pass
+
+                def SetUnitType(self, _u: str) -> None:
+                    pass
+
+                def WriteArray(self, arr) -> None:
+                    self.arr = arr
+
+                def FlushCache(self) -> None:
+                    pass
+
+            class _FakeDataset:
+                def __init__(self, path: str) -> None:
+                    self._path = Path(path)
+                    self._band = _FakeBand()
+
+                def SetGeoTransform(self, _gt) -> None:
+                    pass
+
+                def SetProjection(self, _wkt: str) -> None:
+                    pass
+
+                def GetRasterBand(self, _idx: int) -> _FakeBand:
+                    return self._band
+
+            class _FakeDriver:
+                def Create(self, path: str, *_args, **_kwargs) -> _FakeDataset:
+                    Path(path).write_bytes(b"II*\x00mock-geotiff")
+                    return _FakeDataset(path)
+
+            class _FakeSrs:
+                def ImportFromWkt(self, _wkt: str) -> None:
+                    pass
+
+                def ExportToWkt(self) -> str:
+                    return 'GEOGCS["WGS 84"]'
+
+            class _FakeCrs:
+                def to_wkt(self) -> str:
+                    return 'GEOGCS["WGS 84"]'
+
+            fake_gdal = types.SimpleNamespace(
+                GDT_Float32=6,
+                UseExceptions=lambda: None,
+                GetDriverByName=lambda _name: _FakeDriver(),
+            )
+            fake_osr = types.SimpleNamespace(SpatialReference=_FakeSrs)
+            fake_osgeo = types.ModuleType("osgeo")
+            fake_osgeo.gdal = fake_gdal  # type: ignore[attr-defined]
+            fake_osgeo.osr = fake_osr  # type: ignore[attr-defined]
+
+            with (
+                mock.patch.dict(sys.modules, {"osgeo": fake_osgeo, "osgeo.gdal": fake_gdal, "osgeo.osr": fake_osr}),
+                mock.patch.object(WORKER, "build_transformer_to_file_crs", return_value=(None, _FakeCrs())),
+            ):
+                res = WORKER.mode_export(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "format": "geotiff",
+                        "output_path": str(out_tif),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["format"], "geotiff")
+            self.assertEqual(res["valid_pixels"], 4)
+            self.assertTrue(out_tif.is_file())
+
+    def test_mode_export_vector_raises_remote_timeseries_not_pulled_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "remote_pullback"
+            mintpy_dir.mkdir(parents=True, exist_ok=True)
+            self._write_geo_velocity_only(mintpy_dir)
+
+            for fmt, ext in (("gpkg", ".gpkg"), ("shp", ".shp")):
+                with self.assertRaises(WORKER.WorkerError) as ctx:
+                    WORKER.mode_export(
+                        {
+                            "mintpy_dir": str(mintpy_dir),
+                            "format": fmt,
+                            "output_path": str(Path(tmp) / f"out{ext}"),
+                        }
+                    )
+                self.assertEqual(ctx.exception.code, "REMOTE_TIMESERIES_NOT_PULLED_BACK")
+
+
 if __name__ == "__main__":
     unittest.main()

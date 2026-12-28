@@ -4252,7 +4252,7 @@ pub fn export_result(
         }));
     }
 
-    let mintpy_dir = ws.join("mintpy");
+    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
     let controller = Arc::new(ProcessTreeController::new());
     let ws_norm = normalize_run_key(&ws.to_string_lossy());
     let run_key = format!("exp::{ws_norm}");
