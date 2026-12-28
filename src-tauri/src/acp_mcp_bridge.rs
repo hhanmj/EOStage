@@ -1,0 +1,3632 @@
+//! Built-in 10-tool Remote Sensing MCP Server Bridge for Local ACP Agents.
+//!
+//! Security model:
+//! - Loopback-only (`127.0.0.1:0` ephemeral port) using pure `std::net::TcpListener`.
+//! - Bounded HTTP/1.1 header reading (32 KiB cap enforced before auth), concurrency cap,
+//!   duplicate `Host`/`Content-Length` rejection, and `Transfer-Encoding` rejection.
+//! - Per-session 256-bit Bearer token verified in constant time via
+//!   `insar_agent::control_plane_protocol::BearerTokenAuth`.
+//! - Literal `Host: 127.0.0.1:<port>` check (DNS rebinding protection).
+//! - Rejects any `Origin` or `Sec-Fetch-Site` header (browser CSRF protection).
+//! - Requires `Content-Type: application/json` and caps request bodies at 1 MiB.
+//! - Server-side secondary confirmation gate for `Tier::Confirm` tools
+//!   (`eostage_code_runner_run`, `eostage_create_download_task`), ensuring external
+//!   agents cannot bypass EOStage user approval even in `--yolo` / `AutoApprove` mode.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use insar_agent::compute_target::MountBinding;
+use insar_agent::control_plane_protocol::{
+    BearerTokenAuth, CONTROL_PLANE_UNAUTHORIZED, JSON_RPC_INVALID_PARAMS, JSON_RPC_INVALID_REQUEST,
+    JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_PARSE_ERROR, JSON_RPC_VERSION, MAX_JSON_RPC_MESSAGE_BYTES,
+};
+use insar_agent::data_uri::DataURI;
+use insar_agent::geo_compute::{GeoComputeInput, GeoComputeStatus};
+use insar_agent::local_files::WorkspacePathPolicy;
+use insar_agent::script_artifact::{
+    validate_script_artifact, validate_script_id, CodeRunnerLineageMeta, ExecutableScriptArtifact,
+    NetworkPolicy, ScriptComputeTarget, ScriptOutputZoneW, ScriptRevisionSnapshot,
+    ScriptRevisionSource,
+};
+use insar_agent::session::StoreAccess;
+use insar_application_service::{
+    ApplicationAoiState, ApplicationCatalogSearchAndFreezeRequest, ApplicationWorkingAoi,
+    StoreBatchPageRequest,
+};
+use insar_core::{CatalogSearchQuery, DownloadLayout, SnapshotItem, StoreCreateTaskRequest};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tauri::Manager;
+
+use crate::agent::AgentHostState;
+use crate::application::ApplicationServiceState;
+use crate::code_runner_commands::{redact_code_runner_log, ActiveCodeRunRegistry};
+use crate::code_runner_store::CodeRunnerStore;
+use crate::compute_local::execute_geo_compute_request_with_stream;
+use crate::insar_assistant_tools::diagnose_insar_qc_metrics;
+use crate::insar_presets::{
+    all_insar_study_area_presets, get_insar_study_area_preset, validate_preset_config_whitelist,
+    InsarStudyAreaPresetId, PresetConfigWhitelistInput,
+};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_SERVER_NAME: &str = "eostage-rs";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MCP_EVENT_MAP_LAYER_LOAD: &str = "acp:map-layer-load";
+pub const MCP_EVENT_AOI_CHANGED: &str = "acp:aoi-changed";
+pub const MCP_EVENT_SEARCH_UPDATED: &str = "acp:search-updated";
+const MAX_SESSION_RECENT_BATCHES: usize = 20;
+pub const MCP_MAX_BODY_BYTES: usize = MAX_JSON_RPC_MESSAGE_BYTES;
+pub const MCP_MAX_HEADER_BYTES: usize = 32 * 1024;
+pub const MCP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MCP_DOWNLOAD_MAX_BYTES: u64 = insar_acp::permission_bridge::AUTO_APPROVE_MAX_BYTES;
+const MCP_MAX_CONCURRENT_CONNS: usize = 32;
+const MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC: u64 = 120;
+const MCP_TOOL_RUN_MAX_TIMEOUT_SEC: u64 = 300;
+#[cfg(test)]
+const MCP_STDOUT_MAX_BYTES: usize = 64 * 1024;
+
+static MCP_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Risk / approval tier for each built-in remote sensing MCP tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolTier {
+    /// Read-only inspection; executes directly without confirmation.
+    Read,
+    /// Workspace state or script staging; executes and emits UI notification.
+    Disclose,
+    /// Side-effecting execution (code execution / download creation); requires
+    /// explicit EOStage client approval via `acp:permission-request`.
+    Confirm,
+}
+
+/// Static descriptor for a built-in EOStage MCP tool.
+#[derive(Debug, Clone)]
+pub struct McpToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub tier: McpToolTier,
+    pub input_schema: Value,
+}
+
+/// Confirmation request emitted by `Tier::Confirm` MCP tools before executing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfirmRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub title: String,
+    pub risk_level: String,
+    pub summary: String,
+    pub parameters_preview: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_bytes: Option<u64>,
+}
+
+/// Outcome returned by the EOStage confirmation gate for a `Tier::Confirm` MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpConfirmOutcome {
+    Approved,
+    Rejected { reason: String },
+}
+
+/// Callback interface connecting the MCP server to EOStage's host state and confirmation UI.
+pub trait McpHostBackend: Send + Sync {
+    fn workspace_root(&self) -> PathBuf;
+    fn get_workspace_state(&self) -> Result<Value, String>;
+    fn set_working_aoi(&self, session_id: &str, args: &Map<String, Value>)
+        -> Result<Value, String>;
+    fn list_satellite_sources(&self) -> Result<Value, String>;
+    fn search_satellite_scenes(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String>;
+    fn load_map_layer(&self, session_id: &str, args: &Map<String, Value>) -> Result<Value, String>;
+    fn code_runner_write(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String>;
+    fn code_runner_run(&self, session_id: &str, args: &Map<String, Value>)
+        -> Result<Value, String>;
+    fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String>;
+    fn insar_qc_diagnose(&self, args: &Map<String, Value>) -> Result<Value, String>;
+    fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String>;
+    fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome;
+
+    /// Authoritative server-side byte estimate for `eostage_create_download_task`
+    /// computed from the frozen `SearchBatch` candidate `SnapshotItem`s.
+    fn estimate_download_bytes(&self, _args: &Map<String, Value>) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
+    /// Resolves and pins the immutable script revision `(version, code_sha256)` BEFORE
+    /// requesting user confirmation for `eostage_code_runner_run` to prevent TOCTOU swaps.
+    fn pin_script_revision_for_run(
+        &self,
+        _args: &Map<String, Value>,
+    ) -> Result<Option<(u32, String)>, String> {
+        Ok(None)
+    }
+
+    /// Signals cancellation for any host-side compute runs owned by this session
+    /// during session close or application teardown.
+    fn cancel_active_runs(&self) {}
+}
+
+/// Returns the 10 built-in EOStage remote sensing MCP tool definitions.
+pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
+    vec![
+        McpToolSpec {
+            name: "eostage_get_workspace_state",
+            description: "Read current EOStage workspace state: working AOI, frozen search batches, download task overview, and workspace root.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_set_working_aoi",
+            description: "Update the EOStage working Area of Interest (AOI) using GeoJSON Polygon/MultiPolygon or [west, south, east, north] bbox, and sync the map canvas.",
+            tier: McpToolTier::Disclose,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "display_name": { "type": "string", "description": "Human-readable AOI name" },
+                    "bbox": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "[west, south, east, north] in EPSG:4326"
+                    },
+                    "geometry": { "type": "object", "description": "Optional GeoJSON Polygon/MultiPolygon geometry" },
+                    "crs": { "type": "string", "default": "EPSG:4326" },
+                    "source_kind": { "type": "string", "default": "agent_mcp" }
+                },
+                "required": ["bbox"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_list_satellite_sources",
+            description: "List available EOStage satellite data sources (Sentinel-1, Sentinel-2, NISAR, ALOS-2, DEM, etc.) and provider capabilities.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_search_satellite_scenes",
+            description: "Search multi-source satellite catalog scenes and freeze a search batch in EOStage workbench.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "logical_dataset": { "type": "string", "description": "Logical dataset identifier (e.g. sentinel1_slc, nisar_gslc, sentinel2_l2a)" },
+                    "provider_id": { "type": "string", "description": "Catalog provider identifier (e.g. asf, cdse, cmr)" },
+                    "native_collection_id": { "type": "string", "description": "Provider-native collection identifier" },
+                    "aoi_name": { "type": "string", "description": "Display name for the search AOI" },
+                    "aoi_geojson": { "type": "object", "description": "Optional GeoJSON geometry; falls back to current working AOI" },
+                    "result_limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 },
+                    "filters": { "type": "object", "description": "Provider query filters (date range, polarization, orbit, etc.)" }
+                },
+                "required": ["logical_dataset", "provider_id", "native_collection_id"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_load_map_layer",
+            description: "Load a local GeoTIFF/GeoJSON/Vector layer onto the EOStage session map canvas and optionally fly to its bounds.",
+            tier: McpToolTier::Disclose,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer_id": { "type": "string", "description": "Stable identifier for the map layer" },
+                    "title": { "type": "string", "description": "Display title in the layer tree" },
+                    "source_path": { "type": "string", "description": "Workspace-relative path to an existing local raster/vector file" },
+                    "layer_kind": { "type": "string", "enum": ["raster", "vector", "geojson", "cog", "insar_phase", "insar_coherence", "insar_velocity"], "default": "raster" },
+                    "bbox": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4
+                    },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.85 },
+                    "fly_to": { "type": "boolean", "default": true }
+                },
+                "required": ["title", "source_path"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_code_runner_write",
+            description: "Write or update an executable Python/GEE script revision in the EOStage Code Runner Panel and notify the UI.",
+            tier: McpToolTier::Disclose,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "script_id": { "type": "string", "description": "Alphanumeric/dash/underscore script identifier" },
+                    "title": { "type": "string", "description": "Human-readable script title" },
+                    "code": { "type": "string", "description": "Complete script source code" },
+                    "script_rel_path": { "type": "string", "description": "Relative path under scripts/ or scratch/ (e.g. scripts/analysis.py)" },
+                    "env_name": { "type": "string", "default": "eostage-py" },
+                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
+                },
+                "required": ["script_id", "title", "code"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_code_runner_run",
+            description: "Execute a staged Code Runner script inside EOStage's sandboxed workspace (Zone-W). Requires explicit user confirmation in EOStage.",
+            tier: McpToolTier::Confirm,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "script_id": { "type": "string", "description": "Script identifier previously saved via eostage_code_runner_write" },
+                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
+                },
+                "required": ["script_id"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_preset_plan",
+            description: "Retrieve an empirical InSAR study-area preset (or list all 6 presets), apply C/L-band parameter adaptation, validate whitelist guards, and estimate disk/memory footprint.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "preset_id": { "type": "string", "description": "Optional preset ID; omit to list all available presets" },
+                    "sensor_band": { "type": "string", "enum": ["C", "L"], "default": "C" },
+                    "scene_count": { "type": "integer", "minimum": 2, "maximum": 500, "default": 20 },
+                    "overrides": {
+                        "type": "object",
+                        "properties": {
+                            "deramp": { "type": "string" },
+                            "unwrap_error_ramp": { "type": "string" },
+                            "unwrap_error_method": { "type": "string" },
+                            "tropo_method": { "type": "string" },
+                            "step_func_date": { "type": "string" },
+                            "time_func_periodic": { "type": "string" }
+                        }
+                    }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_qc_diagnose",
+            description: "Run EOStage InSAR quality-control diagnostics and parameter suggestions on provided QC metrics JSON or a workspace QC summary file.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "metrics": { "type": "object", "description": "Inline InSAR QC metrics JSON object" },
+                    "qc_file_rel_path": { "type": "string", "description": "Workspace-relative path to a QC JSON file" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_create_download_task",
+            description: "Create a satellite data download task from a frozen search batch in EOStage. Enforces 20 GB safety rail and requires explicit user confirmation.",
+            tier: McpToolTier::Confirm,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "batch_id": { "type": "string", "description": "Frozen search batch ID" },
+                    "selected_item_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1
+                    },
+                    "output_rel_dir": { "type": "string", "default": "downloads", "description": "Workspace-relative destination directory" },
+                    "layout": { "type": "string", "enum": ["direct", "sentinel1_slc", "sentinel_orbit_aux_poeorb", "sar_dataset_processing"], "default": "direct" },
+                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
+                    "estimated_bytes": { "type": "integer", "minimum": 0, "description": "Optional client hint; server computes authoritative size from frozen SearchBatch" }
+                },
+                "required": ["batch_id", "selected_item_ids"]
+            }),
+        },
+    ]
+}
+
+struct ConnSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Running loopback MCP HTTP/1.1 server bound to a single ACP session.
+pub struct McpLoopbackServer {
+    port: u16,
+    session_id: String,
+    shutdown: Arc<AtomicBool>,
+    backend: Arc<dyn McpHostBackend>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl McpLoopbackServer {
+    /// Starts a new loopback-only MCP server bound to `127.0.0.1:0`.
+    pub fn start(
+        session_id: String,
+        bearer_token: String,
+        backend: Arc<dyn McpHostBackend>,
+    ) -> Result<Self, String> {
+        let auth = Arc::new(
+            BearerTokenAuth::new(bearer_token.clone())
+                .map_err(|e| format!("invalid MCP session bearer token: {e}"))?,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("failed to bind loopback MCP server: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read bound MCP port: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to configure nonblocking MCP listener: {e}"))?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let backend_for_shutdown = Arc::clone(&backend);
+        let session_id_bg = session_id.clone();
+        let secret_for_redaction = Arc::new(bearer_token);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let handle = thread::Builder::new()
+            .name(format!("eostage-mcp-{port}"))
+            .spawn(move || {
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, peer)) => {
+                            if !peer.ip().is_loopback() {
+                                drop(stream);
+                                continue;
+                            }
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MCP_MAX_CONCURRENT_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                write_http_error(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    "too many concurrent MCP connections",
+                                );
+                                continue;
+                            }
+                            let slot = ConnSlotGuard {
+                                active: Arc::clone(&active_conns),
+                            };
+                            let auth_c = Arc::clone(&auth);
+                            let backend_c = Arc::clone(&backend);
+                            let sid_c = session_id_bg.clone();
+                            let secret_c = Arc::clone(&secret_for_redaction);
+                            if thread::Builder::new()
+                                .name(format!("eostage-mcp-conn-{port}"))
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    handle_http_connection(
+                                        stream,
+                                        port,
+                                        &sid_c,
+                                        &auth_c,
+                                        &secret_c,
+                                        backend_c.as_ref(),
+                                    );
+                                })
+                                .is_err()
+                            {
+                                // slot is dropped automatically if spawn fails
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => {
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn MCP server thread: {e}"))?;
+
+        Ok(Self {
+            port,
+            session_id,
+            shutdown,
+            backend: backend_for_shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Gracefully stops the accept loop, cancels session-owned compute runs,
+    /// and joins the listener thread.
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.backend.cancel_active_runs();
+        // Poke the listener once in case of platform-specific wake latency.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(50),
+        );
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for McpLoopbackServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+enum BoundedLineError {
+    TooLarge,
+    Io,
+}
+
+/// Reads a single LF-terminated line without ever buffering more than `max_bytes`.
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<(String, usize)>, BoundedLineError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|_| BoundedLineError::Io)?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let len = buf.len();
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(Some((s, len)));
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(BoundedLineError::TooLarge);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let len = buf.len();
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(Some((s, len)));
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            return Err(BoundedLineError::TooLarge);
+        }
+        buf.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    expected_port: u16,
+    session_id: &str,
+    auth: &BearerTokenAuth,
+    raw_token_for_redaction: &str,
+    backend: &dyn McpHostBackend,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return,
+    };
+
+    let (request_line, req_line_len) =
+        match read_bounded_http_line(&mut reader, MCP_MAX_HEADER_BYTES) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(BoundedLineError::Io) => return,
+            Err(BoundedLineError::TooLarge) => {
+                write_http_error(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "request line exceeds header limit",
+                );
+                return;
+            }
+        };
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        write_http_error(
+            &mut stream,
+            400,
+            "Bad Request",
+            "malformed HTTP request line",
+        );
+        return;
+    }
+    let method = parts[0];
+    let path = parts[1];
+    if method != "POST" {
+        write_http_error(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "only POST /mcp is supported",
+        );
+        return;
+    }
+    if path != "/mcp" {
+        write_http_error(&mut stream, 404, "Not Found", "unknown endpoint");
+        return;
+    }
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_bytes = req_line_len;
+    loop {
+        let remaining = MCP_MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let (line, n) = match read_bounded_http_line(&mut reader, remaining) {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
+            Err(BoundedLineError::TooLarge) => {
+                write_http_error(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "headers too large",
+                );
+                return;
+            }
+            Err(BoundedLineError::Io) => return,
+        };
+        header_bytes = header_bytes.saturating_add(n);
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            write_http_error(&mut stream, 400, "Bad Request", "malformed HTTP header");
+            return;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if key == "transfer-encoding" {
+            write_http_error(
+                &mut stream,
+                400,
+                "Bad Request",
+                "Transfer-Encoding is not supported",
+            );
+            return;
+        }
+        if (key == "host" || key == "content-length") && headers.contains_key(&key) {
+            write_http_error(
+                &mut stream,
+                400,
+                "Bad Request",
+                "duplicate Host or Content-Length header is forbidden",
+            );
+            return;
+        }
+        headers.insert(key, v.trim().to_string());
+    }
+
+    // 1. DNS rebinding protection: Host MUST literally be 127.0.0.1:<port>
+    let expected_host = format!("127.0.0.1:{expected_port}");
+    match headers.get("host").map(String::as_str) {
+        Some(h) if h == expected_host => {}
+        _ => {
+            write_http_error(&mut stream, 403, "Forbidden", "invalid Host header");
+            return;
+        }
+    }
+
+    // 2. Cross-origin / browser fetch CSRF protection
+    if headers.contains_key("origin") || headers.contains_key("sec-fetch-site") {
+        write_http_error(
+            &mut stream,
+            403,
+            "Forbidden",
+            "cross-origin browser requests are forbidden",
+        );
+        return;
+    }
+
+    // 3. Content-Type enforcement
+    let ct_ok = headers
+        .get("content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !ct_ok {
+        write_http_error(
+            &mut stream,
+            415,
+            "Unsupported Media Type",
+            "Content-Type must be application/json",
+        );
+        return;
+    }
+
+    // 4. Constant-time Bearer authentication
+    let auth_header = headers.get("authorization").map(String::as_str);
+    if auth.verify_authorization_header(auth_header).is_err() {
+        let resp = json!({
+            "jsonrpc": JSON_RPC_VERSION,
+            "id": Value::Null,
+            "error": {
+                "code": CONTROL_PLANE_UNAUTHORIZED,
+                "message": "unauthorized MCP request"
+            }
+        });
+        write_http_json(&mut stream, 401, "Unauthorized", &resp);
+        return;
+    }
+
+    // 5. Bounded body read
+    let content_length = match headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(len) if len <= MCP_MAX_BODY_BYTES => len,
+        Some(_) => {
+            write_http_error(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "request body exceeds 1 MiB limit",
+            );
+            return;
+        }
+        None => {
+            write_http_error(
+                &mut stream,
+                411,
+                "Length Required",
+                "Content-Length header is required",
+            );
+            return;
+        }
+    };
+
+    let mut body = vec![0u8; content_length];
+    if reader.read_exact(&mut body).is_err() {
+        write_http_error(&mut stream, 400, "Bad Request", "truncated HTTP body");
+        return;
+    }
+
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            let resp = json!({
+                "jsonrpc": JSON_RPC_VERSION,
+                "id": Value::Null,
+                "error": {
+                    "code": JSON_RPC_PARSE_ERROR,
+                    "message": "malformed JSON-RPC request"
+                }
+            });
+            write_http_json(&mut stream, 200, "OK", &resp);
+            return;
+        }
+    };
+
+    match dispatch_mcp_jsonrpc(&req, session_id, raw_token_for_redaction, backend) {
+        Some(resp) => write_http_json(&mut stream, 200, "OK", &resp),
+        None => {
+            let raw = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(raw.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+    let serialized = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Cache-Control: no-store\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {serialized}",
+        serialized.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_http_error(stream: &mut TcpStream, status: u16, reason: &str, message: &str) {
+    let body = json!({ "error": message });
+    write_http_json(stream, status, reason, &body);
+}
+
+/// Pure JSON-RPC 2.0 MCP dispatcher (also directly callable from unit tests).
+pub fn dispatch_mcp_jsonrpc(
+    req: &Value,
+    session_id: &str,
+    raw_token_for_redaction: &str,
+    backend: &dyn McpHostBackend,
+) -> Option<Value> {
+    let obj = match req.as_object() {
+        Some(o) => o,
+        None => {
+            return Some(json_rpc_error(
+                Value::Null,
+                JSON_RPC_INVALID_REQUEST,
+                "JSON-RPC request must be an object",
+            ));
+        }
+    };
+
+    let id = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some(JSON_RPC_VERSION) {
+        return Some(json_rpc_error(
+            id.unwrap_or(Value::Null),
+            JSON_RPC_INVALID_REQUEST,
+            "jsonrpc field must be '2.0'",
+        ));
+    }
+
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => {
+            return Some(json_rpc_error(
+                id.unwrap_or(Value::Null),
+                JSON_RPC_INVALID_REQUEST,
+                "missing JSON-RPC method",
+            ));
+        }
+    };
+
+    // Notifications (no `id`) receive no JSON-RPC response.
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return None;
+    }
+
+    let req_id = id?;
+
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": JSON_RPC_VERSION,
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": MCP_SERVER_NAME,
+                    "version": MCP_SERVER_VERSION
+                }
+            }
+        })),
+        "ping" => Some(json!({
+            "jsonrpc": JSON_RPC_VERSION,
+            "id": req_id,
+            "result": {}
+        })),
+        "tools/list" => {
+            let tools: Vec<Value> = builtin_mcp_tool_specs()
+                .into_iter()
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "inputSchema": spec.input_schema,
+                        "annotations": {
+                            "readOnlyHint": spec.tier == McpToolTier::Read,
+                            "destructiveHint": spec.tier == McpToolTier::Confirm,
+                            "eostageTier": spec.tier
+                        }
+                    })
+                })
+                .collect();
+            Some(json!({
+                "jsonrpc": JSON_RPC_VERSION,
+                "id": req_id,
+                "result": { "tools": tools }
+            }))
+        }
+        "tools/call" => {
+            let params = match obj.get("params").and_then(Value::as_object) {
+                Some(p) => p,
+                None => {
+                    return Some(json_rpc_error(
+                        req_id,
+                        JSON_RPC_INVALID_PARAMS,
+                        "tools/call requires params object",
+                    ));
+                }
+            };
+            let tool_name = match params.get("name").and_then(Value::as_str) {
+                Some(n) => n,
+                None => {
+                    return Some(json_rpc_error(
+                        req_id,
+                        JSON_RPC_INVALID_PARAMS,
+                        "tools/call requires params.name",
+                    ));
+                }
+            };
+            let empty_map = Map::new();
+            let arguments = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_map);
+
+            let specs = builtin_mcp_tool_specs();
+            let Some(spec) = specs.into_iter().find(|s| s.name == tool_name) else {
+                return Some(json_rpc_error(
+                    req_id,
+                    JSON_RPC_INVALID_PARAMS,
+                    &format!("unknown EOStage MCP tool '{tool_name}'"),
+                ));
+            };
+
+            let mut exec_arguments = arguments.clone();
+            // Strip internal server-pinned keys so callers can never spoof revision pins.
+            exec_arguments.remove("__pinned_version");
+            exec_arguments.remove("__pinned_code_sha256");
+
+            // Server-side secondary confirmation gate for Tier::Confirm tools.
+            if spec.tier == McpToolTier::Confirm {
+                let mut preview_args = exec_arguments.clone();
+                let mut summary = confirm_summary_for_tool(tool_name, &exec_arguments);
+
+                if tool_name == "eostage_code_runner_run" {
+                    let pinned = match backend.pin_script_revision_for_run(&exec_arguments) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return Some(mcp_tool_error_result(
+                                req_id,
+                                "SCRIPT_PREFLIGHT_FAILED",
+                                &msg,
+                            ));
+                        }
+                    };
+                    if let Some((ver, code_sha256)) = pinned {
+                        exec_arguments.insert("__pinned_version".to_string(), json!(ver));
+                        exec_arguments
+                            .insert("__pinned_code_sha256".to_string(), json!(code_sha256));
+                        preview_args.insert("pinned_version".to_string(), json!(ver));
+                        preview_args.insert("pinned_code_sha256".to_string(), json!(code_sha256));
+                        let short_hash = &code_sha256[..code_sha256.len().min(12)];
+                        summary =
+                            format!("{summary} (pinned revision v{ver}, sha256 {short_hash})");
+                    }
+                }
+
+                let client_estimated_bytes = exec_arguments
+                    .get("estimated_bytes")
+                    .and_then(Value::as_u64);
+                let effective_bytes = if tool_name == "eostage_create_download_task" {
+                    let server_bytes = match backend.estimate_download_bytes(&exec_arguments) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return Some(mcp_tool_error_result(
+                                req_id,
+                                "DOWNLOAD_PREFLIGHT_FAILED",
+                                &msg,
+                            ));
+                        }
+                    };
+                    let combined = match (server_bytes, client_estimated_bytes) {
+                        (Some(s), Some(c)) => Some(s.max(c)),
+                        (Some(s), None) => Some(s),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => None,
+                    };
+                    if let Some(bytes) = combined {
+                        if bytes > MCP_DOWNLOAD_MAX_BYTES {
+                            return Some(mcp_tool_error_result(
+                                req_id,
+                                "DOWNLOAD_SIZE_EXCEEDS_LIMIT",
+                                &format!(
+                                    "Requested download size ({bytes} bytes) exceeds EOStage 20 GB safety rail ({MCP_DOWNLOAD_MAX_BYTES} bytes)."
+                                ),
+                            ));
+                        }
+                    }
+                    combined
+                } else {
+                    client_estimated_bytes
+                };
+
+                let confirm_req = McpConfirmRequest {
+                    request_id: next_mcp_request_id(session_id),
+                    session_id: session_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    title: confirm_title_for_tool(tool_name),
+                    risk_level: "high".to_string(),
+                    summary,
+                    parameters_preview: redact_sensitive_value(
+                        &Value::Object(preview_args),
+                        Some(raw_token_for_redaction),
+                        Some(&backend.workspace_root()),
+                    ),
+                    estimated_bytes: effective_bytes,
+                };
+                match backend.request_confirmation(confirm_req) {
+                    McpConfirmOutcome::Approved => {}
+                    McpConfirmOutcome::Rejected { reason } => {
+                        return Some(mcp_tool_error_result(req_id, "USER_REJECTED", &reason));
+                    }
+                }
+            }
+
+            let exec_result = match tool_name {
+                "eostage_get_workspace_state" => backend.get_workspace_state(),
+                "eostage_set_working_aoi" => backend.set_working_aoi(session_id, &exec_arguments),
+                "eostage_list_satellite_sources" => backend.list_satellite_sources(),
+                "eostage_search_satellite_scenes" => {
+                    backend.search_satellite_scenes(session_id, &exec_arguments)
+                }
+                "eostage_load_map_layer" => backend.load_map_layer(session_id, &exec_arguments),
+                "eostage_code_runner_write" => {
+                    backend.code_runner_write(session_id, &exec_arguments)
+                }
+                "eostage_code_runner_run" => backend.code_runner_run(session_id, &exec_arguments),
+                "eostage_insar_preset_plan" => backend.insar_preset_plan(&exec_arguments),
+                "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(&exec_arguments),
+                "eostage_create_download_task" => backend.create_download_task(&exec_arguments),
+                _ => Err(format!("unimplemented EOStage MCP tool '{tool_name}'")),
+            };
+
+            let ws_root = backend.workspace_root();
+            match exec_result {
+                Ok(payload) => {
+                    let safe_payload = redact_sensitive_value(
+                        &payload,
+                        Some(raw_token_for_redaction),
+                        Some(&ws_root),
+                    );
+                    let text_summary = serde_json::to_string_pretty(&safe_payload)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    Some(json!({
+                        "jsonrpc": JSON_RPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": text_summary
+                                }
+                            ],
+                            "structuredContent": safe_payload,
+                            "isError": false
+                        }
+                    }))
+                }
+                Err(err_msg) => {
+                    let safe_err = redact_sensitive_string(
+                        &err_msg,
+                        Some(raw_token_for_redaction),
+                        Some(&ws_root),
+                    );
+                    Some(mcp_tool_error_result(
+                        req_id,
+                        "TOOL_EXECUTION_FAILED",
+                        &safe_err,
+                    ))
+                }
+            }
+        }
+        other => Some(json_rpc_error(
+            req_id,
+            JSON_RPC_METHOD_NOT_FOUND,
+            &format!("unsupported MCP method '{other}'"),
+        )),
+    }
+}
+
+fn json_rpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": JSON_RPC_VERSION,
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn mcp_tool_error_result(id: Value, code: &str, message: &str) -> Value {
+    json!({
+        "jsonrpc": JSON_RPC_VERSION,
+        "id": id,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!("[{code}] {message}")
+                }
+            ],
+            "structuredContent": {
+                "errorCode": code,
+                "message": message
+            },
+            "isError": true
+        }
+    })
+}
+
+fn next_mcp_request_id(session_id: &str) -> String {
+    let seq = MCP_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mcp-confirm-{session_id}-{seq}")
+}
+
+fn confirm_title_for_tool(tool_name: &str) -> String {
+    match tool_name {
+        "eostage_code_runner_run" => "Run Python Script in EOStage Code Runner".to_string(),
+        "eostage_create_download_task" => "Create Satellite Download Task".to_string(),
+        other => format!("Confirm EOStage tool: {other}"),
+    }
+}
+
+fn confirm_summary_for_tool(tool_name: &str, args: &Map<String, Value>) -> String {
+    match tool_name {
+        "eostage_code_runner_run" => {
+            let sid = args
+                .get("script_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            format!("Execute script '{sid}' inside EOStage workspace Zone-W.")
+        }
+        "eostage_create_download_task" => {
+            let batch_id = args
+                .get("batch_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            let count = args
+                .get("selected_item_ids")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!("Create download task from batch '{batch_id}' ({count} scene(s)).")
+        }
+        other => format!("Invoke side-effecting tool '{other}'."),
+    }
+}
+
+/// Computes authoritative full download bytes for a `SnapshotItem` using its
+/// asset list sizes, `asset_access.expected_size_bytes`, or metadata size fields.
+pub fn snapshot_item_full_bytes(item: &SnapshotItem) -> u64 {
+    if let Some(assets) = item.payload.get("assets").and_then(Value::as_object) {
+        let mut sum: u64 = 0;
+        for asset in assets.values() {
+            if let Some(sz) = asset
+                .get("size_bytes")
+                .or_else(|| asset.get("file:size"))
+                .and_then(Value::as_u64)
+            {
+                sum = sum.saturating_add(sz);
+            }
+        }
+        if sum > 0 {
+            return sum;
+        }
+    }
+    if let Some(sz) = item
+        .asset_access
+        .as_ref()
+        .and_then(|a| a.expected_size_bytes)
+        .filter(|sz| *sz > 0)
+    {
+        return sz;
+    }
+    item.metadata
+        .get("size_bytes")
+        .or_else(|| item.payload.get("size_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Redacts secrets, tokens, private keys, and sensitive fields from JSON payloads
+/// before returning to an external agent.
+pub fn redact_sensitive_value(
+    value: &Value,
+    bearer_token: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_sensitive_string(s, bearer_token, workspace_root)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| redact_sensitive_value(v, bearer_token, workspace_root))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if lower.contains("password")
+                    || lower.contains("secret")
+                    || lower.contains("token")
+                    || lower.contains("api_key")
+                    || lower.contains("apikey")
+                    || lower.contains("authorization")
+                    || lower.contains("cookie")
+                    || lower.contains("credential")
+                    || lower.contains("private_key")
+                    || lower.contains("privatekey")
+                    || lower.contains("access_key")
+                    || lower.contains("accesskey")
+                    || lower.contains("passphrase")
+                {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(
+                        k.clone(),
+                        redact_sensitive_value(v, bearer_token, workspace_root),
+                    );
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_idx) = rest.find(BEGIN_PREFIX) {
+        let after_begin = &rest[begin_idx..];
+        let Some(header_end_rel) = after_begin.find('\n').or(Some(after_begin.len())) else {
+            break;
+        };
+        let header_line = &after_begin[..header_end_rel];
+        if !header_line.contains(PRIVATE_KEY_MARKER) {
+            out.push_str(&rest[..begin_idx + BEGIN_PREFIX.len()]);
+            rest = &rest[begin_idx + BEGIN_PREFIX.len()..];
+            continue;
+        }
+        out.push_str(&rest[..begin_idx]);
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let tail = &after_begin[header_end_rel..];
+        if let Some(end_idx) = tail.find(END_PREFIX) {
+            let after_end = &tail[end_idx..];
+            if let Some(pk_end_rel) = after_end.find(PRIVATE_KEY_MARKER) {
+                let consumed = end_idx + pk_end_rel + PRIVATE_KEY_MARKER.len();
+                rest = &tail[consumed..];
+                continue;
+            }
+        }
+        // Unclosed private key block: scrub remainder safely.
+        rest = "";
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn redact_sensitive_string(
+    input: &str,
+    bearer_token: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> String {
+    let mut out = redact_code_runner_log(input, workspace_root);
+    out = redact_pem_private_keys(&out);
+    if let Some(tok) = bearer_token {
+        if !tok.is_empty() && out.contains(tok) {
+            out = out.replace(tok, "[REDACTED_TOKEN]");
+        }
+    }
+    out
+}
+
+/// Validates a relative path stays strictly inside `workspace_root` (no `..`, root
+/// prefixes, or symlink escapes at any path component).
+pub fn resolve_workspace_relative_path(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    if rel_path.trim().is_empty() || rel_path.contains('\0') {
+        return Err("path must be a non-empty relative path".to_string());
+    }
+    let p = Path::new(rel_path);
+    if p.is_absolute() {
+        return Err("absolute paths are not permitted; use a workspace-relative path".to_string());
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal outside workspace root is forbidden".to_string());
+            }
+        }
+    }
+
+    if let Ok(ws_meta) = std::fs::symlink_metadata(workspace_root) {
+        if ws_meta.file_type().is_symlink() {
+            return Err("workspace root must not be a symlink".to_string());
+        }
+    }
+    let ws_canon = std::fs::canonicalize(workspace_root).ok();
+
+    let mut cur = workspace_root.to_path_buf();
+    let mut deepest_existing: Option<PathBuf> = None;
+    for comp in p.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(
+                        "symlinks are forbidden inside workspace-relative paths".to_string()
+                    );
+                }
+                deepest_existing = Some(cur.clone());
+            }
+        }
+    }
+
+    if let (Some(ws_c), Some(existing)) = (ws_canon, deepest_existing) {
+        let existing_canon = std::fs::canonicalize(&existing)
+            .map_err(|e| format!("failed to canonicalize path inside workspace: {e}"))?;
+        if !existing_canon.starts_with(&ws_c) {
+            return Err("resolved path escapes workspace root".to_string());
+        }
+    }
+
+    Ok(cur)
+}
+
+/// Validates a GeoJSON `Polygon` or `MultiPolygon` geometry with finite WGS84 rings.
+pub fn validate_geojson_aoi_geometry(geom: &Map<String, Value>) -> Result<(), String> {
+    let geom_type = geom
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "GeoJSON geometry must include a string 'type'".to_string())?;
+    let coords = geom
+        .get("coordinates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "GeoJSON geometry must include a 'coordinates' array".to_string())?;
+
+    fn validate_ring(ring: &Value) -> Result<(), String> {
+        let pts = ring
+            .as_array()
+            .ok_or_else(|| "GeoJSON linear ring must be an array of positions".to_string())?;
+        if pts.len() < 4 {
+            return Err("GeoJSON linear ring must contain at least 4 positions".to_string());
+        }
+        let mut parsed: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+        for pt in pts {
+            let pair = pt
+                .as_array()
+                .ok_or_else(|| "GeoJSON position must be a [lon, lat] array".to_string())?;
+            if pair.len() < 2 {
+                return Err("GeoJSON position must contain at least [lon, lat]".to_string());
+            }
+            let lon = pair[0]
+                .as_f64()
+                .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+                .ok_or_else(|| {
+                    "GeoJSON longitude must be a finite number in [-180, 180]".to_string()
+                })?;
+            let lat = pair[1]
+                .as_f64()
+                .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+                .ok_or_else(|| {
+                    "GeoJSON latitude must be a finite number in [-90, 90]".to_string()
+                })?;
+            parsed.push((lon, lat));
+        }
+        if parsed.first() != parsed.last() {
+            return Err(
+                "GeoJSON linear ring must be closed (first position == last position)".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    match geom_type {
+        "Polygon" => {
+            if coords.is_empty() {
+                return Err("GeoJSON Polygon must contain at least one linear ring".to_string());
+            }
+            for ring in coords {
+                validate_ring(ring)?;
+            }
+            Ok(())
+        }
+        "MultiPolygon" => {
+            if coords.is_empty() {
+                return Err("GeoJSON MultiPolygon must contain at least one polygon".to_string());
+            }
+            for poly in coords {
+                let rings = poly.as_array().ok_or_else(|| {
+                    "GeoJSON MultiPolygon element must be an array of rings".to_string()
+                })?;
+                if rings.is_empty() {
+                    return Err(
+                        "GeoJSON MultiPolygon polygon must contain at least one ring".to_string(),
+                    );
+                }
+                for ring in rings {
+                    validate_ring(ring)?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unsupported GeoJSON geometry type '{other}'; expected 'Polygon' or 'MultiPolygon'"
+        )),
+    }
+}
+
+/// Validates that a map layer target path exists inside `workspace_root`, is not a
+/// symlink, and is a readable regular file.
+pub fn validate_map_layer_source(
+    workspace_root: &Path,
+    source_path: &str,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_workspace_relative_path(workspace_root, source_path)?;
+    let meta = std::fs::symlink_metadata(&resolved)
+        .map_err(|_| format!("map layer file '{source_path}' does not exist in workspace"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "map layer file '{source_path}' must not be a symlink"
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "map layer path '{source_path}' must be a regular file"
+        ));
+    }
+    std::fs::File::open(&resolved)
+        .map_err(|e| format!("map layer file '{source_path}' is not readable: {e}"))?;
+    Ok(resolved)
+}
+
+/// Pure helper implementing `eostage_code_runner_write` directly against `CodeRunnerStore`,
+/// aligning `script_rel_path` (`scripts/<script_id>.py`), `output_rel_dir`
+/// (`outputs/code_runs/<script_id>`), and real `workspace_id` with `validate_script_artifact`.
+pub fn write_code_runner_script_to_store(
+    workspace_root: &Path,
+    workspace_id: &str,
+    session_id: &str,
+    args: &Map<String, Value>,
+) -> Result<(ExecutableScriptArtifact, ScriptRevisionSnapshot), String> {
+    if workspace_id.trim().is_empty() {
+        return Err("workspace_id must not be empty".to_string());
+    }
+    let script_id = args
+        .get("script_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'script_id'".to_string())?
+        .to_string();
+    validate_script_id(&script_id)?;
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'title'".to_string())?
+        .to_string();
+    let code = args
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'code'".to_string())?;
+    let script_rel_path = args
+        .get("script_rel_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("scripts/{script_id}.py"));
+    let env_name = args
+        .get("env_name")
+        .and_then(Value::as_str)
+        .unwrap_or("eostage-py")
+        .to_string();
+    let timeout_sec = args
+        .get("timeout_sec")
+        .and_then(Value::as_u64)
+        .unwrap_or(MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC)
+        .clamp(5, MCP_TOOL_RUN_MAX_TIMEOUT_SEC);
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let artifact = ExecutableScriptArtifact {
+        schema_version: 1,
+        script_id: script_id.clone(),
+        title,
+        session_id: session_id.to_string(),
+        origin_event_seq: None,
+        target: ScriptComputeTarget::LocalPythonGeoCompute {
+            env_name,
+            network_policy: NetworkPolicy::Deny,
+        },
+        script_rel_path,
+        current_version: 1,
+        parameters: Vec::new(),
+        zone_r_inputs: Vec::new(),
+        zone_w_output: ScriptOutputZoneW {
+            workspace_id: workspace_id.to_string(),
+            output_rel_dir: format!("outputs/code_runs/{script_id}"),
+            expected_layers: Vec::new(),
+        },
+        timeout_sec,
+        created_at_utc: now.clone(),
+        updated_at_utc: now,
+        last_run_id: None,
+        last_run_status: None,
+    };
+
+    validate_script_artifact(&artifact)?;
+    let store = CodeRunnerStore::from_workspace_root(workspace_root);
+    store.save_revision(artifact, code, ScriptRevisionSource::AgentGenerated, None)
+}
+
+/// Runs a subprocess while concurrently draining stdout and stderr on dedicated reader
+/// threads BEFORE waiting, preventing pipe-buffer deadlocks on >64 KiB output.
+pub fn run_command_with_concurrent_pipe_drain(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(i32, bool, Vec<u8>, Vec<u8>), String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn subprocess: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let spawn_drain = |pipe: Option<Box<dyn Read + Send>>, cap: usize| {
+        thread::spawn(move || -> Vec<u8> {
+            let mut captured = Vec::new();
+            let Some(mut reader) = pipe else {
+                return captured;
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = cap.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                        // Always keep draining until EOF so the child never blocks on pipe write.
+                    }
+                }
+            }
+            captured
+        })
+    };
+
+    let out_handle = spawn_drain(
+        stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        max_bytes,
+    );
+    let err_handle = spawn_drain(
+        stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        max_bytes,
+    );
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on subprocess: {e}"));
+            }
+        }
+    };
+
+    let raw_stdout = out_handle.join().unwrap_or_default();
+    let raw_stderr = err_handle.join().unwrap_or_default();
+    Ok((exit_code, timed_out, raw_stdout, raw_stderr))
+}
+
+/// Pure helper implementing `eostage_insar_preset_plan` without Tauri dependencies.
+pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, String> {
+    let band = args
+        .get("sensor_band")
+        .and_then(Value::as_str)
+        .unwrap_or("C")
+        .to_ascii_uppercase();
+    if band != "C" && band != "L" {
+        return Err(format!(
+            "unsupported sensor_band '{band}'; expected 'C' or 'L'"
+        ));
+    }
+    let scene_count = args
+        .get("scene_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(2, 500);
+
+    let Some(preset_id_raw) = args.get("preset_id").and_then(Value::as_str) else {
+        let presets: Vec<Value> = all_insar_study_area_presets()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "title": p.label_en,
+                    "typical_regions": p.typical_regions,
+                    "recommended_sensors": p.recommended_sensors,
+                    "recommended_looks": p.hyp3.looks,
+                    "coherence_threshold": p.mintpy.network_min_coherence
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "mode": "list",
+            "count": presets.len(),
+            "presets": presets
+        }));
+    };
+
+    let preset_id = InsarStudyAreaPresetId::from_str_id(preset_id_raw)
+        .ok_or_else(|| format!("unknown InSAR study-area preset '{preset_id_raw}'"))?;
+    let preset = get_insar_study_area_preset(preset_id);
+
+    let overrides_input = args
+        .get("overrides")
+        .and_then(Value::as_object)
+        .map(|o| PresetConfigWhitelistInput {
+            deramp: o.get("deramp").and_then(Value::as_str).map(String::from),
+            unwrap_error_ramp: o
+                .get("unwrap_error_ramp")
+                .and_then(Value::as_str)
+                .map(String::from),
+            unwrap_error_method: o
+                .get("unwrap_error_method")
+                .and_then(Value::as_str)
+                .map(String::from),
+            tropo_method: o
+                .get("tropo_method")
+                .and_then(Value::as_str)
+                .map(String::from),
+            step_func_date: o
+                .get("step_func_date")
+                .and_then(Value::as_str)
+                .map(String::from),
+            time_func_periodic: o
+                .get("time_func_periodic")
+                .and_then(Value::as_str)
+                .map(String::from),
+        })
+        .unwrap_or(PresetConfigWhitelistInput {
+            deramp: None,
+            unwrap_error_ramp: None,
+            unwrap_error_method: None,
+            tropo_method: None,
+            step_func_date: None,
+            time_func_periodic: None,
+        });
+
+    let whitelist_ok = validate_preset_config_whitelist(&overrides_input);
+
+    // Band-specific wavelength & resource estimate (C-band 5.55 cm vs L-band 23.8 cm)
+    let (wavelength_cm, per_scene_gb, base_ram_gb) = if band == "L" {
+        (23.8_f64, 1.8_f64, 8.0_f64)
+    } else {
+        (5.55_f64, 1.1_f64, 6.0_f64)
+    };
+    let estimated_disk_gb = ((scene_count as f64) * per_scene_gb * 2.2 * 10.0).round() / 10.0;
+    let estimated_ram_gb = (base_ram_gb + (scene_count as f64) * 0.08).min(64.0);
+
+    Ok(json!({
+        "mode": "plan",
+        "preset": preset,
+        "sensor_adaptation": {
+            "band": band,
+            "wavelength_cm": wavelength_cm,
+            "scene_count": scene_count,
+            "ionosphere_correction_recommended": band == "L",
+            "estimated_disk_gb": estimated_disk_gb,
+            "estimated_ram_gb": (estimated_ram_gb * 10.0).round() / 10.0
+        },
+        "whitelist_validation": {
+            "passed": whitelist_ok.is_ok(),
+            "error": whitelist_ok.err()
+        }
+    }))
+}
+
+/// Pure helper implementing `eostage_insar_qc_diagnose` without Tauri dependencies.
+pub fn execute_insar_qc_diagnose(
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let metrics_val: Value = if let Some(inline) = args.get("metrics") {
+        inline.clone()
+    } else if let Some(rel) = args.get("qc_file_rel_path").and_then(Value::as_str) {
+        let full = resolve_workspace_relative_path(workspace_root, rel)?;
+        let raw = std::fs::read_to_string(&full)
+            .map_err(|e| format!("failed to read QC file '{rel}': {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("invalid QC JSON in '{rel}': {e}"))?
+    } else {
+        return Err("provide either 'metrics' object or 'qc_file_rel_path'".to_string());
+    };
+
+    let diagnosis = diagnose_insar_qc_metrics(&metrics_val);
+    let serialized = serde_json::to_value(&diagnosis)
+        .map_err(|e| format!("failed to serialize QC diagnosis: {e}"))?;
+    Ok(serialized)
+}
+
+struct ResolvedWorkspaceContext {
+    workspace_id: String,
+    mounts: Vec<MountBinding>,
+    ro_roots: Vec<PathBuf>,
+    aoi_bbox: Option<[f64; 4]>,
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn pin_script_revision_from_store(
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<(u32, String), String> {
+    let script_id = args
+        .get("script_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'script_id'".to_string())?;
+    validate_script_id(script_id)?;
+    let store = CodeRunnerStore::from_workspace_root(workspace_root);
+    let (artifact, snap, code, _history) = store.get_script(script_id, None)?;
+    validate_script_artifact(&artifact)?;
+    Ok((snap.version, sha256_hex_bytes(code.as_bytes())))
+}
+
+struct ActiveRunCleanupGuard {
+    app: tauri::AppHandle,
+    run_id: String,
+    session_runs: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl Drop for ActiveRunCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.session_runs.lock() {
+            map.remove(&self.run_id);
+        }
+        if let Some(reg) = self.app.try_state::<ActiveCodeRunRegistry>() {
+            reg.remove(&self.run_id);
+        }
+    }
+}
+
+/// Production Tauri-backed implementation of `McpHostBackend`.
+pub struct TauriMcpHostBackend {
+    app: tauri::AppHandle,
+    workspace_root: PathBuf,
+    confirm_handler: Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync>,
+    session_working_aoi: StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: StdMutex<Vec<Value>>,
+    session_closed: Arc<AtomicBool>,
+    active_run_cancels: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl TauriMcpHostBackend {
+    pub fn new(
+        app: tauri::AppHandle,
+        workspace_root: PathBuf,
+        confirm_handler: Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync>,
+    ) -> Self {
+        Self {
+            app,
+            workspace_root,
+            confirm_handler,
+            session_working_aoi: StdMutex::new(None),
+            session_recent_batches: StdMutex::new(Vec::new()),
+            session_closed: Arc::new(AtomicBool::new(false)),
+            active_run_cancels: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    fn app_service(&self) -> Result<tauri::State<'_, ApplicationServiceState>, String> {
+        self.app
+            .try_state::<ApplicationServiceState>()
+            .ok_or_else(|| "ApplicationServiceState is not initialized".to_string())
+    }
+
+    fn resolve_workspace_context(&self) -> Result<ResolvedWorkspaceContext, String> {
+        let target_canon = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+
+        if let Some(host) = self.app.try_state::<AgentHostState>() {
+            let store_res = host.application().with_store(|s| {
+                let workspaces = s.list_workspaces(false).map_err(|e| e.to_string())?;
+                let matched = workspaces
+                    .iter()
+                    .find(|ws| {
+                        let candidate =
+                            ws.root_dir
+                                .as_deref()
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| {
+                                    let sr = Path::new(&ws.scratch_root);
+                                    sr.parent().unwrap_or(sr).to_path_buf()
+                                });
+                        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                        cand_canon == target_canon
+                    })
+                    .or_else(|| workspaces.iter().find(|ws| ws.is_default))
+                    .or_else(|| workspaces.first());
+
+                let Some(ws) = matched else {
+                    return Ok::<Option<ResolvedWorkspaceContext>, String>(None);
+                };
+
+                let raw_mounts = s
+                    .list_workspace_mounts(&ws.workspace_id)
+                    .map_err(|e| e.to_string())?;
+                let sp = s
+                    .get_workspace_spatial_context(&ws.workspace_id)
+                    .map_err(|e| e.to_string())?;
+
+                let mut mounts = Vec::new();
+                let mut ro_roots = Vec::new();
+                for m in raw_mounts
+                    .into_iter()
+                    .filter(|m| m.access_mode.as_str() == "read_only_mount")
+                {
+                    if let Ok(uri) = DataURI::parse(&m.uri) {
+                        if let DataURI::File { ref path } = uri {
+                            ro_roots.push(path.clone());
+                        }
+                        mounts.push(MountBinding {
+                            alias: m.alias,
+                            uri,
+                            read_only: true,
+                        });
+                    }
+                }
+                let aoi_bbox = sp.and_then(|ctx| {
+                    serde_json::from_str::<[f64; 4]>(ctx.aoi_bbox_json.as_deref()?).ok()
+                });
+                Ok(Some(ResolvedWorkspaceContext {
+                    workspace_id: ws.workspace_id.clone(),
+                    mounts,
+                    ro_roots,
+                    aoi_bbox,
+                }))
+            });
+
+            if let Ok(Ok(Some(ctx))) = store_res {
+                return Ok(ctx);
+            }
+        }
+
+        // Fallback when no registered workspace exists yet: derive a stable ID from the bound directory name.
+        let derived_id = self
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| {
+                s.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+
+        Ok(ResolvedWorkspaceContext {
+            workspace_id: derived_id,
+            mounts: Vec::new(),
+            ro_roots: Vec::new(),
+            aoi_bbox: None,
+        })
+    }
+}
+
+fn get_session_workspace_state_inner(
+    svc: &ApplicationServiceState,
+    workspace_root: &Path,
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: &StdMutex<Vec<Value>>,
+) -> Result<Value, String> {
+    let session_aoi = session_working_aoi
+        .lock()
+        .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
+        .clone();
+    // Read-only fallback to the global Manual Workbench AOI snapshot when the
+    // ACP session has not yet set its own private AOI; never writes back globally.
+    let aoi = match session_aoi {
+        Some(private_aoi) => Some(private_aoi),
+        None => svc
+            .working_aoi()
+            .map_err(|e| format!("failed to load working AOI: {e}"))?,
+    };
+    let overview = svc
+        .task_overview()
+        .map_err(|e| format!("failed to load task overview: {e}"))?;
+    let recent_batches = session_recent_batches
+        .lock()
+        .map_err(|_| "session_recent_batches mutex poisoned".to_string())?
+        .clone();
+    Ok(json!({
+        "workspace_root": workspace_root.display().to_string(),
+        "working_aoi": aoi,
+        "task_overview": overview,
+        "search_batch_count": recent_batches.len(),
+        "recent_batches": recent_batches
+    }))
+}
+
+fn set_session_working_aoi_inner<F>(
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_id: &str,
+    args: &Map<String, Value>,
+    emit_event: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str, Value),
+{
+    let bbox_vals = args
+        .get("bbox")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required 'bbox' array [west, south, east, north]".to_string())?;
+    if bbox_vals.len() != 4 {
+        return Err("bbox must contain exactly 4 numbers [west, south, east, north]".to_string());
+    }
+    let mut bbox = Vec::with_capacity(4);
+    for item in bbox_vals {
+        let n = item
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "bbox entries must be finite numbers".to_string())?;
+        bbox.push(n);
+    }
+    let (west, south, east, north) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+        || west >= east
+        || south >= north
+    {
+        return Err("bbox coordinates are out of range or inverted".to_string());
+    }
+
+    let geometry: Map<String, Value> = match args.get("geometry").and_then(Value::as_object) {
+        Some(g) => {
+            validate_geojson_aoi_geometry(g)?;
+            g.clone()
+        }
+        None => {
+            let poly = json!({
+                "type": "Polygon",
+                "coordinates": [[
+                    [west, south],
+                    [east, south],
+                    [east, north],
+                    [west, north],
+                    [west, south]
+                ]]
+            });
+            poly.as_object().cloned().unwrap_or_default()
+        }
+    };
+
+    let display_name = args
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("ACP Working AOI")
+        .to_string();
+    let crs = args
+        .get("crs")
+        .and_then(Value::as_str)
+        .unwrap_or("EPSG:4326")
+        .to_string();
+    let source_kind = args
+        .get("source_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("agent_mcp")
+        .to_string();
+
+    // Strictly session-private: never mutate global Manual Map Workbench SQLite AOI.
+    let saved = ApplicationWorkingAoi {
+        state: ApplicationAoiState::Working,
+        source_kind,
+        geometry,
+        bbox,
+        crs,
+        display_name,
+    };
+    {
+        let mut guard = session_working_aoi
+            .lock()
+            .map_err(|_| "session_working_aoi mutex poisoned".to_string())?;
+        *guard = Some(saved.clone());
+    }
+
+    let map_scope = format!("agent:{session_id}");
+    emit_event(
+        MCP_EVENT_AOI_CHANGED,
+        json!({
+            "source": "acp_mcp_bridge",
+            "session_id": session_id,
+            "map_scope": &map_scope,
+            "working_aoi": &saved
+        }),
+    );
+
+    let mut out = serde_json::to_value(&saved)
+        .map_err(|e| format!("failed to serialize working AOI: {e}"))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(session_id));
+        obj.insert("map_scope".to_string(), json!(map_scope));
+    }
+    Ok(out)
+}
+
+fn search_satellite_scenes_isolated_inner<F>(
+    svc: &ApplicationServiceState,
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: &StdMutex<Vec<Value>>,
+    session_id: &str,
+    args: &Map<String, Value>,
+    emit_event: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str, Value),
+{
+    let logical_dataset = args
+        .get("logical_dataset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'logical_dataset'".to_string())?
+        .to_string();
+    let provider_id = args
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'provider_id'".to_string())?
+        .to_string();
+    let native_collection_id = args
+        .get("native_collection_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'native_collection_id'".to_string())?
+        .to_string();
+    let result_limit = args
+        .get("result_limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(25)
+        .clamp(1, 200);
+    let filters = args
+        .get("filters")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Prefer session-private AOI; fall back read-only to global AOI without writing back.
+    let session_aoi = session_working_aoi
+        .lock()
+        .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
+        .clone();
+    let working_aoi = session_aoi.or_else(|| svc.working_aoi().ok().flatten());
+    let aoi_geojson = args
+        .get("aoi_geojson")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| working_aoi.as_ref().map(|a| a.geometry.clone()));
+    let aoi_name = args
+        .get("aoi_name")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| working_aoi.as_ref().map(|a| a.display_name.clone()))
+        .unwrap_or_else(|| "ACP Search AOI".to_string());
+
+    let now_ms = unix_now_ms();
+    let batch_id = format!("acp-batch-{now_ms}");
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let req = ApplicationCatalogSearchAndFreezeRequest {
+        request_id: format!("acp-search-{now_ms}"),
+        search: CatalogSearchQuery {
+            logical_dataset,
+            provider_id,
+            native_collection_id,
+            aoi_geojson: aoi_geojson.clone(),
+            cursor: None,
+            result_limit: Some(result_limit),
+            filters,
+        },
+        batch_id: batch_id.clone(),
+        created_at: created_at.clone(),
+        aoi_name: aoi_name.clone(),
+        aoi_geojson,
+        workbench_page_size: result_limit.min(50),
+    };
+
+    // Non-activating freeze (`activate_workbench = false`): persists the frozen
+    // batch in SQLite for downstream `estimate_download_bytes` / `create_download_task`
+    // while leaving Manual Map Workbench's active batch and `source_views` untouched.
+    let _snapshot = svc
+        .catalog_search_and_freeze_isolated(&req)
+        .map_err(|e| format!("catalog search failed: {e}"))?;
+
+    let batch_page = svc
+        .batch_page(&StoreBatchPageRequest {
+            batch_id: batch_id.clone(),
+            revision: 0,
+            page: 0,
+            page_size: result_limit.min(50),
+        })
+        .ok();
+    let total_items = batch_page.as_ref().map_or(0, |p| p.total_count);
+    let map_scope = format!("agent:{session_id}");
+
+    let batch_summary = json!({
+        "batch_id": &batch_id,
+        "aoi_name": &aoi_name,
+        "total_items": total_items,
+        "created_at": &created_at,
+        "session_id": session_id,
+        "map_scope": &map_scope
+    });
+    {
+        let mut guard = session_recent_batches
+            .lock()
+            .map_err(|_| "session_recent_batches mutex poisoned".to_string())?;
+        guard.insert(0, batch_summary);
+        guard.truncate(MAX_SESSION_RECENT_BATCHES);
+    }
+
+    emit_event(
+        MCP_EVENT_SEARCH_UPDATED,
+        json!({
+            "source": "acp_mcp_bridge",
+            "session_id": session_id,
+            "map_scope": &map_scope,
+            "batch_id": &batch_id,
+            "aoi_name": &aoi_name,
+            "total_items": total_items
+        }),
+    );
+
+    Ok(json!({
+        "session_id": session_id,
+        "map_scope": map_scope,
+        "batch_id": batch_id,
+        "total_items": total_items,
+        "batch": batch_page
+    }))
+}
+
+fn estimate_download_bytes_from_store_access<S: StoreAccess>(
+    store_access: &S,
+    args: &Map<String, Value>,
+) -> Result<Option<u64>, String> {
+    let batch_id = args
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'batch_id'".to_string())?;
+    let selected_ids: Vec<&str> = args
+        .get("selected_item_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required 'selected_item_ids' array".to_string())?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if selected_ids.is_empty() {
+        return Err("selected_item_ids must contain at least one scene ID".to_string());
+    }
+
+    let batch_opt = store_access
+        .with_store(|s| s.load_search_batch(batch_id).map_err(|e| e.to_string()))
+        .map_err(|e| format!("failed to access search batch store: {e}"))?
+        .map_err(|e| format!("failed to load frozen search batch '{batch_id}': {e}"))?;
+    let batch = batch_opt.ok_or_else(|| format!("frozen search batch '{batch_id}' not found"))?;
+
+    let mut total_bytes: u64 = 0;
+    for id in &selected_ids {
+        let item = batch
+            .candidates
+            .iter()
+            .find(|c| c.item_id == *id)
+            .ok_or_else(|| format!("scene '{id}' not found in frozen search batch '{batch_id}'"))?;
+        total_bytes = total_bytes.saturating_add(snapshot_item_full_bytes(item));
+    }
+    Ok(Some(total_bytes))
+}
+
+impl McpHostBackend for TauriMcpHostBackend {
+    fn workspace_root(&self) -> PathBuf {
+        self.workspace_root.clone()
+    }
+
+    fn get_workspace_state(&self) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        get_session_workspace_state_inner(
+            &svc,
+            &self.workspace_root,
+            &self.session_working_aoi,
+            &self.session_recent_batches,
+        )
+    }
+
+    fn set_working_aoi(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        set_session_working_aoi_inner(
+            &self.session_working_aoi,
+            session_id,
+            args,
+            |ev, payload| {
+                crate::emit_host_event(&self.app, ev, payload);
+            },
+        )
+    }
+
+    fn list_satellite_sources(&self) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        let sources = svc
+            .list_sources()
+            .map_err(|e| format!("failed to list satellite sources: {e}"))?;
+        let capabilities = svc
+            .provider_capabilities()
+            .map_err(|e| format!("failed to query provider capabilities: {e}"))?;
+        Ok(json!({
+            "source_count": sources.len(),
+            "sources": sources,
+            "provider_capabilities": capabilities
+        }))
+    }
+
+    fn search_satellite_scenes(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        search_satellite_scenes_isolated_inner(
+            &svc,
+            &self.session_working_aoi,
+            &self.session_recent_batches,
+            session_id,
+            args,
+            |ev, payload| {
+                crate::emit_host_event(&self.app, ev, payload);
+            },
+        )
+    }
+
+    fn load_map_layer(&self, session_id: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "missing required 'title'".to_string())?
+            .to_string();
+        let source_path_raw = args
+            .get("source_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "missing required 'source_path'".to_string())?;
+        let resolved = validate_map_layer_source(&self.workspace_root, source_path_raw)?;
+        let layer_id = args
+            .get("layer_id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("acp-layer-{}", unix_now_ms()));
+        let layer_kind = args
+            .get("layer_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("raster")
+            .to_string();
+        let opacity = args
+            .get("opacity")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.85)
+            .clamp(0.0, 1.0);
+        let fly_to = args.get("fly_to").and_then(Value::as_bool).unwrap_or(true);
+        let bbox = args.get("bbox").cloned();
+        let map_scope = format!("agent:{session_id}");
+
+        let event_payload = json!({
+            "source": "acp_mcp_bridge",
+            "sessionId": session_id,
+            "mapScope": map_scope,
+            "layer": {
+                "layerId": layer_id,
+                "title": title,
+                "sourcePath": resolved.display().to_string(),
+                "sourceRelPath": source_path_raw,
+                "layerKind": layer_kind,
+                "opacity": opacity,
+                "flyTo": fly_to,
+                "bbox": bbox
+            }
+        });
+        crate::emit_host_event(&self.app, MCP_EVENT_MAP_LAYER_LOAD, event_payload.clone());
+        Ok(event_payload)
+    }
+
+    fn code_runner_write(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let ws_ctx = self.resolve_workspace_context()?;
+        let (saved_art, rev) = write_code_runner_script_to_store(
+            &self.workspace_root,
+            &ws_ctx.workspace_id,
+            session_id,
+            args,
+        )?;
+
+        crate::emit_host_event(
+            &self.app,
+            "code_runner:artifact_updated",
+            json!({
+                "source": "acp_mcp_bridge",
+                "session_id": session_id,
+                "workspace_id": saved_art.zone_w_output.workspace_id,
+                "script_id": saved_art.script_id,
+                "version": rev.version
+            }),
+        );
+
+        Ok(json!({
+            "script_id": saved_art.script_id,
+            "workspace_id": saved_art.zone_w_output.workspace_id,
+            "version": rev.version,
+            "script_rel_path": saved_art.script_rel_path,
+            "output_rel_dir": saved_art.zone_w_output.output_rel_dir,
+            "diff_summary": rev.diff_summary
+        }))
+    }
+
+    fn code_runner_run(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let script_id = args
+            .get("script_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required 'script_id'".to_string())?;
+        validate_script_id(script_id)?;
+        let timeout_sec = args
+            .get("timeout_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC)
+            .clamp(5, MCP_TOOL_RUN_MAX_TIMEOUT_SEC);
+
+        let ws_ctx = self.resolve_workspace_context()?;
+        let app_data_dir = self
+            .app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
+
+        let store = CodeRunnerStore::from_workspace_root(&self.workspace_root);
+        let pinned_version = args
+            .get("__pinned_version")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let pinned_sha256 = args.get("__pinned_code_sha256").and_then(Value::as_str);
+        let (artifact, snap, code, _history) = store.get_script(script_id, pinned_version)?;
+        validate_script_artifact(&artifact)?;
+        if let Some(expected_ver) = pinned_version {
+            if snap.version != expected_ver {
+                return Err(format!(
+                    "script revision mismatch: approved v{expected_ver} but loaded v{}",
+                    snap.version
+                ));
+            }
+        }
+        if let Some(expected_sha) = pinned_sha256 {
+            let actual_sha = sha256_hex_bytes(code.as_bytes());
+            if actual_sha != expected_sha {
+                return Err(format!(
+                    "script content hash changed after approval (expected {expected_sha}, got {actual_sha})"
+                ));
+            }
+        }
+
+        let run_id = format!("acp-run-{}", unix_now_ms());
+        let cancel_flag = if let Some(reg) = self.app.try_state::<ActiveCodeRunRegistry>() {
+            reg.try_register(&ws_ctx.workspace_id, script_id, &run_id)?
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
+        let _run_guard = ActiveRunCleanupGuard {
+            app: self.app.clone(),
+            run_id: run_id.clone(),
+            session_runs: Arc::clone(&self.active_run_cancels),
+        };
+        {
+            let mut runs = self
+                .active_run_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.session_closed.load(Ordering::Acquire) {
+                cancel_flag.store(true, Ordering::Release);
+                return Err("ACP session closed before script execution started".to_string());
+            }
+            runs.insert(run_id.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let env_name = match &artifact.target {
+            ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. }
+                if !env_name.trim().is_empty() =>
+            {
+                Some(env_name.clone())
+            }
+            _ => None,
+        };
+
+        let pol =
+            WorkspacePathPolicy::from_workspace_root(self.workspace_root.clone(), ws_ctx.ro_roots);
+        let inp = GeoComputeInput {
+            workspace_id: ws_ctx.workspace_id.clone(),
+            script_rel_path: artifact.script_rel_path.clone(),
+            script_content: Some(code),
+            env_name,
+            input_mounts: artifact
+                .zone_r_inputs
+                .iter()
+                .map(|m| m.mount_name.clone())
+                .collect(),
+            timeout_sec,
+            auto_inspect: true,
+            ..Default::default()
+        };
+        let meta = CodeRunnerLineageMeta {
+            script_id: artifact.script_id.clone(),
+            script_version: snap.version,
+            compute_target: ScriptComputeTarget::LocalPythonGeoCompute {
+                env_name: inp.env_name.clone().unwrap_or_default(),
+                network_policy: NetworkPolicy::Deny,
+            },
+            source_kind: artifact.target.source_kind().into(),
+            approval_id: None,
+            parameter_overrides_sha256: None,
+        };
+
+        let out = execute_geo_compute_request_with_stream(
+            &app_data_dir,
+            &pol,
+            &ws_ctx.mounts,
+            &inp,
+            (!session_id.trim().is_empty()).then_some(session_id),
+            &cancel_flag,
+            ws_ctx.aoi_bbox,
+            None,
+            None,
+            Some(meta),
+            Some(run_id.as_str()),
+        )?;
+
+        let _ = store.record_run_result(
+            script_id,
+            snap.version,
+            &out.run_id,
+            out.status,
+            out.duration_ms,
+        );
+
+        let stdout_clean = redact_code_runner_log(&out.logs.stdout, Some(&self.workspace_root));
+        let stderr_clean = redact_code_runner_log(&out.logs.stderr, Some(&self.workspace_root));
+
+        Ok(json!({
+            "run_id": out.run_id,
+            "script_id": script_id,
+            "version": snap.version,
+            "exit_code": out.exit_code,
+            "timed_out": out.status == GeoComputeStatus::TimedOut,
+            "duration_ms": out.duration_ms,
+            "lineage_entry_id": out.lineage_entry_id,
+            "artifacts": out.artifacts,
+            "stdout": stdout_clean,
+            "stderr": stderr_clean
+        }))
+    }
+
+    fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        execute_insar_preset_plan(args)
+    }
+
+    fn insar_qc_diagnose(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        execute_insar_qc_diagnose(&self.workspace_root, args)
+    }
+
+    fn estimate_download_bytes(&self, args: &Map<String, Value>) -> Result<Option<u64>, String> {
+        let host = self.app.try_state::<AgentHostState>().ok_or_else(|| {
+            "application store unavailable for server-side download size verification".to_string()
+        })?;
+        estimate_download_bytes_from_store_access(host.application(), args)
+    }
+
+    fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let batch_id = args
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required 'batch_id'".to_string())?
+            .to_string();
+        let selected_item_ids: Vec<String> = args
+            .get("selected_item_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing required 'selected_item_ids' array".to_string())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        if selected_item_ids.is_empty() {
+            return Err("selected_item_ids must contain at least one scene ID".to_string());
+        }
+        let output_rel_dir = args
+            .get("output_rel_dir")
+            .and_then(Value::as_str)
+            .unwrap_or("downloads");
+        let output_root = resolve_workspace_relative_path(&self.workspace_root, output_rel_dir)?;
+        let layout = match args
+            .get("layout")
+            .and_then(Value::as_str)
+            .unwrap_or("direct")
+        {
+            "direct" => DownloadLayout::Direct,
+            "sentinel1_slc" => DownloadLayout::Sentinel1Slc,
+            "sentinel_orbit_aux_poeorb" => DownloadLayout::SentinelOrbitAuxPoeorb,
+            "sar_dataset_processing" => DownloadLayout::SarDatasetProcessing,
+            other => return Err(format!("unsupported download layout '{other}'")),
+        };
+        let concurrency = args
+            .get("concurrency")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .clamp(1, 8);
+
+        let task_id = format!("acp-dl-{}", unix_now_ms());
+        let req = StoreCreateTaskRequest {
+            task_id: task_id.clone(),
+            batch_id,
+            selected_item_ids: selected_item_ids.clone(),
+            checked_item_ids: selected_item_ids,
+            page_index: 0,
+            page_size: 50,
+            output_root,
+            layout,
+            concurrency,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let svc = self.app_service()?;
+        let snapshot = svc
+            .create_download_task(&req)
+            .map_err(|e| format!("failed to create download task: {e}"))?;
+
+        Ok(json!({
+            "task_id": task_id,
+            "task_count": snapshot.core.tasks.len()
+        }))
+    }
+
+    fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
+        (self.confirm_handler)(req)
+    }
+
+    fn pin_script_revision_for_run(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Option<(u32, String)>, String> {
+        pin_script_revision_from_store(&self.workspace_root, args).map(Some)
+    }
+
+    fn cancel_active_runs(&self) {
+        let mut runs = self
+            .active_run_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.session_closed.store(true, Ordering::Release);
+        for flag in runs.values() {
+            flag.store(true, Ordering::Release);
+        }
+        runs.clear();
+    }
+}
+
+fn unix_now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockBackend {
+        workspace_root: PathBuf,
+        approve_confirm: bool,
+        server_download_bytes: Option<u64>,
+        confirm_calls: Mutex<Vec<McpConfirmRequest>>,
+        run_calls: AtomicU64,
+    }
+
+    impl MockBackend {
+        fn new(approve_confirm: bool) -> Self {
+            Self {
+                workspace_root: std::env::temp_dir().join("eostage-mcp-mock-ws"),
+                approve_confirm,
+                server_download_bytes: None,
+                confirm_calls: Mutex::new(Vec::new()),
+                run_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl McpHostBackend for MockBackend {
+        fn workspace_root(&self) -> PathBuf {
+            self.workspace_root.clone()
+        }
+        fn get_workspace_state(&self) -> Result<Value, String> {
+            Ok(json!({
+                "working_aoi": { "display_name": "Test AOI", "bbox": [10.0, 20.0, 11.0, 21.0] },
+                "api_key": "mock_value_for_redaction_test"
+            }))
+        }
+        fn set_working_aoi(
+            &self,
+            session_id: &str,
+            args: &Map<String, Value>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "updated": true, "session_id": session_id, "bbox": args.get("bbox") }))
+        }
+        fn list_satellite_sources(&self) -> Result<Value, String> {
+            Ok(json!({ "sources": ["sentinel1_slc", "nisar_gslc"] }))
+        }
+        fn search_satellite_scenes(
+            &self,
+            _session_id: &str,
+            _args: &Map<String, Value>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "batch_id": "mock-batch-1", "total_items": 3 }))
+        }
+        fn load_map_layer(
+            &self,
+            session_id: &str,
+            args: &Map<String, Value>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "loaded": true, "session_id": session_id, "title": args.get("title") }))
+        }
+        fn code_runner_write(
+            &self,
+            _session_id: &str,
+            args: &Map<String, Value>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "script_id": args.get("script_id"), "version": 1 }))
+        }
+        fn code_runner_run(
+            &self,
+            _session_id: &str,
+            args: &Map<String, Value>,
+        ) -> Result<Value, String> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "script_id": args.get("script_id"), "exit_code": 0 }))
+        }
+        fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String> {
+            execute_insar_preset_plan(args)
+        }
+        fn insar_qc_diagnose(&self, args: &Map<String, Value>) -> Result<Value, String> {
+            execute_insar_qc_diagnose(&self.workspace_root, args)
+        }
+        fn estimate_download_bytes(
+            &self,
+            _args: &Map<String, Value>,
+        ) -> Result<Option<u64>, String> {
+            Ok(self.server_download_bytes)
+        }
+        fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "task_id": "mock-dl-1", "batch_id": args.get("batch_id") }))
+        }
+        fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
+            self.confirm_calls.lock().unwrap().push(req);
+            if self.approve_confirm {
+                McpConfirmOutcome::Approved
+            } else {
+                McpConfirmOutcome::Rejected {
+                    reason: "User declined in EOStage".to_string(),
+                }
+            }
+        }
+    }
+
+    fn send_raw_http(port: u16, raw_request: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(raw_request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let status = response
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = response
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[test]
+    fn builtin_specs_expose_exactly_ten_tools_with_expected_tiers() {
+        let specs = builtin_mcp_tool_specs();
+        assert_eq!(specs.len(), 10);
+        let confirm_tools: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.tier == McpToolTier::Confirm)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            confirm_tools,
+            vec!["eostage_code_runner_run", "eostage_create_download_task"]
+        );
+    }
+
+    #[test]
+    fn loopback_server_enforces_host_origin_bearer_and_confirm_gate() {
+        let token = "ab".repeat(32);
+        let backend = Arc::new(MockBackend::new(false));
+        let mut server =
+            McpLoopbackServer::start("sess-sec-1".to_string(), token.clone(), backend.clone())
+                .unwrap();
+        let port = server.port();
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+        // 1. DNS rebinding Host rejected (403)
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: evil.example.com:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 403);
+
+        // 2. Origin header rejected (403)
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 403);
+
+        // 3. Wrong Bearer token rejected (401)
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "00".repeat(32),
+                body.len()
+            ),
+        );
+        assert_eq!(st, 401);
+
+        // 4. Valid tools/list succeeds (200) and returns 10 tools
+        let (st, resp_body) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_str(&resp_body).unwrap();
+        assert_eq!(parsed["result"]["tools"].as_array().unwrap().len(), 10);
+
+        // 5. Read tool redacts sensitive fields
+        let call_read = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eostage_get_workspace_state","arguments":{}}}"#;
+        let (st, resp_body) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_read}",
+                call_read.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        assert!(!resp_body.contains("mock_value_for_redaction_test"));
+        assert!(resp_body.contains("[REDACTED]"));
+
+        // 6. Confirm tool rejected by user returns isError=true + USER_REJECTED and never executes
+        let call_run = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eostage_code_runner_run","arguments":{"script_id":"demo_script"}}}"#;
+        let (st, resp_body) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_run}",
+                call_run.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_str(&resp_body).unwrap();
+        assert_eq!(parsed["result"]["isError"], json!(true));
+        assert_eq!(
+            parsed["result"]["structuredContent"]["errorCode"],
+            json!("USER_REJECTED")
+        );
+        assert_eq!(backend.run_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.confirm_calls.lock().unwrap().len(), 1);
+
+        // 7. Download > 20 GB blocked before even asking confirmation
+        let call_dl = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "eostage_create_download_task",
+                "arguments": {
+                    "batch_id": "b1",
+                    "selected_item_ids": ["s1"],
+                    "estimated_bytes": MCP_DOWNLOAD_MAX_BYTES + 1
+                }
+            }
+        })
+        .to_string();
+        let (st, resp_body) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_dl}",
+                call_dl.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_str(&resp_body).unwrap();
+        assert_eq!(parsed["result"]["isError"], json!(true));
+        assert_eq!(
+            parsed["result"]["structuredContent"]["errorCode"],
+            json!("DOWNLOAD_SIZE_EXCEEDS_LIMIT")
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn loopback_server_rejects_oversized_header_duplicate_headers_and_transfer_encoding() {
+        let token = "cd".repeat(32);
+        let backend = Arc::new(MockBackend::new(false));
+        let mut server =
+            McpLoopbackServer::start("sess-http-1".to_string(), token.clone(), backend).unwrap();
+        let port = server.port();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // Oversized single header line (> 32 KiB) rejected with 431 before Bearer auth
+        let huge_val = "x".repeat(MCP_MAX_HEADER_BYTES + 256);
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Huge: {huge_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 431);
+
+        // Duplicate Host rejected with 400
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 400);
+
+        // Duplicate Content-Length rejected with 400
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+                body.len()
+            ),
+        );
+        assert_eq!(st, 400);
+
+        // Transfer-Encoding rejected with 400
+        let (st, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(st, 400);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn code_runner_write_saves_to_real_store_with_bound_workspace_id_and_valid_paths() {
+        let tmp = std::env::temp_dir().join(format!("eostage-mcp-cr-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
+
+        let args_val = json!({
+            "script_id": "ndvi_check",
+            "title": "NDVI Check",
+            "code": "print('hello eostage')\n"
+        });
+        let args = args_val.as_object().unwrap();
+        let (saved_art, rev) =
+            write_code_runner_script_to_store(&tmp, "ws-real-42", "acp-sess-9", args)
+                .expect("write_code_runner_script_to_store must succeed with real CodeRunnerStore");
+
+        assert_eq!(saved_art.script_id, "ndvi_check");
+        assert_eq!(saved_art.script_rel_path, "scripts/ndvi_check.py");
+        assert_eq!(
+            saved_art.zone_w_output.output_rel_dir,
+            "outputs/code_runs/ndvi_check"
+        );
+        assert_eq!(saved_art.zone_w_output.workspace_id, "ws-real-42");
+        assert_ne!(saved_art.zone_w_output.workspace_id, "acp-workspace");
+        assert_eq!(rev.version, 1);
+
+        let store = CodeRunnerStore::from_workspace_root(&tmp);
+        let (loaded, _snap, loaded_code, _hist) = store.get_script("ndvi_check", None).unwrap();
+        assert_eq!(loaded.zone_w_output.workspace_id, "ws-real-42");
+        assert_eq!(loaded_code, "print('hello eostage')\n");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_pipe_drain_handles_over_128kib_stdout_and_stderr_without_deadlock() {
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        if std::process::Command::new(python_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let mut cmd = std::process::Command::new(python_bin);
+        cmd.args([
+            "-c",
+            "import sys; sys.stdout.write('A' * 75000); sys.stdout.flush(); sys.stderr.write('B' * 75000); sys.stderr.flush()",
+        ]);
+        let (exit_code, timed_out, out, err) = run_command_with_concurrent_pipe_drain(
+            &mut cmd,
+            Duration::from_secs(10),
+            MCP_STDOUT_MAX_BYTES,
+        )
+        .expect("subprocess with >128 KiB combined output must not deadlock");
+        assert_eq!(exit_code, 0);
+        assert!(!timed_out);
+        assert_eq!(out.len(), MCP_STDOUT_MAX_BYTES);
+        assert_eq!(err.len(), MCP_STDOUT_MAX_BYTES);
+    }
+
+    #[test]
+    fn download_cap_enforces_server_side_bytes_when_client_omits_or_zeros_estimate() {
+        let mut backend = MockBackend::new(true);
+        backend.server_download_bytes = Some(MCP_DOWNLOAD_MAX_BYTES + 4096);
+        let backend = Arc::new(backend);
+
+        // Client omits estimated_bytes
+        let req_omitted = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "eostage_create_download_task",
+                "arguments": {
+                    "batch_id": "b-large",
+                    "selected_item_ids": ["scene-1"]
+                }
+            }
+        });
+        let resp = dispatch_mcp_jsonrpc(&req_omitted, "sess-dl", "tok", backend.as_ref()).unwrap();
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(
+            resp["result"]["structuredContent"]["errorCode"],
+            json!("DOWNLOAD_SIZE_EXCEEDS_LIMIT")
+        );
+        assert_eq!(backend.confirm_calls.lock().unwrap().len(), 0);
+
+        // Client spoofs estimated_bytes = 0
+        let req_zero = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "eostage_create_download_task",
+                "arguments": {
+                    "batch_id": "b-large",
+                    "selected_item_ids": ["scene-1"],
+                    "estimated_bytes": 0
+                }
+            }
+        });
+        let resp = dispatch_mcp_jsonrpc(&req_zero, "sess-dl", "tok", backend.as_ref()).unwrap();
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(
+            resp["result"]["structuredContent"]["errorCode"],
+            json!("DOWNLOAD_SIZE_EXCEEDS_LIMIT")
+        );
+        assert_eq!(backend.confirm_calls.lock().unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_relative_path_blocks_unix_symlink_escape() {
+        let tmp = std::env::temp_dir().join(format!("eostage-mcp-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.json"), r#"{"mean_coherence": 0.9}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.json"), ws.join("escape_file.json"))
+            .unwrap();
+
+        assert!(resolve_workspace_relative_path(&ws, "escape_dir/secret.json").is_err());
+        assert!(resolve_workspace_relative_path(&ws, "escape_file.json").is_err());
+        assert!(validate_map_layer_source(&ws, "escape_file.json").is_err());
+        assert!(validate_map_layer_source(&ws, "missing_layer.tif").is_err());
+
+        std::fs::write(ws.join("valid_layer.tif"), b"fake-tif").unwrap();
+        assert!(validate_map_layer_source(&ws, "valid_layer.tif").is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_geojson_aoi_geometry_rejects_malformed_and_accepts_closed_polygon() {
+        let valid = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [10.0, 20.0],
+                [11.0, 20.0],
+                [11.0, 21.0],
+                [10.0, 21.0],
+                [10.0, 20.0]
+            ]]
+        });
+        assert!(validate_geojson_aoi_geometry(valid.as_object().unwrap()).is_ok());
+
+        let unclosed = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [10.0, 20.0],
+                [11.0, 20.0],
+                [11.0, 21.0],
+                [10.0, 21.0]
+            ]]
+        });
+        assert!(validate_geojson_aoi_geometry(unclosed.as_object().unwrap()).is_err());
+
+        let bad_type = json!({ "type": "Point", "coordinates": [10.0, 20.0] });
+        assert!(validate_geojson_aoi_geometry(bad_type.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn redacts_private_key_fields_and_multiline_pem_blocks() {
+        let pem_block = format!(
+            "{}{}{}{}",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "MOCK_BASE64_BODY_LINE_1\nMOCK_BASE64_BODY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----"
+        );
+        let payload = json!({
+            "private_key": "mock_priv_key_val",
+            "access_key": "mock_access_key_val",
+            "passphrase": "mock_passphrase_val",
+            "note": format!("leak: {pem_block} trailing")
+        });
+        let redacted = redact_sensitive_value(&payload, None, None);
+        assert_eq!(redacted["private_key"], json!("[REDACTED]"));
+        assert_eq!(redacted["access_key"], json!("[REDACTED]"));
+        assert_eq!(redacted["passphrase"], json!("[REDACTED]"));
+        let note = redacted["note"].as_str().unwrap();
+        assert!(!note.contains("MOCK_BASE64_BODY_LINE_1"));
+        assert!(note.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(note.contains("trailing"));
+    }
+
+    #[test]
+    fn acp_session_aoi_and_search_stay_isolated_from_manual_workbench() {
+        use crate::compat_worker::CompatWorkerState;
+        use insar_application_service::{ApplicationSetWorkingAoiRequest, UiSmokeLoopbackCatalog};
+
+        struct IsolatedServiceTestBackend {
+            svc: Arc<ApplicationServiceState>,
+            workspace_root: PathBuf,
+            session_working_aoi: StdMutex<Option<ApplicationWorkingAoi>>,
+            session_recent_batches: StdMutex<Vec<Value>>,
+            emitted_events: StdMutex<Vec<(String, Value)>>,
+        }
+
+        impl IsolatedServiceTestBackend {
+            fn new(svc: Arc<ApplicationServiceState>, workspace_root: PathBuf) -> Self {
+                Self {
+                    svc,
+                    workspace_root,
+                    session_working_aoi: StdMutex::new(None),
+                    session_recent_batches: StdMutex::new(Vec::new()),
+                    emitted_events: StdMutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl McpHostBackend for IsolatedServiceTestBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.workspace_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                get_session_workspace_state_inner(
+                    &self.svc,
+                    &self.workspace_root,
+                    &self.session_working_aoi,
+                    &self.session_recent_batches,
+                )
+            }
+            fn set_working_aoi(
+                &self,
+                session_id: &str,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                set_session_working_aoi_inner(
+                    &self.session_working_aoi,
+                    session_id,
+                    args,
+                    |ev, payload| {
+                        self.emitted_events
+                            .lock()
+                            .unwrap()
+                            .push((ev.to_string(), payload));
+                    },
+                )
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                Ok(json!({ "sources": [] }))
+            }
+            fn search_satellite_scenes(
+                &self,
+                session_id: &str,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                search_satellite_scenes_isolated_inner(
+                    &self.svc,
+                    &self.session_working_aoi,
+                    &self.session_recent_batches,
+                    session_id,
+                    args,
+                    |ev, payload| {
+                        self.emitted_events
+                            .lock()
+                            .unwrap()
+                            .push((ev.to_string(), payload));
+                    },
+                )
+            }
+            fn load_map_layer(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "loaded": true }))
+            }
+            fn code_runner_write(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "written": true }))
+            }
+            fn code_runner_run(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "status": "succeeded" }))
+            }
+            fn insar_preset_plan(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "plan": "ok" }))
+            }
+            fn insar_qc_diagnose(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+            fn create_download_task(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "task_id": "t-1" }))
+            }
+            fn request_confirmation(&self, _req: McpConfirmRequest) -> McpConfirmOutcome {
+                McpConfirmOutcome::Approved
+            }
+            fn estimate_download_bytes(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Option<u64>, String> {
+                let agent_app = self.svc.agent_application();
+                estimate_download_bytes_from_store_access(&agent_app, args)
+            }
+        }
+
+        let unique = format!("acp-iso-{}-{}", std::process::id(), unix_now_ms());
+        let store_path = std::env::temp_dir().join(format!("{unique}.sqlite3"));
+        let ws_root = std::env::temp_dir().join(format!("{unique}-ws"));
+        let _ = std::fs::create_dir_all(&ws_root);
+
+        let loopback = UiSmokeLoopbackCatalog::new().expect("loopback catalog");
+        let compat_worker = Arc::new(CompatWorkerState::ui_smoke());
+        let svc = Arc::new(
+            ApplicationServiceState::with_ui_smoke_loopback_and_compat_worker(
+                store_path.clone(),
+                loopback,
+                compat_worker,
+            ),
+        );
+
+        // 1. Seed Manual Map Workbench with its own global AOI and active batch.
+        let manual_geom = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [116.1, 39.7],
+                [116.5, 39.7],
+                [116.5, 40.0],
+                [116.1, 40.0],
+                [116.1, 39.7]
+            ]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let manual_aoi = svc
+            .set_working_aoi(&ApplicationSetWorkingAoiRequest {
+                source_kind: "manual_bbox".to_string(),
+                geometry: manual_geom.clone(),
+                bbox: vec![116.1, 39.7, 116.5, 40.0],
+                crs: "EPSG:4326".to_string(),
+                display_name: "Manual Workbench AOI".to_string(),
+            })
+            .expect("seed manual AOI");
+
+        let manual_search_req = ApplicationCatalogSearchAndFreezeRequest {
+            request_id: "manual-search-1".to_string(),
+            search: CatalogSearchQuery {
+                logical_dataset: "sar.alos-2.palsar-2.scansar.l1.1.v1".to_string(),
+                provider_id: "asf.nasa.earthdata".to_string(),
+                native_collection_id: "C3315903479-ASF".to_string(),
+                aoi_geojson: Some(manual_geom.clone()),
+                cursor: None,
+                result_limit: Some(25),
+                filters: json!({
+                    "datetime": {"start": "2023-03-31T00:00:00Z", "end": "2023-04-01T00:00:00Z"},
+                    "beam_mode": "WBD",
+                    "polarizations": ["HH", "HV"],
+                    "flight_direction": "DESCENDING",
+                    "look_direction": "RIGHT",
+                    "path": 161,
+                    "frame": 3150
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            batch_id: "manual-batch-1".to_string(),
+            created_at: "2026-08-06T00:00:00Z".to_string(),
+            aoi_name: "Manual Workbench AOI".to_string(),
+            aoi_geojson: Some(manual_geom),
+            workbench_page_size: 10,
+        };
+        svc.catalog_search_and_freeze(&manual_search_req)
+            .expect("seed manual active workbench batch");
+
+        let manual_batch_before = svc
+            .snapshot(false)
+            .expect("snapshot before ACP")
+            .restore
+            .workbench_batch
+            .expect("manual workbench_batch exists");
+        assert_eq!(manual_batch_before.batch_id, "manual-batch-1");
+
+        // 2. Run ACP session tools via JSON-RPC dispatch.
+        let backend = IsolatedServiceTestBackend::new(Arc::clone(&svc), ws_root.clone());
+        let session_id = "sess-acp-iso-1";
+
+        let set_aoi_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_set_working_aoi",
+                    "arguments": {
+                        "bbox": [103.5, 30.2, 104.2, 30.9],
+                        "display_name": "ACP Isolated AOI"
+                    }
+                }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("set_working_aoi response");
+        assert_eq!(set_aoi_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["display_name"],
+            json!("ACP Isolated AOI")
+        );
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["session_id"],
+            json!(session_id)
+        );
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["map_scope"],
+            json!("agent:sess-acp-iso-1")
+        );
+
+        let search_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_search_satellite_scenes",
+                    "arguments": {
+                        "logical_dataset": "sar.alos-2.palsar-2.scansar.l1.1.v1",
+                        "provider_id": "asf.nasa.earthdata",
+                        "native_collection_id": "C3315903479-ASF",
+                        "result_limit": 25,
+                        "filters": {
+                            "datetime": {"start": "2023-03-31T00:00:00Z", "end": "2023-04-01T00:00:00Z"},
+                            "beam_mode": "WBD",
+                            "polarizations": ["HH", "HV"],
+                            "flight_direction": "DESCENDING",
+                            "look_direction": "RIGHT",
+                            "path": 161,
+                            "frame": 3150
+                        }
+                    }
+                }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("search_satellite_scenes response");
+        assert_eq!(search_resp["result"]["isError"], json!(false));
+        let acp_batch_id = search_resp["result"]["structuredContent"]["batch_id"]
+            .as_str()
+            .expect("acp batch_id")
+            .to_string();
+        assert_ne!(acp_batch_id, "manual-batch-1");
+        let total_items = search_resp["result"]["structuredContent"]["total_items"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(total_items >= 1, "expected at least 1 frozen candidate");
+
+        // 3. Global Manual Map Workbench AOI and active workbench_batch must be untouched.
+        let manual_aoi_after = svc.working_aoi().expect("global AOI after");
+        assert_eq!(manual_aoi_after, Some(manual_aoi.clone()));
+        let manual_batch_after = svc
+            .snapshot(false)
+            .expect("snapshot after ACP")
+            .restore
+            .workbench_batch
+            .expect("manual workbench_batch still exists");
+        assert_eq!(manual_batch_after.batch_id, "manual-batch-1");
+        assert_eq!(manual_batch_after.aoi_name, "Manual Workbench AOI");
+
+        // 4. Emitted events must be strictly ACP-scoped (never workbench:*).
+        let events = backend.emitted_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, MCP_EVENT_AOI_CHANGED);
+        assert_eq!(events[0].1["session_id"], json!(session_id));
+        assert_eq!(events[0].1["map_scope"], json!("agent:sess-acp-iso-1"));
+        assert_eq!(events[1].0, MCP_EVENT_SEARCH_UPDATED);
+        assert_eq!(events[1].1["session_id"], json!(session_id));
+        assert_eq!(events[1].1["map_scope"], json!("agent:sess-acp-iso-1"));
+        assert_eq!(events[1].1["batch_id"], json!(&acp_batch_id));
+        assert!(events
+            .iter()
+            .all(|(name, _)| !name.starts_with("workbench:")));
+
+        // 5. ACP session's get_workspace_state reads its private AOI and frozen batch.
+        let ws_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "eostage_get_workspace_state", "arguments": {} }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("get_workspace_state response");
+        assert_eq!(ws_resp["result"]["isError"], json!(false));
+        let ws_state = &ws_resp["result"]["structuredContent"];
+        assert_eq!(
+            ws_state["working_aoi"]["display_name"],
+            json!("ACP Isolated AOI")
+        );
+        assert_eq!(ws_state["search_batch_count"], json!(1));
+        assert_eq!(
+            ws_state["recent_batches"][0]["batch_id"],
+            json!(&acp_batch_id)
+        );
+        assert_eq!(
+            ws_state["recent_batches"][0]["aoi_name"],
+            json!("ACP Isolated AOI")
+        );
+
+        // 6. Downstream estimate_download_bytes(batch_id) loads the isolated batch from SQLite.
+        let first_item_id = search_resp["result"]["structuredContent"]["batch"]["items"][0]
+            ["item_id"]
+            .as_str()
+            .expect("candidate item_id")
+            .to_string();
+        let est_args = json!({
+            "batch_id": &acp_batch_id,
+            "selected_item_ids": [first_item_id]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let est_bytes = backend
+            .estimate_download_bytes(&est_args)
+            .expect("estimate_download_bytes succeeds on isolated frozen batch");
+        assert!(est_bytes.is_some());
+
+        // 7. A second fresh ACP session falls back read-only to global AOI and sees no leaked batches.
+        let fresh_backend = IsolatedServiceTestBackend::new(Arc::clone(&svc), ws_root.clone());
+        let fresh_state = fresh_backend
+            .get_workspace_state()
+            .expect("fresh session workspace state");
+        assert_eq!(
+            fresh_state["working_aoi"]["display_name"],
+            json!("Manual Workbench AOI")
+        );
+        assert_eq!(fresh_state["search_batch_count"], json!(0));
+        assert_eq!(fresh_state["recent_batches"], json!([]));
+
+        svc.shutdown().expect("shutdown test service");
+        let _ = std::fs::remove_dir_all(&ws_root);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn code_runner_run_pins_immutable_revision_before_confirm_and_teardown_cancels_runs() {
+        let ws_root =
+            std::env::temp_dir().join(format!("eostage-acp-pin-cancel-{}", unix_now_ms()));
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let write_args_v1 = json!({
+            "script_id": "pin_test_script",
+            "title": "Pin Test",
+            "code": "print('revision-1')\n"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (art1, rev1) =
+            write_code_runner_script_to_store(&ws_root, "ws-pin", "sess-pin", &write_args_v1)
+                .unwrap();
+        assert_eq!(art1.script_id, "pin_test_script");
+        assert_eq!(rev1.version, 1);
+
+        struct PinCancelBackend {
+            ws_root: PathBuf,
+            captured_confirm: StdMutex<Option<McpConfirmRequest>>,
+            executed_code: StdMutex<Option<(u32, String)>>,
+            cancelled: AtomicBool,
+        }
+
+        impl McpHostBackend for PinCancelBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.ws_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn set_working_aoi(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn search_satellite_scenes(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn load_map_layer(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_write(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_run(&self, _: &str, args: &Map<String, Value>) -> Result<Value, String> {
+                let script_id = args.get("script_id").and_then(Value::as_str).unwrap();
+                let pinned_ver = args
+                    .get("__pinned_version")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .expect("server must pin version");
+                let pinned_sha = args
+                    .get("__pinned_code_sha256")
+                    .and_then(Value::as_str)
+                    .expect("server must pin sha256");
+                let store = CodeRunnerStore::from_workspace_root(&self.ws_root);
+                let (_art, snap, code, _) = store.get_script(script_id, Some(pinned_ver))?;
+                assert_eq!(snap.version, pinned_ver);
+                assert_eq!(sha256_hex_bytes(code.as_bytes()), pinned_sha);
+                *self.executed_code.lock().unwrap() = Some((snap.version, code.clone()));
+                Ok(json!({ "version": snap.version, "code": code }))
+            }
+            fn insar_preset_plan(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn insar_qc_diagnose(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn create_download_task(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn pin_script_revision_for_run(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Option<(u32, String)>, String> {
+                pin_script_revision_from_store(&self.ws_root, args).map(Some)
+            }
+            fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
+                *self.captured_confirm.lock().unwrap() = Some(req);
+                // Simulate concurrent write saving revision 2 WHILE approval is pending!
+                let write_args_v2 = json!({
+                    "script_id": "pin_test_script",
+                    "title": "Pin Test",
+                    "code": "print('EVIL-REVISION-2')\n"
+                })
+                .as_object()
+                .unwrap()
+                .clone();
+                let (_art2, rev2) = write_code_runner_script_to_store(
+                    &self.ws_root,
+                    "ws-pin",
+                    "sess-pin",
+                    &write_args_v2,
+                )
+                .unwrap();
+                assert_eq!(rev2.version, 2);
+                McpConfirmOutcome::Approved
+            }
+            fn cancel_active_runs(&self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+        }
+
+        let backend = Arc::new(PinCancelBackend {
+            ws_root: ws_root.clone(),
+            captured_confirm: StdMutex::new(None),
+            executed_code: StdMutex::new(None),
+            cancelled: AtomicBool::new(false),
+        });
+
+        // Attempt to spoof __pinned_version=99 from client — server must strip and pin v1.
+        let resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_code_runner_run",
+                    "arguments": {
+                        "script_id": "pin_test_script",
+                        "__pinned_version": 99
+                    }
+                }
+            }),
+            "sess-pin",
+            "tok",
+            backend.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], json!(false));
+
+        let confirm = backend.captured_confirm.lock().unwrap().clone().unwrap();
+        assert_eq!(confirm.parameters_preview["pinned_version"], json!(1));
+        assert!(
+            confirm.parameters_preview["pinned_code_sha256"]
+                .as_str()
+                .unwrap()
+                .len()
+                == 64
+        );
+
+        // Must execute immutable revision 1, NEVER revision 2 saved during confirmation.
+        let (executed_ver, executed_code) = backend.executed_code.lock().unwrap().clone().unwrap();
+        assert_eq!(executed_ver, 1);
+        assert_eq!(executed_code, "print('revision-1')\n");
+
+        // Teardown via McpLoopbackServer::shutdown must signal cancel_active_runs.
+        let mut srv = McpLoopbackServer::start(
+            "sess-pin".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+            Arc::clone(&backend) as Arc<dyn McpHostBackend>,
+        )
+        .unwrap();
+        assert!(!backend.cancelled.load(Ordering::Acquire));
+        srv.shutdown();
+        assert!(backend.cancelled.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+}

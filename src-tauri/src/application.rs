@@ -5153,6 +5153,21 @@ impl ApplicationServiceState {
             })
     }
 
+    /// Execute a catalog search and persist its frozen batch in SQLite without
+    /// activating the global Manual Map Workbench slot or mutating `source_views`.
+    pub fn catalog_search_and_freeze_isolated(
+        &self,
+        request: &ApplicationCatalogSearchAndFreezeRequest,
+    ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.service
+            .catalog_search_and_freeze_with_progress_and_options(
+                request,
+                false,
+                /* activate_workbench = */ false,
+                |_| {},
+            )
+    }
+
     pub fn catalog_intent_search_and_freeze(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,

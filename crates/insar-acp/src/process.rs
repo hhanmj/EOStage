@@ -102,16 +102,52 @@ impl Drop for WindowsJobGuard {
     }
 }
 
+#[cfg(windows)]
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AcpKillHandle {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    #[cfg(windows)]
+    win_job: Option<Arc<WindowsJobGuard>>,
+}
+
+impl AcpKillHandle {
+    /// Synchronously terminates the child process tree (Unix process group or
+    /// Windows Job Object). Safe to invoke from synchronous shutdown hooks
+    /// without acquiring any async lock.
+    pub fn kill_process_tree_sync(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            safe_killpg(pgid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.win_job.as_ref() {
+            job.terminate();
+        }
+    }
+}
+
 pub struct AcpChildGuard {
     child: Child,
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(windows)]
-    win_job: Option<WindowsJobGuard>,
+    win_job: Option<Arc<WindowsJobGuard>>,
     reaped: bool,
 }
 
 impl AcpChildGuard {
+    pub fn kill_handle(&self) -> AcpKillHandle {
+        AcpKillHandle {
+            #[cfg(unix)]
+            pgid: self.pgid,
+            #[cfg(windows)]
+            win_job: self.win_job.clone(),
+        }
+    }
+
     pub fn take_stdio(&mut self) -> AcpResult<(ChildStdin, ChildStdout, ChildStderr)> {
         let e = |s: &str| AcpError::ProcessTree(format!("child {s} unavailable"));
         Ok((
@@ -119,6 +155,25 @@ impl AcpChildGuard {
             self.child.stdout.take().ok_or_else(|| e("stdout"))?,
             self.child.stderr.take().ok_or_else(|| e("stderr"))?,
         ))
+    }
+
+    /// Synchronously force-kills the child process tree and attempts a
+    /// non-blocking reap.
+    pub fn terminate_immediately(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            safe_killpg(pgid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.win_job.as_ref() {
+            job.terminate();
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+        self.reaped = true;
     }
 
     pub async fn terminate_gracefully(&mut self) {
@@ -165,20 +220,7 @@ impl AcpChildGuard {
 
 impl Drop for AcpChildGuard {
     fn drop(&mut self) {
-        if self.reaped {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            safe_killpg(pgid, libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        if let Some(job) = self.win_job.as_ref() {
-            job.terminate();
-        }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-        self.reaped = true;
+        self.terminate_immediately();
     }
 }
 
@@ -215,7 +257,7 @@ pub fn spawn_acp_process(spec: &AcpProcessSpec) -> AcpResult<AcpChildGuard> {
         .filter(|&p| p > 1 && p != unsafe { libc::getpgrp() });
     #[cfg(windows)]
     let win_job = match WindowsJobGuard::assign(&child) {
-        Ok(job) => Some(job),
+        Ok(job) => Some(Arc::new(job)),
         Err(err) => {
             let _ = child.start_kill();
             let _ = child.try_wait();

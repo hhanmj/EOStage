@@ -7,10 +7,11 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -149,7 +150,14 @@ pub enum CliCommand {
     McpStdio {
         workspace_root: Option<PathBuf>,
     },
+    McpBridge {
+        port: u16,
+        token_env: String,
+    },
 }
+
+/// Default environment variable name carrying the per-session MCP bridge bearer token.
+pub const DEFAULT_MCP_BRIDGE_TOKEN_ENV: &str = "EOSTAGE_MCP_TOKEN";
 
 /// Returns concise CLI usage text.
 pub fn cli_usage() -> &'static str {
@@ -165,6 +173,7 @@ Commands:\n\
   checkpoint rewind --workspace <dir> --to <checkpoint-id> [--session <id>] [--mode <conversation_and_files|conversation_only|files_only|fork_branch>] [--branch <name>] [--new-branch <name>] [--no-materialize] [--json]\n\
   serve-stdio [--auth-token-env <VAR>] [--workspace-root <dir>] [--targets <file>]\n\
   mcp-stdio [--workspace-root <dir>]\n\
+  mcp-bridge --port <1..65535> [--token-env <VAR>]\n\
 \n\
 Options:\n\
   -h, --help      Show this help message\n\
@@ -226,6 +235,7 @@ where
         "checkpoint" => parse_checkpoint_args(&items[1..]),
         "serve-stdio" => parse_serve_stdio_args(&items[1..]),
         "mcp-stdio" => parse_mcp_stdio_args(&items[1..]),
+        "mcp-bridge" => parse_mcp_bridge_args(&items[1..]),
         other => Err(CliParseError::new(format!(
             "unknown subcommand '{other}'; run 'eostage-cli --help' for usage"
         ))),
@@ -615,6 +625,52 @@ fn parse_mcp_stdio_args(args: &[String]) -> Result<CliCommand, CliParseError> {
         i += 1;
     }
     Ok(CliCommand::McpStdio { workspace_root })
+}
+
+fn parse_mcp_bridge_args(args: &[String]) -> Result<CliCommand, CliParseError> {
+    let mut port: Option<u16> = None;
+    let mut token_env = DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--token" || arg.starts_with("--token=") {
+            return Err(CliParseError::new(
+                "passing bearer token via --token CLI argument is forbidden; set EOSTAGE_MCP_TOKEN environment variable instead",
+            ));
+        }
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--port" => {
+                let raw = take_flag_value(args, &mut i, "--port")?;
+                let parsed = raw.parse::<u16>().map_err(|_| {
+                    CliParseError::new(format!("invalid --port value '{raw}' (expected 1..=65535)"))
+                })?;
+                if parsed == 0 {
+                    return Err(CliParseError::new(
+                        "invalid --port value '0' (expected 1..=65535)",
+                    ));
+                }
+                port = Some(parsed);
+            }
+            "--token-env" => {
+                let raw = take_flag_value(args, &mut i, "--token-env")?;
+                if raw.trim().is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(CliParseError::new("invalid --token-env variable name"));
+                }
+                token_env = raw;
+            }
+            other => {
+                return Err(CliParseError::new(format!(
+                    "unexpected argument '{other}' for 'mcp-bridge'"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let port = port
+        .ok_or_else(|| CliParseError::new("missing required --port <1..65535> for 'mcp-bridge'"))?;
+    Ok(CliCommand::McpBridge { port, token_env })
 }
 
 // ---------------------------------------------------------------------------
@@ -3098,7 +3154,454 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 }
             }
         }
+        CliCommand::McpBridge { port, token_env } => {
+            let token = match env::var(&token_env) {
+                Ok(v) if !v.trim().is_empty() => v,
+                _ => {
+                    let _ = writeln!(
+                        stderr,
+                        "error: bearer token environment variable '{token_env}' is missing or empty"
+                    );
+                    return EXIT_RUNTIME_ERROR;
+                }
+            };
+            match run_mcp_bridge_loop_with_token(stdin, stdout, stderr, port, &token) {
+                Ok(()) => EXIT_OK,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    EXIT_RUNTIME_ERROR
+                }
+            }
+        }
     }
+}
+
+const MCP_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+// Server permits up to 300s for user confirmation + 300s for script execution;
+// leave 60s headroom for process/setup overhead so valid tool calls never time out early.
+const MCP_BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(660);
+const MCP_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_BRIDGE_MAX_HEADER_BYTES: usize = 32 * 1024;
+
+/// Stateless stdio NDJSON <-> loopback HTTP/1.1 MCP JSON-RPC 2.0 proxy.
+///
+/// Never logs or echoes `bearer_token` in stdout or stderr.
+pub fn run_mcp_bridge_loop_with_token<R: BufRead, W: Write, E: Write>(
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut E,
+    port: u16,
+    bearer_token: &str,
+) -> Result<(), String> {
+    if port == 0 {
+        return Err("mcp-bridge port must be in 1..=65535".to_string());
+    }
+    if bearer_token.trim().is_empty() || bearer_token.chars().any(|c| c.is_control()) {
+        return Err("mcp-bridge bearer token is empty or contains control characters".to_string());
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut line_buf = Vec::new();
+
+    loop {
+        line_buf.clear();
+        let bytes_read =
+            read_bounded_mcp_bridge_line(stdin, &mut line_buf, MAX_JSON_RPC_MESSAGE_BYTES)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if line_buf.len() > MAX_JSON_RPC_MESSAGE_BYTES {
+            let err_resp = json!({
+                "jsonrpc": JSON_RPC_VERSION,
+                "id": Value::Null,
+                "error": {
+                    "code": JSON_RPC_INVALID_REQUEST,
+                    "message": format!("JSON-RPC message exceeds {} byte limit", MAX_JSON_RPC_MESSAGE_BYTES),
+                }
+            });
+            writeln!(stdout, "{err_resp}").map_err(|e| format!("failed to write stdout: {e}"))?;
+            stdout
+                .flush()
+                .map_err(|e| format!("failed to flush stdout: {e}"))?;
+            continue;
+        }
+        let line = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                let err_resp = json!({
+                    "jsonrpc": JSON_RPC_VERSION,
+                    "id": Value::Null,
+                    "error": {
+                        "code": JSON_RPC_PARSE_ERROR,
+                        "message": "input line is not valid UTF-8",
+                    }
+                });
+                writeln!(stdout, "{err_resp}")
+                    .map_err(|e| format!("failed to write stdout: {e}"))?;
+                stdout
+                    .flush()
+                    .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                continue;
+            }
+        };
+        if line.is_empty() {
+            continue;
+        }
+
+        let parsed: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                let err_resp = json!({
+                    "jsonrpc": JSON_RPC_VERSION,
+                    "id": Value::Null,
+                    "error": {
+                        "code": JSON_RPC_PARSE_ERROR,
+                        "message": "malformed JSON-RPC payload",
+                    }
+                });
+                writeln!(stdout, "{err_resp}")
+                    .map_err(|e| format!("failed to write stdout: {e}"))?;
+                stdout
+                    .flush()
+                    .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                continue;
+            }
+        };
+        let req_id = parsed.get("id").cloned();
+
+        match post_mcp_http_loopback(addr, port, bearer_token, line.as_bytes()) {
+            Ok((status, body)) => {
+                let trimmed = body.trim();
+                // JSON-RPC 2.0 §4.1: Notifications (messages without an `id`)
+                // MUST NOT receive any response frame on stdout, even if
+                // upstream returned an HTTP 401/4xx JSON error body.
+                let Some(id) = req_id else {
+                    if status >= 400 {
+                        let _ = writeln!(
+                            stderr,
+                            "mcp-bridge: upstream returned HTTP {status} for notification"
+                        );
+                    }
+                    continue;
+                };
+                if status == 202 || status == 204 || trimmed.is_empty() {
+                    continue;
+                }
+                if status == 200 {
+                    // Compact to single-line NDJSON for strict stdio MCP framing.
+                    let out_line = match serde_json::from_str::<Value>(trimmed) {
+                        Ok(val) => {
+                            serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string())
+                        }
+                        Err(_) => trimmed.replace(['\r', '\n'], " "),
+                    };
+                    writeln!(stdout, "{out_line}")
+                        .map_err(|e| format!("failed to write stdout: {e}"))?;
+                    stdout
+                        .flush()
+                        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                } else if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("jsonrpc").is_some() {
+                        // Preserve the incoming request `id` when upstream
+                        // HTTP 401/4xx JSON-RPC errors omit or null `id` so
+                        // strict stdio clients never hang awaiting correlation.
+                        if let Some(obj) = val.as_object_mut() {
+                            if obj.get("id").is_none_or(Value::is_null) {
+                                obj.insert("id".to_string(), id);
+                            }
+                        }
+                        let out_line =
+                            serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string());
+                        writeln!(stdout, "{out_line}")
+                            .map_err(|e| format!("failed to write stdout: {e}"))?;
+                        stdout
+                            .flush()
+                            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                    } else {
+                        let code = if status == 401 || status == 403 {
+                            CONTROL_PLANE_UNAUTHORIZED
+                        } else {
+                            JSON_RPC_INTERNAL_ERROR
+                        };
+                        let err_resp = json!({
+                            "jsonrpc": JSON_RPC_VERSION,
+                            "id": id,
+                            "error": {
+                                "code": code,
+                                "message": format!("EOStage MCP bridge HTTP error {status}"),
+                            }
+                        });
+                        writeln!(stdout, "{err_resp}")
+                            .map_err(|e| format!("failed to write stdout: {e}"))?;
+                        stdout
+                            .flush()
+                            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                    }
+                } else {
+                    let code = if status == 401 || status == 403 {
+                        CONTROL_PLANE_UNAUTHORIZED
+                    } else {
+                        JSON_RPC_INTERNAL_ERROR
+                    };
+                    let err_resp = json!({
+                        "jsonrpc": JSON_RPC_VERSION,
+                        "id": id,
+                        "error": {
+                            "code": code,
+                            "message": format!("EOStage MCP bridge HTTP error {status}"),
+                        }
+                    });
+                    writeln!(stdout, "{err_resp}")
+                        .map_err(|e| format!("failed to write stdout: {e}"))?;
+                    stdout
+                        .flush()
+                        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "mcp-bridge: {err}");
+                if let Some(id) = req_id {
+                    let err_resp = json!({
+                        "jsonrpc": JSON_RPC_VERSION,
+                        "id": id,
+                        "error": {
+                            "code": JSON_RPC_INTERNAL_ERROR,
+                            "message": err,
+                        }
+                    });
+                    writeln!(stdout, "{err_resp}")
+                        .map_err(|e| format!("failed to write stdout: {e}"))?;
+                    stdout
+                        .flush()
+                        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_mcp_bridge_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let slice = &buf[..=pos];
+            total += slice.len();
+            if out.len() <= max_bytes {
+                let take = (max_bytes + 1).saturating_sub(out.len()).min(slice.len());
+                out.extend_from_slice(&slice[..take]);
+            }
+            let consumed = slice.len();
+            reader.consume(consumed);
+            return Ok(total);
+        } else {
+            let len = buf.len();
+            total += len;
+            if out.len() <= max_bytes {
+                let take = (max_bytes + 1).saturating_sub(out.len()).min(len);
+                out.extend_from_slice(&buf[..take]);
+            }
+            reader.consume(len);
+        }
+    }
+}
+
+/// Reads a single LF-terminated HTTP header/status/chunk line while strictly
+/// bounding memory and bytes consumed to `max_bytes` BEFORE returning.
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    limit_err: &str,
+) -> Result<Option<(String, usize)>, String> {
+    let mut raw = Vec::new();
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("failed to read HTTP stream: {e}"))?;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            let n = raw.len();
+            let s = String::from_utf8(raw)
+                .map_err(|_| "HTTP header line is not valid UTF-8".to_string())?;
+            return Ok(Some((s, n)));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(limit_err.to_string());
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            let n = raw.len();
+            let s = String::from_utf8(raw)
+                .map_err(|_| "HTTP header line is not valid UTF-8".to_string())?;
+            return Ok(Some((s, n)));
+        }
+        let len = buf.len();
+        if raw.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Err(limit_err.to_string());
+        }
+        raw.extend_from_slice(buf);
+        reader.consume(len);
+    }
+}
+
+fn post_mcp_http_loopback(
+    addr: SocketAddr,
+    port: u16,
+    bearer_token: &str,
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, MCP_BRIDGE_CONNECT_TIMEOUT)
+        .map_err(|e| format!("failed to connect to EOStage MCP server on 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(MCP_BRIDGE_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(MCP_BRIDGE_WRITE_TIMEOUT));
+
+    let header = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json\r\n\
+         Authorization: Bearer {bearer_token}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed to send HTTP request to EOStage MCP server: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let Some((status_line, n)) = read_bounded_http_line(
+        &mut reader,
+        MCP_BRIDGE_MAX_HEADER_BYTES,
+        "HTTP response status line exceeded safety limit",
+    )?
+    else {
+        return Err("EOStage MCP server closed connection before responding".to_string());
+    };
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status line from EOStage MCP server".to_string())?;
+
+    let mut header_bytes = n;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+    let mut is_chunked = false;
+    loop {
+        let remaining = MCP_BRIDGE_MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err("HTTP response headers exceeded safety limit".to_string());
+        }
+        let Some((line, read)) = read_bounded_http_line(
+            &mut reader,
+            remaining,
+            "HTTP response headers exceeded safety limit",
+        )?
+        else {
+            break;
+        };
+        header_bytes += read;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let name_lower = name.trim().to_ascii_lowercase();
+            let val_trimmed = val.trim();
+            if name_lower == "content-length" {
+                if content_length.is_some() {
+                    return Err("duplicate Content-Length header in HTTP response".to_string());
+                }
+                content_length =
+                    Some(val_trimmed.parse::<usize>().map_err(|_| {
+                        "invalid Content-Length header in HTTP response".to_string()
+                    })?);
+            } else if name_lower == "transfer-encoding" {
+                has_transfer_encoding = true;
+                if val_trimmed.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            }
+        }
+    }
+
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(
+            "ambiguous HTTP response with both Transfer-Encoding and Content-Length".to_string(),
+        );
+    }
+
+    let body_bytes = if is_chunked {
+        read_chunked_http_body(&mut reader, MAX_JSON_RPC_MESSAGE_BYTES)?
+    } else if let Some(len) = content_length {
+        if len > MAX_JSON_RPC_MESSAGE_BYTES {
+            return Err("HTTP response body exceeded 1 MiB limit".to_string());
+        }
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("failed to read HTTP response body: {e}"))?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .take((MAX_JSON_RPC_MESSAGE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read HTTP response body: {e}"))?;
+        if buf.len() > MAX_JSON_RPC_MESSAGE_BYTES {
+            return Err("HTTP response body exceeded 1 MiB limit".to_string());
+        }
+        buf
+    };
+
+    let body_str = String::from_utf8(body_bytes)
+        .map_err(|_| "EOStage MCP server returned non-UTF-8 body".to_string())?;
+    Ok((status_code, body_str))
+}
+
+fn read_chunked_http_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some((size_line, _)) =
+        read_bounded_http_line(reader, 1024, "HTTP chunk size line exceeded safety limit")?
+    {
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "invalid HTTP chunk size".to_string())?;
+        if chunk_size == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err("chunked HTTP response exceeded 1 MiB limit".to_string());
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|e| format!("failed to read HTTP chunk body: {e}"))?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
 }
 
 fn execute_checkpoint_cli<W: Write, E: Write>(
@@ -3503,5 +4006,272 @@ mod tests {
             unknown.error.as_ref().unwrap().code,
             JSON_RPC_INVALID_PARAMS
         );
+    }
+
+    #[test]
+    fn parse_mcp_bridge_args_enforces_port_and_rejects_cli_token() {
+        assert_eq!(
+            parse_cli_args(["mcp-bridge", "--port", "41234"]).unwrap(),
+            CliCommand::McpBridge {
+                port: 41234,
+                token_env: DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args([
+                "mcp-bridge",
+                "--port",
+                "41234",
+                "--token-env",
+                "CUSTOM_MCP_TOKEN",
+            ])
+            .unwrap(),
+            CliCommand::McpBridge {
+                port: 41234,
+                token_env: "CUSTOM_MCP_TOKEN".to_string(),
+            }
+        );
+
+        let token_err =
+            parse_cli_args(["mcp-bridge", "--port", "41234", "--token", "secret"]).unwrap_err();
+        assert!(token_err.to_string().contains("forbidden"));
+
+        let token_eq_err =
+            parse_cli_args(["mcp-bridge", "--port", "41234", "--token=secret"]).unwrap_err();
+        assert!(token_eq_err.to_string().contains("forbidden"));
+
+        assert!(parse_cli_args(["mcp-bridge", "--port", "0"]).is_err());
+        assert!(parse_cli_args(["mcp-bridge"]).is_err());
+    }
+
+    #[test]
+    fn mcp_bridge_loop_forwards_ndjson_with_bearer_and_never_leaks_token() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected_auth = format!("authorization: bearer {secret_token}");
+        let expected_host = format!("host: 127.0.0.1:{port}");
+
+        let server = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                assert!(req_line.starts_with("POST /mcp HTTP/1.1"));
+
+                let mut seen_host = false;
+                let mut seen_auth = false;
+                let mut seen_ct = false;
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower == expected_host {
+                        seen_host = true;
+                    }
+                    if lower == expected_auth {
+                        seen_auth = true;
+                    }
+                    if lower == "content-type: application/json" {
+                        seen_ct = true;
+                    }
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap();
+                    }
+                }
+                assert!(seen_host, "missing exact loopback Host header");
+                assert!(seen_auth, "missing Authorization Bearer header");
+                assert!(seen_ct, "missing Content-Type header");
+
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+
+                match idx {
+                    0 => {
+                        let resp_body = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_json["id"],
+                            "result": { "protocolVersion": "2025-03-26" }
+                        }))
+                        .unwrap();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(http.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        // Notification -> 202 Accepted with empty body
+                        let http = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(http.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        // Simulate 401 Unauthorized without JSON body
+                        let http = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized";
+                        stream.write_all(http.as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        );
+        let mut stdin = Cursor::new(input.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        run_mcp_bridge_loop_with_token(&mut stdin, &mut stdout, &mut stderr, port, secret_token)
+            .unwrap();
+        server.join().unwrap();
+
+        let out_str = String::from_utf8(stdout).unwrap();
+        let err_str = String::from_utf8(stderr).unwrap();
+        assert!(!out_str.contains(secret_token));
+        assert!(!err_str.contains(secret_token));
+
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2, "notification should emit no stdout line");
+
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r1["id"], json!(1));
+        assert_eq!(r1["result"]["protocolVersion"], json!("2025-03-26"));
+
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r2["id"], json!(2));
+        assert_eq!(r2["error"]["code"], json!(CONTROL_PLANE_UNAUTHORIZED));
+    }
+
+    #[test]
+    fn mcp_bridge_preserves_request_id_on_401_json_and_silences_notifications() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock_token = "test_".to_string() + &"ab".repeat(24);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = trimmed.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_len = rest.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+
+                // Return HTTP 401 with JSON-RPC error carrying `"id": null` (exact
+                // shape emitted by `acp_mcp_bridge.rs` on bearer rejection).
+                let resp_body = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32001, "message": "unauthorized" }
+                }))
+                .unwrap();
+                let http = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http.as_bytes()).unwrap();
+            }
+        });
+
+        // Request #1 has `id: 42`; message #2 is a JSON-RPC Notification (no `id`).
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        );
+        let mut stdin = Cursor::new(input.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        run_mcp_bridge_loop_with_token(&mut stdin, &mut stdout, &mut stderr, port, &mock_token)
+            .unwrap();
+        server.join().unwrap();
+
+        let out_str = String::from_utf8(stdout).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "notification must emit zero stdout lines even on 401 JSON-RPC error"
+        );
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(
+            r1["id"],
+            json!(42),
+            "401 JSON-RPC error with id:null must be rewritten to incoming request id"
+        );
+        assert_eq!(r1["error"]["code"], json!(-32001));
+    }
+
+    #[test]
+    fn mcp_bridge_rejects_oversized_http_response_headers() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock_token = "test_".to_string() + &"cd".repeat(24);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let huge_header = format!(
+                "HTTP/1.1 200 OK\r\nX-Huge: {}\r\n\r\n",
+                "A".repeat(MCP_BRIDGE_MAX_HEADER_BYTES + 1024)
+            );
+            let _ = stream.write_all(huge_header.as_bytes());
+        });
+
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n";
+        let mut stdin = Cursor::new(input.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        run_mcp_bridge_loop_with_token(&mut stdin, &mut stdout, &mut stderr, port, &mock_token)
+            .unwrap();
+        server.join().unwrap();
+
+        let out_str = String::from_utf8(stdout).unwrap();
+        let resp: Value = serde_json::from_str(out_str.trim()).unwrap();
+        assert_eq!(resp["id"], json!(9));
+        assert_eq!(resp["error"]["code"], json!(JSON_RPC_INTERNAL_ERROR));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("safety limit"));
     }
 }
