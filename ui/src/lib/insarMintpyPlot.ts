@@ -4,6 +4,13 @@
  * Keeps literal hex palette tokens out of TSX components (`w545SettingsTokens` clean).
  */
 
+import {
+  CRAMERI_CANONICAL_BASES,
+  CRAMERI_LEGACY_ALIASES,
+  getCrameriLegendGradient,
+  type CrameriBaseName,
+} from "./crameriColormaps.ts";
+
 export const MINTPY_PLOT_COLORS = {
   grid: "#e2e8f0",
   axis: "#64748b",
@@ -28,40 +35,57 @@ export const PINNED_SERIES_COLORS = [
   "#e11d48",
 ] as const;
 
-export type InsarVelocityColormap = "turbo_r" | "jet_r" | "rdbu_r";
+export type InsarVelocityColormap =
+  | CrameriBaseName
+  | `${CrameriBaseName}_r`
+  | (string & {});
+
+export const DEFAULT_VELOCITY_COLORMAP: InsarVelocityColormap = "roma";
 
 /**
- * Exact 17-stop Google `turbo_r` colormap (reversed Turbo):
- * 0% (negative = subsidence / away) = `#7a0403` (deep red),
- * 50% (zero = stable) = `#a4fc3c` (green),
- * 100% (positive = uplift / toward) = `#30123b` (deep blue).
+ * 17-stop Fabio Crameri v8.0.1 `roma` diverging colormap derived from SSOT:
+ * 0% (negative = subsidence / away) = `#7e1700` (deep red-brown),
+ * 50% (zero = stable) = `#c1eac3` (soft neutral),
+ * 100% (positive = uplift / toward) = `#033198` (deep blue).
  */
-export const TURBO_R_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #7a0403 0%, #a31201 6.25%, #c72703 12.5%, #e2430a 18.75%, #f46516 25%, #fb8c27 31.25%, #f9b538 37.5%, #ead939 43.75%, #a4fc3c 50%, #6dfe62 56.25%, #32f298 62.5%, #18d7cb 68.75%, #1eb2ec 75%, #3e86fa 81.25%, #465acd 87.5%, #3e358e 93.75%, #30123b 100%)";
+export const ROMA_LEGEND_GRADIENT = getCrameriLegendGradient("roma");
 
 /**
- * Classic matplotlib `jet_r` rainbow colormap:
- * 0% (negative = subsidence / away) = `#7f0000` (dark red),
- * 50% (zero = stable) = `#7cff7a` (green),
- * 100% (positive = uplift / toward) = `#00007f` (dark blue).
+ * 17-stop Fabio Crameri v8.0.1 `vik_r` diverging colormap derived from SSOT:
+ * 0% (negative = subsidence / away) = `#590008` (deep red),
+ * 50% (zero = stable) = `#ece6e1` (pure warm white),
+ * 100% (positive = uplift / toward) = `#001261` (deep blue).
  */
-export const JET_R_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #7f0000 0%, #df0000 12.5%, #ff6800 25%, #ffda00 37.5%, #7cff7a 50%, #00e8d4 62.5%, #007cff 75%, #0000f1 87.5%, #00007f 100%)";
+export const VIK_R_LEGEND_GRADIENT = getCrameriLegendGradient("vik_r");
 
-export const RDBU_R_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #053061 0%, #2166ac 17%, #4393c3 33%, #92c5de 42%, #f7f7f7 50%, #f4a582 58%, #d6604d 67%, #b2182b 83%, #67001f 100%)";
+export const ROMAO_LEGEND_GRADIENT = getCrameriLegendGradient("romaO");
+
+export const BATLOW_LEGEND_GRADIENT = getCrameriLegendGradient("batlow");
+
+export const OSLO_LEGEND_GRADIENT = getCrameriLegendGradient("oslo");
+
+/** Back-compat aliases locked 100% to Crameri `roma` / `vik_r` (no green-core turbo, no inverted RdBu). */
+export const TURBO_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
+export const JET_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
+export const RDBU_R_LEGEND_GRADIENT = VIK_R_LEGEND_GRADIENT;
 
 export function normalizeVelocityColormap(raw?: string | null): InsarVelocityColormap {
-  const key = (raw ?? "turbo_r").trim().toLowerCase();
-  if (key === "jet_r" || key === "rdbu_r" || key === "turbo_r") return key;
-  return "turbo_r";
+  const key = (raw ?? DEFAULT_VELOCITY_COLORMAP).trim().toLowerCase();
+  if (!key) return DEFAULT_VELOCITY_COLORMAP;
+  const alias = CRAMERI_LEGACY_ALIASES[key];
+  if (alias) return alias;
+  if (key.endsWith("_r")) {
+    const base = CRAMERI_CANONICAL_BASES[key.slice(0, -2)];
+    if (base) return `${base}_r`;
+  }
+  const direct = CRAMERI_CANONICAL_BASES[key];
+  if (direct) return direct;
+  return DEFAULT_VELOCITY_COLORMAP;
 }
 
 export function getVelocityColormapGradient(raw?: string | null): string {
   const cmap = normalizeVelocityColormap(raw);
-  if (cmap === "jet_r") return JET_R_LEGEND_GRADIENT;
-  if (cmap === "rdbu_r") return RDBU_R_LEGEND_GRADIENT;
-  return TURBO_R_LEGEND_GRADIENT;
+  return getCrameriLegendGradient(cmap);
 }
 
 export const TWILIGHT_SHIFTED_LEGEND_GRADIENT =

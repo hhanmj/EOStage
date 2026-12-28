@@ -440,6 +440,12 @@ pub struct InsarQueryResultRequest {
     pub max_velocity_std_mm_yr: Option<f64>,
     #[serde(default)]
     pub vabs_override_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub stretch_mode: Option<String>,
+    #[serde(default)]
+    pub vmin_override_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub vmax_override_mm_yr: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,7 +676,27 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn materialize_colormap_ssot(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+    let desired = insar_colormap::CRAMERI_V801_JSON.as_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(desired);
+    let hex_digest = bytes_to_hex(&hasher.finalize());
+    let short_tag = &hex_digest[..12];
+    let target = app_data_dir
+        .join(WORKER_CACHE_DIR)
+        .join(format!("crameri-v8.0.1.{short_tag}.json"));
+    let needs_write = match fs::read(&target) {
+        Ok(existing) => existing != desired,
+        Err(_) => true,
+    };
+    if needs_write {
+        write_atomic_bytes(&target, desired)?;
+    }
+    Ok(target)
+}
+
 fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+    let _ = materialize_colormap_ssot(app_data_dir)?;
     let mut hasher = Sha256::new();
     hasher.update(WORKER_PY.as_bytes());
     let hex_digest = bytes_to_hex(&hasher.finalize());
@@ -4689,6 +4715,7 @@ pub fn query_result(
         path: map_overlay_path.clone(),
         active: true,
     };
+    let colormap_ssot_path = materialize_colormap_ssot(app_data_dir)?;
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
@@ -4699,6 +4726,10 @@ pub fn query_result(
         "min_spatial_coh": req.min_spatial_coh,
         "max_velocity_std_mm_yr": req.max_velocity_std_mm_yr,
         "vabs_override_mm_yr": req.vabs_override_mm_yr,
+        "stretch_mode": req.stretch_mode,
+        "vmin_override_mm_yr": req.vmin_override_mm_yr,
+        "vmax_override_mm_yr": req.vmax_override_mm_yr,
+        "colormap_ssot_path": colormap_ssot_path.to_string_lossy().to_string(),
     });
     let (mut val, _) = run_worker_sync(
         app_data_dir,
@@ -6750,6 +6781,9 @@ except module.WorkerError as we:
                 min_spatial_coh: None,
                 max_velocity_std_mm_yr: None,
                 vabs_override_mm_yr: None,
+                stretch_mode: None,
+                vmin_override_mm_yr: None,
+                vmax_override_mm_yr: None,
             },
         )
         .expect("query_result");

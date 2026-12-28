@@ -843,6 +843,7 @@ pub fn run_multi_burst_dinsar(
             los_max_mm: prod.los_max_mm,
             los_mean_mm: prod.los_mean_mm,
             los_p98_abs_mm: prod.los_p98_abs_mm,
+            los_robust_clip_abs_mm: prod.los_robust_clip_abs_mm,
         };
         stage_ms.insert("unwrap".to_string(), t_unw.elapsed().as_millis() as u64);
         (Some(prod), Some(qc))
@@ -1019,7 +1020,7 @@ pub fn run_multi_burst_dinsar(
                 &cc_f32,
                 Some(&gcps),
             )?;
-            let clip_mm = up.los_p98_abs_mm.max(1.0);
+            let clip_mm = up.los_robust_clip_abs_mm;
             let clip_rad =
                 (clip_mm * (4.0 * std::f64::consts::PI) / (1000.0 * wavelength_m)).max(1.0);
             write_unwrapped_phase_preview_with_legend(
@@ -1510,6 +1511,7 @@ pub(crate) fn compute_subswath_geocoded(
             los_max_mm: up.los_max_mm,
             los_mean_mm: up.los_mean_mm,
             los_p98_abs_mm: up.los_p98_abs_mm,
+            los_robust_clip_abs_mm: up.los_robust_clip_abs_mm,
         };
         let valid_radar_pixels = valid_mask.iter().filter(|&&b| b).count();
         let ref_wrap = up.reference_wrapped_phase_rad;
@@ -1947,6 +1949,7 @@ pub(crate) fn compute_subswath_geocoded(
         los_max_mm: up.los_max_mm,
         los_mean_mm: up.los_mean_mm,
         los_p98_abs_mm: up.los_p98_abs_mm,
+        los_robust_clip_abs_mm: up.los_robust_clip_abs_mm,
     };
     let valid_radar_pixels = valid_mask.iter().filter(|&&b| b).count();
     let ref_wrap = up.reference_wrapped_phase_rad;

@@ -38,6 +38,7 @@ The following 12 third-party built-in skill packages retain their original `LICE
 
 ## 3. Data Sources & Visual Assets
 
+- **Fabio Crameri Scientific Colour Maps (`v8.0.1`)** (`MIT License`, Copyright (c) 2018-2023 Fabio Crameri, Zenodo DOI `https://doi.org/10.5281/zenodo.8409685`): 19 official 256-level perceptually uniform scientific colour maps (diverging, sequential, cyclic, and multi-sequential) extracted into `contracts/colormaps/crameri-v8.0.1.json` as EOStage's single source of truth across Rust, Python, QGIS `.qml`, and UI rendering. Citation: *Crameri, F., Shephard, G. E., & Heron, P. J. (2020). The misuse of colour in science communication. Nature Communications, 11, 5444. https://doi.org/10.1038/s41467-020-19160-7*; software archive: *Crameri, F. (2023). Scientific colour maps (Version 8.0.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.8409685*.
 - **geoBoundaries gbOpen** (`CC BY 4.0`, William & Mary geoLab, https://www.geoboundaries.org/): queried on demand for global administrative AOI selection outside China; a minimal GeoJSON excerpt used exclusively as a unit-test routing fixture resides in `crates/insar-provider/tests/fixtures/geoboundaries/r4-real-units.geojson` with inline CC BY 4.0 attribution.
 - **DataV & Tianditu**: queried on demand for China administrative boundaries and map tile overlays; no upstream administrative polygon datasets are redistributed in this repository.
 - **Esri Basemap & Wayback Services**: queried on demand for interactive map views and historical Wayback snapshots (`contracts/map-providers.v1.json`); full provider attributions apply:
@@ -54,11 +55,12 @@ The following 12 third-party built-in skill packages retain their original `LICE
 
 ## 4. Full Third-Party License Texts
 
-### 4.1 MIT License (GeoLibre, GeoAgent & Bundled MIT Skills)
+### 4.1 MIT License (GeoLibre, GeoAgent, Crameri Scientific Colour Maps & Bundled MIT Skills)
 
 ```text
 MIT License
 
+Copyright (c) 2018-2023 Fabio Crameri (Scientific Colour Maps v8.0.1, DOI: 10.5281/zenodo.8409685)
 Copyright (c) 2026 Qiusheng Wu (opengeos/GeoLibre)
 Copyright (c) 2026 Open Geospatial Solutions (opengeos/GeoAgent)
 Copyright (c) 2026 Muhammed Enes Duran (bundled geoscience skills)

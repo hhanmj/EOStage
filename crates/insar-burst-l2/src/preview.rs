@@ -73,9 +73,9 @@ pub fn write_wrapped_phase_preview_with_legend(
     encode_rgba_png(path, pw, total_h, &rgba)
 }
 
-/// Renders a diverging `RdBu_r` LOS displacement preview PNG (`[-clip_mm, +clip_mm]`).
-/// Sign parity with MintPy: negative (subsidence / away) = deep blue `#053061`,
-/// zero = white `#f7f6f6`, positive (uplift / toward) = deep red `#67001f`.
+/// Renders a diverging Crameri `roma` LOS displacement preview PNG (`[-clip_mm, +clip_mm]`).
+/// Sign convention (red-negative / blue-positive): negative (subsidence / away) = deep red,
+/// zero = pale neutral green-cream at LUT midpoint 0.5, positive (uplift / toward) = deep blue.
 pub fn write_los_displacement_preview_with_legend(
     path: &Path,
     width: usize,
@@ -89,10 +89,11 @@ pub fn write_los_displacement_preview_with_legend(
     let total_h = ph + legend_h;
     let mut rgba = vec![0u8; pw * total_h * 4];
     let bound = if clip_abs_mm.is_finite() && clip_abs_mm > 1e-6 {
-        clip_abs_mm as f32
+        clip_abs_mm
     } else {
-        1.0
+        2.0
     };
+    let stretch = insar_colormap::ZeroAnchoredStretch::symmetric(bound);
 
     for y in 0..ph {
         for x in 0..pw {
@@ -100,8 +101,8 @@ pub fn write_los_displacement_preview_with_legend(
             if !v.is_finite() {
                 continue;
             }
-            let t = ((v + bound) / (2.0 * bound)).clamp(0.0, 1.0);
-            let [r, g, b] = rdbu_r_rgb(t);
+            let u = stretch.normalize(f64::from(v));
+            let [r, g, b] = insar_colormap::sample_rgb("roma", u);
             let idx = (y * pw + x) * 4;
             rgba[idx] = r;
             rgba[idx + 1] = g;
@@ -118,18 +119,18 @@ pub fn write_los_displacement_preview_with_legend(
             pw,
             ph,
             LEGEND_HEIGHT,
-            rdbu_r_rgb,
+            roma_rgb,
             &left,
             "0.0",
             &right,
-            "LOS DISPLACEMENT [MM]  (BLUE = AWAY, RED = TOWARD)",
+            "LOS DISPLACEMENT [MM]  (RED = AWAY, BLUE = TOWARD)",
         );
     }
 
     encode_rgba_png(path, pw, total_h, &rgba)
 }
 
-/// Renders an unwrapped phase preview PNG (`[-clip_rad, +clip_rad]`) using `RdBu_r`.
+/// Renders an unwrapped phase preview PNG (`[-clip_rad, +clip_rad]`) using Crameri `roma`.
 pub fn write_unwrapped_phase_preview_with_legend(
     path: &Path,
     width: usize,
@@ -143,10 +144,11 @@ pub fn write_unwrapped_phase_preview_with_legend(
     let total_h = ph + legend_h;
     let mut rgba = vec![0u8; pw * total_h * 4];
     let bound = if clip_abs_rad.is_finite() && clip_abs_rad > 1e-6 {
-        clip_abs_rad as f32
+        clip_abs_rad
     } else {
-        PI
+        f64::from(PI)
     };
+    let stretch = insar_colormap::ZeroAnchoredStretch::symmetric(bound);
 
     for y in 0..ph {
         for x in 0..pw {
@@ -154,8 +156,8 @@ pub fn write_unwrapped_phase_preview_with_legend(
             if !v.is_finite() {
                 continue;
             }
-            let t = ((v + bound) / (2.0 * bound)).clamp(0.0, 1.0);
-            let [r, g, b] = rdbu_r_rgb(t);
+            let u = stretch.normalize(f64::from(v));
+            let [r, g, b] = insar_colormap::sample_rgb("roma", u);
             let idx = (y * pw + x) * 4;
             rgba[idx] = r;
             rgba[idx + 1] = g;
@@ -172,7 +174,7 @@ pub fn write_unwrapped_phase_preview_with_legend(
             pw,
             ph,
             LEGEND_HEIGHT,
-            rdbu_r_rgb,
+            roma_rgb,
             &left,
             "0.0",
             &right,
@@ -183,7 +185,7 @@ pub fn write_unwrapped_phase_preview_with_legend(
     encode_rgba_png(path, pw, total_h, &rgba)
 }
 
-/// Renders a Viridis `[0.0, 1.0]` coherence preview PNG with transparent NoData and legend.
+/// Renders a Crameri `oslo` `[0.0, 1.0]` coherence preview PNG with transparent NoData and legend.
 pub fn write_coherence_preview(
     path: &Path,
     width: usize,
@@ -193,7 +195,7 @@ pub fn write_coherence_preview(
     write_coherence_preview_with_legend(path, width, height, coherence, true)
 }
 
-/// Renders a Viridis `[0.0, 1.0]` coherence preview PNG with transparent NoData,
+/// Renders a Crameri `oslo` `[0.0, 1.0]` coherence preview PNG with transparent NoData,
 /// optionally omitting the burned-in legend bar.
 pub fn write_coherence_preview_with_legend(
     path: &Path,
@@ -213,7 +215,7 @@ pub fn write_coherence_preview_with_legend(
             if !v.is_finite() {
                 continue;
             }
-            let [r, g, b] = viridis_rgb(v.clamp(0.0, 1.0));
+            let [r, g, b] = oslo_rgb(v.clamp(0.0, 1.0));
             let idx = (y * pw + x) * 4;
             rgba[idx] = r;
             rgba[idx + 1] = g;
@@ -228,7 +230,7 @@ pub fn write_coherence_preview_with_legend(
             pw,
             ph,
             LEGEND_HEIGHT,
-            viridis_rgb,
+            oslo_rgb,
             "0.0",
             "0.5",
             "1.0",
@@ -356,98 +358,37 @@ fn downsample_scalar(
     (pw, ph, out)
 }
 
-/// Smooth periodic Twilight-shifted-inspired cyclic colormap for wrapped phase `[0, 1]`.
+/// Crameri v8.0.1 `roma` diverging colormap (red-negative / blue-positive).
+pub fn roma_rgb(t: f32) -> [u8; 3] {
+    insar_colormap::sample_rgb("roma", f64::from(t.clamp(0.0, 1.0)))
+}
+
+/// Crameri v8.0.1 `oslo` sequential colormap for coherence `[0, 1]`.
+pub fn oslo_rgb(t: f32) -> [u8; 3] {
+    insar_colormap::sample_rgb("oslo", f64::from(t.clamp(0.0, 1.0)))
+}
+
+/// Cyclic wrapped-phase colormap `[0, 1]` backed by Crameri v8.0.1 `romaO`.
 pub fn twilight_shifted_rgb(t: f32) -> [u8; 3] {
-    const STOPS: [[f32; 3]; 9] = [
-        [47.0, 20.0, 54.0],
-        [98.0, 62.0, 146.0],
-        [89.0, 134.0, 198.0],
-        [152.0, 193.0, 217.0],
-        [226.0, 217.0, 226.0],
-        [216.0, 165.0, 128.0],
-        [191.0, 92.0, 82.0],
-        [123.0, 38.0, 74.0],
-        [47.0, 20.0, 54.0],
-    ];
-    sample_stops_slice(&STOPS, t.rem_euclid(1.0))
+    insar_colormap::sample_rgb("romaO", f64::from(t.rem_euclid(1.0)))
 }
 
-/// Perceptually uniform Viridis colormap over `[0, 1]`.
+/// Sequential colormap over `[0, 1]` backed by Crameri v8.0.1 `batlow`.
 pub fn viridis_rgb(t: f32) -> [u8; 3] {
-    const STOPS: [[f32; 3]; 9] = [
-        [68.0, 1.0, 84.0],
-        [72.0, 40.0, 120.0],
-        [62.0, 74.0, 137.0],
-        [49.0, 104.0, 142.0],
-        [38.0, 130.0, 142.0],
-        [31.0, 158.0, 137.0],
-        [53.0, 183.0, 121.0],
-        [109.0, 205.0, 89.0],
-        [253.0, 231.0, 37.0],
-    ];
-    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
+    insar_colormap::sample_rgb("batlow", f64::from(t.clamp(0.0, 1.0)))
 }
 
-/// Exact 17-stop Google `turbo_r` colormap (reversed Turbo) for classic InSAR
-/// LOS velocity / displacement rendering:
-/// `0.0` (negative = subsidence / away) = deep red `#7a0403`,
-/// `0.5` (zero = stable) = green `#a4fc3c`,
-/// `1.0` (positive = uplift / toward) = deep blue `#30123b`.
+/// Diverging InSAR LOS velocity/displacement colormap backed by Crameri v8.0.1 `roma`:
+/// `0.0` (negative = subsidence / away) = deep red,
+/// `0.5` (zero = stable) = pale green-cream,
+/// `1.0` (positive = uplift / toward) = deep blue.
 pub fn turbo_r_rgb(t: f32) -> [u8; 3] {
-    const STOPS: [[f32; 3]; 17] = [
-        [122.0, 4.0, 3.0],    // #7a0403
-        [163.0, 18.0, 1.0],   // #a31201
-        [199.0, 39.0, 3.0],   // #c72703
-        [226.0, 67.0, 10.0],  // #e2430a
-        [244.0, 101.0, 22.0], // #f46516
-        [251.0, 140.0, 39.0], // #fb8c27
-        [249.0, 181.0, 56.0], // #f9b538
-        [234.0, 217.0, 57.0], // #ead939
-        [164.0, 252.0, 60.0], // #a4fc3c
-        [109.0, 254.0, 98.0], // #6dfe62
-        [50.0, 242.0, 152.0], // #32f298
-        [24.0, 215.0, 203.0], // #18d7cb
-        [30.0, 178.0, 236.0], // #1eb2ec
-        [62.0, 134.0, 250.0], // #3e86fa
-        [70.0, 90.0, 205.0],  // #465acd
-        [62.0, 53.0, 142.0],  // #3e358e
-        [48.0, 18.0, 59.0],   // #30123b
-    ];
-    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
+    insar_colormap::sample_rgb("roma", f64::from(t.clamp(0.0, 1.0)))
 }
 
-/// Exact 11-stop `RdBu_r` diverging colormap matching MintPy velocity preview:
-/// `0.0` (negative = subsidence / away from radar) = `#053061` (deep blue),
-/// `0.5` (zero) = `#f7f6f6` (white),
-/// `1.0` (positive = uplift / toward radar) = `#67001f` (deep red).
+/// Diverging red-negative / blue-positive colormap backed by Crameri v8.0.1 `vik_r`.
 pub fn rdbu_r_rgb(t: f32) -> [u8; 3] {
-    const STOPS: [[f32; 3]; 11] = [
-        [5.0, 48.0, 97.0],     // #053061
-        [32.0, 101.0, 171.0],  // #2065ab
-        [67.0, 147.0, 195.0],  // #4393c3
-        [144.0, 196.0, 221.0], // #90c4dd
-        [209.0, 229.0, 240.0], // #d1e5f0
-        [247.0, 246.0, 246.0], // #f7f6f6
-        [253.0, 219.0, 199.0], // #fddbc7
-        [243.0, 164.0, 129.0], // #f3a481
-        [214.0, 96.0, 77.0],   // #d6604d
-        [177.0, 24.0, 43.0],   // #b1182b
-        [103.0, 0.0, 31.0],    // #67001f
-    ];
-    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
-}
-
-fn sample_stops_slice(stops: &[[f32; 3]], t: f32) -> [u8; 3] {
-    let pos = t * ((stops.len() - 1) as f32);
-    let i0 = (pos.floor() as usize).min(stops.len() - 2);
-    let f = pos - (i0 as f32);
-    let a = stops[i0];
-    let b = stops[i0 + 1];
-    [
-        (a[0] + (b[0] - a[0]) * f).round().clamp(0.0, 255.0) as u8,
-        (a[1] + (b[1] - a[1]) * f).round().clamp(0.0, 255.0) as u8,
-        (a[2] + (b[2] - a[2]) * f).round().clamp(0.0, 255.0) as u8,
-    ]
+    insar_colormap::sample_rgb("vik_r", f64::from(t.clamp(0.0, 1.0)))
 }
 
 #[allow(clippy::too_many_arguments)]

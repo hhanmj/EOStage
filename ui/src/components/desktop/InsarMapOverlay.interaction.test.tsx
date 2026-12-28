@@ -486,9 +486,9 @@ test("Single-pair rust_local D-InSAR overlay shows honest displacement HUD and h
   }
 });
 
-test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 1.0 mm/rad colorbar lower-bound parity, and missing-layer effectiveLayer SSOT", () => {
-  // 1) Colorbar & map overlay lower-bound parity with Rust (clip_mm >= 1.0, clip_rad >= 1.0).
-  for (const rawP98 of [0, 0.2]) {
+test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 2.0 mm / 1.0 rad colorbar lower-bound parity, and missing-layer effectiveLayer SSOT", () => {
+  // 1) Colorbar & map overlay lower-bound parity with Rust (clip_mm >= 2.0, clip_rad >= 1.0).
+  for (const rawP98 of [0, 0.2, 1.5]) {
     const built = buildInsarMapOverlayFromLocalBurst({
       projectId: "p1",
       title: "pair",
@@ -498,7 +498,7 @@ test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 1.0 mm/rad colorbar lowe
       p98AbsMm: rawP98,
     });
     assert.ok(built !== null);
-    assert.equal(built.p98AbsMmYr, 1.0, `rawP98=${rawP98} must clamp to 1.0 mm`);
+    assert.equal(built.p98AbsMmYr, 2.0, `rawP98=${rawP98} must clamp to 2.0 mm`);
 
     const losView = render(
       React.createElement(InsarBurstColorbar, {
@@ -507,8 +507,8 @@ test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 1.0 mm/rad colorbar lowe
         losClipAbsMm: rawP98,
       }),
     );
-    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("-1.0"));
-    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("+1.0"));
+    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("-2.0"));
+    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("+2.0"));
     assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("P98"));
     losView.unmount();
     cleanup();
@@ -894,6 +894,168 @@ test("InsarMapHudAndInspector disables QGIS export on auxiliary layers, retries 
     );
   } finally {
     view.unmount();
+    cleanup();
+  }
+});
+
+test("Crameri R2-P1-1 & R2-P1-2: InsarBurstColorbar polarity (0% #7e1700 -> 100% #033198), auxiliary map legends (romaO/oslo), and los_robust_clip_abs_mm preference", async () => {
+  const { ROMA_LEGEND_GRADIENT, ROMAO_LEGEND_GRADIENT, OSLO_LEGEND_GRADIENT } = await import(
+    "../../lib/insarMintpyPlot.ts"
+  );
+  const toJsdomCss = (grad: string) =>
+    grad.replace(/#([0-9a-f]{6})/gi, (_, hex: string) => {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      return `rgb(${r}, ${g}, ${b})`;
+    });
+
+  assert.ok(
+    ROMA_LEGEND_GRADIENT.includes("#7e1700 0%") && ROMA_LEGEND_GRADIENT.includes("#033198 100%"),
+    "ROMA_LEGEND_GRADIENT must map 0% subsidence warm red (#7e1700) to 100% uplift cool blue (#033198)",
+  );
+
+  // 1) InsarBurstColorbar los_mm & unwrapped polarity + phase/filtered (romaO) + coherence (oslo)
+  const modeCases: Array<{
+    mode: "los_mm" | "unwrapped" | "phase" | "filtered" | "coherence";
+    expectedGradient: string;
+    leftRgb: string;
+    rightRgb: string;
+  }> = [
+    {
+      mode: "los_mm",
+      expectedGradient: ROMA_LEGEND_GRADIENT,
+      leftRgb: "rgb(126, 23, 0) 0%",
+      rightRgb: "rgb(3, 49, 152) 100%",
+    },
+    {
+      mode: "unwrapped",
+      expectedGradient: ROMA_LEGEND_GRADIENT,
+      leftRgb: "rgb(126, 23, 0) 0%",
+      rightRgb: "rgb(3, 49, 152) 100%",
+    },
+    {
+      mode: "phase",
+      expectedGradient: ROMAO_LEGEND_GRADIENT,
+      leftRgb: "rgb(115, 57, 87) 0%",
+      rightRgb: "rgb(114, 57, 89) 100%",
+    },
+    {
+      mode: "filtered",
+      expectedGradient: ROMAO_LEGEND_GRADIENT,
+      leftRgb: "rgb(115, 57, 87) 0%",
+      rightRgb: "rgb(114, 57, 89) 100%",
+    },
+    {
+      mode: "coherence",
+      expectedGradient: OSLO_LEGEND_GRADIENT,
+      leftRgb: "rgb(1, 1, 1) 0%",
+      rightRgb: "rgb(255, 255, 255) 100%",
+    },
+  ];
+  for (const tc of modeCases) {
+    const view = render(
+      React.createElement(InsarBurstColorbar, {
+        mode: tc.mode,
+        wavelengthM: 0.05546576,
+        losClipAbsMm: 12.5,
+      }),
+    );
+    try {
+      const bar = view.getByTestId("insar-burst-colorbar").querySelector("[aria-hidden='true']") as HTMLElement | null;
+      assert.ok(bar !== null, `gradient bar missing for mode=${tc.mode}`);
+      const bg = bar.style.background;
+      assert.equal(bg, toJsdomCss(tc.expectedGradient), `mode=${tc.mode} must use Crameri SSOT gradient`);
+      assert.ok(bg.includes(tc.leftRgb), `mode=${tc.mode} left stop must be ${tc.leftRgb}`);
+      assert.ok(bg.includes(tc.rightRgb), `mode=${tc.mode} right stop must be ${tc.rightRgb}`);
+      assert.ok(!bg.includes("rgb(5, 48, 97)"), `mode=${tc.mode} must not use inverted legacy RdBu_r`);
+      if (tc.mode === "los_mm") {
+        const captionText = view.getByTestId("insar-burst-colorbar").textContent ?? "";
+        assert.ok(
+          captionText.includes("红 = 远离视线 / 沉降") && captionText.includes("蓝 = 靠近视线 / 抬升"),
+          `los_mm caption must match Crameri roma polarity (red=away/subsidence, blue=toward/uplift), got: ${captionText}`,
+        );
+      }
+    } finally {
+      view.unmount();
+      cleanup();
+    }
+  }
+
+  // 2) InsarMapOverlay auxiliary layers use romaO (wrapped_phase) and oslo (coherence)
+  for (const aux of [
+    { layerKind: "wrapped_phase" as const, expected: ROMAO_LEGEND_GRADIENT },
+    { layerKind: "coherence" as const, expected: OSLO_LEGEND_GRADIENT },
+  ]) {
+    const auxLayer = buildInsarMapOverlayFromLocalBurst({
+      projectId: "p-aux",
+      title: `aux-${aux.layerKind}`,
+      workspaceDir: "/tmp/p-aux",
+      pngDataUrl: "data:image/png;base64,AAAA",
+      wgs84Bbox: [91.0, 33.0, 92.0, 34.0],
+      layerKind: aux.layerKind,
+    });
+    assert.ok(auxLayer !== null);
+    const view = render(
+      React.createElement(InsarMapHudAndInspector, {
+        layer: auxLayer,
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: null,
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
+      }),
+    );
+    try {
+      const cb = view.getByTestId("insar-map-colorbar");
+      assert.equal(cb.style.background, toJsdomCss(aux.expected));
+    } finally {
+      view.unmount();
+      cleanup();
+    }
+  }
+
+  // 3) InsarSyncedViewport prefers los_robust_clip_abs_mm over los_p98_abs_mm
+  const vp = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "l2_local_unwrap",
+      activeRecipeId: "sop_01_local_dinsar",
+      localBurstQcReport: {
+        node_id: "l2_local_unwrap",
+        layer: "l2_in_sar",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          los_displacement_preview_data_url: "data:image/png;base64,LOSA",
+          los_p98_abs_mm: 24.0,
+          los_robust_clip_abs_mm: 9.5,
+          radar_wavelength_m: 0.05546576,
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: false,
+      resultMeta: null,
+      logs: [],
+      workspaceDir: null,
+      onOpenClassicStep: () => {},
+    }),
+  );
+  try {
+    const text = vp.getByTestId("insar-burst-colorbar").textContent ?? "";
+    assert.ok(text.includes("-9.5") && text.includes("+9.5"), `expected ±9.5 from los_robust_clip_abs_mm, got: ${text}`);
+  } finally {
+    vp.unmount();
     cleanup();
   }
 });

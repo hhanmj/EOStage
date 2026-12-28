@@ -4225,7 +4225,7 @@ test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides
       title: `Test ${sourceKind}`,
       visible: true,
       opacity: 0.85,
-      colormap: "turbo_r",
+      colormap: "roma",
       unit: sourceKind === "local_burst_dinsar" ? "mm" : "mm/yr",
       boundsWgs84: [110, 30, 111, 31],
       pngDataUrl: "data:image/png;base64,AA==",
@@ -4270,8 +4270,8 @@ test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides
   await waitFor(() => {
     assert.ok(view.getByTestId("insar-map-display-controls"));
   });
-  fireEvent.click(view.getByTestId("insar-map-cmap-jet_r"));
-  assert.deepEqual(patches, [{ colormap: "jet_r" }]);
+  fireEvent.click(view.getByTestId("insar-map-cmap-vik_r"));
+  assert.deepEqual(patches, [{ colormap: "vik_r" }]);
 
   // local_burst_dinsar must hide display controls even when onChangeDisplayOptions is wired.
   view.rerender(<Harness globe={globe} insarMapBinding={makeBinding("local_burst_dinsar")} />);

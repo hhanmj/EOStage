@@ -977,6 +977,7 @@ pub fn run_nisar_gslc_pair_cancellable(
         los_max_mm: unw.los_max_mm,
         los_mean_mm: unw.los_mean_mm,
         los_p98_abs_mm: unw.los_p98_abs_mm,
+        los_robust_clip_abs_mm: unw.los_robust_clip_abs_mm,
     };
     check_cancelled(cancel)?;
     emit(progress, "export_geotiff", 0.85);
@@ -1014,7 +1015,7 @@ pub fn run_nisar_gslc_pair_cancellable(
         ifg.valid_ratio,
         cancel,
     )?;
-    write_mercator_overlay_pngs(sdir, &gp, unw.los_p98_abs_mm.max(1.0))?;
+    write_mercator_overlay_pngs(sdir, &gp, unw.los_robust_clip_abs_mm)?;
     let base = [
         "conncomp_utm.tif",
         "los_displacement_map_3857.png",

@@ -831,6 +831,7 @@ pub(crate) fn read_geotiff_meta(path: &Path) -> Result<GeoTiffMeta, ShellError> 
     Ok(parsed.meta)
 }
 
+#[cfg(test)]
 pub(crate) fn estimate_geotiff_p98_abs(path: &Path) -> Result<Option<f64>, ShellError> {
     let mut tiff = ParsedGeoTiff::open(path).map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
     let total_pixels = tiff.meta.width.saturating_mul(tiff.meta.height);
@@ -911,6 +912,87 @@ pub(crate) fn estimate_geotiff_p98_abs(path: &Path) -> Result<Option<f64>, Shell
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn estimate_geotiff_robust_bounds(
+    path: &Path,
+    kind: insar_colormap::BoundsKind,
+) -> Result<Option<insar_colormap::RobustBoundsEstimate>, ShellError> {
+    let mut tiff = ParsedGeoTiff::open(path).map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
+    let total_pixels = tiff.meta.width.saturating_mul(tiff.meta.height);
+    let px_stride = (total_pixels / P98_TARGET_SAMPLES).max(1);
+    let spp = usize::from(tiff.samples_per_pixel.max(1));
+    let bps_bytes = usize::from(tiff.bps / 8);
+    if bps_bytes == 0 {
+        return Err(err("QGIS_EXPORT_INVALID_TIFF", "Invalid BitsPerSample."));
+    }
+    let pixel_bytes = spp * bps_bytes;
+    let tiles_x = if tiff.is_tiled {
+        tiff.meta.width.div_ceil(tiff.tile_w)
+    } else {
+        1
+    };
+
+    let mut vals = Vec::with_capacity(P98_TARGET_SAMPLES.min(total_pixels));
+    let mut global_idx = 0usize;
+
+    for b_idx in 0..tiff.block_offsets.len() {
+        let (x_origin, y_origin) = if tiff.is_tiled {
+            (
+                (b_idx % tiles_x) * tiff.tile_w,
+                (b_idx / tiles_x) * tiff.tile_h,
+            )
+        } else {
+            (0, b_idx * tiff.rows_per_strip)
+        };
+        let (bw_est, bh_est) = if tiff.is_tiled {
+            (tiff.tile_w, tiff.tile_h)
+        } else {
+            (
+                tiff.meta.width,
+                tiff.meta
+                    .height
+                    .saturating_sub(y_origin)
+                    .min(tiff.rows_per_strip),
+            )
+        };
+        let valid_w = tiff.meta.width.saturating_sub(x_origin).min(bw_est);
+        let valid_h = tiff.meta.height.saturating_sub(y_origin).min(bh_est);
+        if tiff.block_counts[b_idx] == 0 {
+            global_idx += valid_w * valid_h;
+            continue;
+        }
+        let (buf, bw, bh) = tiff
+            .decode_block(b_idx)
+            .map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
+        let valid_w = tiff.meta.width.saturating_sub(x_origin).min(bw);
+        let valid_h = tiff.meta.height.saturating_sub(y_origin).min(bh);
+
+        for r in 0..valid_h {
+            let row_off = r * bw * pixel_bytes;
+            for c in 0..valid_w {
+                let idx = global_idx;
+                global_idx += 1;
+                if !idx.is_multiple_of(px_stride) {
+                    continue;
+                }
+                let off = row_off + c * pixel_bytes;
+                let v = tiff
+                    .decode_sample(&buf[off..off + bps_bytes])
+                    .map_err(|e| err("QGIS_EXPORT_INVALID_TIFF", e))?;
+                if !tiff.is_nodata(v) {
+                    vals.push(v);
+                }
+            }
+        }
+    }
+
+    if vals.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(insar_colormap::estimate_robust_insar_bounds(
+        &vals, kind,
+    )))
 }
 
 // ---------------------------------------------------------------------------

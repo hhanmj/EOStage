@@ -188,6 +188,59 @@ describe("insarQgisExportActions", () => {
     assert.equal(result.included_layers.length, 2);
   });
 
+  it("passes colormap_id and valid asymmetric bounds when stretchMode is asymmetric", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const mockInvoker: QgisInteropInvoker = async <T,>(
+      _cmd: string,
+      payload: Record<string, unknown>,
+    ) => {
+      calls.push(payload.request as Record<string, unknown>);
+      const res: QgisExportResponse = {
+        package_dir: "/data/projects/kunming/exports/proj_kunming_qgis",
+        qgz_path: "/data/projects/kunming/exports/proj_kunming_qgis/proj_kunming.qgz",
+        deformation_layer_rel: "layers/los_displacement_mm.tif",
+        deformation_qml_rel: "styles/los_displacement_mm.qml",
+        deformation_v_min: -50,
+        deformation_v_max: 10,
+        colormap_id: "vik_r",
+        blend_mode: 1,
+        included_layers: ["los_displacement_mm"],
+      };
+      return res as unknown as T;
+    };
+
+    await exportInsarQgisBundle({
+      layer: makeLocalBurstLayer({
+        colormap: "vik_r",
+        stretchMode: "asymmetric",
+        vminMmYr: -50,
+        vmaxMmYr: 10,
+      }),
+      invoker: mockInvoker,
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].colormap_id, "vik_r");
+    assert.equal(calls[0].deformation_v_min, -50);
+    assert.equal(calls[0].deformation_v_max, 10);
+
+    // Invalid asymmetric bounds (vmin >= vmax) must fall back to symmetric vmax without deformation_v_min.
+    await exportInsarQgisBundle({
+      layer: makeLocalBurstLayer({
+        colormap: "roma",
+        stretchMode: "asymmetric",
+        vminMmYr: 15,
+        vmaxMmYr: 10,
+      }),
+      invoker: mockInvoker,
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].colormap_id, "roma");
+    assert.equal("deformation_v_min" in calls[1], false);
+    assert.equal(calls[1].deformation_v_max, 18.4);
+  });
+
   it("rejects non-deformation auxiliary layers and relative workspace directories", async () => {
     await assert.rejects(
       () => exportInsarQgisBundle({ layer: makeLocalBurstLayer({ layerKind: "wrapped_phase" }) }),

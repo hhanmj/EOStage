@@ -1,11 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CRAMERI_BASE_NAMES,
+  CRAMERI_BASE_STOPS,
+  CRAMERI_MULTI_SEQUENTIAL_BASES,
+} from "./crameriColormaps.ts";
+import {
   PINNED_SERIES_COLORS,
+  ROMA_LEGEND_GRADIENT,
+  VIK_R_LEGEND_GRADIENT,
   buildMintpyTimeSeriesGeometry,
   extractPairDatesFromFilename,
   formatPixelSeriesTsv,
+  getVelocityColormapGradient,
   normalizeDateKey,
+  normalizeVelocityColormap,
   selectTimeSeriesXAxisLabelIndexes,
 } from "./insarMintpyPlot.ts";
 
@@ -117,4 +126,91 @@ test("selectTimeSeriesXAxisLabelIndexes suppresses colliding final date ticks fo
   }
   assert.equal(indexes.includes(9), false, "penultimate 20250323 label must be suppressed next to 20250404");
   assert.deepEqual(indexes, [0, 3, 6, 10]);
+});
+
+test("normalizeVelocityColormap & getVelocityColormapGradient stay lockstepped with Crameri SSOT", () => {
+  assert.equal(normalizeVelocityColormap(undefined), "roma");
+  assert.equal(normalizeVelocityColormap("roma"), "roma");
+  assert.equal(normalizeVelocityColormap("vik_r"), "vik_r");
+  assert.equal(normalizeVelocityColormap("berlin_r"), "berlin_r");
+  assert.equal(normalizeVelocityColormap("romao"), "romaO");
+  assert.equal(normalizeVelocityColormap("batloww"), "batlowW");
+  assert.equal(normalizeVelocityColormap("turbo_r"), "roma");
+  assert.equal(normalizeVelocityColormap("jet_r"), "roma");
+  assert.equal(normalizeVelocityColormap("rdbu_r"), "vik_r");
+  assert.equal(normalizeVelocityColormap("rdbu"), "vik_r");
+
+  const romaGrad = getVelocityColormapGradient("roma");
+  assert.equal(romaGrad, ROMA_LEGEND_GRADIENT);
+  assert.ok(romaGrad.includes("#7e1700 0%") && romaGrad.includes("#033198 100%"));
+  assert.equal(romaGrad.includes("#a4fc3c"), false, "must not contain legacy turbo green midpoint");
+
+  const vikRGrad = getVelocityColormapGradient("vik_r");
+  assert.equal(vikRGrad, VIK_R_LEGEND_GRADIENT);
+  // Exact linear-interpolation midpoint at u=0.5 matches Rust sample_lut_rgb parity.
+  assert.ok(vikRGrad.includes("#590008 0%") && vikRGrad.includes("#ece6e1 50%") && vikRGrad.includes("#001261 100%"));
+  assert.equal(getVelocityColormapGradient("rdbu_r"), VIK_R_LEGEND_GRADIENT);
+});
+
+function extractGradientColors(gradient: string): string[] {
+  const match = gradient.match(/^linear-gradient\(90deg, (.+)\)$/);
+  assert.ok(match, `Unexpected gradient format: ${gradient}`);
+  return match[1].split(", ").map((stop) => stop.split(" ")[0]);
+}
+
+function extractGradientPositions(gradient: string): string[] {
+  const match = gradient.match(/^linear-gradient\(90deg, (.+)\)$/);
+  assert.ok(match, `Unexpected gradient format: ${gradient}`);
+  return match[1].split(", ").map((stop) => stop.split(" ")[1]);
+}
+
+test("every accepted Crameri canonical and reversed (_r) colormap produces a distinct SSOT gradient with exact reversal symmetry", () => {
+  assert.equal(CRAMERI_BASE_NAMES.length, 19);
+  const seenGradients = new Set<string>();
+
+  for (const base of CRAMERI_BASE_NAMES) {
+    const revId = `${base}_r`;
+    assert.equal(normalizeVelocityColormap(base), base);
+    assert.equal(normalizeVelocityColormap(base.toLowerCase()), base);
+    assert.equal(normalizeVelocityColormap(revId), revId);
+    assert.equal(normalizeVelocityColormap(revId.toLowerCase()), revId);
+
+    const fwdGrad = getVelocityColormapGradient(base);
+    const revGrad = getVelocityColormapGradient(revId);
+
+    assert.ok(!seenGradients.has(fwdGrad), `Duplicate gradient for canonical colormap ${base}`);
+    seenGradients.add(fwdGrad);
+    assert.ok(!seenGradients.has(revGrad), `Duplicate gradient for reversed colormap ${revId}`);
+    seenGradients.add(revGrad);
+
+    if (base !== "roma") {
+      assert.notEqual(fwdGrad, ROMA_LEGEND_GRADIENT, `${base} must not silently fall back to roma`);
+    }
+    assert.notEqual(revGrad, ROMA_LEGEND_GRADIENT, `${revId} must not silently fall back to roma`);
+
+    const fwdColors = extractGradientColors(fwdGrad);
+    const revColors = extractGradientColors(revGrad);
+    const fwdPos = extractGradientPositions(fwdGrad);
+    const revPos = extractGradientPositions(revGrad);
+
+    const expectedLen = CRAMERI_MULTI_SEQUENTIAL_BASES.has(base) ? 18 : 17;
+    assert.equal(fwdColors.length, expectedLen, `${base} stop count`);
+    assert.deepEqual(fwdColors, [...CRAMERI_BASE_STOPS[base]]);
+    assert.deepEqual(revColors, [...fwdColors].reverse(), `${revId} must reverse ${base} stops exactly`);
+    assert.deepEqual(revPos, fwdPos, `${revId} must preserve symmetric stop positions`);
+
+    if (CRAMERI_MULTI_SEQUENTIAL_BASES.has(base)) {
+      assert.ok(fwdPos.includes("49.8%") && fwdPos.includes("50.2%"), `${base} must preserve sharp sea-level boundary`);
+    }
+  }
+
+  assert.equal(seenGradients.size, CRAMERI_BASE_NAMES.length * 2);
+
+  // Explicit polarity check for roma vs roma_r (opposite red/blue ends).
+  const romaFwd = extractGradientColors(getVelocityColormapGradient("roma"));
+  const romaRev = extractGradientColors(getVelocityColormapGradient("roma_r"));
+  assert.equal(romaFwd[0], "#7e1700");
+  assert.equal(romaFwd[romaFwd.length - 1], "#033198");
+  assert.equal(romaRev[0], "#033198");
+  assert.equal(romaRev[romaRev.length - 1], "#7e1700");
 });

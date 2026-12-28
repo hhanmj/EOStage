@@ -1839,8 +1839,9 @@ pub fn run_multi_subswath_dinsar(
         .copied()
         .filter(|v| v.is_finite())
         .collect();
+    let los_robust_clip_abs_mm = crate::unwrap::estimate_los_robust_clip_abs_mm(&los_valid);
     let (los_min_mm, los_max_mm, los_mean_mm, los_p98_abs_mm) = if los_valid.is_empty() {
-        (0.0, 0.0, 0.0, 1.0)
+        (0.0, 0.0, 0.0, 0.0)
     } else {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
@@ -1852,7 +1853,7 @@ pub fn run_multi_subswath_dinsar(
             sum += vf;
         }
         los_valid.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
-        let p98 = percentile_abs(&los_valid, 0.98).max(1.0);
+        let p98 = percentile_abs(&los_valid, 0.98);
         (lo, hi, sum / (los_valid.len() as f64), p98)
     };
     let total_px = merged_geo.width * merged_geo.height;
@@ -1917,7 +1918,7 @@ pub fn run_multi_subswath_dinsar(
     let qc_name = "burst_ifg_qc.json";
 
     write_geocoded_geotiffs(sdir, &merged_geo)?;
-    write_mercator_overlay_pngs(sdir, &merged_geo, los_p98_abs_mm)?;
+    write_mercator_overlay_pngs(sdir, &merged_geo, los_robust_clip_abs_mm)?;
 
     write_wgs84_float32_geotiff(
         &sdir.join(wrapped_name),
@@ -1990,7 +1991,7 @@ pub fn run_multi_subswath_dinsar(
         merged_geo.resolution_deg,
     )?;
 
-    let clip_rad = (los_p98_abs_mm * (4.0 * PI) / (1000.0 * wavelength_m)).max(1.0);
+    let clip_rad = (los_robust_clip_abs_mm * (4.0 * PI) / (1000.0 * wavelength_m)).max(1.0);
     write_wrapped_phase_preview_with_legend(
         &sdir.join(phase_png_name),
         merged_geo.width,
@@ -2019,7 +2020,7 @@ pub fn run_multi_subswath_dinsar(
         merged_geo.width,
         merged_geo.height,
         &merged_geo.los_displacement_mm,
-        los_p98_abs_mm,
+        los_robust_clip_abs_mm,
         req.include_preview_legend,
     )?;
 
@@ -2155,6 +2156,7 @@ pub fn run_multi_subswath_dinsar(
             los_max_mm,
             los_mean_mm,
             los_p98_abs_mm,
+            los_robust_clip_abs_mm,
         }),
         geocode_qc: Some(merged_geo.qc_report()),
         esd_qc: rep_esd_qc,

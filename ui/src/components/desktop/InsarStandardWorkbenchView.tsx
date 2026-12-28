@@ -142,7 +142,7 @@ export function InsarStandardWorkbenchView({
   workspaceDir,
   overviewPreviewDataUrl = null,
   overviewStats = null,
-  velocityColormap = "turbo_r",
+  velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
   onChangeVelocityDisplay,
@@ -1406,8 +1406,13 @@ export function InsarStandardWorkbenchView({
         wgs84Bbox: bbox,
         layerKind,
         p98AbsMm:
-          layerKind === "los_displacement" && typeof m.los_p98_abs_mm === "number"
-            ? m.los_p98_abs_mm
+          layerKind === "los_displacement"
+            ? typeof m.los_robust_clip_abs_mm === "number" &&
+              Number.isFinite(m.los_robust_clip_abs_mm)
+              ? m.los_robust_clip_abs_mm
+              : typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
+                ? m.los_p98_abs_mm
+                : null
             : null,
         minMm:
           layerKind === "los_displacement" && typeof m.los_min_mm === "number"
