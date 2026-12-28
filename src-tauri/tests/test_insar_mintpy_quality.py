@@ -1679,13 +1679,13 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertEqual(res_relax["stats"]["applied_min_spatial_coh"], 0.25)
                 self.assertEqual(res_relax["stats"]["full_valid_pixels"], 600)
 
-                # Crameri Slice C1: raw p95_abs_mm_yr (2.0) and display_vabs_mm_yr respect the 2.0 mm/yr noise floor.
+                # Crameri Slice C1: raw p95_abs_mm_yr (< 2.0) lifts display_vabs_mm_yr to the 2.0 mm/yr noise floor.
                 with h5py.File(mintpy_dir / "velocity.h5", "r+") as fv:
-                    fv["velocity"][:20, :] = 0.002
+                    fv["velocity"][:20, :] = 0.0005
                 res_low = WORKER.mode_query_result(
                     {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
                 )
-                self.assertAlmostEqual(res_low["stats"]["p95_abs_mm_yr"], 2.0, places=2)
+                self.assertAlmostEqual(res_low["stats"]["p95_abs_mm_yr"], 0.5, places=2)
                 self.assertAlmostEqual(res_low["stats"]["display_vabs_mm_yr"], 2.0, places=2)
 
     @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")

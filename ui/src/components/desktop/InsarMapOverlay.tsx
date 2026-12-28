@@ -44,8 +44,8 @@ import {
   getVelocityColormapGradient,
   MINTPY_PLOT_COLORS,
   normalizeVelocityColormap,
-  TWILIGHT_SHIFTED_LEGEND_GRADIENT,
-  VIRIDIS_LEGEND_GRADIENT,
+  OSLO_LEGEND_GRADIENT,
+  ROMAO_LEGEND_GRADIENT,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
@@ -377,9 +377,9 @@ export function InsarMapHudAndInspector({
 
   const colorbarGradient =
     layer.layerKind === "wrapped_phase"
-      ? TWILIGHT_SHIFTED_LEGEND_GRADIENT
+      ? ROMAO_LEGEND_GRADIENT
       : layer.layerKind === "coherence"
-        ? VIRIDIS_LEGEND_GRADIENT
+        ? OSLO_LEGEND_GRADIENT
         : getVelocityColormapGradient(layer.colormap);
 
   const miniTickMin =

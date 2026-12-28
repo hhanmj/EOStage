@@ -3055,6 +3055,10 @@ fn aggregate_stage_qc_reports(
                                 serde_json::json!(uqc.reference_latlon),
                             );
                             metrics.insert(s("los_p98_abs_mm"), json_f64(uqc.los_p98_abs_mm));
+                            metrics.insert(
+                                s("los_robust_clip_abs_mm"),
+                                json_f64(uqc.los_robust_clip_abs_mm),
+                            );
                             metrics.insert(s("los_min_mm"), json_f64(uqc.los_min_mm));
                             metrics.insert(s("los_max_mm"), json_f64(uqc.los_max_mm));
                             metrics.insert(s("los_mean_mm"), json_f64(uqc.los_mean_mm));
@@ -3151,6 +3155,10 @@ fn aggregate_stage_qc_reports(
                             metrics.insert(s("los_max_mm"), json_f64(uqc.los_max_mm));
                             metrics.insert(s("los_mean_mm"), json_f64(uqc.los_mean_mm));
                             metrics.insert(s("los_p98_abs_mm"), json_f64(uqc.los_p98_abs_mm));
+                            metrics.insert(
+                                s("los_robust_clip_abs_mm"),
+                                json_f64(uqc.los_robust_clip_abs_mm),
+                            );
                             if let Some(ref unw_url) = bqc.unwrapped_phase_preview_data_url {
                                 metrics.insert(
                                     s("unwrapped_phase_preview_data_url"),

@@ -267,9 +267,11 @@ export function InsarSyncedViewport({
       const btemp = typeof m.temporal_baseline_days === "number" ? m.temporal_baseline_days : null;
       const validRatio = typeof m.valid_pixel_ratio === "number" ? m.valid_pixel_ratio : null;
       const losP98 =
-        typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
-          ? m.los_p98_abs_mm
-          : null;
+        typeof m.los_robust_clip_abs_mm === "number" && Number.isFinite(m.los_robust_clip_abs_mm)
+          ? m.los_robust_clip_abs_mm
+          : typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
+            ? m.los_p98_abs_mm
+            : null;
       const demCoverageRatio =
         typeof m.dem_coverage_ratio === "number" && Number.isFinite(m.dem_coverage_ratio)
           ? m.dem_coverage_ratio

@@ -56,6 +56,9 @@ export interface InsarMapOverlayLayer {
   minSpatialCoh?: number | null;
   maxVelocityStdMmYr?: number | null;
   vabsOverrideMmYr?: number | null;
+  stretchMode?: "symmetric" | "asymmetric";
+  vminMmYr?: number | null;
+  vmaxMmYr?: number | null;
   fullValidPixelCount?: number | null;
   p98AbsMmYr: number;
   minMmYr: number | null;
@@ -332,7 +335,7 @@ export function buildInsarMapOverlayFromLocalBurst(
     : isCoherence
       ? 1.0
       : typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm)
-        ? Math.max(1.0, Math.abs(params.p98AbsMm))
+        ? Math.max(2.0, Math.abs(params.p98AbsMm))
         : 20.0;
 
   const defaultTitle = isPhase
