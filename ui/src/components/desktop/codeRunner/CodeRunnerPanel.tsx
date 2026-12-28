@@ -506,6 +506,7 @@ export function CodeRunnerPanel({
         code: res.code,
         savedCode: res.code,
         currentVersion: res.new_version,
+        parameters: reconcileInlineParamsFromCode(res.code, prev.parameters, language),
       }));
       setParamDrafts({});
       setViewMode("edit"); setVersionMenuOpen(false); onVersionChanged?.(res.new_version, res.code);
@@ -520,7 +521,7 @@ export function CodeRunnerPanel({
         logsOpen: true,
       }));
     }
-  }, [historyDisabled, workspaceId, artifact.script_id, onVersionChanged]);
+  }, [historyDisabled, workspaceId, artifact.script_id, language, onVersionChanged]);
 
   const handleParamChange = (param: ScriptParameterBinding, rawVal: string | boolean) => {
     if (isReadonlyUnregistered) return;
@@ -836,8 +837,8 @@ export function CodeRunnerPanel({
           </button>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {(stdoutText || stderrText) && (
-              <button type="button" onClick={async () => { try { await navigator.clipboard?.writeText([stdoutText, stderrText].filter(Boolean).join("\n")); setCopiedLogs(true); window.setTimeout(() => setCopiedLogs(false), 1500); } catch { /* ignore */ } }} aria-label={t("agent.codeRunner.copyLogsBtn")} className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text">
+            {(stdoutText || stderrText || (hasErrorState && errorSummary)) && (
+              <button type="button" onClick={async () => { try { const textToCopy = [stdoutText, stderrText].filter(Boolean).join("\n") || (errorSummary ?? ""); await navigator.clipboard?.writeText(textToCopy); setCopiedLogs(true); window.setTimeout(() => setCopiedLogs(false), 1500); } catch { /* ignore */ } }} aria-label={t("agent.codeRunner.copyLogsBtn")} className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text">
                 {copiedLogs ? <Check className="h-3 w-3 text-sp-success-text" /> : <Copy className="h-3 w-3" />}
                 <span>{copiedLogs ? t("agent.codeRunner.copiedLabel") : t("agent.codeRunner.copyLogsBtn")}</span>
               </button>
@@ -853,17 +854,21 @@ export function CodeRunnerPanel({
 
         {logsOpen && (
           <div role={hasErrorState ? "alert" : undefined} data-testid="code-runner-log-body" className="max-h-44 overflow-auto border-t border-sp-divider bg-sp-surface px-3 py-2 font-mono text-xs leading-[18px]">
-            {detectedErrorLine && hasErrorState && (
-              <div className="mb-1.5 flex items-center gap-2">
-                <button type="button" onClick={() => editorRef.current?.focusLine(detectedErrorLine)} data-testid="code-runner-jump-line-btn" className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-danger-bg px-2 py-0.5 text-xs font-semibold text-sp-danger-text hover:opacity-90">
-                  {t("agent.codeRunner.jumpToLine", { line: detectedErrorLine })}
-                </button>
-                {errorSummary && <span className="truncate text-xs text-sp-danger-text">{errorSummary}</span>}
+            {hasErrorState && (detectedErrorLine || errorSummary) && (
+              <div data-testid="code-runner-error-summary" className="mb-1.5 flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg/60 px-2 py-1 text-xs text-sp-danger-text">
+                {detectedErrorLine ? (
+                  <button type="button" onClick={() => editorRef.current?.focusLine(detectedErrorLine)} data-testid="code-runner-jump-line-btn" className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-danger-bg px-2 py-0.5 text-xs font-semibold text-sp-danger-text hover:opacity-90">
+                    {t("agent.codeRunner.jumpToLine", { line: detectedErrorLine })}
+                  </button>
+                ) : (
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-danger-text" aria-hidden="true" />
+                )}
+                {errorSummary && <span className="min-w-0 flex-1 break-words text-xs font-medium text-sp-danger-text">{errorSummary}</span>}
               </div>
             )}
             {stdoutText && <pre className="m-0 whitespace-pre-wrap text-sp-text-secondary">{stdoutText}</pre>}
             {stderrText && <pre className="m-0 whitespace-pre-wrap text-sp-danger-text">{stderrText}</pre>}
-            {!stdoutText && !stderrText && <span className="text-xs text-sp-text-muted">{t("agent.codeRunner.logsEmpty")}</span>}
+            {!stdoutText && !stderrText && !(hasErrorState && errorSummary) && <span className="text-xs text-sp-text-muted">{t("agent.codeRunner.logsEmpty")}</span>}
             {logsTruncated && <div className="mt-1 text-xs text-sp-warning-text">{t("agent.codeRunner.logsTruncated")}</div>}
           </div>
         )}

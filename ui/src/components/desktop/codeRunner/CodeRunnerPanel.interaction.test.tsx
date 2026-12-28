@@ -301,3 +301,64 @@ test("stale rollback response is discarded when artifact.script_id switches mid-
   assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v1"));
   assert.equal(versionChangedCalls, 0);
 });
+
+test("renders error summary banner instead of empty log placeholder when non-traceback failure has no error_line", async () => {
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_err" } as T;
+    if (cmd === "code_runner_execute") return { run_id: "run_err_noline", version: 2 } as T;
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "running");
+  });
+
+  act(() => {
+    emitLocalCodeRunnerEvent("code_runner:status", {
+      run_id: "run_err_noline",
+      script_id: "scr_test001",
+      version: 2,
+      status: "failed",
+      exit_code: -1,
+      duration_ms: 4,
+      error_summary: "GEO_COMPUTE_WRITE_DENIED: refusing write to forbidden location",
+    });
+  });
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "failed");
+    const logBody = view.getByTestId("code-runner-log-body");
+    assert.equal(logBody.getAttribute("role"), "alert");
+    const summaryEl = view.getByTestId("code-runner-error-summary");
+    assert.ok(summaryEl.textContent?.includes("GEO_COMPUTE_WRITE_DENIED"));
+    assert.equal(view.queryByTestId("code-runner-jump-line-btn"), null);
+    assert.equal(logBody.textContent?.includes("暂无输出日志"), false);
+    assert.equal(logBody.textContent?.includes("No logs yet"), false);
+  });
+});
+
+test("rolling back from v2 to v1 synchronizes both editor code and parameter bar input values", async () => {
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_rollback") {
+      assert.equal(args?.targetVersion, 1);
+      return { new_version: 3, code: "# @param CLOUD_MAX = 20\nCLOUD_MAX = 20\nimport ee\nprint(CLOUD_MAX)" } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  const paramInput = view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement;
+  assert.equal(paramInput.value, "15");
+
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  fireEvent.click(view.getByTestId("code-runner-rollback-v1"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v3"));
+    const ta = view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement;
+    assert.ok(ta.value.includes("CLOUD_MAX = 20"));
+    assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "20");
+  });
+});

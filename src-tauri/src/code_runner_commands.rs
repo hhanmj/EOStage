@@ -409,6 +409,24 @@ fn summarize_error_text(text: &str) -> Option<String> {
     Some(line[..max_idx].to_owned())
 }
 
+fn emit_redacted_error_to_sink(sink: &StreamLogSink, redacted_err: &str) {
+    if !redacted_err.trim().is_empty() {
+        sink("stderr", redacted_err);
+    }
+}
+
+fn persist_error_run_log(scratch_dir: &Path, run_id: &str, redacted_err: &str) {
+    if redacted_err.trim().is_empty() {
+        return;
+    }
+    let run_dir = scratch_dir.join(".runs").join(run_id);
+    if fs::create_dir_all(&run_dir).is_ok() {
+        let combined_path = run_dir.join("combined.log");
+        let content = format!("=== STDOUT ===\n\n=== STDERR ===\n{redacted_err}\n");
+        let _ = fs::write(&combined_path, content.as_bytes());
+    }
+}
+
 fn truncate_log_chunk(state: &mut (usize, u64, bool), txt: &str) -> Option<(String, u64, bool)> {
     if state.2 {
         return None;
@@ -1195,6 +1213,8 @@ fn run_in_background(
                         GeoComputeStatus::Failed
                     };
                     let red_err = redact_code_runner_log(&e, Some(&ctx.root));
+                    emit_redacted_error_to_sink(&sink, &red_err);
+                    persist_error_run_log(&pol.scratch_dir, &run_id, &red_err);
                     let _ = append_lineage_entry(
                         &pol.lineage_log,
                         LineageEntry {
@@ -1268,7 +1288,7 @@ fn run_in_background(
                     px.as_deref(),
                     Some(Arc::clone(&flag)),
                     Some(t),
-                    Some(sink),
+                    Some(Arc::clone(&sink)),
                 )
             })();
 
@@ -1321,6 +1341,8 @@ fn run_in_background(
                 }
                 Err(e) => {
                     let red_err = redact_code_runner_log(&e, Some(&ctx.root));
+                    emit_redacted_error_to_sink(&sink, &red_err);
+                    persist_error_run_log(&pol.scratch_dir, &run_id, &red_err);
                     let st_val = if flag.load(Ordering::Acquire)
                         || red_err.contains("GEE_SCRIPT_CANCELLED")
                     {
@@ -1779,6 +1801,54 @@ mod tests {
         let big_res = inspect_inline_gee_python_script(&tmp, &oversized);
         assert!(!big_res["blocked_reasons"].as_array().unwrap().is_empty());
         assert!(big_res["approval_id"].is_null());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emits_and_persists_redacted_non_traceback_error_to_sink_and_combined_log() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-err-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        let scratch_dir = ws_root.join("scratch");
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let raw_err = "GEO_COMPUTE_WRITE_DENIED: refusing write to /Users/alice/Library/Application Support/EOStage/v3/workspaces/ws/scripts/a.py with Bearer ya29.secret_tok_99";
+        let red_err = redact_code_runner_log(raw_err, Some(&ws_root));
+        assert_eq!(extract_python_error_line(&red_err, "scripts/a.py"), None);
+        let summary = summarize_error_text(&red_err).expect("non-empty error summary");
+        assert!(summary.contains("GEO_COMPUTE_WRITE_DENIED"));
+        assert!(!summary.contains("alice"));
+        assert!(!summary.contains("ya29."));
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        let sink: StreamLogSink = Arc::new(move |stream: &str, line: &str| {
+            captured_ref
+                .lock()
+                .unwrap()
+                .push((stream.to_owned(), line.to_owned()));
+        });
+        emit_redacted_error_to_sink(&sink, &red_err);
+        persist_error_run_log(&scratch_dir, "cr-err-1", &red_err);
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, "stderr");
+        assert!(lines[0].1.contains("GEO_COMPUTE_WRITE_DENIED"));
+        assert!(!lines[0].1.contains("alice"));
+        assert!(!lines[0].1.contains("ya29."));
+
+        let combined_path = scratch_dir
+            .join(".runs")
+            .join("cr-err-1")
+            .join("combined.log");
+        assert!(combined_path.is_file());
+        let combined = fs::read_to_string(&combined_path).unwrap();
+        assert!(combined.contains("=== STDERR ==="));
+        assert!(combined.contains("GEO_COMPUTE_WRITE_DENIED"));
+        assert!(!combined.contains("alice"));
+        assert!(!combined.contains("ya29."));
 
         let _ = fs::remove_dir_all(&tmp);
     }
