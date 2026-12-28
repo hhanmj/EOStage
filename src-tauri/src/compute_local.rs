@@ -565,6 +565,7 @@ fn system_python_candidate_paths() -> Vec<PathBuf> {
             PathBuf::from("/opt/homebrew/bin/python3"),
             PathBuf::from("/usr/local/bin/python3"),
             PathBuf::from("/Library/Frameworks/Python.framework/Versions/Current/bin/python3"),
+            PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/python3"),
             PathBuf::from("/usr/bin/python3"),
         ]
     }
@@ -3196,6 +3197,7 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
             assert!(
                 pos("/Library/Frameworks/Python.framework/Versions/Current/bin/python3") < usr_bin
             );
+            assert!(pos("/Library/Developer/CommandLineTools/usr/bin/python3") < usr_bin);
         }
         #[cfg(all(not(windows), not(target_os = "macos")))]
         {
@@ -3206,6 +3208,10 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
                     .unwrap_or_else(|| panic!("missing candidate {p}"))
             };
             assert!(pos("/usr/local/bin/python3") < pos("/usr/bin/python3"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(candidates.is_empty());
         }
 
         let envs = vec![

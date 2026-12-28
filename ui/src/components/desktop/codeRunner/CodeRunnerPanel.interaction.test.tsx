@@ -362,3 +362,41 @@ test("rolling back from v2 to v1 synchronizes both editor code and parameter bar
     assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "20");
   });
 });
+
+test("rolling back restores cli_arg parameter values from backend rollback response", async () => {
+  const cliArtifact = makeArtifact({
+    target: { kind: "local_python_geo_compute", env_name: "geo", network_policy: "deny" },
+    script_rel_path: "scripts/ndvi_cli.py",
+    parameters: [
+      { key: "threshold", label: "threshold", value_type: "number", value: 0.45, default_value: 0.2, bind_mode: "cli_arg" },
+      { key: "CLOUD_MAX", label: "CLOUD_MAX", value_type: "integer", value: 15, default_value: 15, bind_mode: "inline_const" },
+    ],
+  });
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_rollback") {
+      assert.equal(args?.targetVersion, 1);
+      return {
+        new_version: 3,
+        code: "# @param CLOUD_MAX = 10\nCLOUD_MAX = 10\nprint(CLOUD_MAX)",
+        parameters: [
+          { key: "threshold", label: "threshold", value_type: "number", value: 0.2, default_value: 0.2, bind_mode: "cli_arg" },
+          { key: "CLOUD_MAX", label: "CLOUD_MAX", value_type: "integer", value: 10, default_value: 15, bind_mode: "inline_const" },
+        ],
+      } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={cliArtifact} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  assert.equal((view.getByTestId("code-runner-param-threshold") as HTMLInputElement).value, "0.45");
+  assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "15");
+
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  fireEvent.click(view.getByTestId("code-runner-rollback-v1"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("code-runner-version-btn").textContent?.includes("v3"));
+    assert.equal((view.getByTestId("code-runner-param-threshold") as HTMLInputElement).value, "0.2");
+    assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "10");
+  });
+});

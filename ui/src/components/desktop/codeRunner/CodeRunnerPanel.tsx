@@ -506,7 +506,7 @@ export function CodeRunnerPanel({
         code: res.code,
         savedCode: res.code,
         currentVersion: res.new_version,
-        parameters: reconcileInlineParamsFromCode(res.code, prev.parameters, language),
+        parameters: reconcileInlineParamsFromCode(res.code, res.parameters ?? prev.parameters, language),
       }));
       setParamDrafts({});
       setViewMode("edit"); setVersionMenuOpen(false); onVersionChanged?.(res.new_version, res.code);

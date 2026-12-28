@@ -13,8 +13,14 @@ use std::{
 };
 
 use insar_agent::{
-    compute_target::MountBinding, data_uri::DataURI, geo_compute::*,
-    local_files::WorkspacePathPolicy, script_artifact::*, session::StoreAccess,
+    compute_target::MountBinding,
+    data_uri::DataURI,
+    geo_compute::*,
+    local_files::{
+        classify_workspace_path, write_atomic_in_place, WorkspacePathPolicy, WorkspaceZone,
+    },
+    script_artifact::*,
+    session::StoreAccess,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -409,22 +415,86 @@ fn summarize_error_text(text: &str) -> Option<String> {
     Some(line[..max_idx].to_owned())
 }
 
+const MAX_TRACKED_STDERR_BYTES: usize = 64 * 1024;
+
 fn emit_redacted_error_to_sink(sink: &StreamLogSink, redacted_err: &str) {
     if !redacted_err.trim().is_empty() {
         sink("stderr", redacted_err);
     }
 }
 
-fn persist_error_run_log(scratch_dir: &Path, run_id: &str, redacted_err: &str) {
+fn emit_redacted_error_to_sink_dedup(
+    sink: &StreamLogSink,
+    emitted_stderr: &Mutex<String>,
+    redacted_err: &str,
+) {
     if redacted_err.trim().is_empty() {
         return;
     }
-    let run_dir = scratch_dir.join(".runs").join(run_id);
-    if fs::create_dir_all(&run_dir).is_ok() {
-        let combined_path = run_dir.join("combined.log");
-        let content = format!("=== STDOUT ===\n\n=== STDERR ===\n{redacted_err}\n");
-        let _ = fs::write(&combined_path, content.as_bytes());
+    let already_emitted = {
+        let guard = emitted_stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.is_empty()
+            && summarize_error_text(redacted_err)
+                .as_deref()
+                .is_some_and(|summary| guard.contains(summary))
+    };
+    if !already_emitted {
+        emit_redacted_error_to_sink(sink, redacted_err);
     }
+}
+
+fn persist_error_run_log(
+    ws_root: &Path,
+    pol: &WorkspacePathPolicy,
+    run_id: &str,
+    redacted_err: &str,
+) {
+    if redacted_err.trim().is_empty() {
+        return;
+    }
+    if run_id.is_empty()
+        || run_id == "."
+        || run_id == ".."
+        || run_id.contains('/')
+        || run_id.contains('\\')
+    {
+        return;
+    }
+    if fs::symlink_metadata(ws_root).is_ok_and(|m| m.file_type().is_symlink())
+        || fs::symlink_metadata(&pol.scratch_dir).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return;
+    }
+    let (Ok(ws_canon), Ok(scratch_canon)) = (
+        fs::canonicalize(ws_root),
+        fs::canonicalize(&pol.scratch_dir),
+    ) else {
+        return;
+    };
+    if !scratch_canon.starts_with(&ws_canon)
+        || pol
+            .scratch_dir
+            .components()
+            .chain(scratch_canon.components())
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".eostage"))
+    {
+        return;
+    }
+    let combined_path = pol
+        .scratch_dir
+        .join(".runs")
+        .join(run_id)
+        .join("combined.log");
+    if !matches!(
+        classify_workspace_path(&combined_path, pol),
+        Ok(WorkspaceZone::WritableScratch)
+    ) {
+        return;
+    }
+    let content = format!("=== STDOUT ===\n\n=== STDERR ===\n{redacted_err}\n");
+    let _ = write_atomic_in_place(&combined_path, content.as_bytes(), pol);
 }
 
 fn truncate_log_chunk(state: &mut (usize, u64, bool), txt: &str) -> Option<(String, u64, bool)> {
@@ -452,9 +522,16 @@ fn truncate_log_chunk(state: &mut (usize, u64, bool), txt: &str) -> Option<(Stri
     Some((txt.to_owned(), seq, false))
 }
 
-fn log_sink(app: AppHandle, run_id: String, sid: String, ws: PathBuf) -> StreamLogSink {
+fn log_sink(
+    app: AppHandle,
+    run_id: String,
+    sid: String,
+    ws: PathBuf,
+) -> (StreamLogSink, Arc<Mutex<String>>) {
     let state = Arc::new(Mutex::new((0usize, 0u64, false)));
-    Arc::new(move |stream: &str, line: &str| {
+    let emitted_stderr = Arc::new(Mutex::new(String::new()));
+    let emitted_stderr_cb = Arc::clone(&emitted_stderr);
+    let sink: StreamLogSink = Arc::new(move |stream: &str, line: &str| {
         let mut txt = redact_code_runner_log(line, Some(&ws));
         if !txt.ends_with('\n') {
             txt.push('\n');
@@ -466,6 +543,16 @@ fn log_sink(app: AppHandle, run_id: String, sid: String, ws: PathBuf) -> StreamL
             truncate_log_chunk(&mut guard, &txt)
         };
         if let Some((body, seq, truncated)) = emitted {
+            if stream == "stderr" {
+                let mut buf = emitted_stderr_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rem = MAX_TRACKED_STDERR_BYTES.saturating_sub(buf.len());
+                if rem > 0 {
+                    let cut = floor_char_boundary(&body, rem);
+                    buf.push_str(&body[..cut]);
+                }
+            }
             let ev = json!({
                 "run_id": run_id,
                 "script_id": sid,
@@ -476,7 +563,8 @@ fn log_sink(app: AppHandle, run_id: String, sid: String, ws: PathBuf) -> StreamL
             });
             crate::emit_host_event(&app, "code_runner:log_chunk", ev);
         }
-    })
+    });
+    (sink, emitted_stderr)
 }
 
 struct WsCtx {
@@ -797,12 +885,13 @@ pub fn code_runner_rollback(
     script_id: String,
     target_version: u32,
 ) -> Result<Value, ShellError> {
-    let (_a, s, code) = store(&w, &app, &workspace_id)?
+    let (a, s, code) = store(&w, &app, &workspace_id)?
         .rollback(&script_id, target_version)
         .map_err(me("CODE_RUNNER_ROLLBACK_FAILED"))?;
     Ok(json!({
         "new_version": s.version,
         "code": code,
+        "parameters": a.parameters,
     }))
 }
 
@@ -1078,7 +1167,7 @@ fn run_in_background(
 
     emit_status("running", None, None, None, None);
 
-    let sink = log_sink(
+    let (sink, emitted_stderr) = log_sink(
         app.clone(),
         run_id.clone(),
         art.script_id.clone(),
@@ -1213,8 +1302,8 @@ fn run_in_background(
                         GeoComputeStatus::Failed
                     };
                     let red_err = redact_code_runner_log(&e, Some(&ctx.root));
-                    emit_redacted_error_to_sink(&sink, &red_err);
-                    persist_error_run_log(&pol.scratch_dir, &run_id, &red_err);
+                    emit_redacted_error_to_sink_dedup(&sink, &emitted_stderr, &red_err);
+                    persist_error_run_log(&ctx.root, &pol, &run_id, &red_err);
                     let _ = append_lineage_entry(
                         &pol.lineage_log,
                         LineageEntry {
@@ -1341,8 +1430,8 @@ fn run_in_background(
                 }
                 Err(e) => {
                     let red_err = redact_code_runner_log(&e, Some(&ctx.root));
-                    emit_redacted_error_to_sink(&sink, &red_err);
-                    persist_error_run_log(&pol.scratch_dir, &run_id, &red_err);
+                    emit_redacted_error_to_sink_dedup(&sink, &emitted_stderr, &red_err);
+                    persist_error_run_log(&ctx.root, &pol, &run_id, &red_err);
                     let st_val = if flag.load(Ordering::Acquire)
                         || red_err.contains("GEE_SCRIPT_CANCELLED")
                     {
@@ -1812,6 +1901,7 @@ mod tests {
         let ws_root = tmp.join("ws");
         let scratch_dir = ws_root.join("scratch");
         fs::create_dir_all(&scratch_dir).unwrap();
+        let pol = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
 
         let raw_err = "GEO_COMPUTE_WRITE_DENIED: refusing write to /Users/alice/Library/Application Support/EOStage/v3/workspaces/ws/scripts/a.py with Bearer ya29.secret_tok_99";
         let red_err = redact_code_runner_log(raw_err, Some(&ws_root));
@@ -1829,8 +1919,9 @@ mod tests {
                 .unwrap()
                 .push((stream.to_owned(), line.to_owned()));
         });
-        emit_redacted_error_to_sink(&sink, &red_err);
-        persist_error_run_log(&scratch_dir, "cr-err-1", &red_err);
+        let emitted_stderr = Mutex::new(String::new());
+        emit_redacted_error_to_sink_dedup(&sink, &emitted_stderr, &red_err);
+        persist_error_run_log(&ws_root, &pol, "cr-err-1", &red_err);
 
         let lines = captured.lock().unwrap();
         assert_eq!(lines.len(), 1);
@@ -1838,6 +1929,15 @@ mod tests {
         assert!(lines[0].1.contains("GEO_COMPUTE_WRITE_DENIED"));
         assert!(!lines[0].1.contains("alice"));
         assert!(!lines[0].1.contains("ya29."));
+        drop(lines);
+
+        // When traceback was already streamed to stderr, dedup must skip re-emitting it.
+        let tb_err = "GEE_SCRIPT_RUNTIME_ERROR: boom\nTraceback (most recent call last):\n  File \"user_gee_script.py\", line 3, in <module>\nValueError: boom";
+        *emitted_stderr.lock().unwrap() =
+            "Traceback (most recent call last):\n  File \"user_gee_script.py\", line 3, in <module>\nValueError: boom\n"
+                .to_owned();
+        emit_redacted_error_to_sink_dedup(&sink, &emitted_stderr, tb_err);
+        assert_eq!(captured.lock().unwrap().len(), 1);
 
         let combined_path = scratch_dir
             .join(".runs")
@@ -1849,6 +1949,54 @@ mod tests {
         assert!(combined.contains("GEO_COMPUTE_WRITE_DENIED"));
         assert!(!combined.contains("alice"));
         assert!(!combined.contains("ya29."));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persist_error_run_log_refuses_zone_f_and_symlinked_scratch() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-cr-err-policy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        let meta_dir = ws_root.join(".eostage");
+        let git_dir = ws_root.join(".git");
+        let chrome_dir = ws_root.join("Library/Application Support/Google/Chrome");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&chrome_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Metadata .eostage and genuine Zone F scratch_dir overrides must be rejected.
+        for (dir, run_id) in [
+            (&meta_dir, "cr-meta-dir"),
+            (&git_dir, "cr-zone-f-git"),
+            (&chrome_dir, "cr-zone-f-chrome"),
+        ] {
+            let mut bad_pol = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+            bad_pol.scratch_dir = dir.clone();
+            persist_error_run_log(&ws_root, &bad_pol, run_id, "boom");
+            assert!(!dir.join(".runs").exists());
+        }
+
+        // 2. Traversal run_id must be rejected.
+        let normal_scratch = ws_root.join("scratch_ok");
+        fs::create_dir_all(&normal_scratch).unwrap();
+        let mut normal_pol = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+        normal_pol.scratch_dir = normal_scratch;
+        persist_error_run_log(&ws_root, &normal_pol, "../../.eostage", "boom");
+        assert!(!meta_dir.join("combined.log").exists());
+
+        // 3. Symlinked scratch pointing outside workspace must be rejected.
+        #[cfg(unix)]
+        {
+            let symlink_scratch = ws_root.join("scratch");
+            std::os::unix::fs::symlink(&outside, &symlink_scratch).unwrap();
+            let sym_pol = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+            persist_error_run_log(&ws_root, &sym_pol, "cr-symlink", "boom");
+            assert!(!outside.join(".runs").exists());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
