@@ -554,7 +554,7 @@ pub(crate) fn parse_params<T: Default + DeserializeOwned>(s: &Spec) -> Res<T> {
     }
 }
 
-fn run_probe(tx: &dyn Tx, argv: &[&str], c: &Flag) -> Res<RemoteCommandOutput> {
+pub(crate) fn run_probe(tx: &dyn Tx, argv: &[&str], c: &Flag) -> Res<RemoteCommandOutput> {
     let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
     Ok(tx.exec_allowlisted(Cmd::PreflightProbe, &owned, PREFLIGHT_TIMEOUT, c)?)
 }
@@ -827,6 +827,17 @@ pub(crate) fn render_post_qc_script(
     dolphin_export: Option<(&str, u32, u32)>,
     mintpy_dir: Option<&str>,
 ) -> String {
+    render_post_qc_script_with_nisar_qc(s, engine_tag, work_dir, dolphin_export, mintpy_dir, None)
+}
+
+pub(crate) fn render_post_qc_script_with_nisar_qc(
+    s: &Spec,
+    engine_tag: &str,
+    work_dir: &str,
+    dolphin_export: Option<(&str, u32, u32)>,
+    mintpy_dir: Option<&str>,
+    nisar_gunw_freq: Option<&str>,
+) -> String {
     let run_id_json = serde_json::to_string(&s.run_id).unwrap_or_else(|_| "\"\"".into());
     let engine_json = serde_json::to_string(engine_tag).unwrap_or_else(|_| "\"\"".into());
     let sensor_json = serde_json::to_string(&s.sensor).unwrap_or_else(|_| "\"\"".into());
@@ -836,6 +847,10 @@ pub(crate) fn render_post_qc_script(
     let dem_json = serde_json::to_string(&s.zone_r_dem_path).unwrap_or_else(|_| "\"\"".into());
     let mintpy_json = match mintpy_dir {
         Some(d) => serde_json::to_string(d).unwrap_or_else(|_| "None".into()),
+        None => "None".into(),
+    };
+    let nisar_freq_json = match nisar_gunw_freq {
+        Some(f) => serde_json::to_string(f).unwrap_or_else(|_| "\"A\"".into()),
         None => "None".into(),
     };
     let (pol_json, rg_looks, az_looks) = match dolphin_export {
@@ -873,6 +888,8 @@ MINTPY_DIR = Path({mintpy_json}) if {mintpy_json} is not None else None
 DOLPHIN_POL = {pol_json}
 DOLPHIN_RG_LOOKS = {rg_looks}
 DOLPHIN_AZ_LOOKS = {az_looks}
+NISAR_GUNW_FREQ = {nisar_freq_json}
+EARTHSCOPE_IONO_UNCERTAINTY_WARN_RAD = 1.5
 MAX_PULLBACK_BYTES = {max_bytes}
 MIN_PNG_BYTES = 45
 MAX_QUICKLOOK_PNG_BYTES = 512 * 1024
@@ -1528,6 +1545,149 @@ def export_dolphin_pairs(args: argparse.Namespace) -> tuple[int, str, list[str],
     return paired, dem_mode, similarity_files, geom
 
 
+def _read_masked_gunw_array(ds, np, cc_zero=None):
+    arr = np.array(ds[()], dtype=float, copy=True)
+    fv = None
+    if hasattr(ds, "attrs") and "_FillValue" in ds.attrs:
+        fv = ds.attrs["_FillValue"]
+    if fv is not None:
+        try:
+            if hasattr(fv, "flat"):
+                fv = fv.flat[0]
+            elif isinstance(fv, (list, tuple)) and fv:
+                fv = fv[0]
+            fv_f = float(fv)
+            if np.isfinite(fv_f):
+                arr[arr == fv_f] = np.nan
+        except Exception:
+            pass
+    arr[~np.isfinite(arr) | (np.abs(arr) > 1e10)] = np.nan
+    if cc_zero is not None and getattr(cc_zero, "shape", None) == getattr(arr, "shape", None):
+        arr[cc_zero] = np.nan
+    return arr
+
+
+def inspect_nisar_gunw_qc(freq: str) -> dict:
+    result = {{
+        "nisar_gunw_h5_count": 0,
+        "nisar_h5py_available": False,
+        "nisar_frequency": freq,
+        "nisar_gunw_layers_present": {{}},
+        "median_ionosphere_uncertainty_rad": None,
+        "earthscope_iono_uncertainty_warning": False,
+        "range_banding_score": None,
+        "range_banding_detected": False,
+    }}
+    candidates = []
+    seen_files = set()
+    for base_dir in (WORK_DIR, ZONE_W / "outputs"):
+        if not base_dir.is_dir():
+            continue
+        for p in sorted(base_dir.rglob("*.h5")):
+            if not p.is_file() or p.is_symlink() or p.name.lower() in DERIVED_H5_ALLOWLIST:
+                continue
+            key = str(p.resolve())
+            if key not in seen_files:
+                seen_files.add(key)
+                candidates.append(p)
+    if not candidates:
+        return result
+    try:
+        import h5py
+        import numpy as np
+    except Exception:
+        return result
+    result["nisar_h5py_available"] = True
+    layer_names = (
+        "unwrappedPhase",
+        "coherenceMagnitude",
+        "connectedComponents",
+        "ionospherePhaseScreen",
+        "ionospherePhaseScreenUncertainty",
+    )
+    layers_found = {{k: False for k in layer_names}}
+    unc_medians = []
+    banding_scores = []
+    freq_group = f"frequency{{freq}}"
+    gunw_count = 0
+    for h5_path in candidates:
+        try:
+            with h5py.File(h5_path, "r") as h5:
+                bands = [
+                    b for b in ("LSAR", "SSAR")
+                    if f"science/{{b}}/GUNW" in h5 or f"/science/{{b}}/GUNW" in h5
+                ]
+                if not bands:
+                    continue
+                gunw_count += 1
+                seen_groups = set()
+                search_groups = []
+                for band in bands:
+                    ui_path = f"science/{{band}}/GUNW/grids/{{freq_group}}/unwrappedInterferogram"
+                    if ui_path not in h5:
+                        continue
+                    ui_grp = h5[ui_path]
+                    added_pol = False
+                    if hasattr(ui_grp, "keys"):
+                        for pol in sorted(ui_grp.keys()):
+                            sub = ui_grp[pol]
+                            if hasattr(sub, "keys"):
+                                gkey = f"{{ui_path}}/{{pol}}"
+                                if gkey not in seen_groups:
+                                    seen_groups.add(gkey)
+                                    search_groups.append(sub)
+                                    added_pol = True
+                    if not added_pol and ui_path not in seen_groups:
+                        seen_groups.add(ui_path)
+                        search_groups.append(ui_grp)
+                for grp in search_groups:
+                    cc_zero = None
+                    if "connectedComponents" in grp:
+                        layers_found["connectedComponents"] = True
+                        try:
+                            cc_arr = np.asarray(grp["connectedComponents"][()], dtype=float)
+                            cc_zero = cc_arr == 0.0
+                        except Exception:
+                            cc_zero = None
+                    for lname in layer_names:
+                        if lname not in grp:
+                            continue
+                        layers_found[lname] = True
+                        if lname == "ionospherePhaseScreenUncertainty":
+                            arr = _read_masked_gunw_array(grp[lname], np, cc_zero)
+                            valid = arr[np.isfinite(arr) & (arr > 0.0) & (arr < 1e6)]
+                            if valid.size > 0:
+                                unc_medians.append(float(np.median(valid)))
+                        elif lname in ("ionospherePhaseScreen", "unwrappedPhase"):
+                            arr = _read_masked_gunw_array(grp[lname], np, cc_zero)
+                            if arr.ndim == 2 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
+                                col_med = np.nanmedian(arr, axis=0)
+                                row_med = np.nanmedian(arr, axis=1)
+                                col_std = float(np.nanstd(col_med))
+                                row_std = float(np.nanstd(row_med))
+                                if np.isfinite(col_std) and np.isfinite(row_std) and (col_std > 1e-6 or row_std > 1e-6):
+                                    score = max(
+                                        col_std / max(row_std, 1e-3),
+                                        row_std / max(col_std, 1e-3),
+                                    )
+                                    banding_scores.append(score)
+        except Exception:
+            continue
+    result["nisar_gunw_h5_count"] = gunw_count
+    result["nisar_gunw_layers_present"] = layers_found
+    if unc_medians:
+        med_unc = float(np.median(unc_medians))
+        result["median_ionosphere_uncertainty_rad"] = round(med_unc, 6)
+        result["earthscope_iono_uncertainty_warning"] = bool(
+            med_unc > EARTHSCOPE_IONO_UNCERTAINTY_WARN_RAD
+        )
+    if banding_scores:
+        score = float(np.max(banding_scores))
+        result["range_banding_score"] = round(score, 6)
+        result["range_banding_detected"] = bool(score > 2.5)
+    return result
+
+
 def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="EOStage deterministic post-run QC packager.")
     parser.add_argument(
@@ -1616,6 +1776,8 @@ def main(argv: list[str] | None = None) -> None:
     }}
     if acq_geom is not None:
         metrics["acquisition_geometry"] = acq_geom
+    if NISAR_GUNW_FREQ is not None:
+        metrics.update(inspect_nisar_gunw_qc(NISAR_GUNW_FREQ))
     metrics_path = QC_DIR / "qc_metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
