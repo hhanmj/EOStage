@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 
-use crate::process::{spawn_acp_process, AcpChildGuard, AcpProcessSpec};
+use crate::process::{spawn_acp_process, AcpChildGuard, AcpKillHandle, AcpProcessSpec};
 use crate::protocol::{
     ClientCapabilities, ContentBlock, InitializeRequest, InitializeResponse, JsonRpcId,
     JsonRpcMessage, McpServerConfig, PeerInfo, RequestPermissionResponse,
@@ -104,6 +104,7 @@ impl Drop for InFlightPromptGuard {
 
 pub struct AcpClient {
     process: AsyncMutex<AcpChildGuard>,
+    kill_handle: AcpKillHandle,
     transport: AcpTransport,
     initialized: bool,
     in_flight_prompts: Arc<StdMutex<HashMap<String, usize>>>,
@@ -127,11 +128,13 @@ impl AcpClient {
         mpsc::Receiver<InboundRequest>,
     )> {
         let mut process = spawn_acp_process(spec)?;
+        let kill_handle = process.kill_handle();
         let (stdin, stdout, stderr) = process.take_stdio()?;
         let (transport, update_rx, inbound_rx) = AcpTransport::start(stdin, stdout, stderr);
         Ok((
             Self {
                 process: AsyncMutex::new(process),
+                kill_handle,
                 transport,
                 initialized: false,
                 in_flight_prompts: Arc::new(StdMutex::new(HashMap::new())),
@@ -294,6 +297,23 @@ impl AcpClient {
 
     pub fn dropped_updates(&self) -> u64 {
         self.transport.dropped_updates()
+    }
+
+    /// Gracefully terminates the child process tree (`SIGTERM` -> `SIGKILL` ->
+    /// `wait()`) without requiring exclusive ownership of the `AcpClient`.
+    pub async fn shutdown_shared(&self) -> AcpResult<()> {
+        self.process.lock().await.terminate_gracefully().await;
+        Ok(())
+    }
+
+    /// Synchronously kills the child process tree (Unix process group or
+    /// Windows Job Object). Safe to call from synchronous app-exit hooks even
+    /// if another async task holds the process mutex.
+    pub fn force_kill_sync(&self) {
+        self.kill_handle.kill_process_tree_sync();
+        if let Ok(mut guard) = self.process.try_lock() {
+            guard.terminate_immediately();
+        }
     }
 
     pub async fn shutdown(self) -> AcpResult<()> {

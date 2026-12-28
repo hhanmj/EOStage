@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+pub mod acp_host;
+pub mod acp_mcp_bridge;
 mod agent;
 mod app_info;
 mod app_update;
@@ -2207,7 +2209,8 @@ fn run_desktop_with_application_service(
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
         .manage(file_actions::FileThumbnailCache::default())
         .manage(mcp_apps::McpAppHostState::default())
-        .manage(code_runner_commands::ActiveCodeRunRegistry::default());
+        .manage(code_runner_commands::ActiveCodeRunRegistry::default())
+        .manage(acp_host::AcpSessionManager::new());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2513,6 +2516,12 @@ fn run_desktop_with_application_service(
                         .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
                     {
                         cr_state.cancel_all();
+                    }
+                    if let Some(acp_mgr) = window
+                        .app_handle()
+                        .try_state::<acp_host::AcpSessionManager>()
+                    {
+                        acp_mgr.shutdown_all();
                     }
                     nisar_gslc_cmd::cancel_all_jobs();
                     let app_handle = window.app_handle().clone();
@@ -2930,6 +2939,13 @@ fn run_desktop_with_application_service(
             code_runner_commands::code_runner_cancel,
             code_runner_commands::code_runner_get_version_diff,
             code_runner_commands::code_runner_rollback,
+            acp_host::acp_discover_adapters,
+            acp_host::acp_probe_adapter,
+            acp_host::acp_session_start,
+            acp_host::acp_session_prompt,
+            acp_host::acp_session_cancel,
+            acp_host::acp_respond_permission,
+            acp_host::acp_session_close,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

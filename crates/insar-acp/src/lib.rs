@@ -26,7 +26,7 @@ pub type AcpResult<T> = Result<T, AcpError>;
 /// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...`,
 /// `\\?\UNC\server\share`, case-insensitively) returned by `std::fs::canonicalize`
 /// so external child processes and ACP wire payloads receive standard paths.
-pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(after_verbatim) = s.strip_prefix(r"\\?\") {
         if after_verbatim
