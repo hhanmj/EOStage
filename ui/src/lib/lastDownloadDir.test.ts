@@ -725,3 +725,40 @@ test("rollbackLastDownloadDirIfEpoch synchronous disk clear never overtakes a su
     env.restore();
   }
 });
+
+test("rollbackLastDownloadDirIfEpoch fences late save resolution so rejected restore never resurrects rolled-back dir", async () => {
+  const env = installMemoryLocalStorage();
+  try {
+    await hydrateLastDownloadDirFromDesktop(async () => "/data/original");
+    assert.equal(readLastDownloadDir(), "/data/original");
+
+    let resolveA!: (val: string) => void;
+    const tokenA = beginOptimisticLastDownloadDir(
+      "/data/A",
+      () => new Promise((res) => { resolveA = res; }),
+    );
+    assert.ok(tokenA);
+    assert.equal(tokenA.previousDir, "/data/original");
+
+    let rejectRestore!: (err: Error) => void;
+    const rolledBack = rollbackLastDownloadDirIfEpoch(
+      tokenA.epoch,
+      tokenA.previousDir,
+      () => new Promise((_res, rej) => { rejectRestore = rej; }),
+    );
+    assert.equal(rolledBack, true);
+
+    // Late resolution of the rolled-back optimistic save for /data/A arrives
+    // before the restoration write rejects. It must be fenced out.
+    resolveA("/data/A");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    rejectRestore(new Error("restoration write failed"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+  } finally {
+    env.restore();
+  }
+});
