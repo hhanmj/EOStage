@@ -969,6 +969,13 @@ test("Crameri R2-P1-1 & R2-P1-2: InsarBurstColorbar polarity (0% #7e1700 -> 100%
       assert.ok(bg.includes(tc.leftRgb), `mode=${tc.mode} left stop must be ${tc.leftRgb}`);
       assert.ok(bg.includes(tc.rightRgb), `mode=${tc.mode} right stop must be ${tc.rightRgb}`);
       assert.ok(!bg.includes("rgb(5, 48, 97)"), `mode=${tc.mode} must not use inverted legacy RdBu_r`);
+      if (tc.mode === "los_mm") {
+        const captionText = view.getByTestId("insar-burst-colorbar").textContent ?? "";
+        assert.ok(
+          captionText.includes("红 = 远离视线 / 沉降") && captionText.includes("蓝 = 靠近视线 / 抬升"),
+          `los_mm caption must match Crameri roma polarity (red=away/subsidence, blue=toward/uplift), got: ${captionText}`,
+        );
+      }
     } finally {
       view.unmount();
       cleanup();

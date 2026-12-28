@@ -4,6 +4,13 @@
  * Keeps literal hex palette tokens out of TSX components (`w545SettingsTokens` clean).
  */
 
+import {
+  CRAMERI_CANONICAL_BASES,
+  CRAMERI_LEGACY_ALIASES,
+  getCrameriLegendGradient,
+  type CrameriBaseName,
+} from "./crameriColormaps.ts";
+
 export const MINTPY_PLOT_COLORS = {
   grid: "#e2e8f0",
   axis: "#64748b",
@@ -29,103 +36,43 @@ export const PINNED_SERIES_COLORS = [
 ] as const;
 
 export type InsarVelocityColormap =
-  | "roma"
-  | "vik_r"
-  | "berlin_r"
-  | "broc_r"
-  | "cork_r"
-  | "bam"
-  | "batlow"
-  | "batlowW"
-  | "lajolla"
-  | "bilbao"
-  | "oslo"
-  | "lipari"
-  | "glasgow"
-  | "romaO"
-  | "bamO"
-  | "brocO"
-  | "oleron"
-  | "bukavu"
-  | "fes"
+  | CrameriBaseName
+  | `${CrameriBaseName}_r`
   | (string & {});
 
 export const DEFAULT_VELOCITY_COLORMAP: InsarVelocityColormap = "roma";
 
 /**
- * Exact 17-stop Fabio Crameri v8.0.1 `roma` diverging colormap (sampled from SSOT):
+ * 17-stop Fabio Crameri v8.0.1 `roma` diverging colormap derived from SSOT:
  * 0% (negative = subsidence / away) = `#7e1700` (deep red-brown),
- * 50% (zero = stable) = `#c0eac3` (soft neutral),
+ * 50% (zero = stable) = `#c1eac3` (soft neutral),
  * 100% (positive = uplift / toward) = `#033198` (deep blue).
  */
-export const ROMA_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #7e1700 0%, #8f3c0c 6.25%, #9d5818 12.5%, #a97223 18.75%, #b68c32 25%, #c4aa4a 31.25%, #d0ca72 37.5%, #d1e2a1 43.75%, #c0eac3 50%, #a2e5d4 56.25%, #79d2d7 62.5%, #53b8d1 68.75%, #399dc7 75%, #2b84bc 81.25%, #226ab1 87.5%, #194fa5 93.75%, #033198 100%)";
+export const ROMA_LEGEND_GRADIENT = getCrameriLegendGradient("roma");
 
 /**
- * Exact 17-stop Fabio Crameri v8.0.1 `vik_r` diverging colormap (sampled from SSOT):
+ * 17-stop Fabio Crameri v8.0.1 `vik_r` diverging colormap derived from SSOT:
  * 0% (negative = subsidence / away) = `#590008` (deep red),
- * 50% (zero = stable) = `#ebe6e2` (pure warm white),
+ * 50% (zero = stable) = `#ece6e1` (pure warm white),
  * 100% (positive = uplift / toward) = `#001261` (deep blue).
  */
-export const VIK_R_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #590008 0%, #741506 6.25%, #942f06 12.5%, #b3531f 18.75%, #c37243 25%, #cf8e68 31.25%, #dcac90 37.5%, #e9ccba 43.75%, #ebe6e2 50%, #c6dbe6 56.25%, #94bed2 62.5%, #619ebd 68.75%, #307da6 75%, #0c5e92 81.25%, #034481 87.5%, #022b71 93.75%, #001261 100%)";
+export const VIK_R_LEGEND_GRADIENT = getCrameriLegendGradient("vik_r");
 
-export const ROMAO_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #733957 0%, #8b4433 12.5%, #aa752f 25%, #cfbc66 37.5%, #cbe1b3 50%, #8dcccf 62.5%, #5495c0 75%, #585993 87.5%, #723959 100%)";
+export const ROMAO_LEGEND_GRADIENT = getCrameriLegendGradient("romaO");
 
-export const BATLOW_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #011959 0%, #114360 12.5%, #226061 25%, #4d734d 37.5%, #828231 50%, #be9035 62.5%, #f19d6b 75%, #fdb4b4 87.5%, #faccfa 100%)";
+export const BATLOW_LEGEND_GRADIENT = getCrameriLegendGradient("batlow");
 
-export const OSLO_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #010101 0%, #0e1e2e 12.5%, #15395b 25%, #26578c 37.5%, #507bbc 50%, #7b98ca 62.5%, #a2b0ca 75%, #ced1d7 87.5%, #ffffff 100%)";
+export const OSLO_LEGEND_GRADIENT = getCrameriLegendGradient("oslo");
 
 /** Back-compat aliases locked 100% to Crameri `roma` / `vik_r` (no green-core turbo, no inverted RdBu). */
 export const TURBO_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
 export const JET_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
 export const RDBU_R_LEGEND_GRADIENT = VIK_R_LEGEND_GRADIENT;
 
-const CRAMERI_CANONICAL_BASES: Readonly<Record<string, string>> = {
-  roma: "roma",
-  vik: "vik",
-  berlin: "berlin",
-  broc: "broc",
-  cork: "cork",
-  bam: "bam",
-  batlow: "batlow",
-  batloww: "batlowW",
-  lajolla: "lajolla",
-  bilbao: "bilbao",
-  oslo: "oslo",
-  lipari: "lipari",
-  glasgow: "glasgow",
-  romao: "romaO",
-  bamo: "bamO",
-  broco: "brocO",
-  oleron: "oleron",
-  bukavu: "bukavu",
-  fes: "fes",
-};
-
-const LEGACY_COLORMAP_ALIASES: Readonly<Record<string, string>> = {
-  rdbu_r: "vik_r",
-  rdbu: "vik_r",
-  redblue: "vik_r",
-  turbo_r: "roma",
-  turbo: "roma",
-  jet_r: "roma",
-  jet: "roma",
-  rainbow: "roma",
-  viridis: "batlow",
-  twilight_shifted: "romaO",
-  twilight: "romaO",
-  hsv: "romaO",
-  hydro: "oslo",
-};
-
 export function normalizeVelocityColormap(raw?: string | null): InsarVelocityColormap {
   const key = (raw ?? DEFAULT_VELOCITY_COLORMAP).trim().toLowerCase();
   if (!key) return DEFAULT_VELOCITY_COLORMAP;
-  const alias = LEGACY_COLORMAP_ALIASES[key];
+  const alias = CRAMERI_LEGACY_ALIASES[key];
   if (alias) return alias;
   if (key.endsWith("_r")) {
     const base = CRAMERI_CANONICAL_BASES[key.slice(0, -2)];
@@ -138,11 +85,7 @@ export function normalizeVelocityColormap(raw?: string | null): InsarVelocityCol
 
 export function getVelocityColormapGradient(raw?: string | null): string {
   const cmap = normalizeVelocityColormap(raw);
-  if (cmap === "vik_r") return VIK_R_LEGEND_GRADIENT;
-  if (cmap === "romaO") return ROMAO_LEGEND_GRADIENT;
-  if (cmap === "batlow") return BATLOW_LEGEND_GRADIENT;
-  if (cmap === "oslo") return OSLO_LEGEND_GRADIENT;
-  return ROMA_LEGEND_GRADIENT;
+  return getCrameriLegendGradient(cmap);
 }
 
 export const TWILIGHT_SHIFTED_LEGEND_GRADIENT =

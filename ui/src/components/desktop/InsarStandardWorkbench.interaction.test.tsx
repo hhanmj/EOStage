@@ -2215,7 +2215,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   });
   fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
 
-  // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with MintPy RdBu_r sign.
+  // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with Crameri roma polarity.
   fireEvent.click(view.getByTestId("insar-burst-preview-filt-btn"));
   await waitFor(() => {
     assert.equal(view.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "filtered");
@@ -2228,8 +2228,8 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   await waitFor(() => {
     const cb = view.getByTestId("insar-burst-colorbar");
     assert.equal(cb.getAttribute("data-mode"), "los_mm");
-    assert.ok(cb.textContent?.includes("蓝 = 远离视线 / 沉降"));
-    assert.ok(cb.textContent?.includes("红 = 靠近视线 / 抬升"));
+    assert.ok(cb.textContent?.includes("红 = 远离视线 / 沉降"));
+    assert.ok(cb.textContent?.includes("蓝 = 靠近视线 / 抬升"));
   });
   // [Slice-2A] On L3 Geocode node with safe map overlay, exactly ONE Push-to-Map CTA renders (viewport top-right only).
   fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
