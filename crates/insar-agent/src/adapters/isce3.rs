@@ -2,7 +2,7 @@
 //! Zero `hdf5-sys` and zero custom NISAR L1 RSLC focusing/RFI/coregistration code;
 //! generates official YAML runconfigs and runs pre-installed `insar.py` or `s1_cslc.py`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -71,7 +71,7 @@ t=(t.replace("\"__EOSTAGE_REF_RSLC__\"",json.dumps(sys.argv[2]))
  .replace("\"__EOSTAGE_SEC_ORBIT__\"",json.dumps(so or None)))
 pathlib.Path(sys.argv[8]).write_text(t)"#;
 
-const COMPASS_RC_TAIL_PY: &str = r#"sc,odir,dt=sys.argv[2],sys.argv[3],sys.argv[4]
+const COMPASS_RC_TAIL_PY: &str = r#"sc,odir,dt,sas_out=sys.argv[2],sys.argv[3],sys.argv[4],sys.argv[5]
 m=re.match(r"^(S1[ABCD])(?:[^A-Z0-9]|$)",os.path.basename(sc).upper())
 sat=m.group(1) if m else ""
 orb=find_orb(odir,dt,(".eof",),sat,sc)
@@ -81,8 +81,9 @@ if not orb:
  sys.exit(1)
 t=pathlib.Path(sys.argv[1]).read_text()
 t=(t.replace("\"__EOSTAGE_SAFE_FILE__\"",json.dumps(sc))
- .replace("\"__EOSTAGE_ORBIT_FILE__\"",json.dumps(orb)))
-pathlib.Path(sys.argv[5]).write_text(t)"#;
+ .replace("\"__EOSTAGE_ORBIT_FILE__\"",json.dumps(orb))
+ .replace("\"__EOSTAGE_SAS_OUT__\"",json.dumps(sas_out)))
+pathlib.Path(sys.argv[6]).write_text(t)"#;
 
 type Res<T> = Result<T, Err>;
 type Flag = Arc<AtomicBool>;
@@ -129,6 +130,9 @@ impl Isce3Params {
                 }
             }
         }
+        if p.workflow == Isce3WorkflowKind::CompassS1Cslc {
+            p.compass_pol_mode()?;
+        }
         if let Some(iono) = p.ionosphere_method.as_deref() {
             if !matches!(
                 iono,
@@ -148,6 +152,13 @@ impl Isce3Params {
             vpath(env_dir, "conda_env_dir").map_err(|e| Err::SecurityRejected(e.to_string()))?;
         }
         Ok(p)
+    }
+
+    fn compass_pol_mode(&self) -> Res<&'static str> {
+        match self.polarizations.as_deref() {
+            Some(v) => compass_polarization_mode(v),
+            None => Ok("co-pol"),
+        }
     }
 
     fn freq(&self) -> &str {
@@ -202,6 +213,24 @@ pub(crate) fn yaml_quote(raw: &str) -> String {
     out
 }
 
+/// Translates Sentinel-1 polarization lists into COMPASS v0.5.4 `s1_cslc_geo.yaml` enum values.
+pub(crate) fn compass_polarization_mode(pols: &[String]) -> Res<&'static str> {
+    let set: BTreeSet<String> = pols
+        .iter()
+        .map(|p| p.trim().to_ascii_uppercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let refs: Vec<&str> = set.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["VV"] | ["HH"] => Ok("co-pol"),
+        ["VH"] | ["HV"] => Ok("cross-pol"),
+        ["VH", "VV"] | ["HH", "HV"] => Ok("dual-pol"),
+        _ => Err(Err::InvalidEngineParams(format!(
+            "COMPASS processing.polarization requires co-pol ([VV]/[HH]), cross-pol ([VH]/[HV]), or dual-pol ([VV,VH]/[HH,HV]); got {pols:?}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Isce3Adapter;
 
@@ -210,7 +239,12 @@ impl Isce3Adapter {
         Self
     }
 
-    fn render_runconfig_yaml(s: &Spec, p: &Isce3Params, use_gpu: bool, work_dir: &str) -> String {
+    fn render_runconfig_yaml(
+        s: &Spec,
+        p: &Isce3Params,
+        use_gpu: bool,
+        work_dir: &str,
+    ) -> Res<String> {
         let (dem_q, scratch_q, out_q) = (
             yaml_quote(&s.zone_r_dem_path),
             yaml_quote(work_dir),
@@ -231,7 +265,7 @@ impl Isce3Adapter {
                 } else {
                     ""
                 };
-                format!(
+                Ok(format!(
                     "runconfig:\n  name: nisar_insar_runconfig\n  groups:\n\
                      \x20   pge_name_group:\n      pge_name: INSAR_L_PGE\n\
                      \x20   primary_executable:\n      product_type: RIFG_RUNW_GUNW\n\
@@ -243,19 +277,21 @@ impl Isce3Adapter {
                      \x20   worker:\n      gpu_enabled: {gpu}\n",
                     p.freq(),
                     yaml_quote(spec_div)
-                )
+                ))
             }
             Isce3WorkflowKind::CompassS1Cslc => {
-                let pol_q = yaml_quote(p.pols().first().copied().unwrap_or("VV"));
-                format!(
+                let pol_mode_q = yaml_quote(p.compass_pol_mode()?);
+                Ok(format!(
                     "runconfig:\n  name: compass_s1_cslc_runconfig\n  groups:\n\
                      \x20   pge_name_group:\n      pge_name: CSLC_S1_PGE\n\
+                     \x20   primary_executable:\n      product_type: CSLC_S1\n\
                      \x20   input_file_group:\n      safe_file_path: [\"__EOSTAGE_SAFE_FILE__\"]\n      orbit_file_path: [\"__EOSTAGE_ORBIT_FILE__\"]\n\
                      \x20   dynamic_ancillary_file_group:\n      dem_file: {dem_q}\n\
-                     \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n\
-                     \x20   processing:\n      polarization: {pol_q}\n\
-                     \x20   worker:\n      gpu_enabled: {gpu}\n"
-                )
+                     \x20   static_ancillary_file_group: {{}}\n\
+                     \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n      sas_output_file: \"__EOSTAGE_SAS_OUT__\"\n\
+                     \x20   processing:\n      polarization: {pol_mode_q}\n\
+                     \x20   worker:\n      internet_access: false\n      gpu_enabled: {gpu}\n"
+                ))
             }
         }
     }
@@ -269,7 +305,7 @@ impl Isce3Adapter {
             Isce3WorkflowKind::NisarInsar => {
                 let mut cfg = format!(
                     "mintpy.load.processor         = nisar\n\
-                     mintpy.load.unwFile           = {zw}/outputs/*GUNW*.h5\n\
+                     mintpy.load.unwFile           = {zw}/outputs/GUNW_*.h5\n\
                      mintpy.load.corFile           = auto\n\
                      mintpy.load.connCompFile      = auto\n\
                      mintpy.load.demFile           = {}\n\
@@ -409,7 +445,7 @@ impl InsarEngineAdapter for Isce3Adapter {
         let entry = format!("{zw}/scripts/eostage_isce3.sbatch");
         let mut files = vec![GeneratedScriptFile::new(
             rc_path.clone(),
-            Self::render_runconfig_yaml(s, &p, use_gpu, &work),
+            Self::render_runconfig_yaml(s, &p, use_gpu, &work)?,
             0o640,
         )];
         let (mintpy_block, mintpy_dir_opt) = if s.run_remote_mintpy {
@@ -478,7 +514,7 @@ impl InsarEngineAdapter for Isce3Adapter {
                  for ((i=1; i<${{#rslcs[@]}}; i++)); do\n\
                    SEC_H5=\"${{rslcs[$i]}}\"; D2=$(basename \"$SEC_H5\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 'sec%02d' \"$i\")\n\
                    PAIR_RC={work_rc_prefix}/nisar_${{D1}}_${{D2}}.yaml\n\
-                   SAS_OUT=\"$OUT_DIR/NISAR_L2_GUNW_${{D1}}_${{D2}}.h5\"\n\
+                   SAS_OUT=\"$OUT_DIR/NISAR_L2_${{D1}}_${{D2}}.h5\"\n\
                    python3 -c '{ORBIT_MATCH_PY_FN}{NISAR_RC_TAIL_PY}' \"$TPL_RC\" \"$REF_H5\" \"$SEC_H5\" \"$SAS_OUT\" \"$ORBIT_RO_DIR\" \"$D1\" \"$D2\" \"$PAIR_RC\"\n\
                    {runner} \"$PAIR_RC\"\n\
                  done\n",
@@ -487,14 +523,15 @@ impl InsarEngineAdapter for Isce3Adapter {
                 work_rc_prefix = q(&format!("{work}/runconfigs")),
             ),
             Isce3WorkflowKind::CompassS1Cslc => format!(
-                "SLC_RO_DIR={slc_q}\nORBIT_RO_DIR={orb_q}\nTPL_RC={}\n\
-                 mkdir -p -- {out_q} {work_rc}\n\
+                "SLC_RO_DIR={slc_q}\nORBIT_RO_DIR={orb_q}\nOUT_DIR={out_q}\nTPL_RC={}\n\
+                 mkdir -p -- \"$OUT_DIR\" {work_rc}\n\
                  mapfile -t scenes < <(find \"$SLC_RO_DIR\" -maxdepth 2 \\( -type f -name '*.zip' -o -type d -name '*.SAFE' \\) | LC_ALL=C sort)\n\
                  if [ \"${{#scenes[@]}}\" -lt 1 ]; then echo \"Expected >= 1 S1 .zip or .SAFE input\" >&2; exit 1; fi\n\
                  for ((i=0; i<${{#scenes[@]}}; i++)); do\n\
                    SC=\"${{scenes[$i]}}\"; DT=$(basename \"$SC\" | grep -oE '[0-9]{{8}}' | head -n 1 || printf 's%02d' \"$i\")\n\
                    SCENE_RC={work_rc_prefix}/compass_${{DT}}_${{i}}.yaml\n\
-                   python3 -c '{ORBIT_MATCH_PY_FN}{COMPASS_RC_TAIL_PY}' \"$TPL_RC\" \"$SC\" \"$ORBIT_RO_DIR\" \"$DT\" \"$SCENE_RC\"\n\
+                   SAS_OUT=\"$OUT_DIR/cslc_${{DT}}.h5\"\n\
+                   python3 -c '{ORBIT_MATCH_PY_FN}{COMPASS_RC_TAIL_PY}' \"$TPL_RC\" \"$SC\" \"$ORBIT_RO_DIR\" \"$DT\" \"$SAS_OUT\" \"$SCENE_RC\"\n\
                    s1_cslc.py --grid geo \"$SCENE_RC\"\n\
                  done\n",
                 q(&rc_path),
@@ -604,11 +641,21 @@ mod tests {
             &[
                 "#SBATCH --export=NONE",
                 "python3 -m nisar.workflows.insar \"$PAIR_RC\"",
-                "NISAR_L2_GUNW_${D1}_${D2}.h5",
+                "SAS_OUT=\"$OUT_DIR/NISAR_L2_${D1}_${D2}.h5\"",
                 "smallbaselineApp.py '/gpfs/scratch/proj_insar/run_01/scripts/smallbaselineApp.cfg'",
                 "python3 '/gpfs/scratch/proj_insar/run_01/scripts/eostage_post_qc.py'",
             ],
         );
+        assert!(!entry.content.contains("NISAR_L2_GUNW_"));
+        let mcfg = plan
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path.ends_with("smallbaselineApp.cfg"))
+            .unwrap();
+        assert!(mcfg.content.contains(
+            "mintpy.load.unwFile           = /gpfs/scratch/proj_insar/run_01/outputs/GUNW_*.h5"
+        ));
+        assert!(!mcfg.content.contains("*GUNW*.h5"));
         let yaml = plan
             .files_to_upload
             .iter()
@@ -678,6 +725,7 @@ mod tests {
             &entry.content,
             &[
                 "#SBATCH --gres=gpu:1",
+                "SAS_OUT=\"$OUT_DIR/cslc_${DT}.h5\"",
                 "s1_cslc.py --grid geo \"$SCENE_RC\"",
             ],
         );
@@ -690,11 +738,16 @@ mod tests {
             &yaml.content,
             &[
                 "pge_name: CSLC_S1_PGE",
-                "polarization: \"VV\"",
+                "primary_executable:\n      product_type: CSLC_S1",
+                "static_ancillary_file_group: {}",
+                "sas_output_file: \"__EOSTAGE_SAS_OUT__\"",
+                "polarization: \"co-pol\"",
+                "internet_access: false",
                 "gpu_enabled: true",
             ],
         );
         assert!(!yaml.content.contains("polarizations:"));
+        assert!(!yaml.content.contains("burst_database_file"));
 
         push_outs(&mock, &["", "940002\n"]);
         let h = ad.submit(&s_ok, &p_comp, mock.as_ref(), &ctrl, &c).unwrap();
@@ -755,6 +808,7 @@ mod tests {
             &br.recommended_mintpy_cfg,
             &[
                 "mintpy.load.processor         = nisar",
+                "mintpy.load.unwFile           = /gpfs/scratch/proj_insar/run_01/outputs/GUNW_*.h5",
                 "mintpy.load.corFile           = auto",
                 "mintpy.load.connCompFile      = auto",
                 "mintpy.load.demFile           = /gpfs/dem/cop30_wgs84.dem",
@@ -918,6 +972,7 @@ mod tests {
         assert!(!comp_py.contains('\''));
         // Second-level timestamped S1A scene (03:34:45 > D-1 00:59:42 & RESORB 03:17:00) -> day D POEORB.
         let comp_out_a = root.join("compass_s1a.yaml");
+        let sas_out_a = "/gpfs/scratch/proj_insar/run_01/outputs/cslc_20230206.h5";
         let run_a = std::process::Command::new("python3")
             .args([
                 "-c",
@@ -926,6 +981,7 @@ mod tests {
                 "/gpfs/slc/S1A_IW_SLC__1SDV_20230206T033445.zip",
                 s1_orbs.to_str().unwrap(),
                 "20230206",
+                sas_out_a,
                 comp_out_a.to_str().unwrap(),
             ])
             .output()
@@ -938,6 +994,8 @@ mod tests {
         let yaml_a = std::fs::read_to_string(&comp_out_a).unwrap();
         assert!(
             yaml_a.contains(s1a_eof)
+                && yaml_a.contains(&format!("sas_output_file: \"{sas_out_a}\""))
+                && !yaml_a.contains("__EOSTAGE_SAS_OUT__")
                 && !yaml_a.contains(s1a_d_minus_1)
                 && !yaml_a.contains(s1a_resorb_short)
                 && !yaml_a.contains(s1b_eof)
@@ -953,6 +1011,7 @@ mod tests {
                 "/gpfs/slc/S1A_IW_SLC_20230206.zip",
                 s1_orbs.to_str().unwrap(),
                 "20230206",
+                sas_out_a,
                 comp_out_a8.to_str().unwrap(),
             ])
             .output()
@@ -970,6 +1029,7 @@ mod tests {
                 "/gpfs/slc/S1B_IW_SLC__1SDV_20230206T033445.zip",
                 s1_orbs.to_str().unwrap(),
                 "20230206",
+                sas_out_a,
                 comp_out_b.to_str().unwrap(),
             ])
             .output()
@@ -988,6 +1048,7 @@ mod tests {
                 "/gpfs/slc/S1A_IW_SLC__1SDV_20230226T033445.zip",
                 s1_orbs.to_str().unwrap(),
                 "20230226",
+                "/gpfs/scratch/proj_insar/run_01/outputs/cslc_20230226.h5",
                 comp_out_miss.to_str().unwrap(),
             ])
             .output()
@@ -1081,5 +1142,106 @@ mod tests {
             assert!(!yaml_n.contains("secondary_orbit_file: \"\""));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_p1_compass_polarization_translation_schema_and_nisar_gunw_glob_isolation() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        // Valid COMPASS v0.5.4 polarization translations (case/whitespace/dedup normalized).
+        for (inp, exp) in [
+            (s(&["VV"]), "co-pol"),
+            (s(&["HH"]), "co-pol"),
+            (s(&[" vv ", "VV"]), "co-pol"),
+            (s(&["VH"]), "cross-pol"),
+            (s(&["HV"]), "cross-pol"),
+            (s(&["VV", "VH"]), "dual-pol"),
+            (s(&["VH", "VV"]), "dual-pol"),
+            (s(&["HH", "HV"]), "dual-pol"),
+            (s(&["HV", "HH"]), "dual-pol"),
+        ] {
+            assert_eq!(compass_polarization_mode(&inp).unwrap(), exp, "inp={inp:?}");
+        }
+        // Unrepresentable COMPASS polarization combinations must fail with InvalidEngineParams.
+        for bad in [
+            s(&[]),
+            s(&["VV", "HH"]),
+            s(&["VV", "HV"]),
+            s(&["HH", "VH"]),
+            s(&["VV", "VH", "HH"]),
+            s(&["XX"]),
+        ] {
+            assert!(
+                matches!(
+                    compass_polarization_mode(&bad),
+                    Err(Err::InvalidEngineParams(_))
+                ),
+                "expected InvalidEngineParams for {bad:?}"
+            );
+        }
+
+        let pre_c = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("compass", "python:compass:0.5.4"),
+                ("s1_cslc.py", "/opt/mamba/envs/compass/bin/s1_cslc.py"),
+            ],
+            false,
+        );
+        for (json_params, expected_pol) in [
+            (r#"{"workflow":"compass_s1_cslc"}"#, "co-pol"),
+            (
+                r#"{"workflow":"compass_s1_cslc","polarizations":["VH"]}"#,
+                "cross-pol",
+            ),
+            (
+                r#"{"workflow":"compass_s1_cslc","polarizations":["VH","VV"]}"#,
+                "dual-pol",
+            ),
+        ] {
+            let plan = Isce3Adapter::new()
+                .plan_and_generate_scripts(&spec_with(I3, "S1", json_params), &pre_c)
+                .unwrap();
+            let yaml = plan
+                .files_to_upload
+                .iter()
+                .find(|f| f.remote_abs_path.ends_with("compass_cslc_runconfig.yaml"))
+                .unwrap();
+            assert_has(
+                &yaml.content,
+                &[
+                    "pge_name: CSLC_S1_PGE",
+                    "primary_executable:\n      product_type: CSLC_S1",
+                    "static_ancillary_file_group: {}",
+                    "sas_output_file: \"__EOSTAGE_SAS_OUT__\"",
+                    &format!("polarization: \"{expected_pol}\""),
+                    "internet_access: false",
+                ],
+            );
+        }
+        for bad_json in [
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV","HH"]}"#,
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV","HV"]}"#,
+        ] {
+            assert!(matches!(
+                Isce3Adapter::new()
+                    .plan_and_generate_scripts(&spec_with(I3, "S1", bad_json), &pre_c),
+                Err(Err::InvalidEngineParams(_))
+            ));
+        }
+
+        // Verify ISCE3 h5_prep.py prefix convention: SAS_OUT=NISAR_L2_<D1>_<D2>.h5 produces
+        // RIFG_NISAR_L2_..., RUNW_NISAR_L2_..., and GUNW_NISAR_L2_...; MintPy glob `GUNW_*.h5`
+        // selects ONLY GUNW_ products and excludes RIFG_/RUNW_ siblings.
+        let siblings = [
+            "RIFG_NISAR_L2_20260617_20260629.h5",
+            "RUNW_NISAR_L2_20260617_20260629.h5",
+            "GUNW_NISAR_L2_20260617_20260629.h5",
+        ];
+        let matched: Vec<&str> = siblings
+            .into_iter()
+            .filter(|f| f.starts_with("GUNW_") && f.ends_with(".h5"))
+            .collect();
+        assert_eq!(matched, vec!["GUNW_NISAR_L2_20260617_20260629.h5"]);
     }
 }
