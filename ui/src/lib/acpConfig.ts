@@ -540,3 +540,44 @@ export function readSessionExecutionTrack(
 export function acpAdapterKey(adapterId: AcpAdapterId, customId?: string): string {
   return adapterId === "custom" && customId ? `custom:${customId}` : adapterId;
 }
+
+/**
+ * Strips the synthetic `acp-ui-` prefix so backend MCP / code-runner queries
+ * receive the raw ACP session ID; native session IDs pass through unchanged.
+ */
+export function toBackendSessionIdForAcp(
+  sessionId: string | null | undefined,
+): string | null {
+  if (typeof sessionId !== "string") return null;
+  const trimmed = sessionId.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith(ACP_UI_SESSION_PREFIX)) {
+    const stripped = trimmed.slice(ACP_UI_SESSION_PREFIX.length);
+    return stripped || null;
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the `MapWorkspaceId` (`agent:<id>`) for a backend session ID.
+ * When the active UI session is the synthetic ACP counterpart (`acp-ui-<id>`),
+ * maps layers into `agent:acp-ui-<id>` so they appear in the active split map.
+ */
+export function toAgentMapWorkspaceIdForSession(
+  sessionId: string | null | undefined,
+  activeSessionId?: string | null,
+): `agent:${string}` | null {
+  const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!trimmed) {
+    const active = typeof activeSessionId === "string" ? activeSessionId.trim() : "";
+    return active ? `agent:${active}` : null;
+  }
+  if (trimmed.startsWith(ACP_UI_SESSION_PREFIX)) {
+    return `agent:${trimmed}`;
+  }
+  const syntheticCounterpart = `${ACP_UI_SESSION_PREFIX}${trimmed}`;
+  if (activeSessionId === syntheticCounterpart) {
+    return `agent:${syntheticCounterpart}`;
+  }
+  return `agent:${trimmed}`;
+}

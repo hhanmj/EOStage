@@ -171,6 +171,7 @@ import {
   pushGeeArtifactToMap,
   subscribeGeeLayerStore,
   truncateWorkspaceGeeLayersFromSeq,
+  updateGeeMapLayer,
   type GeeArtifactRecord,
   type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
@@ -385,6 +386,8 @@ import {
   resolveTrackSwitchNotice,
   saveSessionExecutionTrack,
   subscribeAcpConfigChanged,
+  toAgentMapWorkspaceIdForSession,
+  toBackendSessionIdForAcp,
   type AcpPickerAdapterItem,
   type AgentExecutionTrack,
 } from "@/lib/acpConfig";
@@ -3489,7 +3492,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const sessionTaskCount = createdTaskCount(sessionWork);
   useEffect(() => {
     const agent = bridge?.agent;
-    if (!activeSessionId) {
+    if (!activeSessionId || isSyntheticAcpUiSessionId(activeSessionId)) {
       setSessionWork(null);
       return;
     }
@@ -3934,7 +3937,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     let cancelled = false;
-    void codeRunnerListScripts(activeWorkspaceV2Id, activeSessionId)
+    void codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))
       .then((list) => {
         if (!cancelled && Array.isArray(list)) setSessionScripts(list);
       })
@@ -3957,9 +3960,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const dedupeKey = `${wsKey}::${event.script_id}::${event.run_id}::${event.lineage_entry_id ?? ""}`;
       if (upsertedCodeRunnerKeysRef.current.has(dedupeKey)) return;
       upsertedCodeRunnerKeysRef.current.add(dedupeKey);
-      const targetMapWorkspaceId: MapWorkspaceId = artifact.session_id
-        ? `agent:${artifact.session_id}`
-        : agentMapWorkspaceId;
+      const targetMapWorkspaceId: MapWorkspaceId =
+        toAgentMapWorkspaceIdForSession(artifact.session_id, activeSessionId) ??
+        agentMapWorkspaceId;
       void upsertCodeRunnerArtifactsToMapLayerRegistry(targetMapWorkspaceId, artifact, event, {
         autoZoom: false,
         workspaceRootDir: sourceWorkspaceRootDir ?? activeWorkspaceRootDir,
@@ -3972,7 +3975,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         });
       setLineageRefreshNonce((n) => n + 1);
     },
-    [activeWorkspaceV2Id, activeWorkspaceRootDir, agentMapWorkspaceId]
+    [activeSessionId, activeWorkspaceV2Id, activeWorkspaceRootDir, agentMapWorkspaceId]
   );
 
   useEffect(() => {
@@ -4083,7 +4086,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   useEffect(() => {
     const reqId = ++steerReqSeqRef.current;
     setSteerQueueItems([]);
-    if (!activeSessionId || !activeRunId) return;
+    if (!activeSessionId || !activeRunId || isSyntheticAcpUiSessionId(activeSessionId)) return;
     void agentRunSteerList(activeSessionId, activeRunId)
       .then((items) => {
         if (reqId !== steerReqSeqRef.current) return;
@@ -4659,7 +4662,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         );
         return;
       }
-      if (!activeSessionId) {
+      if (!activeSessionId || isSyntheticAcpUiSessionId(activeSessionId)) {
         setPendingSessionMode(mode);
         return;
       }
@@ -4684,7 +4687,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       );
       return;
     }
-    if (!activeSessionId) {
+    if (!activeSessionId || isSyntheticAcpUiSessionId(activeSessionId)) {
       setPendingSessionMode(null);
       return;
     }
@@ -4712,7 +4715,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       permissionReqSeqRef.current++;
       await bridge.agent.permissionModeSetGlobal(mode);
       const reqSeq = ++permissionReqSeqRef.current;
-      const refreshed = await bridge.agent.permissionModeGet(activeSessionId || null);
+      const effectivePermSessionId =
+        activeSessionId && !isSyntheticAcpUiSessionId(activeSessionId)
+          ? activeSessionId
+          : null;
+      const refreshed = await bridge.agent.permissionModeGet(effectivePermSessionId);
       if (reqSeq === permissionReqSeqRef.current) {
         setPermissionView(refreshed);
       }
@@ -6745,7 +6752,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onOpenMap: () => openSplitPanel("map"),
                   onFocusBounds: (bounds) => triggerFocusBounds(bounds),
                   onMapLayerLoad: (payload) => {
-                    const targetWorkspace = (payload.mapScope?.trim() || agentMapWorkspaceId) as MapWorkspaceId;
+                    const targetWorkspace: MapWorkspaceId = `agent:${boundUiSessId}`;
                     const layer = payload.layer;
                     const rawBbox = layer.bbox;
                     const validBbox:
@@ -6757,26 +6764,26 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
                         : undefined;
                     const isVector = layer.layerKind === "vector";
-                    const registerFallback = () => {
+                    const handleFallbackOrError = (reason?: string) => {
+                      if (!isVector) {
+                        setActionError(
+                          reason?.trim() || t("errors.bridgeText.localGisRasterPreviewMissing")
+                        );
+                        return;
+                      }
                       registerLayer(
                         targetWorkspace,
                         {
                           id: layer.layerId,
                           title: layer.title,
                           sourceKind: "local_file",
-                          localSubkind: isVector ? "local_vector" : "local_raster",
+                          localSubkind: "local_vector",
                           localPath: layer.sourcePath || null,
-                          renderKind: isVector ? "vector_geojson" : "raster_image",
-                          renderSpec: isVector
-                            ? {
-                                renderKind: "vector_geojson",
-                                data: { type: "FeatureCollection", features: [] },
-                              }
-                            : {
-                                renderKind: "raster_image",
-                                imageUrl: "",
-                                bounds: validBbox ?? [-180, -85, 180, 85],
-                              },
+                          renderKind: "vector_geojson",
+                          renderSpec: {
+                            renderKind: "vector_geojson",
+                            data: { type: "FeatureCollection", features: [] },
+                          },
                           bbox: validBbox ?? null,
                           visible: true,
                           opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
@@ -6797,20 +6804,32 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           if (!isBoundAcpSessionActive()) return;
                           const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
                           if (pushed.ok) {
+                            const layerPatch: { title?: string; opacity?: number } = {};
+                            if (layer.title && layer.title.trim() && layer.title.trim() !== pushed.layer.title) {
+                              layerPatch.title = layer.title.trim();
+                            }
+                            if (typeof layer.opacity === "number" && Number.isFinite(layer.opacity)) {
+                              layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
+                            }
+                            if (Object.keys(layerPatch).length > 0) {
+                              updateGeeMapLayer(pushed.layer.id, layerPatch, targetWorkspace);
+                            }
                             if (layer.flyTo && !validBbox && pushed.layer.bbox) {
                               const [west, south, east, north] = pushed.layer.bbox;
                               triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
                             }
                           } else {
-                            registerFallback();
+                            handleFallbackOrError(pushed.error);
                           }
                         })
-                        .catch(() => {
+                        .catch((err) => {
                           if (!isBoundAcpSessionActive()) return;
-                          registerFallback();
+                          handleFallbackOrError(
+                            explainActionError(err, t("errors.bridgeText.localGisReadFailed"))
+                          );
                         });
                     } else {
-                      registerFallback();
+                      handleFallbackOrError(t("errors.bridgeText.localGisBridgeUnavailable"));
                     }
                   },
                 });
@@ -7225,7 +7244,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setAttachmentError(null);
       if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
       setIsSteering(true);
-      if (activeRunId && bridge?.agent && !isFixtureMode) {
+      if (activeAcpSessionIdRef.current) {
+        try {
+          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+        } catch {
+          // 若当前轮恰好已完成，下方空转监听会自动承接发送
+        }
+      } else if (activeRunId && bridge?.agent && !isFixtureMode) {
         if (activeSessionIdRef.current) {
           threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
           capturePartialStreamOnTerminal(
@@ -7274,7 +7299,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ...(target.workbenchHandoff ? { workbenchHandoff: target.workbenchHandoff } : {}),
       };
       setIsSteering(true);
-      if (activeRunId && bridge?.agent && !isFixtureMode) {
+      if (activeAcpSessionIdRef.current) {
+        try {
+          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+        } catch {
+          // ignore if run just finished
+        }
+      } else if (activeRunId && bridge?.agent && !isFixtureMode) {
         if (activeSessionIdRef.current) {
           threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
           capturePartialStreamOnTerminal(
@@ -7404,6 +7435,42 @@ function saveStoredSessionDraft(key: string, value: string): void {
       });
       return;
     }
+    if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
+      if (activeAcpSessionIdRef.current && activeRunId) {
+        try {
+          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+        } catch {
+          // ignore if ACP session already idle
+        }
+      }
+      clearRetainedPartialsForSession(activeSessionId);
+      setEvents(keptEvents);
+      threadLedger.truncateSessionEventsFrom(activeSessionId, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = activeSessionId;
+      eventsSessionIdRef.current = activeSessionId;
+      eventsRef.current = keptEvents;
+      autoHydratedHistoryBatchesRef.current.clear();
+      const keptSet = new Set(keptBatchIds);
+      setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+      setHydratedBatchScenes([]);
+      setHydratedBatchTotalCount(null);
+      setLocalBatchFilter("all");
+      truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+      await onAgentSessionTruncated?.({
+        sessionId: activeSessionId,
+        beforeSeq,
+        keptBatchIds,
+        restoreWorkspace: true,
+        aoiRestored: false,
+        workspaceRestored: true,
+        cancelledTaskIds: [],
+      });
+      await handleSendText(trimmed, {
+        targetSessionOverride: activeSessionId,
+        attachments: fromWireAttachments(originalAttachments),
+      });
+      return;
+    }
     if (!activeSessionId || !bridge?.agent) return;
     const turnToken = sessionGuard.capture();
     try {
@@ -7502,6 +7569,45 @@ function saveStoredSessionDraft(key: string, value: string): void {
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: restoreWorkspace,
+        workspaceRestored: restoreWorkspace,
+        cancelledTaskIds: [],
+      });
+      setInputText(originalText);
+      const restored = fromWireAttachments(originalAttachments);
+      setComposerAttachments(restored);
+      setAttachmentError(null);
+      setComposerFocusNonce((n) => n + 1);
+      return;
+    }
+    if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
+      if (prevActiveRunId && activeAcpSessionIdRef.current) {
+        try {
+          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+        } catch {
+          // ignore if ACP session already idle
+        }
+      }
+      clearRetainedPartialsForSession(activeSessionId);
+      setEvents(keptEvents);
+      threadLedger.truncateSessionEventsFrom(activeSessionId, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = activeSessionId;
+      eventsSessionIdRef.current = activeSessionId;
+      eventsRef.current = keptEvents;
+      autoHydratedHistoryBatchesRef.current.clear();
+      if (restoreWorkspace) {
+        const keptSet = new Set(keptBatchIds);
+        setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+        setHydratedBatchScenes([]);
+        setHydratedBatchTotalCount(null);
+        setLocalBatchFilter("all");
+        truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+      }
+      await onAgentSessionTruncated?.({
+        sessionId: activeSessionId,
+        beforeSeq,
+        keptBatchIds,
+        restoreWorkspace,
+        aoiRestored: false,
         workspaceRestored: restoreWorkspace,
         cancelledTaskIds: [],
       });

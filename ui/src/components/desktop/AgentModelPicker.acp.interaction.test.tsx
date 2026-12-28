@@ -168,3 +168,71 @@ test("AgentConfirmCard renders generic ACP permission copy and transitions on pr
   );
   assert.ok(view.getByTestId("agent-confirm-approved-badge"));
 });
+
+test("[P2-R2-1] AgentModelPicker clamps left channels pane maxHeight to viewport bottom when side === 'up' with short ACP detail pane", async () => {
+  const origInnerWidth = window.innerWidth;
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+
+  try {
+    const view = render(
+      <AgentModelPicker
+        channels={[officialChannel]}
+        acpAdapters={[geminiAcp]}
+        selectedAcpAdapter={geminiAcp}
+        sessionId="acp-up-clamp-test"
+        ready={true}
+      />,
+    );
+
+    const trigger = view.getByTestId("agent-model-picker-trigger");
+    trigger.getBoundingClientRect = () =>
+      ({
+        top: 750,
+        bottom: 778,
+        left: 900,
+        right: 1080,
+        width: 180,
+        height: 28,
+        x: 900,
+        y: 750,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const card = await waitFor(() => view.getByTestId("model-picker-card"));
+    await waitFor(() => view.getByTestId("model-picker-acp-detail-pane"));
+
+    // Simulate a short ACP detail card anchored above the trigger near viewport bottom (top = 616, height = 126)
+    const modelsTop = 616;
+    card.getBoundingClientRect = () =>
+      ({
+        top: modelsTop,
+        bottom: 742,
+        left: 768,
+        right: 1080,
+        width: 312,
+        height: 126,
+        x: 768,
+        y: modelsTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    const channelsWrapper = await waitFor(() => view.getByTestId("model-picker-channels-wrapper"));
+    const channelsPane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+
+    assert.ok(channelsWrapper.className.includes("top-0"), "left card must stay top-aligned with right card");
+    const parsedMaxHeight = Number.parseFloat(channelsPane.style.maxHeight);
+    assert.ok(Number.isFinite(parsedMaxHeight) && parsedMaxHeight > 0, `expected positive maxHeight, got ${channelsPane.style.maxHeight}`);
+    const safeMargin = 12;
+    assert.ok(
+      modelsTop + parsedMaxHeight <= 800 - safeMargin,
+      `left card bottom (${modelsTop + parsedMaxHeight}) must not exceed viewport bottom minus safeMargin (${800 - safeMargin})`,
+    );
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: origInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});

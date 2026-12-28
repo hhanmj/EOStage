@@ -287,7 +287,7 @@ export function normalizeAcpPermissionRequestToConfirmCard(
         risk_level: event.riskLevel,
         summary_zh: event.summary,
       },
-      approval: { state: "pending" },
+      approval: { state: "pending", decision: "manual" },
       auto_executed: false,
     },
   } as unknown as AgentStreamEvent;

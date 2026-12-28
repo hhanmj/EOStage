@@ -16,6 +16,8 @@ import {
   parseAcpChannelId,
   parseStaticArgsInput,
   resolveTrackSwitchNotice,
+  toAgentMapWorkspaceIdForSession,
+  toBackendSessionIdForAcp,
   validateCustomAcpExecutable,
 } from "../../lib/acpConfig.ts";
 import {
@@ -678,4 +680,78 @@ test("[P1-4] ACP stream segments stay sealed across tool calls and final turn up
   assert.equal(finalized[1].kind, "tool_round");
   assert.equal(finalized[2].kind, "conclusion");
   assert.equal((finalized[2].payload as Record<string, unknown>).text, "Found 3 scenes.");
+});
+
+test("[P1-R2-2] toBackendSessionIdForAcp and toAgentMapWorkspaceIdForSession align ACP session IDs and map scopes", () => {
+  assert.equal(toBackendSessionIdForAcp("acp-ui-sess-42"), "sess-42");
+  assert.equal(toBackendSessionIdForAcp("acp-ui-"), null);
+  assert.equal(toBackendSessionIdForAcp("native-sess-9"), "native-sess-9");
+  assert.equal(toBackendSessionIdForAcp(""), null);
+  assert.equal(toBackendSessionIdForAcp(null), null);
+  assert.equal(toBackendSessionIdForAcp(undefined), null);
+
+  assert.equal(toAgentMapWorkspaceIdForSession("sess-42", "acp-ui-sess-42"), "agent:acp-ui-sess-42");
+  assert.equal(toAgentMapWorkspaceIdForSession("acp-ui-sess-42", "acp-ui-sess-42"), "agent:acp-ui-sess-42");
+  assert.equal(toAgentMapWorkspaceIdForSession("sess-42", "other-native"), "agent:sess-42");
+  assert.equal(toAgentMapWorkspaceIdForSession(null, "acp-ui-sess-42"), "agent:acp-ui-sess-42");
+  assert.equal(toAgentMapWorkspaceIdForSession(null, null), null);
+});
+
+test("[R2-Note] normalizeAcpPermissionRequestToConfirmCard sets approval.decision to manual for outer turn timer pause", () => {
+  const confirmEv = normalizeAcpPermissionRequestToConfirmCard(
+    {
+      sessionId: "acp-sess-timer",
+      requestId: "req-timer-1",
+      source: "mcp",
+      title: "Download scenes",
+      riskLevel: "high",
+      summary: "Download 2 granules",
+      toolName: "eostage_download_scenes",
+      options: [
+        { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-1", name: "Reject", kind: "reject_once" },
+      ],
+    },
+    "acp-run-timer",
+    5,
+  );
+  const approval = (confirmEv.payload as Record<string, unknown>).approval as Record<string, unknown>;
+  assert.deepEqual(approval, { state: "pending", decision: "manual" });
+});
+
+test("[P1-R2-1/P1-R2-2] DesktopAgentWorkbench guards all synthetic acp-ui-* native IPCs and never registers empty imageUrl raster", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    wbContent.includes("if (!activeSessionId || isSyntheticAcpUiSessionId(activeSessionId)) {"),
+    "sessionWork and permission handlers must short-circuit synthetic acp-ui-* sessions",
+  );
+  assert.ok(
+    wbContent.includes("if (!activeSessionId || !activeRunId || isSyntheticAcpUiSessionId(activeSessionId)) return;"),
+    "agentRunSteerList effect must short-circuit synthetic acp-ui-* sessions",
+  );
+  assert.ok(
+    wbContent.includes("codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))"),
+    "codeRunnerListScripts must strip acp-ui- prefix via toBackendSessionIdForAcp",
+  );
+  assert.ok(
+    wbContent.includes("toAgentMapWorkspaceIdForSession(artifact.session_id, activeSessionId)"),
+    "handleCodeRunnerArtifactUpdated must align artifact map scope via toAgentMapWorkspaceIdForSession",
+  );
+  assert.ok(
+    wbContent.includes("const targetWorkspace: MapWorkspaceId = `agent:${boundUiSessId}`;"),
+    "onAcpMapLayerLoad must target agent:${boundUiSessId} instead of payload.mapScope",
+  );
+  assert.equal(
+    wbContent.includes('imageUrl: ""'),
+    false,
+    "onAcpMapLayerLoad must never register an empty raster with imageUrl: ''",
+  );
+  const acpCancelCalls = wbContent.match(/acpSessionCancel\(\{\s*sessionId:\s*activeAcpSessionIdRef\.current\s*\}\)/g) ?? [];
+  assert.ok(
+    acpCancelCalls.length >= 5,
+    `Expected >= 5 acpSessionCancel calls (cancel, steer, steerQueued, editResend, revertAndEdit), found ${acpCancelCalls.length}`,
+  );
 });

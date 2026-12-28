@@ -519,25 +519,17 @@ export function AgentModelPicker({
       let channelsMaxHeight = maxHeight;
       if (side === "up" && bottom !== null) {
         const cardBottomFromTop = vh - bottom;
-        const isViewingAcpDetail = Boolean(
-          menuEl?.querySelector('[data-testid="model-picker-acp-detail-pane"]'),
-        );
-        if (isViewingAcpDetail) {
-          const availableAboveBottom = Math.floor(cardBottomFromTop - topInset);
-          channelsMaxHeight = Math.max(0, Math.min(maxHeight, availableAboveBottom));
-        } else {
-          const cardRect = cardEl?.getBoundingClientRect();
-          const measuredCardHeight =
-            cardRect && cardRect.height > 0
-              ? Math.min(maxHeight, cardRect.height)
-              : Math.min(maxHeight, desiredHeight);
-          const modelsTop =
-            cardRect && cardRect.height > 0 && cardRect.top > 0
-              ? cardRect.top
-              : Math.max(topInset, cardBottomFromTop - measuredCardHeight);
-          const availableBelowModelsTop = Math.floor(vh - modelsTop - safeMargin);
-          channelsMaxHeight = Math.max(0, Math.min(maxHeight, availableBelowModelsTop));
-        }
+        const cardRect = cardEl?.getBoundingClientRect();
+        const measuredCardHeight =
+          cardRect && cardRect.height > 0
+            ? Math.min(maxHeight, cardRect.height)
+            : Math.min(maxHeight, desiredHeight);
+        const modelsTop =
+          cardRect && cardRect.height > 0 && cardRect.top > 0
+            ? cardRect.top
+            : Math.max(topInset, cardBottomFromTop - measuredCardHeight);
+        const availableBelowModelsTop = Math.floor(vh - modelsTop - safeMargin);
+        channelsMaxHeight = Math.max(0, Math.min(maxHeight, availableBelowModelsTop));
       }
       const next: PopoverLayoutState = {
         fixed: true,
@@ -1079,6 +1071,7 @@ export function AgentModelPicker({
     canShowSideBySide,
     resolvedChannelId,
     viewingAcpAdapterId,
+    selectedAcpAdapter?.channelId,
     filteredModels.length,
     hasOfficialSyncStatus,
     clearChannelHoverCloseTimer,
