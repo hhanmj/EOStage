@@ -200,6 +200,8 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
       return t("panels.hyp3.manifestSourceLicsar");
     case "aria_gunw":
       return t("panels.hyp3.manifestSourceAriaGunw");
+    case "nisar_gunw":
+      return t("panels.hyp3.manifestSourceNisarGunw");
     case "opera":
       return t("panels.hyp3.manifestSourceOpera");
     case "egms":

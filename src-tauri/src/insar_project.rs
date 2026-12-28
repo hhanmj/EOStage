@@ -107,6 +107,7 @@ impl InsarSopRecipeId {
 pub enum InsarL2EngineKind {
     RustLocal,
     Hyp3Cloud,
+    NisarL2Local,
     ExternalIngest,
 }
 
@@ -553,7 +554,11 @@ fn mintpy_l3_nodes(upstream_of_load_data: &str) -> Vec<InsarSopNode> {
             locked_params: vec![s("input_format")],
             default_params: BTreeMap::from([(s("input_format"), json_str("hyp3_geotiff"))]),
             upstream_node_ids: vec![s(upstream_of_load_data)],
-            affected_param_keys: vec![],
+            affected_param_keys: vec![
+                s("nisar_apply_ionosphere_correction"),
+                s("nisar_frequency"),
+                s("nisar_polarization"),
+            ],
         },
         InsarSopNode {
             node_id: s("modify_network"),
@@ -882,11 +887,18 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
             description_key: s("panels.insarSop.sop04Desc"),
             default_l2_engine: InsarL2EngineKind::ExternalIngest,
             engine_support_state: InsarEngineSupportState::Executable,
-            allowed_l2_engines: vec![InsarSopEngineOption {
-                engine: InsarL2EngineKind::ExternalIngest,
-                support_state: InsarEngineSupportState::Executable,
-                label_key: s("panels.insarSop.engineExternalIngest"),
-            }],
+            allowed_l2_engines: vec![
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::ExternalIngest,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineExternalIngest"),
+                },
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::NisarL2Local,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineNisarL2Local"),
+                },
+            ],
             nodes: sop4_nodes,
         },
     ]
@@ -1732,6 +1744,23 @@ fn params_from_effective_map(
         }),
         tropo_method: get_str("tropo_method"),
         inversion_weight_func: get_str("inversion_weight_func"),
+        nisar_apply_ionosphere_correction: get_bool("nisar_apply_ionosphere_correction"),
+        nisar_frequency: get_str("nisar_frequency").map(|s| {
+            let up = s.to_ascii_uppercase();
+            if up == "B" || up == "FREQUENCYB" {
+                "B".to_owned()
+            } else {
+                "A".to_owned()
+            }
+        }),
+        nisar_polarization: get_str("nisar_polarization").and_then(|s| {
+            let up = s.to_ascii_uppercase();
+            if up == "AUTO" {
+                None
+            } else {
+                Some(up)
+            }
+        }),
         ..Default::default()
     }
 }
@@ -2552,7 +2581,24 @@ fn aggregate_stage_qc_reports(
     let mode_quality_pair = ws_pair
         .as_ref()
         .and_then(|(_, md)| read_mode_quality_lite(md));
-    let cfg_params = params_from_effective_map(effective_params);
+    let mut cfg_params = params_from_effective_map(effective_params);
+    let cfg_is_nisar = ws_pair.as_ref().is_some_and(|(_, md)| {
+        fs::read_to_string(md.join("smallbaselineApp.cfg"))
+            .ok()
+            .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gunw"))
+    });
+    let is_nisar_workspace = linked_stack
+        .is_some_and(|s| s.source_kind == crate::ifg_manifest::IfgSourceKind::NisarGunw)
+        || manifest.active_l2_engine == InsarL2EngineKind::NisarL2Local
+        || cfg_is_nisar;
+    if is_nisar_workspace {
+        if cfg_params.nisar_apply_ionosphere_correction.is_none() {
+            cfg_params.nisar_apply_ionosphere_correction = Some(true);
+        }
+        if cfg_params.nisar_frequency.is_none() {
+            cfg_params.nisar_frequency = Some("A".to_owned());
+        }
+    }
     let (custom_cfg_hash, custom_cfg_tropo) = ws_pair
         .as_ref()
         .map(|(_, md)| resolve_custom_cfg_context(md, run_status_pair.as_ref().map(|(rs, _)| rs)))
@@ -3217,7 +3263,31 @@ fn aggregate_stage_qc_reports(
                 }
             }
             "l2_stack_prepare" => {
-                if manifest.linked_manifest_id.is_none() {
+                let mut status_override_block = false;
+                if let Some((rs, _)) = run_status_pair.as_ref() {
+                    if rs.state == "failed"
+                        && matches!(
+                            rs.current_step.as_deref(),
+                            Some("probe" | "clip_align" | "adapt_nisar_gunw")
+                        )
+                    {
+                        blocking_error = Some(
+                            rs.error
+                                .as_ref()
+                                .map(|e| format!("[{}] {}", e.code, e.summary))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Stage `{}` failed",
+                                        rs.current_step.as_deref().unwrap_or("l2_stack_prepare")
+                                    )
+                                }),
+                        );
+                        status_override_block = true;
+                    }
+                }
+                if status_override_block {
+                    StageQcStatus::Block
+                } else if manifest.linked_manifest_id.is_none() {
                     StageQcStatus::Pending
                 } else if let Some(stack) = linked_stack {
                     metrics.insert(s("product_count"), serde_json::json!(stack.product_count));
@@ -10074,5 +10144,151 @@ mod tests {
         assert_eq!(l2_empty.status, StageQcStatus::Warn);
         assert!(!l2_empty.warnings.is_empty());
         assert!(l2_empty.info_notes.is_empty());
+    }
+
+    #[test]
+    fn nisar_l2_local_inspect_matches_load_data_fingerprint_and_blocks_adapt_failure() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let ws = proj_root.join("nisar_ws");
+        let adapted = ws.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        let pair_dir = adapted.join("pair1");
+        let mintpy_dir = ws.join("mintpy");
+        let stages_dir = mintpy_dir.join(".eostage").join("stages");
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::create_dir_all(mintpy_dir.join("inputs")).unwrap();
+        fs::write(pair_dir.join("pair1_unw_phase.tif"), b"unw").unwrap();
+        fs::write(pair_dir.join("pair1_corr.tif"), b"corr").unwrap();
+        fs::write(
+            mintpy_dir.join("inputs").join("ifgramStack.h5"),
+            b"synthetic-stack",
+        )
+        .unwrap();
+        fs::write(
+            mintpy_dir.join("smallbaselineApp.cfg"),
+            "# EOStage-Source: nisar_l2_gunw\nmintpy.load.processor = nisar\n",
+        )
+        .unwrap();
+
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "NISAR Parity Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop04ExternalTimeseries),
+                active_l2_engine: Some(InsarL2EngineKind::NisarL2Local),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let pair_sigs = collect_relative_pair_signature(&adapted);
+        assert!(!pair_sigs.is_empty());
+        let expected_params = InsarPipelineConfigParams {
+            nisar_apply_ionosphere_correction: Some(true),
+            nisar_frequency: Some("A".to_owned()),
+            nisar_polarization: None,
+            network_coherence_based: Some(true),
+            network_min_coherence: Some(0.45),
+            network_keep_min_span_tree: Some(true),
+            unwrap_error_method: Some("no".to_owned()),
+            tropo_method: Some("no".to_owned()),
+            inversion_weight_func: Some("var".to_owned()),
+            ..Default::default()
+        };
+        let load_fp = compute_stage_fingerprint_with_context(
+            "load_data",
+            "root",
+            &pair_sigs,
+            &[],
+            &expected_params,
+            None,
+            None,
+        );
+        fs::write(
+            stages_dir.join("load_data.done.json"),
+            serde_json::json!({
+                "schema_version": 2,
+                "step": "load_data",
+                "fingerprint": load_fp,
+                "prev_fingerprint": "root",
+                "duration_ms": 120,
+                "completed_at": "2026-12-27T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let load_qc = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "load_data")
+            .unwrap();
+        assert!(
+            matches!(load_qc.status, StageQcStatus::Pass | StageQcStatus::Cached),
+            "expected Pass/Cached, got {:?} (warnings={:?})",
+            load_qc.status,
+            load_qc.warnings
+        );
+        assert!(!load_qc.stale_due_to_override);
+
+        // Failing during `adapt_nisar_gunw` must mark `l2_stack_prepare` as Block.
+        fs::write(
+            mintpy_dir.join(".eostage").join("run_status.json"),
+            serde_json::json!({
+                "run_id": "run-fail",
+                "workspace_dir": ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "failed",
+                "current_step": "adapt_nisar_gunw",
+                "stages": [],
+                "cfg_path": mintpy_dir.join("smallbaselineApp.cfg").to_string_lossy(),
+                "updated_at": "2026-12-27T00:01:00Z",
+                "error": {
+                    "code": "NISAR_GUNW_UNSUPPORTED_CRS",
+                    "summary": "unsupported polar projection",
+                    "actionable_fix": "reproject to UTM",
+                    "auto_recoverable": false
+                },
+                "logs_tail": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let insp_fail = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let prep_qc = insp_fail
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_stack_prepare")
+            .unwrap();
+        assert_eq!(prep_qc.status, StageQcStatus::Block);
+        assert!(prep_qc
+            .blocking_error
+            .as_deref()
+            .is_some_and(|e| e.contains("NISAR_GUNW_UNSUPPORTED_CRS")));
     }
 }

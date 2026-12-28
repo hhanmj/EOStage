@@ -9,6 +9,7 @@ export type IfgSourceKind =
   | "local_dir"
   | "licsar"
   | "aria_gunw"
+  | "nisar_gunw"
   | "opera"
   | "egms"
   | "local_isce";

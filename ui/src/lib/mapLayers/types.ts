@@ -25,7 +25,8 @@ export type MapLayerRenderKind =
   | "raster_tiles"
   | "raster_image"
   | "vector_geojson"
-  | "deck_layer";
+  | "deck_layer"
+  | "hillshade_mdow";
 
 export type MapLayerAnchorSlot =
   | "basemap"
@@ -74,9 +75,18 @@ export interface MapLayerProvenance {
   createdAt: number;
 }
 
+/**
+ * Raster blend mode for deformation overlays composited over a terrain
+ * hillshade basemap. `multiply` darkens the deformation raster against the
+ * MDOW shading so valley ridges read clearly through the color ramp.
+ */
+export type MapLayerBlendMode = "normal" | "multiply";
+
 export interface MapLayerStyle {
   opacity: number;
   visible: boolean;
+  /** Raster blend mode used when compositing over the terrain hillshade. */
+  blendMode?: MapLayerBlendMode;
   vectorFillColor?: string;
   vectorStrokeColor?: string;
   vectorStrokeWidth?: number;
@@ -122,11 +132,33 @@ export interface DeckLayerRenderSpec {
   deckProps: Record<string, unknown>;
 }
 
+/**
+ * Multi-Directional Oblique Weighting (MDOW) hillshade basemap spec.
+ *
+ * Follows Mark (1992): four illumination azimuths weighted by slope aspect,
+ * composited into a single 8-bit grayscale WebMercator overlay placed directly
+ * beneath deformation rasters so Multiply blending reads terrain structure
+ * cleanly.
+ */
+export interface HillshadeMdowRenderSpec {
+  renderKind: "hillshade_mdow";
+  imageUrl: string;
+  bounds: BboxTuple;
+  coordinates?: [[number, number], [number, number], [number, number], [number, number]];
+  /** Illumination azimuths in degrees (default [225, 270, 315, 360]). */
+  azimuths?: number[];
+  /** Sun altitude in degrees (default 35). */
+  altitudeDeg?: number;
+  /** Vertical exaggeration applied to the DEM before shading. */
+  zFactor?: number;
+}
+
 export type MapLayerRenderSpec =
   | RasterTilesRenderSpec
   | RasterImageRenderSpec
   | VectorGeoJsonRenderSpec
-  | DeckLayerRenderSpec;
+  | DeckLayerRenderSpec
+  | HillshadeMdowRenderSpec;
 
 export interface MapLayerRecordBase {
   id: string;
@@ -184,6 +216,14 @@ export interface InsarDeckLayerRecord extends MapLayerRecordBase {
   sourceKind: "insar_deck";
   insarProjectId: string;
   productKind?: string;
+  /** Study-area empirical preset that produced this deck layer. */
+  presetId?: string;
+  /** Reference point used for deformation sign convention (lat, lon). */
+  referenceLatLon?: [number, number];
+  /** Symmetric colormap ceiling in mm/yr for balanced red-blue ramps. */
+  colormapSymmetricMaxMmYr?: number;
+  /** MintPy workspace backing this deck layer (for time-series probes). */
+  mintpyWorkspaceDir?: string;
 }
 
 export type MapLayerRecord =

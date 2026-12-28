@@ -1233,7 +1233,7 @@ mod tests {
                 valid_fraction: Some(0.95),
                 crs: Some("EPSG:32649".into()),
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         let e2 = LineageEntry {
             schema_version: 1,
@@ -1260,7 +1260,7 @@ mod tests {
                 valid_fraction: Some(0.98),
                 crs: Some("EPSG:32649".into()),
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         append_lineage_entry(&lineage_path, e1).unwrap();
         append_lineage_entry(&lineage_path, e2).unwrap();
@@ -1376,7 +1376,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 10,
             outputs: vec![],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         append_lineage_entry(&lineage_path, bad_entry).unwrap();
         let err = export_workspace_lineage(&ws, &LineageExportOptions::default()).unwrap_err();
@@ -1408,7 +1408,7 @@ mod tests {
                 valid_fraction: None,
                 crs: None,
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         let out_err =
             export_entries_to_bundle(&[bad_out], &LineageExportOptions::default()).unwrap_err();
@@ -1475,7 +1475,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 10,
             outputs: vec![],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         let inj_err =
             export_entries_to_bundle(&[bad_alias_entry], &LineageExportOptions::default())
@@ -1501,7 +1501,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 10,
             outputs: vec![],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         append_lineage_entry(&ws.join(".eostage/lineage.jsonl"), good_entry).unwrap();
 
@@ -1572,7 +1572,7 @@ mod tests {
                 valid_fraction: Some(0.9),
                 crs: Some("EPSG:32649".into()),
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         let e2 = LineageEntry {
             schema_version: 1,
@@ -1604,7 +1604,7 @@ mod tests {
                 valid_fraction: Some(0.95),
                 crs: Some("EPSG:32649".into()),
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
 
         let bundle = export_entries_to_bundle(&[e1, e2], &LineageExportOptions::default()).unwrap();
@@ -1695,7 +1695,7 @@ mod tests {
                     crs: Some("EPSG:32649".into()),
                 },
             ],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
         let e2 = LineageEntry {
             schema_version: 1,
@@ -1722,7 +1722,7 @@ mod tests {
                 valid_fraction: Some(1.0),
                 crs: Some("EPSG:32649".into()),
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
 
         let bundle = export_entries_to_bundle(&[e1, e2], &LineageExportOptions::default()).unwrap();
@@ -1837,7 +1837,7 @@ mod tests {
                     valid_fraction: None,
                     crs: None,
                 }],
-                prev_entry_sha256: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1868,7 +1868,7 @@ mod tests {
                     valid_fraction: None,
                     crs: None,
                 }],
-                prev_entry_sha256: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1930,7 +1930,7 @@ mod tests {
                     valid_fraction: None,
                     crs: None,
                 }],
-                prev_entry_sha256: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1986,7 +1986,7 @@ mod tests {
                     exit_code: 0,
                     duration_ms: 10,
                     outputs: vec![],
-                    prev_entry_sha256: String::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2010,7 +2010,7 @@ mod tests {
                     exit_code: 0,
                     duration_ms: 10,
                     outputs: vec![],
-                    prev_entry_sha256: String::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();

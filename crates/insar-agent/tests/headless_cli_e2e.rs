@@ -147,6 +147,7 @@ fn seed_verified_lineage_workspace(tag: &str) -> PathBuf {
             crs: Some("EPSG:32650".to_owned()),
         }],
         prev_entry_sha256: String::new(),
+        code_runner_meta: None,
     };
     append_lineage_entry(&lineage_path, mk_entry("lin-001", "run-001")).expect("append lin-001");
     append_lineage_entry(&lineage_path, mk_entry("lin-002", "run-002")).expect("append lin-002");
@@ -869,7 +870,7 @@ fn workspace_root_confinement_validated_at_startup_and_enforced_in_serve_and_mcp
             exit_code: 0,
             duration_ms: 10,
             outputs: vec![],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         },
     )
     .expect("append lineage");
@@ -1475,7 +1476,7 @@ fn lineage_verify_fails_closed_on_empty_ledger_tampered_artifacts_and_symlink_ex
                     crs: None,
                 },
             ],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         },
     )
     .expect("append entry");
@@ -1797,7 +1798,7 @@ fn lineage_verify_checks_present_artifacts_against_latest_recorded_version() {
                 valid_fraction: None,
                 crs: None,
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         },
     )
     .expect("append run 1");
@@ -1840,7 +1841,7 @@ fn lineage_verify_checks_present_artifacts_against_latest_recorded_version() {
                 valid_fraction: None,
                 crs: None,
             }],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         },
     )
     .expect("append run 2");

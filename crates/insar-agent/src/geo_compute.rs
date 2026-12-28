@@ -53,7 +53,7 @@ impl From<std::io::Error> for GeoComputeError {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeoComputeInput {
     pub workspace_id: String,
@@ -95,7 +95,7 @@ pub enum GeoComputeStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeoComputeScriptInfo {
     pub rel_path: String,
     pub sha256: String,
@@ -206,7 +206,7 @@ pub struct LineageOutput {
     pub crs: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LineageEntry {
     pub schema_version: u32,
     pub lineage_entry_id: String,
@@ -224,6 +224,8 @@ pub struct LineageEntry {
     pub duration_ms: u64,
     pub outputs: Vec<LineageOutput>,
     pub prev_entry_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_runner_meta: Option<crate::script_artifact::CodeRunnerLineageMeta>,
 }
 
 /// JSON Schema describing the `geo_compute` tool input for model wire calls.
@@ -1222,7 +1224,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 42,
             outputs: vec![],
-            prev_entry_sha256: String::new(),
+            ..Default::default()
         };
 
         let e1 = append_lineage_entry(&lineage_path, sample("lin-1", "run-1")).unwrap();
@@ -1274,7 +1276,7 @@ mod tests {
                         exit_code: 0,
                         duration_ms: 1,
                         outputs: vec![],
-                        prev_entry_sha256: String::new(),
+                        ..Default::default()
                     };
                     append_lineage_entry(&p, entry).expect("concurrent append ok");
                 }
@@ -1447,5 +1449,25 @@ mod tests {
         }))
         .unwrap();
         assert!(opt_in_parsed.allow_constant_mask);
+    }
+
+    #[test]
+    fn lineage_entry_backward_compat_deserializes_legacy_jsonl_and_chains_code_runner_meta() {
+        let dir = temp_dir("lineage-legacy-compat");
+        let path = dir.join(".eostage").join("lineage.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = json!({"schema_version":1,"lineage_entry_id":"lin-1","run_id":"run-1","workspace_id":"ws-1","timestamp_utc":"2026-12-20T00:00:00Z","target_id":"local","inputs":[],"script":{"rel_path":"old.py","sha256":"a".repeat(64)},"args":[],"env_fingerprint":EnvFingerprint::default(),"exit_code":0,"duration_ms":10,"outputs":[],"prev_entry_sha256":"0".repeat(64)}).to_string();
+        fs::write(&path, format!("{legacy}\n")).unwrap();
+        let mut next: LineageEntry = serde_json::from_str(&legacy).unwrap();
+        assert!(next.code_runner_meta.is_none() && verify_lineage_chain(&path).unwrap() == 1);
+        next.lineage_entry_id = "lin-2".into();
+        next.prev_entry_sha256.clear();
+        next.code_runner_meta = Some(serde_json::from_value(json!({"script_id":"ndvi","script_version":1,"compute_target":{"kind":"cloud_gee","language":"python","bbox":[117.0,31.0,118.0,32.0]},"source_kind":"gee_cloud","approval_id":"gee-appr-1"})).unwrap());
+        let app = append_lineage_entry(&path, next).unwrap();
+        assert_eq!(
+            (app.prev_entry_sha256, verify_lineage_chain(&path).unwrap()),
+            (sha256_hex(legacy.as_bytes()), 2)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

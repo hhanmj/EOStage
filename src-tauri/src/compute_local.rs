@@ -948,9 +948,12 @@ fn check_scratch_budget(
     Ok(())
 }
 
+/// Real-time streaming log callback receiving `(stream_name, line)`.
+pub type StreamLogSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Terminates the child process group on Unix (`SIGTERM` -> up to `grace` ->
 /// `SIGKILL`), or kills the child process directly on Windows.
-fn terminate_child_with_grace(child: &mut Child, grace: Duration) {
+pub(crate) fn terminate_child_with_grace(child: &mut Child, grace: Duration) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -1003,27 +1006,42 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     reader: R,
     max_bytes: usize,
 ) -> thread::JoinHandle<(String, bool)> {
+    spawn_pipe_reader_with_sink(reader, max_bytes, "stdout", None)
+}
+
+pub(crate) fn spawn_pipe_reader_with_sink<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+    stream_name: &'static str,
+    log_sink: Option<StreamLogSink>,
+) -> thread::JoinHandle<(String, bool)> {
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut truncated = false;
-        let mut chunk = [0u8; 8192];
-        let mut reader = reader;
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if buf.len() < max_bytes {
-                        let take = (max_bytes - buf.len()).min(n);
-                        buf.extend_from_slice(&chunk[..take]);
-                        if take < n {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
+        let (mut buf, mut pending, mut truncated, mut chunk) =
+            (Vec::new(), Vec::new(), false, [0u8; 8192]);
+        let flush = |sink: &StreamLogSink, line: &mut Vec<u8>| {
+            sink(
+                stream_name,
+                String::from_utf8_lossy(line).trim_end_matches('\r'),
+            );
+            line.clear();
+        };
+        while let Ok(n @ 1..) = reader.read(&mut chunk) {
+            let slice = &chunk[..n];
+            let take = max_bytes.saturating_sub(buf.len()).min(n);
+            buf.extend_from_slice(&slice[..take]);
+            truncated |= take < n;
+            if let Some(sink) = log_sink.as_ref() {
+                for &b in slice {
+                    if b == b'\n' {
+                        flush(sink, &mut pending);
+                    } else if pending.len() < 8192 {
+                        pending.push(b);
                     }
                 }
-                Err(_) => break,
             }
+        }
+        if let Some(sink) = log_sink.as_ref().filter(|_| !pending.is_empty()) {
+            flush(sink, &mut pending);
         }
         (String::from_utf8_lossy(&buf).into_owned(), truncated)
     })
@@ -1323,6 +1341,7 @@ impl LocalHostTarget {
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
         readonly_verify: bool,
+        log_sink: Option<&StreamLogSink>,
     ) -> Result<(ComputeExecutionResult, bool, &'static str), ComputeTargetError> {
         let extra_env = filter_extra_env(&req.extra_env)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
@@ -1502,14 +1521,12 @@ impl LocalHostTarget {
         let mut child = cmd
             .spawn()
             .map_err(|e| ComputeTargetError::ExecutionFailed(format!("spawn failed: {e}")))?;
-        let stdout_handle = child
-            .stdout
-            .take()
-            .map(|out| spawn_pipe_reader(out, MAX_LOG_OUTPUT_BYTES * 4));
-        let stderr_handle = child
-            .stderr
-            .take()
-            .map(|err| spawn_pipe_reader(err, MAX_LOG_OUTPUT_BYTES * 4));
+        let stdout_handle = child.stdout.take().map(|out| {
+            spawn_pipe_reader_with_sink(out, MAX_LOG_OUTPUT_BYTES * 4, "stdout", log_sink.cloned())
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            spawn_pipe_reader_with_sink(err, MAX_LOG_OUTPUT_BYTES * 4, "stderr", log_sink.cloned())
+        });
 
         let timeout = Duration::from_millis(req.timeout_ms);
         let mut timed_out = false;
@@ -1639,7 +1656,7 @@ impl ComputeTarget for LocalHostTarget {
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ComputeExecutionResult, ComputeTargetError> {
-        self.execute_with_details(req, cancel_flag, false)
+        self.execute_with_details(req, cancel_flag, false, None)
             .map(|(r, _, _)| r)
     }
 }
@@ -1716,10 +1733,55 @@ pub fn execute_geo_compute_request_with_context(
     session_id: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
     aoi_bbox_wgs84: Option<[f64; 4]>,
+    circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
+) -> Result<GeoComputeOutput, String> {
+    execute_geo_compute_request_with_stream(
+        app_data_dir,
+        workspace_policy,
+        mount_bindings,
+        input,
+        session_id,
+        cancel_flag,
+        aoi_bbox_wgs84,
+        circuit_breaker,
+        None,
+        None,
+        None,
+    )
+}
+
+fn validate_run_id_override(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    ok.then(|| trimmed.to_owned()).ok_or_else(|| {
+        "GEO_COMPUTE_INVALID_RUN_ID: run_id must match [A-Za-z0-9_-]{1,96}".to_owned()
+    })
+}
+
+/// Streaming-enabled `geo_compute` entrypoint that forwards real-time stdout/stderr
+/// lines to an optional `log_sink`, records optional `CodeRunnerLineageMeta`, and
+/// optionally preserves a caller-supplied `run_id_override`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_geo_compute_request_with_stream(
+    app_data_dir: &Path,
+    workspace_policy: &WorkspacePathPolicy,
+    mount_bindings: &[insar_agent::compute_target::MountBinding],
+    input: &GeoComputeInput,
+    session_id: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
     mut circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
+    log_sink: Option<StreamLogSink>,
+    code_runner_meta: Option<insar_agent::script_artifact::CodeRunnerLineageMeta>,
+    run_id_override: Option<&str>,
 ) -> Result<GeoComputeOutput, String> {
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
+    let validated_run_id_override = run_id_override.map(validate_run_id_override).transpose()?;
 
     if input.readonly_verify && input.script_content.is_some() {
         return Err(
@@ -1738,7 +1800,9 @@ pub fn execute_geo_compute_request_with_context(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let run_id = format!("gc_{}_{}", std::process::id(), nonce);
+        let run_id = validated_run_id_override
+            .clone()
+            .unwrap_or_else(|| format!("gc_{}_{}", std::process::id(), nonce));
 
         let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {
             mount_bindings.to_vec()
@@ -1782,7 +1846,7 @@ pub fn execute_geo_compute_request_with_context(
 
         let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
         let (res, truncated, _sandbox_enforcement) = target
-            .execute_with_details(&req, cancel_flag, true)
+            .execute_with_details(&req, cancel_flag, true, log_sink.as_ref())
             .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
 
         let status = if res.cancelled {
@@ -1862,7 +1926,9 @@ pub fn execute_geo_compute_request_with_context(
             .map(|s| sha256_hex(s.as_bytes()))
             .unwrap_or_default();
         return Ok(GeoComputeOutput {
-            run_id: format!("gc_preflight_blocked_{}_{}", std::process::id(), nonce),
+            run_id: validated_run_id_override.clone().unwrap_or_else(|| {
+                format!("gc_preflight_blocked_{}_{}", std::process::id(), nonce)
+            }),
             workspace_id: input.workspace_id.clone(),
             target_id: "local".to_owned(),
             status: GeoComputeStatus::Failed,
@@ -1896,7 +1962,8 @@ pub fn execute_geo_compute_request_with_context(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let run_id = format!("gc_{}_{}", std::process::id(), nonce);
+    let run_id =
+        validated_run_id_override.unwrap_or_else(|| format!("gc_{}_{}", std::process::id(), nonce));
 
     // Filter mounts by requested aliases when input_mounts is non-empty.
     let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {
@@ -1936,7 +2003,7 @@ pub fn execute_geo_compute_request_with_context(
 
     let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
     let (res, truncated, sandbox_enforcement) = target
-        .execute_with_details(&req, cancel_flag, false)
+        .execute_with_details(&req, cancel_flag, false, log_sink.as_ref())
         .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
 
     // Persist combined dehydrated log inside scratch/.runs/<run_id>/combined.log.
@@ -2073,6 +2140,7 @@ pub fn execute_geo_compute_request_with_context(
         duration_ms: res.duration_ms,
         outputs: lineage_outputs,
         prev_entry_sha256: String::new(),
+        code_runner_meta,
     };
     append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
         .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;

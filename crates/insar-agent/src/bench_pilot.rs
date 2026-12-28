@@ -2070,6 +2070,7 @@ fn case_d4_04_prov_stac_lineage_export(case_dir: &Path, acc: &mut CheckAccumulat
             crs: Some("EPSG:32650".to_owned()),
         }],
         prev_entry_sha256: String::new(),
+        code_runner_meta: None,
     };
 
     let append_ok = append_lineage_entry(&lineage_path, entry.clone()).is_ok();

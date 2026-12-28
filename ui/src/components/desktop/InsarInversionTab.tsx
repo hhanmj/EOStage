@@ -60,6 +60,9 @@ import {
   insarMintpyQueryPixel,
   insarMintpyQueryResult,
   insarMintpyRunPipeline,
+  normalizePipelineLogStage,
+  resolveNisarPipelineOptions,
+  resolvePipelineTargetSourceKind,
   subscribeInsarPipelineEvents,
   type InsarErrorPrescription,
   type InsarPipelineRunStatus,
@@ -306,6 +309,8 @@ function manifestSourceLabelKey(kind: IfgSourceKind) {
       return "panels.hyp3.manifestSourceLicsar" as const;
     case "aria_gunw":
       return "panels.hyp3.manifestSourceAriaGunw" as const;
+    case "nisar_gunw":
+      return "panels.hyp3.manifestSourceNisarGunw" as const;
     case "opera":
       return "panels.hyp3.manifestSourceOpera" as const;
     case "egms":
@@ -372,6 +377,14 @@ export function InsarInversionTab({
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
 
   const [tropoMethod, setTropoMethod] = useState<Hyp3MintpyTropoMethod>("no");
+  const [nisarApplyIono, setNisarApplyIono] = useState<boolean>(true);
+  const [nisarFrequency, setNisarFrequency] = useState<"A" | "B">("A");
+  const [nisarPolarization, setNisarPolarization] = useState<string>("AUTO");
+  const lastSyncedNisarParamsRef = useRef<{
+    applyIono: boolean;
+    frequency: "A" | "B";
+    polarization: string;
+  } | null>(null);
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
@@ -579,6 +592,10 @@ export function InsarInversionTab({
     setLastRunElapsedMs(null);
     setRunStageFailure(null);
     setRunCancelled(false);
+    lastSyncedNisarParamsRef.current = null;
+    setNisarApplyIono(true);
+    setNisarFrequency("A");
+    setNisarPolarization("AUTO");
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -1186,6 +1203,22 @@ export function InsarInversionTab({
         ? overrideParams.tropo_method.trim()
         : tropoMethod;
 
+    const targetSourceKind = resolvePipelineTargetSourceKind({
+      invokedFromWorkbench,
+      resolvedStackSourceKind: resolvedStack?.source_kind ?? null,
+      projectL2Engine: projectContext?.l2Engine ?? null,
+      activeStackSourceKind: activeStack?.source_kind ?? null,
+    });
+    const nisarOpts = resolveNisarPipelineOptions(
+      targetSourceKind,
+      {
+        applyIonosphere: nisarApplyIono,
+        frequency: nisarFrequency,
+        polarization: nisarPolarization,
+      },
+      overrideParams,
+    );
+
     const paramsSnapshot: Record<string, unknown> = {
       network_coherence_based: effCohBased,
       network_min_coherence: effCoh,
@@ -1194,6 +1227,7 @@ export function InsarInversionTab({
       unwrap_error_method: effUnwrap,
       tropo_method: effTropo,
       inversion_weight_func: effWeightFunc,
+      ...nisarOpts,
     };
 
     const makeUniqueFallbackRunId = () =>
@@ -1335,6 +1369,7 @@ export function InsarInversionTab({
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
           auto_clip_align: true,
+          ...nisarOpts,
         },
       });
       if (!mountedRef.current) return;
@@ -1524,6 +1559,16 @@ export function InsarInversionTab({
         setPipelinePrescription(null);
         setRunStageFailure(null);
         setRunCancelled(false);
+        if (!trimmed) {
+          lastSyncedNisarParamsRef.current = null;
+          setNisarApplyIono(true);
+          setNisarFrequency("A");
+          setNisarPolarization("AUTO");
+        } else if (lastSyncedNisarParamsRef.current) {
+          setNisarApplyIono(lastSyncedNisarParamsRef.current.applyIono);
+          setNisarFrequency(lastSyncedNisarParamsRef.current.frequency);
+          setNisarPolarization(lastSyncedNisarParamsRef.current.polarization);
+        }
 
         if (!trimmed) {
           setActivePipelineWs("");
@@ -1804,6 +1849,26 @@ export function InsarInversionTab({
         if (typeof eff.tropo_method === "string" && eff.tropo_method.trim()) {
           setTropoMethod(eff.tropo_method.trim() as Hyp3MintpyTropoMethod);
         }
+        const nextIono =
+          typeof eff.nisar_apply_ionosphere_correction === "boolean"
+            ? eff.nisar_apply_ionosphere_correction
+            : true;
+        const nextFreqRaw =
+          typeof eff.nisar_frequency === "string" ? eff.nisar_frequency.trim().toUpperCase() : "";
+        const nextFreq: "A" | "B" =
+          nextFreqRaw === "B" || nextFreqRaw === "FREQUENCYB" ? "B" : "A";
+        const nextPol =
+          "nisar_polarization" in eff && typeof eff.nisar_polarization === "string"
+            ? eff.nisar_polarization.trim().toUpperCase() || "AUTO"
+            : "AUTO";
+        lastSyncedNisarParamsRef.current = {
+          applyIono: nextIono,
+          frequency: nextFreq,
+          polarization: nextPol,
+        };
+        setNisarApplyIono(nextIono);
+        setNisarFrequency(nextFreq);
+        setNisarPolarization(nextPol);
       },
     };
     return () => {
@@ -2079,11 +2144,19 @@ export function InsarInversionTab({
   const displayPipelineStages = useMemo(() => {
     const stageRecords = pipelineStatus?.stages ?? [];
     const anyStageStarted = stageRecords.length > 0 || Boolean(pipelineStatus?.current_step);
-    const prepRunning =
-      preparingWorkspace || (runningPipeline && !pipelinePrepDone && !anyStageStarted);
+    const prepStepIsCurrent =
+      normalizePipelineLogStage(pipelineStatus?.current_step) === "workspace_prepare";
     const prepCompleted = pipelinePrepDone || Boolean(workspaceResult) || anyStageStarted;
+    const prepRunning =
+      preparingWorkspace ||
+      (runningPipeline &&
+        ((!pipelinePrepDone && !anyStageStarted) ||
+          (pipelineStatus?.state === "running" && prepStepIsCurrent)));
+    const prepCancelled =
+      pipelineStatus?.state === "cancelled" && prepStepIsCurrent;
     const prepFailed =
       runStageFailure?.stage === "workspace_prepare" ||
+      (pipelineStatus?.state === "failed" && prepStepIsCurrent) ||
       (Boolean(workspaceError) && !prepCompleted);
     const postRunning = runningPipeline && pipelineStatus?.state === "completed";
     const postFailed =
@@ -2102,11 +2175,13 @@ export function InsarInversionTab({
       if (meta.key === "workspace_prepare") {
         const stepState = prepFailed
           ? "failed"
-          : prepRunning
-            ? "running"
-            : prepCompleted
-              ? "completed"
-              : "pending";
+          : prepCancelled
+            ? "cancelled"
+            : prepRunning
+              ? "running"
+              : prepCompleted
+                ? "completed"
+                : "pending";
         return {
           key: meta.key,
           label: t(meta.labelKey),
@@ -2456,6 +2531,14 @@ export function InsarInversionTab({
                             <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary">
                               {t(manifestSourceLabelKey(stack.source_kind))}
                             </span>
+                            {stack.source_kind === "nisar_gunw" && (
+                              <span
+                                data-testid="insar-nisar-iono-badge"
+                                className="rounded-sp-sm border border-sp-accent-fill/30 bg-sp-selected px-1.5 py-0.5 text-xs font-medium text-sp-text"
+                              >
+                                {t("panels.hyp3.manifestNisarIonoBadge")}
+                              </span>
+                            )}
                             <span
                               className={cn(
                                 "rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold",
@@ -2862,6 +2945,72 @@ export function InsarInversionTab({
                   className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
                 />
               </div>
+
+              {activeStack?.source_kind === "nisar_gunw" && (
+                <section
+                  data-testid="insar-nisar-gunw-params"
+                  className="rounded-sp-sm border border-sp-accent-fill/30 bg-sp-selected/40 p-2.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold text-sp-text">
+                      {t("panels.hyp3.nisarParamsTitle")}
+                    </span>
+                    <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary">
+                      {t("panels.hyp3.manifestNisarIonoBadge")}
+                    </span>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="insar-nisar-iono-toggle"
+                      checked={nisarApplyIono}
+                      onChange={(e) => setNisarApplyIono(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 accent-sp-accent-fill"
+                    />
+                    <span className="space-y-0.5">
+                      <span className="block text-[12px] font-medium text-sp-text">
+                        {t("panels.hyp3.nisarIonoCorrectionLabel")}
+                      </span>
+                      <span className="block text-xs leading-relaxed text-sp-text-muted">
+                        {t("panels.hyp3.nisarIonoCorrectionHint")}
+                      </span>
+                    </span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-sp-text-secondary">
+                        {t("panels.hyp3.nisarFrequencyLabel")}
+                      </label>
+                      <SpSelect
+                        data-testid="insar-nisar-frequency-select"
+                        value={nisarFrequency}
+                        onChange={(value) => setNisarFrequency(value === "B" ? "B" : "A")}
+                        options={[
+                          { value: "A", label: t("panels.hyp3.nisarFrequencyA") },
+                          { value: "B", label: t("panels.hyp3.nisarFrequencyB") },
+                        ]}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-sp-text-secondary">
+                        {t("panels.hyp3.nisarPolarizationLabel")}
+                      </label>
+                      <SpSelect
+                        data-testid="insar-nisar-polarization-select"
+                        value={nisarPolarization}
+                        onChange={(value) => setNisarPolarization(value)}
+                        options={[
+                          { value: "AUTO", label: t("panels.hyp3.nisarPolarizationAuto") },
+                          { value: "HH", label: "HH" },
+                          { value: "VV", label: "VV" },
+                          { value: "HV", label: "HV" },
+                          { value: "VH", label: "VH" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </section>
+              )}
 
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
