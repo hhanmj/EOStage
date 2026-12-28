@@ -33,10 +33,21 @@ impl AcpProcessSpec {
     }
 }
 
+#[cfg(unix)]
+fn safe_killpg(pgid: i32, sig: libc::c_int) {
+    if pgid > 1 && pgid != unsafe { libc::getpgrp() } {
+        unsafe {
+            libc::kill(-(pgid as libc::pid_t), sig);
+        }
+    }
+}
+
 #[cfg(windows)]
 struct WindowsJobGuard(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 unsafe impl Send for WindowsJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobGuard {}
 
 #[cfg(windows)]
 impl WindowsJobGuard {
@@ -72,6 +83,7 @@ impl WindowsJobGuard {
             Ok(Self(job))
         }
     }
+
     fn terminate(&self) {
         if !self.0.is_null() {
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
@@ -113,8 +125,8 @@ impl AcpChildGuard {
         }
         #[cfg(unix)]
         {
-            if let Some(pgid) = self.pgid.filter(|&p| p > 0) {
-                unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGTERM) };
+            if let Some(pgid) = self.pgid {
+                safe_killpg(pgid, libc::SIGTERM);
             }
             if timeout(
                 Duration::from_millis(GRACEFUL_SHUTDOWN_MS),
@@ -123,13 +135,13 @@ impl AcpChildGuard {
             .await
             .is_err()
             {
-                if let Some(pgid) = self.pgid.filter(|&p| p > 0) {
-                    unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+                if let Some(pgid) = self.pgid {
+                    safe_killpg(pgid, libc::SIGKILL);
                 }
                 let _ = self.child.kill().await;
                 let _ = self.child.wait().await;
-            } else if let Some(pgid) = self.pgid.filter(|&p| p > 0) {
-                unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+            } else if let Some(pgid) = self.pgid {
+                safe_killpg(pgid, libc::SIGKILL);
             }
         }
         #[cfg(windows)]
@@ -155,13 +167,16 @@ impl Drop for AcpChildGuard {
             return;
         }
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.filter(|&p| p > 0) {
-            unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+        if let Some(pgid) = self.pgid {
+            safe_killpg(pgid, libc::SIGKILL);
         }
         #[cfg(windows)]
         if let Some(job) = self.win_job.as_ref() {
             job.terminate();
         }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+        self.reaped = true;
     }
 }
 
@@ -195,12 +210,13 @@ pub fn spawn_acp_process(spec: &AcpProcessSpec) -> AcpResult<AcpChildGuard> {
     let pgid = child
         .id()
         .and_then(|p| i32::try_from(p).ok())
-        .filter(|&p| p > 0);
+        .filter(|&p| p > 1 && p != unsafe { libc::getpgrp() });
     #[cfg(windows)]
     let win_job = match WindowsJobGuard::assign(&child) {
         Ok(job) => Some(job),
         Err(err) => {
             let _ = child.start_kill();
+            let _ = child.try_wait();
             return Err(err);
         }
     };

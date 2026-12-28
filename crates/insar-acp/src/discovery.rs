@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::{builtin_adapters, AcpAdapterId, AcpAdapterSpec};
 use crate::client::AcpClient;
 use crate::process::AcpProcessSpec;
-use crate::protocol::InitializeResponse;
+use crate::protocol::{InitializeResponse, ACP_ERROR_AUTH_REQUIRED};
 use crate::{AcpError, AcpResult};
 
 pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +48,7 @@ pub fn build_deterministic_search_dirs(
                 .collect()
         })
         .unwrap_or_default();
+    #[cfg(unix)]
     cands.extend([
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -112,6 +113,21 @@ fn is_safe_dir(dir: &Path) -> bool {
 #[cfg(unix)]
 fn is_world_writable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !lmeta.file_type().is_symlink() && (lmeta.permissions().mode() & 0o002 != 0) {
+        return true;
+    }
+    if lmeta.file_type().is_symlink()
+        && path.parent().is_some_and(|parent| {
+            std::fs::metadata(parent)
+                .map(|m| m.permissions().mode() & 0o002 != 0)
+                .unwrap_or(true)
+        })
+    {
+        return true;
+    }
     std::fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o002 != 0)
         .unwrap_or(true)
@@ -158,7 +174,16 @@ pub fn parse_windows_npm_cmd_shim(shim_path: &Path, content: &str) -> AcpResult<
     let shim_dir = shim_path
         .parent()
         .ok_or_else(|| AcpError::InvalidExecutable("no parent".into()))?;
-    for token in content.split(|c: char| c.is_whitespace() || c == '"') {
+    // Parse double-quoted tokens first so spaces inside "%dp0%\node_modules\..." stay intact.
+    let mut tokens: Vec<&str> = Vec::new();
+    for (idx, segment) in content.split('"').enumerate() {
+        if idx % 2 == 1 {
+            tokens.push(segment);
+        } else {
+            tokens.extend(segment.split_whitespace());
+        }
+    }
+    for token in tokens {
         let cleaned = token.trim();
         let lower = cleaned.to_ascii_lowercase();
         let Some(rest) = ["%dp0%\\", "%dp0%/", "%~dp0\\", "%~dp0/"]
@@ -191,15 +216,45 @@ pub fn parse_windows_npm_cmd_shim(shim_path: &Path, content: &str) -> AcpResult<
     ))
 }
 
+fn is_cmd_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+}
+
 pub fn resolve_windows_cmd_launch(
     shim_path: &Path,
     adapter_args: &[String],
     search_dirs: &[PathBuf],
 ) -> AcpResult<(PathBuf, Vec<String>)> {
-    let entry_js = parse_windows_npm_cmd_shim(shim_path, &std::fs::read_to_string(shim_path)?)?;
-    let node_exe = find_binary_in_dirs("node", search_dirs)
-        .ok_or_else(|| AcpError::InvalidExecutable("node not found".into()))?;
-    let entry = entry_js
+    let shim_dir = shim_path
+        .parent()
+        .ok_or_else(|| AcpError::InvalidExecutable("shim has no parent dir".into()))?;
+    let raw_entry = parse_windows_npm_cmd_shim(shim_path, &std::fs::read_to_string(shim_path)?)?;
+    let canon_nm = std::fs::canonicalize(shim_dir.join("node_modules"))
+        .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim node_modules: {e}")))?;
+    let canon_entry = std::fs::canonicalize(&raw_entry)
+        .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim entrypoint: {e}")))?;
+    if !canon_entry.starts_with(&canon_nm) || !canon_entry.is_file() {
+        return Err(AcpError::InvalidExecutable(
+            "shim entrypoint escapes node_modules or is not a file".into(),
+        ));
+    }
+    if is_world_writable(&canon_entry) {
+        return Err(AcpError::InvalidExecutable(
+            "shim entrypoint is world-writable".into(),
+        ));
+    }
+
+    let colocated_node = shim_dir.join("node.exe");
+    let node_exe = if colocated_node.is_file() && !is_world_writable(&colocated_node) {
+        std::fs::canonicalize(&colocated_node).unwrap_or(colocated_node)
+    } else {
+        find_binary_in_dirs("node", search_dirs)
+            .ok_or_else(|| AcpError::InvalidExecutable("node not found".into()))?
+    };
+
+    let entry = canon_entry
         .to_str()
         .ok_or_else(|| AcpError::InvalidExecutable("non-UTF-8 path".into()))?;
     let mut argv = vec![entry.to_owned()];
@@ -240,11 +295,30 @@ fn discover_one(spec: &AcpAdapterSpec, dirs: &[PathBuf]) -> DiscoveredAdapter {
         .iter()
         .find_map(|b| find_binary_in_dirs(b, dirs))
     {
+        let default_args: Vec<String> = spec.default_args.iter().map(|s| (*s).to_owned()).collect();
+        if is_cmd_shim(&exe) {
+            return match resolve_windows_cmd_launch(&exe, &default_args, dirs) {
+                Ok((node_exe, argv)) => DiscoveredAdapter {
+                    adapter_id: spec.id,
+                    status: AcpHealthStatus::Ready,
+                    executable: Some(node_exe),
+                    args: argv,
+                    detail: None,
+                },
+                Err(e) => DiscoveredAdapter {
+                    adapter_id: spec.id,
+                    status: AcpHealthStatus::Error,
+                    executable: None,
+                    args: Vec::new(),
+                    detail: Some(e.to_string()),
+                },
+            };
+        }
         return DiscoveredAdapter {
             adapter_id: spec.id,
             status: AcpHealthStatus::Ready,
             executable: Some(exe),
-            args: spec.default_args.iter().map(|s| (*s).to_owned()).collect(),
+            args: default_args,
             detail: None,
         };
     }
@@ -296,12 +370,19 @@ pub async fn probe_acp_health(
     let is_auth = |t: &str| {
         let l = t.to_ascii_lowercase();
         l.contains("auth_required")
+            || l.contains("authentication required")
             || l.contains("not authenticated")
             || l.contains("login required")
+            || l.contains("sign in")
             || l.contains("unauthorized")
     };
     match init {
         Ok(resp) => (AcpHealthStatus::Ready, Some(resp), ms, None),
+        Err(AcpError::Rpc {
+            code: ACP_ERROR_AUTH_REQUIRED,
+            message,
+            ..
+        }) => (AcpHealthStatus::AuthRequired, None, ms, Some(message)),
         Err(AcpError::Rpc { message, .. }) if is_auth(&message) => {
             (AcpHealthStatus::AuthRequired, None, ms, Some(message))
         }
@@ -310,6 +391,70 @@ pub async fn probe_acp_health(
         }
         Err(e) => (AcpHealthStatus::Error, None, ms, Some(e.to_string())),
     }
+}
+
+/// Probes an adapter using `spec.default_args`, automatically retrying with
+/// `spec.legacy_args` (e.g. Gemini CLI `--experimental-acp`) if primary fails
+/// with an error such as an unsupported flag or immediate transport close.
+pub async fn probe_adapter_with_fallback(
+    adapter_spec: &AcpAdapterSpec,
+    executable: &Path,
+    search_dirs: &[PathBuf],
+    probe_timeout: Duration,
+) -> (
+    AcpHealthStatus,
+    Option<InitializeResponse>,
+    u64,
+    Option<String>,
+    Vec<String>,
+) {
+    let build_spec = |raw_args: &[&str]| -> AcpResult<(AcpProcessSpec, Vec<String>)> {
+        let args: Vec<String> = raw_args.iter().map(|s| (*s).to_owned()).collect();
+        let (program, final_args) = if is_cmd_shim(executable) {
+            resolve_windows_cmd_launch(executable, &args, search_dirs)?
+        } else {
+            (executable.to_path_buf(), args)
+        };
+        let mut proc_spec = AcpProcessSpec::new(program, final_args.clone());
+        proc_spec.path_override = join_search_dirs_as_path(search_dirs);
+        Ok((proc_spec, final_args))
+    };
+
+    let (primary_spec, primary_args) = match build_spec(adapter_spec.default_args) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                AcpHealthStatus::Error,
+                None,
+                0,
+                Some(e.to_string()),
+                Vec::new(),
+            )
+        }
+    };
+    let (status, resp, ms, detail) = probe_acp_health(&primary_spec, probe_timeout).await;
+    if status != AcpHealthStatus::Error || adapter_spec.legacy_args.is_empty() {
+        return (status, resp, ms, detail, primary_args);
+    }
+
+    if let Ok((legacy_spec, legacy_args)) = build_spec(adapter_spec.legacy_args) {
+        let (l_status, l_resp, l_ms, l_detail) =
+            probe_acp_health(&legacy_spec, probe_timeout).await;
+        if matches!(
+            l_status,
+            AcpHealthStatus::Ready | AcpHealthStatus::AuthRequired
+        ) {
+            return (
+                l_status,
+                l_resp,
+                ms.saturating_add(l_ms),
+                l_detail,
+                legacy_args,
+            );
+        }
+    }
+
+    (status, resp, ms, detail, primary_args)
 }
 
 pub fn join_search_dirs_as_path(dirs: &[PathBuf]) -> Option<OsString> {

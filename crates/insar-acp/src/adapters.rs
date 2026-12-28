@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{AcpError, AcpResult};
 
+pub const MAX_CUSTOM_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpAdapterId {
@@ -71,19 +73,56 @@ pub fn builtin_adapters() -> Vec<AcpAdapterSpec> {
     ]
 }
 
-const DISALLOWED_SHELLS: &[&str] = &[
+const DISALLOWED_EXACT_STEMS: &[&str] = &[
     "sh",
-    "bash",
-    "zsh",
     "dash",
     "fish",
+    "csh",
+    "tcsh",
+    "nu",
+    "elvish",
+    "env",
     "cmd",
-    "cmd.exe",
     "powershell",
-    "powershell.exe",
     "pwsh",
-    "pwsh.exe",
+    "mshta",
+    "rundll32",
+    "wscript",
+    "cscript",
+    "osascript",
 ];
+
+const DISALLOWED_PREFIX_STEMS: &[&str] = &["bash", "zsh", "ksh", "wsl"];
+
+fn matches_shell_prefix(stem: &str, prefix: &str) -> bool {
+    match stem.strip_prefix(prefix) {
+        Some("") => true,
+        Some(rest) => {
+            rest.starts_with(['-', '.', '_'])
+                || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        }
+        None => false,
+    }
+}
+
+fn is_disallowed_shell_or_host(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    DISALLOWED_EXACT_STEMS.contains(&stem)
+        || DISALLOWED_PREFIX_STEMS
+            .iter()
+            .any(|&p| matches_shell_prefix(stem, p))
+}
+
+fn is_inline_eval_flag(arg: &str) -> bool {
+    let lower = arg.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "-c" | "-e" | "--eval" | "/c" | "-command" | "-encodedcommand" | "-enc"
+    ) || lower.starts_with("--eval=")
+        || lower.starts_with("-command=")
+        || lower.starts_with("-encodedcommand=")
+}
 
 /// Validates a custom ACP executable and returns `(canonical_path, sha256_prefix_16)`.
 pub fn validate_custom_executable(path: &Path, args: &[String]) -> AcpResult<(PathBuf, String)> {
@@ -92,10 +131,17 @@ pub fn validate_custom_executable(path: &Path, args: &[String]) -> AcpResult<(Pa
             "executable must be absolute".to_owned(),
         ));
     }
-    if args.iter().any(|a| a.contains('\0')) {
-        return Err(AcpError::InvalidExecutable(
-            "args must not contain NUL".to_owned(),
-        ));
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(AcpError::InvalidExecutable(
+                "args must not contain NUL".to_owned(),
+            ));
+        }
+        if is_inline_eval_flag(arg) {
+            return Err(AcpError::InvalidExecutable(format!(
+                "inline eval flag '{arg}' disallowed"
+            )));
+        }
     }
     let canonical =
         std::fs::canonicalize(path).map_err(|e| AcpError::InvalidExecutable(e.to_string()))?;
@@ -106,13 +152,33 @@ pub fn validate_custom_executable(path: &Path, args: &[String]) -> AcpResult<(Pa
             "executable must be a file".to_owned(),
         ));
     }
-    if let Some(name) = canonical.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if DISALLOWED_SHELLS.iter().any(|&s| s == lower) {
-            return Err(AcpError::InvalidExecutable(format!(
-                "shell '{name}' disallowed"
-            )));
+    if meta.len() > MAX_CUSTOM_EXECUTABLE_BYTES {
+        return Err(AcpError::InvalidExecutable(format!(
+            "executable size {} exceeds {} byte cap",
+            meta.len(),
+            MAX_CUSTOM_EXECUTABLE_BYTES
+        )));
+    }
+    #[cfg(windows)]
+    {
+        let is_exe = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err(AcpError::InvalidExecutable(
+                "Windows custom executable must end in .exe".to_owned(),
+            ));
         }
+    }
+    if let Some(name) = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| is_disallowed_shell_or_host(n))
+    {
+        return Err(AcpError::InvalidExecutable(format!(
+            "shell or script host '{name}' disallowed"
+        )));
     }
     #[cfg(unix)]
     {
@@ -128,14 +194,30 @@ pub fn validate_custom_executable(path: &Path, args: &[String]) -> AcpResult<(Pa
                 "file is not executable".to_owned(),
             ));
         }
+        if let Some(parent) = canonical.parent() {
+            let pmeta = std::fs::metadata(parent)
+                .map_err(|e| AcpError::InvalidExecutable(e.to_string()))?;
+            if pmeta.permissions().mode() & 0o002 != 0 {
+                return Err(AcpError::InvalidExecutable(
+                    "executable parent directory is world-writable".to_owned(),
+                ));
+            }
+        }
     }
     let mut file = File::open(&canonical)?;
     let mut hasher = Sha256::new();
     let mut chunk = [0u8; 8192];
+    let mut total_read = 0u64;
     loop {
         let n = file.read(&mut chunk)?;
         if n == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_CUSTOM_EXECUTABLE_BYTES {
+            return Err(AcpError::InvalidExecutable(
+                "executable exceeded maximum hash size".to_owned(),
+            ));
         }
         hasher.update(&chunk[..n]);
     }

@@ -1,20 +1,24 @@
 //! Async stdio NDJSON JSON-RPC 2.0 transport with 4 MiB line cap, request
-//! correlation, inbound agent request routing, bounded updates (256), and 64 KiB
-//! redacted stderr ring buffer.
+//! correlation, non-blocking inbound/update dispatch, and 64 KiB redacted
+//! stderr ring buffer.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::protocol::{JsonRpcId, JsonRpcMessage, SessionUpdateNotification};
+use crate::protocol::{
+    JsonRpcId, JsonRpcMessage, RequestPermissionResponse, SessionUpdateNotification,
+    JSON_RPC_INVALID_REQUEST, JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_VERSION,
+};
 use crate::{AcpError, AcpResult};
 
 pub const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -28,52 +32,201 @@ pub struct InboundRequest {
     pub params: Value,
 }
 
-pub fn redact_sensitive_text(input: &str) -> String {
-    const KEYS: &[&str] = &[
-        "bearer ",
-        "api_key=",
-        "apikey=",
-        "api-key=",
-        "api_key:",
-        "eostage_mcp_token=",
-        "access_token=",
-        "token=",
-        "sk-",
-        "aiza",
-        "ghp_",
-        "xoxb-",
-    ];
-    let (mut out, mut rest) = (String::with_capacity(input.len()), input);
+fn is_word_boundary_before(s: &str, idx: usize) -> bool {
+    idx == 0 || !s.as_bytes()[idx - 1].is_ascii_alphanumeric() && s.as_bytes()[idx - 1] != b'_'
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
-        let best = KEYS
-            .iter()
-            .filter_map(|&k| {
-                let i = lower.find(k)?;
-                let mut end = if matches!(k, "sk-" | "aiza" | "ghp_" | "xoxb-") {
-                    i
-                } else {
-                    i + k.len()
-                };
-                while lower.as_bytes().get(end) == Some(&b' ') {
-                    end += 1;
-                }
-                Some((i, end))
-            })
-            .min_by_key(|&(i, _)| i);
-        let Some((_, end)) = best else {
+        let Some(begin_pos) = lower.find("-----begin") else {
             out.push_str(rest);
             break;
         };
-        out.push_str(&rest[..end]);
+        let after_begin = &lower[begin_pos..];
+        let Some(header_end_rel) = after_begin.find("-----") else {
+            out.push_str(rest);
+            break;
+        };
+        let rest_after_first = &after_begin[header_end_rel + 5..];
+        let Some(second_dashes_rel) = rest_after_first.find("-----") else {
+            out.push_str(rest);
+            break;
+        };
+        let header = &rest_after_first[..second_dashes_rel];
+        if !header.contains("private key") {
+            let advance = begin_pos + header_end_rel + 5 + second_dashes_rel + 5;
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+            continue;
+        }
+        out.push_str(&rest[..begin_pos]);
         out.push_str("<redacted>");
-        let after = &rest[end..];
-        let n = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-            })
-            .unwrap_or(after.len());
-        rest = &after[n..];
+        let body_start = begin_pos + header_end_rel + 5 + second_dashes_rel + 5;
+        let tail_lower = &lower[body_start..];
+        if let Some(end_rel) = tail_lower.find("-----end") {
+            let after_end = &tail_lower[end_rel + 8..];
+            if let Some(end_dashes) = after_end.find("-----") {
+                let consumed = body_start + end_rel + 8 + end_dashes + 5;
+                rest = &rest[consumed..];
+                continue;
+            }
+        }
+        // Truncated PEM block without closing trailer: redact to end.
+        break;
+    }
+    out
+}
+
+fn find_next_secret(rest: &str) -> Option<(usize, usize, bool)> {
+    const KV_KEYS: &[&str] = &[
+        "eostage_mcp_token",
+        "openai_api_key",
+        "anthropic_api_key",
+        "gemini_api_key",
+        "google_api_key",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "password",
+        "secret",
+        "token",
+    ];
+    const PREFIX_KEYS: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "xoxb-",
+        "ya29.",
+        "aiza",
+        "sk-",
+    ];
+
+    let lower = rest.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<(usize, usize, bool)> = None;
+    let mut consider = |start: usize, val_start: usize, keep_prefix: bool| {
+        if best.is_none_or(|(b_start, _, _)| start < b_start) {
+            best = Some((start, val_start, keep_prefix));
+        }
+    };
+
+    // 1. Key-value / JSON patterns: key['"]? \s* [:=] \s* value
+    for &k in KV_KEYS {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(k) {
+            let pos = search_from + rel;
+            search_from = pos + k.len();
+            if !is_word_boundary_before(&lower, pos) {
+                continue;
+            }
+            let mut idx = pos + k.len();
+            if matches!(bytes.get(idx), Some(b'"' | b'\'')) {
+                idx += 1;
+            }
+            while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+                idx += 1;
+            }
+            if !matches!(bytes.get(idx), Some(b'=' | b':')) {
+                continue;
+            }
+            idx += 1;
+            while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+                idx += 1;
+            }
+            consider(pos, idx, true);
+            break;
+        }
+    }
+
+    // 2. Bearer <whitespace> <token>
+    {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find("bearer") {
+            let pos = search_from + rel;
+            search_from = pos + 6;
+            if !is_word_boundary_before(&lower, pos) {
+                continue;
+            }
+            let mut idx = pos + 6;
+            if !bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+                continue;
+            }
+            while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+                idx += 1;
+            }
+            consider(pos, idx, true);
+            break;
+        }
+    }
+
+    // 3. Standalone token prefixes
+    for &p in PREFIX_KEYS {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(p) {
+            let pos = search_from + rel;
+            search_from = pos + p.len();
+            if !is_word_boundary_before(&lower, pos) {
+                continue;
+            }
+            consider(pos, pos, false);
+            break;
+        }
+    }
+
+    best
+}
+
+pub fn redact_sensitive_text(input: &str) -> String {
+    let pem_redacted = redact_pem_blocks(input);
+    let mut out = String::with_capacity(pem_redacted.len());
+    let mut rest = pem_redacted.as_str();
+    while !rest.is_empty() {
+        let Some((_, val_start, keep_prefix)) = find_next_secret(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..val_start]);
+        let after = &rest[val_start..];
+        let first_byte = after.as_bytes().first().copied();
+        if keep_prefix && matches!(first_byte, Some(b'"' | b'\'')) {
+            let quote = first_byte.unwrap_or(b'"');
+            out.push(quote as char);
+            out.push_str("<redacted>");
+            let inner = &after[1..];
+            let mut escaped = false;
+            let mut close_idx = None;
+            for (i, b) in inner.bytes().enumerate() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            if let Some(ci) = close_idx {
+                out.push(quote as char);
+                rest = &inner[ci + 1..];
+            } else {
+                rest = "";
+            }
+        } else {
+            out.push_str("<redacted>");
+            let n = after
+                .find(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .unwrap_or(after.len());
+            rest = &after[n..];
+        }
     }
     out
 }
@@ -94,10 +247,27 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             .map_or((avail.len(), false), |p| (p + 1, true));
         let next_len = buf.len().saturating_add(take);
         if next_len > max {
+            let mut total = next_len;
             reader.consume(take);
+            if !done {
+                loop {
+                    let rem = reader.fill_buf().await?;
+                    if rem.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
+                        total = total.saturating_add(pos + 1);
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = rem.len();
+                    total = total.saturating_add(len);
+                    reader.consume(len);
+                }
+            }
             return Err(AcpError::FrameTooLarge {
                 limit: max,
-                actual: next_len,
+                actual: total,
             });
         }
         buf.extend_from_slice(&avail[..take]);
@@ -121,6 +291,7 @@ pub struct AcpTransport {
     next_id: AtomicI64,
     pending: PendingMap,
     stderr_buf: Arc<Mutex<VecDeque<u8>>>,
+    dropped_updates: Arc<AtomicU64>,
     stdout_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
 }
@@ -135,24 +306,29 @@ impl AcpTransport {
         mpsc::Receiver<SessionUpdateNotification>,
         mpsc::Receiver<InboundRequest>,
     ) {
+        let stdin = Arc::new(AsyncMutex::new(stdin));
         let pending: PendingMap = Arc::new(AsyncMutex::new(HashMap::new()));
         let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
+        let dropped_updates = Arc::new(AtomicU64::new(0));
         let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
         let stdout_task = tokio::spawn(stdout_loop(
             BufReader::new(stdout),
+            Arc::clone(&stdin),
             Arc::clone(&pending),
             update_tx,
             inbound_tx,
+            Arc::clone(&dropped_updates),
         ));
         let stderr_task =
             tokio::spawn(stderr_loop(BufReader::new(stderr), Arc::clone(&stderr_buf)));
         (
             Self {
-                stdin: Arc::new(AsyncMutex::new(stdin)),
+                stdin,
                 next_id: AtomicI64::new(1),
                 pending,
                 stderr_buf,
+                dropped_updates,
                 stdout_task,
                 stderr_task,
             },
@@ -170,9 +346,11 @@ impl AcpTransport {
         let id = JsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
-        if let Err(e) = self
-            .write_ndjson(&JsonRpcMessage::request(id.clone(), method, params))
-            .await
+        if let Err(e) = write_ndjson_to_stdin(
+            &self.stdin,
+            &JsonRpcMessage::request(id.clone(), method, params),
+        )
+        .await
         {
             self.pending.lock().await.remove(&id);
             return Err(e);
@@ -199,12 +377,11 @@ impl AcpTransport {
     }
 
     pub async fn send_notification(&self, method: &str, params: Option<Value>) -> AcpResult<()> {
-        self.write_ndjson(&JsonRpcMessage::notification(method, params))
-            .await
+        write_ndjson_to_stdin(&self.stdin, &JsonRpcMessage::notification(method, params)).await
     }
 
     pub async fn send_response(&self, resp: &JsonRpcMessage) -> AcpResult<()> {
-        self.write_ndjson(resp).await
+        write_ndjson_to_stdin(&self.stdin, resp).await
     }
 
     pub fn stderr_snapshot(&self) -> String {
@@ -215,19 +392,8 @@ impl AcpTransport {
         String::from_utf8_lossy(&g.iter().copied().collect::<Vec<u8>>()).into_owned()
     }
 
-    async fn write_ndjson<T: serde::Serialize>(&self, value: &T) -> AcpResult<()> {
-        let mut bytes = serde_json::to_vec(value)?;
-        if bytes.len() + 1 > MAX_ACP_LINE_BYTES {
-            return Err(AcpError::FrameTooLarge {
-                limit: MAX_ACP_LINE_BYTES,
-                actual: bytes.len() + 1,
-            });
-        }
-        bytes.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await?;
-        Ok(())
+    pub fn dropped_updates(&self) -> u64 {
+        self.dropped_updates.load(Ordering::Relaxed)
     }
 }
 
@@ -236,6 +402,31 @@ impl Drop for AcpTransport {
         self.stdout_task.abort();
         self.stderr_task.abort();
     }
+}
+
+async fn write_ndjson_to_stdin<T: serde::Serialize>(
+    stdin: &Arc<AsyncMutex<ChildStdin>>,
+    value: &T,
+) -> AcpResult<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    if bytes.len() + 1 > MAX_ACP_LINE_BYTES {
+        return Err(AcpError::FrameTooLarge {
+            limit: MAX_ACP_LINE_BYTES,
+            actual: bytes.len() + 1,
+        });
+    }
+    bytes.push(b'\n');
+    let mut guard = stdin.lock().await;
+    guard.write_all(&bytes).await?;
+    guard.flush().await?;
+    Ok(())
+}
+
+fn spawn_reply(stdin: &Arc<AsyncMutex<ChildStdin>>, resp: JsonRpcMessage) {
+    let stdin = Arc::clone(stdin);
+    tokio::spawn(async move {
+        let _ = write_ndjson_to_stdin(&stdin, &resp).await;
+    });
 }
 
 async fn fail_pending(pending: &PendingMap, oversize: Option<(usize, usize)>) {
@@ -249,9 +440,11 @@ async fn fail_pending(pending: &PendingMap, oversize: Option<(usize, usize)>) {
 
 async fn stdout_loop(
     mut reader: BufReader<ChildStdout>,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
     pending: PendingMap,
     update_tx: mpsc::Sender<SessionUpdateNotification>,
     inbound_tx: mpsc::Sender<InboundRequest>,
+    dropped_updates: Arc<AtomicU64>,
 ) {
     loop {
         match read_bounded_line(&mut reader, MAX_ACP_LINE_BYTES).await {
@@ -260,30 +453,103 @@ async fn stdout_loop(
                 if s.is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<JsonRpcMessage>(s) else {
+                let Ok(raw_val) = serde_json::from_str::<Value>(s) else {
                     tracing::warn!("ignoring malformed ACP stdout JSON");
                     continue;
                 };
+                let (has_result, has_error) = raw_val.as_object().map_or((false, false), |o| {
+                    (o.contains_key("result"), o.contains_key("error"))
+                });
+                let Ok(msg) = serde_json::from_value::<JsonRpcMessage>(raw_val) else {
+                    tracing::warn!("ignoring non-JSON-RPC ACP stdout frame");
+                    continue;
+                };
+                if msg.jsonrpc != JSON_RPC_VERSION {
+                    tracing::warn!("ignoring ACP frame with jsonrpc='{}'", msg.jsonrpc);
+                    let pending_tx = match (&msg.id, msg.method.as_deref()) {
+                        (Some(id), None) => pending.lock().await.remove(id),
+                        _ => None,
+                    };
+                    if let Some(tx) = pending_tx {
+                        let _ = tx.send(Err(AcpError::Protocol(format!(
+                            "invalid jsonrpc version '{}'",
+                            msg.jsonrpc
+                        ))));
+                    }
+                    continue;
+                }
                 match (&msg.id, msg.method.as_deref()) {
                     (Some(id), None) if id.validate().is_ok() => {
                         if let Some(tx) = pending.lock().await.remove(id) {
-                            let _ = tx.send(Ok(msg));
+                            if has_result ^ has_error {
+                                let _ = tx.send(Ok(msg));
+                            } else {
+                                let _ = tx.send(Err(AcpError::Protocol(
+                                    "malformed JSON-RPC response: expected exactly one of result or error"
+                                        .into(),
+                                )));
+                            }
                         }
                     }
-                    (Some(id), Some(m)) if id.validate().is_ok() => {
-                        let _ = inbound_tx
-                            .send(InboundRequest {
+                    (Some(id), Some(m)) => {
+                        if id.validate().is_err() {
+                            spawn_reply(
+                                &stdin,
+                                JsonRpcMessage::response_err(
+                                    None,
+                                    JSON_RPC_INVALID_REQUEST,
+                                    "Invalid Request",
+                                ),
+                            );
+                        } else if m != "session/request_permission" {
+                            spawn_reply(
+                                &stdin,
+                                JsonRpcMessage::response_err(
+                                    Some(id.clone()),
+                                    JSON_RPC_METHOD_NOT_FOUND,
+                                    format!("Method not found: {m}"),
+                                ),
+                            );
+                        } else {
+                            let req = InboundRequest {
                                 id: id.clone(),
                                 method: m.into(),
                                 params: msg.params.unwrap_or(Value::Null),
-                            })
-                            .await;
-                    }
-                    (None, Some("session/update")) => {
-                        if let Some(Ok(n)) = msg.params.map(serde_json::from_value) {
-                            let _ = update_tx.send(n).await;
+                            };
+                            if let Err(TrySendError::Full(_) | TrySendError::Closed(_)) =
+                                inbound_tx.try_send(req)
+                            {
+                                let cancelled =
+                                    serde_json::to_value(RequestPermissionResponse::cancelled())
+                                        .unwrap_or(Value::Null);
+                                spawn_reply(
+                                    &stdin,
+                                    JsonRpcMessage::response_ok(id.clone(), cancelled),
+                                );
+                            }
                         }
                     }
+                    (None, Some("session/update")) => match msg.params {
+                        Some(p) => match serde_json::from_value::<SessionUpdateNotification>(p) {
+                            Ok(n) => {
+                                if let Err(TrySendError::Full(_)) = update_tx.try_send(n) {
+                                    let prev = dropped_updates.fetch_add(1, Ordering::Relaxed);
+                                    if prev == 0 || (prev + 1) % 100 == 0 {
+                                        tracing::warn!(
+                                            dropped = prev + 1,
+                                            "ACP session/update channel full; dropping chunk to keep transport non-blocking"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("ignoring unparseable ACP session/update: {e}");
+                            }
+                        },
+                        None => {
+                            tracing::warn!("ignoring ACP session/update with missing params");
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -299,17 +565,58 @@ async fn stdout_loop(
     }
 }
 
+fn push_redacted_stderr_line(buf: &Arc<Mutex<VecDeque<u8>>>, raw: &[u8], truncated: bool) {
+    let mut trimmed = raw;
+    while matches!(trimmed.last(), Some(b'\n' | b'\r')) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let decoded = String::from_utf8_lossy(trimmed);
+    let mut redacted = redact_sensitive_text(&decoded);
+    if truncated {
+        redacted.push_str(" [truncated]");
+    }
+    let mut g = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &b in redacted.as_bytes().iter().chain(std::iter::once(&b'\n')) {
+        if g.len() >= STDERR_RING_BYTES {
+            g.pop_front();
+        }
+        g.push_back(b);
+    }
+}
+
 async fn stderr_loop(mut reader: BufReader<ChildStderr>, buf: Arc<Mutex<VecDeque<u8>>>) {
-    while let Ok(Some(line)) = read_bounded_line(&mut reader, STDERR_RING_BYTES).await {
-        let redacted = redact_sensitive_text(&line);
-        let mut g = buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &b in redacted.as_bytes().iter().chain(std::iter::once(&b'\n')) {
-            if g.len() >= STDERR_RING_BYTES {
-                g.pop_front();
+    let mut line_buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let avail = match reader.fill_buf().await {
+            Ok(b) if b.is_empty() => {
+                if !line_buf.is_empty() {
+                    push_redacted_stderr_line(&buf, &line_buf, truncated);
+                }
+                break;
             }
-            g.push_back(b);
+            Ok(b) => b,
+            Err(_) => break,
+        };
+        let (take, saw_nl) = avail
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or((avail.len(), false), |p| (p + 1, true));
+        if !truncated {
+            let remaining = STDERR_RING_BYTES.saturating_sub(line_buf.len());
+            let copy_len = take.min(remaining);
+            line_buf.extend_from_slice(&avail[..copy_len]);
+            if copy_len < take {
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        if saw_nl {
+            push_redacted_stderr_line(&buf, &line_buf, truncated);
+            line_buf.clear();
+            truncated = false;
         }
     }
 }

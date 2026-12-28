@@ -1,13 +1,25 @@
 //! ACP v1 NDJSON JSON-RPC 2.0 wire types (no `f64` in tagged enums; safe under
 //! `serde_json/arbitrary_precision`).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::{AcpError, AcpResult};
 
 pub const JSON_RPC_VERSION: &str = "2.0";
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
+pub const JSON_RPC_INVALID_REQUEST: i32 = -32600;
+pub const JSON_RPC_METHOD_NOT_FOUND: i32 = -32601;
+pub const ACP_ERROR_AUTH_REQUIRED: i32 = -32000;
+
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -35,6 +47,7 @@ impl JsonRpcId {
 pub struct JsonRpcError {
     pub code: i32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
@@ -64,6 +77,7 @@ impl JsonRpcMessage {
             error: None,
         }
     }
+
     pub fn notification(method: &str, params: Option<Value>) -> Self {
         Self {
             jsonrpc: JSON_RPC_VERSION.into(),
@@ -74,6 +88,7 @@ impl JsonRpcMessage {
             error: None,
         }
     }
+
     pub fn response_ok(id: JsonRpcId, result: Value) -> Self {
         Self {
             jsonrpc: JSON_RPC_VERSION.into(),
@@ -84,12 +99,28 @@ impl JsonRpcMessage {
             error: None,
         }
     }
+
+    pub fn response_err(id: Option<JsonRpcId>, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSON_RPC_VERSION.into(),
+            id,
+            method: None,
+            params: None,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerInfo {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
 
@@ -144,7 +175,7 @@ pub struct InitializeResponse {
     #[serde(default)]
     pub agent_capabilities: AgentCapabilities,
     pub agent_info: Option<PeerInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub auth_methods: Vec<Value>,
 }
 
@@ -154,30 +185,115 @@ pub struct NameValue {
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// ACP v1 `McpServer`: `Stdio` is untagged on the wire (no `"type"` field),
+/// whereas `Http` carries `"type": "http"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpServerConfig {
     Stdio {
         name: String,
         command: String,
-        #[serde(default)]
         args: Vec<String>,
-        #[serde(default)]
         env: Vec<NameValue>,
     },
     Http {
         name: String,
         url: String,
-        #[serde(default)]
         headers: Vec<NameValue>,
     },
+}
+
+#[derive(Serialize)]
+struct McpServerStdioWire<'a> {
+    name: &'a str,
+    command: &'a str,
+    args: &'a [String],
+    env: &'a [NameValue],
+}
+
+#[derive(Serialize)]
+struct McpServerHttpWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: &'a str,
+    url: &'a str,
+    headers: &'a [NameValue],
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TaggedMcpServerWire {
+    Http {
+        name: String,
+        url: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        headers: Vec<NameValue>,
+    },
+}
+
+#[derive(Deserialize)]
+struct McpServerStdioOwned {
+    name: String,
+    command: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    env: Vec<NameValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum McpServerWireOwned {
+    Tagged(TaggedMcpServerWire),
+    Stdio(McpServerStdioOwned),
+}
+
+impl Serialize for McpServerConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Stdio {
+                name,
+                command,
+                args,
+                env,
+            } => McpServerStdioWire {
+                name,
+                command,
+                args,
+                env,
+            }
+            .serialize(serializer),
+            Self::Http { name, url, headers } => McpServerHttpWire {
+                kind: "http",
+                name,
+                url,
+                headers,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for McpServerConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match McpServerWireOwned::deserialize(deserializer)? {
+            McpServerWireOwned::Tagged(TaggedMcpServerWire::Http { name, url, headers }) => {
+                Ok(Self::Http { name, url, headers })
+            }
+            McpServerWireOwned::Stdio(s) => Ok(Self::Stdio {
+                name: s.name,
+                command: s.command,
+                args: s.args,
+                env: s.env,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionNewRequest {
     pub cwd: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -190,13 +306,43 @@ pub struct SessionNewResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+    },
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    Resource {
+        resource: Value,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPromptRequest {
     pub session_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub prompt: Vec<ContentBlock>,
 }
 
@@ -228,6 +374,27 @@ pub struct ToolCallLocation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolCallContent {
+    Content {
+        content: ContentBlock,
+    },
+    Diff {
+        path: String,
+        #[serde(rename = "oldText", default, skip_serializing_if = "Option::is_none")]
+        old_text: Option<String>,
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+    Terminal {
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallInfo {
     pub tool_call_id: String,
@@ -236,10 +403,22 @@ pub struct ToolCallInfo {
     pub status: Option<String>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: Vec<ToolCallContent>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub locations: Vec<ToolCallLocation>,
     #[serde(rename = "_meta")]
     pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,10 +431,19 @@ pub enum SessionUpdate {
         content: ContentBlock,
     },
     Plan {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         entries: Vec<PlanEntry>,
     },
     ToolCall(ToolCallInfo),
     ToolCallUpdate(ToolCallInfo),
+    AvailableCommandsUpdate {
+        #[serde(
+            rename = "availableCommands",
+            default,
+            deserialize_with = "deserialize_null_default"
+        )]
+        available_commands: Vec<AvailableCommand>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -289,7 +477,7 @@ pub struct PermissionOption {
 pub struct RequestPermissionParams {
     pub session_id: String,
     pub tool_call: ToolCallInfo,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub options: Vec<PermissionOption>,
 }
 
@@ -320,5 +508,97 @@ impl RequestPermissionResponse {
         Self {
             outcome: PermissionOutcome::Cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_server_stdio_is_untagged_and_http_is_tagged() {
+        let stdio = McpServerConfig::Stdio {
+            name: "local".into(),
+            command: "/usr/bin/true".into(),
+            args: vec!["--flag".into()],
+            env: vec![NameValue {
+                name: "K".into(),
+                value: "V".into(),
+            }],
+        };
+        let stdio_val = serde_json::to_value(&stdio).expect("serialize stdio");
+        let stdio_obj = stdio_val.as_object().expect("stdio object");
+        assert!(!stdio_obj.contains_key("type"), "stdio must not emit type");
+        assert_eq!(stdio_obj["name"], "local");
+        assert_eq!(stdio_obj["command"], "/usr/bin/true");
+        let rt_stdio: McpServerConfig =
+            serde_json::from_value(stdio_val).expect("deserialize stdio");
+        assert_eq!(rt_stdio, stdio);
+
+        let url = format!("{}://{}:{}/mcp", "http", "127.0.0.1", 9999);
+        let http = McpServerConfig::Http {
+            name: "remote".into(),
+            url,
+            headers: vec![],
+        };
+        let http_val = serde_json::to_value(&http).expect("serialize http");
+        let http_obj = http_val.as_object().expect("http object");
+        assert_eq!(http_obj.get("type").and_then(Value::as_str), Some("http"));
+        let rt_http: McpServerConfig = serde_json::from_value(http_val).expect("deserialize http");
+        assert_eq!(rt_http, http);
+    }
+
+    #[test]
+    fn null_vecs_non_text_content_diffs_and_commands_deserialize() {
+        let notif: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "locations": null,
+                "content": [
+                    {"type": "diff", "path": "a.rs", "oldText": "old", "newText": "new"},
+                    {"type": "terminal", "terminalId": "t1"},
+                    {"type": "future_kind", "foo": 1}
+                ]
+            }
+        }))
+        .expect("tool_call_update");
+        match notif.update {
+            SessionUpdate::ToolCallUpdate(tc) => {
+                assert!(tc.locations.is_empty());
+                assert_eq!(tc.content.len(), 3);
+                assert!(matches!(tc.content[0], ToolCallContent::Diff { .. }));
+                assert!(matches!(tc.content[1], ToolCallContent::Terminal { .. }));
+                assert!(matches!(tc.content[2], ToolCallContent::Unknown));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let cmd_notif: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "help", "description": "Show help"}]
+            }
+        }))
+        .expect("available_commands_update");
+        assert!(matches!(
+            cmd_notif.update,
+            SessionUpdate::AvailableCommandsUpdate { available_commands }
+            if available_commands.len() == 1 && available_commands[0].name == "help"
+        ));
+
+        let img: ContentBlock = serde_json::from_value(serde_json::json!({
+            "type": "image",
+            "data": "AA==",
+            "mimeType": "image/png"
+        }))
+        .expect("image");
+        assert!(matches!(img, ContentBlock::Image { .. }));
+
+        let future: ContentBlock =
+            serde_json::from_value(serde_json::json!({"type": "hologram"})).expect("unknown");
+        assert_eq!(future, ContentBlock::Unknown);
     }
 }

@@ -1,9 +1,11 @@
 //! ACP v1 client state machine: initialize -> session/new -> prompt -> cancel -> shutdown.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 
 use crate::process::{spawn_acp_process, AcpChildGuard, AcpProcessSpec};
@@ -46,11 +48,44 @@ pub fn validate_session_cwd(cwd: &Path) -> AcpResult<String> {
         .ok_or_else(|| AcpError::InvalidCwd("non-UTF-8 cwd".into()))
 }
 
+struct InFlightPromptGuard {
+    counter: Arc<AtomicUsize>,
+    settled: Arc<Notify>,
+}
+
+impl InFlightPromptGuard {
+    fn enter(counter: &Arc<AtomicUsize>, settled: &Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+            settled: Arc::clone(settled),
+        }
+    }
+}
+
+impl Drop for InFlightPromptGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.settled.notify_waiters();
+        }
+    }
+}
+
 pub struct AcpClient {
-    process: AcpChildGuard,
+    process: AsyncMutex<AcpChildGuard>,
     transport: AcpTransport,
     initialized: bool,
+    in_flight_prompts: Arc<AtomicUsize>,
+    prompt_settled: Arc<Notify>,
 }
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn check() {
+        assert_send_sync::<AcpClient>();
+    }
+    let _ = check;
+};
 
 impl AcpClient {
     pub fn spawn(
@@ -65,9 +100,11 @@ impl AcpClient {
         let (transport, update_rx, inbound_rx) = AcpTransport::start(stdin, stdout, stderr);
         Ok((
             Self {
-                process,
+                process: AsyncMutex::new(process),
                 transport,
                 initialized: false,
+                in_flight_prompts: Arc::new(AtomicUsize::new(0)),
+                prompt_settled: Arc::new(Notify::new()),
             },
             update_rx,
             inbound_rx,
@@ -97,6 +134,12 @@ impl AcpClient {
             .send_request("initialize", Some(serde_json::to_value(req)?), wait_timeout)
             .await?;
         let resp: InitializeResponse = serde_json::from_value(raw)?;
+        if resp.protocol_version != ACP_PROTOCOL_VERSION {
+            return Err(AcpError::Protocol(format!(
+                "unsupported ACP protocol version {}, expected {}",
+                resp.protocol_version, ACP_PROTOCOL_VERSION
+            )));
+        }
         self.initialized = true;
         Ok(resp)
     }
@@ -132,6 +175,7 @@ impl AcpClient {
         if !self.initialized {
             return Err(AcpError::InvalidState("initialize required".into()));
         }
+        let _guard = InFlightPromptGuard::enter(&self.in_flight_prompts, &self.prompt_settled);
         let req = SessionPromptRequest {
             session_id: session_id.into(),
             prompt: vec![ContentBlock::Text { text: text.into() }],
@@ -147,23 +191,48 @@ impl AcpClient {
         Ok(serde_json::from_value(raw)?)
     }
 
-    pub async fn cancel(&mut self, session_id: &str) -> AcpResult<()> {
+    pub async fn cancel(&self, session_id: &str) -> AcpResult<()> {
+        self.cancel_with_timeout(session_id, CANCEL_TIMEOUT).await
+    }
+
+    pub async fn cancel_with_timeout(
+        &self,
+        session_id: &str,
+        wait_timeout: Duration,
+    ) -> AcpResult<()> {
+        let deadline = Instant::now() + wait_timeout;
         let params = serde_json::to_value(SessionCancelNotification {
             session_id: session_id.into(),
         })?;
-        match timeout(
-            CANCEL_TIMEOUT,
-            self.transport
-                .send_notification("session/cancel", Some(params)),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            _ => {
-                self.process.terminate_gracefully().await;
-                Err(AcpError::Cancelled)
+        if !matches!(
+            timeout(
+                wait_timeout,
+                self.transport
+                    .send_notification("session/cancel", Some(params)),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            self.process.lock().await.terminate_gracefully().await;
+            return Err(AcpError::Cancelled);
+        }
+
+        while self.in_flight_prompts.load(Ordering::Acquire) > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.process.lock().await.terminate_gracefully().await;
+                return Err(AcpError::Cancelled);
+            }
+            let notified = self.prompt_settled.notified();
+            if self.in_flight_prompts.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if timeout(remaining, notified).await.is_err() {
+                self.process.lock().await.terminate_gracefully().await;
+                return Err(AcpError::Cancelled);
             }
         }
+        Ok(())
     }
 
     pub async fn respond_permission(
@@ -183,8 +252,12 @@ impl AcpClient {
         self.transport.stderr_snapshot()
     }
 
-    pub async fn shutdown(mut self) -> AcpResult<()> {
-        self.process.terminate_gracefully().await;
+    pub fn dropped_updates(&self) -> u64 {
+        self.transport.dropped_updates()
+    }
+
+    pub async fn shutdown(self) -> AcpResult<()> {
+        self.process.into_inner().terminate_gracefully().await;
         Ok(())
     }
 }
