@@ -1,8 +1,8 @@
 //! ACP v1 client state machine: initialize -> session/new -> prompt -> cancel -> shutdown.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
@@ -52,15 +52,26 @@ pub fn validate_session_cwd(cwd: &Path) -> AcpResult<String> {
 }
 
 struct InFlightPromptGuard {
-    counter: Arc<AtomicUsize>,
+    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    session_id: String,
     settled: Arc<Notify>,
 }
 
 impl InFlightPromptGuard {
-    fn enter(counter: &Arc<AtomicUsize>, settled: &Arc<Notify>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
+    fn enter(
+        counts: &Arc<StdMutex<HashMap<String, usize>>>,
+        settled: &Arc<Notify>,
+        session_id: &str,
+    ) -> Self {
+        {
+            let mut g = counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g.entry(session_id.to_owned()).or_insert(0) += 1;
+        }
         Self {
-            counter: Arc::clone(counter),
+            counts: Arc::clone(counts),
+            session_id: session_id.to_owned(),
             settled: Arc::clone(settled),
         }
     }
@@ -68,7 +79,24 @@ impl InFlightPromptGuard {
 
 impl Drop for InFlightPromptGuard {
     fn drop(&mut self) {
-        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let became_zero = {
+            let mut g = self
+                .counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = g.get_mut(&self.session_id) {
+                if *count <= 1 {
+                    g.remove(&self.session_id);
+                    true
+                } else {
+                    *count -= 1;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if became_zero {
             self.settled.notify_waiters();
         }
     }
@@ -78,7 +106,7 @@ pub struct AcpClient {
     process: AsyncMutex<AcpChildGuard>,
     transport: AcpTransport,
     initialized: bool,
-    in_flight_prompts: Arc<AtomicUsize>,
+    in_flight_prompts: Arc<StdMutex<HashMap<String, usize>>>,
     prompt_settled: Arc<Notify>,
 }
 
@@ -106,7 +134,7 @@ impl AcpClient {
                 process: AsyncMutex::new(process),
                 transport,
                 initialized: false,
-                in_flight_prompts: Arc::new(AtomicUsize::new(0)),
+                in_flight_prompts: Arc::new(StdMutex::new(HashMap::new())),
                 prompt_settled: Arc::new(Notify::new()),
             },
             update_rx,
@@ -178,7 +206,8 @@ impl AcpClient {
         if !self.initialized {
             return Err(AcpError::InvalidState("initialize required".into()));
         }
-        let _guard = InFlightPromptGuard::enter(&self.in_flight_prompts, &self.prompt_settled);
+        let _guard =
+            InFlightPromptGuard::enter(&self.in_flight_prompts, &self.prompt_settled, session_id);
         let req = SessionPromptRequest {
             session_id: session_id.into(),
             prompt: vec![ContentBlock::Text { text: text.into() }],
@@ -220,14 +249,14 @@ impl AcpClient {
             return Err(AcpError::Cancelled);
         }
 
-        while self.in_flight_prompts.load(Ordering::Acquire) > 0 {
+        while self.has_in_flight_prompt(session_id) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.process.lock().await.terminate_gracefully().await;
                 return Err(AcpError::Cancelled);
             }
             let notified = self.prompt_settled.notified();
-            if self.in_flight_prompts.load(Ordering::Acquire) == 0 {
+            if !self.has_in_flight_prompt(session_id) {
                 break;
             }
             if timeout(remaining, notified).await.is_err() {
@@ -236,6 +265,14 @@ impl AcpClient {
             }
         }
         Ok(())
+    }
+
+    fn has_in_flight_prompt(&self, session_id: &str) -> bool {
+        let g = self
+            .in_flight_prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.get(session_id).copied().unwrap_or(0) > 0
     }
 
     pub async fn respond_permission(
@@ -262,5 +299,26 @@ impl AcpClient {
     pub async fn shutdown(self) -> AcpResult<()> {
         self.process.into_inner().terminate_gracefully().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_prompt_guard_tracks_sessions_independently() {
+        let counts = Arc::new(StdMutex::new(HashMap::new()));
+        let settled = Arc::new(Notify::new());
+
+        let guard_a = InFlightPromptGuard::enter(&counts, &settled, "sess-a");
+        let _guard_b = InFlightPromptGuard::enter(&counts, &settled, "sess-b");
+
+        assert_eq!(counts.lock().unwrap().get("sess-a").copied(), Some(1));
+        assert_eq!(counts.lock().unwrap().get("sess-b").copied(), Some(1));
+
+        drop(guard_a);
+        assert_eq!(counts.lock().unwrap().get("sess-a").copied(), None);
+        assert_eq!(counts.lock().unwrap().get("sess-b").copied(), Some(1));
     }
 }

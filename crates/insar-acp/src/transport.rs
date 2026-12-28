@@ -13,7 +13,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
 
 use crate::protocol::{
     JsonRpcId, JsonRpcMessage, RequestPermissionResponse, SessionUpdateNotification,
@@ -36,9 +36,27 @@ fn is_word_boundary_before(s: &str, idx: usize) -> bool {
     idx == 0 || !s.as_bytes()[idx - 1].is_ascii_alphanumeric() && s.as_bytes()[idx - 1] != b'_'
 }
 
-fn redact_pem_blocks(input: &str) -> String {
+fn redact_pem_blocks_stateful(input: &str, in_pem_block: &mut bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    if *in_pem_block {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(end_rel) = lower.find("-----end") {
+            let after_end = &lower[end_rel + 8..];
+            if let Some(end_dashes) = after_end.find("-----") {
+                out.push_str("<redacted>");
+                let consumed = end_rel + 8 + end_dashes + 5;
+                rest = &rest[consumed..];
+                *in_pem_block = false;
+            } else {
+                out.push_str("<redacted>");
+                return out;
+            }
+        } else {
+            out.push_str("<redacted>");
+            return out;
+        }
+    }
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
         let Some(begin_pos) = lower.find("-----begin") else {
@@ -74,7 +92,9 @@ fn redact_pem_blocks(input: &str) -> String {
                 continue;
             }
         }
-        // Truncated PEM block without closing trailer: redact to end.
+        // Multiline or truncated PEM block without closing trailer on this line:
+        // redact to end of line and stay in PEM-block state across subsequent lines.
+        *in_pem_block = true;
         break;
     }
     out
@@ -182,7 +202,12 @@ fn find_next_secret(rest: &str) -> Option<(usize, usize, bool)> {
 }
 
 pub fn redact_sensitive_text(input: &str) -> String {
-    let pem_redacted = redact_pem_blocks(input);
+    let mut in_pem_block = false;
+    redact_sensitive_text_stateful(input, &mut in_pem_block)
+}
+
+fn redact_sensitive_text_stateful(input: &str, in_pem_block: &mut bool) -> String {
+    let pem_redacted = redact_pem_blocks_stateful(input, in_pem_block);
     let mut out = String::with_capacity(pem_redacted.len());
     let mut rest = pem_redacted.as_str();
     while !rest.is_empty() {
@@ -343,26 +368,41 @@ impl AcpTransport {
         params: Option<Value>,
         wait: Duration,
     ) -> AcpResult<Value> {
+        let deadline = Instant::now() + wait;
+        let timeout_ms = wait.as_millis().min(u64::MAX as u128) as u64;
         let id = JsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
-        if let Err(e) = write_ndjson_to_stdin(
-            &self.stdin,
-            &JsonRpcMessage::request(id.clone(), method, params),
+        match timeout_at(
+            deadline,
+            write_ndjson_to_stdin(
+                &self.stdin,
+                &JsonRpcMessage::request(id.clone(), method, params),
+            ),
         )
         .await
         {
-            self.pending.lock().await.remove(&id);
-            return Err(e);
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.pending.lock().await.remove(&id);
+                return Err(e);
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(AcpError::Timeout {
+                    operation: method,
+                    timeout_ms,
+                });
+            }
         }
-        let resp = match timeout(wait, rx).await {
+        let resp = match timeout_at(deadline, rx).await {
             Ok(Ok(r)) => r?,
             Ok(Err(_)) => return Err(AcpError::TransportClosed),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 return Err(AcpError::Timeout {
                     operation: method,
-                    timeout_ms: wait.as_millis().min(u64::MAX as u128) as u64,
+                    timeout_ms,
                 });
             }
         };
@@ -565,13 +605,18 @@ async fn stdout_loop(
     }
 }
 
-fn push_redacted_stderr_line(buf: &Arc<Mutex<VecDeque<u8>>>, raw: &[u8], truncated: bool) {
+fn push_redacted_stderr_line(
+    buf: &Arc<Mutex<VecDeque<u8>>>,
+    raw: &[u8],
+    truncated: bool,
+    in_pem_block: &mut bool,
+) {
     let mut trimmed = raw;
     while matches!(trimmed.last(), Some(b'\n' | b'\r')) {
         trimmed = &trimmed[..trimmed.len() - 1];
     }
     let decoded = String::from_utf8_lossy(trimmed);
-    let mut redacted = redact_sensitive_text(&decoded);
+    let mut redacted = redact_sensitive_text_stateful(&decoded, in_pem_block);
     if truncated {
         redacted.push_str(" [truncated]");
     }
@@ -589,11 +634,12 @@ fn push_redacted_stderr_line(buf: &Arc<Mutex<VecDeque<u8>>>, raw: &[u8], truncat
 async fn stderr_loop(mut reader: BufReader<ChildStderr>, buf: Arc<Mutex<VecDeque<u8>>>) {
     let mut line_buf = Vec::new();
     let mut truncated = false;
+    let mut in_pem_block = false;
     loop {
         let avail = match reader.fill_buf().await {
             Ok([]) => {
                 if !line_buf.is_empty() {
-                    push_redacted_stderr_line(&buf, &line_buf, truncated);
+                    push_redacted_stderr_line(&buf, &line_buf, truncated, &mut in_pem_block);
                 }
                 break;
             }
@@ -614,9 +660,43 @@ async fn stderr_loop(mut reader: BufReader<ChildStderr>, buf: Arc<Mutex<VecDeque
         }
         reader.consume(take);
         if saw_nl {
-            push_redacted_stderr_line(&buf, &line_buf, truncated);
+            push_redacted_stderr_line(&buf, &line_buf, truncated, &mut in_pem_block);
             line_buf.clear();
             truncated = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_pem_redaction_preserves_state_across_multiline_blocks() {
+        let buf = Arc::new(Mutex::new(VecDeque::new()));
+        let mut in_pem = false;
+        let begin_line = format!("-----BEGIN {}-----\n", "PRIVATE KEY");
+        let end_line = format!("-----END {}----- trailing ok\n", "PRIVATE KEY");
+        for line in [
+            b"before key\n".as_slice(),
+            begin_line.as_bytes(),
+            b"syntheticKeyBodyLine1\n".as_slice(),
+            b"syntheticKeyBodyLine2==\n".as_slice(),
+            end_line.as_bytes(),
+            b"after key visible\n".as_slice(),
+        ] {
+            push_redacted_stderr_line(&buf, line, false, &mut in_pem);
+        }
+        assert!(!in_pem, "PEM block state must reset after END marker");
+        let snapshot = {
+            let g = buf.lock().unwrap();
+            String::from_utf8_lossy(&g.iter().copied().collect::<Vec<u8>>()).into_owned()
+        };
+        assert!(snapshot.contains("before key"));
+        assert!(snapshot.contains("trailing ok"));
+        assert!(snapshot.contains("after key visible"));
+        assert!(!snapshot.contains("syntheticKeyBodyLine1"));
+        assert!(!snapshot.contains("syntheticKeyBodyLine2"));
+        assert!(!snapshot.contains("PRIVATE KEY"));
     }
 }
