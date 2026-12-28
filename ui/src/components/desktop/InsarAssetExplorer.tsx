@@ -15,6 +15,7 @@ import { pickDirectory, isTauriDesktopHost } from "@/lib/bridge";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { SpSelect } from "@/components/ui/SpSelect";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
+import { resolveRemoteEngineKind } from "@/shell/api/remoteCompute";
 import type {
   InsarAssetBucket,
   InsarAssetNode,
@@ -61,6 +62,64 @@ function middleTruncateFilename(name: string, maxLen = 24): string {
   const headLen = Math.max(6, maxLen - tailLen - 1);
   if (headLen + tailLen + 1 >= name.length) return name;
   return `${name.slice(0, headLen)}\u2026${name.slice(name.length - tailLen)}`;
+}
+
+const REMOTE_ENGINE_SHORT_LABELS: Record<string, string> = {
+  isce2_tops_stack: "ISCE2 TOPS",
+  isce2_alos_stack: "ISCE2 ALOS",
+  gamma_commercial: "GAMMA",
+  isce3_compass_nisar: "ISCE3",
+  opera_dolphin: "OPERA Dolphin",
+};
+
+const REMOTE_ENGINE_PREFIXES: readonly string[] = [
+  "isce2_tops_stack",
+  "isce2_alos_stack",
+  "gamma_commercial",
+  "isce3_compass_nisar",
+  "opera_dolphin",
+  "isce2_alos",
+  "isce2",
+  "isce3",
+  "gamma",
+  "dolphin",
+];
+
+function formatAssetMetadataHint(
+  hint: string,
+  t: ReturnType<typeof useI18n>["t"],
+): string | null {
+  if (!hint.startsWith("manifest:")) return hint;
+  const rawId = hint.slice("manifest:".length).trim();
+  if (!rawId) return null;
+
+  const hpcMatch = /^remote_hpc:([^:]+):(.+)$/i.exec(rawId);
+  if (hpcMatch) {
+    const engineKind = resolveRemoteEngineKind(hpcMatch[1]);
+    const engineLabel = engineKind
+      ? REMOTE_ENGINE_SHORT_LABELS[engineKind]
+      : t("panels.insarWorkbench.engineShortRemoteSshSlurm");
+    return `${engineLabel} · ${hpcMatch[2]}`;
+  }
+
+  const remoteMatch = /^remote_(.+)$/i.exec(rawId);
+  if (remoteMatch) {
+    const body = remoteMatch[1];
+    const lower = body.toLowerCase();
+    for (const prefix of REMOTE_ENGINE_PREFIXES) {
+      if (lower === prefix || lower.startsWith(`${prefix}_`) || lower.startsWith(`${prefix}-`) || lower.startsWith(`${prefix}:`)) {
+        const engineKind = resolveRemoteEngineKind(prefix);
+        const engineLabel = engineKind
+          ? REMOTE_ENGINE_SHORT_LABELS[engineKind]
+          : t("panels.insarWorkbench.engineShortRemoteSshSlurm");
+        const suffix = body.slice(prefix.length).replace(/^[_:-]+/, "").trim();
+        return suffix ? `${engineLabel} · ${suffix}` : engineLabel;
+      }
+    }
+    return `${t("panels.insarWorkbench.engineShortRemoteSshSlurm")} · ${body}`;
+  }
+
+  return rawId;
 }
 
 function localizeAssetDisplay(
@@ -110,7 +169,9 @@ function localizeAssetDisplay(
       ? t("panels.insarProject.linkedReferenceHint")
       : item.metadata_hint && qcMap[item.metadata_hint.toUpperCase()]
         ? t(qcMap[item.metadata_hint.toUpperCase()])
-        : item.metadata_hint ?? null;
+        : item.metadata_hint
+          ? formatAssetMetadataHint(item.metadata_hint, t)
+          : null;
 
   if (
     (item.bucket === "02_rslc_pool" || item.bucket === "03_ifg_stacks") &&

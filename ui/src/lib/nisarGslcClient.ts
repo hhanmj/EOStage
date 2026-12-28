@@ -107,6 +107,7 @@ export interface NisarGslcUnwrapQcReport {
   los_max_mm: number;
   los_mean_mm: number;
   los_p98_abs_mm: number;
+  los_robust_clip_abs_mm?: number;
 }
 
 export interface NisarGslcArtifactEntry {

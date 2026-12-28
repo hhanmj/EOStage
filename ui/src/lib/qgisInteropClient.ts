@@ -31,7 +31,9 @@ export interface QgisExportRequest {
   output_dir: string;
   deformation_tif: string;
   deformation_kind?: QgisDeformationKind;
+  deformation_v_min?: number;
   deformation_v_max?: number;
+  colormap_id?: string;
   coherence_tif?: string;
   mdow_hillshade_tif?: string;
   reference_lat_lon?: [number, number];
@@ -44,7 +46,9 @@ export interface QgisExportResponse {
   qgz_path: string;
   deformation_layer_rel: string;
   deformation_qml_rel: string;
+  deformation_v_min: number;
   deformation_v_max: number;
+  colormap_id: string;
   blend_mode: number;
   included_layers: string[];
 }

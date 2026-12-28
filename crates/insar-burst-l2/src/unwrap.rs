@@ -167,6 +167,8 @@ pub struct UnwrapQcReport {
     pub los_max_mm: f64,
     pub los_mean_mm: f64,
     pub los_p98_abs_mm: f64,
+    #[serde(default)]
+    pub los_robust_clip_abs_mm: f64,
 }
 
 impl<'de> Deserialize<'de> for UnwrapQcReport {
@@ -193,6 +195,8 @@ impl<'de> Deserialize<'de> for UnwrapQcReport {
             los_max_mm: f64,
             los_mean_mm: f64,
             los_p98_abs_mm: f64,
+            #[serde(default)]
+            los_robust_clip_abs_mm: Option<f64>,
         }
         let raw = RawUnwrapQcReport::deserialize(deserializer)?;
         let unwrap_method = match raw.unwrap_method {
@@ -201,6 +205,13 @@ impl<'de> Deserialize<'de> for UnwrapQcReport {
             // Legacy pre-Slice-3A reports without `unwrap_method` were produced by QGFF.
             None => UnwrapMethod::QualityGuided,
         };
+        let los_robust_clip_abs_mm = raw
+            .los_robust_clip_abs_mm
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| {
+                raw.los_p98_abs_mm
+                    .max(insar_colormap::NOISE_FLOOR_DISPLACEMENT_MM)
+            });
         Ok(Self {
             unwrapper: raw.unwrapper,
             unwrap_method,
@@ -217,6 +228,7 @@ impl<'de> Deserialize<'de> for UnwrapQcReport {
             los_max_mm: raw.los_max_mm,
             los_mean_mm: raw.los_mean_mm,
             los_p98_abs_mm: raw.los_p98_abs_mm,
+            los_robust_clip_abs_mm,
         })
     }
 }
@@ -238,6 +250,25 @@ pub struct UnwrapProduct {
     pub los_max_mm: f64,
     pub los_mean_mm: f64,
     pub los_p98_abs_mm: f64,
+    pub los_robust_clip_abs_mm: f64,
+}
+
+/// Compute the signal-aware robust LOS displacement clip bound (mm) via
+/// `insar_colormap::estimate_robust_insar_bounds(..., BoundsKind::DisplacementMm)`.
+/// Enforces the `2.0 mm` physical noise floor, protects localized subsidence centers
+/// from global `p98` clipping, and caps uniform ramps at `p99.9`.
+pub fn estimate_los_robust_clip_abs_mm(los_vals_mm: &[f32]) -> f64 {
+    let samples: Vec<f64> = los_vals_mm
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v as f64)
+        .collect();
+    insar_colormap::estimate_robust_insar_bounds(
+        &samples,
+        insar_colormap::BoundsKind::DisplacementMm,
+    )
+    .vabs_auto
 }
 
 /// Trait allowing pluggable 2D phase unwrappers while keeping pure-Rust QGFF as default.
@@ -754,6 +785,7 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
             let p98 = abs_vals[p98_idx.min(abs_vals.len() - 1)] as f64;
             (los_min, los_max, los_sum / (los_vals.len() as f64), p98)
         };
+        let los_robust_clip_abs_mm = estimate_los_robust_clip_abs_mm(&los_vals);
 
         Ok(UnwrapProduct {
             unwrapped_phase,
@@ -771,6 +803,50 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
             los_max_mm,
             los_mean_mm,
             los_p98_abs_mm,
+            los_robust_clip_abs_mm,
         })
+    }
+}
+
+#[cfg(test)]
+mod robust_bounds_tests {
+    use super::estimate_los_robust_clip_abs_mm;
+
+    #[test]
+    fn localized_subsidence_center_not_clipped_by_p98() {
+        // 95% stable background (+/-0.5 mm) + 5% localized subsidence cone (-10..-80 mm, peak -80 mm).
+        let mut vals = Vec::with_capacity(2000);
+        for i in 0..1900 {
+            vals.push(((i as f32) * 0.37).sin() * 0.5);
+        }
+        for i in 0..100 {
+            let t = i as f32 / 99.0;
+            vals.push(-(10.0 + 70.0 * t * t));
+        }
+        let mut abs_sorted: Vec<f32> = vals.iter().map(|v| v.abs()).collect();
+        abs_sorted.sort_by(|a, b| a.total_cmp(b));
+        let naive_p98 = abs_sorted[((abs_sorted.len() - 1) as f64 * 0.98).round() as usize] as f64;
+        let robust_clip = estimate_los_robust_clip_abs_mm(&vals);
+        assert!(
+            robust_clip > naive_p98,
+            "robust_clip ({robust_clip}) should protect localized subsidence center better than naive p98 ({naive_p98})"
+        );
+        assert!(
+            robust_clip >= 70.0,
+            "localized subsidence peak (-80 mm) must not be clipped below 70 mm, got {robust_clip}"
+        );
+    }
+
+    #[test]
+    fn micro_noise_enforces_two_mm_floor() {
+        let noise: Vec<f32> = (0..1000)
+            .map(|i| ((i as f32) * 0.21).sin() * 0.25)
+            .collect();
+        let robust_clip = estimate_los_robust_clip_abs_mm(&noise);
+        assert!(
+            robust_clip >= 2.0,
+            "micro-noise clip must respect 2.0 mm physical floor, got {robust_clip}"
+        );
+        assert!((robust_clip - 2.0).abs() < 1e-6);
     }
 }

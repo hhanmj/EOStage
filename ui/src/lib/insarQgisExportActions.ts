@@ -136,6 +136,14 @@ export async function exportInsarQgisBundle(params: {
     throw new Error("No deformation GeoTIFF path is available for QGIS export.");
   }
 
+  const hasValidAsymmetricBounds =
+    layer.stretchMode === "asymmetric" &&
+    typeof layer.vminMmYr === "number" &&
+    Number.isFinite(layer.vminMmYr) &&
+    typeof layer.vmaxMmYr === "number" &&
+    Number.isFinite(layer.vmaxMmYr) &&
+    layer.vminMmYr < layer.vmaxMmYr;
+
   return exportInsarQgisProject(
     {
       project_slug: projectSlug,
@@ -143,7 +151,15 @@ export async function exportInsarQgisBundle(params: {
       output_dir: resolvedOutDir,
       deformation_tif: normalizedDeformationTif,
       deformation_kind: resolveInsarDeformationKind(layer),
-      deformation_v_max: resolveInsarSymmetricVmax(layer),
+      ...(layer.colormap ? { colormap_id: layer.colormap } : {}),
+      ...(hasValidAsymmetricBounds
+        ? {
+            deformation_v_min: layer.vminMmYr!,
+            deformation_v_max: layer.vmaxMmYr!,
+          }
+        : {
+            deformation_v_max: resolveInsarSymmetricVmax(layer),
+          }),
       coherence_tif: resolveInsarCoherenceTifPath(layer) ?? undefined,
       reference_lat_lon:
         layer.referenceLat != null && layer.referenceLon != null

@@ -9,6 +9,7 @@ description = "Pure-Rust Sentinel-1 single-burst TOPS D-InSAR interferometry eng
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+insar-colormap = { path = "../insar-colormap" }
 insar-s1-safe = { path = "../insar-s1-safe" }
 num-complex = "0.4"
 png = "0.17"

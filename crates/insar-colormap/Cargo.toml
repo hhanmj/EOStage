@@ -1,0 +1,12 @@
+[package]
+name = "insar-colormap"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95.0"
+license.workspace = true
+repository.workspace = true
+description = "Fabio Crameri Scientific Colour Maps v8.0.1 SSOT 256-level LUT registry, zero-anchored linear stretch, and signal-aware InSAR dynamic range estimator."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

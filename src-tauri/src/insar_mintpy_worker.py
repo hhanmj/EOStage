@@ -3318,6 +3318,21 @@ def _ensure_finite_height_reference_point_impl(
 
 
 def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        prev_cwd: str | None = os.getcwd()
+    except OSError:
+        prev_cwd = None
+    try:
+        return _mode_run_stage_impl(cfg)
+    finally:
+        if prev_cwd is not None:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+
+
+def _mode_run_stage_impl(cfg: dict[str, Any]) -> dict[str, Any]:
     import shutil
 
     mintpy_dir = Path(cfg["mintpy_dir"])
@@ -5224,22 +5239,307 @@ def resolve_active_result_files(
     return vel_path, ts_path, msk_path
 
 
-SUPPORTED_VELOCITY_COLORMAPS: dict[str, str] = {
-    "turbo_r": "turbo_r",
-    "jet_r": "jet_r",
-    "rdbu_r": "RdBu_r",
-}
-DEFAULT_VELOCITY_COLORMAP = "turbo_r"
+DEFAULT_VELOCITY_COLORMAP = "roma"
+DEFAULT_COHERENCE_COLORMAP = "oslo"
+DEFAULT_WRAPPED_PHASE_COLORMAP = "romaO"
 DEFAULT_DISPLAY_MIN_SPATIAL_COH = 0.40
 DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR = 15.0
 MIN_DISPLAY_VALID_PIXELS = 500
+NOISE_FLOOR_VELOCITY_MM_YR = 2.0
+NOISE_FLOOR_DISPLACEMENT_MM = 2.0
+ACTIVE_EPSILON_VELOCITY_MM_YR = 0.5
+ACTIVE_EPSILON_DISPLACEMENT_MM = 1.0
+
+_CANONICAL_CRAMERI_BASES: dict[str, str] = {
+    name.lower(): name
+    for name in (
+        "roma",
+        "vik",
+        "berlin",
+        "broc",
+        "cork",
+        "bam",
+        "batlow",
+        "batlowW",
+        "lajolla",
+        "bilbao",
+        "oslo",
+        "lipari",
+        "glasgow",
+        "romaO",
+        "bamO",
+        "brocO",
+        "oleron",
+        "bukavu",
+        "fes",
+    )
+}
+_DIVERGING_CRAMERI_BASES: frozenset[str] = frozenset(
+    {"roma", "vik", "broc", "cork", "bam", "berlin", "oleron", "bukavu", "fes"}
+)
+_BLUE_FIRST_DIVERGING_BASES: frozenset[str] = frozenset(
+    {"vik", "berlin", "broc", "cork"}
+)
+_CYCLIC_CRAMERI_BASES: frozenset[str] = frozenset({"romaO", "bamO", "brocO"})
+_LEGACY_COLORMAP_ALIASES_FALLBACK: dict[str, str] = {
+    "rdbu_r": "vik_r",
+    "rdbu": "vik_r",
+    "redblue": "vik_r",
+    "turbo_r": "roma",
+    "turbo": "roma",
+    "jet_r": "roma",
+    "jet": "roma",
+    "rainbow": "roma",
+    "viridis": "batlow",
+    "twilight_shifted": "romaO",
+    "twilight": "romaO",
+    "hsv": "romaO",
+    "hydro": "oslo",
+}
+_CRAMERI_SSOT_CACHE: dict[str, dict[str, Any]] = {}
 
 
-def normalize_velocity_colormap(raw: Any) -> tuple[str, str]:
-    key = str(raw or DEFAULT_VELOCITY_COLORMAP).strip().lower()
-    if key in SUPPORTED_VELOCITY_COLORMAPS:
-        return key, SUPPORTED_VELOCITY_COLORMAPS[key]
-    return DEFAULT_VELOCITY_COLORMAP, SUPPORTED_VELOCITY_COLORMAPS[DEFAULT_VELOCITY_COLORMAP]
+def _candidate_ssot_paths(ssot_path: str | Path | None = None):
+    if ssot_path is not None and str(ssot_path).strip():
+        yield Path(str(ssot_path).strip())
+    env_path = os.environ.get("EOSTAGE_COLORMAP_SSOT_PATH", "").strip()
+    if env_path:
+        yield Path(env_path)
+    try:
+        here = Path(__file__).resolve()
+    except OSError:
+        here = None
+    if here is not None:
+        yield here.parent / "crameri-v8.0.1.json"
+        if len(here.parents) >= 3:
+            yield here.parents[2] / "contracts" / "colormaps" / "crameri-v8.0.1.json"
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        cwd = None
+    if cwd is not None:
+        yield cwd / "contracts" / "colormaps" / "crameri-v8.0.1.json"
+
+
+def load_crameri_ssot(ssot_path: str | Path | None = None) -> dict[str, Any] | None:
+    for cand in _candidate_ssot_paths(ssot_path):
+        try:
+            is_file = cand.is_file()
+        except OSError:
+            is_file = False
+        if is_file:
+            key = str(cand.resolve())
+            cached = _CRAMERI_SSOT_CACHE.get(key)
+            if cached is not None:
+                return cached
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            _CRAMERI_SSOT_CACHE[key] = data
+            return data
+    return None
+
+
+def normalize_velocity_colormap(
+    raw: Any,
+    fallback: str = DEFAULT_VELOCITY_COLORMAP,
+    ssot_path: str | Path | None = None,
+) -> tuple[str, str]:
+    ssot = load_crameri_ssot(ssot_path)
+    base_luts: dict[str, Any] = ssot.get("base_luts", {}) if ssot else {}
+    aliases_raw: dict[str, str] = (
+        ssot.get("legacy_aliases", _LEGACY_COLORMAP_ALIASES_FALLBACK)
+        if ssot
+        else _LEGACY_COLORMAP_ALIASES_FALLBACK
+    )
+    aliases = {k.lower(): v for k, v in aliases_raw.items()}
+    base_by_lower = (
+        {k.lower(): k for k in base_luts.keys()} if base_luts else _CANONICAL_CRAMERI_BASES
+    )
+    presets_by_lower = {
+        str(p.get("id", "")).lower(): str(p.get("id", ""))
+        for p in (ssot.get("presets", []) if ssot else [])
+        if p.get("id")
+    }
+
+    def _resolve_one(candidate: str) -> str | None:
+        trimmed = candidate.strip()
+        if not trimmed:
+            return None
+        lower = trimmed.lower()
+        if lower in aliases:
+            return aliases[lower]
+        if lower in presets_by_lower:
+            return presets_by_lower[lower]
+        if lower.endswith("_r"):
+            base_key = lower[:-2]
+            if base_key in base_by_lower:
+                return f"{base_by_lower[base_key]}_r"
+        if lower in base_by_lower:
+            return base_by_lower[lower]
+        return None
+
+    resolved = _resolve_one(str(raw or "")) or _resolve_one(fallback) or DEFAULT_VELOCITY_COLORMAP
+    return resolved, resolved
+
+
+def is_zero_anchored_colormap(colormap_id: str, ssot_path: str | Path | None = None) -> bool:
+    canonical, _ = normalize_velocity_colormap(colormap_id, ssot_path=ssot_path)
+    ssot = load_crameri_ssot(ssot_path)
+    if ssot:
+        for preset in ssot.get("presets", []):
+            if preset.get("id") == canonical:
+                return bool(preset.get("zero_anchored", False))
+    base = canonical[:-2] if canonical.endswith("_r") else canonical
+    return base in _DIVERGING_CRAMERI_BASES
+
+
+def get_crameri_lut(colormap_id: str, ssot_path: str | Path | None = None) -> Any:
+    import numpy as np
+
+    canonical, _ = normalize_velocity_colormap(colormap_id, ssot_path=ssot_path)
+    reversed_flag = canonical.endswith("_r")
+    base_name = canonical[:-2] if reversed_flag else canonical
+    ssot = load_crameri_ssot(ssot_path)
+    if ssot:
+        base_luts = ssot.get("base_luts", {})
+        entry = base_luts.get(base_name)
+        if isinstance(entry, dict) and isinstance(entry.get("rgb_hex"), str):
+            raw_bytes = bytes.fromhex(entry["rgb_hex"])
+            if len(raw_bytes) == 256 * 3:
+                arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((256, 3)).copy()
+                return arr[::-1].copy() if reversed_flag else arr
+        elif entry is not None:
+            arr = np.asarray(entry, dtype=np.uint8)
+            if arr.shape == (256, 3):
+                return arr[::-1].copy() if reversed_flag else arr
+    # Safe fallback if SSOT JSON is not available on disk.
+    import matplotlib.pyplot as plt
+
+    if base_name in _CYCLIC_CRAMERI_BASES:
+        mpl_fallback = "twilight_shifted"
+        should_flip = reversed_flag
+    elif is_zero_anchored_colormap(canonical, ssot_path=ssot_path):
+        # Matplotlib RdBu runs red -> white -> blue (negative=red, positive=blue).
+        mpl_fallback = "RdBu"
+        should_flip = reversed_flag ^ (base_name in _BLUE_FIRST_DIVERGING_BASES)
+    else:
+        mpl_fallback = "viridis"
+        should_flip = reversed_flag
+    cmap = plt.get_cmap(mpl_fallback)
+    xs = np.linspace(0.0, 1.0, 256)
+    rgb = np.floor(cmap(xs)[:, :3] * 255.0 + 0.5)
+    lut = np.clip(rgb, 0, 255).astype(np.uint8)
+    return lut[::-1].copy() if should_flip else lut
+
+
+def sample_lut_rgb(lut: Any, u: Any) -> Any:
+    import numpy as np
+
+    u_arr = np.asarray(u, dtype=np.float64)
+    u_clamped = np.clip(np.where(np.isfinite(u_arr), u_arr, 0.5), 0.0, 1.0)
+    pos = u_clamped * 255.0
+    lo = np.floor(pos).astype(np.int32)
+    hi = np.minimum(lo + 1, 255)
+    frac = (pos - lo)[..., None]
+    lut_f = np.asarray(lut, dtype=np.float64)
+    interp = lut_f[lo] * (1.0 - frac) + lut_f[hi] * frac
+    # floor(x + 0.5) on non-negative values matches Rust f64::round() identically.
+    return np.clip(np.floor(interp + 0.5), 0.0, 255.0).astype(np.uint8)
+
+
+def zero_anchored_normalize(
+    values: Any,
+    vmin: float,
+    vmax: float,
+    zero_anchored: bool = True,
+) -> Any:
+    import numpy as np
+
+    arr = np.asarray(values, dtype=np.float64)
+    if zero_anchored and vmin < 0.0 and vmax > 0.0:
+        neg_span = abs(vmin)
+        pos_span = vmax
+        neg_u = 0.5 * (1.0 - np.minimum(np.abs(arr) / neg_span, 1.0))
+        pos_u = 0.5 + 0.5 * np.minimum(arr / pos_span, 1.0)
+        out = np.where(arr < 0.0, neg_u, pos_u)
+        return np.clip(np.where(np.isfinite(arr), out, 0.5), 0.0, 1.0)
+    span = vmax - vmin
+    if not math.isfinite(span) or span <= 1e-12:
+        return np.full(arr.shape, 0.5, dtype=np.float64)
+    out = (arr - vmin) / span
+    return np.clip(np.where(np.isfinite(arr), out, 0.5), 0.0, 1.0)
+
+
+def nice_ceil_scale(value: float) -> float:
+    if not math.isfinite(value) or value <= 0.0:
+        return NOISE_FLOOR_VELOCITY_MM_YR
+    exp = math.floor(math.log10(value))
+    decade = 10.0**exp
+    mantissa = value / decade
+    for step in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.5, 8.0, 10.0):
+        if mantissa <= step + 1e-9:
+            return round(step * decade, 6)
+    return round(10.0 * decade, 6)
+
+
+def estimate_robust_insar_bounds(
+    samples: Any,
+    kind: str = "velocity",
+) -> dict[str, float]:
+    import numpy as np
+
+    is_disp = str(kind or "velocity").strip().lower() in {"displacement", "los_displacement_mm", "mm"}
+    noise_floor = NOISE_FLOOR_DISPLACEMENT_MM if is_disp else NOISE_FLOOR_VELOCITY_MM_YR
+    active_eps = ACTIVE_EPSILON_DISPLACEMENT_MM if is_disp else ACTIVE_EPSILON_VELOCITY_MM_YR
+
+    arr = np.asarray(samples, dtype=np.float64).ravel()
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return {
+            "vabs_auto": noise_floor,
+            "vabs_raw": noise_floor,
+            "vmin": -noise_floor,
+            "vmax": noise_floor,
+            "sigma_bg": 0.0,
+            "p95_abs": 0.0,
+            "p98_abs": 0.0,
+            "p995_abs": 0.0,
+            "p999_abs": 0.0,
+            "active_fraction": 0.0,
+        }
+
+    med = float(np.percentile(finite, 50.0))
+    mad = float(np.percentile(np.abs(finite - med), 50.0))
+    sigma_bg = 1.4826 * mad
+
+    abs_vals = np.abs(finite)
+    p95_abs = float(np.percentile(abs_vals, 95.0))
+    p98_abs = float(np.percentile(abs_vals, 98.0))
+    p995_abs = float(np.percentile(abs_vals, 99.5))
+    p999_abs = float(np.percentile(abs_vals, 99.9))
+
+    active_thresh = max(2.5 * sigma_bg, active_eps)
+    active_abs = abs_vals[abs_vals > active_thresh]
+    active_fraction = float(active_abs.size) / float(abs_vals.size)
+
+    if active_fraction >= 0.002 and active_abs.size > 0:
+        p95_active = float(np.percentile(active_abs, 95.0))
+        v_raw = min(max(p995_abs, p95_active), p999_abs)
+    else:
+        v_raw = min(max(3.5 * sigma_bg, p995_abs), p999_abs)
+
+    vabs_auto = nice_ceil_scale(max(v_raw, noise_floor))
+    return {
+        "vabs_auto": vabs_auto,
+        "vabs_raw": v_raw,
+        "vmin": -vabs_auto,
+        "vmax": vabs_auto,
+        "sigma_bg": sigma_bg,
+        "p95_abs": p95_abs,
+        "p98_abs": p98_abs,
+        "p995_abs": p995_abs,
+        "p999_abs": p999_abs,
+        "active_fraction": active_fraction,
+    }
 
 
 def _downsample_velocity_nanmean(vel_m: Any, valid_mask: Any, stride: int) -> tuple[Any, Any]:
@@ -5287,16 +5587,33 @@ def render_velocity_rgba(
     valid_mask: Any,
     vabs: float,
     colormap: str = DEFAULT_VELOCITY_COLORMAP,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    stretch_mode: str = "auto",
+    ssot_path: str | Path | None = None,
 ) -> Any:
-    import matplotlib.pyplot as plt
     import numpy as np
 
-    _, mpl_name = normalize_velocity_colormap(colormap)
-    cmap = plt.get_cmap(mpl_name)
-    normed = np.clip((vel_mm + vabs) / (2.0 * vabs), 0.0, 1.0)
-    rgba = cmap(np.where(valid_mask, normed, 0.5))
-    rgba[~valid_mask, 3] = 0.0
-    rgba[valid_mask, 3] = 1.0
+    canonical, _ = normalize_velocity_colormap(colormap, ssot_path=ssot_path)
+    lut = get_crameri_lut(canonical, ssot_path=ssot_path)
+    zero_anchored = is_zero_anchored_colormap(canonical, ssot_path=ssot_path)
+    eff_vmin = float(vmin) if vmin is not None and math.isfinite(vmin) else -abs(float(vabs))
+    eff_vmax = float(vmax) if vmax is not None and math.isfinite(vmax) else abs(float(vabs))
+    if eff_vmax <= eff_vmin:
+        span = max(abs(float(vabs)), NOISE_FLOOR_VELOCITY_MM_YR)
+        eff_vmin, eff_vmax = -span, span
+    if str(stretch_mode or "auto").strip().lower() == "symmetric":
+        bound = max(abs(eff_vmin), abs(eff_vmax))
+        eff_vmin, eff_vmax = -bound, bound
+
+    vel_arr = np.asarray(vel_mm, dtype=np.float64)
+    msk = np.asarray(valid_mask, dtype=bool) & np.isfinite(vel_arr)
+    u = zero_anchored_normalize(np.where(msk, vel_arr, 0.0), eff_vmin, eff_vmax, zero_anchored=zero_anchored)
+    rgb_u8 = sample_lut_rgb(lut, u)
+    rgba = np.zeros(vel_arr.shape + (4,), dtype=np.float32)
+    rgba[..., :3] = rgb_u8.astype(np.float32) / 255.0
+    rgba[~msk, 3] = 0.0
+    rgba[msk, 3] = 1.0
     return rgba
 
 
@@ -5310,6 +5627,10 @@ def build_web_mercator_overlay(
     vabs: float,
     out_png_path: Path,
     colormap: str = DEFAULT_VELOCITY_COLORMAP,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    stretch_mode: str = "auto",
+    ssot_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
     if not all(k in attrs for k in ("X_FIRST", "Y_FIRST", "X_STEP", "Y_STEP")):
         return None
@@ -5397,7 +5718,16 @@ def build_web_mercator_overlay(
     import uuid
 
     warped_valid = np.isfinite(warped_mm)
-    rgba = render_velocity_rgba(warped_mm, warped_valid, vabs, colormap=colormap)
+    rgba = render_velocity_rgba(
+        warped_mm,
+        warped_valid,
+        vabs,
+        colormap=colormap,
+        vmin=vmin,
+        vmax=vmax,
+        stretch_mode=stretch_mode,
+        ssot_path=ssot_path,
+    )
     tmp_png = out_png_path.parent / f".{out_png_path.stem}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.png"
     plt.imsave(str(tmp_png), rgba)
     os.replace(tmp_png, out_png_path)
@@ -5476,7 +5806,13 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir, require_timeseries=False)
 
-    applied_colormap, _ = normalize_velocity_colormap(cfg.get("colormap"))
+    colormap_ssot_path = cfg.get("colormap_ssot_path")
+    applied_colormap, _ = normalize_velocity_colormap(
+        cfg.get("colormap"),
+        ssot_path=colormap_ssot_path,
+    )
+    raw_stretch_mode = str(cfg.get("stretch_mode") or "auto").strip().lower()
+    req_stretch_mode = raw_stretch_mode if raw_stretch_mode in {"auto", "symmetric", "asymmetric"} else "auto"
     raw_min_coh = cfg.get("min_spatial_coh")
     req_min_coh = (
         DEFAULT_DISPLAY_MIN_SPATIAL_COH
@@ -5501,6 +5837,18 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         cand_override = float(raw_vabs_override)
         if math.isfinite(cand_override) and cand_override > 0.0:
             vabs_override = cand_override
+    raw_vmin_override = cfg.get("vmin_override_mm_yr")
+    vmin_override: float | None = None
+    if raw_vmin_override is not None:
+        cand_vmin = float(raw_vmin_override)
+        if math.isfinite(cand_vmin):
+            vmin_override = cand_vmin
+    raw_vmax_override = cfg.get("vmax_override_mm_yr")
+    vmax_override: float | None = None
+    if raw_vmax_override is not None:
+        cand_vmax = float(raw_vmax_override)
+        if math.isfinite(cand_vmax):
+            vmax_override = cand_vmax
 
     import contextlib
     import uuid
@@ -5600,8 +5948,8 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
                         max_v = s_max
                     sum_v += float(np.sum(vals_mm))
                     # Codex R2-3: copy contiguous slice so zero backing-array memory is retained.
-                    valid_abs = np.abs(vals_mm).astype(np.float32)
-                    sampled = valid_abs[::sample_step]
+                    valid_signed = vals_mm.astype(np.float32)
+                    sampled = valid_signed[::sample_step]
                     if sampled.size > 0:
                         sample_chunks.append(np.ascontiguousarray(sampled, dtype=np.float32).copy())
 
@@ -5620,7 +5968,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
                 "min_v": min_v,
                 "max_v": max_v,
                 "sum_v": sum_v,
-                "abs_samples": np.concatenate(sample_chunks) if sample_chunks else np.empty(0, dtype=np.float32),
+                "signed_samples": np.concatenate(sample_chunks) if sample_chunks else np.empty(0, dtype=np.float32),
                 "prev_vel": prev_vel,
                 "prev_valid": prev_valid,
                 "warp_vel": warp_vel,
@@ -5673,18 +6021,42 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
 
     full_valid_pixels = int(res_pass["full_count"])
     sampled_valid_count = int(np.count_nonzero(valid))
-    abs_samples = res_pass["abs_samples"]
+    signed_samples = res_pass["signed_samples"]
 
-    if full_valid_pixels > 0 and abs_samples.size > 0:
-        p95_abs = float(np.percentile(abs_samples, 95.0))
-        auto_vabs = max(p95_abs, 10.0)
-        display_vabs = vabs_override if vabs_override is not None else auto_vabs
+    if full_valid_pixels > 0 and signed_samples.size > 0:
+        bounds_est = estimate_robust_insar_bounds(signed_samples, kind="velocity")
+        p95_abs = bounds_est["p95_abs"]
+        auto_vabs = bounds_est["vabs_auto"]
+        if (
+            vmin_override is not None
+            and vmax_override is not None
+            and vmin_override < vmax_override
+            and req_stretch_mode != "symmetric"
+        ):
+            display_vmin = vmin_override
+            display_vmax = vmax_override
+            display_vabs = max(abs(display_vmin), abs(display_vmax))
+            applied_stretch_mode = "asymmetric"
+        elif vabs_override is not None:
+            display_vabs = vabs_override
+            display_vmin = -display_vabs
+            display_vmax = display_vabs
+            applied_stretch_mode = "symmetric"
+        else:
+            display_vabs = auto_vabs
+            display_vmin = -display_vabs
+            display_vmax = display_vabs
+            applied_stretch_mode = req_stretch_mode
         stats = {
             "min_mm_yr": normalize_zero(round(float(res_pass["min_v"]), 3)),
             "max_mm_yr": normalize_zero(round(float(res_pass["max_v"]), 3)),
             "mean_mm_yr": normalize_zero(round(float(res_pass["sum_v"] / full_valid_pixels), 3)),
             "p95_abs_mm_yr": round(p95_abs, 3),
+            "sigma_mad_mm_yr": round(bounds_est["sigma_bg"], 3),
             "display_vabs_mm_yr": round(display_vabs, 3),
+            "display_vmin_mm_yr": normalize_zero(round(display_vmin, 3)),
+            "display_vmax_mm_yr": normalize_zero(round(display_vmax, 3)),
+            "stretch_mode": applied_stretch_mode,
             "p98_abs_mm_yr": round(display_vabs, 3),
             "vabs_applied_mm_yr": round(display_vabs, 3),
             "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
@@ -5696,13 +6068,20 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         }
         vabs = display_vabs
     else:
-        vabs = vabs_override if vabs_override is not None else 10.0
+        vabs = vabs_override if vabs_override is not None else NOISE_FLOOR_VELOCITY_MM_YR
+        display_vmin = -vabs
+        display_vmax = vabs
+        applied_stretch_mode = req_stretch_mode
         stats = {
             "min_mm_yr": None,
             "max_mm_yr": None,
             "mean_mm_yr": None,
             "p95_abs_mm_yr": None,
+            "sigma_mad_mm_yr": None,
             "display_vabs_mm_yr": round(vabs, 3),
+            "display_vmin_mm_yr": normalize_zero(round(display_vmin, 3)),
+            "display_vmax_mm_yr": normalize_zero(round(display_vmax, 3)),
+            "stretch_mode": applied_stretch_mode,
             "p98_abs_mm_yr": round(vabs, 3),
             "vabs_applied_mm_yr": round(vabs, 3),
             "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
@@ -5714,7 +6093,16 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     # Build scientific RGBA image with alpha=0 for masked/NaN ONLY (0.0 stays opaque)
-    rgba = render_velocity_rgba(vel_sub_mm, valid, vabs, colormap=applied_colormap)
+    rgba = render_velocity_rgba(
+        vel_sub_mm,
+        valid,
+        vabs,
+        colormap=applied_colormap,
+        vmin=display_vmin,
+        vmax=display_vmax,
+        stretch_mode=applied_stretch_mode,
+        ssot_path=colormap_ssot_path,
+    )
     tmp_png = preview_path.parent / f".{preview_path.stem}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.png"
     plt.imsave(str(tmp_png), rgba)
     os.replace(tmp_png, preview_path)
@@ -5753,6 +6141,10 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         vabs,
         map_overlay_path,
         colormap=applied_colormap,
+        vmin=display_vmin,
+        vmax=display_vmax,
+        stretch_mode=applied_stretch_mode,
+        ssot_path=colormap_ssot_path,
     )
 
     ref_y = int(attrs["REF_Y"]) if "REF_Y" in attrs else None

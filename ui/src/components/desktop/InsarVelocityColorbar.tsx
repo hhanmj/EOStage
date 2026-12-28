@@ -24,7 +24,7 @@ function formatTick(value: number): string {
 
 export function InsarVelocityColorbar({
   vabs,
-  colormap = "turbo_r",
+  colormap = "roma",
   scaleTag,
   className,
   "data-testid": dataTestId = "insar-velocity-colorbar",
@@ -36,7 +36,13 @@ export function InsarVelocityColorbar({
 
   const resolvedColormap = normalizeVelocityColormap(colormap);
   const gradient = getVelocityColormapGradient(resolvedColormap);
-  const isClassic = resolvedColormap === "turbo_r" || resolvedColormap === "jet_r";
+  const isRedSubsidence =
+    resolvedColormap !== "vik" &&
+    resolvedColormap !== "roma_r" &&
+    resolvedColormap !== "berlin" &&
+    resolvedColormap !== "broc" &&
+    resolvedColormap !== "cork";
+  const showNeutralMid = resolvedColormap === "roma";
   const bound = formatTick(vabs);
 
   return (
@@ -70,19 +76,19 @@ export function InsarVelocityColorbar({
       <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight">
         <span className="truncate">
           {t(
-            isClassic
+            isRedSubsidence
               ? "panels.insarWorkbench.colorbarSubsidenceClassic"
               : "panels.insarWorkbench.colorbarSubsidence",
           )}
         </span>
-        {isClassic && (
+        {showNeutralMid && (
           <span className="truncate text-center">
             {t("panels.insarWorkbench.colorbarStableClassic")}
           </span>
         )}
         <span className="truncate text-right">
           {t(
-            isClassic
+            isRedSubsidence
               ? "panels.insarWorkbench.colorbarUpliftClassic"
               : "panels.insarWorkbench.colorbarUplift",
           )}

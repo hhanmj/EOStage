@@ -23,6 +23,7 @@ import {
 import { useI18n } from "@/i18n";
 import { resolveInsarMapSourceKindOverride } from "@/lib/insarMapSourceKind";
 import { cn } from "@/lib/utils";
+import { DEFAULT_VELOCITY_COLORMAP } from "@/lib/insarMintpyPlot";
 import {
   inspectExternalGis,
   isTauriDesktopHost,
@@ -1934,7 +1935,7 @@ export function InsarProcessingPage({
           workspaceDir={inversionRuntime?.workspaceDir ?? null}
           overviewPreviewDataUrl={inversionRuntime?.previewPngDataUrl ?? null}
           overviewStats={inversionRuntime?.overviewStats ?? null}
-          velocityColormap={inversionRuntime?.velocityColormap ?? "turbo_r"}
+          velocityColormap={inversionRuntime?.velocityColormap ?? DEFAULT_VELOCITY_COLORMAP}
           velocityMinSpatialCoh={inversionRuntime?.velocityMinSpatialCoh ?? 0.4}
           velocityVabsOverride={inversionRuntime?.velocityVabsOverride ?? null}
           onChangeVelocityDisplay={(patch) => {

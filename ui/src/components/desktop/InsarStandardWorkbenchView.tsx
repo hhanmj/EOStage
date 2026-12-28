@@ -42,6 +42,11 @@ import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarSyncedViewport, type InsarVelocityDisplayPatch } from "./InsarSyncedViewport";
+import {
+  formatBytesCompact,
+  registerRemotePullbackLayer,
+  type RemotePullbackLandReceipt,
+} from "@/shell/api/remoteCompute";
 import type { InsarVelocityColormap } from "@/lib/insarMintpyPlot";
 import {
   buildInsarMapOverlayFromLocalBurst,
@@ -142,7 +147,7 @@ export function InsarStandardWorkbenchView({
   workspaceDir,
   overviewPreviewDataUrl = null,
   overviewStats = null,
-  velocityColormap = "turbo_r",
+  velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
   onChangeVelocityDisplay,
@@ -1406,8 +1411,13 @@ export function InsarStandardWorkbenchView({
         wgs84Bbox: bbox,
         layerKind,
         p98AbsMm:
-          layerKind === "los_displacement" && typeof m.los_p98_abs_mm === "number"
-            ? m.los_p98_abs_mm
+          layerKind === "los_displacement"
+            ? typeof m.los_robust_clip_abs_mm === "number" &&
+              Number.isFinite(m.los_robust_clip_abs_mm)
+              ? m.los_robust_clip_abs_mm
+              : typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
+                ? m.los_p98_abs_mm
+                : null
             : null,
         minMm:
           layerKind === "los_displacement" && typeof m.los_min_mm === "number"
@@ -1505,9 +1515,52 @@ export function InsarStandardWorkbenchView({
           .catch(() => undefined);
         return;
       }
-      if (evt.source_kind === "local_sbas_mintpy" || evt.source_kind === "remote_hpc") {
-        // [R3-3 / R4-1] Refresh project inspection and await fresh MintPy overview
-        // hydration before pushing; NEVER push if inspectInsarProject fails or returns null.
+      if (evt.source_kind === "remote_hpc" || evt.source_kind === "remote_hpc_pullback") {
+        void inspectInsarProject({ project_id: evt.project_id })
+          .then((fresh) => {
+            if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
+            applyInspection(fresh);
+            const allRuns = [
+              ...(fresh.manifest.recent_runs ?? []),
+              ...(fresh.manifest.runs ?? []),
+            ];
+            const matchedRun = evt.run_id
+              ? allRuns.find((r) => r.run_id === evt.run_id)
+              : allRuns[allRuns.length - 1];
+            const quicklookPath =
+              evt.quicklook_path ||
+              matchedRun?.map_overlay_png_path ||
+              matchedRun?.preview_png_path ||
+              null;
+            const bboxWgs84 =
+              evt.bbox_wgs84 ??
+              matchedRun?.map_overlay_bounds_latlon ??
+              fresh.manifest.aoi_summary?.bbox_wgs84 ??
+              null;
+            if (quicklookPath) {
+              const rawRid = evt.run_id?.replace(/^remote_/, "") ?? "";
+              const manifestStackId =
+                fresh.manifest.linked_manifest_id?.startsWith("remote_hpc:") &&
+                (!rawRid || fresh.manifest.linked_manifest_id.endsWith(`:${rawRid}`))
+                  ? fresh.manifest.linked_manifest_id
+                  : null;
+              const resolvedStackId = evt.stack_id ?? manifestStackId ?? evt.run_id ?? "remote";
+              registerRemotePullbackLayer({
+                projectId: evt.project_id,
+                stackId: resolvedStackId,
+                runId: evt.run_id ?? null,
+                quicklookPath,
+                bboxWgs84,
+                productKind: evt.layer_kind,
+              });
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (evt.source_kind === "local_sbas_mintpy") {
+        // [R3-3 / R4-1] Refresh project inspection and push MintPy overlay
+        // after hydration; NEVER push if inspectInsarProject fails or returns null.
         void inspectInsarProject({ project_id: evt.project_id })
           .then(async (fresh) => {
             if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
@@ -1748,6 +1801,35 @@ export function InsarStandardWorkbenchView({
             onCancelLocalSbas={handleCancelLocalSbas}
             localSbasRunning={activeSbasRunning}
             mintpyRunning={pipelineState === "running"}
+            projectRoot={inspection?.manifest.root_dir ?? null}
+            projectAoiBbox={inspection?.manifest.aoi_summary?.bbox_wgs84 ?? null}
+            activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
+            remoteComputeBinding={inspection?.manifest.remote_compute_binding ?? null}
+            onRemotePullbackComplete={(receipt: RemotePullbackLandReceipt) => {
+              if (activeProjectId) {
+                void inspectInsarProject({ project_id: activeProjectId })
+                  .then((fresh) => {
+                    if (activeProjectIdRef.current === activeProjectId) {
+                      applyInspection(fresh);
+                    }
+                  })
+                  .catch(() => undefined);
+              }
+              setMobilePane("viewport");
+              emitTopToast({
+                tone: "success",
+                text:
+                  receipt.quicklook_png_paths.length > 0
+                    ? t("panels.insarRemote.pullbackDoneNotice", {
+                        files: String(receipt.verified_files.length),
+                        size: formatBytesCompact(receipt.total_bytes),
+                      })
+                    : t("panels.insarRemote.pullbackNoQuicklookNotice", {
+                        files: String(receipt.verified_files.length),
+                        size: formatBytesCompact(receipt.total_bytes),
+                      }),
+              });
+            }}
           />
         </div>
 

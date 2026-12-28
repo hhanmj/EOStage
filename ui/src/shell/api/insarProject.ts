@@ -412,6 +412,7 @@ export interface LocalBurstUnwrapQcReport {
   los_max_mm: number;
   los_mean_mm: number;
   los_p98_abs_mm: number;
+  los_robust_clip_abs_mm?: number;
 }
 
 export interface LocalBurstEsdQcReport {
@@ -495,6 +496,26 @@ export interface LocalBurstProgressEvent {
   elapsed_ms: number;
 }
 
+export type RemoteComputeEngineSlug =
+  | "isce2"
+  | "isce2_alos"
+  | "gamma"
+  | "isce3"
+  | "dolphin";
+
+export interface RemoteComputeProjectBinding {
+  profile_id?: string | null;
+  engine_kind?: RemoteComputeEngineSlug | string | null;
+  remote_work_root?: string | null;
+  last_run_id?: string | null;
+  last_slurm_job_id?: string | null;
+  engine?: string | null;
+  zone_r_slc_dir?: string | null;
+  zone_r_dem_path?: string | null;
+  zone_w_run_dir?: string | null;
+  slurm_partition?: string | null;
+}
+
 export interface InsarProjectManifest {
   schema_version: number;
   project_id: string;
@@ -508,9 +529,11 @@ export interface InsarProjectManifest {
   linked_mintpy_workspace_dir?: string | null;
   local_burst_inputs?: LocalBurstPairInputs | null;
   local_sbas_inputs?: LocalSbasStackInputs | null;
+  remote_compute_binding?: RemoteComputeProjectBinding | null;
   aoi_summary?: InsarProjectAoiSummary | null;
   param_overrides: Record<string, unknown>;
   runs: InsarProjectRunEntry[];
+  recent_runs?: InsarProjectRunEntry[];
 }
 
 export interface InsarAssetNode {
@@ -736,9 +759,12 @@ export interface InsarProjectUpdatedEvent {
 
 export interface InsarMapOverlayReadyEvent {
   project_id: string;
-  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc";
+  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc" | "remote_hpc_pullback";
   layer_kind: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
   run_id?: string | null;
+  quicklook_path?: string | null;
+  bbox_wgs84?: [number, number, number, number] | null;
+  stack_id?: string | null;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;

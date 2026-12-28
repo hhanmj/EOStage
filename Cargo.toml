@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/insar-agent",
+    "crates/insar-colormap",
     "crates/insar-core",
     "crates/insar-gis",
     "crates/insar-download",

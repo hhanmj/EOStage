@@ -16,7 +16,10 @@ import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarRunCompareView } from "./InsarRunCompareView";
 import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import { InsarBurstColorbar, type InsarBurstColorbarMode } from "./InsarBurstColorbar";
-import type { InsarVelocityColormap } from "@/lib/insarMintpyPlot";
+import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
 import type { SceneRow } from "@/lib/bridge";
 import type { Hyp3TrackedJob } from "@/shell/api/hyp3";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
@@ -128,7 +131,7 @@ export function InsarSyncedViewport({
   resultMeta,
   overviewPreviewDataUrl = null,
   overviewStats = null,
-  velocityColormap = "turbo_r",
+  velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
   onChangeVelocityDisplay,
@@ -264,9 +267,11 @@ export function InsarSyncedViewport({
       const btemp = typeof m.temporal_baseline_days === "number" ? m.temporal_baseline_days : null;
       const validRatio = typeof m.valid_pixel_ratio === "number" ? m.valid_pixel_ratio : null;
       const losP98 =
-        typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
-          ? m.los_p98_abs_mm
-          : null;
+        typeof m.los_robust_clip_abs_mm === "number" && Number.isFinite(m.los_robust_clip_abs_mm)
+          ? m.los_robust_clip_abs_mm
+          : typeof m.los_p98_abs_mm === "number" && Number.isFinite(m.los_p98_abs_mm)
+            ? m.los_p98_abs_mm
+            : null;
       const demCoverageRatio =
         typeof m.dem_coverage_ratio === "number" && Number.isFinite(m.dem_coverage_ratio)
           ? m.dem_coverage_ratio
@@ -798,28 +803,30 @@ export function InsarSyncedViewport({
                 >
                   {(
                     [
-                      ["turbo_r", "panels.insarWorkbench.colormapTurboR"],
-                      ["jet_r", "panels.insarWorkbench.colormapJetR"],
-                      ["rdbu_r", "panels.insarWorkbench.colormapRdbuR"],
+                      ["roma", "panels.insarWorkbench.colormapTurboR"],
+                      ["vik_r", "panels.insarWorkbench.colormapRdbuR"],
                     ] as const
-                  ).map(([id, labelKey]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      data-testid={`insar-viewport-cmap-${id}`}
-                      aria-selected={velocityColormap === id}
-                      onClick={() => onChangeVelocityDisplay({ colormap: id })}
-                      className={cn(
-                        "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
-                        velocityColormap === id
-                          ? "bg-sp-card font-medium text-sp-text border border-sp-line"
-                          : "text-sp-text-muted hover:text-sp-text",
-                      )}
-                    >
-                      {t(labelKey)}
-                    </button>
-                  ))}
+                  ).map(([id, labelKey]) => {
+                    const active = normalizeVelocityColormap(velocityColormap) === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        data-testid={`insar-viewport-cmap-${id}`}
+                        aria-selected={active}
+                        onClick={() => onChangeVelocityDisplay({ colormap: id })}
+                        className={cn(
+                          "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
+                          active
+                            ? "bg-sp-card font-medium text-sp-text border border-sp-line"
+                            : "text-sp-text-muted hover:text-sp-text",
+                        )}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    );
+                  })}
                 </div>
                 <div
                   role="tablist"

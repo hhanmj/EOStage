@@ -10,7 +10,7 @@ use crate::dem::{DemSubgrid, GeoTiffDem};
 use crate::error::BurstL2Error;
 use crate::geometry::{ecef_to_llh, ground_ecef_to_radar, llh_to_ecef};
 use crate::orbit::OrbitInterpolator;
-use crate::preview::{encode_rgba_png, rdbu_r_rgb, twilight_shifted_rgb, viridis_rgb};
+use crate::preview::{encode_rgba_png, oslo_rgb, twilight_shifted_rgb};
 use crate::tiff_out::{write_wgs84_float32_geotiff, write_wgs84_u8_geotiff};
 use crate::xml_meta::BurstPhysicsMeta;
 
@@ -1520,10 +1520,11 @@ pub fn write_mercator_overlay_pngs(
     let lon_span = (geo.east_deg - geo.west_deg).max(1e-12);
     let lat_span = (geo.north_deg - geo.south_deg).max(1e-12);
     let bound = if los_clip_abs_mm.is_finite() && los_clip_abs_mm > 1e-6 {
-        los_clip_abs_mm as f32
+        los_clip_abs_mm
     } else {
-        1.0
+        2.0
     };
+    let los_stretch = insar_colormap::ZeroAnchoredStretch::symmetric(bound);
 
     let mut rgba_los = vec![0u8; pw * ph * 4];
     let mut rgba_phase = vec![0u8; pw * ph * 4];
@@ -1541,8 +1542,8 @@ pub fn write_mercator_overlay_pngs(
             let v_los =
                 sample_scalar_bilinear(&geo.los_displacement_mm, geo.width, geo.height, gr, gc);
             if v_los.is_finite() {
-                let t = ((v_los + bound) / (2.0 * bound)).clamp(0.0, 1.0);
-                let [r, g, b] = rdbu_r_rgb(t);
+                let u = los_stretch.normalize(f64::from(v_los));
+                let [r, g, b] = insar_colormap::sample_rgb("roma", u);
                 rgba_los[idx] = r;
                 rgba_los[idx + 1] = g;
                 rgba_los[idx + 2] = b;
@@ -1562,7 +1563,7 @@ pub fn write_mercator_overlay_pngs(
 
             let v_coh = sample_scalar_bilinear(&geo.coherence, geo.width, geo.height, gr, gc);
             if v_coh.is_finite() {
-                let [r, g, b] = viridis_rgb(v_coh.clamp(0.0, 1.0));
+                let [r, g, b] = oslo_rgb(v_coh.clamp(0.0, 1.0));
                 rgba_coh[idx] = r;
                 rgba_coh[idx + 1] = g;
                 rgba_coh[idx + 2] = b;

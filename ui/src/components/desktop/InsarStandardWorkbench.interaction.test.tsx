@@ -21,6 +21,7 @@ import {
   type LocalSbasStackInputs,
   type StageQcReport,
 } from "@/shell/api/insarProject";
+import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
@@ -2215,7 +2216,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   });
   fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
 
-  // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with MintPy RdBu_r sign.
+  // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with Crameri roma polarity.
   fireEvent.click(view.getByTestId("insar-burst-preview-filt-btn"));
   await waitFor(() => {
     assert.equal(view.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "filtered");
@@ -2228,8 +2229,8 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   await waitFor(() => {
     const cb = view.getByTestId("insar-burst-colorbar");
     assert.equal(cb.getAttribute("data-mode"), "los_mm");
-    assert.ok(cb.textContent?.includes("蓝 = 远离视线 / 沉降"));
-    assert.ok(cb.textContent?.includes("红 = 靠近视线 / 抬升"));
+    assert.ok(cb.textContent?.includes("红 = 远离视线 / 沉降"));
+    assert.ok(cb.textContent?.includes("蓝 = 靠近视线 / 抬升"));
   });
   // [Slice-2A] On L3 Geocode node with safe map overlay, exactly ONE Push-to-Map CTA renders (viewport top-right only).
   fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
@@ -5347,7 +5348,7 @@ test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes
         full_valid_pixels: 850000,
         valid_sampled_pixels: 42000,
       },
-      velocityColormap: "turbo_r",
+      velocityColormap: "roma",
       velocityMinSpatialCoh: 0.4,
       velocityVabsOverride: null,
       onChangeVelocityDisplay: (p) => displayPatches.push(p as Record<string, unknown>),
@@ -5358,26 +5359,26 @@ test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes
   );
   assert.equal(
     cbView.getByTestId("insar-viewport-velocity-colorbar").getAttribute("data-colormap"),
-    "turbo_r",
+    "roma",
   );
   assert.ok((cbView.container.textContent ?? "").includes("850,000"));
   assert.ok((cbView.container.textContent ?? "").includes("Red: Subsidence / away"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-jet_r"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-rdbu_r"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-roma"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-vik_r"));
   fireEvent.click(cbView.getByTestId("insar-viewport-filter-0.55"));
   fireEvent.click(cbView.getByTestId("insar-viewport-scale-30"));
   assert.deepEqual(displayPatches, [
-    { colormap: "jet_r" },
-    { colormap: "rdbu_r" },
+    { colormap: "roma" },
+    { colormap: "vik_r" },
     { minSpatialCoh: 0.55 },
     { vabsOverrideMmYr: 30 },
   ]);
-  cbView.rerender(React.createElement(InsarVelocityColorbar, { vabs: 20, colormap: "rdbu_r" }));
+  cbView.rerender(React.createElement(InsarVelocityColorbar, { vabs: 20, colormap: "vik_r" }));
   assert.equal(
     cbView.getByTestId("insar-velocity-colorbar").getAttribute("data-colormap"),
-    "rdbu_r",
+    "vik_r",
   );
-  assert.ok((cbView.container.textContent ?? "").includes("Blue: Subsidence / away"));
+  assert.ok((cbView.container.textContent ?? "").includes("Red: Subsidence / away"));
 
   // (2) Collapsed info_notes strip + honest ESD not-triggered vs applied + localized mode_quality_contract_version
   const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
@@ -5509,7 +5510,7 @@ test("Carbon R1 + Codex R1: local burst rdbu_r sign parity, compare legacy defau
     layerKind: "los_displacement",
     p98AbsMm: 20,
   });
-  assert.equal(localOv?.colormap, "rdbu_r");
+  assert.equal(localOv?.colormap, "roma");
 
   // (2) Codex M1: legacy run snapshot without colormap defaults to rdbu_r in RunCompareView!
   const cmpView = render(
@@ -5541,11 +5542,11 @@ test("Carbon R1 + Codex R1: local burst rdbu_r sign parity, compare legacy defau
   );
   assert.equal(
     cmpView.getByTestId("insar-run-compare-colorbar-r_legacy").getAttribute("data-colormap"),
-    "rdbu_r",
+    "vik_r",
   );
   assert.equal(
     cmpView.getByTestId("insar-run-compare-colorbar-r_turbo").getAttribute("data-colormap"),
-    "turbo_r",
+    "roma",
   );
 
   // (3) Carbon Minor-1: missing stable_rms MUST keep RISK badge (not calm unverified-ROI info)!
@@ -5826,27 +5827,27 @@ test("Codex R2-1 + R2-m2: rapid Jet+Strict merges pending opts, hydrate before d
     });
     await waitFor(() => assert.equal(queryCalls.length, 1));
 
-    const pJet = ctrlRef.current!.updateVelocityDisplay({ colormap: "jet_r" }, "/tmp/ws_a");
+    const pVik = ctrlRef.current!.updateVelocityDisplay({ colormap: "vik_r" }, "/tmp/ws_a");
     const pStrict = ctrlRef.current!.updateVelocityDisplay({ minSpatialCoh: 0.55 }, "/tmp/ws_a");
     assert.equal(queryCalls.length, 3);
-    assert.equal(queryCalls[1].req.colormap, "jet_r");
-    // Codex R2-m2: rapid second click MUST carry jet_r + 0.55!
-    assert.equal(queryCalls[2].req.colormap, "jet_r");
+    assert.equal(queryCalls[1].req.colormap, "vik_r");
+    // Codex R2-m2: rapid second click MUST carry vik_r + 0.55!
+    assert.equal(queryCalls[2].req.colormap, "vik_r");
     assert.equal(queryCalls[2].req.min_spatial_coh, 0.55);
 
-    // Resolve newest Strict+Jet first, then stale hydrate query[0].
+    // Resolve newest Strict+Vik first, then stale hydrate query[0].
     queryCalls[2].resolve({
       ok: true,
-      colormap: "jet_r",
+      colormap: "vik_r",
       preview_png_data_url: "data:image/png;base64,AAAA",
       stats: { applied_min_spatial_coh: 0.55, p95_abs_mm_yr: 12, display_vabs_mm_yr: 12 },
     });
     await pStrict;
-    queryCalls[1].resolve({ ok: true, colormap: "jet_r", stats: {} });
-    await pJet;
+    queryCalls[1].resolve({ ok: true, colormap: "vik_r", stats: {} });
+    await pVik;
     queryCalls[0].resolve({
       ok: true,
-      colormap: "turbo_r",
+      colormap: "roma",
       preview_png_data_url: "data:image/png;base64,BBBB",
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 99, display_vabs_mm_yr: 99 },
     });
@@ -5871,12 +5872,12 @@ test("Codex R2-1 + R2-m2: rapid Jet+Strict merges pending opts, hydrate before d
     });
     await waitFor(() => assert.equal(queryCalls.length, 4));
     assert.equal(queryCalls[3].req.workspace_dir, "/tmp/ws_b");
-    // B resets requested display options cleanly to default turbo_r / 0.4!
-    assert.equal(queryCalls[3].req.colormap, "turbo_r");
+    // B resets requested display options cleanly to default roma / 0.4!
+    assert.equal(queryCalls[3].req.colormap, "roma");
     assert.equal(queryCalls[3].req.min_spatial_coh, 0.4);
     queryCalls[3].resolve({
       ok: true,
-      colormap: "turbo_r",
+      colormap: "roma",
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 15, display_vabs_mm_yr: 15 },
     });
     await hydrateB;
@@ -5955,7 +5956,7 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
     await waitFor(() => assert.equal(queryCalls.length, 1));
     queryCalls[0].resolve({
       ok: true,
-      colormap: "turbo_r",
+      colormap: "roma",
       preview_png_data_url: "data:image/png;base64,AAAA",
       dates: ["20260101", "20260113"],
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 10, display_vabs_mm_yr: 10 },
@@ -5963,7 +5964,7 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
     await hydrateA;
     await waitFor(() => assert.ok(view.getByTestId("insar-apply-corrections-btn")));
 
-    // R3-1: start applyCorrections, switch colormap to jet_r while correction is in flight,
+    // R3-1: start applyCorrections, switch colormap to vik_r while correction is in flight,
     // let that pre-correction display query finish, then resolve correction.
     fireEvent.click(view.getByTestId("insar-apply-corrections-btn"));
     await waitFor(() => {
@@ -5971,25 +5972,25 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
       assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, true);
     });
 
-    const pJet = ctrlRef.current!.updateVelocityDisplay({ colormap: "jet_r" }, "/tmp/ws_r3_a");
+    const pVik = ctrlRef.current!.updateVelocityDisplay({ colormap: "vik_r" }, "/tmp/ws_r3_a");
     assert.equal(queryCalls.length, 2);
-    assert.equal(queryCalls[1].req.colormap, "jet_r");
+    assert.equal(queryCalls[1].req.colormap, "vik_r");
     queryCalls[1].resolve({
       ok: true,
-      colormap: "jet_r",
+      colormap: "vik_r",
       preview_png_data_url: "data:image/png;base64,BBBB",
       dates: ["20260101", "20260113"],
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 10, display_vabs_mm_yr: 10 },
     });
-    await pJet;
+    await pVik;
 
-    // Now resolve applyCorrections -> must trigger a FRESH post-correction query with jet_r!
+    // Now resolve applyCorrections -> must trigger a FRESH post-correction query with vik_r!
     corrCalls[0].resolve({ ok: true });
     await waitFor(() => assert.equal(queryCalls.length, 3));
-    assert.equal(queryCalls[2].req.colormap, "jet_r");
+    assert.equal(queryCalls[2].req.colormap, "vik_r");
     queryCalls[2].resolve({
       ok: true,
-      colormap: "jet_r",
+      colormap: "vik_r",
       preview_png_data_url: "data:image/png;base64,CCCC",
       dates: ["20260101", "20260113"],
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 42, display_vabs_mm_yr: 42 },
@@ -5998,7 +5999,7 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
       const img = view.getByTestId("insar-velocity-preview-img") as HTMLImageElement;
       const bar = view.getByTestId("insar-result-panel-colorbar");
       assert.equal(img.getAttribute("src"), "data:image/png;base64,CCCC");
-      assert.equal(bar.getAttribute("data-colormap"), "jet_r");
+      assert.equal(bar.getAttribute("data-colormap"), "vik_r");
       assert.equal(bar.getAttribute("data-vabs"), "42");
       assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, false);
     });
@@ -6140,4 +6141,129 @@ test("Shot-02 polish: post_process has strictly one Open Full Analysis CTA and K
     view.getByTestId("insar-viewport-valid-pixels-label").textContent,
     "显示有效像元（未滤波）",
   );
+});
+
+test("InsarAssetExplorer formats remote_hpc stack asset subtitles without raw manifest: prefix", () => {
+  const view = render(
+    React.createElement(InsarAssetExplorer, {
+      open: true,
+      onClose: () => undefined,
+      manifest: null,
+      assets: {
+        project_id: "proj-remote",
+        root_dir: "/tmp/proj-remote",
+        buckets: [
+          {
+            bucket_key: "03_ifg_stacks",
+            dir_name: "03_Ifg_Stacks",
+            dir_path: "/tmp/proj-remote/03_Ifg_Stacks",
+            exists_on_disk: true,
+            items: [
+              {
+                asset_id: "ast_remote_1",
+                bucket: "03_ifg_stacks",
+                label: "Remote Stack A",
+                abs_path: "/tmp/proj-remote/03_Ifg_Stacks/remote_a",
+                size_bytes: 2048,
+                exists_on_disk: true,
+                producer_node_id: "l2_stack_prepare",
+                run_id: null,
+                metadata_hint: "manifest:remote_isce2_tops_stack_20261228",
+              },
+              {
+                asset_id: "ast_remote_2",
+                bucket: "03_ifg_stacks",
+                label: "Remote Stack B",
+                abs_path: "/tmp/proj-remote/03_Ifg_Stacks/remote_b",
+                size_bytes: 4096,
+                exists_on_disk: true,
+                producer_node_id: "l2_stack_prepare",
+                run_id: null,
+                metadata_hint: "manifest:remote_hpc:isce2:run-42",
+              },
+            ],
+            empty_reason: null,
+            truncated: false,
+          },
+        ],
+        total_entries_scanned: 2,
+        truncated: false,
+      },
+      availableRecipes: [],
+      availableStacks: [],
+      selectedAssetId: null,
+      onSelectAsset: () => undefined,
+      compareMode: false,
+      onToggleCompareMode: () => undefined,
+      selectedCompareRunIds: [],
+      onToggleCompareRunId: () => undefined,
+      onOpenProjectDir: () => undefined,
+      onCreateProject: async () => undefined,
+      onAdoptProject: async () => undefined,
+      createDialogOpen: false,
+      onSetCreateDialogOpen: () => undefined,
+    }),
+  );
+
+  const item1 = view.getByTestId("insar-asset-item-ast_remote_1");
+  const item2 = view.getByTestId("insar-asset-item-ast_remote_2");
+  assert.equal((item1.textContent || "").includes("manifest:"), false);
+  assert.equal((item2.textContent || "").includes("manifest:"), false);
+  assert.match(item1.textContent || "", /ISCE2 TOPS · 20261228/);
+  assert.match(item2.textContent || "", /ISCE2 TOPS · run-42/);
+});
+
+test("InsarNodeInspector hides noEditableParamsHint only when remote_ssh_slurm L2 panel is mounted", () => {
+  const emptyL2Node = {
+    node_id: "l2_remote_empty",
+    layer: "L2" as const,
+    label_key: "panels.insarNodes.ifgStackLabel",
+    description_key: "panels.insarNodes.ifgStackDesc",
+    upstream_node_ids: [],
+    downstream_node_ids: [],
+    locked_params: [],
+    default_params: {},
+    affected_param_keys: [],
+    qc_gate_kind: "stage" as const,
+    cache_namespace: "l2",
+  };
+  const recipe = BUILTIN_RECIPES[0];
+
+  const remoteView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj-remote-check",
+      recipe,
+      node: emptyL2Node,
+      activeL2Engine: "remote_ssh_slurm",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.equal((remoteView.container.textContent || "").includes("该节点无直接可调参数"), false);
+  assert.equal((remoteView.container.textContent || "").includes("no directly editable parameters"), false);
+  cleanup();
+
+  const localView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj-local-check",
+      recipe,
+      node: emptyL2Node,
+      activeL2Engine: "external_ingest",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.match(localView.container.textContent || "", /该节点无直接可调参数|no directly editable parameters/);
 });
