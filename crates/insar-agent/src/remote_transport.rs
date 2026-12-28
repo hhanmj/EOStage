@@ -24,6 +24,10 @@ use crate::compute_target::{
 const MAX_STDIO_BYTES: u64 = 256 * 1024;
 static ARTIFACT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
+pub const ALLOWED_PYTHON_PROBE_PACKAGES: &[&str] =
+    &["whirlwind", "tophu", "spurt", "snaphu", "isce", "dolphin"];
+pub const PYTHON_PKG_VERSION_PROBE_SCRIPT: &str = "import importlib,sys;p=sys.argv[1];mod=importlib.import_module(p);print(getattr(mod,'__version__',getattr(mod,'release_version','installed')))";
+
 #[cfg(unix)]
 static SOCKET_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -443,19 +447,30 @@ pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) ->
                     ));
                 }
             }
+            "dolphin" => {
+                if argv.len() != 2 || argv[1] != "--version" {
+                    return Err(TE::CommandNotAllowed(
+                        "dolphin probe restricted to --version".to_owned(),
+                    ));
+                }
+            }
             "python3" => {
                 let ok = match argv.len() {
                     2 => matches!(argv[1].as_str(), "--version" | "-V"),
                     4 => {
-                        argv[1] == "-m"
+                        (argv[1] == "-m"
                             && is_valid_strict_identifier(&argv[2])
-                            && argv[3] == "--version"
+                            && argv[3] == "--version")
+                            || (argv[1] == "-c"
+                                && argv[2] == PYTHON_PKG_VERSION_PROBE_SCRIPT
+                                && ALLOWED_PYTHON_PROBE_PACKAGES.contains(&argv[3].as_str()))
                     }
                     _ => false,
                 };
                 if !ok {
                     return Err(TE::CommandNotAllowed(
-                        "python3 probe restricted to read-only --version checks".to_owned(),
+                        "python3 probe restricted to read-only --version or allowlisted package checks"
+                            .to_owned(),
                     ));
                 }
             }
@@ -1029,9 +1044,6 @@ impl RemoteTransportExecutor for OpenSshTransport {
     ) -> Result<PulledArtifactReceipt, TE> {
         validate_abs_posix_path(remote_path, "pull")
             .map_err(|e| TE::SecurityRejected(e.to_string()))?;
-        if max_bytes == 0 {
-            return Err(TE::InvalidConfig("max_bytes == 0".to_owned()));
-        }
         if let Ok(meta) = fs::symlink_metadata(local_dest) {
             if meta.file_type().is_symlink() {
                 return Err(TE::SecurityRejected(
@@ -1400,6 +1412,33 @@ mod tests {
         assert!(validate_allowlisted_argv(
             AllowedRemoteCommand::PreflightProbe,
             &["python3".to_owned(), "--version".to_owned()]
+        )
+        .is_ok());
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &[
+                "python3".to_owned(),
+                "-c".to_owned(),
+                PYTHON_PKG_VERSION_PROBE_SCRIPT.to_owned(),
+                "whirlwind".to_owned()
+            ]
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_allowlisted_argv(
+                AllowedRemoteCommand::PreflightProbe,
+                &[
+                    "python3".to_owned(),
+                    "-c".to_owned(),
+                    PYTHON_PKG_VERSION_PROBE_SCRIPT.to_owned(),
+                    "os".to_owned()
+                ]
+            ),
+            Err(TE::CommandNotAllowed(_))
+        ));
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &["dolphin".to_owned(), "--version".to_owned()]
         )
         .is_ok());
         assert!(matches!(
