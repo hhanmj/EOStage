@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -148,6 +148,7 @@ export interface InsarMintpyResultPanelProps {
   weatherReport: InsarTransitWeatherReport | null;
   queryingPixel: boolean;
   applyingCorrections: boolean;
+  applyCorrectionsDisabled?: boolean;
   checkingWeather: boolean;
   exportingFormat: string | null;
   deramp: "no" | "linear" | "quadratic";
@@ -179,6 +180,13 @@ export interface InsarMintpyResultPanelProps {
   onInterpretResults?: () => void;
   /** Whether Step 05 is currently visible (unmounts embedded MapLibre when inactive). */
   mapActive?: boolean;
+  /** Hide the inline single-pixel time-series card when an external drawer renders it. */
+  hideInlinePixelTimeSeries?: boolean;
+  /** Optional top slot (e.g., InsarTimeSeriesDrawer) rendered inside the result panel. */
+  topSlot?: ReactNode;
+  /** Optional controlled pinned comparison pixels shared with external drawer. */
+  pinnedPoints?: PinnedPixelSeriesInput[];
+  onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
 }
 
 export function InsarMintpyResultPanel({
@@ -189,6 +197,7 @@ export function InsarMintpyResultPanel({
   weatherReport,
   queryingPixel,
   applyingCorrections,
+  applyCorrectionsDisabled = false,
   checkingWeather,
   exportingFormat,
   deramp,
@@ -217,6 +226,10 @@ export function InsarMintpyResultPanel({
   onReturnToStep04,
   onInterpretResults,
   mapActive = true,
+  hideInlinePixelTimeSeries = false,
+  topSlot,
+  pinnedPoints: controlledPinnedPoints,
+  onChangePinnedPoints,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -229,7 +242,9 @@ export function InsarMintpyResultPanel({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [coordJumpText, setCoordJumpText] = useState("");
   const [coordJumpError, setCoordJumpError] = useState<string | null>(null);
-  const [pinnedPoints, setPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const [internalPinnedPoints, setInternalPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const pinnedPoints = controlledPinnedPoints ?? internalPinnedPoints;
+  const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
   const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
   const [showDataTable, setShowDataTable] = useState(false);
   const hasOverlay = Boolean(
@@ -540,6 +555,7 @@ export function InsarMintpyResultPanel({
       data-testid="insar-mintpy-result-panel"
       className="rounded-sp-md border border-sp-line bg-sp-surface p-3 space-y-3"
     >
+      {topSlot}
       {/* Header Bar with CRS / Grid / Epochs Telemetry */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-line pb-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -589,7 +605,7 @@ export function InsarMintpyResultPanel({
       />
 
       {/* Main Split Analytical Surface */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]">
+      <div className={cn("grid grid-cols-1 gap-4", !hideInlinePixelTimeSeries && "xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]")}>
         {/* Left: Spatial Velocity Field + Zoom/Pan + Coord Jump */}
         <div className="space-y-3 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -821,6 +837,9 @@ export function InsarMintpyResultPanel({
 
           {/* Synced velocity colorbar + Spatial Stats */}
           <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs text-sp-text-muted">
+              <span>{t("panels.hyp3.kpiLosVelocity")}</span>
+            </div>
             <InsarVelocityColorbar
               vabs={p98Abs}
               colormap={overview.colormap}
@@ -865,6 +884,7 @@ export function InsarMintpyResultPanel({
         </div>
 
         {/* Right: Single-Pixel & Multi-Point Time-Series Inspector */}
+        {!hideInlinePixelTimeSeries && (
         <div
           data-testid="insar-pixel-timeseries-card"
           className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-3 min-w-0"
@@ -1332,6 +1352,7 @@ export function InsarMintpyResultPanel({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Reversible Post-Processing Bar + Transit Weather */}
@@ -1489,7 +1510,7 @@ export function InsarMintpyResultPanel({
             <button
               type="button"
               data-testid="insar-apply-corrections-btn"
-              disabled={applyingCorrections}
+              disabled={applyingCorrections || applyCorrectionsDisabled}
               onClick={onApplyCorrections}
               className="eo-settings-btn-primary text-[13px] disabled:opacity-45"
             >
