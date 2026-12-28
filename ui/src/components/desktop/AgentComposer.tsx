@@ -88,7 +88,10 @@ import type {
   AgentChannelView,
   AgentModelSelection,
 } from "../../lib/generated/v3-contracts";
-import type { AcpPickerAdapterItem } from "../../lib/acpConfig";
+import {
+  isAcpAdapterReadyToSend,
+  type AcpPickerAdapterItem,
+} from "../../lib/acpConfig";
 
 const COMPOSER_MENTION_DATASETS = [
   { id: "Sentinel-1", descKey: "agent.composer.mentionDescSentinel1" },
@@ -1638,7 +1641,7 @@ export function AgentComposer({
               <AgentModelPicker
                 channels={channels}
                 sessionId={sessionId}
-                ready={channelReadiness.ready || selectedAcpAdapter?.status === "ready"}
+                ready={channelReadiness.ready || isAcpAdapterReadyToSend(selectedAcpAdapter)}
                 compact={compact}
                 closeNonce={pickerCloseNonce}
                 onGoSettings={onChannelGoSettings}

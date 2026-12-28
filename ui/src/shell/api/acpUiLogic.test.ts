@@ -11,10 +11,16 @@ import {
   buildAcpChannelId,
   buildAcpPickerAdapters,
   buildAcpSessionStartLaunchOverrides,
+  clearCachedAcpProbeResults,
+  isAcpAdapterReadyToSend,
   isAcpChannelId,
+  isAcpPromptContinuationCurrent,
   isSyntheticAcpUiSessionId,
   parseAcpChannelId,
   parseStaticArgsInput,
+  recordAcpProbeResult,
+  resolveAcpRewindPolicy,
+  resolveNativeTargetSessionId,
   resolveTrackSwitchNotice,
   toAgentMapWorkspaceIdForSession,
   toBackendSessionIdForAcp,
@@ -754,4 +760,117 @@ test("[P1-R2-1/P1-R2-2] DesktopAgentWorkbench guards all synthetic acp-ui-* nati
     acpCancelCalls.length >= 5,
     `Expected >= 5 acpSessionCancel calls (cancel, steer, steerQueued, editResend, revertAndEdit), found ${acpCancelCalls.length}`,
   );
+});
+
+test("[Codex PR248 P1] resolveNativeTargetSessionId honors explicit null override and blocks synthetic acp-ui-* IDs", () => {
+  assert.equal(resolveNativeTargetSessionId({ targetSessionOverride: null }, "native-1"), null);
+  assert.equal(resolveNativeTargetSessionId({ targetSessionOverride: null }, "acp-ui-acp-sess-1"), null);
+  assert.equal(resolveNativeTargetSessionId(undefined, "acp-ui-acp-sess-1"), null);
+  assert.equal(
+    resolveNativeTargetSessionId({ targetSessionOverride: "acp-ui-acp-sess-2" }, "native-1"),
+    null,
+  );
+  assert.equal(resolveNativeTargetSessionId(undefined, "native-1"), "native-1");
+  assert.equal(resolveNativeTargetSessionId({ targetSessionOverride: "native-2" }, "native-1"), "native-2");
+});
+
+test("[Codex PR248 P1] isAcpPromptContinuationCurrent fences stale session and run continuations", () => {
+  const origin = {
+    originAcpSessionId: "acp-sess-1",
+    originUiSessionId: "acp-ui-acp-sess-1",
+    originRunId: "acp-run-1",
+  };
+  assert.equal(
+    isAcpPromptContinuationCurrent(
+      origin,
+      { activeAcpSessionId: "acp-sess-1", activeUiSessionId: "acp-ui-acp-sess-1", activeRunId: "acp-run-1" },
+      { requireMatchingRunId: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isAcpPromptContinuationCurrent(
+      origin,
+      { activeAcpSessionId: "acp-sess-2", activeUiSessionId: "acp-ui-acp-sess-1", activeRunId: "acp-run-1" },
+      { requireMatchingRunId: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isAcpPromptContinuationCurrent(
+      origin,
+      { activeAcpSessionId: "acp-sess-1", activeUiSessionId: "native-99", activeRunId: "acp-run-1" },
+      { requireMatchingRunId: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isAcpPromptContinuationCurrent(
+      origin,
+      { activeAcpSessionId: "acp-sess-1", activeUiSessionId: "acp-ui-acp-sess-1", activeRunId: "acp-run-2" },
+      { requireMatchingRunId: true },
+    ),
+    false,
+  );
+});
+
+test("[Codex PR248 P2] custom ACP adapter readiness and shared probe cache unlock composer independently of native channels", () => {
+  clearCachedAcpProbeResults();
+  const [customAdapter] = buildAcpPickerAdapters(
+    [],
+    {
+      adapters: {},
+      customAdapters: [
+        { id: "lab", displayName: "Lab ACP", executable: "/usr/local/bin/lab-acp", args: ["--acp"], enabled: true },
+      ],
+    },
+  );
+  assert.equal(customAdapter.status, "auth_required");
+  assert.equal(isAcpAdapterReadyToSend(customAdapter), true);
+
+  assert.equal(
+    isAcpAdapterReadyToSend({
+      ...customAdapter,
+      executable: "./relative-unsafe",
+      resolvedExecutable: "./relative-unsafe",
+      customExecutableOverride: "./relative-unsafe",
+    }),
+    false,
+  );
+
+  // Built-in adapter unprobed in auth_required stays gated until probe broadcasts ready
+  const [builtinUnprobed] = buildAcpPickerAdapters(
+    [{ adapterId: "gemini_cli", displayName: "Gemini CLI", status: "auth_required", executable: "/opt/homebrew/bin/gemini", args: ["--acp"] }],
+    { adapters: {}, customAdapters: [] },
+  );
+  assert.equal(isAcpAdapterReadyToSend(builtinUnprobed), false);
+
+  recordAcpProbeResult("gemini_cli", {
+    adapterId: "gemini_cli",
+    status: "ready",
+    latencyMs: 25,
+    protocolVersion: 1,
+    supportsHttpMcp: false,
+    supportsSseMcp: false,
+  });
+  const [builtinProbed] = buildAcpPickerAdapters(
+    [{ adapterId: "gemini_cli", displayName: "Gemini CLI", status: "auth_required", executable: "/opt/homebrew/bin/gemini", args: ["--acp"] }],
+    { adapters: {}, customAdapters: [] },
+  );
+  assert.equal(builtinProbed.status, "ready");
+  assert.equal(isAcpAdapterReadyToSend(builtinProbed), true);
+  clearCachedAcpProbeResults();
+});
+
+test("[Codex PR248 P2] resolveAcpRewindPolicy forbids mid-thread UI-only divergence and restarts on turn 0", () => {
+  assert.equal(resolveAcpRewindPolicy(0), "close_and_restart");
+  assert.equal(resolveAcpRewindPolicy(1), "refuse_mid_thread");
+  assert.equal(resolveAcpRewindPolicy(4), "refuse_mid_thread");
+
+  const wbContent = fs.readFileSync(path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"), "utf8");
+  assert.ok(wbContent.includes("resolveNativeTargetSessionId(options, activeSessionId)"));
+  assert.ok(wbContent.includes("isAcpPromptContinuationCurrent("));
+  assert.ok(wbContent.includes("isAcpAdapterReadyToSend(selectedAcpAdapter)"));
+  assert.ok(wbContent.includes('resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread"'));
+  assert.ok(wbContent.includes("await closeActiveAcpSession();"));
 });

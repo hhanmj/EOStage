@@ -121,6 +121,30 @@ const DEFAULT_CONFIG: AcpSettingsConfig = {
 };
 
 const configListeners = new Set<() => void>();
+const cachedProbeResults: Record<string, AcpProbeAdapterResponse> = {};
+
+/**
+ * Records a handshake probe result in the shared session cache and notifies
+ * subscribers (`AgentModelPicker`, `DesktopAgentWorkbench`) so probed statuses
+ * propagate immediately outside `LocalAcpAgentsSection`.
+ */
+export function recordAcpProbeResult(
+  key: string,
+  response: AcpProbeAdapterResponse,
+): void {
+  cachedProbeResults[key] = response;
+  notifyAcpConfigChanged();
+}
+
+export function getCachedAcpProbeResults(): Readonly<Record<string, AcpProbeAdapterResponse | undefined>> {
+  return cachedProbeResults;
+}
+
+export function clearCachedAcpProbeResults(): void {
+  for (const key of Object.keys(cachedProbeResults)) {
+    delete cachedProbeResults[key];
+  }
+}
 
 export function subscribeAcpConfigChanged(listener: () => void): () => void {
   configListeners.add(listener);
@@ -353,6 +377,7 @@ export function buildAcpPickerAdapters(
   config: AcpSettingsConfig,
   probeByKey?: Readonly<Record<string, AcpProbeAdapterResponse | undefined>>,
 ): AcpPickerAdapterItem[] {
+  const effectiveProbes = probeByKey ?? cachedProbeResults;
   const items: AcpPickerAdapterItem[] = [];
   const discoveredById = new Map<AcpAdapterId, AcpDiscoveredAdapter>();
   for (const d of discovered) {
@@ -363,7 +388,7 @@ export function buildAcpPickerAdapters(
     const entry = config.adapters[preset.id];
     const enabled = entry ? entry.enabled !== false : true;
     const found = discoveredById.get(preset.id);
-    const probe = probeByKey?.[preset.id];
+    const probe = effectiveProbes[preset.id];
     const hasOverride = Boolean(entry?.executableOverride?.trim());
     const status: AcpHealthStatus = probe?.status ?? found?.status ?? (hasOverride ? "auth_required" : "not_installed");
     if (!enabled) continue;
@@ -389,7 +414,7 @@ export function buildAcpPickerAdapters(
 
   for (const custom of config.customAdapters) {
     if (!custom.enabled) continue;
-    const probe = probeByKey?.[`custom:${custom.id}`];
+    const probe = effectiveProbes[`custom:${custom.id}`];
     items.push({
       channelId: buildAcpChannelId("custom", custom.id),
       adapterId: "custom",
@@ -539,6 +564,90 @@ export function readSessionExecutionTrack(
 
 export function acpAdapterKey(adapterId: AcpAdapterId, customId?: string): string {
   return adapterId === "custom" && customId ? `custom:${customId}` : adapterId;
+}
+
+/**
+ * Determines whether a selected local ACP adapter can send independently of
+ * native model channel readiness. Custom ACP adapters with a valid absolute
+ * executable path remain sendable even before a Settings handshake probe
+ * caches `status === "ready"`.
+ */
+export function isAcpAdapterReadyToSend(
+  adapter: AcpPickerAdapterItem | null | undefined,
+): boolean {
+  if (!adapter || !adapter.enabled) return false;
+  if (adapter.status === "ready") return true;
+  if (adapter.adapterId === "custom") {
+    const exe = (
+      adapter.customExecutableOverride ||
+      adapter.resolvedExecutable ||
+      adapter.executable ||
+      ""
+    ).trim();
+    return exe.length > 0 && validateCustomAcpExecutable(exe).ok;
+  }
+  return false;
+}
+
+/**
+ * Resolves the target session ID for a native `bridge.agent.*` send.
+ * Honors an explicit `targetSessionOverride: null` (never falling back to
+ * `activeSessionId` via `??`) and coerces synthetic `acp-ui-*` IDs to `null`
+ * so they can never hit native backend endpoints.
+ */
+export function resolveNativeTargetSessionId(
+  options: { targetSessionOverride?: string | null } | undefined,
+  activeSessionId: string | null | undefined,
+): string | null {
+  const hasExplicitOverride =
+    options !== undefined &&
+    Object.prototype.hasOwnProperty.call(options, "targetSessionOverride");
+  const candidate = hasExplicitOverride
+    ? (options.targetSessionOverride ?? null)
+    : (activeSessionId ?? null);
+  if (!candidate || isSyntheticAcpUiSessionId(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+export interface AcpPromptContinuationSnapshot {
+  originAcpSessionId: string;
+  originUiSessionId: string;
+  originRunId: string;
+}
+
+/**
+ * Fences async continuations after `await acpSessionPrompt(...)` so switching
+ * sessions or starting a new chat prevents stale conclusions, errors, or
+ * run-state cleanup from leaking onto the newly active conversation.
+ */
+export function isAcpPromptContinuationCurrent(
+  origin: AcpPromptContinuationSnapshot,
+  current: {
+    activeAcpSessionId: string | null;
+    activeUiSessionId: string | null;
+    activeRunId?: string | null;
+  },
+  options?: { requireMatchingRunId?: boolean },
+): boolean {
+  if (current.activeAcpSessionId !== origin.originAcpSessionId) return false;
+  if (current.activeUiSessionId !== origin.originUiSessionId) return false;
+  if (options?.requireMatchingRunId && current.activeRunId !== origin.originRunId) {
+    return false;
+  }
+  return true;
+}
+
+export type AcpRewindPolicy = "close_and_restart" | "refuse_mid_thread";
+
+/**
+ * ACP v1 has no server-side mid-thread rewind. Truncating back to turn 0
+ * closes the subprocess cleanly before restarting; truncating mid-thread is
+ * refused so displayed history never diverges from subprocess memory.
+ */
+export function resolveAcpRewindPolicy(keptEventCount: number): AcpRewindPolicy {
+  return keptEventCount === 0 ? "close_and_restart" : "refuse_mid_thread";
 }
 
 /**

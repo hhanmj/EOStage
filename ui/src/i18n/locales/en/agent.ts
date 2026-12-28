@@ -1141,5 +1141,6 @@ export const agent: Messages["agent"] = {
     switchNoticeBetweenAcp: "Switching to local {name} will start a new session for accurate context; the current map AOI and workspace state sync automatically.",
     workspaceRequired: "Open a managed workspace folder before starting a local ACP agent.",
     remoteSensingToolTag: "EOStage RS Tool",
+    rewindUnsupported: "Mid-thread rewind and retry are not supported for local ACP sessions. Please start a new session.",
   },
 };

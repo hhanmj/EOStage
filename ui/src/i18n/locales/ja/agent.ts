@@ -1134,5 +1134,6 @@ export const agent: Messages["agent"] = {
     switchNoticeBetweenAcp: "ローカル {name} に切り替えると、文脈の正確性を保つため新しいセッションを開始します。地図 AOI と作業範囲は自動同期されます。",
     workspaceRequired: "ローカル ACP Agent を起動する前に、管理対象の作業フォルダを開いてください。",
     remoteSensingToolTag: "EOStage リモートセンシング",
+    rewindUnsupported: "ローカル ACP セッションは途中のターンからの巻き戻し・再試行に非対応です。新しいセッションを開始してください。",
   },
 };

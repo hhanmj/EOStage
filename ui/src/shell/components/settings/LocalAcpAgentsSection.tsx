@@ -40,6 +40,7 @@ import {
   isAcpAdapterEnabled,
   loadAcpSettingsConfig,
   parseStaticArgsInput,
+  recordAcpProbeResult,
   saveAcpSettingsConfig,
   validateCustomAcpExecutable,
   type AcpCustomAdapterEntry,
@@ -162,6 +163,7 @@ export function LocalAcpAgentsSection({
         };
         const res = probeFn ? await probeFn(req) : await acpProbeAdapter(req);
         setProbeMap((prev) => ({ ...prev, [key]: res }));
+        recordAcpProbeResult(key, res);
         if (res.status === "ready") {
           emitTopToast({
             text: t("settings.acp.probeSuccessToast", {

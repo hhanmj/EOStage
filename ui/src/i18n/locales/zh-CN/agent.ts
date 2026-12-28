@@ -1132,5 +1132,6 @@ export const agent = {
     switchNoticeBetweenAcp: "切换至本机 {name} 将开启新会话以保持上下文准确；当前地图 AOI 与工作区状态会自动同步。",
     workspaceRequired: "启动本机 ACP Agent 前请先打开一个受管工作区目录。",
     remoteSensingToolTag: "EOStage 遥感工具",
+    rewindUnsupported: "本机 ACP 会话暂不支持从中间轮次撤回或重试，请开启新会话。",
   },
 } as const;

@@ -380,9 +380,13 @@ import {
   acpAdapterKey,
   buildAcpPickerAdapters,
   buildAcpSessionStartLaunchOverrides,
+  isAcpAdapterReadyToSend,
+  isAcpPromptContinuationCurrent,
   isSyntheticAcpUiSessionId,
   loadAcpSettingsConfig,
   readSessionExecutionTrack,
+  resolveAcpRewindPolicy,
+  resolveNativeTargetSessionId,
   resolveTrackSwitchNotice,
   saveSessionExecutionTrack,
   subscribeAcpConfigChanged,
@@ -1386,7 +1390,7 @@ interface MemoizedAssistantTurnRowProps {
   onPreviewArtifact?: (file: typeof EMPTY_EXPORTED_FILES[number]) => void;
   isFinalReply: boolean;
   isRunning: boolean;
-  onRetryTurn: (runId: string) => void;
+  onRetryTurn?: (runId: string) => void;
   onStopRun: () => void;
   usageTotal: AgentRunSummary["usage_total"] | null;
 }
@@ -1407,7 +1411,7 @@ const MemoizedAssistantTurnRow = React.memo(function MemoizedAssistantTurnRow({
   onStopRun,
   usageTotal,
 }: MemoizedAssistantTurnRowProps) {
-  const handleRetry = useCallback(() => onRetryTurn(runId), [onRetryTurn, runId]);
+  const handleRetry = useCallback(() => onRetryTurn?.(runId), [onRetryTurn, runId]);
   return (
     <div
       id={`eo-stream-item-${idx}`}
@@ -1434,7 +1438,7 @@ const MemoizedAssistantTurnRow = React.memo(function MemoizedAssistantTurnRow({
             turnIndex={idx}
             runId={runId}
             isRunning={isRunning}
-            onRetryTurn={handleRetry}
+            onRetryTurn={onRetryTurn ? handleRetry : undefined}
             onStopRun={onStopRun}
             usageTotal={usageTotal}
           />
@@ -6522,7 +6526,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const effectiveChannelReadiness = useMemo(
     () =>
-      selectedAcpAdapter?.status === "ready"
+      isAcpAdapterReadyToSend(selectedAcpAdapter)
         ? { ready: true, disabled: false, reason_zh: "" }
         : channelReadiness,
     [channelReadiness, selectedAcpAdapter]
@@ -6637,6 +6641,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
       let acpSessId = activeAcpSessionIdRef.current;
       let uiSessId = activeSessionId;
+      let originContinuation: {
+        originAcpSessionId: string;
+        originUiSessionId: string;
+        originRunId: string;
+      } | null = null;
       try {
         if (mustStartNew) {
           await closeActiveAcpSession();
@@ -6868,9 +6877,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
           return next;
         });
         if (options?.clearComposerOnSuccess) setInputText("");
+        const originUiSessionId = uiSessId || activeSessionIdRef.current || "";
+        activeSessionIdRef.current = originUiSessionId;
+        activeRunIdRef.current = runId;
         setActiveRunId(runId);
+        originContinuation = {
+          originAcpSessionId: acpSessId,
+          originUiSessionId,
+          originRunId: runId,
+        };
 
         const promptRes = await acpSessionPrompt({ sessionId: acpSessId, text: trimmed });
+        if (
+          !isAcpPromptContinuationCurrent(
+            originContinuation,
+            {
+              activeAcpSessionId: activeAcpSessionIdRef.current,
+              activeUiSessionId: activeSessionIdRef.current,
+              activeRunId: activeRunIdRef.current,
+            },
+            { requireMatchingRunId: true },
+          )
+        ) {
+          return;
+        }
         const fallbackSeq = activeAcpSeqRef.current++;
         setEvents((prev) => {
           const next = finalizeAcpTurnEvents(prev, {
@@ -6883,9 +6913,32 @@ function saveStoredSessionDraft(key: string, value: string): void {
           return next;
         });
       } catch (err: unknown) {
+        if (
+          originContinuation &&
+          !isAcpPromptContinuationCurrent(originContinuation, {
+            activeAcpSessionId: activeAcpSessionIdRef.current,
+            activeUiSessionId: activeSessionIdRef.current,
+          })
+        ) {
+          return;
+        }
         setActionError(formatAcpShellError(err, t("agent.workbench.sendFailed")));
       } finally {
-        setActiveRunId(null);
+        if (
+          originContinuation &&
+          isAcpPromptContinuationCurrent(
+            originContinuation,
+            {
+              activeAcpSessionId: activeAcpSessionIdRef.current,
+              activeUiSessionId: activeSessionIdRef.current,
+              activeRunId: activeRunIdRef.current,
+            },
+            { requireMatchingRunId: true },
+          )
+        ) {
+          activeRunIdRef.current = null;
+          setActiveRunId(null);
+        }
       }
       return;
     }
@@ -6895,7 +6948,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (
       trackSwitchNotice.requiresNewSession &&
       trackSwitchNotice.direction === "to_native" &&
-      activeAcpSessionIdRef.current
+      (activeAcpSessionIdRef.current || isSyntheticAcpUiSessionId(activeSessionId))
     ) {
       await closeActiveAcpSession();
       setSessionTrackMeta("native_harness");
@@ -6959,7 +7012,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
     setActionError(null);
     setActionErrorNeedsSignIn(false);
-    let targetSessionId = options?.targetSessionOverride ?? activeSessionId;
+    let targetSessionId = resolveNativeTargetSessionId(options, activeSessionId) ?? "";
     const sendToken = sessionGuard.capture();
     let createdHere = false;
     const isSendStillCurrent = () => {
@@ -7436,12 +7489,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
-      if (activeAcpSessionIdRef.current && activeRunId) {
-        try {
-          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
-        } catch {
-          // ignore if ACP session already idle
+      if (resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread") {
+        setActionError(t("agent.acp.rewindUnsupported"));
+        return;
+      }
+      if (activeAcpSessionIdRef.current) {
+        if (activeRunId) {
+          try {
+            await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+          } catch {
+            // ignore if ACP session already idle
+          }
         }
+        await closeActiveAcpSession();
       }
       clearRetainedPartialsForSession(activeSessionId);
       setEvents(keptEvents);
@@ -7580,12 +7640,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
-      if (prevActiveRunId && activeAcpSessionIdRef.current) {
-        try {
-          await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
-        } catch {
-          // ignore if ACP session already idle
+      if (resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread") {
+        setActionError(t("agent.acp.rewindUnsupported"));
+        return;
+      }
+      if (activeAcpSessionIdRef.current) {
+        if (prevActiveRunId) {
+          try {
+            await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+          } catch {
+            // ignore if ACP session already idle
+          }
         }
+        await closeActiveAcpSession();
       }
       clearRetainedPartialsForSession(activeSessionId);
       setEvents(keptEvents);
@@ -9708,12 +9775,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 turnIndex={idx}
                                 runId={item.run_id}
                                 isRunning={Boolean(activeRunId)}
-                                onRevertTurn={() =>
-                                  setRevertTarget({
-                                    beforeSeq: item.seq,
-                                    originalText: item.text,
-                                    attachments: msgAttachments,
-                                  })
+                                onRevertTurn={
+                                  isSyntheticAcpUiSessionId(activeSessionId)
+                                    ? undefined
+                                    : () =>
+                                        setRevertTarget({
+                                          beforeSeq: item.seq,
+                                          originalText: item.text,
+                                          attachments: msgAttachments,
+                                        })
                                 }
                               />
                             </div>
@@ -9783,7 +9853,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               onPreviewArtifact={handlePreviewArtifact}
                               isFinalReply={isFinalReply}
                               isRunning={activeRunId === item.run_id}
-                              onRetryTurn={handleRetryTurn}
+                              onRetryTurn={
+                                isSyntheticAcpUiSessionId(activeSessionId)
+                                  ? undefined
+                                  : handleRetryTurn
+                              }
                               onStopRun={handleCancelRun}
                               usageTotal={
                                 lastTerminalIdxByRunId.get(item.run_id) === idx
@@ -10064,7 +10138,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 evidenceOnly={!isSelectedFinalReply}
                                 turnIndex={idx}
                                 isRunning={activeRunId === item.run_id}
-                                onRetryTurn={() => handleRetryTurn(item.run_id)}
+                                onRetryTurn={
+                                  isSyntheticAcpUiSessionId(activeSessionId)
+                                    ? undefined
+                                    : () => handleRetryTurn(item.run_id)
+                                }
                                 onStopRun={() => handleCancelRun()}
                                 fallbackDurationMs={turnDurationMsByRun.get(item.run_id) ?? null}
                                 suppressThinkingHeader={
@@ -10095,7 +10173,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 reasoningOffRefused={runs.some(
                                   (r) => r.run_id === item.run_id && r.reasoning_off_refused === true
                                 )}
-                                onRetry={(rid) => handleRetryTurn(rid)}
+                                onRetry={
+                                  isSyntheticAcpUiSessionId(activeSessionId)
+                                    ? undefined
+                                    : (rid) => handleRetryTurn(rid)
+                                }
                                 onOpenModelSettings={
                                   onOpenSettings ? () => onOpenSettings("models") : undefined
                                 }
@@ -10505,7 +10587,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               message_zh: t("agent.workbench.orphanRunFailedMsg"),
                             }}
                             reasoningOffRefused={failedRun.reasoning_off_refused === true}
-                            onRetry={(rid) => handleRetryTurn(rid)}
+                            onRetry={
+                              isSyntheticAcpUiSessionId(activeSessionId)
+                                ? undefined
+                                : (rid) => handleRetryTurn(rid)
+                            }
                             onOpenModelSettings={
                               onOpenSettings ? () => onOpenSettings("models") : undefined
                             }

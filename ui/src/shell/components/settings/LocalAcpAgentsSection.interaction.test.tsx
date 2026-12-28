@@ -4,11 +4,13 @@ import React from "react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import type { AcpDiscoveredAdapter, AcpProbeAdapterResponse } from "@/lib/acpClient";
+import { clearCachedAcpProbeResults } from "@/lib/acpConfig";
 import { LocalAcpAgentsSection } from "./LocalAcpAgentsSection";
 
 test.afterEach(() => {
   cleanup();
   window.localStorage.clear();
+  clearCachedAcpProbeResults();
 });
 
 test("LocalAcpAgentsSection renders 4 presets with statuses, probes handshake, validates override, and manages custom entry", async () => {
