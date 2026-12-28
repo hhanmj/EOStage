@@ -1110,5 +1110,8 @@ export const agent: Messages["agent"] = {
     statusTimedOut: "Timed out",
     artifactSummary: "{files} files · {layers} map layers updated",
     layerRefreshedGoMap: "Map layer refreshed · View map",
+    jsCloudGeeUnsupported: "Cloud GEE execution currently supports Python scripts only",
+    readonlyUnregisteredNotice: "Read-only preview (script is not registered in a Workspace V2 Code Runner store)",
+    historyUnavailableTooltip: "Version history and diff are available only for Workspace V2 registered scripts",
   },
 };

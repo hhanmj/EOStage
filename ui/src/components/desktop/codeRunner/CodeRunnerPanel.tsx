@@ -1,35 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight, Cloud,
-  Copy, GitCompare, History, Loader2, MapPin, Maximize2, Minimize2, Play, RotateCcw,
+  Copy, GitCompare, History, Info, Loader2, MapPin, Maximize2, Minimize2, Play, RotateCcw,
   SlidersHorizontal, Square, Terminal, Wrench,
 } from "lucide-react";
-import { t } from "../../../i18n/index.ts";
+import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { middleTruncatePath } from "../../../lib/workspaceComputeBridge.ts";
 import {
   codeRunnerCancel, codeRunnerExecute, codeRunnerGetVersionDiff,
   codeRunnerInspectScript, codeRunnerRollback,
 } from "../../../lib/codeRunnerClient.ts";
+import { geeScriptExecute, invokeGeeQuery } from "../../../lib/geeCloudSuiteClient.ts";
 import {
   buildCompactUnifiedDiff, reconcileInlineParamsFromCode,
   redactCodeRunnerDiagnosticText, syncInlineParamInCode,
   type CodeRunnerArtifactUpdatedEvent, type CodeRunnerFixContext,
+  type CodeRunnerReviewFinding,
   type ExecutableScriptArtifact, type LineDiffHunk,
   type ScriptParameterBinding, type ScriptRevisionSnapshot,
 } from "../../../shell/api/codeRunnerTypes.ts";
 import { parsePythonTracebackLine, type CodeLanguage } from "./liteSyntaxTokenizer.ts";
 import { LiteCodeEditor, type LiteCodeEditorHandle } from "./LiteCodeEditor.tsx";
 import {
+  emitCodeRunnerArtifactUpdated,
   getScriptSession,
   updateScriptSession,
   useScriptRunSession,
 } from "./codeRunnerSessionStore.ts";
+
+export type CodeRunnerExecutionMode =
+  | "backend_registered"
+  | "inline_gee"
+  | "readonly_unregistered";
 
 export interface CodeRunnerPanelProps {
   workspaceId: string;
   artifact: ExecutableScriptArtifact;
   initialCode: string;
   revisions?: ScriptRevisionSnapshot[];
+  executionMode?: CodeRunnerExecutionMode;
+  sessionId?: string | null;
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   onSendErrorToAgent?: (context: CodeRunnerFixContext) => void;
@@ -49,13 +59,15 @@ function targetSummaryOf(artifact: ExecutableScriptArtifact): string {
   return "cloud_openeo";
 }
 
-function targetLabelOf(artifact: ExecutableScriptArtifact): string {
+type TranslateFn = (key: MessageKey, values?: MessageValues) => string;
+
+function targetLabelOf(artifact: ExecutableScriptArtifact, t: TranslateFn): string {
   if (artifact.target.kind === "cloud_gee") return t("agent.codeRunner.targetCloudGee");
   if (artifact.target.kind === "cloud_openeo") return t("agent.codeRunner.targetCloudOpeneo");
   return t("agent.codeRunner.targetLocalPython");
 }
 
-function formatRevisionSource(source: ScriptRevisionSnapshot["source"]): string {
+function formatRevisionSource(source: ScriptRevisionSnapshot["source"], t: TranslateFn): string {
   if (source === "agent_generated") return t("agent.codeRunner.sourceAgentGenerated");
   if (source === "user_edited") return t("agent.codeRunner.sourceUserEdited");
   if (source === "agent_fix") return t("agent.codeRunner.sourceAgentFix");
@@ -100,10 +112,26 @@ function formatHunksAsUnifiedDiff(hunks: LineDiffHunk[], maxBytes = 4096): strin
   return out.join("\n");
 }
 
+function normalizeGeeFindings(raw: unknown): CodeRunnerReviewFinding[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      severity: typeof item.severity === "string" ? item.severity : "WARN",
+      line: typeof item.line === "number" && Number.isFinite(item.line) ? item.line : 0,
+      code: typeof item.code === "string" ? item.code : typeof item.rule_id === "string" ? item.rule_id : "gee_inspect",
+      message: typeof item.message === "string" ? item.message : "",
+    }))
+    .filter((f) => f.message.length > 0);
+}
+
 export function CodeRunnerPanel({
-  workspaceId, artifact, initialCode, revisions = [], isExpanded = false,
-  onToggleExpand, onSendErrorToAgent, onNavigateToMap, onArtifactUpdated, onVersionChanged,
+  workspaceId, artifact, initialCode, revisions = [],
+  executionMode = "backend_registered", sessionId = null,
+  isExpanded = false, onToggleExpand, onSendErrorToAgent,
+  onNavigateToMap, onArtifactUpdated, onVersionChanged,
 }: CodeRunnerPanelProps) {
+  const { t } = useI18n();
   const editorRef = useRef<LiteCodeEditorHandle | null>(null);
   const activeScopeRef = useRef<{ workspaceId: string; scriptId: string }>({ workspaceId, scriptId: artifact.script_id });
   activeScopeRef.current = { workspaceId, scriptId: artifact.script_id };
@@ -114,6 +142,7 @@ export function CodeRunnerPanel({
     code, savedCode, lastSucceededCode, lastSucceededVersion, parameters, currentVersion,
     runPhase, activeRunId, runStartedAt, elapsedMs, exitCode, errorSummary, errorLine,
     findings, stdoutText, stderrText, logsTruncated, logsOpen, lastArtifactEvent,
+    registeredLayerCount,
   } = session;
 
   const [paramDrafts, setParamDrafts] = useState<Record<string, string>>({});
@@ -148,6 +177,11 @@ export function CodeRunnerPanel({
   const isDirty = code !== savedCode;
   const isBusy = runPhase === "inspecting" || runPhase === "running";
   const isCloudTarget = artifact.target.kind === "cloud_gee" || artifact.target.kind === "cloud_openeo";
+  const isInlineGee = executionMode === "inline_gee";
+  const isReadonlyUnregistered = executionMode === "readonly_unregistered";
+  const isUnsupportedJsGee = artifact.target.kind === "cloud_gee" && language === "javascript";
+  const canRun = !isBusy && !isUnsupportedJsGee && !isReadonlyUnregistered;
+  const historyDisabled = isInlineGee || isReadonlyUnregistered;
   const displayElapsedMs =
     runPhase === "running" && runStartedAt !== null ? Math.max(elapsedMs, liveNowMs - runStartedAt) : elapsedMs;
 
@@ -187,11 +221,12 @@ export function CodeRunnerPanel({
   }, [versionMenuOpen]);
 
   const setCode = useCallback((next: string | ((prev: string) => string)) => {
+    if (isReadonlyUnregistered) return;
     updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
       ...prev,
       code: typeof next === "function" ? next(prev.code) : next,
     }));
-  }, [workspaceId, artifact.script_id]);
+  }, [workspaceId, artifact.script_id, isReadonlyUnregistered]);
 
   const setLogsOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
     updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
@@ -201,7 +236,7 @@ export function CodeRunnerPanel({
   }, [workspaceId, artifact.script_id]);
 
   const handleRun = useCallback(async () => {
-    if (isBusy) return;
+    if (!canRun) return;
     const targetWs = workspaceId;
     const targetScriptId = artifact.script_id;
     const cur = getScriptSession(targetWs, targetScriptId);
@@ -237,6 +272,140 @@ export function CodeRunnerPanel({
     }));
 
     const codeToRun = cur.code;
+
+    // Ephemeral inline CloudGee execution path via geeCloudSuiteClient
+    if (isInlineGee) {
+      const startedAt = Date.now();
+      const geeTarget = artifact.target.kind === "cloud_gee" ? artifact.target : null;
+      const bbox = geeTarget?.bbox;
+      const scaleM = geeTarget?.scale_m ?? undefined;
+      const projectId = geeTarget?.project_id ?? undefined;
+      const effectiveSessionId = sessionId ?? (artifact.session_id || null);
+
+      try {
+        const inspectRes = await invokeGeeQuery<Record<string, any>>(
+          "gee_script_inspect",
+          {
+            script: codeToRun,
+            bbox,
+            ...(typeof scaleM === "number" ? { scale_m: scaleM } : {}),
+            ...(projectId ? { project_id: projectId } : {}),
+          },
+          {},
+          { sessionId: effectiveSessionId },
+        );
+        const afterInspect = getScriptSession(targetWs, targetScriptId);
+        if (!afterInspect || afterInspect.attemptSeq !== attemptSeq) return;
+
+        const blockedReasons: string[] = Array.isArray(inspectRes?.blocked_reasons)
+          ? inspectRes.blocked_reasons.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        const geeFindings = normalizeGeeFindings(inspectRes?.findings);
+        const approvalId = typeof inspectRes?.approval_id === "string" ? inspectRes.approval_id : "";
+
+        if (blockedReasons.length > 0 || !approvalId) {
+          const reason = blockedReasons.length > 0
+            ? blockedReasons.join("; ")
+            : (typeof inspectRes?.error === "string" && inspectRes.error) || "GEE script inspection did not issue an approval token";
+          updateScriptSession(targetWs, targetScriptId, (prev) => ({
+            ...prev,
+            findings: geeFindings,
+            runPhase: "failed",
+            errorSummary: reason,
+            stderrText: blockedReasons.length > 0 ? blockedReasons.join("\n") : reason,
+            logsOpen: true,
+          }));
+          return;
+        }
+
+        const inlineRunId = `gee_inline_${Date.now().toString(36)}`;
+        updateScriptSession(targetWs, targetScriptId, (prev) => ({
+          ...prev,
+          findings: geeFindings,
+          runStartedAt: startedAt,
+          elapsedMs: 0,
+          activeRunId: inlineRunId,
+          runPhase: "running",
+        }));
+
+        const execRes = await geeScriptExecute(approvalId, codeToRun, bbox, {
+          sessionId: effectiveSessionId,
+        });
+        const afterExec = getScriptSession(targetWs, targetScriptId);
+        if (!afterExec || afterExec.attemptSeq !== attemptSeq) return;
+
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        const nextVersion = afterExec.currentVersion + (codeToRun !== afterExec.savedCode ? 1 : 0);
+        const stdoutLines: string[] = [];
+        if (typeof execRes?.stdout === "string" && execRes.stdout.trim()) stdoutLines.push(execRes.stdout.trim());
+        if (typeof execRes?.summary === "string" && execRes.summary.trim()) stdoutLines.push(execRes.summary.trim());
+        if (execRes?.stats && typeof execRes.stats === "object") {
+          stdoutLines.push(JSON.stringify(execRes.stats));
+        }
+
+        const layerRecord: Record<string, unknown> = {
+          layer_key: (typeof execRes?.artifact_id === "string" && execRes.artifact_id) || "gee_layer_0",
+          title: (typeof execRes?.title === "string" && execRes.title.trim()) || artifact.title,
+          tile_url_template: execRes?.tile_url_template ?? null,
+          preview_data_url: execRes?.preview_data_url ?? null,
+          geojson: execRes?.vector_geojson ?? execRes?.geojson ?? null,
+          bbox: Array.isArray(execRes?.bbox) ? execRes.bbox : bbox ?? null,
+          stats: execRes?.stats ?? null,
+          dataset_id: typeof execRes?.dataset_id === "string" ? execRes.dataset_id : "gee_script",
+          operation: typeof execRes?.operation === "string" ? execRes.operation : "gee_script_run",
+          unit: typeof execRes?.unit === "string" ? execRes.unit : "",
+        };
+        const hasRenderableLayer = Boolean(
+          (typeof layerRecord.tile_url_template === "string" && layerRecord.tile_url_template.trim()) ||
+          layerRecord.geojson ||
+          (typeof layerRecord.preview_data_url === "string" && layerRecord.preview_data_url.trim() && Array.isArray(layerRecord.bbox)),
+        );
+
+        const artifactEvent: CodeRunnerArtifactUpdatedEvent = {
+          run_id: inlineRunId,
+          script_id: targetScriptId,
+          source_kind: "gee_cloud",
+          files: [],
+          layer_records: hasRenderableLayer ? [layerRecord] : [],
+          lineage_entry_id: typeof execRes?.artifact_id === "string" ? execRes.artifact_id : inlineRunId,
+        };
+
+        updateScriptSession(targetWs, targetScriptId, (prev) => ({
+          ...prev,
+          currentVersion: nextVersion,
+          savedCode: codeToRun,
+          lastSucceededCode: codeToRun,
+          lastSucceededVersion: nextVersion,
+          elapsedMs: durationMs,
+          exitCode: 0,
+          activeRunId: null,
+          runPhase: "succeeded",
+          logsOpen: false,
+          stdoutText: stdoutLines.join("\n"),
+          finishedRunIds: prev.finishedRunIds.includes(inlineRunId)
+            ? prev.finishedRunIds
+            : [...prev.finishedRunIds, inlineRunId],
+        }));
+
+        emitCodeRunnerArtifactUpdated(targetWs, artifactEvent);
+        onVersionChanged?.(nextVersion, codeToRun);
+      } catch (err) {
+        const afterErr = getScriptSession(targetWs, targetScriptId);
+        if (!afterErr || afterErr.attemptSeq !== attemptSeq) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        updateScriptSession(targetWs, targetScriptId, (prev) => ({
+          ...prev,
+          activeRunId: null,
+          pendingRunStart: false,
+          runPhase: "failed",
+          errorSummary: msg,
+          stderrText: prev.stderrText ? `${prev.stderrText}\n${msg}` : msg,
+          logsOpen: true,
+        }));
+      }
+      return;
+    }
+
     try {
       const inspect = await codeRunnerInspectScript(targetWs, targetScriptId, codeToRun);
       const afterInspect = getScriptSession(targetWs, targetScriptId);
@@ -295,14 +464,15 @@ export function CodeRunnerPanel({
         logsOpen: true,
       }));
     }
-  }, [isBusy, workspaceId, artifact.script_id, artifact.timeout_sec, language, onVersionChanged]);
+  }, [canRun, isInlineGee, workspaceId, artifact, sessionId, language, onVersionChanged]);
 
   const handleCancel = useCallback(async () => {
-    if (!activeRunId) return;
+    if (!activeRunId || isInlineGee) return;
     try { await codeRunnerCancel(activeRunId); } catch { /* reconciled by status event */ }
-  }, [activeRunId]);
+  }, [activeRunId, isInlineGee]);
 
   const openDiffForVersion = useCallback(async (fromVersion: number) => {
+    if (historyDisabled) return;
     const targetWorkspaceId = workspaceId;
     const targetScriptId = artifact.script_id;
     const startAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
@@ -327,9 +497,10 @@ export function CodeRunnerPanel({
         logsOpen: true,
       }));
     }
-  }, [workspaceId, artifact.script_id, currentVersion]);
+  }, [historyDisabled, workspaceId, artifact.script_id, currentVersion]);
 
   const handleRollback = useCallback(async (targetVersion: number) => {
+    if (historyDisabled) return;
     const targetWorkspaceId = workspaceId;
     const targetScriptId = artifact.script_id;
     const startAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
@@ -360,9 +531,10 @@ export function CodeRunnerPanel({
         logsOpen: true,
       }));
     }
-  }, [workspaceId, artifact.script_id, onVersionChanged]);
+  }, [historyDisabled, workspaceId, artifact.script_id, onVersionChanged]);
 
   const handleParamChange = (param: ScriptParameterBinding, rawVal: string | boolean) => {
+    if (isReadonlyUnregistered) return;
     if (param.value_type === "boolean") {
       const nextBool = Boolean(rawVal);
       updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
@@ -421,7 +593,6 @@ export function CodeRunnerPanel({
 
   const handleSendToAgent = () => {
     if (!onSendErrorToAgent) return;
-    // Compare against lastSucceededCode first so runtime errors after edit+run still carry a real diff
     const diffBase = lastSucceededCode !== code ? lastSucceededCode : savedCode;
     const localDiff = buildCompactUnifiedDiff(diffBase, code, 4096);
     const buildPayload = (unifiedDiff: string): CodeRunnerFixContext => ({
@@ -436,7 +607,7 @@ export function CodeRunnerPanel({
       unifiedDiff: redactCodeRunnerDiagnosticText(unifiedDiff),
     });
 
-    if (localDiff.length > 0 || currentVersion <= 1) {
+    if (localDiff.length > 0 || currentVersion <= 1 || executionMode !== "backend_registered") {
       onSendErrorToAgent(buildPayload(localDiff));
       return;
     }
@@ -455,8 +626,31 @@ export function CodeRunnerPanel({
     : runPhase === "timed_out" ? t("agent.codeRunner.statusTimedOut")
     : t("agent.codeRunner.statusIdle");
 
+  const runDisabledTooltip = isUnsupportedJsGee
+    ? t("agent.codeRunner.jsCloudGeeUnsupported")
+    : isReadonlyUnregistered
+      ? t("agent.codeRunner.readonlyUnregisteredNotice")
+      : undefined;
+
+  const modeNoticeText = isUnsupportedJsGee
+    ? t("agent.codeRunner.jsCloudGeeUnsupported")
+    : isReadonlyUnregistered
+      ? t("agent.codeRunner.readonlyUnregisteredNotice")
+      : null;
+
+  const displayedLayerCount =
+    typeof registeredLayerCount === "number"
+      ? registeredLayerCount
+      : (lastArtifactEvent?.layer_records ?? []).length;
+
   return (
-    <section className="@container flex h-full min-h-0 flex-col bg-sp-surface text-sp-text" data-testid="code-runner-panel" data-run-phase={runPhase} data-dirty={isDirty ? "true" : "false"}>
+    <section
+      className="@container flex h-full min-h-0 flex-col bg-sp-surface text-sp-text"
+      data-testid="code-runner-panel"
+      data-run-phase={runPhase}
+      data-dirty={isDirty ? "true" : "false"}
+      data-execution-mode={executionMode}
+    >
       <div className="flex h-10 shrink-0 flex-nowrap items-center gap-1.5 border-b border-sp-line bg-sp-surface-muted px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <span title={artifact.script_rel_path} className="truncate font-mono text-xs font-medium text-sp-text" data-testid="code-runner-filename">
@@ -465,18 +659,27 @@ export function CodeRunnerPanel({
           {isDirty && <span className="h-2 w-2 shrink-0 rounded-full bg-sp-warning-text" title={t("agent.codeRunner.unsavedIndicator")} data-testid="code-runner-dirty-dot" />}
           <span className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary" data-testid="code-runner-target-badge">
             {isCloudTarget ? <Cloud className="h-3 w-3 shrink-0 text-sp-accent" /> : <Terminal className="h-3 w-3 shrink-0 text-sp-text-secondary" />}
-            <span className="hidden @[440px]:inline">{targetLabelOf(artifact)}</span>
+            <span className="hidden @[440px]:inline">{targetLabelOf(artifact, t)}</span>
           </span>
         </div>
 
         <div className="relative flex shrink-0 items-center gap-1">
-          <button type="button" onClick={() => setVersionMenuOpen((v) => !v)} aria-label={t("agent.codeRunner.versionSelectorAria")} aria-expanded={versionMenuOpen} title={t("agent.codeRunner.versionSelectorAria")} data-testid="code-runner-version-btn" className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text">
+          <button
+            type="button"
+            disabled={historyDisabled}
+            onClick={() => setVersionMenuOpen((v) => !v)}
+            aria-label={t("agent.codeRunner.versionSelectorAria")}
+            aria-expanded={versionMenuOpen}
+            title={historyDisabled ? t("agent.codeRunner.historyUnavailableTooltip") : t("agent.codeRunner.versionSelectorAria")}
+            data-testid="code-runner-version-btn"
+            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text disabled:opacity-45 disabled:cursor-not-allowed"
+          >
             <History className="h-3 w-3 shrink-0" />
             <span className="tabular-nums">v{currentVersion}</span>
             <ChevronDown className="h-3 w-3 shrink-0" />
           </button>
 
-          {versionMenuOpen && (
+          {versionMenuOpen && !historyDisabled && (
             <div role="menu" data-testid="code-runner-version-menu" className="absolute top-8 right-0 z-30 w-56 rounded-sp-md border border-sp-line bg-sp-elevated p-1 shadow-sp-overlay">
               {revisions.length === 0 ? <div className="px-2 py-1.5 text-xs text-sp-text-muted">v{currentVersion}</div> : revisions.map((rev) => (
                 <div key={rev.version} className="flex items-center justify-between gap-1.5 rounded-sp-sm px-2 py-1.5 text-xs hover:bg-sp-hover">
@@ -494,7 +697,7 @@ export function CodeRunnerPanel({
                     className="min-w-0 flex-1 truncate text-left text-xs text-sp-text"
                   >
                     <span className="font-mono font-medium">v{rev.version}</span>
-                    <span className="ml-1.5 text-sp-text-muted">{formatRevisionSource(rev.source)}</span>
+                    <span className="ml-1.5 text-sp-text-muted">{formatRevisionSource(rev.source, t)}</span>
                   </button>
                   {rev.version !== currentVersion && (
                     <button type="button" onClick={() => void handleRollback(rev.version)} title={t("agent.codeRunner.rollbackBtn")} data-testid={`code-runner-rollback-v${rev.version}`} className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary hover:text-sp-text">
@@ -507,7 +710,16 @@ export function CodeRunnerPanel({
             </div>
           )}
 
-          <button type="button" onClick={() => (viewMode === "diff" ? setViewMode("edit") : void openDiffForVersion(Math.max(1, currentVersion - 1)))} aria-label={t("agent.codeRunner.diffBtn")} aria-pressed={viewMode === "diff"} title={t("agent.codeRunner.diffBtn")} data-testid="code-runner-diff-btn" className={`inline-flex h-7 items-center gap-1 rounded-sp-sm border px-2 text-xs font-medium ${viewMode === "diff" ? "border-sp-accent bg-sp-selected text-sp-text" : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"}`}>
+          <button
+            type="button"
+            disabled={historyDisabled}
+            onClick={() => (viewMode === "diff" ? setViewMode("edit") : void openDiffForVersion(Math.max(1, currentVersion - 1)))}
+            aria-label={t("agent.codeRunner.diffBtn")}
+            aria-pressed={viewMode === "diff"}
+            title={historyDisabled ? t("agent.codeRunner.historyUnavailableTooltip") : t("agent.codeRunner.diffBtn")}
+            data-testid="code-runner-diff-btn"
+            className={`inline-flex h-7 items-center gap-1 rounded-sp-sm border px-2 text-xs font-medium disabled:opacity-45 disabled:cursor-not-allowed ${viewMode === "diff" ? "border-sp-accent bg-sp-selected text-sp-text" : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"}`}
+          >
             <GitCompare className="h-3 w-3 shrink-0" />
             <span>{t("agent.codeRunner.diffBtn")}</span>
           </button>
@@ -518,19 +730,37 @@ export function CodeRunnerPanel({
             </button>
           )}
 
-          {isBusy && activeRunId && (
+          {isBusy && activeRunId && !isInlineGee && (
             <button type="button" onClick={() => void handleCancel()} aria-label={t("agent.codeRunner.cancelBtn")} data-testid="code-runner-cancel-btn" className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-danger-text hover:bg-sp-danger-bg">
               <Square className="h-3 w-3 shrink-0" />
               <span>{t("agent.codeRunner.cancelBtn")}</span>
             </button>
           )}
 
-          <button type="button" onClick={() => void handleRun()} disabled={isBusy} aria-label={isDirty ? t("agent.codeRunner.rerunBtn") : t("agent.codeRunner.runBtn")} data-testid="code-runner-run-btn" className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-sp-accent-fill px-2.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 disabled:opacity-60">
+          <button
+            type="button"
+            onClick={() => void handleRun()}
+            disabled={!canRun}
+            title={runDisabledTooltip}
+            aria-label={isDirty ? t("agent.codeRunner.rerunBtn") : t("agent.codeRunner.runBtn")}
+            data-testid="code-runner-run-btn"
+            className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-sp-accent-fill px-2.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
             {isBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Play className="h-3 w-3 shrink-0" />}
             <span>{isDirty ? t("agent.codeRunner.rerunBtn") : t("agent.codeRunner.runBtn")}</span>
           </button>
         </div>
       </div>
+
+      {modeNoticeText && (
+        <div
+          data-testid="code-runner-mode-notice"
+          className="flex shrink-0 items-center gap-1.5 border-b border-sp-line bg-sp-surface-muted/80 px-2.5 py-1 text-xs text-sp-text-secondary"
+        >
+          <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />
+          <span className="truncate">{modeNoticeText}</span>
+        </div>
+      )}
 
       {parameters.length > 0 && (
         <div className="shrink-0 border-b border-sp-line bg-sp-surface-muted/60 px-2.5 py-1.5" data-testid="code-runner-params-bar">
@@ -545,10 +775,11 @@ export function CodeRunnerPanel({
                 <label key={param.key} className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary">
                   <span className="font-mono text-xs text-sp-text">{param.label || param.key}</span>
                   {param.value_type === "boolean" ? (
-                    <input type="checkbox" checked={Boolean(param.value)} onChange={(e) => handleParamChange(param, e.target.checked)} className="h-3.5 w-3.5 rounded border-sp-line" />
+                    <input type="checkbox" disabled={isReadonlyUnregistered} checked={Boolean(param.value)} onChange={(e) => handleParamChange(param, e.target.checked)} className="h-3.5 w-3.5 rounded border-sp-line" />
                   ) : (
                     <input
                       type={param.value_type === "number" || param.value_type === "integer" ? "number" : "text"}
+                      disabled={isReadonlyUnregistered}
                       value={paramDrafts[param.key] !== undefined ? paramDrafts[param.key] : formatParamInputValue(param)}
                       min={param.min ?? undefined}
                       max={param.max ?? undefined}
@@ -560,7 +791,7 @@ export function CodeRunnerPanel({
                         return next;
                       })}
                       data-testid={`code-runner-param-${param.key}`}
-                      className="h-6 w-20 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text outline-none focus:border-sp-accent"
+                      className="h-6 w-20 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text outline-none focus:border-sp-accent disabled:opacity-60"
                     />
                   )}
                   {param.unit && <span className="text-xs text-sp-text-muted">{param.unit}</span>}
@@ -590,7 +821,19 @@ export function CodeRunnerPanel({
       )}
 
       <div className="min-h-0 flex-1 overflow-hidden">
-        <LiteCodeEditor ref={editorRef} value={code} onChange={setCode} language={language} readOnly={isBusy} diagnosticLines={diagnosticLines} onRunShortcut={() => void handleRun()} viewMode={viewMode} diffHunks={diffHunks} ariaLabel={t("agent.codeRunner.editorAria", { file: artifact.script_rel_path })} emptyDiffText={t("agent.codeRunner.diffEmpty")} />
+        <LiteCodeEditor
+          ref={editorRef}
+          value={code}
+          onChange={setCode}
+          language={language}
+          readOnly={isBusy || isReadonlyUnregistered}
+          diagnosticLines={diagnosticLines}
+          onRunShortcut={canRun ? () => void handleRun() : undefined}
+          viewMode={viewMode}
+          diffHunks={diffHunks}
+          ariaLabel={t("agent.codeRunner.editorAria", { file: artifact.script_rel_path })}
+          emptyDiffText={t("agent.codeRunner.diffEmpty")}
+        />
       </div>
 
       <div className="shrink-0 border-t border-sp-line bg-sp-surface-muted" data-testid="code-runner-log-drawer">
@@ -644,7 +887,7 @@ export function CodeRunnerPanel({
             <span className="truncate font-medium">
               {t("agent.codeRunner.artifactSummary", {
                 files: (lastArtifactEvent.files ?? []).length,
-                layers: (lastArtifactEvent.layer_records ?? []).length,
+                layers: displayedLayerCount,
               })}
             </span>
           </div>

@@ -7,18 +7,30 @@ import { I18nProvider } from "@/i18n";
 import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 import type { FilePreviewPayloadResult } from "@/lib/bridge";
 import { emitLocalCodeRunnerEvent, setCodeRunnerInvokerForTest } from "@/lib/codeRunnerClient";
+import { setGeeQueryInvokerForTest } from "@/lib/geeCloudSuiteClient";
 import {
   getMapLayerRegistrySnapshot,
   resetWorkspace,
   selectWorkspaceBucket,
   updateLayer,
 } from "@/lib/mapLayers/mapLayerRegistry";
-import type { CodeRunnerFixContext, ExecutableScriptArtifact } from "@/shell/api/codeRunnerTypes";
+import type { CodeRunnerFixContext, ExecutableScriptArtifact, ScriptRevisionSnapshot } from "@/shell/api/codeRunnerTypes";
 import { ArtifactFilesPanel } from "../artifacts/ArtifactFilesPanel";
 import { GeeScriptConfirmCard, type GeeOpenInCodeRunnerPayload } from "../GeeScriptConfirmCard";
 import { CodeRunnerPanel } from "./CodeRunnerPanel";
 import { formatCodeRunnerFixPrompt, upsertCodeRunnerArtifactsToMapLayerRegistry } from "./codeRunnerMapBridge";
-import { resetCodeRunnerSessionStoreForTest } from "./codeRunnerSessionStore";
+import {
+  MAX_LOG_CHARS,
+  MAX_RUN_ID_HISTORY,
+  MAX_SESSIONS,
+  ensureScriptSession,
+  getScriptSession,
+  getSessionCountForTest,
+  resetCodeRunnerSessionStoreForTest,
+  setScriptRegisteredLayers,
+  subscribeGlobalCodeRunnerArtifactUpdated,
+  updateScriptSession,
+} from "./codeRunnerSessionStore";
 
 const LOCAL_SCRIPT: ExecutableScriptArtifact = {
   schema_version: 1, script_id: "scr_ndvi_local", title: "Local NDVI Compute", session_id: "sess_int_1",
@@ -41,6 +53,7 @@ const PNG_FILE: AgentExportCard = { filename: "quicklook.png", format: "png", pa
 afterEach(() => {
   cleanup();
   setCodeRunnerInvokerForTest(null);
+  setGeeQueryInvokerForTest(null);
   resetCodeRunnerSessionStoreForTest();
   resetWorkspace("agent:int-test");
 });
@@ -156,51 +169,167 @@ test("runtime error after editing code and running still sends non-empty unified
   assert.equal(prompt.includes("ya29.secret_token_value"), false);
 });
 
-test("successful run upserts outputs into MapLayerRegistry with accurate sourceKind and preserves user style on rerun", () => {
+test("successful run inspects all genuine spatial outputs, skips non-spatial PNG charts, preserves style, and returns accurate counts", async () => {
   const wsId = "agent:int-test";
-  assert.equal(
-    upsertCodeRunnerArtifactsToMapLayerRegistry(wsId, LOCAL_SCRIPT, {
-      run_id: "run_local_ok", script_id: LOCAL_SCRIPT.script_id, source_kind: "geo_compute",
+  const inspectedPaths: string[] = [];
+
+  const mockInspectLocalFile = async (absPath: string) => {
+    inspectedPaths.push(absPath);
+    if (absPath.endsWith("ndvi.tif")) {
+      return {
+        ok: true as const,
+        kind: "raster" as const,
+        path: absPath,
+        file_name: "ndvi.tif",
+        extension: ".tif",
+        size_bytes: 102400,
+        crs: "EPSG:4326",
+        wgs84_bbox: [120.1, 30.2, 121.3, 31.4] as [number, number, number, number],
+        can_map_preview: true,
+        preview_data_url: "data:image/png;base64,iVBORw0KGgo=",
+        metadata: { width: 256, height: 256, band_count: 1 },
+      };
+    }
+    if (absPath.endsWith("zones.geojson")) {
+      return {
+        ok: true as const,
+        kind: "vector" as const,
+        path: absPath,
+        file_name: "zones.geojson",
+        extension: ".geojson",
+        size_bytes: 4096,
+        crs: "EPSG:4326",
+        wgs84_bbox: [120.2, 30.3, 121.0, 31.1] as [number, number, number, number],
+        can_map_preview: true,
+        vector_geojson: {
+          type: "FeatureCollection",
+          features: [{ type: "Feature", geometry: { type: "Point", coordinates: [120.5, 30.5] }, properties: { id: 1 } }],
+        },
+        metadata: { feature_count: 1 },
+      };
+    }
+    // Unrenderable raster without valid WGS84 bounds should be skipped cleanly
+    return {
+      ok: true as const,
+      kind: "raster" as const,
+      path: absPath,
+      file_name: "broken.tif",
+      extension: ".tif",
+      size_bytes: 1024,
+      crs: null,
+      wgs84_bbox: null,
+      can_map_preview: false,
+      preview_data_url: null,
+      metadata: {},
+    };
+  };
+
+  const localRes = await upsertCodeRunnerArtifactsToMapLayerRegistry(
+    wsId,
+    LOCAL_SCRIPT,
+    {
+      run_id: "run_local_ok",
+      script_id: LOCAL_SCRIPT.script_id,
+      source_kind: "geo_compute",
+      files: [
+        { rel_path: "outputs/code_runs/scr_ndvi_local/histogram.png", kind: "png" },
+        { rel_path: "outputs/code_runs/scr_ndvi_local/ndvi.tif", kind: "geotiff" },
+        { rel_path: "outputs/code_runs/scr_ndvi_local/zones.geojson", kind: "geojson" },
+        { rel_path: "outputs/code_runs/scr_ndvi_local/broken.tif", kind: "geotiff" },
+      ],
+      layer_records: [],
+      lineage_entry_id: "lin_local_1",
+    },
+    { workspaceRootDir: "/tmp/ws_root", inspectLocalFile: mockInspectLocalFile as any },
+  );
+
+  // PNG chart must never be inspected or mounted; broken.tif must be skipped; both ndvi.tif and zones.geojson registered
+  assert.equal(localRes.count, 2);
+  assert.equal(inspectedPaths.some((p) => p.endsWith("histogram.png")), false);
+  assert.ok(inspectedPaths.includes("/tmp/ws_root/outputs/code_runs/scr_ndvi_local/ndvi.tif"));
+  assert.ok(inspectedPaths.includes("/tmp/ws_root/outputs/code_runs/scr_ndvi_local/zones.geojson"));
+  assert.deepEqual(localRes.bounds, [120.1, 30.2, 121.3, 31.4]);
+
+  const expectedRasterId = "geo-compute:scr_ndvi_local:outputs_code_runs_scr_ndvi_local_ndvi.tif";
+  const expectedVectorId = "geo-compute:scr_ndvi_local:outputs_code_runs_scr_ndvi_local_zones.geojson";
+  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId);
+  const rasterLayer = bucket.layersById[expectedRasterId];
+  const vectorLayer = bucket.layersById[expectedVectorId];
+
+  assert.ok(rasterLayer);
+  assert.equal(rasterLayer.sourceKind, "geo_compute");
+  assert.equal(rasterLayer.id.startsWith("gee:"), false);
+  assert.equal(rasterLayer.renderSpec.renderKind, "raster_image");
+  assert.equal(rasterLayer.renderSpec.imageUrl, "data:image/png;base64,iVBORw0KGgo=");
+  assert.deepEqual(rasterLayer.renderSpec.bounds, [120.1, 30.2, 121.3, 31.4]);
+
+  assert.ok(vectorLayer);
+  assert.equal(vectorLayer.renderSpec.renderKind, "vector_geojson");
+  assert.equal((vectorLayer.renderSpec.data.features as unknown[]).length, 1);
+
+  updateLayer(wsId, expectedRasterId, { opacity: 0.45 });
+  await upsertCodeRunnerArtifactsToMapLayerRegistry(
+    wsId,
+    LOCAL_SCRIPT,
+    {
+      run_id: "run_local_ok_2",
+      script_id: LOCAL_SCRIPT.script_id,
+      source_kind: "geo_compute",
       files: [{ rel_path: "outputs/code_runs/scr_ndvi_local/ndvi.tif", kind: "geotiff" }],
-      layer_records: [], lineage_entry_id: "lin_local_1",
-    }),
-    1,
+      layer_records: [],
+      lineage_entry_id: "lin_local_2",
+    },
+    { workspaceRootDir: "/tmp/ws_root", inspectLocalFile: mockInspectLocalFile as any },
   );
+  assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById[expectedRasterId]?.opacity, 0.45);
 
-  const expectedLocalId = "geo-compute:scr_ndvi_local:outputs_code_runs_scr_ndvi_local_ndvi.tif";
-  const localLayer = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById[expectedLocalId];
-  assert.ok(localLayer);
-  assert.equal(localLayer.sourceKind, "geo_compute");
-  assert.equal(localLayer.id.startsWith("gee:"), false);
-
-  updateLayer(wsId, expectedLocalId, { opacity: 0.45 });
-  upsertCodeRunnerArtifactsToMapLayerRegistry(wsId, LOCAL_SCRIPT, {
-    run_id: "run_local_ok_2", script_id: LOCAL_SCRIPT.script_id, source_kind: "geo_compute",
-    files: [{ rel_path: "outputs/code_runs/scr_ndvi_local/ndvi.tif", kind: "geotiff" }],
-    layer_records: [], lineage_entry_id: "lin_local_2",
+  const geeRes = await upsertCodeRunnerArtifactsToMapLayerRegistry(wsId, GEE_SCRIPT, {
+    run_id: "run_gee_ok", script_id: GEE_SCRIPT.script_id, source_kind: "gee_cloud",
+    files: [{ rel_path: "outputs/code_runs/scr_gee_water/preview.png", kind: "png" }],
+    layer_records: [{
+      kind: "gee_tile", layer_key: "water_ndwi", title: "NDWI Water Mask",
+      tile_url_template: "https://tiles.example.test/maps/abc/tiles/{z}/{x}/{y}",
+      bbox: [120.5, 30.8, 121.8, 31.6],
+    }],
+    lineage_entry_id: "lin_gee_1",
   });
-  assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById[expectedLocalId]?.opacity, 0.45);
-
-  assert.equal(
-    upsertCodeRunnerArtifactsToMapLayerRegistry(wsId, GEE_SCRIPT, {
-      run_id: "run_gee_ok", script_id: GEE_SCRIPT.script_id, source_kind: "gee_cloud",
-      files: [{ rel_path: "outputs/code_runs/scr_gee_water/preview.png", kind: "png" }],
-      layer_records: [{
-        kind: "gee_tile", layer_key: "water_ndwi", title: "NDWI Water Mask",
-        tile_url_template: "https://tiles.example.test/maps/abc/tiles/{z}/{x}/{y}",
-        bbox: [120.5, 30.8, 121.8, 31.6],
-      }],
-      lineage_entry_id: "lin_gee_1",
-    }),
-    1,
-  );
+  assert.equal(geeRes.count, 1);
   const geeLayer = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById["gee-cloud:scr_gee_water:water_ndwi"];
   assert.ok(geeLayer);
   assert.equal(geeLayer.sourceKind, "gee_cloud");
   assert.equal(geeLayer.renderKind, "raster_tiles");
 });
 
-test("GeeScriptConfirmCard bridges CloudGee script and parameters into ArtifactFilesPanel CodeRunnerPanel", async () => {
+test("GeeScriptConfirmCard bridges inline CloudGee script and runs via geeCloudSuiteClient without backend CodeRunnerStore", async () => {
+  const geeCalls: string[] = [];
+  setCodeRunnerInvokerForTest(async (cmd: string) => {
+    throw new Error(`Backend code_runner command should not be called for inline GEE: ${cmd}`);
+  });
+  setGeeQueryInvokerForTest(async (req: Record<string, any>) => {
+    geeCalls.push(String(req.dataset));
+    if (req.dataset === "gee_script_preview") {
+      return { script: "import ee\nprint('hello gee')" };
+    }
+    if (req.dataset === "gee_script_inspect") {
+      return { approval_id: "apr_inline_99", blocked_reasons: [], findings: [] };
+    }
+    if (req.dataset === "gee_script_execute") {
+      return {
+        artifact_id: "art_gee_99",
+        title: "Inline Water Mask",
+        tile_url_template: "https://tiles.example.test/maps/inline99/tiles/{z}/{x}/{y}",
+        bbox: [120.5, 30.8, 121.8, 31.6],
+        stdout: "inline gee completed",
+      };
+    }
+    throw new Error(`Unexpected GEE query: ${String(req.dataset)}`);
+  });
+
+  const receivedEvents: Array<{ wsId: string; sourceKind: string }> = [];
+  const unsub = subscribeGlobalCodeRunnerArtifactUpdated((ev, wsId) => {
+    receivedEvents.push({ wsId, sourceKind: ev.source_kind });
+  });
+
   function BridgeHarness() {
     const [inlineOverride, setInlineOverride] = useState<{ artifact: ExecutableScriptArtifact; code: string } | null>(null);
     const [selectedScriptId, setSelectedScriptId] = useState<string | null>(null);
@@ -234,7 +363,7 @@ test("GeeScriptConfirmCard bridges CloudGee script and parameters into ArtifactF
         />
         {inlineOverride && (
           <ArtifactFilesPanel
-            workspaceId="ws_int" files={[]} scripts={[]}
+            workspaceId={null} sessionId="sess_inline_1" files={[]} scripts={[]}
             selectedPath={selectedPath} onSelectPath={setSelectedPath}
             selectedScriptId={selectedScriptId} onSelectScriptId={setSelectedScriptId}
             inlineScriptOverride={inlineOverride}
@@ -244,14 +373,220 @@ test("GeeScriptConfirmCard bridges CloudGee script and parameters into ArtifactF
     );
   }
 
-  const view = render(<BridgeHarness />);
-  const openBtn = view.getByTestId("gee-open-in-code-runner-btn");
-  assert.ok(openBtn.textContent?.includes("在代码面板中编辑运行"));
-  fireEvent.click(openBtn);
+  try {
+    const view = render(<BridgeHarness />);
+    const openBtn = view.getByTestId("gee-open-in-code-runner-btn");
+    assert.ok(openBtn.textContent?.includes("在代码面板中编辑运行"));
+    fireEvent.click(openBtn);
+
+    await waitFor(() => {
+      const panel = view.getByTestId("code-runner-panel");
+      assert.equal(panel.getAttribute("data-execution-mode"), "inline_gee");
+      assert.equal((view.getByTestId("code-runner-version-btn") as HTMLButtonElement).disabled, true);
+      assert.equal((view.getByTestId("code-runner-diff-btn") as HTMLButtonElement).disabled, true);
+    });
+
+    fireEvent.click(view.getByTestId("code-runner-run-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "succeeded");
+    });
+
+    assert.deepEqual(
+      geeCalls.filter((c) => c !== "gee_script_preview"),
+      ["gee_script_inspect", "gee_script_execute"],
+    );
+    assert.equal(receivedEvents.length, 1);
+    assert.equal(receivedEvents[0].wsId, "__inline__");
+    assert.equal(receivedEvents[0].sourceKind, "gee_cloud");
+  } finally {
+    unsub();
+  }
+});
+
+test("unregistered .py file renders read-only with Run disabled and never calls code_runner_inspect_script", async () => {
+  let backendCalled = false;
+  setCodeRunnerInvokerForTest(async () => {
+    backendCalled = true;
+    throw new Error("Should not invoke backend for unregistered file");
+  });
+
+  const adhocPy: AgentExportCard = { filename: "scratch.py", format: "py", path: "/tmp/demo/scratch.py", size_bytes: 120 };
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <ArtifactFilesPanel
+        workspaceId={null} files={[adhocPy]} scripts={[]}
+        selectedPath={adhocPy.path} onSelectPath={() => {}}
+        onPreviewFile={async (path): Promise<FilePreviewPayloadResult> => ({
+          ok: true, kind: "text", path, content: "print('read only')", language_hint: "python", truncated: false, size_bytes: 18,
+        })}
+      />
+    </I18nProvider>,
+  );
 
   await waitFor(() => {
-    assert.ok(view.getByTestId("code-runner-panel"));
-    assert.ok(view.getByTestId("code-runner-target-badge").textContent?.includes("GEE Cloud"));
-    assert.equal((view.getByTestId("lite-code-editor-textarea") as HTMLTextAreaElement).value, "import ee\nprint('hello gee')");
+    const panel = view.getByTestId("code-runner-panel");
+    assert.equal(panel.getAttribute("data-execution-mode"), "readonly_unregistered");
   });
+  const runBtn = view.getByTestId("code-runner-run-btn") as HTMLButtonElement;
+  assert.equal(runBtn.disabled, true);
+  assert.ok(view.getByTestId("code-runner-mode-notice").textContent?.includes("只读预览"));
+  fireEvent.click(runBtn);
+  assert.equal(backendCalled, false);
+});
+
+test("CloudGee JavaScript script disables Run with explicit Python-only notice", async () => {
+  const jsGeeArtifact: ExecutableScriptArtifact = {
+    ...GEE_SCRIPT,
+    script_id: "scr_gee_js",
+    script_rel_path: "scripts/gee/water_mask.js",
+    target: { kind: "cloud_gee", language: "javascript", bbox: [120.5, 30.8, 121.8, 31.6] },
+  };
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <CodeRunnerPanel workspaceId="ws_int" artifact={jsGeeArtifact} initialCode={"Map.addLayer(ee.Image(1));"} />
+    </I18nProvider>,
+  );
+  const runBtn = view.getByTestId("code-runner-run-btn") as HTMLButtonElement;
+  assert.equal(runBtn.disabled, true);
+  assert.ok(view.getByTestId("code-runner-mode-notice").textContent?.includes("仅支持 Python 脚本"));
+});
+
+test("cross-workspace running badge isolation, revision dropdown refresh, and registered layer count display", async () => {
+  // Seed a running script in ws_other; ws_int must NOT show its running badge
+  ensureScriptSession("ws_other", LOCAL_SCRIPT, "print('other')");
+  updateScriptSession("ws_other", LOCAL_SCRIPT.script_id, (prev) => ({
+    ...prev,
+    runPhase: "running",
+    activeRunId: "run_other_ws",
+  }));
+
+  let loadCalls = 0;
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") return { findings: [], blocked_reasons: [], approval_id: "apr_rev" } as T;
+    if (cmd === "code_runner_execute") return { run_id: "run_rev_2", version: 2 } as T;
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const rev1: ScriptRevisionSnapshot = {
+    version: 1, created_at_utc: "2026-12-27T00:00:00Z", source: "agent_generated", script_sha256: "a", byte_len: 8, line_count: 1, parameters_snapshot: [],
+  };
+  const rev2: ScriptRevisionSnapshot = {
+    version: 2, created_at_utc: "2026-12-27T00:01:00Z", source: "user_edited", script_sha256: "b", byte_len: 8, line_count: 1, parameters_snapshot: [],
+  };
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <ArtifactFilesPanel
+        workspaceId="ws_int" files={[]} scripts={[LOCAL_SCRIPT]}
+        selectedPath={LOCAL_SCRIPT.script_rel_path} onSelectPath={() => {}}
+        selectedScriptId={LOCAL_SCRIPT.script_id} onSelectScriptId={() => {}}
+        onLoadScript={async () => {
+          loadCalls += 1;
+          return loadCalls === 1
+            ? { artifact: LOCAL_SCRIPT, code: "print(1)", revisions: [rev1] }
+            : { artifact: { ...LOCAL_SCRIPT, current_version: 2 }, code: "print(2)", revisions: [rev1, rev2] };
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => { assert.ok(view.getByTestId("code-runner-panel")); });
+  // Running badge from ws_other must NOT leak into ws_int
+  assert.equal(view.queryByTestId(`files-panel-running-badge-${LOCAL_SCRIPT.script_id}`), null);
+
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+  await waitFor(() => { assert.equal(view.getByTestId("code-runner-version-btn").textContent?.includes("v2"), true); });
+
+  // Open version dropdown and verify v2 was refreshed into revisions
+  fireEvent.click(view.getByTestId("code-runner-version-btn"));
+  await waitFor(() => {
+    const menuText = view.getByTestId("code-runner-version-menu").textContent ?? "";
+    assert.ok(menuText.includes("v1") && menuText.includes("v2"));
+  });
+
+  // Emit terminal succeeded + artifact event with empty layer_records, then set registeredLayerCount=2
+  act(() => {
+    emitLocalCodeRunnerEvent("code_runner:status", {
+      run_id: "run_rev_2", script_id: LOCAL_SCRIPT.script_id, version: 2, status: "succeeded", exit_code: 0,
+    });
+    emitLocalCodeRunnerEvent("code_runner:artifact_updated", {
+      run_id: "run_rev_2", script_id: LOCAL_SCRIPT.script_id, source_kind: "geo_compute",
+      files: [{ rel_path: "out/a.tif", kind: "geotiff" }, { rel_path: "out/b.geojson", kind: "geojson" }],
+      layer_records: [],
+    });
+    setScriptRegisteredLayers("ws_int", LOCAL_SCRIPT.script_id, 2, [120, 30, 121, 31]);
+  });
+
+  await waitFor(() => {
+    const stripText = view.getByTestId("code-runner-artifact-strip").textContent ?? "";
+    assert.ok(stripText.includes("2 个文件") && stripText.includes("更新 2 个图层范围"));
+  });
+});
+
+test("codeRunnerSessionStore bounds log tail to 256 KiB, run IDs to 32, and evicts idle sessions beyond 64", () => {
+  ensureScriptSession("ws_cap", LOCAL_SCRIPT, "print(1)");
+  const huge = "x".repeat(MAX_LOG_CHARS + 5000);
+  const manyIds = Array.from({ length: MAX_RUN_ID_HISTORY + 10 }, (_, i) => `run_${i}`);
+  updateScriptSession("ws_cap", LOCAL_SCRIPT.script_id, (prev) => ({
+    ...prev,
+    stdoutText: huge,
+    finishedRunIds: manyIds,
+    previousRunIds: manyIds,
+    runPhase: "running",
+    activeRunId: "run_keep_alive",
+  }));
+
+  const capped = getScriptSession("ws_cap", LOCAL_SCRIPT.script_id);
+  assert.ok(capped);
+  assert.equal(capped.stdoutText.length, MAX_LOG_CHARS);
+  assert.equal(capped.logsTruncated, true);
+  assert.equal(capped.finishedRunIds.length, MAX_RUN_ID_HISTORY);
+  assert.equal(capped.previousRunIds.length, MAX_RUN_ID_HISTORY);
+
+  for (let i = 0; i < MAX_SESSIONS + 12; i += 1) {
+    ensureScriptSession("ws_cap", { ...LOCAL_SCRIPT, script_id: `idle_scr_${i}` }, `print(${i})`);
+  }
+  assert.equal(getSessionCountForTest() <= MAX_SESSIONS, true);
+  // Active running session must never be evicted
+  assert.ok(getScriptSession("ws_cap", LOCAL_SCRIPT.script_id));
+});
+
+test("GeeScriptConfirmCard done state shows Open in Code Runner button using hydrated script preview", async () => {
+  setGeeQueryInvokerForTest(async (req: Record<string, any>) => {
+    if (req.dataset === "gee_script_preview") {
+      return { script: "import ee\nprint('hydrated script')" };
+    }
+    if (req.dataset === "gee_script_execute") {
+      return { title: "Done Hydrated Layer", stats: { mean: 0.42 } };
+    }
+    throw new Error(`Unexpected GEE query: ${String(req.dataset)}`);
+  });
+
+  let openedPayload: GeeOpenInCodeRunnerPayload | null = null;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <GeeScriptConfirmCard
+        toolId="gee_script_inspect"
+        toolArgs={{ bbox: [120.5, 30.8, 121.8, 31.6], script: "[local-reference]" }}
+        summary={{ approval_id: "apr_hyd_1", dataset_id: "COPERNICUS/S2_SR_HARMONIZED", env_ready: true }}
+        onOpenInCodeRunner={(p) => { openedPayload = p; }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const approveBtn = view.getByTestId("gee-approve-run-script-btn") as HTMLButtonElement;
+    assert.equal(approveBtn.disabled, false);
+  });
+
+  fireEvent.click(view.getByTestId("gee-approve-run-script-btn"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("gee-artifact-card"));
+    assert.ok(view.getByTestId("gee-artifact-open-in-code-runner-btn"));
+  });
+
+  fireEvent.click(view.getByTestId("gee-artifact-open-in-code-runner-btn"));
+  assert.ok(openedPayload);
+  assert.equal((openedPayload as GeeOpenInCodeRunnerPayload).code, "import ee\nprint('hydrated script')");
 });

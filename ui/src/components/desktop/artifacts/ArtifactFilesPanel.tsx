@@ -39,7 +39,7 @@ import type {
 } from "@/shell/api/codeRunnerTypes";
 import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 import { AgentMarkdownRenderer } from "../agent/AgentMarkdownRenderer";
-import { CodeRunnerPanel } from "../codeRunner/CodeRunnerPanel";
+import { CodeRunnerPanel, type CodeRunnerExecutionMode } from "../codeRunner/CodeRunnerPanel";
 import { useActiveRunningScriptIds } from "../codeRunner/codeRunnerSessionStore";
 import {
   artifactCategoryIcon,
@@ -66,6 +66,7 @@ export interface ArtifactFilesPanelProps {
   selectedPath: string | null;
   onSelectPath: (path: string) => void;
   workspaceId?: string | null;
+  sessionId?: string | null;
   scripts?: readonly ExecutableScriptArtifact[];
   selectedScriptId?: string | null;
   onSelectScriptId?: (scriptId: string | null) => void;
@@ -170,6 +171,7 @@ export function ArtifactFilesPanel({
   selectedPath,
   onSelectPath,
   workspaceId = null,
+  sessionId = null,
   scripts = [],
   selectedScriptId = null,
   onSelectScriptId,
@@ -184,7 +186,7 @@ export function ArtifactFilesPanel({
   onLoadThumbnail = generateFileThumbnail,
 }: ArtifactFilesPanelProps) {
   const { t } = useI18n();
-  const runningScriptIds = useActiveRunningScriptIds();
+  const runningScriptIds = useActiveRunningScriptIds(workspaceId);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<ArtifactFilterCategory>("all");
   const [metaMap, setMetaMap] = useState<Record<string, FileArtifactMeta>>({});
@@ -325,7 +327,19 @@ export function ArtifactFilesPanel({
     activeRegisteredScript || (activeFile && isScriptExtension(fileFormatOf(activeFile))),
   );
 
-  const effectiveWorkspaceId = workspaceId || "default";
+  const isInlineOverrideActive = Boolean(
+    inlineScriptOverride &&
+      activeRegisteredScript &&
+      inlineScriptOverride.artifact.script_id === activeRegisteredScript.script_id,
+  );
+
+  const activeExecutionMode: CodeRunnerExecutionMode = isInlineOverrideActive
+    ? "inline_gee"
+    : activeRegisteredScript && Boolean(workspaceId)
+      ? "backend_registered"
+      : "readonly_unregistered";
+
+  const effectiveWorkspaceId = workspaceId || "__inline__";
 
   // Load registered script content via codeRunnerGetScript (or inline override)
   useEffect(() => {
@@ -346,6 +360,16 @@ export function ArtifactFilesPanel({
       });
       return;
     }
+    if (!workspaceId) {
+      setLoadedScript({
+        status: "idle",
+        scriptId: activeRegisteredScript.script_id,
+        artifact: activeRegisteredScript,
+        code: "",
+        revisions: [],
+      });
+      return;
+    }
 
     let cancelled = false;
     setLoadedScript((prev) => ({
@@ -353,7 +377,7 @@ export function ArtifactFilesPanel({
       status: "loading",
       scriptId: activeRegisteredScript.script_id,
     }));
-    void onLoadScript(effectiveWorkspaceId, activeRegisteredScript.script_id)
+    void onLoadScript(workspaceId, activeRegisteredScript.script_id)
       .then((res) => {
         if (cancelled) return;
         setLoadedScript({
@@ -379,7 +403,7 @@ export function ArtifactFilesPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeRegisteredScript, inlineScriptOverride, onLoadScript, effectiveWorkspaceId, reloadNonce]);
+  }, [activeRegisteredScript, inlineScriptOverride, onLoadScript, workspaceId, reloadNonce]);
 
   const refreshMetadata = useCallback(async () => {
     const paths = uniqueFiles.map((f) => f.path).filter(Boolean);
@@ -530,9 +554,59 @@ export function ArtifactFilesPanel({
     else flashNotice(t("agent.fileActions.copiedFiles", { count: res.count }));
   };
 
+  const handleCodeRunnerVersionChanged = useCallback(
+    (scriptId: string, ver: number, nextCode: string) => {
+      setLoadedScript((prev) => {
+        if (prev.scriptId !== scriptId || !prev.artifact) return prev;
+        const hasRev = prev.revisions.some((r) => r.version === ver);
+        const nextRevisions = hasRev
+          ? prev.revisions
+          : [
+              ...prev.revisions,
+              {
+                version: ver,
+                created_at_utc: new Date().toISOString(),
+                source: "user_edited" as const,
+                script_sha256: "",
+                byte_len: nextCode.length,
+                line_count: nextCode.split("\n").length,
+                parameters_snapshot: prev.artifact.parameters,
+              },
+            ];
+        return {
+          ...prev,
+          artifact: { ...prev.artifact, current_version: ver },
+          code: nextCode,
+          revisions: nextRevisions,
+        };
+      });
+      if (activeExecutionMode === "backend_registered" && workspaceId) {
+        void onLoadScript(workspaceId, scriptId)
+          .then((res) => {
+            setLoadedScript((prev) =>
+              prev.scriptId === scriptId
+                ? {
+                    status: "ready",
+                    scriptId: res.artifact.script_id,
+                    artifact: res.artifact,
+                    code: res.code,
+                    revisions: res.revisions ?? [],
+                  }
+                : prev,
+            );
+          })
+          .catch(() => {
+            // Keep optimistic revision list on transient refresh failure
+          });
+      }
+      onScriptVersionChanged?.(scriptId, ver, nextCode);
+    },
+    [activeExecutionMode, workspaceId, onLoadScript, onScriptVersionChanged],
+  );
+
   // Resolve CodeRunnerPanel payload for either registered script or ad-hoc .py/.js file
   const activeCodeRunnerPayload = useMemo(() => {
-    if (activeRegisteredScript) {
+    if (activeRegisteredScript && (isInlineOverrideActive || Boolean(workspaceId))) {
       if (
         loadedScript.status === "ready" &&
         loadedScript.artifact &&
@@ -559,7 +633,7 @@ export function ArtifactFilesPanel({
       };
     }
     return null;
-  }, [activeRegisteredScript, loadedScript, activeFile, preview, effectiveWorkspaceId]);
+  }, [activeRegisteredScript, isInlineOverrideActive, workspaceId, loadedScript, activeFile, preview, effectiveWorkspaceId]);
 
   return (
     <div
@@ -735,6 +809,8 @@ export function ArtifactFilesPanel({
                 artifact={activeCodeRunnerPayload.artifact}
                 initialCode={activeCodeRunnerPayload.code}
                 revisions={activeCodeRunnerPayload.revisions}
+                executionMode={activeExecutionMode}
+                sessionId={sessionId}
                 isExpanded={isCodeExpanded}
                 onToggleExpand={() => setIsCodeExpanded((v) => !v)}
                 onSendErrorToAgent={onSendErrorToAgent}
@@ -743,7 +819,7 @@ export function ArtifactFilesPanel({
                   onArtifactUpdated?.(activeCodeRunnerPayload.artifact, ev)
                 }
                 onVersionChanged={(ver, nextCode) =>
-                  onScriptVersionChanged?.(
+                  handleCodeRunnerVersionChanged(
                     activeCodeRunnerPayload.artifact.script_id,
                     ver,
                     nextCode,

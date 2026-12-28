@@ -15,6 +15,10 @@ import type {
 export type CodeRunnerPhase =
   | "idle" | "inspecting" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 
+export const MAX_LOG_CHARS = 256 * 1024;
+export const MAX_RUN_ID_HISTORY = 32;
+export const MAX_SESSIONS = 64;
+
 export interface ScriptRunSessionState {
   scopeKey: string; workspaceId: string; scriptId: string;
   code: string; savedCode: string; lastSucceededCode: string; lastSucceededVersion: number;
@@ -23,19 +27,74 @@ export interface ScriptRunSessionState {
   elapsedMs: number; exitCode: number | null; errorSummary: string | null; errorLine: number | null;
   findings: CodeRunnerReviewFinding[]; stdoutText: string; stderrText: string;
   logsTruncated: boolean; logsOpen: boolean; lastArtifactEvent: CodeRunnerArtifactUpdatedEvent | null;
+  registeredLayerCount: number | null;
+  registeredLayerBounds: [number, number, number, number] | null;
   attemptSeq: number; pendingRunStart: boolean; finishedRunIds: string[]; previousRunIds: string[];
   lastSyncedInitialKey: string;
 }
 
 const sessions = new Map<string, ScriptRunSessionState>();
 const listeners = new Set<() => void>();
-const artifactListeners = new Set<(event: CodeRunnerArtifactUpdatedEvent) => void>();
+const artifactListeners = new Set<(event: CodeRunnerArtifactUpdatedEvent, workspaceId: string) => void>();
 let storeRevision = 0;
 let globalUnsubscribers: Array<() => void> | null = null;
-let cachedRunningIdsRev = -1;
-let cachedRunningIds: Set<string> = new Set();
+const cachedRunningIdsByWorkspace = new Map<string, { rev: number; ids: Set<string> }>();
 
 export const makeCodeRunnerScopeKey = (workspaceId: string, scriptId: string) => `${workspaceId}::${scriptId}`;
+
+function capLogTail(text: string): { text: string; truncated: boolean } {
+  if (text.length <= MAX_LOG_CHARS) return { text, truncated: false };
+  return { text: text.slice(-MAX_LOG_CHARS), truncated: true };
+}
+
+function capRunIdHistory(ids: string[]): string[] {
+  if (ids.length <= MAX_RUN_ID_HISTORY) return ids;
+  return ids.slice(-MAX_RUN_ID_HISTORY);
+}
+
+function normalizeSessionBounds(session: ScriptRunSessionState): ScriptRunSessionState {
+  const out = capLogTail(session.stdoutText);
+  const err = capLogTail(session.stderrText);
+  const finishedRunIds = capRunIdHistory(session.finishedRunIds);
+  const previousRunIds = capRunIdHistory(session.previousRunIds);
+  const logsTruncated = session.logsTruncated || out.truncated || err.truncated;
+  if (
+    out.text === session.stdoutText &&
+    err.text === session.stderrText &&
+    finishedRunIds === session.finishedRunIds &&
+    previousRunIds === session.previousRunIds &&
+    logsTruncated === session.logsTruncated
+  ) {
+    return session;
+  }
+  return {
+    ...session,
+    stdoutText: out.text,
+    stderrText: err.text,
+    logsTruncated,
+    finishedRunIds,
+    previousRunIds,
+  };
+}
+
+function touchAndSetSession(scopeKey: string, session: ScriptRunSessionState): ScriptRunSessionState {
+  const normalized = normalizeSessionBounds(session);
+  if (sessions.has(scopeKey)) {
+    sessions.delete(scopeKey);
+  }
+  sessions.set(scopeKey, normalized);
+  evictIdleSessionsIfNeeded();
+  return normalized;
+}
+
+function evictIdleSessionsIfNeeded(): void {
+  if (sessions.size <= MAX_SESSIONS) return;
+  for (const [key, s] of sessions.entries()) {
+    if (sessions.size <= MAX_SESSIONS) break;
+    if (s.runPhase === "running" || s.runPhase === "inspecting") continue;
+    sessions.delete(key);
+  }
+}
 
 function emitChange(): void {
   storeRevision += 1;
@@ -53,9 +112,9 @@ function ensureGlobalSubscriptions(): void {
   if (globalUnsubscribers || typeof window === "undefined") return;
   const u1 = subscribeCodeRunnerLogChunk((ev) => {
     let changed = false;
-    for (const [key, s] of sessions.entries()) {
+    for (const [key, s] of Array.from(sessions.entries())) {
       if (s.scriptId !== ev.script_id || !acceptRunEvent(s, ev.run_id)) continue;
-      sessions.set(key, {
+      touchAndSetSession(key, {
         ...s,
         stdoutText: ev.stream === "stderr" ? s.stdoutText : s.stdoutText + ev.text,
         stderrText: ev.stream === "stderr" ? s.stderrText + ev.text : s.stderrText,
@@ -68,7 +127,7 @@ function ensureGlobalSubscriptions(): void {
 
   const u2 = subscribeCodeRunnerStatus((ev) => {
     let changed = false;
-    for (const [key, s] of sessions.entries()) {
+    for (const [key, s] of Array.from(sessions.entries())) {
       if (s.scriptId !== ev.script_id || !acceptRunEvent(s, ev.run_id)) continue;
       const nextVersion = typeof ev.version === "number" && ev.version > 0 ? ev.version : s.currentVersion;
       let runPhase: CodeRunnerPhase = s.runPhase;
@@ -89,7 +148,7 @@ function ensureGlobalSubscriptions(): void {
         runPhase = "running"; logsOpen = true;
       }
 
-      sessions.set(key, {
+      touchAndSetSession(key, {
         ...s,
         currentVersion: nextVersion,
         elapsedMs: typeof ev.duration_ms === "number" ? ev.duration_ms : s.elapsedMs,
@@ -104,15 +163,22 @@ function ensureGlobalSubscriptions(): void {
   });
 
   const u3 = subscribeCodeRunnerArtifactUpdated((ev) => {
-    let matched = false;
-    for (const [key, s] of sessions.entries()) {
+    const matchedWorkspaces: string[] = [];
+    for (const [key, s] of Array.from(sessions.entries())) {
       if (s.scriptId !== ev.script_id || !acceptRunEvent(s, ev.run_id, true)) continue;
-      sessions.set(key, { ...s, lastArtifactEvent: ev });
-      matched = true;
+      touchAndSetSession(key, {
+        ...s,
+        lastArtifactEvent: ev,
+        registeredLayerCount: null,
+        registeredLayerBounds: null,
+      });
+      matchedWorkspaces.push(s.workspaceId);
     }
-    if (matched) {
+    if (matchedWorkspaces.length > 0) {
       emitChange();
-      for (const cb of artifactListeners) cb(ev);
+      for (const wsId of matchedWorkspaces) {
+        for (const cb of artifactListeners) cb(ev, wsId);
+      }
     }
   });
 
@@ -135,17 +201,18 @@ export function ensureScriptSession(
       existing.runPhase !== "inspecting" &&
       artifact.current_version > existing.currentVersion
     ) {
-      const updated: ScriptRunSessionState = {
+      return touchAndSetSession(scopeKey, {
         ...existing,
         code: initialCode,
         savedCode: initialCode,
         currentVersion: artifact.current_version,
         parameters: artifact.parameters,
         lastSyncedInitialKey: initialKey,
-      };
-      sessions.set(scopeKey, updated);
-      return updated;
+      });
     }
+    // Touch for LRU ordering without mutating state reference
+    sessions.delete(scopeKey);
+    sessions.set(scopeKey, existing);
     return existing;
   }
 
@@ -156,11 +223,11 @@ export function ensureScriptSession(
     parameters: artifact.parameters, runPhase: "idle", activeRunId: null, runStartedAt: null,
     elapsedMs: 0, exitCode: null, errorSummary: null, errorLine: null, findings: [],
     stdoutText: "", stderrText: "", logsTruncated: false, logsOpen: false, lastArtifactEvent: null,
+    registeredLayerCount: null, registeredLayerBounds: null,
     attemptSeq: 0, pendingRunStart: false, finishedRunIds: [], previousRunIds: [],
     lastSyncedInitialKey: initialKey,
   };
-  sessions.set(scopeKey, created);
-  return created;
+  return touchAndSetSession(scopeKey, created);
 }
 
 export const getScriptSession = (workspaceId: string, scriptId: string) =>
@@ -176,9 +243,47 @@ export function updateScriptSession(
   if (!prev) return undefined;
   const next = updater(prev);
   if (next === prev) return prev;
-  sessions.set(scopeKey, next);
+  const stored = touchAndSetSession(scopeKey, next);
   emitChange();
-  return next;
+  return stored;
+}
+
+export function emitCodeRunnerArtifactUpdated(
+  workspaceId: string,
+  event: CodeRunnerArtifactUpdatedEvent,
+): void {
+  ensureGlobalSubscriptions();
+  const scopeKey = makeCodeRunnerScopeKey(workspaceId, event.script_id);
+  const prev = sessions.get(scopeKey);
+  if (prev) {
+    touchAndSetSession(scopeKey, {
+      ...prev,
+      lastArtifactEvent: event,
+      registeredLayerCount: null,
+      registeredLayerBounds: null,
+    });
+    emitChange();
+  }
+  for (const cb of artifactListeners) cb(event, workspaceId);
+}
+
+export function setScriptRegisteredLayers(
+  workspaceId: string,
+  scriptId: string,
+  count: number,
+  bounds?: [number, number, number, number] | null,
+): void {
+  const scopeKey = makeCodeRunnerScopeKey(workspaceId, scriptId);
+  const prev = sessions.get(scopeKey);
+  if (!prev) return;
+  const nextBounds = bounds ?? null;
+  if (prev.registeredLayerCount === count && prev.registeredLayerBounds === nextBounds) return;
+  touchAndSetSession(scopeKey, {
+    ...prev,
+    registeredLayerCount: count,
+    registeredLayerBounds: nextBounds,
+  });
+  emitChange();
 }
 
 export function subscribeCodeRunnerSessionStore(listener: () => void): () => void {
@@ -188,7 +293,7 @@ export function subscribeCodeRunnerSessionStore(listener: () => void): () => voi
 }
 
 export function subscribeGlobalCodeRunnerArtifactUpdated(
-  listener: (event: CodeRunnerArtifactUpdatedEvent) => void,
+  listener: (event: CodeRunnerArtifactUpdatedEvent, workspaceId: string) => void,
 ): () => void {
   ensureGlobalSubscriptions();
   artifactListeners.add(listener);
@@ -208,22 +313,31 @@ export function useScriptRunSession(
   );
 }
 
-export function useActiveRunningScriptIds(): Set<string> {
+function getRunningScriptIdsSnapshot(workspaceId?: string | null): Set<string> {
+  const cacheKey = workspaceId ?? "__all__";
+  const cached = cachedRunningIdsByWorkspace.get(cacheKey);
+  if (cached && cached.rev === storeRevision) {
+    return cached.ids;
+  }
+  const next = new Set<string>();
+  for (const s of sessions.values()) {
+    if (workspaceId && s.workspaceId !== workspaceId) continue;
+    if (s.runPhase === "running" || s.runPhase === "inspecting") next.add(s.scriptId);
+  }
+  cachedRunningIdsByWorkspace.set(cacheKey, { rev: storeRevision, ids: next });
+  return next;
+}
+
+export function useActiveRunningScriptIds(workspaceId?: string | null): Set<string> {
   return useSyncExternalStore(
     subscribeCodeRunnerSessionStore,
-    () => {
-      if (cachedRunningIdsRev !== storeRevision) {
-        const next = new Set<string>();
-        for (const s of sessions.values()) {
-          if (s.runPhase === "running" || s.runPhase === "inspecting") next.add(s.scriptId);
-        }
-        cachedRunningIds = next;
-        cachedRunningIdsRev = storeRevision;
-      }
-      return cachedRunningIds;
-    },
-    () => cachedRunningIds,
+    () => getRunningScriptIdsSnapshot(workspaceId),
+    () => getRunningScriptIdsSnapshot(workspaceId),
   );
+}
+
+export function getSessionCountForTest(): number {
+  return sessions.size;
 }
 
 export function resetCodeRunnerSessionStoreForTest(): void {
@@ -233,8 +347,7 @@ export function resetCodeRunnerSessionStoreForTest(): void {
     for (const unsub of globalUnsubscribers) unsub();
     globalUnsubscribers = null;
   }
-  cachedRunningIds = new Set();
-  cachedRunningIdsRev = -1;
+  cachedRunningIdsByWorkspace.clear();
   emitChange();
 }
 

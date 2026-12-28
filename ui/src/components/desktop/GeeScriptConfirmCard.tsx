@@ -1023,6 +1023,15 @@ export function GeeScriptConfirmCard({
       ? effectiveSummary.bytes_written
       : null);
 
+  const doneScriptCode =
+    (resolvedPreview.approvalId === approvalId ? resolvedPreview.script : null) ||
+    scriptPreview ||
+    (typeof toolArgs?.script === "string" ? toolArgs.script : "");
+  const canOpenDoneInCodeRunner = Boolean(
+    onOpenInCodeRunner &&
+      (doneScriptCode || effectiveSummary?.script_id || summary?.script_id)
+  );
+
   return (
     <div
       data-testid="gee-artifact-card"
@@ -1130,7 +1139,7 @@ export function GeeScriptConfirmCard({
       )}
 
       {((artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson)) ||
-        (onOpenInCodeRunner && Boolean(scriptPreview || toolArgs?.script || effectiveSummary?.script_id))) && (
+        canOpenDoneInCodeRunner) && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson) && (
             <button
@@ -1164,7 +1173,7 @@ export function GeeScriptConfirmCard({
               <span>{t("agent.gee.enableSwipeBtn")}</span>
             </button>
           )}
-          {onOpenInCodeRunner && Boolean(scriptPreview || toolArgs?.script || effectiveSummary?.script_id) && (
+          {canOpenDoneInCodeRunner && onOpenInCodeRunner && (
             <button
               type="button"
               data-testid="gee-artifact-open-in-code-runner-btn"
@@ -1185,7 +1194,7 @@ export function GeeScriptConfirmCard({
                         ? summary.script_id
                         : null,
                   title,
-                  code: String(scriptPreview || toolArgs?.script || ""),
+                  code: doneScriptCode,
                   language: lang,
                   bbox,
                   scaleM:

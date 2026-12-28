@@ -1101,5 +1101,8 @@ export const agent = {
     statusTimedOut: "超时",
     artifactSummary: "已产出 {files} 个文件 · 更新 {layers} 个图层范围",
     layerRefreshedGoMap: "已刷新地图图层 · 前往地图",
+    jsCloudGeeUnsupported: "GEE 云端执行当前仅支持 Python 脚本",
+    readonlyUnregisteredNotice: "只读预览（该脚本尚未注册到工作区 V2 代码运行库）",
+    historyUnavailableTooltip: "版本历史与 Diff 对比仅适用于工作区 V2 已注册脚本",
   },
 } as const;

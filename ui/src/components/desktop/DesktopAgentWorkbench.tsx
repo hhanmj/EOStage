@@ -49,7 +49,14 @@ import {
   formatCodeRunnerFixPrompt,
   upsertCodeRunnerArtifactsToMapLayerRegistry,
 } from "./codeRunner/codeRunnerMapBridge";
-import { subscribeGlobalCodeRunnerArtifactUpdated } from "./codeRunner/codeRunnerSessionStore";
+import {
+  setScriptRegisteredLayers,
+  subscribeGlobalCodeRunnerArtifactUpdated,
+} from "./codeRunner/codeRunnerSessionStore";
+import {
+  getMapLayerRegistrySnapshot,
+  selectWorkspaceBucket,
+} from "@/lib/mapLayers/mapLayerRegistry";
 import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
 
 /**
@@ -2872,8 +2879,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }) => {
       openSplitPanel("map");
       if (opts?.preferGeeLayerZoom) {
+        const registryBucket = selectWorkspaceBucket(
+          getMapLayerRegistrySnapshot(),
+          agentMapWorkspaceId
+        );
+        let registryBbox: [number, number, number, number] | null = null;
+        if (registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
+          registryBbox = registryBucket.zoomCommand.bbox;
+        } else {
+          for (const layerId of registryBucket.order) {
+            const layer = registryBucket.layersById[layerId];
+            if (
+              !layer ||
+              (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
+            ) {
+              continue;
+            }
+            const candidate =
+              layer.bbox ??
+              (layer.renderSpec.renderKind === "raster_image" ||
+              layer.renderSpec.renderKind === "raster_tiles"
+                ? layer.renderSpec.bounds
+                : null);
+            if (candidate && candidate.every(Number.isFinite)) {
+              registryBbox = candidate;
+              break;
+            }
+          }
+        }
         const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
-        const targetBbox = geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
+        const targetBbox =
+          registryBbox ?? geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
         if (targetBbox && targetBbox.every(Number.isFinite)) {
           triggerFocusBounds({
             west: targetBbox[0],
@@ -3751,11 +3787,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  const activeWorkspaceRootDir =
+    activeWorkspaceV2?.workspace.root_dir ?? activeWorkspaceV2?.workspace.scratch_root ?? null;
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
   inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
+  const codeRunnerScriptRegistryRef = useRef<
+    Map<string, { artifact: ExecutableScriptArtifact; workspaceRootDir: string | null }>
+  >(new Map());
   const upsertedCodeRunnerKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const wsKey = activeWorkspaceV2Id ?? "__inline__";
+    for (const s of sessionScripts) {
+      codeRunnerScriptRegistryRef.current.set(`${wsKey}::${s.script_id}`, {
+        artifact: s,
+        workspaceRootDir: activeWorkspaceRootDir,
+      });
+    }
+    if (inlineCodeRunnerScript) {
+      codeRunnerScriptRegistryRef.current.set(
+        `${wsKey}::${inlineCodeRunnerScript.artifact.script_id}`,
+        {
+          artifact: inlineCodeRunnerScript.artifact,
+          workspaceRootDir: activeWorkspaceRootDir,
+        }
+      );
+    }
+  }, [activeWorkspaceV2Id, activeWorkspaceRootDir, sessionScripts, inlineCodeRunnerScript]);
+
+  useEffect(() => {
+    setInlineCodeRunnerScript(null);
+    setFilesPanelSelectedScriptId(null);
+  }, [activeSessionId, activeWorkspaceV2Id]);
 
   useEffect(() => {
     if (!activeWorkspaceV2Id) {
@@ -3776,29 +3841,57 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, [activeWorkspaceV2Id, activeSessionId, panelTab]);
 
   const handleCodeRunnerArtifactUpdated = useCallback(
-    (artifact: ExecutableScriptArtifact, event: CodeRunnerArtifactUpdatedEvent) => {
-      const dedupeKey = `${event.script_id}::${event.run_id}::${event.lineage_entry_id ?? ""}`;
+    (
+      artifact: ExecutableScriptArtifact,
+      event: CodeRunnerArtifactUpdatedEvent,
+      sourceWorkspaceId?: string,
+      sourceWorkspaceRootDir?: string | null
+    ) => {
+      const wsKey = sourceWorkspaceId ?? activeWorkspaceV2Id ?? "__inline__";
+      const dedupeKey = `${wsKey}::${event.script_id}::${event.run_id}::${event.lineage_entry_id ?? ""}`;
       if (upsertedCodeRunnerKeysRef.current.has(dedupeKey)) return;
       upsertedCodeRunnerKeysRef.current.add(dedupeKey);
-      upsertCodeRunnerArtifactsToMapLayerRegistry(agentMapWorkspaceId, artifact, event, {
+      const targetMapWorkspaceId: MapWorkspaceId = artifact.session_id
+        ? `agent:${artifact.session_id}`
+        : agentMapWorkspaceId;
+      void upsertCodeRunnerArtifactsToMapLayerRegistry(targetMapWorkspaceId, artifact, event, {
         autoZoom: false,
-      });
+        workspaceRootDir: sourceWorkspaceRootDir ?? activeWorkspaceRootDir,
+      })
+        .then((res) => {
+          setScriptRegisteredLayers(wsKey, artifact.script_id, res.count, res.bounds);
+        })
+        .catch(() => {
+          setScriptRegisteredLayers(wsKey, artifact.script_id, 0, null);
+        });
       setLineageRefreshNonce((n) => n + 1);
     },
-    [agentMapWorkspaceId]
+    [activeWorkspaceV2Id, activeWorkspaceRootDir, agentMapWorkspaceId]
   );
 
   useEffect(() => {
-    return subscribeGlobalCodeRunnerArtifactUpdated((event) => {
+    return subscribeGlobalCodeRunnerArtifactUpdated((event, wsId) => {
+      const registered = codeRunnerScriptRegistryRef.current.get(`${wsId}::${event.script_id}`);
+      if (registered) {
+        handleCodeRunnerArtifactUpdated(
+          registered.artifact,
+          event,
+          wsId,
+          registered.workspaceRootDir
+        );
+        return;
+      }
+      const activeWsKey = activeWorkspaceV2Id ?? "__inline__";
+      if (wsId !== activeWsKey) return;
       const matched =
         codeRunnerScriptsRef.current.find((s) => s.script_id === event.script_id) ??
         (inlineCodeRunnerScriptRef.current?.artifact.script_id === event.script_id
           ? inlineCodeRunnerScriptRef.current.artifact
           : null);
       if (!matched) return;
-      handleCodeRunnerArtifactUpdated(matched, event);
+      handleCodeRunnerArtifactUpdated(matched, event, wsId, activeWorkspaceRootDir);
     });
-  }, [handleCodeRunnerArtifactUpdated]);
+  }, [activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
 
   const handleOpenGeeInCodeRunner = useCallback(
     (payload: GeeOpenInCodeRunnerPayload) => {
@@ -3832,7 +3925,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           parameters: [],
           zone_r_inputs: [],
           zone_w_output: {
-            workspace_id: activeWorkspaceV2Id ?? "default",
+            workspace_id: activeWorkspaceV2Id ?? "__inline__",
             output_rel_dir: `outputs/code_runs/${scriptId}`,
             expected_layers: [],
           },
@@ -8258,12 +8351,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   selectedPath={filesPanelSelectedPath}
                   onSelectPath={setFilesPanelSelectedPath}
                   workspaceId={activeWorkspaceV2Id}
+                  sessionId={activeSessionId}
                   scripts={sessionScripts}
                   selectedScriptId={filesPanelSelectedScriptId}
                   onSelectScriptId={setFilesPanelSelectedScriptId}
                   inlineScriptOverride={inlineCodeRunnerScript}
                   onNavigateToMap={() => void handleFocusScenesOnMap({ preferGeeLayerZoom: true })}
-                  onArtifactUpdated={handleCodeRunnerArtifactUpdated}
+                  onArtifactUpdated={(art, ev) =>
+                    handleCodeRunnerArtifactUpdated(art, ev, activeWorkspaceV2Id ?? "__inline__", activeWorkspaceRootDir)
+                  }
+                  onScriptVersionChanged={(scriptId, ver) => {
+                    setSessionScripts((prev) =>
+                      prev.map((s) => (s.script_id === scriptId ? { ...s, current_version: ver } : s))
+                    );
+                  }}
                   onSendErrorToAgent={(ctx: CodeRunnerFixContext) => {
                     const prompt = formatCodeRunnerFixPrompt(ctx);
                     if (

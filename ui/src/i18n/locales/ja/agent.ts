@@ -1103,5 +1103,8 @@ export const agent: Messages["agent"] = {
     statusTimedOut: "タイムアウト",
     artifactSummary: "ファイル {files} 件・レイヤー {layers} 件を更新",
     layerRefreshedGoMap: "地図レイヤーを更新・地図へ",
+    jsCloudGeeUnsupported: "GEE クラウド実行は現在 Python スクリプトのみ対応しています",
+    readonlyUnregisteredNotice: "読み取り専用プレビュー（Workspace V2 コードランナー未登録スクリプト）",
+    historyUnavailableTooltip: "バージョン履歴と Diff 比較は Workspace V2 登録済みスクリプトでのみ利用できます",
   },
 };
