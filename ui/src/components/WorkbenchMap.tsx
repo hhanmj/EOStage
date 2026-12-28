@@ -3173,7 +3173,7 @@ function WorkbenchMapComponent({
         swipeEligible: false,
         status: "ready",
         capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: "#38bdf8" }] },
+        legend: { items: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: MAP_GENERAL_FOOTPRINT_COLOR }] },
         source: { bbox: xyzTileCoverageBbox },
       });
     }
@@ -3763,7 +3763,10 @@ function WorkbenchMapComponent({
       items.push({
         key: "xyz-tile-coverage",
         dot: (
-          <span className="w-2.5 h-2 rounded-[2px] border border-dashed border-sky-400 bg-transparent shrink-0" />
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+          />
         ),
         label: t("panels.map.legendXyzTileCoverageExtent"),
       });
@@ -3881,7 +3884,7 @@ function WorkbenchMapComponent({
       const measuredGridH = gridEl
         ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
         : 0;
-      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 12 : 196;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 196;
       const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
@@ -4606,14 +4609,10 @@ function WorkbenchMapComponent({
             geometry: bboxToGeom(renderedXyzTileCoverageBbox),
           }],
         },
-        strokeColor: "#38bdf8",
-        fillColor: "#38bdf8",
+        strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+        fillColor: MAP_GENERAL_FOOTPRINT_COLOR,
         fillOpacity: 0,
         lineWidth: 2,
-        dashArray: [4, 3],
-        casingColor: "#0f172a",
-        casingWidth: 3.5,
-        casingOpacity: 0.55,
         opacity: gisLayerOpacity("xyz:tile-coverage-extent", 1),
       });
     }
@@ -5444,7 +5443,7 @@ function WorkbenchMapComponent({
                       ref={legendGridContentRef}
                       data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max border-t border-sp-divider",
                         declutterLegendItems.length === 1
                           ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
@@ -5507,9 +5506,12 @@ function WorkbenchMapComponent({
             {renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent") && (
               <span
                 data-testid="legend-xyz-tile-coverage-extent"
-                className="hidden shrink-0 items-center gap-1 text-sky-600 md:inline-flex dark:text-sky-300"
+                className="hidden shrink-0 items-center gap-1 text-cyan-600 md:inline-flex dark:text-cyan-300"
               >
-                <span className="h-2.5 w-3 rounded-[2px] border border-dashed border-sky-400 bg-transparent" />
+                <span
+                  className="h-2 w-2 rounded-full shrink-0"
+                  style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+                />
                 {t("panels.map.legendXyzTileCoverageExtent")}
               </span>
             )}
