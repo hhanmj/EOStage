@@ -4143,16 +4143,13 @@ impl ApplicationService {
                 .then_with(|| a.pass_direction.cmp(&b.pass_direction))
         });
 
-        let mut companion_union_bbox: Option<[f64; 4]> = None;
+        let mut companion_bboxes: Vec<[f64; 4]> = Vec::new();
         let mut companion_dates_set = BTreeSet::new();
         let mut s1_burst_items = Vec::new();
         for item in &admissible_items {
             let item_bbox = extract_snapshot_item_bbox(item);
-            if let Some([w, s, e, n]) = item_bbox {
-                companion_union_bbox = Some(match companion_union_bbox {
-                    Some([cw, cs, ce, cn]) => [cw.min(w), cs.min(s), ce.max(e), cn.max(n)],
-                    None => [w, s, e, n],
-                });
+            if let Some(bbox) = item_bbox {
+                companion_bboxes.push(bbox);
             }
             let acq_dt = item
                 .acquisition_datetime
@@ -4248,6 +4245,8 @@ impl ApplicationService {
                 });
             }
         }
+
+        let companion_union_bbox = compute_companion_union_bbox(&companion_bboxes);
 
         let preview = BatchAllMatchPreview {
             batch_id: batch_id.to_owned(),
@@ -4661,6 +4660,102 @@ pub(crate) fn extract_snapshot_item_bbox(item: &SnapshotItem) -> Option<[f64; 4]
         return Some(bbox);
     }
     None
+}
+
+/// Computes the minimal-width wrapped longitude union `[west, south, east, north]`
+/// across valid EPSG:4326 bounding boxes.
+///
+/// Ordinary intervals stay unwrapped (e.g. `[100.0, 105.8]` or `[-120.0, -115.0]`),
+/// while antimeridian-spanning sets such as `[179.0, 0.0, 180.0, 1.0]` and
+/// `[-180.0, 0.0, -179.0, 1.0]` collapse to `[179.0, 0.0, -179.0, 1.0]` instead
+/// of `[-180.0, 0.0, 180.0, 1.0]`.
+pub(crate) fn compute_companion_union_bbox(bboxes: &[[f64; 4]]) -> Option<[f64; 4]> {
+    let mut south = f64::INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut valid_count = 0usize;
+    let mut first_valid = [0.0; 4];
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut full_world = false;
+
+    for &[w, s, e, n] in bboxes {
+        if ![w, s, e, n].into_iter().all(f64::is_finite) {
+            continue;
+        }
+        valid_count += 1;
+        if valid_count == 1 {
+            first_valid = [w, s, e, n];
+        }
+        south = south.min(s);
+        north = north.max(n);
+        let raw_width = if w <= e { e - w } else { (e + 360.0) - w };
+        if raw_width >= 360.0 - 1e-12 {
+            full_world = true;
+            continue;
+        }
+        let start = w.rem_euclid(360.0);
+        let end = start + raw_width;
+        if end > 360.0 {
+            intervals.push((start, 360.0));
+            intervals.push((0.0, end - 360.0));
+        } else {
+            intervals.push((start, end));
+        }
+    }
+
+    if valid_count == 0 {
+        return None;
+    }
+    if valid_count == 1 {
+        return Some(first_valid);
+    }
+    if full_world || intervals.is_empty() {
+        return Some([-180.0, south, 180.0, north]);
+    }
+
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1e-12 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let (best_start, best_width) = if merged.len() == 1 {
+        (merged[0].0, merged[0].1 - merged[0].0)
+    } else {
+        let mut best_gap = -1.0_f64;
+        let mut chosen_start = merged[0].0;
+        for i in 0..merged.len() - 1 {
+            let gap = merged[i + 1].0 - merged[i].1;
+            if gap > best_gap + 1e-12 {
+                best_gap = gap;
+                chosen_start = merged[i + 1].0;
+            }
+        }
+        let wrap_gap = merged[0].0 + 360.0 - merged[merged.len() - 1].1;
+        if wrap_gap > best_gap + 1e-12 {
+            best_gap = wrap_gap;
+            chosen_start = merged[0].0;
+        }
+        (chosen_start, 360.0 - best_gap)
+    };
+
+    if best_width >= 360.0 - 1e-12 {
+        return Some([-180.0, south, 180.0, north]);
+    }
+
+    let west = (best_start + 180.0).rem_euclid(360.0) - 180.0;
+    let raw_east = west + best_width;
+    let east = if raw_east > 180.0 {
+        raw_east - 360.0
+    } else {
+        raw_east
+    };
+    Some([west, south, east, north])
 }
 
 pub(crate) fn matches_selection_predicate(
@@ -7479,5 +7574,43 @@ mod all_match_tests {
                 "unexpected serde error for {forbidden_key}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn companion_union_bbox_uses_minimal_wrapped_longitude_space() {
+        // Antimeridian touching scenes collapse to [179, 0, -179, 1] regardless of order.
+        assert_eq!(
+            compute_companion_union_bbox(&[[179.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -179.0, 1.0]]),
+            Some([179.0, 0.0, -179.0, 1.0])
+        );
+        assert_eq!(
+            compute_companion_union_bbox(&[[-180.0, 0.0, -179.0, 1.0], [179.0, 0.0, 180.0, 1.0]]),
+            Some([179.0, 0.0, -179.0, 1.0])
+        );
+        // Non-touching scenes across the antimeridian preserve minimal wrapped span and latitude union.
+        assert_eq!(
+            compute_companion_union_bbox(&[[170.0, -2.0, 172.0, 1.0], [-179.0, -1.0, -177.0, 3.0]]),
+            Some([170.0, -2.0, -177.0, 3.0])
+        );
+        // Already-wrapped bbox extended across the east side stays minimal.
+        assert_eq!(
+            compute_companion_union_bbox(&[[179.0, 0.0, -179.0, 1.0], [-179.0, 0.0, -178.0, 1.0]]),
+            Some([179.0, 0.0, -178.0, 1.0])
+        );
+        // Prime-meridian and ordinary unwrapped scenes stay unwrapped.
+        assert_eq!(
+            compute_companion_union_bbox(&[[0.0, 10.0, 10.0, 20.0], [-10.0, 12.0, 0.0, 18.0]]),
+            Some([-10.0, 10.0, 10.0, 20.0])
+        );
+        assert_eq!(
+            compute_companion_union_bbox(&[[100.0, 20.0, 102.0, 22.0], [101.0, 21.0, 105.8, 25.9]]),
+            Some([100.0, 20.0, 105.8, 25.9])
+        );
+        // Single bbox retains exact bounds (including east=180.0).
+        assert_eq!(
+            compute_companion_union_bbox(&[[179.0, 0.0, 180.0, 1.0]]),
+            Some([179.0, 0.0, 180.0, 1.0])
+        );
+        assert_eq!(compute_companion_union_bbox(&[]), None);
     }
 }
