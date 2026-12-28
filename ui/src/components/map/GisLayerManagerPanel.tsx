@@ -163,6 +163,8 @@ export interface GisLayerManagerPanelProps {
   defaultAnchor?: FloatingMapCardAnchor;
   /** Safe inset padding (px) from the map canvas edges. */
   insets?: FloatingMapCardInsets;
+  /** Directional safe clamping insets inside the map canvas (e.g. clearing left vertical MapToolbar). */
+  safeInsets?: Partial<FloatingMapCardInsets>;
   /** Controlled collapsed state for the floating card. */
   collapsed?: boolean;
   /** Initial collapsed state when uncontrolled. */
@@ -2203,6 +2205,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       storageKey={`eostage.floatingCard.gisLayerManager.${props.workspaceId}.v1`}
       defaultAnchor={props.defaultAnchor ?? "top-left"}
       insets={props.insets ?? { top: 60, left: 60, right: 12, bottom: 12 }}
+      safeInsets={props.safeInsets ?? { top: 8, right: 8, bottom: 36, left: 56 }}
       collapsed={props.collapsed}
       defaultCollapsed={props.defaultCollapsed}
       onCollapsedChange={props.onCollapsedChange}
@@ -2215,10 +2218,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       expandLabel={t("mapWorkbench.floatingCard.expandLayerStack")}
       ariaLabel={t("panels.map.layerManagerTitle")}
       zIndex={790}
-      className={props.floatingClassName}
+      surfaceClassName={props.floatingClassName}
+      expandedWrapperClassName="w-[min(348px,calc(100%-4.5rem))]"
       style={props.floatingStyle}
       expandedClassName={cn(
-        "w-[min(348px,calc(100vw-4rem))]",
+        "w-full",
         props.hasColorbarLegend
           ? "max-h-[min(56vh,calc(100%-13.5rem))]"
           : "max-h-[min(58vh,calc(100%-12.5rem))]",

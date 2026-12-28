@@ -261,3 +261,95 @@ test("clampFloatingOffset handles degenerate zero-size bounds safely", () => {
   });
   assert.deepEqual(out, { x: 42, y: -18 });
 });
+
+test("FloatingMapCard routes entrance animation class to surfaceRef and uses sp-floating-card-dock without transition-transform", () => {
+  const boundsRef = React.createRef<HTMLDivElement>();
+  const view = render(
+    <div ref={boundsRef} data-testid="map-bounds" style={{ position: "relative", width: 800, height: 600 }}>
+      <FloatingMapCard
+        defaultAnchor="top-left"
+        insets={{ top: 60, left: 60, right: 12, bottom: 12 }}
+        safeInsets={{ top: 8, right: 8, bottom: 36, left: 56 }}
+        boundsContainerRef={boundsRef}
+        surfaceClassName="sp-popover-blur-in"
+        testId="floating-dock"
+        cardTestId="floating-card"
+        collapseButtonTestId="floating-collapse-btn"
+        ariaLabel="Animated test card"
+        headerLeading={<span>Layer Stack</span>}
+      >
+        <div>Body</div>
+      </FloatingMapCard>
+    </div>,
+  );
+  try {
+    const dock = view.getByTestId("floating-dock");
+    const card = view.getByTestId("floating-card");
+    assert.ok(!dock.className.includes("sp-popover-blur-in"), "outer wrapperRef must not carry sp-popover-blur-in");
+    assert.ok(card.className.includes("sp-popover-blur-in"), "inner surfaceRef must receive sp-popover-blur-in");
+    assert.ok(!dock.className.includes("transition-transform"), "outer wrapperRef must not carry transition-transform");
+    assert.ok(dock.className.includes("sp-floating-card-dock"), "outer wrapperRef must carry sp-floating-card-dock");
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("clampFloatingOffset enforces directional safeInsets and reclampIntoViewport clamps overflow from (0, 0)", () => {
+  const clamped = clampFloatingOffset({
+    proposed: { x: -500, y: 600 },
+    current: { x: 0, y: 0 },
+    cardRect: { left: 588, top: 12, width: 200, height: 160 },
+    boundsRect: { left: 0, top: 0, width: 800, height: 600 },
+    padding: 8,
+    safeInsets: { left: 56, bottom: 36, top: 8, right: 8 },
+  });
+  // minLeft = 56 -> x >= 56 - 588 = -532 (keeps left MapToolbar unobstructed)
+  // maxTop = 600 - 160 - 36 = 404 -> y <= 404 - 12 = 392 (keeps bottom bar unobstructed)
+  assert.equal(clamped.x, -500);
+  assert.equal(clamped.y, 392);
+
+  const clampedLeft = clampFloatingOffset({
+    proposed: { x: -700, y: 0 },
+    current: { x: 0, y: 0 },
+    cardRect: { left: 588, top: 12, width: 200, height: 160 },
+    boundsRect: { left: 0, top: 0, width: 800, height: 600 },
+    padding: 8,
+    safeInsets: { left: 56, bottom: 36, top: 8, right: 8 },
+  });
+  assert.equal(clampedLeft.x, -532);
+
+  // Verify reclampIntoViewport does not blindly early-return at (0, 0) when a narrow resize overflows bounds
+  const OriginalRO = globalThis.ResizeObserver;
+  let roCallback: ResizeObserverCallback | null = null;
+  class MockResizeObserver {
+    constructor(cb: ResizeObserverCallback) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  (globalThis as unknown as { ResizeObserver: typeof ResizeObserver }).ResizeObserver =
+    MockResizeObserver as unknown as typeof ResizeObserver;
+
+  const view = render(<Harness anchor="top-left" />);
+  try {
+    const bounds = view.getByTestId("map-bounds");
+    const dock = view.getByTestId("floating-dock");
+    // Card at offset (0, 0) sits at left=60, width=320 inside a container shrunk to width=340 -> overflows right edge by 48px
+    mockRect(bounds, { left: 0, top: 0, width: 340, height: 400 });
+    mockRect(dock, { left: 60, top: 12, width: 320, height: 160 });
+    assert.ok(roCallback, "ResizeObserver callback must be registered");
+    act(() => {
+      roCallback!([], {} as ResizeObserver);
+    });
+    // maxLeft = Math.max(8, 340 - 320 - 8) = 12; clampedX = 12 - 60 = -48
+    assert.equal(dock.getAttribute("data-floating-offset-x"), "-48");
+    assert.equal(dock.getAttribute("data-floating-offset-y"), "0");
+  } finally {
+    (globalThis as unknown as { ResizeObserver: typeof ResizeObserver }).ResizeObserver = OriginalRO;
+    view.unmount();
+    cleanup();
+  }
+});

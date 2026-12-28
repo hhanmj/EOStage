@@ -2793,6 +2793,10 @@ function WorkbenchMapComponent({
   const aoiRingBeforeEditRef = useRef<[number, number][] | null>(null);
   const vertexEditDirtyRef = useRef(false);
   const [layersOpen, setLayersOpen] = useState(false);
+  const [layerManagerCollapsed, setLayerManagerCollapsed] = useState(false);
+  useEffect(() => {
+    if (!layersOpen) setLayerManagerCollapsed(false);
+  }, [layersOpen]);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
   const [geodataOverlayVisible, setGeodataOverlayVisible] = useState<boolean>(true);
@@ -5556,6 +5560,8 @@ function WorkbenchMapComponent({
           compareReferenceLalo={insarMapBinding.compareReferenceLalo}
           fitModel={insarMapBinding.fitModel}
           applyingFullRef={insarMapBinding.applyingFullRef}
+          boundsContainerRef={containerRef}
+          safeInsets={{ top: 8, right: 8, bottom: 36, left: 56 }}
           onLocateLayer={insarMapBinding.onLocateLayer}
           onToggleVisibility={insarMapBinding.onToggleVisibility}
           onChangeOpacity={insarMapBinding.onChangeOpacity}
@@ -6255,9 +6261,10 @@ function WorkbenchMapComponent({
           </button>
         </div>
 
-      {layersOpen && (
+      {layersOpen && !layerManagerCollapsed && !geeProbeMode && !editingVertices && (
         <div
           ref={layerBackdropRef}
+          data-testid="map-layers-backdrop"
           className="pointer-events-auto absolute inset-0 z-[640]"
           style={{ zIndex: 640 }}
           onPointerDown={(event) => {
@@ -6291,6 +6298,10 @@ function WorkbenchMapComponent({
             canEditAoi={canEditAoi && !drawDisabled}
             editingVertices={editingVertices}
             onToggleEditVertices={handleToggleEditVertices}
+            collapsed={layerManagerCollapsed}
+            onCollapsedChange={setLayerManagerCollapsed}
+            boundsContainerRef={containerRef}
+            safeInsets={{ top: 8, right: 8, bottom: 36, left: 56 }}
             surfaceRef={layerPanelRef}
             defaultAnchor={chrome === "panel" && !declutter ? "top-right" : "top-left"}
             insets={

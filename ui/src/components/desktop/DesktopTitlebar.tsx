@@ -650,6 +650,8 @@ export function DesktopTitlebar({
             <button
               type="button"
               data-testid="workbench-toggle-left-panel-btn"
+              data-no-drag="true"
+              style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
               onClick={workbenchPanelToggles.onToggleLeft}
               aria-expanded={workbenchPanelToggles.leftOpen}
               aria-pressed={workbenchPanelToggles.leftOpen}
@@ -1112,6 +1114,8 @@ export function DesktopTitlebar({
           <button
             type="button"
             data-testid="workbench-toggle-right-panel-btn"
+            data-no-drag="true"
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             onClick={workbenchPanelToggles.onToggleRight}
             aria-expanded={workbenchPanelToggles.rightOpen}
             aria-pressed={workbenchPanelToggles.rightOpen}
@@ -1155,6 +1159,8 @@ export function DesktopTitlebar({
           <button
             type="button"
             data-testid="titlebar-panel-toggle"
+            data-no-drag="true"
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             onClick={panelToggle.onToggle}
             aria-pressed={panelToggle.open}
             title={panelToggle.open ? t("shell.titlebar.collapseMap") : t("shell.titlebar.expandMap")}

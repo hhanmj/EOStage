@@ -2599,7 +2599,7 @@ test("Map workbench sidebar toggles support Cmd/Ctrl+[ and Cmd/Ctrl+], skip inpu
     const badge = view.getByTestId("workbench-right-panel-badge");
     assert.equal(badge.textContent?.trim(), "24");
 
-    // Input focus must NOT be hijacked by Cmd+[ or Ctrl+]
+    // Input focus and contenteditable variants must NOT be hijacked by Cmd+[ or Ctrl+]
     const input = document.createElement("input");
     document.body.appendChild(input);
     input.focus();
@@ -2609,13 +2609,28 @@ test("Map workbench sidebar toggles support Cmd/Ctrl+[ and Cmd/Ctrl+], skip inpu
     assert.equal(wb.getAttribute("data-results-collapsed"), "true", "input focus must not hijack Ctrl+]");
     document.body.removeChild(input);
 
-    // Pressing Cmd+[ and Cmd+] outside inputs restores both panels
-    fireEvent.keyDown(window, { key: "[", metaKey: true });
-    fireEvent.keyDown(window, { key: "]", metaKey: true });
+    const editableHost = document.createElement("div");
+    editableHost.setAttribute("contenteditable", "plaintext-only");
+    const editableChild = document.createElement("span");
+    editableHost.appendChild(editableChild);
+    document.body.appendChild(editableHost);
+    fireEvent.keyDown(editableChild, { key: "[", metaKey: true });
+    fireEvent.keyDown(editableChild, { key: "]", ctrlKey: true });
+    assert.equal(wb.getAttribute("data-search-collapsed"), "true", "contenteditable='plaintext-only' must not hijack Cmd+[");
+    assert.equal(wb.getAttribute("data-results-collapsed"), "true", "contenteditable='plaintext-only' must not hijack Ctrl+]");
+    document.body.removeChild(editableHost);
+
+    // Pressing Cmd+[ and Cmd+] inside contenteditable="false" still toggles normally
+    const nonEditableHost = document.createElement("div");
+    nonEditableHost.setAttribute("contenteditable", "false");
+    document.body.appendChild(nonEditableHost);
+    fireEvent.keyDown(nonEditableHost, { key: "[", metaKey: true });
+    fireEvent.keyDown(nonEditableHost, { key: "]", metaKey: true });
     await waitFor(() => {
       assert.equal(wb.getAttribute("data-search-collapsed"), "false");
       assert.equal(wb.getAttribute("data-results-collapsed"), "false");
     });
+    document.body.removeChild(nonEditableHost);
     assert.equal(view.queryByTestId("workbench-right-panel-badge"), null, "badge hides when right panel is expanded");
   } finally {
     window.localStorage.removeItem(MANUAL_COLUMNS_STORAGE_KEY);

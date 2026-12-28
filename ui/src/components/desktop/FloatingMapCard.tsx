@@ -80,6 +80,12 @@ export interface FloatingMapCardProps {
   belowCard?: ReactNode;
   /** Optional explicit container ref used as the drag/clamp boundary. */
   boundsContainerRef?: RefObject<HTMLElement | null>;
+  /** Optional directional safe insets inside the bounds container (e.g. clearing left toolbar or bottom bar). */
+  safeInsets?: Partial<FloatingMapCardInsets>;
+  /** Optional className applied to the inner card surface (keeps entrance animations off outer transform wrapper). */
+  surfaceClassName?: string;
+  /** Optional className applied to the outer wrapper only when expanded (e.g. container-relative width). */
+  expandedWrapperClassName?: string;
   /** Hide the built-in collapse button when the caller renders its own button inside headerActions. */
   hideDefaultCollapseButton?: boolean;
   /** Override accessible label/tooltip for collapsing. */
@@ -155,18 +161,28 @@ export function clampFloatingOffset(params: {
   current: FloatingMapCardOffset;
   cardRect: { left: number; top: number; width: number; height: number };
   boundsRect: { left: number; top: number; width: number; height: number };
-  padding: number;
+  padding?: number;
+  safeInsets?: Partial<FloatingMapCardInsets>;
 }): FloatingMapCardOffset {
-  const { proposed, current, cardRect, boundsRect, padding } = params;
-  if (boundsRect.width <= 0 || boundsRect.height <= 0) {
+  const { proposed, current, cardRect, boundsRect, padding = 8, safeInsets } = params;
+  if (
+    boundsRect.width <= 0 ||
+    boundsRect.height <= 0 ||
+    cardRect.width <= 0 ||
+    cardRect.height <= 0
+  ) {
     return proposed;
   }
+  const safeLeft = safeInsets?.left ?? padding;
+  const safeRight = safeInsets?.right ?? padding;
+  const safeTop = safeInsets?.top ?? padding;
+  const safeBottom = safeInsets?.bottom ?? padding;
   const baseLeft = cardRect.left - boundsRect.left - current.x;
   const baseTop = cardRect.top - boundsRect.top - current.y;
-  const minLeft = padding;
-  const maxLeft = Math.max(padding, boundsRect.width - cardRect.width - padding);
-  const minTop = padding;
-  const maxTop = Math.max(padding, boundsRect.height - cardRect.height - padding);
+  const minLeft = safeLeft;
+  const maxLeft = Math.max(safeLeft, boundsRect.width - cardRect.width - safeRight);
+  const minTop = safeTop;
+  const maxTop = Math.max(safeTop, boundsRect.height - cardRect.height - safeBottom);
 
   const clampedX = Math.min(maxLeft - baseLeft, Math.max(minLeft - baseLeft, proposed.x));
   const clampedY = Math.min(maxTop - baseTop, Math.max(minTop - baseTop, proposed.y));
@@ -208,6 +224,9 @@ export function FloatingMapCard({
   children,
   belowCard,
   boundsContainerRef,
+  safeInsets,
+  surfaceClassName,
+  expandedWrapperClassName,
   hideDefaultCollapseButton = false,
   collapseLabel,
   expandLabel,
@@ -273,6 +292,11 @@ export function FloatingMapCard({
     return node.parentElement;
   }, [boundsContainerRef]);
 
+  const safeTop = safeInsets?.top;
+  const safeRight = safeInsets?.right;
+  const safeBottom = safeInsets?.bottom;
+  const safeLeft = safeInsets?.left;
+
   const clampCurrentOffset = useCallback(
     (proposed: FloatingMapCardOffset): FloatingMapCardOffset => {
       const wrapper = wrapperRef.current;
@@ -286,14 +310,20 @@ export function FloatingMapCard({
         cardRect,
         boundsRect,
         padding: viewportPadding,
+        safeInsets:
+          safeTop !== undefined ||
+          safeRight !== undefined ||
+          safeBottom !== undefined ||
+          safeLeft !== undefined
+            ? { top: safeTop, right: safeRight, bottom: safeBottom, left: safeLeft }
+            : undefined,
       });
     },
-    [resolveBoundsElement, viewportPadding],
+    [resolveBoundsElement, viewportPadding, safeTop, safeRight, safeBottom, safeLeft],
   );
 
   const reclampIntoViewport = useCallback(() => {
     const cur = offsetRef.current;
-    if (cur.x === 0 && cur.y === 0) return;
     const clamped = clampCurrentOffset(cur);
     if (clamped.x !== cur.x || clamped.y !== cur.y) {
       offsetRef.current = clamped;
@@ -442,9 +472,9 @@ export function FloatingMapCard({
       aria-label={ariaLabel}
       style={anchorStyle}
       className={cn(
-        "pointer-events-none absolute flex flex-col gap-2 max-w-[calc(100%-1.5rem)]",
+        "pointer-events-none absolute flex flex-col gap-2 max-w-[calc(100%-1.5rem)] sp-floating-card-dock",
         defaultAnchor.endsWith("right") ? "items-end" : "items-start",
-        !dragging && "transition-transform duration-150 ease-out motion-reduce:transition-none",
+        !isCollapsed && expandedWrapperClassName,
         className,
       )}
     >
@@ -463,6 +493,7 @@ export function FloatingMapCard({
         className={cn(
           "pointer-events-auto",
           surfaceChromeClass,
+          surfaceClassName,
           isCollapsed
             ? cn("rounded-full min-h-[40px] max-h-[48px]", collapsedClassName)
             : cn("rounded-xl overflow-hidden flex flex-col min-h-0", expandedClassName),

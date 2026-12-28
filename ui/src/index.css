@@ -3328,7 +3328,8 @@ select optgroup {
   .sp-fluid-menu-highlight,
   .sp-spring-dropdown-hl,
   .sp-spring-dropdown-surface,
-  .sp-morph-island-shell {
+  .sp-morph-island-shell,
+  .sp-floating-card-dock {
     transition: none !important;
     transition-delay: 0ms !important;
     animation: none !important;
@@ -3344,6 +3345,16 @@ select optgroup {
   .sp-collapsible-panel {
     transition: none !important;
   }
+}
+
+/* FloatingMapCard outer dock: animates positioning transform smoothly while idle,
+   disables transition during active drag, and preserves translate3d under reduced motion. */
+.sp-floating-card-dock {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sp-floating-card-dock[data-floating-dragging="true"] {
+  transition: none;
 }
 
 /* =========================================================================

@@ -187,16 +187,25 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
     fireEvent.click(view.getByTestId("insar-map-reset-ref-btn"));
     assert.equal(refResetCalls, 1);
 
-    // Collapsing switches card to compact slim pill with mini colorbar and hides slider
+    // Collapsing switches card to compact slim pill with mini colorbar, hides slider AND hides belowCard inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.getByTestId("insar-map-layer-card").className.includes("rounded-full"));
     assert.ok(view.queryByTestId("insar-map-mini-colorbar") !== null, "collapsed pill must show mini colorbar");
     assert.ok(view.queryByTestId("insar-map-visibility-btn") !== null, "collapsed pill must keep eye toggle");
     assert.ok(view.queryByTestId("insar-map-opacity-slider") === null);
+    assert.equal(
+      view.queryByTestId("insar-map-pixel-timeseries-svg"),
+      null,
+      "collapsed capsule must hide belowCard pixel inspector",
+    );
 
-    // Expanding restores slider
+    // Expanding restores slider and belowCard pixel inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.queryByTestId("insar-map-opacity-slider") !== null);
+    assert.ok(
+      view.queryByTestId("insar-map-pixel-timeseries-svg") !== null,
+      "expanding must restore belowCard pixel inspector",
+    );
 
     fireEvent.click(view.getByTestId("insar-map-remove-btn"));
     assert.equal(removed, 1);

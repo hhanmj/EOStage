@@ -1970,10 +1970,21 @@ test("GisLayerManagerPanel anchors at top-left via FloatingMapCard, supports dra
     },
   ]);
 
-  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" floatingClassName="sp-popover-blur-in" />,
+  );
   const dock = view.getByTestId("gis-layer-manager-dock");
+  const surface = view.getByTestId("gis-layer-manager");
   assert.equal(dock.getAttribute("data-floating-anchor"), "top-left");
   assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
+  // Entrance animation lives on inner surfaceRef, never on outer transform wrapperRef
+  assert.ok(!dock.className.includes("sp-popover-blur-in"), "wrapperRef must not carry sp-popover-blur-in");
+  assert.ok(surface.className.includes("sp-popover-blur-in"), "surfaceRef must receive sp-popover-blur-in");
+  assert.ok(!dock.className.includes("transition-transform"), "wrapperRef must not carry transition-transform");
+  assert.ok(dock.className.includes("sp-floating-card-dock"), "wrapperRef must carry sp-floating-card-dock");
+  // Container-relative width (no 100vw)
+  assert.ok(dock.className.includes("w-[min(348px,calc(100%-4.5rem))]"));
+  assert.ok(!surface.className.includes("100vw"));
 
   // Collapse to compact capsule showing title + count + expand button
   fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));

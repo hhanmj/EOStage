@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import {
   AlertTriangle,
   Crosshair,
@@ -178,6 +178,10 @@ export interface InsarMapHudAndInspectorProps {
   applyingFullRef: boolean;
   /** Optional safe insets from the map container edges (defaults to top-right corner). */
   insets?: FloatingMapCardInsets;
+  /** Optional directional safe clamping insets inside the map canvas (e.g. clearing left toolbar/bottom bar). */
+  safeInsets?: Partial<FloatingMapCardInsets>;
+  /** Optional ref to the map canvas container used as the drag/clamp boundary. */
+  boundsContainerRef?: RefObject<HTMLElement | null>;
   onLocateLayer?: () => void;
   onToggleVisibility?: () => void;
   onChangeOpacity?: (opacity: number) => void;
@@ -238,6 +242,8 @@ export function InsarMapHudAndInspector({
   fitModel,
   applyingFullRef,
   insets,
+  safeInsets,
+  boundsContainerRef,
   onLocateLayer,
   onToggleVisibility,
   onChangeOpacity,
@@ -583,6 +589,8 @@ export function InsarMapHudAndInspector({
       storageKey="eostage.floatingCard.insarOverlay.v1"
       defaultAnchor="top-right"
       insets={insets ?? { top: 12, right: 12, bottom: 12, left: 12 }}
+      safeInsets={safeInsets ?? { top: 8, right: 8, bottom: 36, left: 56 }}
+      boundsContainerRef={boundsContainerRef}
       collapsed={cardCollapsed}
       onCollapsedChange={setCardCollapsed}
       testId="insar-map-hud-dock"
@@ -595,7 +603,7 @@ export function InsarMapHudAndInspector({
       className="max-w-[min(420px,calc(100%-2rem))] max-h-[calc(100%-4.5rem)]"
       expandedClassName="w-[400px] max-w-full text-xs"
       collapsedClassName="w-auto max-w-full text-xs"
-      belowCard={inspectorNode}
+      belowCard={cardCollapsed ? null : inspectorNode}
       headerLeading={
         isSinglePairLocal ? (
           <div className="flex flex-col gap-0.5 min-w-0">

@@ -4534,3 +4534,46 @@ test("local GeoTIFF registry raster renders above legacy catalog quicklook and h
     cleanup();
   }
 });
+
+test("GisLayerManagerPanel collapsed capsule unmounts map-layers-backdrop so map clicks stay interactive", async () => {
+  const globe = fakeRuntime();
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+
+  try {
+    const view = render(<Harness globe={globe} overlayEnabled={false} />);
+
+    // Open layer manager -> expanded state mounts outside-click backdrop
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("map-layers-popover"), "layer manager popover must open");
+      assert.ok(view.getByTestId("map-layers-backdrop"), "backdrop must mount while layer manager is expanded");
+    });
+
+    // Collapse layer stack into compact capsule -> backdrop MUST unmount so map stays interactive
+    fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-collapsed"), "true");
+      assert.equal(
+        view.queryByTestId("map-layers-backdrop"),
+        null,
+        "collapsed capsule must unmount full-canvas layerBackdropRef",
+      );
+    });
+
+    // Expand back -> backdrop returns and outside-click closes popover cleanly
+    fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-collapsed"), "false");
+      assert.ok(view.getByTestId("map-layers-backdrop"), "expanding layer manager restores backdrop");
+    });
+
+    fireEvent.click(view.getByTestId("map-layers-backdrop"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("map-layers-popover"), null, "clicking expanded backdrop closes layer manager");
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});

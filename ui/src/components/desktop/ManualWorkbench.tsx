@@ -864,7 +864,7 @@ export function ManualWorkbench({
           tag === "TEXTAREA" ||
           tag === "SELECT" ||
           target.isContentEditable ||
-          (typeof target.closest === "function" && Boolean(target.closest("[contenteditable='true']")))
+          (typeof target.closest === "function" && Boolean(target.closest("[contenteditable]:not([contenteditable='false'])")))
         ) {
           return;
         }
@@ -2104,7 +2104,7 @@ export function ManualWorkbench({
             }}
             aria-label={t("mapWorkbench.map.close")}
             title={t("mapWorkbench.map.close")}
-            className="absolute top-3 right-3 z-[600] w-8 h-8 rounded-full bg-sp-surface/90 hover:bg-sp-surface border border-sp-line shadow-card flex items-center justify-center text-sp-text-secondary hover:text-sp-text cursor-pointer transition-colors"
+            className="absolute top-3 right-3 z-[820] w-8 h-8 rounded-full bg-sp-surface/90 hover:bg-sp-surface border border-sp-line shadow-card flex items-center justify-center text-sp-text-secondary hover:text-sp-text cursor-pointer transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
