@@ -1204,8 +1204,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     // Opening layers closes stack
     fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("left-14"));
-    assert.ok(layersPopover.className.includes("top-14"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(declutterView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+    assert.ok(declutterView.getByTestId("gis-layer-manager").className.includes("max-h-"));
     assert.equal(declutterView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
 
     // Escape closes layers popover
@@ -1275,13 +1276,14 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
 
     fireEvent.click(declutterShiftedView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterShiftedView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("left-14"));
-    assert.ok(layersPopover.className.includes("top-24"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(declutterShiftedView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+    assert.ok(declutterShiftedView.getByTestId("gis-layer-manager").className.includes("max-h-"));
   } finally {
     cleanup();
   }
 
-  // Case 3: declutter=true + verticalTopRightControls -> top-[9.5rem]
+  // Case 3: declutter=true + verticalTopRightControls -> floating top-left card host
   const declutterVerticalView = render(
     <div style={{ width: 334, height: 480 }}>
       <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
@@ -1290,13 +1292,14 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   try {
     fireEvent.click(declutterVerticalView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterVerticalView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("left-14"));
-    assert.ok(layersPopover.className.includes("top-[9.5rem]"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(declutterVerticalView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+    assert.ok(declutterVerticalView.getByTestId("gis-layer-manager").className.includes("max-h-"));
   } finally {
     cleanup();
   }
 
-  // Case 4: declutter=true + no dock (hideDefaultLegend + no topControls) -> top-2
+  // Case 4: declutter=true + no dock (hideDefaultLegend + no topControls) -> floating top-left card host
   const declutterNoDockView = render(
     <div style={{ width: 334, height: 480 }}>
       <WorkbenchMap {...baseProps} declutter chrome="panel" hideDefaultLegend />
@@ -1305,8 +1308,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   try {
     fireEvent.click(declutterNoDockView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterNoDockView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("left-14"));
-    assert.ok(layersPopover.className.includes("top-2"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(declutterNoDockView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+    assert.ok(declutterNoDockView.getByTestId("gis-layer-manager").className.includes("max-h-"));
   } finally {
     cleanup();
   }
@@ -1329,13 +1333,14 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
 
     fireEvent.click(panelView.getByRole("button", { name: /切换底图|Switch basemap/ }));
     const layersPopover = await panelView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("right-3"));
-    assert.ok(layersPopover.className.includes("top-[8.25rem]"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(panelView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-right");
+    assert.ok(panelView.getByTestId("gis-layer-manager").className.includes("max-h-"));
   } finally {
     cleanup();
   }
 
-  // Case 6: chrome="default" + declutter=false -> stack/layers at left-16 top-[4.25rem] clearing top workspace strip
+  // Case 6: chrome="default" + declutter=false -> stack clears top strip, layers uses floating top-left card host
   dLayers.clear();
   const defaultView = render(
     <div style={{ width: 334, height: 480 }}>
@@ -1354,8 +1359,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
 
     fireEvent.click(defaultView.getByRole("button", { name: /切换底图|Switch basemap/ }));
     const layersPopover = await defaultView.findByTestId("map-layers-popover");
-    assert.ok(layersPopover.className.includes("left-16"));
-    assert.ok(layersPopover.className.includes("top-[4.25rem]"));
+    assert.ok(layersPopover.className.includes("inset-0"));
+    assert.equal(defaultView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+    assert.ok(defaultView.getByTestId("gis-layer-manager").className.includes("max-h-"));
     assert.equal(defaultView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
   } finally {
     cleanup();
@@ -1368,7 +1374,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 180 });
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => mockWidth });
   try {
-    // 7a. 560x180 declutter + verticalTopRightControls -> top-2 + calc(100%-14rem)
+    // 7a. 560x180 declutter + verticalTopRightControls -> floating top-left card host
     const shortWideView = render(
       <div style={{ width: 560, height: 180 }}>
         <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
@@ -1377,14 +1383,14 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     try {
       fireEvent.click(shortWideView.getByTestId("map-tool-btn-layers"));
       const layersPopover = await shortWideView.findByTestId("map-layers-popover");
-      assert.ok(layersPopover.className.includes("top-2"));
-      assert.equal(layersPopover.className.includes("top-[9.5rem]"), false);
-      assert.ok(layersPopover.className.includes("calc(100%-14rem)"));
+      assert.ok(layersPopover.className.includes("inset-0"));
+      assert.equal(shortWideView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+      assert.ok(shortWideView.getByTestId("gis-layer-manager").className.includes("max-h-"));
     } finally {
       cleanup();
     }
 
-    // 7b. 334x180 declutter + vertical controls -> bottom-left stack remains clear of the popover
+    // 7b. 334x180 declutter + vertical controls -> bottom-left stack remains clear of the floating host
     mockWidth = 334;
     const shortNarrowVerticalView = render(
       <div style={{ width: 334, height: 180 }}>
@@ -1394,8 +1400,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     try {
       fireEvent.click(shortNarrowVerticalView.getByTestId("map-tool-btn-layers"));
       const layersPopover = await shortNarrowVerticalView.findByTestId("map-layers-popover");
-      assert.ok(layersPopover.className.includes("top-2"));
-      assert.ok(layersPopover.className.includes("calc(100%-12rem)"));
+      assert.ok(layersPopover.className.includes("inset-0"));
+      assert.equal(shortNarrowVerticalView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+      assert.ok(shortNarrowVerticalView.getByTestId("gis-layer-manager").className.includes("max-h-"));
       const dock = shortNarrowVerticalView.getByTestId("map-bottom-left-dock");
       assert.ok(dock.className.includes("bottom-11"));
       assert.ok(dock.className.includes("left-3"));
@@ -1403,7 +1410,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       cleanup();
     }
 
-    // 7c. 334x180 declutter + horizontal dock + topOverlayOffsetClass="top-14" -> top-24 (clears dock)
+    // 7c. 334x180 declutter + horizontal dock + topOverlayOffsetClass="top-14" -> floating top-left card host
     const shortNarrowShiftedDockView = render(
       <div style={{ width: 334, height: 180 }}>
         <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
@@ -1412,13 +1419,14 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     try {
       fireEvent.click(shortNarrowShiftedDockView.getByTestId("map-tool-btn-layers"));
       const layersPopover = await shortNarrowShiftedDockView.findByTestId("map-layers-popover");
-      assert.ok(layersPopover.className.includes("top-24"));
-      assert.equal(layersPopover.className.includes("top-14"), false);
+      assert.ok(layersPopover.className.includes("inset-0"));
+      assert.equal(shortNarrowShiftedDockView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+      assert.ok(shortNarrowShiftedDockView.getByTestId("gis-layer-manager").className.includes("max-h-"));
     } finally {
       cleanup();
     }
 
-    // 7d. 334x180 chrome="panel" + declutter=false -> layers shift to right-16 top-14 with 56px bottom HUD clearance
+    // 7d. 334x180 chrome="panel" + declutter=false -> floating top-left card host
     const shortNarrowPanelView = render(
       <div style={{ width: 334, height: 180 }}>
         <WorkbenchMap {...baseProps} chrome="panel" declutter={false} />
@@ -1427,10 +1435,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     try {
       fireEvent.click(shortNarrowPanelView.getByRole("button", { name: /切换底图|Switch basemap/ }));
       const layersPopover = await shortNarrowPanelView.findByTestId("map-layers-popover");
-      assert.ok(layersPopover.className.includes("right-16"));
-      assert.ok(layersPopover.className.includes("top-14"));
-      assert.ok(layersPopover.className.includes("max-h-[calc(100%-7rem)]"));
-      assert.equal(layersPopover.className.includes("top-[8.25rem]"), false);
+      assert.ok(layersPopover.className.includes("inset-0"));
+      assert.equal(shortNarrowPanelView.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-right");
+      assert.ok(shortNarrowPanelView.getByTestId("gis-layer-manager").className.includes("max-h-"));
     } finally {
       cleanup();
     }
@@ -1499,7 +1506,9 @@ test("[Codex R2 Major 2 + Minor 5] Short-map bottom-left dock stays stable and p
       fireEvent.click(view.getByTestId("map-tool-btn-layers"));
       assert.equal(dock.className.includes("invisible"), false);
       assert.ok(dock.className.includes("pointer-events-auto"));
-      assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-[calc(100%-9.5rem)]"));
+      assert.ok(view.getByTestId("map-layers-popover").className.includes("inset-0"));
+      assert.equal(view.getByTestId("gis-layer-manager-dock").getAttribute("data-floating-anchor"), "top-left");
+      assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-"));
 
       // Repeated ResizeObserver deliveries never hide or move the bottom-left stack.
       for (let i = 0; i < 4; i++) {
@@ -4241,13 +4250,13 @@ test("R10 Major-10: checking XYZ rows across multiple zooms dispatches distinct 
     await waitFor(() => {
       assert.equal(capturedReqs.length, 2, "initial Z10+Z11 search must invoke openGeodataQuery twice");
       assert.ok(
-        view.container.querySelector('[data-testid="expand-results-column-btn"]') !== null ||
+        view.container.querySelector('[data-testid="workbench-toggle-right-panel-btn"][aria-expanded="false"]') !== null ||
           view.container.querySelectorAll("[data-scene-id]").length === 2,
         "results column toggle or Z10+Z11 rows must mount after initial search",
       );
     });
     const expandResultsBtn = view.container.querySelector(
-      '[data-testid="expand-results-column-btn"]',
+      '[data-testid="workbench-toggle-right-panel-btn"][aria-expanded="false"]',
     ) as HTMLButtonElement | null;
     if (expandResultsBtn) {
       await act(async () => {
@@ -4760,12 +4769,12 @@ test("R11 Major-3, Major-4 & Minor-8: Wayback render stability, XYZ provider swi
     });
     await waitFor(() => {
       assert.ok(
-        view.container.querySelector('[data-testid="expand-results-column-btn"]') !== null ||
+        view.container.querySelector('[data-testid="workbench-toggle-right-panel-btn"][aria-expanded="false"]') !== null ||
           view.container.querySelectorAll("[data-scene-id]").length === 2,
       );
     });
     const expandBtn = view.container.querySelector(
-      '[data-testid="expand-results-column-btn"]',
+      '[data-testid="workbench-toggle-right-panel-btn"][aria-expanded="false"]',
     ) as HTMLButtonElement | null;
     if (expandBtn) {
       await act(async () => {

@@ -143,12 +143,12 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
   );
 
   try {
-    // Anchored at top-center, clear of all 4 reserved corners
+    // Anchored at top-right via FloatingMapCard (never top-center)
     const dock = view.getByTestId("insar-map-hud-dock");
-    assert.ok(dock.className.includes("top-2.5"));
-    assert.ok(dock.className.includes("left-1/2"));
-    assert.ok(!dock.className.includes("right-"));
-    assert.ok(!dock.className.includes("bottom-"));
+    assert.equal(dock.getAttribute("data-floating-anchor"), "top-right");
+    assert.ok(!dock.className.includes("left-1/2"), "must not anchor at top-center");
+    assert.ok(!dock.className.includes("-translate-x-1/2"), "must not translate-center");
+    assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
 
     // Alignment badge & GCJ-02 notice
     assert.ok(view.queryByTestId("insar-map-alignment-badge") !== null);
@@ -187,14 +187,25 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
     fireEvent.click(view.getByTestId("insar-map-reset-ref-btn"));
     assert.equal(refResetCalls, 1);
 
-    // Collapsing switches card to compact slim pill and hides slider
+    // Collapsing switches card to compact slim pill with mini colorbar, hides slider AND hides belowCard inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.getByTestId("insar-map-layer-card").className.includes("rounded-full"));
+    assert.ok(view.queryByTestId("insar-map-mini-colorbar") !== null, "collapsed pill must show mini colorbar");
+    assert.ok(view.queryByTestId("insar-map-visibility-btn") !== null, "collapsed pill must keep eye toggle");
     assert.ok(view.queryByTestId("insar-map-opacity-slider") === null);
+    assert.equal(
+      view.queryByTestId("insar-map-pixel-timeseries-svg"),
+      null,
+      "collapsed capsule must hide belowCard pixel inspector",
+    );
 
-    // Expanding restores slider
+    // Expanding restores slider and belowCard pixel inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.queryByTestId("insar-map-opacity-slider") !== null);
+    assert.ok(
+      view.queryByTestId("insar-map-pixel-timeseries-svg") !== null,
+      "expanding must restore belowCard pixel inspector",
+    );
 
     fireEvent.click(view.getByTestId("insar-map-remove-btn"));
     assert.equal(removed, 1);

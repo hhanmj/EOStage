@@ -144,28 +144,28 @@ test.beforeEach(() => {
 });
 test.afterEach(() => cleanup());
 
-test("manual columns collapse to 0px with floating expand handles and map remains open", async () => {
+test("manual columns collapse to 0px with topbar toggle icons (zero mid-waist ears) and map remains open", async () => {
   const view = render(<Harness />);
   assert.equal(view.getByRole("region", { name: "检索" }).className.includes("w-0"), false);
   fireEvent.click(view.getByRole("button", { name: "收起检索" }));
   assert.equal(view.queryByRole("region", { name: "检索（已收起）" }), null);
-  const expandSearchBtn = view.getByRole("button", { name: "展开检索" });
-  assert.ok(expandSearchBtn);
+  const expandSearchBtn = view.getByTestId("workbench-toggle-left-panel-btn");
+  assert.equal(expandSearchBtn.getAttribute("aria-expanded"), "false");
 
   fireEvent.click(view.getByRole("button", { name: "收起结果" }));
   assert.equal(view.queryByRole("region", { name: "结果（已收起）" }), null);
-  const expandResultsBtn = view.getByRole("button", { name: "展开结果" });
-  assert.ok(expandResultsBtn);
+  const expandResultsBtn = view.getByTestId("workbench-toggle-right-panel-btn");
+  assert.equal(expandResultsBtn.getAttribute("aria-expanded"), "false");
 
   assert.ok(view.getByRole("region", { name: "地图" }));
 
   fireEvent.click(expandSearchBtn);
   assert.ok(view.getByRole("region", { name: "检索" }));
-  assert.equal(view.queryByRole("button", { name: "展开检索" }), null);
+  assert.equal(expandSearchBtn.getAttribute("aria-expanded"), "true");
 
   fireEvent.click(expandResultsBtn);
   assert.ok(view.getByRole("region", { name: "结果" }));
-  assert.equal(view.queryByRole("button", { name: "展开结果" }), null);
+  assert.equal(expandResultsBtn.getAttribute("aria-expanded"), "true");
 });
 test("splitters support keyboard resize, persisted widths, and double-click reset", async () => {
   const view = render(<Harness />);
@@ -367,7 +367,7 @@ test("manual column state survives remount and invalid persisted state fails ope
   assert.ok(window.localStorage.getItem(MANUAL_COLUMNS_STORAGE_KEY)?.includes('"search":true'));
   first.unmount();
   const second = render(<Harness />);
-  assert.ok(second.getByRole("button", { name: "展开检索" }));
+  assert.equal(second.getByTestId("workbench-toggle-left-panel-btn").getAttribute("aria-expanded"), "false");
   second.unmount();
   window.localStorage.setItem(MANUAL_COLUMNS_STORAGE_KEY, JSON.stringify({ collapsed: { search: true, map: true, results: true } }));
   const third = render(<Harness />);
@@ -756,20 +756,20 @@ test("R2: map remains mounted on narrow viewports down to 920px, expand handle h
     const mapSection = view.container.querySelector('section[data-column="map"]');
     assert.ok(mapSection, "map column must remain mounted across viewport < 1280px to prevent white screen");
 
-    // 2. Collapse results and verify edge-docked arrow handle style, click-to-expand, and z-[1001]
+    // 2. Collapse results and verify zero mid-waist white ears + topbar toggle button works
     fireEvent.click(view.getByRole("button", { name: "收起结果" }));
-    const expandResultsBtn = view.getByTestId("expand-results-column-btn");
-    assert.ok(expandResultsBtn);
-    assert.ok(expandResultsBtn.className.includes("z-[1001]"), "expand-results-column-btn must have z-[1001]");
-    assert.ok(expandResultsBtn.className.includes("sp-magnetic-peek-left"), "expand-results-column-btn must use sp-magnetic-peek-left");
-    assert.ok(expandResultsBtn.className.includes("right-0"), "expand-results-column-btn must dock to right-0 edge");
-    assert.ok(!expandResultsBtn.textContent?.includes("结果列表"), "expand-results-column-btn must use arrow tab style without floating pill text");
+    assert.equal(view.queryByTestId("expand-results-column-btn"), null, "mid-waist right ear must be removed");
+    assert.equal(view.queryByTestId("expand-search-column-btn"), null, "mid-waist left ear must be removed");
+    const toggleRightBtn = view.getByTestId("workbench-toggle-right-panel-btn");
+    assert.equal(toggleRightBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(toggleRightBtn.getAttribute("aria-pressed"), "false");
 
-    // 2b. Click edge arrow handle to re-expand results column, then collapse again
-    fireEvent.click(expandResultsBtn);
-    assert.ok(view.getByRole("region", { name: "结果" }), "clicking edge arrow handle must re-expand results column");
+    // 2b. Click topbar right panel toggle to re-expand results column, then collapse again
+    fireEvent.click(toggleRightBtn);
+    assert.ok(view.getByRole("region", { name: "结果" }), "clicking topbar toggle must re-expand results column");
+    assert.equal(toggleRightBtn.getAttribute("aria-expanded"), "true");
     fireEvent.click(view.getByRole("button", { name: "收起结果" }));
-    assert.ok(view.getByTestId("expand-results-column-btn"));
+    assert.equal(toggleRightBtn.getAttribute("aria-expanded"), "false");
 
     // 3. Trigger search while results is collapsed -> auto expands results
     const triggerSearchBtn = view.getByTestId("btn-start-search");
@@ -876,7 +876,8 @@ test("Issue #40: narrow viewport (788px container / 920x620 window) auto-collaps
     assert.equal(window.localStorage.getItem(MANUAL_COLUMNS_STORAGE_KEY), null, "narrow auto-collapse must not pollute localStorage");
 
     // Expanding search in narrow mode mutually excludes results
-    fireEvent.click(view.getByTestId("expand-search-column-btn"));
+    assert.equal(view.queryByTestId("expand-search-column-btn"), null, "mid-waist left ear must not exist");
+    fireEvent.click(view.getByTestId("workbench-toggle-left-panel-btn"));
     await waitFor(() => {
       assert.equal(view.getByTestId("manual-workbench").getAttribute("data-search-collapsed"), "false");
       assert.equal(view.getByTestId("manual-workbench").getAttribute("data-results-collapsed"), "true");
@@ -2538,4 +2539,101 @@ test("optical tiled track mode merges Landsat WRS-2 Path and Sentinel-2 Relative
   fireEvent.click(s2View.getByTestId("group-map-solo-S2-TRACK:104"));
   assert.equal(s2View.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "2");
   s2View.unmount();
+});
+
+test("Map workbench sidebar toggles support Cmd/Ctrl+[ and Cmd/Ctrl+], skip input focus, show collapsed badge, and render zero mid-waist ears", async () => {
+  window.localStorage.removeItem(MANUAL_COLUMNS_STORAGE_KEY);
+  const view = render(
+    <Harness
+      width={1440}
+      resultTotalCount={24}
+      scenes={[
+        {
+          product_key: "s1-badge-1",
+          product_id: "s1-badge-1",
+          provider: "ASF",
+          dataset: "science.sentinel-1.standard.v1",
+          file_name: "S1A_IW_SLC_20250101.zip",
+          scene_id: "s1-badge-1",
+          platform: "Sentinel-1",
+          product_type: "SLC",
+          beam_mode: "IW",
+          polarization: "VV",
+          acquisition_datetime: "2025-01-01T10:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: 40,
+          path: 40,
+          frame: 100,
+          orbit_direction: "ASCENDING",
+          has_url: false,
+          download_url: null,
+          footprint_bbox: { west: 116, south: 39, east: 117, north: 40 },
+          footprint_geojson: null,
+          assets: [],
+        } as any,
+      ]}
+    />
+  );
+
+  try {
+    const wb = view.getByTestId("manual-workbench");
+    assert.equal(wb.getAttribute("data-search-collapsed"), "false");
+    assert.equal(wb.getAttribute("data-results-collapsed"), "false");
+    assert.equal(view.queryByTestId("expand-search-column-btn"), null);
+    assert.equal(view.queryByTestId("expand-results-column-btn"), null);
+
+    // Cmd+[ toggles left search sidebar
+    fireEvent.keyDown(window, { key: "[", metaKey: true });
+    await waitFor(() => {
+      assert.equal(wb.getAttribute("data-search-collapsed"), "true");
+    });
+    assert.equal(view.queryByTestId("expand-search-column-btn"), null, "no mid-waist left ear when collapsed");
+    assert.equal(view.getByTestId("workbench-toggle-left-panel-btn").getAttribute("aria-expanded"), "false");
+
+    // Ctrl+] toggles right results sidebar and shows collapsed numeric micro-badge
+    fireEvent.keyDown(window, { key: "]", ctrlKey: true });
+    await waitFor(() => {
+      assert.equal(wb.getAttribute("data-results-collapsed"), "true");
+    });
+    assert.equal(view.queryByTestId("expand-results-column-btn"), null, "no mid-waist right ear when collapsed");
+    const badge = view.getByTestId("workbench-right-panel-badge");
+    assert.equal(badge.textContent?.trim(), "24");
+
+    // Input focus and contenteditable variants must NOT be hijacked by Cmd+[ or Ctrl+]
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    fireEvent.keyDown(input, { key: "[", metaKey: true });
+    fireEvent.keyDown(input, { key: "]", ctrlKey: true });
+    assert.equal(wb.getAttribute("data-search-collapsed"), "true", "input focus must not hijack Cmd+[");
+    assert.equal(wb.getAttribute("data-results-collapsed"), "true", "input focus must not hijack Ctrl+]");
+    document.body.removeChild(input);
+
+    const editableHost = document.createElement("div");
+    editableHost.setAttribute("contenteditable", "plaintext-only");
+    const editableChild = document.createElement("span");
+    editableHost.appendChild(editableChild);
+    document.body.appendChild(editableHost);
+    fireEvent.keyDown(editableChild, { key: "[", metaKey: true });
+    fireEvent.keyDown(editableChild, { key: "]", ctrlKey: true });
+    assert.equal(wb.getAttribute("data-search-collapsed"), "true", "contenteditable='plaintext-only' must not hijack Cmd+[");
+    assert.equal(wb.getAttribute("data-results-collapsed"), "true", "contenteditable='plaintext-only' must not hijack Ctrl+]");
+    document.body.removeChild(editableHost);
+
+    // Pressing Cmd+[ and Cmd+] inside contenteditable="false" still toggles normally
+    const nonEditableHost = document.createElement("div");
+    nonEditableHost.setAttribute("contenteditable", "false");
+    document.body.appendChild(nonEditableHost);
+    fireEvent.keyDown(nonEditableHost, { key: "[", metaKey: true });
+    fireEvent.keyDown(nonEditableHost, { key: "]", metaKey: true });
+    await waitFor(() => {
+      assert.equal(wb.getAttribute("data-search-collapsed"), "false");
+      assert.equal(wb.getAttribute("data-results-collapsed"), "false");
+    });
+    document.body.removeChild(nonEditableHost);
+    assert.equal(view.queryByTestId("workbench-right-panel-badge"), null, "badge hides when right panel is expanded");
+  } finally {
+    window.localStorage.removeItem(MANUAL_COLUMNS_STORAGE_KEY);
+    view.unmount();
+  }
 });

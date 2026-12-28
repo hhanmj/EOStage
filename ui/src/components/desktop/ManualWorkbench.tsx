@@ -12,6 +12,8 @@ import {
   X,
   Map as MapIcon,
   Trash2,
+  PanelLeft,
+  PanelRight,
   PanelRightClose,
   Eye,
   EyeOff,
@@ -62,6 +64,8 @@ import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import { modShortcut } from "@/lib/platformShortcuts";
+import type { WorkbenchPanelToggles } from "./DesktopTitlebar";
 import { useI18n } from "@/i18n";
 import type {
   RequiredRuntimeComponentId,
@@ -406,6 +410,10 @@ export interface ManualWorkbenchProps {
   onMapTerrainEnabledChange?: (enabled: boolean) => void;
   mapPlaceLabelMode?: PlaceLabelMode;
   onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** When true, panel toggle icons are rendered in DesktopTitlebar instead of the local top strip. */
+  panelTogglesInTitlebar?: boolean;
+  /** Reports current left/right panel toggle state & callbacks to the host titlebar. */
+  onPanelTogglesChange?: (toggles: WorkbenchPanelToggles) => void;
 }
 
 export function ManualWorkbench({
@@ -578,6 +586,8 @@ export function ManualWorkbench({
   onMapTerrainEnabledChange,
   mapPlaceLabelMode,
   onMapPlaceLabelModeChange,
+  panelTogglesInTitlebar = false,
+  onPanelTogglesChange,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -813,6 +823,62 @@ export function ManualWorkbench({
       return next;
     });
   }, [containerWidth]);
+
+  const toggleSearchColumn = useCallback(() => {
+    if (columnLayout.collapsed.search) {
+      expandColumn("search");
+    } else {
+      collapseColumn("search");
+    }
+  }, [columnLayout.collapsed.search, expandColumn, collapseColumn]);
+
+  const toggleResultsColumn = useCallback(() => {
+    if (columnLayout.collapsed.results) {
+      expandColumn("results");
+    } else {
+      collapseColumn("results");
+    }
+  }, [columnLayout.collapsed.results, expandColumn, collapseColumn]);
+
+  const toggleSearchRef = React.useRef(toggleSearchColumn);
+  toggleSearchRef.current = toggleSearchColumn;
+  const toggleResultsRef = React.useRef(toggleResultsColumn);
+  toggleResultsRef.current = toggleResultsColumn;
+
+  const stableToggleSearch = useCallback(() => toggleSearchRef.current(), []);
+  const stableToggleResults = useCallback(() => toggleResultsRef.current(), []);
+
+  // Global Cmd/Ctrl+[ and Cmd/Ctrl+] shortcuts for left/right workbench sidebars.
+  // Strictly ignore keystrokes when focus is inside text inputs or editable elements.
+  React.useEffect(() => {
+    if (!isVisible || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.shiftKey) return;
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (event.key !== "[" && event.key !== "]") return;
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable ||
+          (typeof target.closest === "function" && Boolean(target.closest("[contenteditable]:not([contenteditable='false'])")))
+        ) {
+          return;
+        }
+      }
+      event.preventDefault();
+      if (event.key === "[") {
+        toggleSearchRef.current();
+      } else {
+        toggleResultsRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isVisible]);
 
   React.useEffect(() => {
     if (forceExpandSearchSignal > 0) {
@@ -1313,6 +1379,26 @@ export function ManualWorkbench({
       ? allMatchSummary(counts.headline, scenes, rowStates || new Map(), excludedSceneIds ?? new Set())
       : checkedSummary(checkedScenes ?? scenes, checkedSceneIds);
   }, [allMatchingSelected, counts.headline, scenes, rowStates, excludedSceneIds, checkedScenes, checkedSceneIds, locale]);
+
+  const rightBadgeCount = Math.max(counts.headline, scenes.length, summary.count);
+
+  React.useEffect(() => {
+    if (!onPanelTogglesChange) return;
+    onPanelTogglesChange({
+      leftOpen: !columnLayout.collapsed.search,
+      onToggleLeft: stableToggleSearch,
+      rightOpen: !columnLayout.collapsed.results,
+      onToggleRight: stableToggleResults,
+      rightBadgeCount,
+    });
+  }, [
+    onPanelTogglesChange,
+    columnLayout.collapsed.search,
+    columnLayout.collapsed.results,
+    rightBadgeCount,
+    stableToggleSearch,
+    stableToggleResults,
+  ]);
 
   // W5-3e: 悬停高亮、同轨同幅分堆、快视图与点选定位（统一复用 useWorkbenchMapPreview）
   const [adminPreviewGeometry, setAdminPreviewGeometry] = useState<Record<string, unknown> | null>(null);
@@ -1923,36 +2009,74 @@ export function ManualWorkbench({
           data-collapsed="false"
           className="relative min-w-0 flex-1 h-full flex flex-col overflow-visible bg-sp-canvas z-10"
         >
-          {/* 检索栏收起时的边缘箭头展开把手：与右侧及智能体地图收起把手统一交互风格 */}
-          {columnLayout.collapsed.search && (
-            <button
-              type="button"
-              data-testid="expand-search-column-btn"
-              onClick={() => expandColumn("search")}
-              aria-label={t("mapWorkbench.conditions.expandSearch")}
-              title={t("mapWorkbench.conditions.expandSearch")}
-              className="sp-magnetic-peek-right absolute left-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-r-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-r border-sp-line flex flex-col items-center justify-center cursor-pointer transition-colors group"
+          {!panelTogglesInTitlebar && (
+            <div
+              data-testid="manual-workbench-panel-toggles"
+              className="flex h-8 shrink-0 items-center justify-between border-b border-sp-line/70 bg-sp-canvas px-1.5"
             >
-              <ChevronRight className="w-3.5 h-3.5 sp-peek-arrow" />
-            </button>
-          )}
-
-          {/* 结果栏收起时的右侧边缘箭头展开把手：统一 Agent 地图收起把手的侧边吸附风格并保留 z-[1001] */}
-          {columnLayout.collapsed.results && (
-            <button
-              type="button"
-              data-testid="expand-results-column-btn"
-              onClick={() => expandColumn("results")}
-              aria-label={t("mapWorkbench.results.expand")}
-              title={
-                summary.count > 0
-                  ? `${t("mapWorkbench.results.expand")} (${summary.count})`
-                  : t("mapWorkbench.results.expand")
-              }
-              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-pointer transition-colors group"
-            >
-              <ChevronLeft className="w-3.5 h-3.5 sp-peek-arrow" />
-            </button>
+              <button
+                type="button"
+                data-testid="workbench-toggle-left-panel-btn"
+                onClick={stableToggleSearch}
+                aria-expanded={!columnLayout.collapsed.search}
+                aria-pressed={!columnLayout.collapsed.search}
+                aria-label={
+                  columnLayout.collapsed.search
+                    ? t("mapWorkbench.panelToggles.showLeftPanel")
+                    : t("mapWorkbench.panelToggles.hideLeftPanel")
+                }
+                title={`${
+                  columnLayout.collapsed.search
+                    ? t("mapWorkbench.panelToggles.showLeftPanel")
+                    : t("mapWorkbench.panelToggles.hideLeftPanel")
+                } (${modShortcut("[")})`}
+                className={cn(
+                  "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-colors motion-reduce:transition-none cursor-pointer",
+                  !columnLayout.collapsed.search
+                    ? "bg-black/[0.075] text-[#18181b] dark:bg-white/[0.10] dark:text-white"
+                    : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+                )}
+              >
+                <PanelLeft className="h-[15px] w-[15px] stroke-[1.75]" />
+              </button>
+              <button
+                type="button"
+                data-testid="workbench-toggle-right-panel-btn"
+                onClick={stableToggleResults}
+                aria-expanded={!columnLayout.collapsed.results}
+                aria-pressed={!columnLayout.collapsed.results}
+                aria-label={
+                  columnLayout.collapsed.results
+                    ? t("mapWorkbench.panelToggles.showRightPanel")
+                    : t("mapWorkbench.panelToggles.hideRightPanel")
+                }
+                title={
+                  columnLayout.collapsed.results && rightBadgeCount > 0
+                    ? `${t("mapWorkbench.panelToggles.showRightPanel")} (${rightBadgeCount}) (${modShortcut("]")})`
+                    : `${
+                        columnLayout.collapsed.results
+                          ? t("mapWorkbench.panelToggles.showRightPanel")
+                          : t("mapWorkbench.panelToggles.hideRightPanel")
+                      } (${modShortcut("]")})`
+                }
+                className={cn(
+                  "relative flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] transition-colors motion-reduce:transition-none cursor-pointer",
+                  !columnLayout.collapsed.results
+                    ? "bg-black/[0.075] text-[#18181b] dark:bg-white/[0.10] dark:text-white"
+                    : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+                )}
+              >
+                <PanelRight className="h-[15px] w-[15px] stroke-[1.75]" />
+                {columnLayout.collapsed.results && rightBadgeCount > 0 && (
+                  <span
+                    data-testid="workbench-right-panel-badge"
+                    className="pointer-events-none absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] font-mono text-xs font-semibold leading-[16px] text-center tabular-nums"
+                  >
+                    {rightBadgeCount > 99 ? "99+" : rightBadgeCount}
+                  </span>
+                )}
+              </button>
+            </div>
           )}
 
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -1980,7 +2104,7 @@ export function ManualWorkbench({
             }}
             aria-label={t("mapWorkbench.map.close")}
             title={t("mapWorkbench.map.close")}
-            className="absolute top-3 right-3 z-[600] w-8 h-8 rounded-full bg-sp-surface/90 hover:bg-sp-surface border border-sp-line shadow-card flex items-center justify-center text-sp-text-secondary hover:text-sp-text cursor-pointer transition-colors"
+            className="absolute top-3 right-3 z-[820] w-8 h-8 rounded-full bg-sp-surface/90 hover:bg-sp-surface border border-sp-line shadow-card flex items-center justify-center text-sp-text-secondary hover:text-sp-text cursor-pointer transition-colors"
           >
             <X className="w-4 h-4" />
           </button>

@@ -210,7 +210,7 @@ test("UI Polish Audit - 6 大交互细节核验与端到端测试套件", async 
   await t.test("3. Agent 界面在地图收起后显示一键展开手柄按钮，点击触发展开", async () => {
     let panelOpenRequested = false;
 
-    const { getByTestId } = render(
+    const { queryByTestId } = render(
       <DesktopAgentWorkbench
         panelOpen={false}
         onPanelOpenChange={(open) => {
@@ -221,11 +221,8 @@ test("UI Polish Audit - 6 大交互细节核验与端到端测试套件", async 
       />
     );
 
-    const handle = getByTestId("agent-expand-map-handle");
-    assert.ok(handle, "必须存在 agent-expand-map-handle 按钮");
-
-    fireEvent.click(handle);
-    assert.equal(panelOpenRequested, true, "点击展开手柄应请求打开地图面板");
+    assert.equal(queryByTestId("agent-expand-map-handle"), null, "Agent 分屏中腰白耳朵应已移除");
+    assert.equal(panelOpenRequested, false);
   });
 
   // 4. 模型设置协议名称规范与弹窗遮罩
