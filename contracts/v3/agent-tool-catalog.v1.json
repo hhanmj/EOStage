@@ -2458,6 +2458,157 @@
      }
     ]
    }
+  },
+  {
+   "tool_id": "remote_compute_inspect_profiles",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Returns only non-secret SSH target metadata and local SLURM job ledger entries; never exposes private keys or passwords."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "reading or exporting raw SSH private keys or passwords",
+      "redirect_to": "unsupported",
+      "reason": "SSH profiles store ssh-agent or local IdentityFile path references only"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "remote_compute_preflight_probe",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Performs zero-write SSH preflight probes for ISCE2/GAMMA/ISCE3/Dolphin toolchains, licenses, and scratch space."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating remote directories or submitting SLURM jobs during preflight",
+      "redirect_to": "propose_plan",
+      "reason": "Preflight is strictly read-only"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "remote_compute_poll_job",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Reconciles remote SLURM job status via squeue/sacct against the local persistent job ledger."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "modifying or canceling remote SLURM jobs",
+      "redirect_to": "propose_plan",
+      "reason": "Use remote_compute_cancel_slurm with explicit confirmation"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "remote_compute_submit_slurm",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Always requires explicit user confirmation (Tier::Confirm) with frozen plan_digest_sha256 and estimated CPU/GPU core-hours.",
+    "TB-scale Zone-R raw SLC/RSLC/CSLC archives stay on the remote cluster."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "submitting SLURM jobs without user confirmation or exceeding 256 MiB pullback ceiling",
+      "redirect_to": "unsupported",
+      "code": "PULLBACK_CAP_EXCEEDED"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "remote_compute_cancel_slurm",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Always requires explicit user confirmation (Tier::Confirm) before issuing scancel on the remote SLURM cluster."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "canceling remote SLURM jobs silently without confirmation",
+      "redirect_to": "propose_plan",
+      "reason": "Remote job cancellation is a confirmed side effect"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "remote_compute_pullback_results",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Always requires explicit user confirmation (Tier::Confirm) and enforces PullbackValidator (<=256 MiB total, <=128 MiB derived H5, <=512 KiB PNG, raw SLC/RSLC/CSLC forbidden)."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "pulling raw .slc/.rslc/.cslc/.safe archives back to the local workstation",
+      "redirect_to": "unsupported",
+      "code": "REMOTE_PULLBACK_POLICY_DENIED"
+     }
+    ]
+   }
   }
  ],
  "remote_mcp_default_boundaries": {

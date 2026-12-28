@@ -91,6 +91,7 @@ pub struct InsarAssistantRuntime {
     pub project_state: InsarProjectRuntimeState,
     pub ifg_state: IfgManifestRuntimeState,
     pub mintpy_runtime: InsarMintpyRuntimeState,
+    pub remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState,
     emitter: Arc<std::sync::Mutex<Option<InsarEventEmitter>>>,
 }
 
@@ -114,8 +115,17 @@ impl InsarAssistantRuntime {
             project_state,
             ifg_state,
             mintpy_runtime,
+            remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState::new(),
             emitter: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn with_remote_compute_state(
+        mut self,
+        remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState,
+    ) -> Self {
+        self.remote_compute_state = remote_compute_state;
+        self
     }
 
     pub fn set_emitter(&self, emitter: InsarEventEmitter) {

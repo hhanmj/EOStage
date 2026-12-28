@@ -258,6 +258,81 @@ impl IfgManifestRuntimeState {
         }
     }
 
+    /// Registers a validated remote HPC pullback stack into the local IFG manifest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_remote_pullback_stack(
+        &self,
+        data_dir: &Path,
+        stack_id: &str,
+        display_name: &str,
+        engine_label: &str,
+        remote_job_id: &str,
+        stack_dir: &Path,
+        handoff_dir: &Path,
+        primary_product_path: Option<&Path>,
+        total_bytes: u64,
+        mintpy_ready: bool,
+    ) -> Result<String, ShellError> {
+        let now = now_rfc3339();
+        let stack_dir_str = stack_dir.to_string_lossy().into_owned();
+        let handoff_dir_str = handoff_dir.to_string_lossy().into_owned();
+        let stack = IfgStackRecord {
+            stack_id: stack_id.to_owned(),
+            name: display_name.to_owned(),
+            source_kind: IfgSourceKind::RemoteHpc,
+            product_family: Some(IfgProductFamily::InterferogramStack),
+            source_deployment: Some(engine_label.to_owned()),
+            root_dir: Some(stack_dir_str.clone()),
+            workspace_dir: Some(handoff_dir_str),
+            geometry_status: IfgGeometryStatus::Ready,
+            geometry_detail: Some(format!("Remote HPC pullback ({engine_label})")),
+            crs_epsg: None,
+            common_bounds: None,
+            needs_clip_align: Some(false),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let product = IfgProductEntry {
+            product_id: format!("remote_hpc:{}:{}", engine_label, sha256_hex12(stack_id)),
+            stack_id: stack_id.to_owned(),
+            source_kind: IfgSourceKind::RemoteHpc,
+            display_name: display_name.to_owned(),
+            original_zip_path: None,
+            unpacked_dir: Some(stack_dir_str),
+            product_file_path: primary_product_path.map(|p| p.to_string_lossy().into_owned()),
+            product_level_tag: Some("REMOTE_HPC".to_owned()),
+            checksum_sha256: None,
+            size_bytes: total_bytes,
+            date1: None,
+            date2: None,
+            temporal_baseline_days: None,
+            job_type: Some(engine_label.to_owned()),
+            source_job_id: Some(remote_job_id.to_owned()),
+            source_deployment: Some(engine_label.to_owned()),
+            source_batch_name: Some(display_name.to_owned()),
+            bperp_m: None,
+            layers: IfgLayerPresence {
+                mintpy_ready,
+                ..IfgLayerPresence::default()
+            },
+            disk_status: IfgDiskStatus::Ready,
+            original_zip_exists: false,
+            unpacked_dir_exists: stack_dir.exists(),
+            status_detail: Some(format!("Validated remote pullback ({engine_label})")),
+            registered_at: now.clone(),
+            last_verified_at: Some(now),
+        };
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = load_manifest_store_unlocked(data_dir)?;
+        upsert_stack_record(&mut store.stacks, stack);
+        upsert_product_entry_preserving_unpacked(&mut store.products, product);
+        write_atomic_json(&data_dir.join(IFG_MANIFEST_FILENAME), &store)?;
+        Ok(stack_id.to_owned())
+    }
+
     pub fn list_manifests(&self, data_dir: &Path) -> Result<IfgManifestListResponse, ShellError> {
         let reconciled = self.reconcile_from_hyp3_store(data_dir).unwrap_or(0);
         self.list_manifests_inner(data_dir, reconciled)
@@ -1175,6 +1250,7 @@ pub enum IfgSourceKind {
     Opera,
     Egms,
     LocalIsce,
+    RemoteHpc,
 }
 
 /// Canonical localized/human display label for an interferogram product source kind.
@@ -1189,6 +1265,7 @@ pub fn ifg_source_display_label(kind: IfgSourceKind) -> &'static str {
         IfgSourceKind::Opera => "OPERA DISP-S1",
         IfgSourceKind::Egms => "EGMS",
         IfgSourceKind::LocalIsce => "Local ISCE2",
+        IfgSourceKind::RemoteHpc => "Remote SSH/SLURM HPC",
     }
 }
 

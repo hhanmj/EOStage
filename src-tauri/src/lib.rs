@@ -51,6 +51,9 @@ mod oauth_login;
 pub mod open_science_commands;
 pub mod pmtiles_writer;
 pub mod qgis_interop;
+mod remote_compute_agent_tools;
+mod remote_compute_commands;
+mod remote_pullback_bridge;
 pub mod terrain_shading;
 mod transfer_engine_commands;
 pub mod ui_smoke;
@@ -2182,11 +2185,13 @@ fn run_desktop_with_application_service(
     let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
     let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
     let insar_project_state = insar_project::InsarProjectRuntimeState::new();
+    let remote_compute_runtime = remote_compute_commands::RemoteComputeRuntimeState::new();
     let insar_assistant_runtime = insar_assistant_tools::InsarAssistantRuntime::new(
         insar_project_state.clone(),
         ifg_manifest_state.clone(),
         insar_mintpy_runtime.clone(),
-    );
+    )
+    .with_remote_compute_state(remote_compute_runtime.clone());
     let agent_state = agent::AgentHostState::new(
         state.agent_application(),
         hyp3_state.clone(),
@@ -2201,6 +2206,7 @@ fn run_desktop_with_application_service(
         .manage(insar_mintpy_runtime)
         .manage(insar_project_state)
         .manage(insar_burst_safe_runtime)
+        .manage(remote_compute_runtime)
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
@@ -2506,6 +2512,12 @@ fn run_desktop_with_application_service(
                         .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
                     {
                         burst_safe_state.cancel_all_runs();
+                    }
+                    if let Some(rc_state) = window
+                        .app_handle()
+                        .try_state::<remote_compute_commands::RemoteComputeRuntimeState>()
+                    {
+                        rc_state.cancel_all_local_ssh();
                     }
                     if let Some(cr_state) = window
                         .app_handle()
@@ -3022,6 +3034,15 @@ fn run_desktop_with_application_service(
             commands::insar_preflight_local_sbas_stack,
             commands::insar_run_local_sbas_stack,
             commands::insar_cancel_local_sbas_stack,
+            remote_compute_commands::remote_compute_profile_list,
+            remote_compute_commands::remote_compute_profile_upsert,
+            remote_compute_commands::remote_compute_profile_delete,
+            remote_compute_commands::remote_compute_preflight,
+            remote_compute_commands::remote_compute_submit,
+            remote_compute_commands::remote_compute_poll,
+            remote_compute_commands::remote_compute_cancel,
+            remote_compute_commands::remote_compute_pullback,
+            remote_compute_commands::remote_compute_list_jobs,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

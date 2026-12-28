@@ -1070,6 +1070,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         tools.extend(crate::hyp3_agent::extension_tools());
         tools.extend(crate::insar_assistant_tools::extension_tools());
+        tools.extend(crate::remote_compute_agent_tools::extension_tools());
         if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
             .is_none_or(|v| v != "1")
         {
@@ -1525,6 +1526,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if let Some(denied) = crate::insar_assistant_tools::validate_input(tool_id, input) {
             return Some(denied);
         }
+        if let Some(denied) = crate::remote_compute_agent_tools::validate_input(tool_id, input) {
+            return Some(denied);
+        }
         let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
@@ -1692,6 +1696,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if crate::insar_assistant_tools::is_insar_tool(tool_id) {
             return crate::insar_assistant_tools::annotate_plan_step(tool_id, host_input);
         }
+        if crate::remote_compute_agent_tools::is_remote_compute_tool(tool_id) {
+            return crate::remote_compute_agent_tools::annotate_plan_step(tool_id, host_input);
+        }
         if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
             let Some(data_dir) = self.inner.data_root() else {
                 return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1768,7 +1775,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
     }
     fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
-        if crate::insar_assistant_tools::is_read_only(tool_id) {
+        if crate::insar_assistant_tools::is_read_only(tool_id)
+            || crate::remote_compute_agent_tools::is_read_only(tool_id)
+        {
             return true;
         }
         if tool_id.starts_with("mcp__") {
@@ -1824,6 +1833,42 @@ impl UnifiedApplication for DesktopGeeAgentService {
             };
             return Some(Ok(crate::insar_assistant_tools::execute(
                 tool_id, &clean, &data_dir, &runtime,
+            )));
+        }
+        if tool_id.starts_with("remote_compute_")
+            && crate::remote_compute_agent_tools::is_remote_compute_tool(tool_id)
+        {
+            if let Some(denied) = crate::remote_compute_agent_tools::validate_input(tool_id, input)
+            {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::remote_compute_agent_tools::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                    obj.remove(crate::insar_assistant_tools::PLAN_DIGEST_FIELD);
+                }
+                clean
+            };
+            let Some(data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let rc_state = self
+                .insar_runtime
+                .as_ref()
+                .map(|r| r.remote_compute_state.clone())
+                .unwrap_or_default();
+            return Some(Ok(crate::remote_compute_agent_tools::execute(
+                tool_id,
+                &clean,
+                &data_dir,
+                &rc_state,
+                self.insar_runtime.as_ref(),
             )));
         }
         if tool_id.starts_with("hyp3_") {
@@ -2354,6 +2399,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str(crate::hyp3_agent::HYP3_AGENT_SYSTEM_PROMPT);
     prompt.push_str("\n\n");
     prompt.push_str(crate::insar_assistant_tools::INSAR_ASSISTANT_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::remote_compute_agent_tools::REMOTE_COMPUTE_SYSTEM_PROMPT);
     prompt.push_str("\n\n");
     if gee_active {
         prompt.push_str(GEE_AGENT_SYSTEM_PROMPT);
@@ -10513,8 +10560,8 @@ data: [DONE]
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
-        // + 7 InSAR assistant tools (Phase 3B) + 1 geo_compute
-        assert_eq!(tools.len(), 38);
+        // + 7 InSAR assistant tools (Phase 3B) + 6 remote compute tools + 1 geo_compute
+        assert_eq!(tools.len(), 44);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));

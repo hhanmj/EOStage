@@ -109,6 +109,19 @@ pub enum InsarL2EngineKind {
     Hyp3Cloud,
     NisarL2Local,
     ExternalIngest,
+    RemoteSshSlurm,
+}
+
+/// Non-secret remote HPC compute binding persisted inside an InSAR project manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteComputeProjectBinding {
+    pub profile_id: String,
+    pub engine_kind: String,
+    pub remote_work_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_slurm_job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +371,8 @@ pub struct InsarProjectManifest {
     pub aoi_summary: Option<InsarProjectAoiSummary>,
     #[serde(default)]
     pub param_overrides: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_compute_binding: Option<RemoteComputeProjectBinding>,
     #[serde(default)]
     pub runs: Vec<InsarProjectRunEntry>,
 }
@@ -4001,6 +4016,7 @@ pub fn create_project(
         local_sbas_inputs: None,
         aoi_summary: req.aoi_summary.clone(),
         param_overrides: BTreeMap::new(),
+        remote_compute_binding: None,
         runs: Vec::new(),
     };
 
@@ -4009,6 +4025,38 @@ pub fn create_project(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     save_manifest_to_root(&canon_root, &manifest)?;
+    let mut index = load_index_unlocked(data_dir)?;
+    upsert_index_entry(&mut index, &manifest);
+    save_index_unlocked(data_dir, &index)?;
+    Ok(manifest)
+}
+
+/// Links a validated remote SSH/SLURM pullback run into an existing InSAR project manifest.
+#[allow(clippy::too_many_arguments)]
+pub fn register_remote_pullback_run(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    project_root: &Path,
+    linked_manifest_id: &str,
+    linked_mintpy_workspace_dir: Option<&str>,
+    binding: RemoteComputeProjectBinding,
+    run_entry: InsarProjectRunEntry,
+) -> Result<InsarProjectManifest, ShellError> {
+    let _guard = state
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut manifest = load_manifest_from_root(project_root)?;
+    manifest.active_l2_engine = InsarL2EngineKind::RemoteSshSlurm;
+    manifest.linked_manifest_id = Some(linked_manifest_id.to_owned());
+    if let Some(ws) = linked_mintpy_workspace_dir {
+        manifest.linked_mintpy_workspace_dir = Some(ws.to_owned());
+    }
+    manifest.remote_compute_binding = Some(binding);
+    manifest.runs.retain(|r| r.run_id != run_entry.run_id);
+    manifest.runs.push(run_entry);
+    manifest.updated_at = now_rfc3339();
+    save_manifest_to_root(project_root, &manifest)?;
     let mut index = load_index_unlocked(data_dir)?;
     upsert_index_entry(&mut index, &manifest);
     save_index_unlocked(data_dir, &index)?;
