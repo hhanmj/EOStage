@@ -772,6 +772,9 @@ export function s1BurstEsdNeighborToSceneRow(
         : undefined,
     footprint_geojson: item.footprint_geojson ?? null,
     footprint_bbox: footprintBbox,
+    ...(typeof item.anchor_source_item_id === "string" && item.anchor_source_item_id.trim()
+      ? { anchor_source_item_id: item.anchor_source_item_id.trim() }
+      : {}),
     ...(item.parent_scene_id
       ? {
           native_metadata: {
@@ -783,7 +786,7 @@ export function s1BurstEsdNeighborToSceneRow(
           },
         }
       : {}),
-  };
+  } as SceneRow;
 }
 
 /**

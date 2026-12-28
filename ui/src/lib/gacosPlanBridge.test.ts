@@ -339,3 +339,102 @@ test("non-burst Sentinel-1 SLC multi-page all_matching scene_coverage merges Pag
     clearTestDesktopShellBridge();
   }
 });
+
+test("executeCompanionGacosRequest preserves anchor_source_item_id on marked s1_esd_asf_neighbor snapshots for online_selected", async () => {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@/")) {
+        const rel = specifier.slice(2);
+        const withExt = /\.[a-z]+$/i.test(rel) ? rel : `${rel}.ts`;
+        return { url: new URL(`../${withExt}`, import.meta.url).href, shortCircuit: true };
+      }
+      if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.[a-z]+(\?.*)?$/i.test(specifier)) {
+        return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  let executeCompanionGacosRequest: typeof import("./companionGacosFlow.ts").executeCompanionGacosRequest;
+  let s1BurstEsdNeighborToSceneRow: typeof import("./s1BurstSafePlanFallback.ts").s1BurstEsdNeighborToSceneRow;
+  try {
+    ({ executeCompanionGacosRequest } = await import("./companionGacosFlow.ts"));
+    ({ s1BurstEsdNeighborToSceneRow } = await import("./s1BurstSafePlanFallback.ts"));
+  } finally {
+    hooks.deregister();
+  }
+
+  const globalAoiRef: { current: Record<string, unknown> | null } = { current: null };
+  const planCalls: Array<Record<string, unknown>> = [];
+  await importBridgeForTest(globalAoiRef, planCalls);
+  try {
+    const anchorId = "S1A_135050_IW1_20250501T000001_VV_E764-BURST";
+    const neighborId = "S1A_135051_IW1_20250501T000004_VV_E764-BURST";
+    const neighborItem = {
+      product_id: neighborId,
+      anchor_source_item_id: anchorId,
+      direction: "+1",
+      acquisition_date: "2025-05-01",
+      acquisition_datetime: "2025-05-01T00:00:04Z",
+      relative_orbit: 157,
+      pass_direction: "ASCENDING",
+      subswath: "IW1",
+      polarization: "VV",
+      relative_burst_id: 135051,
+      tiff_url: "https://datapool.asf.alaska.edu/BURST/neighbor.tiff",
+      tiff_file_name: "neighbor.tiff",
+      tiff_size_bytes: 1024,
+      xml_url: "https://datapool.asf.alaska.edu/BURST/neighbor.xml",
+      xml_file_name: "neighbor.xml",
+      bbox: [100.1, 20.1, 100.5, 20.5] as [number, number, number, number],
+    };
+    const neighborRow = s1BurstEsdNeighborToSceneRow(neighborItem);
+    assert.equal(
+      (neighborRow as Record<string, unknown>).anchor_source_item_id,
+      anchorId,
+      "s1BurstEsdNeighborToSceneRow must preserve anchor_source_item_id",
+    );
+
+    const anchorRow = {
+      scene_id: anchorId,
+      product_key: anchorId,
+      product_id: anchorId,
+      dataset: "SLC-BURST",
+      provider: "asf.catalog",
+      acquisition_datetime: "2025-05-01T00:00:01Z",
+      footprint_bbox: { west: 100.0, south: 20.0, east: 100.4, north: 20.4, crs: "EPSG:4326" },
+    };
+
+    const outcome = await executeCompanionGacosRequest({
+      outputRoot: "/tmp/gacos-esd-selected",
+      batchId: "batch-s1-esd-selected",
+      selectionScope: "selected",
+      itemIds: [anchorId, neighborId],
+      scenes: [anchorRow as never, neighborRow],
+      extentMode: "scene_coverage",
+      envelopeScenes: true,
+      studyAreaName: "Selected S1 ESD",
+      extraS1EsdBursts: [
+        {
+          product_id: neighborId,
+          anchor_source_item_id: anchorId,
+          acquisition_datetime: "2025-05-01T00:00:04Z",
+          bbox: [100.1, 20.1, 100.5, 20.5],
+        },
+      ],
+    });
+
+    assert.equal(outcome.ok, true);
+    assert.equal(planCalls.length, 1);
+    const snapshotScenes = (planCalls[0]?.snapshot_scenes ?? []) as Array<Record<string, unknown>>;
+    const markedNeighbors = snapshotScenes.filter((s) => s.s1_esd_asf_neighbor === true);
+    assert.equal(markedNeighbors.length, 1);
+    assert.equal(markedNeighbors[0]?.scene_id, neighborId);
+    assert.equal(markedNeighbors[0]?.anchor_source_item_id, anchorId);
+    const extraScenes = (planCalls[0]?.extra_scenes ?? []) as Array<Record<string, unknown>>;
+    assert.equal(extraScenes.length, 1);
+    assert.equal(extraScenes[0]?.scene_id, neighborId);
+    assert.equal(extraScenes[0]?.anchor_source_item_id, anchorId);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

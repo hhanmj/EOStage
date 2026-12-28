@@ -630,6 +630,123 @@ pub fn compute_s1_burst_safe_companion_bbox(
     any.then_some([west, south, east, north])
 }
 
+fn normalize_wrapped_lon_west(lon: f64) -> f64 {
+    let norm = if (-180.0..=180.0).contains(&lon) {
+        lon
+    } else {
+        (lon + 180.0).rem_euclid(360.0) - 180.0
+    };
+    if (norm - 180.0).abs() <= 1e-12 {
+        -180.0
+    } else {
+        norm
+    }
+}
+
+fn normalize_wrapped_lon_east(lon: f64) -> f64 {
+    let norm = if (-180.0..=180.0).contains(&lon) {
+        lon
+    } else {
+        (lon + 180.0).rem_euclid(360.0) - 180.0
+    };
+    if (norm + 180.0).abs() <= 1e-12 {
+        180.0
+    } else {
+        norm
+    }
+}
+
+/// Computes the minimal-width bounding box `[west, south, east, north]` in wrapped
+/// longitude space across `bboxes`. Antimeridian-spanning inputs such as
+/// `[179, 0, 180, 1]` and `[-180, 0, -179, 1]` yield `[179, 0, -179, 1]`
+/// (`west > east`) rather than a 360-degree `[-180, 0, 180, 1]` box.
+pub(crate) fn union_wrapped_bboxes(bboxes: impl IntoIterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
+    let mut south = f64::INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut lon_arcs: Vec<(f64, f64)> = Vec::new();
+    let mut any = false;
+    let mut full_world = false;
+
+    for [w, s, e, n] in bboxes {
+        if ![w, s, e, n].into_iter().all(f64::is_finite) || s >= n || (w - e).abs() <= 1e-12 {
+            continue;
+        }
+        any = true;
+        south = south.min(s);
+        north = north.max(n);
+        let span = if w < e { e - w } else { (e + 360.0) - w };
+        if span >= 360.0 - 1e-12 {
+            full_world = true;
+            continue;
+        }
+        let start = w.rem_euclid(360.0);
+        let end = start + span;
+        if end <= 360.0 {
+            lon_arcs.push((start, end));
+        } else {
+            lon_arcs.push((start, 360.0));
+            lon_arcs.push((0.0, end - 360.0));
+        }
+    }
+
+    if !any {
+        return None;
+    }
+    if full_world || lon_arcs.is_empty() {
+        return Some([-180.0, south, 180.0, north]);
+    }
+
+    lon_arcs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(lon_arcs.len());
+    for (start, end) in lon_arcs {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1e-12 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let (u_start, u_end) = if merged.len() == 1 {
+        merged[0]
+    } else {
+        // Pick the complement of the largest uncovered gap on the 360-degree circle.
+        let mut best_gap = -1.0_f64;
+        let mut best_arc = (merged[0].0, merged[merged.len() - 1].1);
+        for i in 0..merged.len() {
+            let next_i = (i + 1) % merged.len();
+            let gap = if next_i == 0 {
+                (merged[0].0 + 360.0) - merged[i].1
+            } else {
+                merged[next_i].0 - merged[i].1
+            };
+            if gap > best_gap {
+                best_gap = gap;
+                let arc_start = merged[next_i].0;
+                let arc_end = if next_i == 0 {
+                    merged[i].1
+                } else {
+                    merged[i].1 + 360.0
+                };
+                best_arc = (arc_start, arc_end);
+            }
+        }
+        best_arc
+    };
+
+    if u_end - u_start >= 360.0 - 1e-12 {
+        return Some([-180.0, south, 180.0, north]);
+    }
+
+    Some([
+        normalize_wrapped_lon_west(u_start),
+        south,
+        normalize_wrapped_lon_east(u_end),
+        north,
+    ])
+}
+
 /// The seam W1 fills: `create_task` installs
 /// `account_sessions::AccountSessionPreflight`, which establishes or refreshes
 /// every required account session before a task row exists.
@@ -4150,16 +4267,13 @@ impl ApplicationService {
                 .then_with(|| a.pass_direction.cmp(&b.pass_direction))
         });
 
-        let mut companion_union_bbox: Option<[f64; 4]> = None;
+        let mut companion_bboxes = Vec::new();
         let mut companion_dates_set = BTreeSet::new();
         let mut s1_burst_items = Vec::new();
         for item in &admissible_items {
             let item_bbox = extract_snapshot_item_bbox(item);
-            if let Some([w, s, e, n]) = item_bbox {
-                companion_union_bbox = Some(match companion_union_bbox {
-                    Some([cw, cs, ce, cn]) => [cw.min(w), cs.min(s), ce.max(e), cn.max(n)],
-                    None => [w, s, e, n],
-                });
+            if let Some(bbox) = item_bbox {
+                companion_bboxes.push(bbox);
             }
             let acq_dt = item
                 .acquisition_datetime
@@ -4256,6 +4370,7 @@ impl ApplicationService {
             }
         }
 
+        let companion_union_bbox = union_wrapped_bboxes(companion_bboxes);
         let preview = BatchAllMatchPreview {
             batch_id: batch_id.to_owned(),
             revision,
@@ -7486,5 +7601,54 @@ mod all_match_tests {
                 "unexpected serde error for {forbidden_key}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn union_wrapped_bboxes_produces_tight_antimeridian_crossing_envelope() {
+        let east_of_idl = [179.0, 0.0, 180.0, 1.0];
+        let west_of_idl = [-180.0, 0.0, -179.0, 1.0];
+        assert_eq!(
+            union_wrapped_bboxes([east_of_idl, west_of_idl]),
+            Some([179.0, 0.0, -179.0, 1.0])
+        );
+        // Order independent
+        assert_eq!(
+            union_wrapped_bboxes([west_of_idl, east_of_idl]),
+            Some([179.0, 0.0, -179.0, 1.0])
+        );
+        // Disjoint scenes straddling the antimeridian still pick the minimal arc
+        assert_eq!(
+            union_wrapped_bboxes([[179.0, 0.0, 179.5, 1.0], [-179.5, 0.0, -179.0, 1.0]]),
+            Some([179.0, 0.0, -179.0, 1.0])
+        );
+        // Already-crossing bbox merges cleanly with an adjacent normal bbox
+        assert_eq!(
+            union_wrapped_bboxes([[179.0, 0.0, -179.0, 1.0], [178.5, -0.5, 179.5, 0.5]]),
+            Some([178.5, -0.5, -179.0, 1.0])
+        );
+        // Ordinary non-crossing union unchanged
+        assert_eq!(
+            union_wrapped_bboxes([[105.0, 25.0, 105.5, 25.6], [105.3, 25.2, 105.8, 25.9]]),
+            Some([105.0, 25.0, 105.8, 25.9])
+        );
+        // Prime meridian crossing stays unwrapped
+        assert_eq!(
+            union_wrapped_bboxes([[-10.0, 1.0, 10.0, 2.0], [5.0, 0.0, 12.0, 3.0]]),
+            Some([-10.0, 0.0, 12.0, 3.0])
+        );
+        // Exact ±180 edges keep their side sign
+        assert_eq!(
+            union_wrapped_bboxes([[170.0, 0.0, 180.0, 1.0]]),
+            Some([170.0, 0.0, 180.0, 1.0])
+        );
+        assert_eq!(
+            union_wrapped_bboxes([[-180.0, 0.0, -170.0, 1.0]]),
+            Some([-180.0, 0.0, -170.0, 1.0])
+        );
+        // Full-circle union collapses to [-180, 180]
+        assert_eq!(
+            union_wrapped_bboxes([[0.0, -10.0, 180.0, 10.0], [-180.0, -10.0, 0.0, 10.0]]),
+            Some([-180.0, -10.0, 180.0, 10.0])
+        );
     }
 }

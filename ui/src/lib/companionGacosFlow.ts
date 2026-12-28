@@ -70,7 +70,10 @@ export function canonicalSentinel1SceneId(scene: SceneRow): string {
     return sarSceneId.trim();
   }
   if (typeof scene.file_name === "string" && scene.file_name.trim()) {
-    return scene.file_name.trim().replace(/\.(zip|safe)$/i, "");
+    const trimmedFileName = scene.file_name.trim();
+    if (/\.(zip|safe)$/i.test(trimmedFileName)) {
+      return trimmedFileName.replace(/\.(zip|safe)$/i, "");
+    }
   }
   const raw = (scene.scene_id || "").trim();
   if (raw.includes("::ITEM::")) {
@@ -106,7 +109,9 @@ export async function executeCompanionGacosRequest(
           : {}),
       ...(Array.isArray(b.bbox) && b.bbox.length === 4 ? { bbox: b.bbox } : {}),
     }));
-  const extraEsdIdSet = new Set(extraScenesPayload.map((s) => s.scene_id));
+  const extraEsdAnchorById = new Map<string, string>(
+    extraScenesPayload.map((s) => [s.scene_id, s.anchor_source_item_id])
+  );
   const useAllMatchingBatch =
     params.selectionScope === "all_matching" && Boolean(params.batchId?.trim());
 
@@ -144,10 +149,16 @@ export async function executeCompanionGacosRequest(
     const canonicalId = canonicalSentinel1SceneId(matched);
     if (!canonicalId) continue;
     if (!normalizedMap.has(canonicalId)) {
+      const extraAnchorId = extraEsdAnchorById.get(canonicalId);
       normalizedMap.set(canonicalId, {
         ...matched,
         scene_id: canonicalId,
-        ...(extraEsdIdSet.has(canonicalId) ? { s1_esd_asf_neighbor: true } : {}),
+        ...(extraAnchorId
+          ? {
+              s1_esd_asf_neighbor: true,
+              anchor_source_item_id: extraAnchorId,
+            }
+          : {}),
       } as SceneRow);
     }
   }
