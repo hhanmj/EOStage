@@ -8,18 +8,22 @@ import { t } from "../../../i18n/index.ts";
 import { middleTruncatePath } from "../../../lib/workspaceComputeBridge.ts";
 import {
   codeRunnerCancel, codeRunnerExecute, codeRunnerGetVersionDiff,
-  codeRunnerInspectScript, codeRunnerRollback, subscribeCodeRunnerArtifactUpdated,
-  subscribeCodeRunnerLogChunk, subscribeCodeRunnerStatus,
+  codeRunnerInspectScript, codeRunnerRollback,
 } from "../../../lib/codeRunnerClient.ts";
 import {
   buildCompactUnifiedDiff, reconcileInlineParamsFromCode,
   redactCodeRunnerDiagnosticText, syncInlineParamInCode,
   type CodeRunnerArtifactUpdatedEvent, type CodeRunnerFixContext,
-  type CodeRunnerReviewFinding, type ExecutableScriptArtifact, type LineDiffHunk,
+  type ExecutableScriptArtifact, type LineDiffHunk,
   type ScriptParameterBinding, type ScriptRevisionSnapshot,
 } from "../../../shell/api/codeRunnerTypes.ts";
 import { parsePythonTracebackLine, type CodeLanguage } from "./liteSyntaxTokenizer.ts";
 import { LiteCodeEditor, type LiteCodeEditorHandle } from "./LiteCodeEditor.tsx";
+import {
+  getScriptSession,
+  updateScriptSession,
+  useScriptRunSession,
+} from "./codeRunnerSessionStore.ts";
 
 export interface CodeRunnerPanelProps {
   workspaceId: string;
@@ -33,8 +37,6 @@ export interface CodeRunnerPanelProps {
   onArtifactUpdated?: (event: CodeRunnerArtifactUpdatedEvent) => void;
   onVersionChanged?: (version: number, code: string) => void;
 }
-
-type RunPhase = "idle" | "inspecting" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 
 function resolveLanguage(artifact: ExecutableScriptArtifact): CodeLanguage {
   if (artifact.target.kind === "cloud_gee" && artifact.target.language === "javascript") return "javascript";
@@ -79,37 +81,42 @@ function formatParamInputValue(param: ScriptParameterBinding): string {
   return String(param.value ?? "");
 }
 
+function formatHunksAsUnifiedDiff(hunks: LineDiffHunk[], maxBytes = 4096): string {
+  const out: string[] = [];
+  let bytes = 0;
+  for (const hunk of hunks) {
+    for (const line of hunk.lines) {
+      if (line.kind === "context") continue;
+      const prefix = line.kind === "added" ? `+L${line.new_line ?? 0}: ` : `-L${line.old_line ?? 0}: `;
+      const row = `${prefix}${line.text}`;
+      if (bytes + row.length + 1 > maxBytes) {
+        out.push("... [diff truncated]");
+        return out.join("\n");
+      }
+      out.push(row);
+      bytes += row.length + 1;
+    }
+  }
+  return out.join("\n");
+}
+
 export function CodeRunnerPanel({
   workspaceId, artifact, initialCode, revisions = [], isExpanded = false,
   onToggleExpand, onSendErrorToAgent, onNavigateToMap, onArtifactUpdated, onVersionChanged,
 }: CodeRunnerPanelProps) {
   const editorRef = useRef<LiteCodeEditorHandle | null>(null);
-  const activeRunIdRef = useRef<string | null>(null);
-  const runStartedAtRef = useRef<number | null>(null);
-  const runAttemptSeqRef = useRef<number>(0);
-  const pendingRunStartRef = useRef<boolean>(false);
-  const finishedRunIdsRef = useRef<Set<string>>(new Set());
-  const previousRunIdsRef = useRef<Set<string>>(new Set());
-  const prevScopeKeyRef = useRef<string>(`${workspaceId}::${artifact.script_id}`);
   const activeScopeRef = useRef<{ workspaceId: string; scriptId: string }>({ workspaceId, scriptId: artifact.script_id });
   activeScopeRef.current = { workspaceId, scriptId: artifact.script_id };
+  const notifiedArtifactKeyRef = useRef<string | null>(null);
 
-  const [code, setCode] = useState(initialCode);
-  const [savedCode, setSavedCode] = useState(initialCode);
-  const [parameters, setParameters] = useState<ScriptParameterBinding[]>(artifact.parameters);
+  const session = useScriptRunSession(workspaceId, artifact, initialCode);
+  const {
+    code, savedCode, lastSucceededCode, lastSucceededVersion, parameters, currentVersion,
+    runPhase, activeRunId, runStartedAt, elapsedMs, exitCode, errorSummary, errorLine,
+    findings, stdoutText, stderrText, logsTruncated, logsOpen, lastArtifactEvent,
+  } = session;
+
   const [paramDrafts, setParamDrafts] = useState<Record<string, string>>({});
-  const [currentVersion, setCurrentVersion] = useState<number>(artifact.current_version);
-  const [runPhase, setRunPhase] = useState<RunPhase>("idle");
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [elapsedMs, setElapsedMs] = useState(0);
-  const [exitCode, setExitCode] = useState<number | null>(null);
-  const [errorSummary, setErrorSummary] = useState<string | null>(null);
-  const [errorLine, setErrorLine] = useState<number | null>(null);
-  const [findings, setFindings] = useState<CodeRunnerReviewFinding[]>([]);
-  const [stdoutText, setStdoutText] = useState("");
-  const [stderrText, setStderrText] = useState("");
-  const [logsTruncated, setLogsTruncated] = useState(false);
-  const [logsOpen, setLogsOpen] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(artifact.parameters.length > 0);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
@@ -117,54 +124,33 @@ export function CodeRunnerPanel({
   const [diffCompareVersion, setDiffCompareVersion] = useState<number | null>(null);
   const [diffHunks, setDiffHunks] = useState<LineDiffHunk[] | null>(null);
   const [diffStats, setDiffStats] = useState<{ added: number; removed: number } | null>(null);
-  const [lastArtifactEvent, setLastArtifactEvent] = useState<CodeRunnerArtifactUpdatedEvent | null>(null);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    const scopeKey = `${workspaceId}::${artifact.script_id}`;
-    if (prevScopeKeyRef.current !== scopeKey) {
-      prevScopeKeyRef.current = scopeKey;
-      runAttemptSeqRef.current += 1;
-      pendingRunStartRef.current = false;
-      activeRunIdRef.current = null;
-      runStartedAtRef.current = null;
-      finishedRunIdsRef.current.clear();
-      previousRunIdsRef.current.clear();
-      setRunPhase("idle");
-      setActiveRunId(null);
-      setElapsedMs(0);
-      setExitCode(null);
-      setErrorSummary(null);
-      setErrorLine(null);
-      setFindings([]);
-      setStdoutText("");
-      setStderrText("");
-      setLogsTruncated(false);
-      setLogsOpen(false);
-      setLastArtifactEvent(null);
-      setVersionMenuOpen(false);
-      setViewMode("edit");
-      setDiffHunks(null);
-      setDiffCompareVersion(null);
-      setDiffStats(null);
-    }
-  }, [workspaceId, artifact.script_id]);
-
-  useEffect(() => {
-    setCode(initialCode);
-    setSavedCode(initialCode);
-    setParameters(artifact.parameters);
     setParamDrafts({});
     setParamsOpen(artifact.parameters.length > 0);
-    setCurrentVersion(artifact.current_version);
+    setVersionMenuOpen(false);
     setViewMode("edit");
     setDiffHunks(null);
     setDiffCompareVersion(null);
-  }, [workspaceId, artifact.script_id, artifact.current_version, initialCode]);
+    setDiffStats(null);
+  }, [workspaceId, artifact.script_id]);
+
+  useEffect(() => {
+    if (!lastArtifactEvent || !onArtifactUpdated) return;
+    const key = `${lastArtifactEvent.script_id}::${lastArtifactEvent.run_id}::${lastArtifactEvent.lineage_entry_id ?? ""}`;
+    if (notifiedArtifactKeyRef.current === key) return;
+    notifiedArtifactKeyRef.current = key;
+    onArtifactUpdated(lastArtifactEvent);
+  }, [lastArtifactEvent, onArtifactUpdated]);
 
   const language = resolveLanguage(artifact);
   const isDirty = code !== savedCode;
   const isBusy = runPhase === "inspecting" || runPhase === "running";
   const isCloudTarget = artifact.target.kind === "cloud_gee" || artifact.target.kind === "cloud_openeo";
+  const displayElapsedMs =
+    runPhase === "running" && runStartedAt !== null ? Math.max(elapsedMs, liveNowMs - runStartedAt) : elapsedMs;
+
   const detectedErrorLine = useMemo(
     () =>
       errorLine ??
@@ -188,9 +174,8 @@ export function CodeRunnerPanel({
 
   useEffect(() => {
     if (runPhase !== "running") return;
-    const id = window.setInterval(() => {
-      if (runStartedAtRef.current !== null) setElapsedMs(Date.now() - runStartedAtRef.current);
-    }, 100);
+    setLiveNowMs(Date.now());
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 100);
     return () => window.clearInterval(id);
   }, [runPhase]);
 
@@ -201,103 +186,131 @@ export function CodeRunnerPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [versionMenuOpen]);
 
-  useEffect(() => {
-    const acceptRunEvent = (runId: string, allowFinished = false): boolean => {
-      if (!runId || previousRunIdsRef.current.has(runId)) return false;
-      if (activeRunIdRef.current) return runId === activeRunIdRef.current;
-      if (allowFinished && finishedRunIdsRef.current.has(runId)) return true;
-      return pendingRunStartRef.current;
-    };
+  const setCode = useCallback((next: string | ((prev: string) => string)) => {
+    updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+      ...prev,
+      code: typeof next === "function" ? next(prev.code) : next,
+    }));
+  }, [workspaceId, artifact.script_id]);
 
-    const u1 = subscribeCodeRunnerLogChunk((ev) => {
-      if (!acceptRunEvent(ev.run_id)) return;
-      if (ev.stream === "stderr") setStderrText((p) => p + ev.text);
-      else setStdoutText((p) => p + ev.text);
-      if (ev.truncated) setLogsTruncated(true);
-    }, { scriptId: artifact.script_id });
-
-    const u2 = subscribeCodeRunnerStatus((ev) => {
-      if (!acceptRunEvent(ev.run_id)) return;
-      if (typeof ev.version === "number" && ev.version > 0) setCurrentVersion(ev.version);
-      if (typeof ev.duration_ms === "number") setElapsedMs(ev.duration_ms);
-      if (typeof ev.exit_code === "number") setExitCode(ev.exit_code);
-      if (ev.error_line) setErrorLine(ev.error_line);
-      if (ev.error_summary) setErrorSummary(ev.error_summary);
-      if (ev.status === "succeeded") {
-        finishedRunIdsRef.current.add(ev.run_id);
-        setRunPhase("succeeded"); activeRunIdRef.current = null; setActiveRunId(null); setLogsOpen(false);
-      } else if (ev.status === "failed" || ev.status === "cancelled" || ev.status === "timed_out") {
-        finishedRunIdsRef.current.add(ev.run_id);
-        setRunPhase(ev.status); activeRunIdRef.current = null; setActiveRunId(null); setLogsOpen(true);
-      } else if (ev.status === "running") {
-        setRunPhase("running"); setLogsOpen(true);
-      }
-    }, { scriptId: artifact.script_id });
-
-    const u3 = subscribeCodeRunnerArtifactUpdated((ev) => {
-      if (!acceptRunEvent(ev.run_id, true)) return;
-      setLastArtifactEvent(ev);
-      onArtifactUpdated?.(ev);
-    }, { scriptId: artifact.script_id });
-
-    return () => { u1(); u2(); u3(); };
-  }, [artifact.script_id, onArtifactUpdated]);
+  const setLogsOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+      ...prev,
+      logsOpen: typeof next === "function" ? next(prev.logsOpen) : next,
+    }));
+  }, [workspaceId, artifact.script_id]);
 
   const handleRun = useCallback(async () => {
     if (isBusy) return;
-    if (activeRunIdRef.current) previousRunIdsRef.current.add(activeRunIdRef.current);
-    for (const id of finishedRunIdsRef.current) previousRunIdsRef.current.add(id);
-    finishedRunIdsRef.current.clear();
-    activeRunIdRef.current = null;
-    setActiveRunId(null);
+    const targetWs = workspaceId;
+    const targetScriptId = artifact.script_id;
+    const cur = getScriptSession(targetWs, targetScriptId);
+    if (!cur) return;
 
-    const attemptSeq = ++runAttemptSeqRef.current;
-    pendingRunStartRef.current = false;
-    const reconciledParams = reconcileInlineParamsFromCode(code, parameters, language);
-    setParameters(reconciledParams);
+    const reconciledParams = reconcileInlineParamsFromCode(cur.code, cur.parameters, language);
+    const attemptSeq = cur.attemptSeq + 1;
+    const prevIds = [...cur.previousRunIds];
+    if (cur.activeRunId && !prevIds.includes(cur.activeRunId)) prevIds.push(cur.activeRunId);
+    for (const fid of cur.finishedRunIds) {
+      if (!prevIds.includes(fid)) prevIds.push(fid);
+    }
+
     setParamDrafts({});
+    setViewMode("edit");
+    updateScriptSession(targetWs, targetScriptId, (prev) => ({
+      ...prev,
+      parameters: reconciledParams,
+      attemptSeq,
+      pendingRunStart: false,
+      activeRunId: null,
+      finishedRunIds: [],
+      previousRunIds: prevIds,
+      runPhase: "inspecting",
+      errorSummary: null,
+      errorLine: null,
+      exitCode: null,
+      findings: [],
+      stdoutText: "",
+      stderrText: "",
+      logsTruncated: false,
+      logsOpen: true,
+    }));
 
-    setViewMode("edit"); setRunPhase("inspecting"); setErrorSummary(null); setErrorLine(null);
-    setExitCode(null); setFindings([]); setStdoutText(""); setStderrText(""); setLogsTruncated(false); setLogsOpen(true);
+    const codeToRun = cur.code;
     try {
-      const inspect = await codeRunnerInspectScript(workspaceId, artifact.script_id, code);
-      if (runAttemptSeqRef.current !== attemptSeq) return;
-      setFindings(inspect.findings ?? []);
+      const inspect = await codeRunnerInspectScript(targetWs, targetScriptId, codeToRun);
+      const afterInspect = getScriptSession(targetWs, targetScriptId);
+      if (!afterInspect || afterInspect.attemptSeq !== attemptSeq) return;
       if (inspect.blocked_reasons?.length) {
-        setRunPhase("failed"); setErrorSummary(inspect.blocked_reasons.join("; ")); setStderrText(inspect.blocked_reasons.join("\n"));
+        updateScriptSession(targetWs, targetScriptId, (prev) => ({
+          ...prev,
+          findings: inspect.findings ?? [],
+          runPhase: "failed",
+          errorSummary: inspect.blocked_reasons.join("; "),
+          stderrText: inspect.blocked_reasons.join("\n"),
+          logsOpen: true,
+        }));
         return;
       }
-      runStartedAtRef.current = Date.now(); setElapsedMs(0); setRunPhase("running");
-      pendingRunStartRef.current = true;
-      const exec = await codeRunnerExecute(workspaceId, artifact.script_id, code, reconciledParams, artifact.timeout_sec, inspect.approval_id ?? null);
-      pendingRunStartRef.current = false;
-      if (runAttemptSeqRef.current !== attemptSeq) return;
-      setCurrentVersion(exec.version); setSavedCode(code);
-      onVersionChanged?.(exec.version, code);
-      if (!finishedRunIdsRef.current.has(exec.run_id)) {
-        activeRunIdRef.current = exec.run_id; setActiveRunId(exec.run_id);
-      }
+
+      updateScriptSession(targetWs, targetScriptId, (prev) => ({
+        ...prev,
+        findings: inspect.findings ?? [],
+        runStartedAt: Date.now(),
+        elapsedMs: 0,
+        runPhase: "running",
+        pendingRunStart: true,
+      }));
+
+      const exec = await codeRunnerExecute(
+        targetWs,
+        targetScriptId,
+        codeToRun,
+        reconciledParams,
+        artifact.timeout_sec,
+        inspect.approval_id ?? null,
+      );
+
+      const afterExec = getScriptSession(targetWs, targetScriptId);
+      if (!afterExec || afterExec.attemptSeq !== attemptSeq) return;
+      const alreadyFinished = afterExec.finishedRunIds.includes(exec.run_id);
+      updateScriptSession(targetWs, targetScriptId, (prev) => ({
+        ...prev,
+        pendingRunStart: false,
+        currentVersion: exec.version,
+        savedCode: codeToRun,
+        activeRunId: alreadyFinished ? null : exec.run_id,
+      }));
+      onVersionChanged?.(exec.version, codeToRun);
     } catch (err) {
-      pendingRunStartRef.current = false;
-      if (runAttemptSeqRef.current !== attemptSeq) return;
+      const afterErr = getScriptSession(targetWs, targetScriptId);
+      if (!afterErr || afterErr.attemptSeq !== attemptSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setRunPhase("failed"); setErrorSummary(msg); setStderrText((p) => (p ? `${p}\n${msg}` : msg)); setLogsOpen(true);
+      updateScriptSession(targetWs, targetScriptId, (prev) => ({
+        ...prev,
+        pendingRunStart: false,
+        runPhase: "failed",
+        errorSummary: msg,
+        stderrText: prev.stderrText ? `${prev.stderrText}\n${msg}` : msg,
+        logsOpen: true,
+      }));
     }
-  }, [isBusy, workspaceId, artifact.script_id, artifact.timeout_sec, code, parameters, language, onVersionChanged]);
+  }, [isBusy, workspaceId, artifact.script_id, artifact.timeout_sec, language, onVersionChanged]);
 
   const handleCancel = useCallback(async () => {
-    if (!activeRunIdRef.current) return;
-    try { await codeRunnerCancel(activeRunIdRef.current); } catch { /* reconciled by status event */ }
-  }, []);
+    if (!activeRunId) return;
+    try { await codeRunnerCancel(activeRunId); } catch { /* reconciled by status event */ }
+  }, [activeRunId]);
 
   const openDiffForVersion = useCallback(async (fromVersion: number) => {
-    const attemptSeq = runAttemptSeqRef.current;
     const targetWorkspaceId = workspaceId;
     const targetScriptId = artifact.script_id;
+    const startAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
     try {
       const res = await codeRunnerGetVersionDiff(targetWorkspaceId, targetScriptId, fromVersion, currentVersion);
+      const curAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
       if (
-        runAttemptSeqRef.current !== attemptSeq ||
+        curAttempt !== startAttempt ||
         activeScopeRef.current.workspaceId !== targetWorkspaceId ||
         activeScopeRef.current.scriptId !== targetScriptId
       ) return;
@@ -305,43 +318,58 @@ export function CodeRunnerPanel({
       setDiffStats({ added: res.added_lines ?? 0, removed: res.removed_lines ?? 0 }); setViewMode("diff"); setVersionMenuOpen(false);
     } catch (err) {
       if (
-        runAttemptSeqRef.current !== attemptSeq ||
         activeScopeRef.current.workspaceId !== targetWorkspaceId ||
         activeScopeRef.current.scriptId !== targetScriptId
       ) return;
-      setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
+      updateScriptSession(targetWorkspaceId, targetScriptId, (prev) => ({
+        ...prev,
+        errorSummary: err instanceof Error ? err.message : String(err),
+        logsOpen: true,
+      }));
     }
   }, [workspaceId, artifact.script_id, currentVersion]);
 
   const handleRollback = useCallback(async (targetVersion: number) => {
-    const attemptSeq = runAttemptSeqRef.current;
     const targetWorkspaceId = workspaceId;
     const targetScriptId = artifact.script_id;
+    const startAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
     try {
       const res = await codeRunnerRollback(targetWorkspaceId, targetScriptId, targetVersion);
+      const curAttempt = getScriptSession(targetWorkspaceId, targetScriptId)?.attemptSeq ?? 0;
       if (
-        runAttemptSeqRef.current !== attemptSeq ||
+        curAttempt !== startAttempt ||
         activeScopeRef.current.workspaceId !== targetWorkspaceId ||
         activeScopeRef.current.scriptId !== targetScriptId
       ) return;
-      setCode(res.code); setSavedCode(res.code); setCurrentVersion(res.new_version);
+      updateScriptSession(targetWorkspaceId, targetScriptId, (prev) => ({
+        ...prev,
+        code: res.code,
+        savedCode: res.code,
+        currentVersion: res.new_version,
+      }));
       setParamDrafts({});
       setViewMode("edit"); setVersionMenuOpen(false); onVersionChanged?.(res.new_version, res.code);
     } catch (err) {
       if (
-        runAttemptSeqRef.current !== attemptSeq ||
         activeScopeRef.current.workspaceId !== targetWorkspaceId ||
         activeScopeRef.current.scriptId !== targetScriptId
       ) return;
-      setErrorSummary(err instanceof Error ? err.message : String(err)); setLogsOpen(true);
+      updateScriptSession(targetWorkspaceId, targetScriptId, (prev) => ({
+        ...prev,
+        errorSummary: err instanceof Error ? err.message : String(err),
+        logsOpen: true,
+      }));
     }
   }, [workspaceId, artifact.script_id, onVersionChanged]);
 
   const handleParamChange = (param: ScriptParameterBinding, rawVal: string | boolean) => {
     if (param.value_type === "boolean") {
       const nextBool = Boolean(rawVal);
-      setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: nextBool } : p)));
-      setCode((prev) => syncInlineParamInCode(prev, param, nextBool, language));
+      updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+        ...prev,
+        parameters: prev.parameters.map((p) => (p.key === param.key ? { ...p, value: nextBool } : p)),
+        code: syncInlineParamInCode(prev.code, param, nextBool, language),
+      }));
       return;
     }
     const text = String(rawVal);
@@ -353,15 +381,21 @@ export function CodeRunnerPanel({
         if (!/^[+-]?\d+$/.test(trimmed)) return;
         const parsed = Number.parseInt(trimmed, 10);
         if (!Number.isSafeInteger(parsed)) return;
-        setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-        setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
+        updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+          ...prev,
+          parameters: prev.parameters.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)),
+          code: syncInlineParamInCode(prev.code, param, parsed, language),
+        }));
         return;
       }
       if (trimmed.endsWith(".") || /[eE][+-]?$/.test(trimmed)) return;
       const parsed = Number(trimmed);
       if (!Number.isFinite(parsed)) return;
-      setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-      setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
+      updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+        ...prev,
+        parameters: prev.parameters.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)),
+        code: syncInlineParamInCode(prev.code, param, parsed, language),
+      }));
       return;
     }
     if (param.value_type === "bbox" || param.value_type === "date_range") {
@@ -369,19 +403,28 @@ export function CodeRunnerPanel({
       try {
         const parsed: unknown = JSON.parse(text);
         if (Array.isArray(parsed)) {
-          setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)));
-          setCode((prev) => syncInlineParamInCode(prev, param, parsed, language));
+          updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+            ...prev,
+            parameters: prev.parameters.map((p) => (p.key === param.key ? { ...p, value: parsed } : p)),
+            code: syncInlineParamInCode(prev.code, param, parsed, language),
+          }));
         }
       } catch { /* keep draft until valid JSON array */ }
       return;
     }
-    setParameters((prev) => prev.map((p) => (p.key === param.key ? { ...p, value: text } : p)));
-    setCode((prev) => syncInlineParamInCode(prev, param, text, language));
+    updateScriptSession(workspaceId, artifact.script_id, (prev) => ({
+      ...prev,
+      parameters: prev.parameters.map((p) => (p.key === param.key ? { ...p, value: text } : p)),
+      code: syncInlineParamInCode(prev.code, param, text, language),
+    }));
   };
 
   const handleSendToAgent = () => {
     if (!onSendErrorToAgent) return;
-    onSendErrorToAgent({
+    // Compare against lastSucceededCode first so runtime errors after edit+run still carry a real diff
+    const diffBase = lastSucceededCode !== code ? lastSucceededCode : savedCode;
+    const localDiff = buildCompactUnifiedDiff(diffBase, code, 4096);
+    const buildPayload = (unifiedDiff: string): CodeRunnerFixContext => ({
       scriptId: artifact.script_id,
       scriptRelPath: artifact.script_rel_path,
       version: currentVersion,
@@ -390,8 +433,18 @@ export function CodeRunnerPanel({
       errorSummary: redactCodeRunnerDiagnosticText(errorSummary || t("agent.codeRunner.statusFailed")),
       stderrExcerpt: redactCodeRunnerDiagnosticText(stderrText.split("\n").slice(-60).join("\n")).slice(-4096),
       codeSnippetAroundError: redactCodeRunnerDiagnosticText(snippetAroundLine(code, detectedErrorLine)).slice(0, 2048),
-      unifiedDiff: redactCodeRunnerDiagnosticText(buildCompactUnifiedDiff(savedCode, code, 4096)),
+      unifiedDiff: redactCodeRunnerDiagnosticText(unifiedDiff),
     });
+
+    if (localDiff.length > 0 || currentVersion <= 1) {
+      onSendErrorToAgent(buildPayload(localDiff));
+      return;
+    }
+
+    const fromVer = lastSucceededVersion < currentVersion ? lastSucceededVersion : currentVersion - 1;
+    void codeRunnerGetVersionDiff(workspaceId, artifact.script_id, Math.max(1, fromVer), currentVersion)
+      .then((res) => onSendErrorToAgent(buildPayload(formatHunksAsUnifiedDiff(res.hunks ?? [], 4096))))
+      .catch(() => onSendErrorToAgent(buildPayload("")));
   };
 
   const hasErrorState = runPhase === "failed" || runPhase === "timed_out" || runPhase === "cancelled";
@@ -546,7 +599,7 @@ export function CodeRunnerPanel({
             {logsOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
             {runPhase === "succeeded" ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-sp-success-text" /> : hasErrorState ? <AlertCircle className="h-3.5 w-3.5 shrink-0 text-sp-danger-text" /> : isBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sp-accent" /> : <Terminal className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />}
             <span className="truncate">{t("agent.codeRunner.logsTitle")} · {statusLabel}</span>
-            {(isBusy || elapsedMs > 0) && <span className="shrink-0 font-mono text-xs tabular-nums text-sp-text-muted" data-testid="code-runner-timer">{formatElapsed(elapsedMs)}</span>}
+            {(isBusy || displayElapsedMs > 0) && <span className="shrink-0 font-mono text-xs tabular-nums text-sp-text-muted" data-testid="code-runner-timer">{formatElapsed(displayElapsedMs)}</span>}
             {exitCode !== null && <span className="shrink-0 font-mono text-xs tabular-nums text-sp-text-muted">({t("agent.codeRunner.exitCode", { code: exitCode })})</span>}
           </button>
 

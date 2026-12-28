@@ -39,6 +39,18 @@ import type {
   SteerItem,
   WorkspaceDetailView,
 } from "@/shell/api/workspaceComputeTypes";
+import { codeRunnerListScripts } from "@/lib/codeRunnerClient";
+import type {
+  CodeRunnerArtifactUpdatedEvent,
+  CodeRunnerFixContext,
+  ExecutableScriptArtifact,
+} from "@/shell/api/codeRunnerTypes";
+import {
+  formatCodeRunnerFixPrompt,
+  upsertCodeRunnerArtifactsToMapLayerRegistry,
+} from "./codeRunner/codeRunnerMapBridge";
+import { subscribeGlobalCodeRunnerArtifactUpdated } from "./codeRunner/codeRunnerSessionStore";
+import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -158,7 +170,7 @@ import {
   hasHydratedSessionArtifact,
   hydrateSessionArtifactsOnLoad,
 } from "@/lib/sessionArtifactHydration";
-import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
+import { GeeScriptConfirmCard, type GeeOpenInCodeRunnerPayload } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
@@ -1886,6 +1898,10 @@ export function DesktopAgentWorkbench({
     return "map";
   });
   const [filesPanelSelectedPath, setFilesPanelSelectedPath] = useState<string | null>(null);
+  const [sessionScripts, setSessionScripts] = useState<ExecutableScriptArtifact[]>([]);
+  const [filesPanelSelectedScriptId, setFilesPanelSelectedScriptId] = useState<string | null>(null);
+  const [inlineCodeRunnerScript, setInlineCodeRunnerScript] = useState<InlineCodeRunnerScriptOverride | null>(null);
+  const [lineageRefreshNonce, setLineageRefreshNonce] = useState(0);
   const [auxPaneTabs, setAuxPaneTabs] = useState<McpAuxPaneDescriptor[]>([]);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
@@ -2083,6 +2099,7 @@ export function DesktopAgentWorkbench({
       if (file.path) {
         setFilesPanelSelectedPath(file.path);
       }
+      setFilesPanelSelectedScriptId(null);
       setPanelTab("files");
       setDragPanelCollapsed(false);
       setPanelIntent("file-preview");
@@ -2091,6 +2108,8 @@ export function DesktopAgentWorkbench({
     },
     [onPanelOpenChange]
   );
+
+
 
   const handleOpenAuxPane = useCallback(
     (descriptor: {
@@ -3732,6 +3751,107 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
+  codeRunnerScriptsRef.current = sessionScripts;
+  const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
+  inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
+  const upsertedCodeRunnerKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!activeWorkspaceV2Id) {
+      setSessionScripts([]);
+      return;
+    }
+    let cancelled = false;
+    void codeRunnerListScripts(activeWorkspaceV2Id, activeSessionId)
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setSessionScripts(list);
+      })
+      .catch(() => {
+        // Non-fatal outside Tauri runtime or when workspace has no scripts yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceV2Id, activeSessionId, panelTab]);
+
+  const handleCodeRunnerArtifactUpdated = useCallback(
+    (artifact: ExecutableScriptArtifact, event: CodeRunnerArtifactUpdatedEvent) => {
+      const dedupeKey = `${event.script_id}::${event.run_id}::${event.lineage_entry_id ?? ""}`;
+      if (upsertedCodeRunnerKeysRef.current.has(dedupeKey)) return;
+      upsertedCodeRunnerKeysRef.current.add(dedupeKey);
+      upsertCodeRunnerArtifactsToMapLayerRegistry(agentMapWorkspaceId, artifact, event, {
+        autoZoom: false,
+      });
+      setLineageRefreshNonce((n) => n + 1);
+    },
+    [agentMapWorkspaceId]
+  );
+
+  useEffect(() => {
+    return subscribeGlobalCodeRunnerArtifactUpdated((event) => {
+      const matched =
+        codeRunnerScriptsRef.current.find((s) => s.script_id === event.script_id) ??
+        (inlineCodeRunnerScriptRef.current?.artifact.script_id === event.script_id
+          ? inlineCodeRunnerScriptRef.current.artifact
+          : null);
+      if (!matched) return;
+      handleCodeRunnerArtifactUpdated(matched, event);
+    });
+  }, [handleCodeRunnerArtifactUpdated]);
+
+  const handleOpenGeeInCodeRunner = useCallback(
+    (payload: GeeOpenInCodeRunnerPayload) => {
+      const existing = payload.scriptId
+        ? codeRunnerScriptsRef.current.find((s) => s.script_id === payload.scriptId) ?? null
+        : null;
+      if (existing) {
+        setInlineCodeRunnerScript(null);
+        setFilesPanelSelectedScriptId(existing.script_id);
+        setFilesPanelSelectedPath(existing.script_rel_path);
+      } else {
+        const scriptId =
+          payload.scriptId ||
+          (payload.approvalId ? `gee_${payload.approvalId}` : `gee_inline_${Date.now()}`);
+        const ext = payload.language === "javascript" ? "js" : "py";
+        const relPath = `scripts/gee/${scriptId.replace(/[^a-zA-Z0-9_-]+/g, "_")}.${ext}`;
+        const artifact: ExecutableScriptArtifact = {
+          schema_version: 1,
+          script_id: scriptId,
+          title: payload.title,
+          session_id: activeSessionId,
+          target: {
+            kind: "cloud_gee",
+            language: payload.language,
+            project_id: payload.projectId ?? null,
+            bbox: payload.bbox ?? [-180, -85, 180, 85],
+            scale_m: payload.scaleM ?? null,
+          },
+          script_rel_path: relPath,
+          current_version: 1,
+          parameters: [],
+          zone_r_inputs: [],
+          zone_w_output: {
+            workspace_id: activeWorkspaceV2Id ?? "default",
+            output_rel_dir: `outputs/code_runs/${scriptId}`,
+            expected_layers: [],
+          },
+          timeout_sec: 120,
+          created_at_utc: new Date().toISOString(),
+          updated_at_utc: new Date().toISOString(),
+        };
+        setInlineCodeRunnerScript({ artifact, code: payload.code, revisions: [] });
+        setFilesPanelSelectedScriptId(scriptId);
+        setFilesPanelSelectedPath(relPath);
+      }
+      setPanelTab("files");
+      setDragPanelCollapsed(false);
+      setPanelIntent("file-preview");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [activeSessionId, activeWorkspaceV2Id, onPanelOpenChange]
+  );
   useEffect(() => {
     setLineageDrawerState((prev) => {
       if (!prev.open && prev.workspaceId === null && prev.runId === null) {
@@ -8132,15 +8252,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
           {panelTab === "files" && (
             <div className="flex h-full min-h-0 flex-col">
-              <div className="min-h-0 flex-1 overflow-auto">
+              <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
                 <ArtifactFilesPanel
                   files={sessionExportedFiles}
                   selectedPath={filesPanelSelectedPath}
                   onSelectPath={setFilesPanelSelectedPath}
+                  workspaceId={activeWorkspaceV2Id}
+                  scripts={sessionScripts}
+                  selectedScriptId={filesPanelSelectedScriptId}
+                  onSelectScriptId={setFilesPanelSelectedScriptId}
+                  inlineScriptOverride={inlineCodeRunnerScript}
+                  onNavigateToMap={() => void handleFocusScenesOnMap({ preferGeeLayerZoom: true })}
+                  onArtifactUpdated={handleCodeRunnerArtifactUpdated}
+                  onSendErrorToAgent={(ctx: CodeRunnerFixContext) => {
+                    const prompt = formatCodeRunnerFixPrompt(ctx);
+                    if (
+                      (!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) &&
+                      !isSteering &&
+                      !channelReadiness.disabled
+                    ) {
+                      void handleSendText(prompt);
+                    } else {
+                      setInputText(prompt);
+                    }
+                  }}
                 />
               </div>
               <GeoComputeLineagePanel
-                workspaceId={activeWorkspaceV2?.workspace.workspace_id ?? null}
+                key={lineageRefreshNonce}
+                workspaceId={activeWorkspaceV2Id}
                 onOpenLineageDrawer={(wsId, runId) =>
                   setLineageDrawerState({ open: true, workspaceId: wsId, runId: runId ?? null })
                 }
@@ -9407,6 +9547,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onViewOnMap={() =>
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
                                 }
+                                onOpenInCodeRunner={handleOpenGeeInCodeRunner}
                               />
                             </div>
                           );
