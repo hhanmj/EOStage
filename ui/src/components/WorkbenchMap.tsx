@@ -6281,51 +6281,8 @@ function WorkbenchMapComponent({
 
       {layersOpen && (
         <div
-          ref={layerPanelRef}
           data-testid="map-layers-popover"
-          className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-w-[calc(100vw-4rem)] flex-col",
-            chrome === "panel" && !declutter
-              ? isShortHeight
-                ? "right-16 top-14 w-[min(348px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
-                : "right-3 top-[8.25rem] w-[min(348px,calc(100%-1.5rem))] max-h-[calc(100%-11.75rem)] origin-top-right"
-              : declutter
-                ? cn(
-                    "left-14 origin-top-left",
-                    declutterLayersWidthClass,
-                    declutterPopoverTopClass,
-                    rasterLegendEntries.length > 0
-                      ? "max-h-[min(56vh,calc(100%-13.5rem))]"
-                      : declutterPopoverMaxHClass,
-                  )
-                : cn(
-                    "left-16 top-[4.25rem] w-[min(348px,calc(100%-4.75rem))] origin-top-left",
-                    rasterLegendEntries.length > 0
-                      ? "max-h-[min(56vh,calc(100%-13.5rem))]"
-                      : "max-h-[min(58vh,calc(100%-12.5rem))]",
-                  ),
-          )}
-          style={
-            wrappedDockTopPx !== null
-              ? {
-                  zIndex: 790,
-                  top: `${wrappedDockTopPx}px`,
-                  maxHeight:
-                    rasterLegendEntries.length > 0
-                      ? `min(56vh, calc(100% - ${Math.max(wrappedDockTopPx + 56, 216)}px))`
-                      : `calc(100% - ${wrappedDockTopPx + 56}px)`,
-                }
-              : { zIndex: 790 }
-          }
-          onPointerDown={(event) => event.stopPropagation()}
-          onPointerUp={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
-          onMouseUp={(event) => event.stopPropagation()}
-          onMouseMove={(event) => event.stopPropagation()}
-          onWheel={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.stopPropagation()}
+          className="pointer-events-none absolute inset-0 z-[790]"
         >
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
@@ -6334,6 +6291,31 @@ function WorkbenchMapComponent({
             canEditAoi={canEditAoi && !drawDisabled}
             editingVertices={editingVertices}
             onToggleEditVertices={handleToggleEditVertices}
+            surfaceRef={layerPanelRef}
+            defaultAnchor={chrome === "panel" && !declutter ? "top-right" : "top-left"}
+            insets={
+              chrome === "panel" && !declutter
+                ? isShortHeight
+                  ? { top: 56, right: 64, bottom: 12, left: 12 }
+                  : { top: 132, right: 12, bottom: 12, left: 12 }
+                : {
+                    top: wrappedDockTopPx ?? (declutter ? 56 : 68),
+                    left: declutter ? 56 : 64,
+                    right: 12,
+                    bottom: 12,
+                  }
+            }
+            floatingClassName="sp-popover-blur-in"
+            floatingStyle={
+              wrappedDockTopPx !== null
+                ? {
+                    maxHeight:
+                      rasterLegendEntries.length > 0
+                        ? `min(56vh, calc(100% - ${Math.max(wrappedDockTopPx + 56, 216)}px))`
+                        : `calc(100% - ${wrappedDockTopPx + 56}px)`,
+                  }
+                : undefined
+            }
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(

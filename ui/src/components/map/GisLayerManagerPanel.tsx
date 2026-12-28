@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -17,6 +17,7 @@ import {
   LocateFixed,
   Map as MapIcon,
   MapPinned,
+  Maximize2,
   Palette,
   PencilRuler,
   Download,
@@ -26,6 +27,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  FloatingMapCard,
+  type FloatingMapCardAnchor,
+  type FloatingMapCardInsets,
+} from "@/components/desktop/FloatingMapCard";
 import type {
   Bbox,
   ExportWorkbenchVectorResult,
@@ -153,6 +159,24 @@ export interface GisLayerManagerPanelProps {
   ) => Promise<ExportWorkbenchVectorResult>;
   /** Reveals an exported file in Finder / File Explorer. */
   onRevealExportedFile?: (path: string) => Promise<unknown> | void;
+  /** Default corner anchor inside the map canvas (defaults to top-left, clear of the left vertical toolbar). */
+  defaultAnchor?: FloatingMapCardAnchor;
+  /** Safe inset padding (px) from the map canvas edges. */
+  insets?: FloatingMapCardInsets;
+  /** Controlled collapsed state for the floating card. */
+  collapsed?: boolean;
+  /** Initial collapsed state when uncontrolled. */
+  defaultCollapsed?: boolean;
+  /** Callback when collapsed state changes. */
+  onCollapsedChange?: (collapsed: boolean) => void;
+  /** Optional ref to the map canvas container used for drag clamping. */
+  boundsContainerRef?: RefObject<HTMLElement | null>;
+  /** Optional ref forwarded to the floating card surface (used for outside-click detection). */
+  surfaceRef?: RefObject<HTMLDivElement | null>;
+  /** Optional outer dock className override. */
+  floatingClassName?: string;
+  /** Optional inline style merged onto the floating wrapper. */
+  floatingStyle?: CSSProperties;
 }
 
 type LayerManagerGroupKey =
@@ -2175,16 +2199,31 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   return (
-    <div
-      data-testid="gis-layer-manager"
-      className={cn(
-        "flex min-h-0 w-full max-w-[calc(100vw-4rem)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface",
+    <FloatingMapCard
+      storageKey={`eostage.floatingCard.gisLayerManager.${props.workspaceId}.v1`}
+      defaultAnchor={props.defaultAnchor ?? "top-left"}
+      insets={props.insets ?? { top: 60, left: 60, right: 12, bottom: 12 }}
+      collapsed={props.collapsed}
+      defaultCollapsed={props.defaultCollapsed}
+      onCollapsedChange={props.onCollapsedChange}
+      boundsContainerRef={props.boundsContainerRef}
+      surfaceRef={props.surfaceRef}
+      testId="gis-layer-manager-dock"
+      cardTestId="gis-layer-manager"
+      collapseButtonTestId="gis-layer-manager-collapse-btn"
+      collapseLabel={t("mapWorkbench.floatingCard.collapseLayerStack")}
+      expandLabel={t("mapWorkbench.floatingCard.expandLayerStack")}
+      ariaLabel={t("panels.map.layerManagerTitle")}
+      zIndex={790}
+      className={props.floatingClassName}
+      style={props.floatingStyle}
+      expandedClassName={cn(
+        "w-[min(348px,calc(100vw-4rem))]",
         props.hasColorbarLegend
           ? "max-h-[min(56vh,calc(100%-13.5rem))]"
           : "max-h-[min(58vh,calc(100%-12.5rem))]",
       )}
-    >
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-card px-2.5 py-1.5">
+      headerLeading={
         <div className="flex shrink-0 items-center gap-1.5">
           <Layers3 className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
           <span
@@ -2195,11 +2234,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           </span>
           <span
             data-testid="gis-layer-manager-count"
-            className="shrink-0 whitespace-nowrap rounded-full bg-sp-surface px-1.5 py-0.5 text-xs font-mono tabular-nums text-sp-text-muted"
+            className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.06] px-1.5 py-0.5 text-xs font-mono tabular-nums text-sp-text-muted dark:bg-white/[0.08]"
           >
             {visibleCount}/{mergedRows.length}
           </span>
         </div>
+      }
+      headerActions={
         <div className="flex shrink-0 items-center gap-1">
           {props.onToggleProbeMode && visibleCount > 0 && (
             <button
@@ -2235,7 +2276,37 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             <Eraser className="h-3 w-3 shrink-0" /> {t("panels.map.layerManagerClearEphemeral")}
           </button>
         </div>
-      </div>
+      }
+      renderCollapsed={({ toggleCollapse }) => (
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Layers3 className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+          <span
+            data-testid="gis-layer-manager-title"
+            className="shrink-0 whitespace-nowrap text-xs font-semibold text-sp-text"
+          >
+            {t("panels.map.layerManagerTitle")}
+          </span>
+          <span
+            data-testid="gis-layer-manager-count"
+            className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.06] px-1.5 py-0.5 text-xs font-mono tabular-nums text-sp-text-muted dark:bg-white/[0.08]"
+          >
+            {visibleCount}/{mergedRows.length}
+          </span>
+          <button
+            type="button"
+            data-testid="gis-layer-manager-collapse-btn"
+            data-no-drag="true"
+            onClick={toggleCollapse}
+            aria-expanded={false}
+            aria-label={t("mapWorkbench.floatingCard.expandLayerStack")}
+            title={t("mapWorkbench.floatingCard.expandLayerStack")}
+            className="ml-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:bg-black/[0.06] hover:text-sp-text dark:hover:bg-white/[0.08] cursor-pointer"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    >
 
       {hasAnySwipe && (
         <div
@@ -2393,6 +2464,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           )}
         </div>
       )}
-    </div>
+    </FloatingMapCard>
   );
 }

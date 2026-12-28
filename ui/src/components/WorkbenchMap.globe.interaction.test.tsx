@@ -574,7 +574,7 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.equal(globe.state.layouts["globe-hillshade:visibility"], "visible");
   assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "true");
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-  assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-"));
+  assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-"));
 });
 
 test("3D tilt and compass controls animate pitch, auto-hide at north-up flat view, and reset north", async () => {

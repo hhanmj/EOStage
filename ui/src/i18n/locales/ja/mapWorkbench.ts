@@ -810,4 +810,22 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     orbitDesc: "降交",
     cloudPct: "雲量 {cloud}%",
   },
+  panelToggles: {
+    showLeftPanel: "検索条件サイドバーを表示",
+    hideLeftPanel: "検索条件サイドバーを非表示",
+    showRightPanel: "検索結果サイドバーを表示",
+    hideRightPanel: "検索結果サイドバーを非表示",
+    resultsCountBadge: "{count} 件の結果",
+  },
+  floatingCard: {
+    dragToMove: "ドラッグして移動",
+    doubleClickReset: "ドラッグで移動 · ダブルクリックで初期位置に戻す",
+    resetPosition: "初期位置に戻す",
+    collapseCard: "カードを折りたたむ",
+    expandCard: "カードを展開",
+    collapseLegend: "凡例を折りたたむ",
+    expandLegend: "凡例を展開",
+    collapseLayerStack: "レイヤースタックを折りたたむ",
+    expandLayerStack: "レイヤースタックを展開",
+  },
 };

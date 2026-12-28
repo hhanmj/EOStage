@@ -1845,11 +1845,6 @@ export function DesktopAgentWorkbench({
     startUnifiedPanelDrag(e, { startCollapsed: false });
   };
 
-  const handleExpandHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (panelMode !== "docked") return;
-    startUnifiedPanelDrag(e, { startCollapsed: true });
-  };
-
   const handleSeparatorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const currentW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
     const sidebar = splitContainerRef.current
@@ -9874,27 +9869,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
           {/* 右侧面板 */}
           {renderSidePanel()}
-
-          {/* 地图收起后的一键展开入口（带 Magnetic Peek 磁吸微探出） */}
-          {!isPanelOpen && (
-            <button
-              type="button"
-              data-testid="agent-expand-map-handle"
-              onPointerDown={handleExpandHandlePointerDown}
-              onClick={() => {
-                if (suppressNextExpandClickRef.current) {
-                  suppressNextExpandClickRef.current = false;
-                  return;
-                }
-                handleOpenPanel("button");
-              }}
-              aria-label={t("shell.titlebar.expandMap")}
-              title={t("shell.titlebar.expandMap")}
-              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-ew-resize transition-colors group"
-            >
-              <ChevronLeft className="w-3.5 h-3.5 sp-peek-arrow" />
-            </button>
-          )}
         </div>
       </div>
 

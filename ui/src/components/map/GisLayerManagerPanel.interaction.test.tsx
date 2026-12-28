@@ -1945,3 +1945,45 @@ test("Slice I2-A R2 P1-2: gee:-mirrored insar_deck raster is enriched from autho
     "Ascending Track 40 (mm/yr)",
   );
 });
+
+test("GisLayerManagerPanel anchors at top-left via FloatingMapCard, supports dragging, and collapses to compact pill", () => {
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "aoi:active",
+      kind: "aoi",
+      group: "vector",
+      origin: "aoi",
+      title: "Active AOI",
+      persistence: "persistent",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX },
+    },
+  ]);
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const dock = view.getByTestId("gis-layer-manager-dock");
+  assert.equal(dock.getAttribute("data-floating-anchor"), "top-left");
+  assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
+
+  // Collapse to compact capsule showing title + count + expand button
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "true");
+  assert.ok(view.getByTestId("gis-layer-manager").className.includes("rounded-full"));
+  assert.equal(view.getByTestId("gis-layer-manager-count").textContent?.trim(), "1/1");
+  assert.equal(view.queryByTestId("gis-layer-group-study_area_vector"), null);
+
+  // Expand back to full grouped list
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "false");
+  assert.ok(view.queryByTestId("gis-layer-group-study_area_vector") !== null);
+});

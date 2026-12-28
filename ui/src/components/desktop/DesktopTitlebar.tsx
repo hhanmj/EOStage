@@ -121,10 +121,21 @@ export interface DesktopTitlebarProps {
   updateDownloadProgress?: AppUpdateDownloadProgress | null;
   updateInstallStatus?: { kind: "success" | "error" | "info"; text: string; version?: string } | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
+  /** Left/right sidebar toggles for the Map Workbench topbar. */
+  workbenchPanelToggles?: WorkbenchPanelToggles;
   // Backward-compatible optional fields
   onOpenNotifications?: () => void;
   dark?: boolean;
   onToggleDark?: () => void;
+}
+
+export interface WorkbenchPanelToggles {
+  leftOpen: boolean;
+  onToggleLeft: () => void;
+  rightOpen: boolean;
+  onToggleRight: () => void;
+  /** Optional result/selected count rendered as a tiny badge when right panel is collapsed. */
+  rightBadgeCount?: number;
 }
 
 const ROUTE_META: Record<
@@ -242,6 +253,7 @@ export function DesktopTitlebar({
   updateDownloadProgress = null,
   updateInstallStatus = null,
   onOpenUpdateDialog,
+  workbenchPanelToggles,
   onOpenNotifications,
 }: DesktopTitlebarProps) {
   const { t, locale } = useI18n();
@@ -627,6 +639,41 @@ export function DesktopTitlebar({
             <ArrowRight className="h-3.5 w-3.5 stroke-[1.75]" />
           </button>
         </div>
+
+        {/* 2.2 Map Workbench Left Sidebar Toggle (Cmd/Ctrl+[) */}
+        {workbenchPanelToggles && (
+          <>
+            <span
+              aria-hidden="true"
+              className="mx-1 h-3.5 w-px shrink-0 bg-black/[0.08] dark:bg-white/[0.10]"
+            />
+            <button
+              type="button"
+              data-testid="workbench-toggle-left-panel-btn"
+              onClick={workbenchPanelToggles.onToggleLeft}
+              aria-expanded={workbenchPanelToggles.leftOpen}
+              aria-pressed={workbenchPanelToggles.leftOpen}
+              aria-label={
+                workbenchPanelToggles.leftOpen
+                  ? t("mapWorkbench.panelToggles.hideLeftPanel")
+                  : t("mapWorkbench.panelToggles.showLeftPanel")
+              }
+              title={`${
+                workbenchPanelToggles.leftOpen
+                  ? t("mapWorkbench.panelToggles.hideLeftPanel")
+                  : t("mapWorkbench.panelToggles.showLeftPanel")
+              } (${modShortcut("[")})`}
+              className={cn(
+                "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[7px] transition-colors motion-reduce:transition-none cursor-pointer",
+                workbenchPanelToggles.leftOpen
+                  ? "bg-black/[0.075] text-[#18181b] dark:bg-white/[0.10] dark:text-white"
+                  : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+              )}
+            >
+              <PanelLeft className="h-[15px] w-[15px] stroke-[1.75]" />
+            </button>
+          </>
+        )}
 
         {/* 2.5 Top-Bar Update Pill + Hover Changelog Popover */}
         {availableUpdate?.has_update && updateDisplayVersion && (() => {
@@ -1058,6 +1105,49 @@ export function DesktopTitlebar({
               </div>
             </SpringDropdownSurface>
           </div>
+        )}
+
+        {/* 3. Map Workbench Right Sidebar Toggle (Cmd/Ctrl+]) */}
+        {workbenchPanelToggles && (
+          <button
+            type="button"
+            data-testid="workbench-toggle-right-panel-btn"
+            onClick={workbenchPanelToggles.onToggleRight}
+            aria-expanded={workbenchPanelToggles.rightOpen}
+            aria-pressed={workbenchPanelToggles.rightOpen}
+            aria-label={
+              workbenchPanelToggles.rightOpen
+                ? t("mapWorkbench.panelToggles.hideRightPanel")
+                : t("mapWorkbench.panelToggles.showRightPanel")
+            }
+            title={
+              !workbenchPanelToggles.rightOpen && (workbenchPanelToggles.rightBadgeCount ?? 0) > 0
+                ? `${t("mapWorkbench.panelToggles.showRightPanel")} (${workbenchPanelToggles.rightBadgeCount}) (${modShortcut("]")})`
+                : `${
+                    workbenchPanelToggles.rightOpen
+                      ? t("mapWorkbench.panelToggles.hideRightPanel")
+                      : t("mapWorkbench.panelToggles.showRightPanel")
+                  } (${modShortcut("]")})`
+            }
+            className={cn(
+              "relative flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[7px] transition-colors motion-reduce:transition-none cursor-pointer",
+              workbenchPanelToggles.rightOpen
+                ? "bg-black/[0.075] text-[#18181b] dark:bg-white/[0.10] dark:text-white"
+                : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+            )}
+          >
+            <PanelRight className="h-[15px] w-[15px] stroke-[1.75]" />
+            {!workbenchPanelToggles.rightOpen && (workbenchPanelToggles.rightBadgeCount ?? 0) > 0 && (
+              <span
+                data-testid="workbench-right-panel-badge"
+                className="pointer-events-none absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] font-mono text-xs font-semibold leading-[16px] text-center tabular-nums"
+              >
+                {(workbenchPanelToggles.rightBadgeCount ?? 0) > 99
+                  ? "99+"
+                  : workbenchPanelToggles.rightBadgeCount}
+              </span>
+            )}
+          </button>
         )}
 
         {/* 3. Right Map & Results Panel Toggle (when in Agent workbench) */}
