@@ -6,6 +6,8 @@ mod app_update;
 pub mod app_update_trust;
 mod application;
 mod cli_console;
+pub mod code_runner_commands;
+pub mod code_runner_store;
 mod commands;
 mod compat_worker;
 pub mod compute_commands;
@@ -2200,7 +2202,8 @@ fn run_desktop_with_application_service(
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
         .manage(file_actions::FileThumbnailCache::default())
-        .manage(mcp_apps::McpAppHostState::default());
+        .manage(mcp_apps::McpAppHostState::default())
+        .manage(code_runner_commands::ActiveCodeRunRegistry::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2483,10 +2486,39 @@ fn run_desktop_with_application_service(
                         return;
                     }
                     let _ = window.hide();
+                    if let Some(hyp3_state) = window
+                        .app_handle()
+                        .try_state::<hyp3::Hyp3RuntimeState>()
+                    {
+                        hyp3_state.cancel_all_downloads();
+                    }
+                    if let Some(insar_state) = window
+                        .app_handle()
+                        .try_state::<insar_mintpy::InsarMintpyRuntimeState>()
+                    {
+                        insar_state.cancel_all_runs();
+                    }
+                    if let Some(burst_safe_state) = window
+                        .app_handle()
+                        .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
+                    {
+                        burst_safe_state.cancel_all_runs();
+                    }
+                    if let Some(cr_state) = window
+                        .app_handle()
+                        .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                    {
+                        cr_state.cancel_all();
+                    }
                     let app_handle = window.app_handle().clone();
                     let spawn_result = std::thread::Builder::new()
                         .name("eostage-shutdown".to_owned())
                         .spawn(move || {
+                            if let Some(cr_state) = app_handle
+                                .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                            {
+                                cr_state.wait_for_idle(std::time::Duration::from_millis(800));
+                            }
                             #[cfg(target_os = "macos")]
                             macos_cdp_bridge::shutdown();
                             if let Some(state) =
@@ -2507,6 +2539,11 @@ fn run_desktop_with_application_service(
                         // Never leave an invisible zombie process if thread spawn fails
                         // after `prevent_close()` and `window.hide()`.
                         let fallback_handle = window.app_handle().clone();
+                        if let Some(cr_state) = fallback_handle
+                            .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
+                        {
+                            cr_state.wait_for_idle(std::time::Duration::from_millis(250));
+                        }
                         #[cfg(target_os = "macos")]
                         macos_cdp_bridge::shutdown_with_timeout(
                             std::time::Duration::from_millis(250),
@@ -2524,24 +2561,6 @@ fn run_desktop_with_application_service(
                                 .shutdown_with_timeout(std::time::Duration::from_millis(500));
                         }
                         fallback_handle.exit(0);
-                    }
-                    if let Some(hyp3_state) = window
-                        .app_handle()
-                        .try_state::<hyp3::Hyp3RuntimeState>()
-                    {
-                        hyp3_state.cancel_all_downloads();
-                    }
-                    if let Some(insar_state) = window
-                        .app_handle()
-                        .try_state::<insar_mintpy::InsarMintpyRuntimeState>()
-                    {
-                        insar_state.cancel_all_runs();
-                    }
-                    if let Some(burst_safe_state) = window
-                        .app_handle()
-                        .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
-                    {
-                        burst_safe_state.cancel_all_runs();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2898,6 +2917,13 @@ fn run_desktop_with_application_service(
             compute_commands::compute_read_quicklook_data_url,
             compute_commands::compute_export_repro_script,
             compute_commands::compute_save_repro_script,
+            code_runner_commands::code_runner_list_scripts,
+            code_runner_commands::code_runner_get_script,
+            code_runner_commands::code_runner_inspect_script,
+            code_runner_commands::code_runner_execute,
+            code_runner_commands::code_runner_cancel,
+            code_runner_commands::code_runner_get_version_diff,
+            code_runner_commands::code_runner_rollback,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,
