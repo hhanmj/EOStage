@@ -418,6 +418,14 @@ export function resolveToolSemanticMeta(toolId: string | undefined | null): Tool
   }
 
   const lower = normalized.toLowerCase();
+  if (lower.startsWith("eostage_")) {
+    return {
+      category: "sensing",
+      icon: Radar,
+      ...TONE_BY_CATEGORY.sensing,
+      defaultBriefZh: "调用 EOStage 内置遥感 MCP 工具",
+    };
+  }
   if (isSubagentTool(lower)) {
     return {
       category: "system",

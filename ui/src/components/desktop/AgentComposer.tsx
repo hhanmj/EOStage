@@ -88,6 +88,7 @@ import type {
   AgentChannelView,
   AgentModelSelection,
 } from "../../lib/generated/v3-contracts";
+import type { AcpPickerAdapterItem } from "../../lib/acpConfig";
 
 const COMPOSER_MENTION_DATASETS = [
   { id: "Sentinel-1", descKey: "agent.composer.mentionDescSentinel1" },
@@ -138,6 +139,9 @@ export interface AgentComposerProps {
   sessionId: string | null;
   modelStale?: boolean;
   onModelChange?: (selection: AgentModelSelection | null) => void;
+  acpAdapters?: readonly AcpPickerAdapterItem[];
+  selectedAcpAdapter?: AcpPickerAdapterItem | null;
+  onAcpAdapterSelect?: (adapter: AcpPickerAdapterItem | null) => void;
   onChannelGoSettings?: () => void;
   onOpenPerfSettings?: () => void;
   contextRuns?: readonly ContextTelemetryRunSummary[];
@@ -224,6 +228,9 @@ export function AgentComposer({
   sessionId,
   modelStale = false,
   onModelChange,
+  acpAdapters,
+  selectedAcpAdapter = null,
+  onAcpAdapterSelect,
   onChannelGoSettings,
   contextRuns = [],
   contextEvents = [],
@@ -1631,7 +1638,7 @@ export function AgentComposer({
               <AgentModelPicker
                 channels={channels}
                 sessionId={sessionId}
-                ready={channelReadiness.ready}
+                ready={channelReadiness.ready || selectedAcpAdapter?.status === "ready"}
                 compact={compact}
                 closeNonce={pickerCloseNonce}
                 onGoSettings={onChannelGoSettings}
@@ -1639,6 +1646,9 @@ export function AgentComposer({
                   setSelectedModel(sel);
                   onModelChange?.(sel);
                 }}
+                acpAdapters={acpAdapters}
+                selectedAcpAdapter={selectedAcpAdapter}
+                onAcpAdapterSelect={onAcpAdapterSelect}
                 preferVision={hasImageAttachments}
               />
 

@@ -358,6 +358,43 @@ import {
   readSessionModelSelection,
   saveSessionModelSelection,
 } from "@/shell/api/agentModelSelectionMemory";
+import {
+  acpRespondPermission,
+  acpSessionCancel,
+  acpSessionClose,
+  acpSessionPrompt,
+  acpSessionStart,
+  acpDiscoverAdapters,
+  onAcpAoiChanged,
+  onAcpMapLayerLoad,
+  onAcpPermissionRequest,
+  onAcpSearchUpdated,
+  onAcpSessionUpdate,
+  type AcpPermissionOption,
+  type AcpUnlistenFn,
+} from "@/lib/acpClient";
+import {
+  acpAdapterKey,
+  buildAcpPickerAdapters,
+  loadAcpSettingsConfig,
+  readSessionExecutionTrack,
+  resolveTrackSwitchNotice,
+  saveSessionExecutionTrack,
+  subscribeAcpConfigChanged,
+  type AcpPickerAdapterItem,
+  type AgentExecutionTrack,
+} from "@/lib/acpConfig";
+import {
+  dispatchAcpAoiChanged,
+  dispatchAcpMapLayerLoad,
+  dispatchAcpSearchUpdated,
+  isAcpPermissionPlanId,
+  normalizeAcpPermissionRequestToConfirmCard,
+  normalizeAcpSessionUpdate,
+  parseAcpPermissionPlanId,
+  resolveAcpPermissionOptionId,
+  type AcpStreamNormalizationState,
+} from "@/shell/api/acpEventBridge";
 import { AgentConfirmCard } from "./AgentConfirmCard";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { useAgentActiveSession } from "./agentSessionHooks";
@@ -3602,6 +3639,67 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const modelSelectionRef = useRef<AgentModelSelection | null>(readSessionModelSelection(null));
   const [modelSelectionVersion, setModelSelectionVersion] = useState(0);
+  const [acpAdapters, setAcpAdapters] = useState<AcpPickerAdapterItem[]>([]);
+  const [selectedAcpAdapter, setSelectedAcpAdapter] = useState<AcpPickerAdapterItem | null>(null);
+  const [sessionTrackMeta, setSessionTrackMeta] = useState<AgentExecutionTrack>("native_harness");
+  const [sessionTrackAdapterKey, setSessionTrackAdapterKey] = useState<string | null>(null);
+  const activeAcpSessionIdRef = useRef<string | null>(null);
+  const activeAcpUnlistenersRef = useRef<AcpUnlistenFn[]>([]);
+  const activeAcpSeqRef = useRef<number>(1);
+  const activeAcpNormStateRef = useRef<AcpStreamNormalizationState | null>(null);
+
+  const cleanupAcpListeners = useCallback(() => {
+    const unlisteners = activeAcpUnlistenersRef.current;
+    activeAcpUnlistenersRef.current = [];
+    for (const unlisten of unlisteners) {
+      try {
+        unlisten();
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
+  }, []);
+
+  const closeActiveAcpSession = useCallback(async () => {
+    cleanupAcpListeners();
+    const sid = activeAcpSessionIdRef.current;
+    activeAcpSessionIdRef.current = null;
+    activeAcpNormStateRef.current = null;
+    if (sid) {
+      try {
+        await acpSessionClose({ sessionId: sid });
+      } catch {
+        /* best effort cleanup */
+      }
+    }
+  }, [cleanupAcpListeners]);
+
+  useEffect(() => {
+    if (isFixtureMode || !isRealDesktop) return;
+    let cancelled = false;
+    const refreshAcp = () => {
+      void acpDiscoverAdapters()
+        .then((list) => {
+          if (cancelled) return;
+          setAcpAdapters(buildAcpPickerAdapters(list, loadAcpSettingsConfig()));
+        })
+        .catch(() => {
+          if (!cancelled) setAcpAdapters([]);
+        });
+    };
+    refreshAcp();
+    const unsub = subscribeAcpConfigChanged(refreshAcp);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [isFixtureMode, isRealDesktop]);
+
+  useEffect(() => {
+    return () => {
+      void closeActiveAcpSession();
+    };
+  }, [closeActiveAcpSession]);
   const [modelStale, setModelStale] = useState(false);
   // Preference revision keeps composer health and the send boundary in sync with
   // the picker's enabled projection when models are disabled in settings.
@@ -4060,11 +4158,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setInputTextState(rememberedDraft);
     const sessionKey = activeSessionId || "__global__";
     modelSelectionRef.current = readSessionModelSelection(activeSessionId);
+    const savedTrack = readSessionExecutionTrack(activeSessionId);
+    if (savedTrack?.execution_track === "acp_local" && savedTrack.acp_adapter_id) {
+      const savedKey = acpAdapterKey(savedTrack.acp_adapter_id, savedTrack.acp_custom_id);
+      setSessionTrackMeta("acp_local");
+      setSessionTrackAdapterKey(savedKey);
+      const matched = acpAdapters.find(
+        (a) => acpAdapterKey(a.adapterId, a.customId) === savedKey
+      );
+      if (matched) {
+        setSelectedAcpAdapter(matched);
+      }
+    } else {
+      setSessionTrackMeta("native_harness");
+      setSessionTrackAdapterKey(null);
+      setSelectedAcpAdapter(null);
+    }
     // The ref now holds the CURRENT session's initialized selection; recompute
     // composer health immediately so a stale previous session cannot leak a
     // send lock into a healthy default/no-entry conversation (and vice versa).
     setModelSelectionVersion((v) => v + 1);
-  }, [activeSessionId]);
+  }, [activeSessionId, acpAdapters]);
 
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -6380,6 +6494,72 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [activeRunId, liveDeltaStore]);
 
+  const effectiveChannelReadiness = useMemo(
+    () =>
+      selectedAcpAdapter?.status === "ready"
+        ? { ready: true, disabled: false, reason_zh: "" }
+        : channelReadiness,
+    [channelReadiness, selectedAcpAdapter]
+  );
+
+  const trackSwitchNotice = useMemo(
+    () =>
+      resolveTrackSwitchNotice({
+        activeTrack: sessionTrackMeta,
+        activeAdapterKey: sessionTrackAdapterKey,
+        targetTrack: selectedAcpAdapter ? "acp_local" : "native_harness",
+        targetAdapterKey: selectedAcpAdapter
+          ? acpAdapterKey(selectedAcpAdapter.adapterId, selectedAcpAdapter.customId)
+          : null,
+        targetDisplayName: selectedAcpAdapter?.displayName ?? "EOStage",
+        hasExistingMessages: events.length > 0,
+      }),
+    [events.length, selectedAcpAdapter, sessionTrackAdapterKey, sessionTrackMeta]
+  );
+
+  const handleAcpAdapterSelect = useCallback(
+    (adapter: AcpPickerAdapterItem | null) => {
+      setSelectedAcpAdapter(adapter);
+      if (!activeSessionId || events.length === 0) {
+        if (adapter) {
+          setSessionTrackMeta("acp_local");
+          setSessionTrackAdapterKey(acpAdapterKey(adapter.adapterId, adapter.customId));
+          saveSessionExecutionTrack(activeSessionId, {
+            execution_track: "acp_local",
+            acp_adapter_id: adapter.adapterId,
+            ...(adapter.customId ? { acp_custom_id: adapter.customId } : {}),
+            acp_display_name: adapter.displayName,
+          });
+        } else {
+          setSessionTrackMeta("native_harness");
+          setSessionTrackAdapterKey(null);
+          saveSessionExecutionTrack(activeSessionId, { execution_track: "native_harness" });
+        }
+      }
+    },
+    [activeSessionId, events.length]
+  );
+
+  const renderTrackIsolationBanner = () => {
+    if (!trackSwitchNotice.shouldShowNotice) return null;
+    const message =
+      trackSwitchNotice.direction === "to_native"
+        ? t("agent.acp.switchNoticeToNative")
+        : trackSwitchNotice.direction === "switch_acp"
+          ? t("agent.acp.switchNoticeBetweenAcp", { name: trackSwitchNotice.targetName })
+          : t("agent.acp.switchNoticeToAcp", { name: trackSwitchNotice.targetName });
+    return (
+      <div
+        role="status"
+        data-testid="acp-track-isolation-banner"
+        className="flex items-center gap-2 rounded-[8px] border border-sp-line bg-sp-surface-muted px-3 py-1.5 text-xs text-sp-text-secondary"
+      >
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sp-status-warning" />
+        <span className="min-w-0 flex-1 truncate">{message}</span>
+      </div>
+    );
+  };
+
   // 发送指定文本（支持普通发送、附件发送、问题卡点选、排队出列、立即引导、编辑重发与重试轮次复用）
   const handleSendText = async (
     rawText: string,
@@ -6404,7 +6584,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       options?.attachments && options.attachments.length > 0
         ? toWireAttachments(options.attachments)
         : [];
-    if ((!trimmed && wireAttachments.length === 0) || channelReadiness.disabled) return;
+    if ((!trimmed && wireAttachments.length === 0) || effectiveChannelReadiness.disabled) return;
     if (
       activeRunId &&
       !activeRunParkedForConfirm &&
@@ -6412,6 +6592,231 @@ function saveStoredSessionDraft(key: string, value: string): void {
       !options?.retryOnBusy
     ) {
       return;
+    }
+
+    // Track 3: Local ACP Agent execution path (strictly isolated from native Harness history)
+    if (selectedAcpAdapter && !isFixtureMode) {
+      if (!trimmed) return;
+      if (!activeWorkspaceRootDir) {
+        setActionError(t("agent.acp.workspaceRequired"));
+        return;
+      }
+      setActionError(null);
+      const nextAdapterKey = acpAdapterKey(selectedAcpAdapter.adapterId, selectedAcpAdapter.customId);
+      const mustStartNew =
+        !activeAcpSessionIdRef.current ||
+        trackSwitchNotice.requiresNewSession ||
+        sessionTrackMeta !== "acp_local" ||
+        sessionTrackAdapterKey !== nextAdapterKey;
+
+      let acpSessId = activeAcpSessionIdRef.current;
+      let uiSessId = activeSessionId;
+      try {
+        if (mustStartNew) {
+          await closeActiveAcpSession();
+          const startResp = await acpSessionStart({
+            adapterId: selectedAcpAdapter.adapterId,
+            workspaceRoot: activeWorkspaceRootDir,
+            permissionMode:
+              displayedPermissionViewValue?.effective === "auto_approve"
+                ? "auto_approve"
+                : "confirm_changes",
+            ...(selectedAcpAdapter.executable
+              ? { customExecutable: selectedAcpAdapter.executable }
+              : {}),
+            ...(selectedAcpAdapter.args?.length
+              ? { customArgs: selectedAcpAdapter.args }
+              : {}),
+            injectBuiltinMcp: true,
+          });
+          acpSessId = startResp.sessionId;
+          activeAcpSessionIdRef.current = acpSessId;
+          activeAcpSeqRef.current = 1;
+          uiSessId = `acp-ui-${acpSessId}`;
+          setActiveSessionId(uiSessId);
+          setEvents([]);
+          setSessionTrackMeta("acp_local");
+          setSessionTrackAdapterKey(nextAdapterKey);
+          saveSessionExecutionTrack(uiSessId, {
+            execution_track: "acp_local",
+            acp_adapter_id: selectedAcpAdapter.adapterId,
+            ...(selectedAcpAdapter.customId ? { acp_custom_id: selectedAcpAdapter.customId } : {}),
+            acp_display_name: selectedAcpAdapter.displayName,
+          });
+
+          const unsubs = await Promise.all([
+            onAcpSessionUpdate(
+              (ev) => {
+                const normState = activeAcpNormStateRef.current;
+                if (!normState) return;
+                const mapped = normalizeAcpSessionUpdate(ev, normState);
+                if (mapped.length === 0) return;
+                setEvents((prev) => {
+                  const next = [...prev];
+                  for (const item of mapped) {
+                    if (item.kind === "thinking") {
+                      const idx = next.findIndex(
+                        (e) =>
+                          e.kind === "thinking" &&
+                          (e.payload as Record<string, unknown>)?.run_id === normState.runId &&
+                          (e.payload as Record<string, unknown>)?.step_index === normState.thoughtStepIndex
+                      );
+                      if (idx >= 0) {
+                        next[idx] = item;
+                        continue;
+                      }
+                    } else if (item.kind === "message") {
+                      const idx = next.findIndex(
+                        (e) =>
+                          e.kind === "message" &&
+                          (e.payload as Record<string, unknown>)?.run_id === normState.runId &&
+                          (e.payload as Record<string, unknown>)?.role === "assistant"
+                      );
+                      if (idx >= 0) {
+                        next[idx] = item;
+                        continue;
+                      }
+                    }
+                    next.push(item);
+                  }
+                  eventsRef.current = next;
+                  return next;
+                });
+              },
+              { sessionId: acpSessId }
+            ),
+            onAcpPermissionRequest(
+              (ev) => {
+                const runId = activeAcpNormStateRef.current?.runId ?? `acp-run-${Date.now().toString(36)}`;
+                const seq = activeAcpSeqRef.current++;
+                const cardEvent = normalizeAcpPermissionRequestToConfirmCard(ev, runId, seq);
+                setEvents((prev) => {
+                  const next = [...prev, cardEvent];
+                  eventsRef.current = next;
+                  return next;
+                });
+              },
+              { sessionId: acpSessId }
+            ),
+            onAcpAoiChanged(
+              (ev) => {
+                dispatchAcpAoiChanged(ev, {
+                  onOpenMap: () => openSplitPanel("map"),
+                  onSyncWorkingAoi: () => void onSyncWorkingAoi?.(),
+                  onFocusBounds: (bounds) => triggerFocusBounds(bounds),
+                });
+              },
+              { sessionId: acpSessId }
+            ),
+            onAcpSearchUpdated(
+              (ev) => {
+                dispatchAcpSearchUpdated(ev, {
+                  onOpenMap: () => openSplitPanel("map"),
+                  onSearchUpdated: (payload) => {
+                    if (onAgentSessionBatchSettled) {
+                      void onAgentSessionBatchSettled({
+                        sessionId: activeSessionIdRef.current || null,
+                        batchId: payload.batch_id,
+                        resourceId: null,
+                        loadedCount: payload.total_items,
+                        totalCount: payload.total_items,
+                        selectThisBatch: true,
+                      });
+                    } else if (onAgentSearchSettled) {
+                      onAgentSearchSettled({ resourceId: null });
+                    }
+                  },
+                });
+              },
+              { sessionId: acpSessId }
+            ),
+            onAcpMapLayerLoad(
+              (ev) => {
+                dispatchAcpMapLayerLoad(ev, {
+                  onOpenMap: () => openSplitPanel("map"),
+                  onMapLayerLoad: (payload) => {
+                    try {
+                      window.dispatchEvent(
+                        new window.CustomEvent("eostage:acp-map-layer-load", { detail: payload })
+                      );
+                    } catch {
+                      /* optional event */
+                    }
+                  },
+                });
+              },
+              { sessionId: acpSessId }
+            ),
+          ]);
+          activeAcpUnlistenersRef.current = unsubs;
+        }
+
+        if (!acpSessId) return;
+        const runId = `acp-run-${Date.now().toString(36)}`;
+        activeAcpNormStateRef.current = {
+          runId,
+          nextSeq: () => activeAcpSeqRef.current++,
+          thoughtText: "",
+          messageText: "",
+          thoughtStepIndex: 0,
+          startedAtMs: Date.now(),
+        };
+        const userSeq = activeAcpSeqRef.current++;
+        setEvents((prev) => {
+          const next = [
+            ...prev,
+            {
+              seq: userSeq,
+              kind: "message",
+              payload: { run_id: runId, role: "user", text: trimmed, context: null },
+            } as unknown as AgentStreamEvent,
+          ];
+          eventsRef.current = next;
+          return next;
+        });
+        if (options?.clearComposerOnSuccess) setInputText("");
+        setActiveRunId(runId);
+
+        const promptRes = await acpSessionPrompt({ sessionId: acpSessId, text: trimmed });
+        const conclusionSeq = activeAcpSeqRef.current++;
+        const finalText = activeAcpNormStateRef.current?.messageText || "";
+        setEvents((prev) => {
+          const next = [
+            ...prev,
+            {
+              seq: conclusionSeq,
+              kind: "conclusion",
+              payload: {
+                run_id: runId,
+                text: finalText,
+                claims: [],
+                reasoning_off_refused: false,
+                stop_reason: promptRes.stopReason,
+              },
+            } as unknown as AgentStreamEvent,
+          ];
+          eventsRef.current = next;
+          return next;
+        });
+      } catch (err: unknown) {
+        setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+      } finally {
+        setActiveRunId(null);
+      }
+      return;
+    }
+
+    // Switching back from ACP to native harness on an existing non-empty session
+    // always starts a clean native session rather than splicing histories.
+    if (
+      trackSwitchNotice.requiresNewSession &&
+      trackSwitchNotice.direction === "to_native" &&
+      activeAcpSessionIdRef.current
+    ) {
+      await closeActiveAcpSession();
+      setSessionTrackMeta("native_harness");
+      setSessionTrackAdapterKey(null);
+      options = { ...options, targetSessionOverride: null };
     }
 
     const sessionTitleSeed =
@@ -7337,6 +7742,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ? { ...prev, thinkingStatus: prev.thinkingStatus === "thinking" ? "done" : prev.thinkingStatus }
         : prev
     );
+    if (activeAcpSessionIdRef.current) {
+      if (activeSessionIdRef.current) {
+        threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+      }
+      try {
+        await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
+      } catch {
+        setActionError(t("agent.workbench.cancelRunFailed"));
+      }
+      setActiveRunId(null);
+      return;
+    }
     try {
       // 底层对应 agent_run_cancel
       await bridge.agent.runCancel(targetRunId);
@@ -7374,6 +7791,42 @@ function saveStoredSessionDraft(key: string, value: string): void {
   ) => {
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoNoEnqueue"));
+      return;
+    }
+    if (isAcpPermissionPlanId(planId)) {
+      const parsed = parseAcpPermissionPlanId(planId);
+      if (!parsed) return;
+      try {
+        const snap = (baseSnapshot && typeof baseSnapshot === "object"
+          ? (baseSnapshot as Record<string, unknown>)
+          : {}) as Record<string, unknown>;
+        const reqMeta = snap.acp_permission_request as
+          | { options?: readonly AcpPermissionOption[] }
+          | undefined;
+        const optionId = resolveAcpPermissionOptionId(reqMeta?.options, "allow");
+        await acpRespondPermission({
+          sessionId: parsed.sessionId,
+          requestId: parsed.requestId,
+          decision: "allow",
+          ...(optionId ? { optionId } : {}),
+        });
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.kind === "confirm_card" &&
+            (ev.payload as Record<string, unknown>)?.plan_id === planId
+              ? ({
+                  ...ev,
+                  payload: {
+                    ...(ev.payload as Record<string, unknown>),
+                    approval: { state: "approved" },
+                  },
+                } as AgentStreamEvent)
+              : ev
+          )
+        );
+      } catch (err: unknown) {
+        setActionError(explainActionError(err, t("agent.workbench.approveFailed")));
+      }
       return;
     }
     if (!bridge?.agent) return;
@@ -7492,6 +7945,50 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const handleRejectPlan = async (planId: string) => {
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoNoReject"));
+      return;
+    }
+    if (isAcpPermissionPlanId(planId)) {
+      const parsed = parseAcpPermissionPlanId(planId);
+      if (!parsed) return;
+      try {
+        const matchingEv = eventsRef.current.find(
+          (ev) =>
+            ev.kind === "confirm_card" &&
+            (ev.payload as Record<string, unknown>)?.plan_id === planId
+        );
+        const snap =
+          matchingEv && matchingEv.payload && typeof matchingEv.payload === "object"
+            ? ((matchingEv.payload as Record<string, unknown>).snapshot as
+                | Record<string, unknown>
+                | undefined)
+            : undefined;
+        const reqMeta = snap?.acp_permission_request as
+          | { options?: readonly AcpPermissionOption[] }
+          | undefined;
+        const optionId = resolveAcpPermissionOptionId(reqMeta?.options, "reject");
+        await acpRespondPermission({
+          sessionId: parsed.sessionId,
+          requestId: parsed.requestId,
+          decision: "reject",
+          ...(optionId ? { optionId } : {}),
+        });
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.kind === "confirm_card" &&
+            (ev.payload as Record<string, unknown>)?.plan_id === planId
+              ? ({
+                  ...ev,
+                  payload: {
+                    ...(ev.payload as Record<string, unknown>),
+                    approval: { state: "rejected" },
+                  },
+                } as AgentStreamEvent)
+              : ev
+          )
+        );
+      } catch (err: unknown) {
+        setActionError(explainActionError(err, t("agent.workbench.rejectFailed")));
+      }
       return;
     }
     if (!bridge?.agent) return;
@@ -8631,11 +9128,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
                     onPullFromManualWorkbench={onPullFromManualWorkbench}
-                    channelReadiness={channelReadiness}
+                    channelReadiness={effectiveChannelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
                     modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
+                    acpAdapters={acpAdapters}
+                    selectedAcpAdapter={selectedAcpAdapter}
+                    onAcpAdapterSelect={handleAcpAdapterSelect}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}
@@ -9976,6 +10476,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   className="max-w-[712px] mx-auto flex flex-col gap-2"
                   data-testid="agent-active-composer-shell"
                 >
+                  {renderTrackIsolationBanner()}
                   <AgentComposer
                     compact
                     focusNonce={composerFocusNonce}
@@ -10053,11 +10554,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           : t("agent.queue.sendToQueueHint")
                         : undefined
                     }
-                    channelReadiness={channelReadiness}
+                    channelReadiness={effectiveChannelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
                     modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
+                    acpAdapters={acpAdapters}
+                    selectedAcpAdapter={selectedAcpAdapter}
+                    onAcpAdapterSelect={handleAcpAdapterSelect}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}

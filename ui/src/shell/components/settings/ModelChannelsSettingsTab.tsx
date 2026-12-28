@@ -53,6 +53,7 @@ import { notifyChannelsChanged } from "../../api/agentChannelsEvents.ts";
 import { ChannelDeleteControl } from "./ChannelDeleteControl.tsx";
 import { ChannelListItem } from "./ChannelListItem.tsx";
 import { ChannelModelsEditor, ChannelModelsFetchDialog } from "./ChannelModelsEditor.tsx";
+import { LocalAcpAgentsSection } from "./LocalAcpAgentsSection.tsx";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { ProviderBrandLogo } from "./ProviderBrandLogo.tsx";
@@ -3619,6 +3620,9 @@ export function ModelChannelsSettingsTab({
           )}
         </div>
       </div>
+
+      {/* 本机 Agent（ACP）自动探测与配置区（复用 models 分类，不新增顶栏或一级侧栏项） */}
+      <LocalAcpAgentsSection />
 
       {/* 获取可用模型的浮层 (DSH 识别渠道模型勾选器) */}
       <ChannelModelsFetchDialog
