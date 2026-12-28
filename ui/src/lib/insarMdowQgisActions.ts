@@ -33,9 +33,13 @@ function joinPath(baseDir: string, leaf: string): string {
   return `${baseDir.replace(/[\\/]+$/, "")}${sep}${leaf}`;
 }
 
+export function stripWindowsVerbatimDiskPrefix(path: string | null | undefined): string {
+  return (path?.trim() ?? "").replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "");
+}
+
 export function isLikelyAbsolutePath(path: string | null | undefined): boolean {
-  const trimmed = path?.trim() ?? "";
-  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+  const cleaned = stripWindowsVerbatimDiskPrefix(path);
+  return cleaned.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleaned);
 }
 
 function isSinglePairLocalLayer(layer: InsarMapOverlayLayer): boolean {
@@ -51,13 +55,15 @@ export function isNonDeformationAuxiliaryLayer(layer: InsarMapOverlayLayer): boo
 }
 
 export function resolveInsarDemPath(layer: InsarMapOverlayLayer): string | null {
-  return layer.demPath?.trim() || null;
+  const cleaned = stripWindowsVerbatimDiskPrefix(layer.demPath);
+  return cleaned || null;
 }
 
 export function resolveInsarDeformationTifPath(layer: InsarMapOverlayLayer): string | null {
   if (isNonDeformationAuxiliaryLayer(layer)) return null;
-  if (layer.deformationTifPath?.trim()) return layer.deformationTifPath.trim();
-  const activeFile = layer.provenance.activeVelocityFile?.trim();
+  const explicit = stripWindowsVerbatimDiskPrefix(layer.deformationTifPath);
+  if (explicit) return explicit;
+  const activeFile = stripWindowsVerbatimDiskPrefix(layer.provenance.activeVelocityFile);
   if (activeFile && /\.tiff?$/i.test(activeFile)) {
     if (isLikelyAbsolutePath(activeFile)) return activeFile;
   }
@@ -65,13 +71,14 @@ export function resolveInsarDeformationTifPath(layer: InsarMapOverlayLayer): str
 }
 
 export function resolveInsarCoherenceTifPath(layer: InsarMapOverlayLayer): string | null {
-  return layer.coherenceTifPath?.trim() || null;
+  const cleaned = stripWindowsVerbatimDiskPrefix(layer.coherenceTifPath);
+  return cleaned || null;
 }
 
 export function resolveInsarExportsDir(layer: InsarMapOverlayLayer): string | null {
-  const workspaceDir = layer.workspaceDir?.trim();
+  const workspaceDir = stripWindowsVerbatimDiskPrefix(layer.workspaceDir);
   if (!isLikelyAbsolutePath(workspaceDir)) return null;
-  return joinPath(workspaceDir!, "exports");
+  return joinPath(workspaceDir, "exports");
 }
 
 export function canExportInsarQgisBundle(layer: InsarMapOverlayLayer): boolean {
@@ -212,8 +219,9 @@ export async function exportInsarQgisBundle(params: {
   if (isNonDeformationAuxiliaryLayer(layer)) {
     throw new Error("QGIS deformation export is only supported for velocity or LOS displacement layers.");
   }
-  const resolvedOutDir = outputDir?.trim()
-    ? isLikelyAbsolutePath(outputDir) ? outputDir.trim() : null
+  const normalizedOutDir = stripWindowsVerbatimDiskPrefix(outputDir);
+  const resolvedOutDir = normalizedOutDir
+    ? isLikelyAbsolutePath(normalizedOutDir) ? normalizedOutDir : null
     : resolveInsarExportsDir(layer);
   if (!resolvedOutDir) {
     throw new Error("InSAR export output directory must be an absolute path.");
@@ -224,28 +232,33 @@ export async function exportInsarQgisBundle(params: {
   if (!deformationTif && !isSinglePairLocalLayer(layer)) {
     const targetGeoTiff = joinPath(resolvedOutDir, `${projectSlug}_velocity.tif`);
     const exported = await (mintpyExporter ?? insarMintpyExport)({
-      workspace_dir: layer.workspaceDir,
+      workspace_dir: stripWindowsVerbatimDiskPrefix(layer.workspaceDir),
       format: "geotiff",
       output_path: targetGeoTiff,
       conda_env_path: layer.condaEnvPath ?? undefined,
     });
-    const returnedPath = typeof exported?.output_path === "string" ? exported.output_path.trim() : "";
+    const returnedPath =
+      typeof exported?.output_path === "string"
+        ? stripWindowsVerbatimDiskPrefix(exported.output_path)
+        : "";
     deformationTif = returnedPath || targetGeoTiff;
   }
-  if (!deformationTif) {
+  const normalizedDeformationTif = stripWindowsVerbatimDiskPrefix(deformationTif);
+  if (!normalizedDeformationTif) {
     throw new Error("No deformation GeoTIFF path is available for QGIS export.");
   }
+  const normalizedMdowTif = stripWindowsVerbatimDiskPrefix(mdowHillshadeTif) || undefined;
 
   return exportInsarQgisProject(
     {
       project_slug: projectSlug,
       project_title: layer.title,
       output_dir: resolvedOutDir,
-      deformation_tif: deformationTif,
+      deformation_tif: normalizedDeformationTif,
       deformation_kind: resolveInsarDeformationKind(layer),
       deformation_v_max: resolveInsarSymmetricVmax(layer),
       coherence_tif: resolveInsarCoherenceTifPath(layer) ?? undefined,
-      mdow_hillshade_tif: mdowHillshadeTif?.trim() || undefined,
+      mdow_hillshade_tif: normalizedMdowTif,
       reference_lat_lon: layer.referenceLat != null && layer.referenceLon != null ? [layer.referenceLat, layer.referenceLon] : undefined,
       overwrite: true,
     },

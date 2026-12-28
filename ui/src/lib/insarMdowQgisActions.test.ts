@@ -174,3 +174,66 @@ test("path resolvers guard against non-deformation auxiliary layers and relative
   assert.equal(canExportInsarQgisBundle(localLos), true);
   assert.equal(resolveInsarDeformationTifPath(localLos), "/tmp/burst/03_Ifg_Stacks/p1/los_displacement_wgs84.tif");
 });
+
+test("Windows verbatim drive-letter paths normalize cleanly while UNC and device paths remain blocked", async () => {
+  const winLos = makeLayer({
+    unit: "mm",
+    layerKind: "los_displacement",
+    workspaceDir: "\\\\?\\C:\\Users\\demo\\proj",
+    demPath: "\\\\?\\C:\\Users\\demo\\proj\\dem\\cop30.tif",
+    deformationTifPath: "\\\\?\\C:\\Users\\demo\\proj\\03_Ifg_Stacks\\pair\\los_displacement_wgs84.tif",
+    coherenceTifPath: "\\\\?\\C:\\Users\\demo\\proj\\03_Ifg_Stacks\\pair\\coherence_wgs84.tif",
+    provenance: { ...makeLayer().provenance, sourceKind: "rust_local" },
+  });
+
+  assert.equal(canExportInsarQgisBundle(winLos), true);
+  assert.equal(resolveInsarDemPath(winLos), "C:\\Users\\demo\\proj\\dem\\cop30.tif");
+  assert.equal(resolveInsarExportsDir(winLos), "C:\\Users\\demo\\proj\\exports");
+  assert.equal(
+    resolveInsarDeformationTifPath(winLos),
+    "C:\\Users\\demo\\proj\\03_Ifg_Stacks\\pair\\los_displacement_wgs84.tif",
+  );
+
+  const qgisCalls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const invoker: QgisInteropInvoker = async <T,>(command: string, args: Record<string, unknown>) => {
+    qgisCalls.push({ command, args });
+    return {
+      package_dir: "C:\\Users\\demo\\proj\\exports\\stack-01_qgis",
+      qgz_path: "C:\\Users\\demo\\proj\\exports\\stack-01_qgis\\stack-01.qgz",
+      deformation_layer_rel: "./layers/los_displacement_mm.tif",
+      deformation_qml_rel: "./layers/los_displacement_mm.qml",
+      deformation_v_max: 24.5,
+      blend_mode: 6,
+      included_layers: ["./layers/los_displacement_mm.tif"],
+    } as T;
+  };
+
+  await exportInsarQgisBundle({
+    layer: winLos,
+    mdowHillshadeTif: "\\\\?\\C:\\Users\\demo\\proj\\exports\\mdow_hillshade.tif",
+    invoker,
+  });
+
+  assert.equal(qgisCalls.length, 1);
+  const req = qgisCalls[0].args.request as Record<string, unknown>;
+  assert.equal(req.output_dir, "C:\\Users\\demo\\proj\\exports");
+  assert.equal(req.deformation_tif, "C:\\Users\\demo\\proj\\03_Ifg_Stacks\\pair\\los_displacement_wgs84.tif");
+  assert.equal(req.coherence_tif, "C:\\Users\\demo\\proj\\03_Ifg_Stacks\\pair\\coherence_wgs84.tif");
+  assert.equal(req.mdow_hillshade_tif, "C:\\Users\\demo\\proj\\exports\\mdow_hillshade.tif");
+
+  // UNC & device paths must remain blocked
+  for (const blockedWs of [
+    "\\\\?\\UNC\\server\\share",
+    "\\\\server\\share",
+    "\\\\.\\PhysicalDrive0",
+  ]) {
+    const blocked = makeLayer({
+      unit: "mm",
+      layerKind: "los_displacement",
+      workspaceDir: blockedWs,
+      deformationTifPath: `${blockedWs}\\los_displacement_wgs84.tif`,
+      provenance: { ...makeLayer().provenance, sourceKind: "rust_local" },
+    });
+    assert.equal(canExportInsarQgisBundle(blocked), false, `Expected ${blockedWs} to be blocked`);
+  }
+});

@@ -20,6 +20,7 @@ use crate::insar_burst_l2_cmd::{validate_input_file_path, validate_optional_inpu
 use crate::terrain_shading::{
     estimate_geotiff_p98_abs, read_geotiff_meta, validate_output_dir_path_with_root,
 };
+use crate::workspace_commands::strip_windows_verbatim_disk_prefix;
 
 const DEFAULT_FALLBACK_V_MAX: f64 = 20.0;
 const MIN_V_MAX: f64 = 1e-4;
@@ -454,6 +455,25 @@ fn commit_staging_dir(staging: &Path, target: &Path, overwrite: bool) -> Result<
     Ok(())
 }
 
+fn normalize_qgis_input_path(label: &str, raw: &str) -> Result<String, ShellError> {
+    strip_windows_verbatim_disk_prefix(raw.trim()).map_err(|_| {
+        err(
+            "INSAR_L2_UNSAFE_PATH",
+            format!("{label} uses an unsupported Windows verbatim or device path."),
+        )
+    })
+}
+
+fn normalize_optional_qgis_input_path(
+    label: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, ShellError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => normalize_qgis_input_path(label, value).map(Some),
+        None => Ok(None),
+    }
+}
+
 pub fn export_insar_qgis_project_sync(
     req: &QgisExportRequest,
 ) -> Result<QgisExportResponse, ShellError> {
@@ -473,14 +493,22 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
         .unwrap_or(&slug)
         .to_owned();
     let out_dir = validate_output_dir_path_with_root("output_dir", &req.output_dir, data_root)?;
-    let def_src = validate_input_file_path("deformation_tif", &req.deformation_tif)?;
-    let coh_src = validate_optional_input_file("coherence_tif", req.coherence_tif.as_deref())?;
-    let mdow_src =
-        validate_optional_input_file("mdow_hillshade_tif", req.mdow_hillshade_tif.as_deref())?;
-    let ref_gj_src = validate_optional_input_file(
+    let def_norm = normalize_qgis_input_path("deformation_tif", &req.deformation_tif)?;
+    let coh_norm =
+        normalize_optional_qgis_input_path("coherence_tif", req.coherence_tif.as_deref())?;
+    let mdow_norm = normalize_optional_qgis_input_path(
+        "mdow_hillshade_tif",
+        req.mdow_hillshade_tif.as_deref(),
+    )?;
+    let ref_gj_norm = normalize_optional_qgis_input_path(
         "reference_point_geojson",
         req.reference_point_geojson.as_deref(),
     )?;
+    let def_src = validate_input_file_path("deformation_tif", &def_norm)?;
+    let coh_src = validate_optional_input_file("coherence_tif", coh_norm.as_deref())?;
+    let mdow_src = validate_optional_input_file("mdow_hillshade_tif", mdow_norm.as_deref())?;
+    let ref_gj_src =
+        validate_optional_input_file("reference_point_geojson", ref_gj_norm.as_deref())?;
 
     let (stem, label, unit) = match req
         .deformation_kind
@@ -1061,6 +1089,45 @@ mod tests {
             escape_xml("A & B <C> \"D\" 'E'\t\n\r\x00\x0B\x1F\x7F\u{FFFE}\u{FFFF}"),
             "A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;&#x9;&#xA;&#xD;"
         );
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_disk_inputs_and_rejects_unc_and_device_paths() {
+        assert_eq!(
+            normalize_qgis_input_path(
+                "deformation_tif",
+                r"\\?\C:\Users\demo\proj\los_displacement_wgs84.tif"
+            )
+            .expect("drive-letter verbatim prefix should normalize"),
+            r"C:\Users\demo\proj\los_displacement_wgs84.tif"
+        );
+        assert_eq!(
+            normalize_optional_qgis_input_path(
+                "coherence_tif",
+                Some(r"  \\?\D:\insar\coherence_wgs84.tif  ")
+            )
+            .expect("optional drive-letter verbatim prefix should normalize"),
+            Some(r"D:\insar\coherence_wgs84.tif".to_owned())
+        );
+
+        let unc_err = normalize_qgis_input_path("deformation_tif", r"\\?\UNC\server\share\a.tif")
+            .unwrap_err();
+        assert_eq!(unc_err.code, "INSAR_L2_UNSAFE_PATH");
+
+        let dev_err =
+            normalize_qgis_input_path("mdow_hillshade_tif", r"\\.\PhysicalDrive0").unwrap_err();
+        assert_eq!(dev_err.code, "INSAR_L2_UNSAFE_PATH");
+
+        let dir = tmp_dir("win_unc");
+        let export_err = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "win_unc".into(),
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            deformation_tif: r"\\?\UNC\server\share\a.tif".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(export_err.code, "INSAR_L2_UNSAFE_PATH");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
