@@ -32,6 +32,7 @@ ERR_LOW_OVERLAP = "NISAR_GSLC_LOW_OVERLAP"
 ERR_MISSING_DATASET = "NISAR_GSLC_MISSING_DATASET"
 ERR_INVALID_AOI = "NISAR_GSLC_INVALID_AOI"
 ERR_OOM_GUARD = "NISAR_GSLC_OOM_GUARD"
+ERR_PYTHON_NOT_FOUND = "NISAR_GSLC_PYTHON_NOT_FOUND"
 
 
 class NisarGslcError(Exception):
@@ -313,6 +314,24 @@ def _is_macos_system_root_symlink(path: Path) -> bool:
         return False
 
 
+def _strip_windows_verbatim_disk_prefix(raw: str) -> str:
+    """Strip ONLY local drive-letter verbatim prefix `\\\\?\\X:\\` or `\\\\?\\X:/`.
+
+    Strictly rejects `\\\\?\\UNC\\...`, `\\\\.\\...`, `\\\\server\\share`, `//server/share`.
+    """
+    if raw.startswith("\\\\?\\"):
+        rest = raw[4:]
+        if (
+            len(rest) >= 3
+            and rest[0].isascii()
+            and rest[0].isalpha()
+            and rest[1] == ":"
+            and rest[2] in ("\\", "/")
+        ):
+            return rest
+    return raw
+
+
 def _validate_no_control_unc_or_symlink_ancestors(raw_path: str, label: str) -> Path:
     if not raw_path or not raw_path.strip():
         raise NisarGslcError(ERR_INVALID_AOI, f"{label} path is empty.")
@@ -320,7 +339,7 @@ def _validate_no_control_unc_or_symlink_ancestors(raw_path: str, label: str) -> 
         raise NisarGslcError(
             ERR_INVALID_AOI, f"{label} path must not contain control characters."
         )
-    trimmed = raw_path.strip()
+    trimmed = _strip_windows_verbatim_disk_prefix(raw_path.strip())
     if trimmed.startswith("\\\\") or trimmed.startswith("//"):
         raise NisarGslcError(
             ERR_INVALID_AOI, f"{label} path must not use UNC or device prefixes."
@@ -592,7 +611,7 @@ def run_nisar_gslc(
         import numpy as np  # type: ignore
     except ImportError as exc:
         raise NisarGslcError(
-            ERR_MISSING_DATASET,
+            ERR_PYTHON_NOT_FOUND,
             f"Required Python scientific dependency missing: {exc}",
         ) from exc
 

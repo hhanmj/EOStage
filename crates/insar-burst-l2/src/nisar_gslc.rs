@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::atomic_io::{compute_file_artifact, write_synced_file, StagingDir};
 use crate::error::BurstL2Error;
 use crate::geocode::{write_mercator_overlay_pngs, GeocodedProduct};
-use crate::goldstein::{apply_goldstein_filter, GoldsteinConfig};
+use crate::goldstein::{apply_goldstein_filter_cancellable, GoldsteinConfig};
 use crate::tiff_out::{
     is_valid_utm_epsg, write_projected_float32_geotiff, write_projected_u8_geotiff,
 };
@@ -301,6 +301,8 @@ pub struct NisarGslcQcReport {
     pub origin_m: [f64; 2],
     pub pixel_scale_m: [f64; 2],
     pub output_shape: [usize; 2],
+    #[serde(default)]
+    pub multilook: Option<[usize; 2]>,
     pub overlap_ratio: f64,
     pub wavelength_m: f64,
     pub pass_direction: String,
@@ -923,13 +925,21 @@ pub fn run_nisar_gslc_pair_cancellable(
     let sec = load(&req.secondary_meta_json, &req.secondary_complex_bin)?;
     check_cancelled(cancel)?;
     emit(progress, "interferogram", 0.35);
-    let ifg = compute_ifg(&master, &sec, o, req)?;
+    let ifg = compute_ifg(&master, &sec, o, req, cancel)?;
     let (w, h) = (ifg.w, ifg.h);
     let mask: Vec<bool> = ifg.wph.iter().map(|v| v.is_finite()).collect();
     check_cancelled(cancel)?;
     let (filt, alpha) = if req.goldstein.enabled {
         emit(progress, "goldstein", 0.55);
-        let g = apply_goldstein_filter(w, h, &ifg.ml_c, &ifg.coh, &mask, &req.goldstein)?;
+        let g = apply_goldstein_filter_cancellable(
+            w,
+            h,
+            &ifg.ml_c,
+            &ifg.coh,
+            &mask,
+            &req.goldstein,
+            cancel,
+        )?;
         (Some(g.filtered_phase), g.mean_alpha)
     } else {
         (None, 0.0)
@@ -1002,6 +1012,7 @@ pub fn run_nisar_gslc_pair_cancellable(
         phase,
         &ifg.coh,
         ifg.valid_ratio,
+        cancel,
     )?;
     write_mercator_overlay_pngs(sdir, &gp, unw.los_p98_abs_mm.max(1.0))?;
     let base = [
@@ -1047,6 +1058,7 @@ pub fn run_nisar_gslc_pair_cancellable(
         origin_m: [o.origin_x, o.origin_y],
         pixel_scale_m: sc,
         output_shape: [h, w],
+        multilook: Some([req.multilook_x, req.multilook_y]),
         overlap_ratio: o.overlap_ratio,
         wavelength_m: pre.wavelength_m,
         pass_direction: pass.into(),
@@ -1181,6 +1193,7 @@ DEM source: {DEM_SOURCE_PLACEHOLDER}\n",
     write_synced_file(&dir.join(&txt_n), txt.as_bytes())?;
     out.push(txt_n);
 
+    let pass_dir = if desc { "DESCENDING" } else { "ASCENDING" };
     let rsc_n = format!("{stem}_unw_phase_clip.tif.rsc");
     let rsc = format!(
         "WIDTH                 {w}\n\
@@ -1195,6 +1208,8 @@ EPSG                  {epsg}\n\
 UTM_ZONE              {utm_zone}\n\
 PLATFORM              NISAR\n\
 SENSOR                NISAR\n\
+ORBIT_DIRECTION       {pass_dir}\n\
+CENTER_LINE_UTC       {utc_s:.6}\n\
 WAVELENGTH            {lam:.7}\n\
 DATE12                {date12}\n\
 ALOOKS                {ml_y}\n\
@@ -1210,6 +1225,9 @@ DEM_SOURCE            {DEM_SOURCE_PLACEHOLDER}\n",
         "schema_version": NISAR_GSLC_SCHEMA_VERSION,
         "platform": "NISAR",
         "sensor": "NISAR",
+        "pass_direction": pass_dir,
+        "center_line_utc": utc_s,
+        "lv_angle_convention": "hyp3_enu_elevation_radians",
         "wavelength_m": lam,
         "epsg": epsg,
         "utm_zone": utm_zone,
@@ -1623,6 +1641,7 @@ fn compute_ifg(
     s: &GslcExtractedLayer,
     ov: Ov,
     req: &NisarGslcIfgRequest,
+    cancel: Option<&AtomicBool>,
 ) -> Res<IfgProd> {
     let (mx, my, cw) = (req.multilook_x, req.multilook_y, req.coherence_window);
     validate_coherence_window(cw)?;
@@ -1633,6 +1652,9 @@ fn compute_ifg(
     let (mut wph, mut amp_db) = (vec![f32::NAN; tot], vec![f32::NAN; tot]);
     let mut sat = vec![[0.0f64; 4]; (oh + 1) * st];
     for mr in 0..oh {
+        if mr % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let mut row = [0.0f64; 4];
         for mc in 0..ow {
             let (mut acc, mut n) = ([0.0f64; 4], 0usize);
@@ -1679,6 +1701,9 @@ fn compute_ifg(
     let (hx, hy) = (cw[0] / 2, cw[1] / 2);
     let (mut coh, mut csum, mut cn) = (vec![f32::NAN; tot], 0.0f64, 0usize);
     for r in 0..oh {
+        if r % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let (r0, r1) = (r.saturating_sub(hy), (r + hy + 1).min(oh));
         for c in 0..ow {
             let i = r * ow + c;
@@ -1936,6 +1961,7 @@ fn resample_utm_to_geocoded(
     wph: &[f32],
     coh: &[f32],
     valid_ratio: f64,
+    cancel: Option<&AtomicBool>,
 ) -> Res<GeocodedProduct> {
     let [west, south, east, north] = bbox;
     let n = w * h;
@@ -1948,6 +1974,9 @@ fn resample_utm_to_geocoded(
     let max_c = (w.saturating_sub(1)) as f64;
     let max_r = (h.saturating_sub(1)) as f64;
     for r in 0..h {
+        if r % 64 == 0 {
+            check_cancelled(cancel)?;
+        }
         let lat = north - (r as f64 + 0.5) * dlat;
         for c in 0..w {
             let lon = west + (c as f64 + 0.5) * dlon;
@@ -2565,6 +2594,7 @@ mod tests {
             &wph,
             &coh,
             1.0,
+            None,
         )
         .unwrap();
         let valid = geo
@@ -2706,6 +2736,57 @@ mod tests {
             assert_eq!((rr.completed_pairs, rr.resumed_pairs), (1, 0));
             assert!(target.is_file() && fs::metadata(&target).unwrap().len() > 0);
         }
+
+        // Verify P0-2 & P1-1 authoritative metadata fields in `.rsc` and `*_nisar_mintpy_meta.json`.
+        let rsc_text =
+            fs::read_to_string(mp_pair.join(format!("{stem}_unw_phase_clip.tif.rsc"))).unwrap();
+        assert!(rsc_text.contains("ORBIT_DIRECTION"));
+        assert!(rsc_text.contains("CENTER_LINE_UTC"));
+        let meta_val: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(mp_pair.join(format!("{stem}_nisar_mintpy_meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_val["lv_angle_convention"],
+            "hyp3_enu_elevation_radians"
+        );
+        assert!(meta_val["pass_direction"].is_string());
+        assert!(meta_val["center_line_utc"].is_f64());
+
+        // Verify P2-2 in-loop cancellation aborts cleanly inside Goldstein & resample loops.
+        let cancel = AtomicBool::new(true);
+        let gold_err = apply_goldstein_filter_cancellable(
+            32,
+            32,
+            &vec![Complex32::new(1.0, 0.0); 32 * 32],
+            &vec![0.9f32; 32 * 32],
+            &vec![true; 32 * 32],
+            &GoldsteinConfig::default(),
+            Some(&cancel),
+        )
+        .err()
+        .expect("goldstein must cancel");
+        assert!(gold_err.to_string().contains("NISAR_GSLC_CANCELLED"));
+
+        let res_err = resample_utm_to_geocoded(
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            [20.0, 20.0],
+            4,
+            4,
+            [87.0, 30.0, 87.1, 30.1],
+            &[0.0; 16],
+            &[0.0; 16],
+            &[0.0; 16],
+            &[0.9; 16],
+            1.0,
+            Some(&cancel),
+        )
+        .err()
+        .expect("resample must cancel");
+        assert!(res_err.to_string().contains("NISAR_GSLC_CANCELLED"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

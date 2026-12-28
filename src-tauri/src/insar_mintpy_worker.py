@@ -1992,8 +1992,9 @@ def _find_layer_tif(pair_dir: Path, stem: str, layer: str) -> Path | None:
 
 
 def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
-    """Discovers NISAR L2 GSLC MintPy-compatible pair directories and reads
-    authoritative wavelength and platform metadata from `*_nisar_mintpy_meta.json`
+    """Discovers NISAR L2 GSLC MintPy-compatible pair directories (root, depth-1,
+    and depth-2 under `interferograms`/`hyp3`/`aligned`) and reads authoritative
+    wavelength, orbit direction, and platform metadata from `*_nisar_mintpy_meta.json`
     (or `.rsc` with `PLATFORM = NISAR`), never falling back to C-band defaults."""
     candidates: list[Path] = []
     if gslc_dir.is_dir() and not gslc_dir.is_symlink():
@@ -2002,13 +2003,22 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
             if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
                 continue
             candidates.append(child)
+            if child.name in ("interferograms", "hyp3", "aligned"):
+                for grand in sorted(child.iterdir()):
+                    if grand.name.startswith(".") or grand.is_symlink() or not grand.is_dir():
+                        continue
+                    candidates.append(grand)
     discovered: list[dict[str, Any]] = []
     for pdir in candidates:
         meta_files = sorted(
-            p for p in pdir.glob("*_nisar_mintpy_meta.json") if p.is_file() and not p.is_symlink()
+            p
+            for p in pdir.glob("*_nisar_mintpy_meta.json")
+            if not p.name.startswith(".") and p.is_file() and not p.is_symlink()
         )
         rsc_files = sorted(
-            p for p in pdir.glob("*.rsc") if p.is_file() and not p.is_symlink()
+            p
+            for p in pdir.glob("*.rsc")
+            if not p.name.startswith(".") and p.is_file() and not p.is_symlink()
         )
         meta: dict[str, Any] = {}
         stem = ""
@@ -2026,6 +2036,12 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
                 if stem.endswith(trim):
                     stem = stem[: -len(trim)]
                     break
+            utc_val = None
+            if "CENTER_LINE_UTC" in kv:
+                try:
+                    utc_val = float(kv["CENTER_LINE_UTC"])
+                except ValueError:
+                    utc_val = None
             meta = {
                 "platform": "NISAR",
                 "wavelength_m": float(kv["WAVELENGTH"]) if "WAVELENGTH" in kv else None,
@@ -2035,6 +2051,7 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
                 "range_looks": int(kv["RLOOKS"]) if kv.get("RLOOKS", "").isdigit() else 1,
                 "azimuth_looks": int(kv["ALOOKS"]) if kv.get("ALOOKS", "").isdigit() else 1,
                 "pass_direction": kv.get("ORBIT_DIRECTION", "DESCENDING"),
+                "center_line_utc": utc_val,
             }
         else:
             continue
@@ -2046,16 +2063,24 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
             continue
         date12 = str(meta.get("date12") or "").strip()
         d1, d2 = "", ""
-        if "_" in date12:
-            parts = date12.split("_", 1)
-            d1, d2 = parts[0][:8], parts[1][:8]
+        if "_" in date12 or "-" in date12:
+            parts = re.split(r"[_-]", date12, maxsplit=1)
+            if len(parts) == 2:
+                d1, d2 = parts[0][:8], parts[1][:8]
         if not (_is_valid_yyyymmdd(d1) and _is_valid_yyyymmdd(d2)):
-            m = re.search(r"(\d{8})T?\d{0,6}_(\d{8})", stem)
+            m = re.search(r"(\d{8})T?\d{0,6}[_-](\d{8})", stem)
             if m:
                 d1, d2 = m.group(1), m.group(2)
         lam = meta.get("wavelength_m")
         if lam is None or not math.isfinite(float(lam)) or float(lam) <= 0.0:
             lam = NISAR_NOMINAL_WAVELENGTH_M["L"]
+        center_utc = meta.get("center_line_utc")
+        try:
+            center_utc_f = float(center_utc) if center_utc is not None else None
+            if center_utc_f is not None and not math.isfinite(center_utc_f):
+                center_utc_f = None
+        except (TypeError, ValueError):
+            center_utc_f = None
         discovered.append({
             "pair_dir": pdir,
             "pair_stem": stem,
@@ -2067,6 +2092,8 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
             "alooks": int(meta.get("azimuth_looks") or 1),
             "rlooks": int(meta.get("range_looks") or 1),
             "pass_direction": str(meta.get("pass_direction") or "DESCENDING").upper(),
+            "center_line_utc": center_utc_f,
+            "lv_angle_convention": str(meta.get("lv_angle_convention") or "hyp3_enu_elevation_radians"),
             "unw_phase": unw_p,
             "corr": coh_p,
             "conncomp": _find_layer_tif(pdir, stem, "conncomp"),
@@ -2105,6 +2132,27 @@ def build_mintpy_inputs_from_nisar_gslc(
             ds = None
 
     epsg = pairs[0].get("epsg")
+    wavelength = float(pairs[0]["wavelength_m"])
+    orbit_dir = str(pairs[0].get("pass_direction") or "DESCENDING").upper()
+    for rec in pairs[1:]:
+        if rec.get("epsg") != epsg:
+            raise WorkerError(
+                "NISAR_GSLC_MIXED_UTM",
+                f"NISAR GSLC 栈混用了不同 EPSG 坐标系: {epsg} vs {rec.get('epsg')} ({rec['pair_stem']})。",
+            )
+        rec_dir = str(rec.get("pass_direction") or "DESCENDING").upper()
+        if rec_dir != orbit_dir:
+            raise WorkerError(
+                "NISAR_GSLC_MIXED_ORBIT_DIRECTION",
+                f"NISAR GSLC 栈混用了不同轨道方向: {orbit_dir} vs {rec_dir} ({rec['pair_stem']})。",
+            )
+        rec_lam = float(rec["wavelength_m"])
+        if abs(rec_lam - wavelength) / max(abs(wavelength), 1e-12) > 1e-4:
+            raise WorkerError(
+                "NISAR_GSLC_MIXED_WAVELENGTH",
+                f"NISAR GSLC 栈混用了不同雷达波长: {wavelength:.6f}m vs {rec_lam:.6f}m ({rec['pair_stem']})。",
+            )
+
     metas: list[tuple[list[float], int, int]] = []
     for rec in pairs:
         arr, gt = _read_tif(rec["unw_phase"])
@@ -2127,9 +2175,7 @@ def build_mintpy_inputs_from_nisar_gslc(
     height = max(1, int(round((inter_ymax - inter_ymin) / ref_dy)))
     ref_gt = [inter_xmin, ref_dx, 0.0, inter_ymax, 0.0, -ref_dy]
 
-    wavelength = float(pairs[0]["wavelength_m"])
     center_freq = float(NISAR_SPEED_OF_LIGHT_M_S / wavelength)
-    orbit_dir = str(pairs[0].get("pass_direction") or "DESCENDING").upper()
     alooks = max(1, int(pairs[0].get("alooks") or 1))
     rlooks = max(1, int(pairs[0].get("rlooks") or 1))
     ncorrlooks = float(alooks * rlooks)
@@ -2176,13 +2222,33 @@ def build_mintpy_inputs_from_nisar_gslc(
             wrote_dem = True
         if not wrote_inc and rec.get("lv_theta") is not None:
             a, gt_a = _read_tif(rec["lv_theta"])
-            inc_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            inc_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            # HyP3 / NISAR GSLC compat lv_theta is elevation angle in radians: rad(90 - incidence_deg).
+            inc_arr = np.where(
+                np.isfinite(inc_raw),
+                90.0 - np.degrees(inc_raw),
+                np.nan,
+            ).astype(np.float32)
             wrote_inc = True
         if not wrote_az and rec.get("lv_phi") is not None:
             a, gt_a = _read_tif(rec["lv_phi"])
-            az_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            az_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            # HyP3 / NISAR GSLC compat lv_phi is ENU east-counterclockwise radians: atan2(n, e).
+            # Convert to MintPy azimuthAngle (degrees, clockwise-negative from North, [-180, 180]),
+            # mathematically identical to np.degrees(np.arctan2(-lx, ly)).
+            az_arr = np.where(
+                np.isfinite(az_raw),
+                ((np.degrees(az_raw) - 90.0 + 180.0) % 360.0 - 180.0),
+                np.nan,
+            ).astype(np.float32)
             wrote_az = True
 
+    center_utc_val = pairs[0].get("center_line_utc")
+    center_utc_str = (
+        f"{float(center_utc_val):.6f}"
+        if center_utc_val is not None and math.isfinite(float(center_utc_val))
+        else "0.000"
+    )
     coord_unit = "degrees" if epsg == 4326 else "meters"
     common_attrs: dict[str, str] = {
         "PROCESSOR": "nisar",
@@ -2201,7 +2267,7 @@ def build_mintpy_inputs_from_nisar_gslc(
         "ALOOKS": str(alooks),
         "RLOOKS": str(rlooks),
         "NCORRLOOKS": f"{ncorrlooks:.6f}",
-        "CENTER_LINE_UTC": "0.000",
+        "CENTER_LINE_UTC": center_utc_str,
         "HEIGHT": f"{NISAR_NOMINAL_HEIGHT_M:.1f}",
         "EARTH_RADIUS": f"{NISAR_EARTH_RADIUS_M:.1f}",
         "RANGE_PIXEL_SIZE": f"{ref_dx:.6f}",
@@ -2386,6 +2452,8 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
     coh_path.write_text("\n".join(coh_lines) + "\n", encoding="utf-8")
 
     manifest = {
+        "source_kind": str(cfg.get("source_kind") or "hyp3"),
+        "source_input_dir": str(input_dir.resolve()),
         "pair_count": len(aligned_pairs),
         "dims": out_dims or geom["common_dims"],
         "bounds": out_bounds or geom["common_bounds"],
@@ -3151,9 +3219,9 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
             **nisar_res,
         }
     if step == "load_data" and cfg.get("source_kind") == "nisar_gslc" and cfg.get("nisar_gslc_dir"):
-        nisar_res = build_mintpy_inputs_from_nisar_gslc(
-            mintpy_dir, Path(str(cfg["nisar_gslc_dir"]))
-        )
+        gslc_input_dir = Path(str(cfg["nisar_gslc_dir"]))
+        remove_appledouble_sidecars(gslc_input_dir)
+        nisar_res = build_mintpy_inputs_from_nisar_gslc(mintpy_dir, gslc_input_dir)
         return {
             "ok": True,
             "step": step,

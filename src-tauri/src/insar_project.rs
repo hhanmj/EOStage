@@ -1828,10 +1828,14 @@ pub(crate) fn canonical_sbas_merge_config(
     Ok(cfg)
 }
 
+const NISAR_GSLC_SBAS_SIGNATURE_FILENAME: &str = ".eostage_sbas_signature.json";
+
 struct LoadedSbasStackQc {
     qc_path: PathBuf,
     report: insar_burst_l2::SbasStackReport,
     signature: Option<LocalSbasStackSignature>,
+    is_nisar_gslc: bool,
+    nisar_sbas_signature_valid: bool,
 }
 
 fn load_sbas_run_signature(stack_dir: &Path, canon_root: &Path) -> Option<LocalSbasStackSignature> {
@@ -1846,6 +1850,33 @@ fn load_sbas_run_signature(stack_dir: &Path, canon_root: &Path) -> Option<LocalS
     }
     let text = fs::read_to_string(&canon_sig).ok()?;
     serde_json::from_str::<LocalSbasStackSignature>(&text).ok()
+}
+
+fn has_valid_nisar_sbas_signature(stack_dir: &Path, canon_root: &Path) -> bool {
+    let sig_path = stack_dir.join(NISAR_GSLC_SBAS_SIGNATURE_FILENAME);
+    let Ok(meta) = fs::symlink_metadata(&sig_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(canon_sig) = fs::canonicalize(&sig_path) else {
+        return false;
+    };
+    if !canon_sig.starts_with(canon_root) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&canon_sig) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("signature")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn nisar_gslc_sbas_to_stack_qc(
@@ -1983,11 +2014,19 @@ fn find_latest_sbas_stack_qc(canon_root: &Path) -> Option<LoadedSbasStackQc> {
             };
             sr
         };
-        let signature = load_sbas_run_signature(&stack_dir, canon_root);
+        let signature = if is_nisar {
+            None
+        } else {
+            load_sbas_run_signature(&stack_dir, canon_root)
+        };
+        let nisar_sbas_signature_valid =
+            is_nisar && has_valid_nisar_sbas_signature(&stack_dir, canon_root);
         return Some(LoadedSbasStackQc {
             qc_path,
             report,
             signature,
+            is_nisar_gslc: is_nisar,
+            nisar_sbas_signature_valid,
         });
     }
     None
@@ -2010,6 +2049,15 @@ fn compute_sop02_stale_flags(
     effective_params: &BTreeMap<String, serde_json::Value>,
     sqc: &LoadedSbasStackQc,
 ) -> (bool, bool, bool) {
+    // NISAR GSLC SBAS stacks are fingerprinted by `.eostage_sbas_signature.json`,
+    // not Sentinel-1 Burst L2's `.eostage_l2_sbas_signature.json` or `[10, 2]` multilook.
+    if sqc.is_nisar_gslc {
+        return if sqc.nisar_sbas_signature_valid {
+            (false, false, false)
+        } else {
+            (true, true, true)
+        };
+    }
     // Missing signature on an existing SBAS stack directory must be treated as untrusted/stale.
     let Some(ref sig) = sqc.signature else {
         return (true, true, true);
@@ -2260,6 +2308,7 @@ struct LoadedBurstIfgQc {
     qc_path: PathBuf,
     report: insar_burst_l2::BurstIfgQcReport,
     signature: Option<LocalBurstRunSignature>,
+    is_nisar_gslc: bool,
     wrapped_phase_preview_data_url: Option<String>,
     coherence_preview_data_url: Option<String>,
     filtered_phase_preview_data_url: Option<String>,
@@ -2304,6 +2353,11 @@ fn compute_sop01_stale_flags(
     effective_params: &BTreeMap<String, serde_json::Value>,
     bqc: &LoadedBurstIfgQc,
 ) -> (bool, bool, bool, bool, bool) {
+    // NISAR GSLC pairs are already geocoded on UTM and do not use Sentinel-1 Burst L2's
+    // `[10, 2]` multilook defaults or `.eostage_l2_run_signature.json`.
+    if bqc.is_nisar_gslc {
+        return (false, false, false, false, false);
+    }
     let cur_ml_rg = effective_params
         .get("multilook_range")
         .and_then(|v| v.as_u64())
@@ -2509,8 +2563,8 @@ fn nisar_gslc_qc_to_burst_qc(
 ) -> insar_burst_l2::BurstIfgQcReport {
     let geocode_qc = Some(insar_burst_l2::GeocodeQcReport {
         crs_epsg: r.epsg,
-        width: r.output_shape[0],
-        height: r.output_shape[1],
+        width: r.output_shape[1],
+        height: r.output_shape[0],
         resolution_deg: 0.0,
         wgs84_bbox: r.wgs84_bbox,
         valid_pixel_ratio: r.valid_pixel_ratio,
@@ -2527,7 +2581,7 @@ fn nisar_gslc_qc_to_burst_qc(
         master_date: r.master_date,
         secondary_date: r.secondary_date,
         radar_wavelength_m: r.wavelength_m,
-        multilook: [1, 1],
+        multilook: r.multilook.unwrap_or([1, 1]),
         coherence_window: [5, 5],
         output_shape: r.output_shape,
         footprint_wgs84_bbox: r.wgs84_bbox,
@@ -2651,6 +2705,7 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
             qc_path,
             report,
             signature,
+            is_nisar_gslc: is_nisar,
             wrapped_phase_preview_data_url: wp_url,
             coherence_preview_data_url: coh_url,
             filtered_phase_preview_data_url: filt_url,
@@ -4701,7 +4756,13 @@ fn count_interferogram_pairs(input_root: &Path) -> Option<usize> {
                     continue;
                 }
                 let lower = cname.to_ascii_lowercase();
-                if lower.ends_with("_unw_phase.tif") || lower.ends_with("_unw_phase.tiff") {
+                if lower.ends_with("_unw_phase.tif")
+                    || lower.ends_with("_unw_phase.tiff")
+                    || lower.ends_with("_unw_phase_clip.tif")
+                    || lower.ends_with("_unw_phase_clip.tiff")
+                    || lower.ends_with("_unw_phase_clipped.tif")
+                    || lower.ends_with("_unw_phase_clipped.tiff")
+                {
                     has_unw_phase = true;
                     has_any_tif = true;
                     break;
@@ -4719,7 +4780,11 @@ fn count_interferogram_pairs(input_root: &Path) -> Option<usize> {
         } else if meta.is_file() {
             let lower = name.to_ascii_lowercase();
             if let Some(stem) = lower
-                .strip_suffix("_unw_phase.tiff")
+                .strip_suffix("_unw_phase_clipped.tiff")
+                .or_else(|| lower.strip_suffix("_unw_phase_clipped.tif"))
+                .or_else(|| lower.strip_suffix("_unw_phase_clip.tiff"))
+                .or_else(|| lower.strip_suffix("_unw_phase_clip.tif"))
+                .or_else(|| lower.strip_suffix("_unw_phase.tiff"))
                 .or_else(|| lower.strip_suffix("_unw_phase.tif"))
             {
                 if !stem.is_empty() {
@@ -10536,10 +10601,69 @@ mod tests {
         let loaded_pair = find_latest_burst_ifg_qc(&canon).expect("discover gslc_ifg_qc.json");
         assert_eq!(loaded_pair.report.platform, "NISAR");
         assert!((loaded_pair.report.radar_wavelength_m - 0.2384035).abs() < 1e-6);
+        assert!(loaded_pair.is_nisar_gslc);
+        // Verify height=output_shape[0], width=output_shape[1] (non-square shape check).
+        let gqc = loaded_pair.report.geocode_qc.as_ref().expect("geocode_qc");
+        assert_eq!(gqc.height, loaded_pair.report.output_shape[0]);
+        assert_eq!(gqc.width, loaded_pair.report.output_shape[1]);
 
-        let loaded_sbas = find_latest_sbas_stack_qc(&canon).expect("discover nisar_sbas_qc.json");
-        assert_eq!(loaded_sbas.report.pair_count, 2);
-        assert_eq!(loaded_sbas.report.dem_source, "NISAR_GSLC_UTM");
+        let loaded_sbas_unsigned =
+            find_latest_sbas_stack_qc(&canon).expect("discover nisar_sbas_qc.json");
+        assert_eq!(loaded_sbas_unsigned.report.pair_count, 2);
+        assert_eq!(loaded_sbas_unsigned.report.dem_source, "NISAR_GSLC_UTM");
+        assert!(loaded_sbas_unsigned.is_nisar_gslc);
+        assert!(!loaded_sbas_unsigned.nisar_sbas_signature_valid);
+
+        let manifest = InsarProjectManifest {
+            schema_version: INSAR_PROJECT_SCHEMA_VERSION,
+            project_id: "nisar-test".to_owned(),
+            name: "NISAR Test".to_owned(),
+            root_dir: canon.to_string_lossy().to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            active_recipe_id: InsarSopRecipeId::Sop02LocalSbas,
+            active_l2_engine: InsarL2EngineKind::NisarL2Local,
+            linked_manifest_id: None,
+            linked_mintpy_workspace_dir: None,
+            local_burst_inputs: None,
+            local_sbas_inputs: None,
+            aoi_summary: None,
+            param_overrides: BTreeMap::new(),
+            runs: Vec::new(),
+        };
+        let empty_params = BTreeMap::new();
+        assert_eq!(
+            compute_sop01_stale_flags(&manifest, &empty_params, &loaded_pair),
+            (false, false, false, false, false)
+        );
+        assert_eq!(
+            compute_sop02_stale_flags(&manifest, &empty_params, &loaded_sbas_unsigned),
+            (true, true, true)
+        );
+
+        // Once `.eostage_sbas_signature.json` is written, NISAR GSLC SBAS must NOT be marked stale.
+        fs::write(
+            sbas_dir.join(NISAR_GSLC_SBAS_SIGNATURE_FILENAME),
+            r#"{"schema_version":1,"signature":"sha256-nisar-valid"}"#,
+        )
+        .unwrap();
+        let loaded_sbas_signed =
+            find_latest_sbas_stack_qc(&canon).expect("discover signed nisar_sbas_qc.json");
+        assert!(loaded_sbas_signed.nisar_sbas_signature_valid);
+        assert_eq!(
+            compute_sop02_stale_flags(&manifest, &empty_params, &loaded_sbas_signed),
+            (false, false, false)
+        );
+
+        // `count_interferogram_pairs` must count `*_unw_phase_clip.tif` pairs.
+        let mp_dir = sbas_dir.join("mintpy_ready");
+        let p1 = mp_dir.join("NISAR_20260101_20260113");
+        let p2 = mp_dir.join("NISAR_20260113_20260125");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        fs::write(p1.join("NISAR_20260101_20260113_unw_phase_clip.tif"), b"t").unwrap();
+        fs::write(p2.join("NISAR_20260113_20260125_unw_phase_clip.tif"), b"t").unwrap();
+        assert_eq!(count_interferogram_pairs(&mp_dir), Some(2));
 
         let _ = fs::remove_dir_all(&base);
     }

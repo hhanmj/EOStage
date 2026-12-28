@@ -20,7 +20,7 @@ use insar_burst_l2::nisar_gslc::{
     run_nisar_gslc_sbas_cancellable as engine_run_sbas_cancellable, validate_gslc_grid_pair,
     GslcGridMeta, NisarGslcEpochInput, NisarGslcIfgRequest, NisarGslcPairResult,
     NisarGslcQcReport as EngineQcReport, NisarGslcSbasRequest as EngineSbasRequest,
-    NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+    NISAR_GSLC_SBAS_QC_FILENAME, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
 };
 use insar_burst_l2::types::{ArtifactEntry as EngineArtifactEntry, StageProgress};
 use insar_burst_l2::unwrap::{UnwrapConfig, UnwrapMethod};
@@ -33,7 +33,7 @@ use crate::commands::validate_application_window;
 use crate::error::ShellError;
 use crate::external_gis_bridge::{
     apply_sanitized_subprocess_env, discover_conda_environments, load_external_gis_prefs,
-    prepend_conda_env_path, resolve_conda_env_python,
+    prepend_conda_env_path, resolve_conda_env_python, ExternalCondaEnvInfo,
 };
 use crate::ifg_manifest::{IfgImportLocalDirRequest, IfgManifestRuntimeState};
 use crate::insar_burst_l2_cmd::{
@@ -184,6 +184,9 @@ impl Drop for ScratchDirGuard {
 
 fn sweep_orphan_scratch_dirs(canon_root: &Path) {
     let stacks_dir = canon_root.join("03_Ifg_Stacks");
+    if !fs::symlink_metadata(&stacks_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return;
+    }
     let Ok(rd) = fs::read_dir(&stacks_dir) else {
         return;
     };
@@ -518,6 +521,14 @@ fn remove_non_symlink_subdir(path: &Path) {
     }
 }
 
+fn remove_non_symlink_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn prepare_sbas_output_dir(out_dir: &Path, sig: &str, resume: bool) -> Result<bool, ShellError> {
     if !out_dir.is_dir() {
         return Ok(resume);
@@ -532,8 +543,11 @@ fn prepare_sbas_output_dir(out_dir: &Path, sig: &str, resume: bool) -> Result<bo
     if stored.as_deref() == Some(sig) {
         return Ok(resume);
     }
-    // Signature mismatch or legacy un-fingerprinted output: wipe stale grids so
-    // changed AOI / multilook / unwrap parameters never reuse stale pairs.
+    // Signature mismatch or legacy un-fingerprinted output: delete the old signature
+    // and SBAS QC report FIRST so an interrupted/cancelled run can never look valid
+    // if the user switches back to the previous parameters.
+    remove_non_symlink_file(&sig_path);
+    remove_non_symlink_file(&out_dir.join(NISAR_GSLC_SBAS_QC_FILENAME));
     remove_non_symlink_subdir(&out_dir.join("pairs"));
     remove_non_symlink_subdir(&out_dir.join("mintpy_ready"));
     if let Ok(rd) = fs::read_dir(out_dir) {
@@ -545,6 +559,19 @@ fn prepare_sbas_output_dir(out_dir: &Path, sig: &str, resume: bool) -> Result<bo
 }
 
 fn prune_stale_sbas_pairs(out_dir: &Path, mintpy_ready_dir: &Path, active_stems: &HashSet<String>) {
+    // Real NISAR GSLC SBAS layout writes pair subdirectories directly under `out_dir/<pair_stem>`
+    // alongside `mintpy_ready/<pair_stem>` (and legacy `out_dir/pairs/<pair_stem>` if any).
+    if let Ok(rd) = fs::read_dir(out_dir) {
+        for entry in rd.flatten().take(512) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "mintpy_ready" || name == "pairs" {
+                continue;
+            }
+            if !active_stems.contains(&name) {
+                remove_non_symlink_subdir(&entry.path());
+            }
+        }
+    }
     for container in [out_dir.join("pairs"), mintpy_ready_dir.to_path_buf()] {
         let Ok(rd) = fs::read_dir(&container) else {
             continue;
@@ -591,13 +618,37 @@ fn parse_sbas_progress_message(msg: &str) -> (Option<String>, Option<usize>, Opt
     }
 }
 
+fn normalize_windows_verbatim_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    match crate::workspace_commands::strip_windows_verbatim_disk_prefix(&s) {
+        Ok(stripped) => PathBuf::from(stripped),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn is_windows_drive_abs(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 fn validate_conda_env_path(raw: &str) -> Result<PathBuf, ShellError> {
-    let (t, p) = (raw.trim(), PathBuf::from(raw.trim()));
-    let bad = raw.chars().any(char::is_control)
-        || t.is_empty()
-        || t.starts_with("\\\\")
-        || t.starts_with("//")
-        || !p.is_absolute()
+    if raw.chars().any(char::is_control) {
+        return Err(err("NISAR_GSLC_UNSAFE_PATH", "Bad conda_env_path."));
+    }
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(err("NISAR_GSLC_UNSAFE_PATH", "Bad conda_env_path."));
+    }
+    let normalized = crate::workspace_commands::strip_windows_verbatim_disk_prefix(t)
+        .map_err(|_| err("NISAR_GSLC_UNSAFE_PATH", "Bad conda_env_path."))?;
+    let p = PathBuf::from(&normalized);
+    let is_abs = p.is_absolute() || is_windows_drive_abs(&normalized);
+    let bad = normalized.starts_with("\\\\")
+        || normalized.starts_with("//")
+        || !is_abs
         || p.components().any(|c| matches!(c, Component::ParentDir));
     if bad {
         return Err(err("NISAR_GSLC_UNSAFE_PATH", "Bad conda_env_path."));
@@ -621,6 +672,24 @@ fn parse_iso8601_epoch_secs(raw: &str) -> Result<i64, ShellError> {
         .ok_or_else(|| err("NISAR_GSLC_INVALID_META", format!("Bad time '{raw}'.")))
 }
 
+fn select_h5py_conda_env<'a>(
+    envs: &'a [ExternalCondaEnvInfo],
+    preferred: Option<&str>,
+) -> Option<&'a ExternalCondaEnvInfo> {
+    let has = |pkgs: &[String], k: &str| pkgs.iter().any(|p| p == k);
+    let is_pref = |id: &str, name: &str| preferred.is_some_and(|p| id == p || name == p);
+    [
+        envs.iter()
+            .find(|e| is_pref(&e.id, &e.name) && has(&e.geo_packages, "h5py")),
+        envs.iter()
+            .find(|e| has(&e.geo_packages, "h5py") && has(&e.geo_packages, "mintpy")),
+        envs.iter().find(|e| has(&e.geo_packages, "h5py")),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+}
+
 fn resolve_python_for_nisar(
     data_dir: &Path,
     explicit: Option<&str>,
@@ -631,23 +700,15 @@ fn resolve_python_for_nisar(
     }
     let prefs = load_external_gis_prefs(data_dir).unwrap_or_default();
     let envs = discover_conda_environments(&prefs, data_dir, false);
-    let has = |pkgs: &[String], k: &str| pkgs.iter().any(|p| p == k);
     let pref = prefs.preferred_conda_env.as_deref();
-    let is_pref = |id: &str, name: &str| pref.is_some_and(|p| id == p || name == p);
-    let found = [
-        envs.iter()
-            .find(|e| is_pref(&e.id, &e.name) && has(&e.geo_packages, "h5py")),
-        envs.iter()
-            .find(|e| has(&e.geo_packages, "h5py") && has(&e.geo_packages, "mintpy")),
-        envs.iter().find(|e| has(&e.geo_packages, "h5py")),
-        envs.iter().find(|e| is_pref(&e.id, &e.name)),
-        envs.iter().find(|e| has(&e.geo_packages, "mintpy")),
-        envs.first(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|e| resolve_conda_env_python(Path::new(&e.env_prefix)).ok());
-    found.ok_or_else(|| err("NISAR_GSLC_PYTHON_NOT_FOUND", "No h5py Python."))
+    let found = select_h5py_conda_env(&envs, pref)
+        .and_then(|e| resolve_conda_env_python(Path::new(&e.env_prefix)).ok());
+    found.ok_or_else(|| {
+        err(
+            "NISAR_GSLC_PYTHON_NOT_FOUND",
+            "No Python environment with h5py installed was found. Install h5py or select a Conda environment containing h5py.",
+        )
+    })
 }
 
 fn materialize_extractor_script(data_dir: &Path) -> Result<PathBuf, ShellError> {
@@ -723,9 +784,11 @@ impl ExtractorCtx<'_> {
             "--polarization",
             self.pol,
         ]);
-        cmd.arg("--input").arg(h5);
+        let h5_arg = normalize_windows_verbatim_path(h5);
+        cmd.arg("--input").arg(&h5_arg);
         if let Some(d) = out {
-            cmd.arg("--output-dir").arg(d);
+            let out_arg = normalize_windows_verbatim_path(d);
+            cmd.arg("--output-dir").arg(&out_arg);
         }
         if let Some([w, s, e, n]) = self.aoi_bbox {
             cmd.arg(format!("--aoi-wgs84={w},{s},{e},{n}"));
@@ -1438,28 +1501,33 @@ mod tests {
     fn sbas_signature_invalidates_stale_outputs_and_prunes_removed_pairs() {
         let base = temp_test_dir("sbas_sig");
         let out_dir = base.join("nisar_gslc_sbas_A_HH");
-        let stale_pair = out_dir.join("pairs").join("NISAR_20260101_20260113");
-        let keep_pair = out_dir.join("pairs").join("NISAR_20260112_20260124");
+        // Real SBAS output layout writes pair directories directly under `out_dir/<pair_stem>`.
+        let stale_pair = out_dir.join("NISAR_20260101_20260113");
+        let keep_pair = out_dir.join("NISAR_20260112_20260124");
         let stale_mp = out_dir.join("mintpy_ready").join("NISAR_20260101_20260113");
         let keep_mp = out_dir.join("mintpy_ready").join("NISAR_20260112_20260124");
         fs::create_dir_all(&stale_pair).expect("mk1");
         fs::create_dir_all(&keep_pair).expect("mk2");
         fs::create_dir_all(&stale_mp).expect("mk3");
         fs::create_dir_all(&keep_mp).expect("mk4");
+        fs::write(out_dir.join(NISAR_GSLC_SBAS_QC_FILENAME), "{}").expect("qc");
         write_sbas_signature(&out_dir, "sig-old").expect("sig");
 
         // Matching signature preserves resume=true.
         assert!(prepare_sbas_output_dir(&out_dir, "sig-old", true).expect("prep match"));
         assert!(stale_pair.is_dir() && keep_pair.is_dir());
 
-        // Pruning removes pairs not in active set.
+        // Pruning removes stale pairs directly under `out_dir` AND `mintpy_ready`,
+        // while preserving `mintpy_ready` container and active pair stems.
         let active: HashSet<String> = ["NISAR_20260112_20260124".to_owned()].into_iter().collect();
         prune_stale_sbas_pairs(&out_dir, &out_dir.join("mintpy_ready"), &active);
         assert!(!stale_pair.exists() && !stale_mp.exists());
         assert!(keep_pair.is_dir() && keep_mp.is_dir());
 
-        // Changed signature disables resume and wipes old pairs + mintpy_ready.
+        // Changed signature deletes old signature + QC FIRST, disables resume, and wipes old pairs.
         assert!(!prepare_sbas_output_dir(&out_dir, "sig-new", true).expect("prep mismatch"));
+        assert!(!out_dir.join(SBAS_SIGNATURE_FILENAME).exists());
+        assert!(!out_dir.join(NISAR_GSLC_SBAS_QC_FILENAME).exists());
         assert!(!keep_pair.exists() && !keep_mp.exists());
 
         let _ = fs::remove_dir_all(&base);
@@ -1579,5 +1647,66 @@ mod tests {
             serde_json::from_str(parse_extractor_json_line(noisy).expect("line")).expect("json");
         assert_eq!(v["ok"], false);
         assert_eq!(v["error_code"], "NISAR_GSLC_OOM_GUARD");
+    }
+
+    #[test]
+    fn validate_conda_env_path_allows_windows_verbatim_disk_and_rejects_unc_and_device() {
+        let ok = validate_conda_env_path(r"\\?\C:\conda\envs\nisar").expect("allow disk verbatim");
+        assert_eq!(ok, PathBuf::from(r"C:\conda\envs\nisar"));
+        assert_eq!(
+            normalize_windows_verbatim_path(Path::new(r"\\?\D:\data\gslc.h5")),
+            PathBuf::from(r"D:\data\gslc.h5")
+        );
+        for bad in [
+            r"\\?\UNC\server\share\env",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\env",
+            "//server/share/env",
+        ] {
+            let e = validate_conda_env_path(bad).expect_err("must reject UNC/device");
+            assert_eq!(e.code, "NISAR_GSLC_UNSAFE_PATH");
+        }
+    }
+
+    #[test]
+    fn select_h5py_conda_env_fails_closed_when_no_env_has_h5py() {
+        let mk = |name: &str, pkgs: &[&str]| ExternalCondaEnvInfo {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            source: "test".to_owned(),
+            env_prefix: format!("/opt/{name}"),
+            python_path: format!("/opt/{name}/bin/python"),
+            python_version: Some("3.11".to_owned()),
+            geo_packages: pkgs.iter().map(|s| (*s).to_owned()).collect(),
+            verified: true,
+            detail: String::new(),
+        };
+        let no_h5py = vec![mk("base", &["numpy"]), mk("mintpy_only", &["mintpy"])];
+        assert!(select_h5py_conda_env(&no_h5py, Some("base")).is_none());
+
+        let with_h5py = vec![mk("base", &["numpy"]), mk("nisar", &["h5py", "mintpy"])];
+        assert_eq!(
+            select_h5py_conda_env(&with_h5py, Some("base")).map(|e| e.name.as_str()),
+            Some("nisar")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_orphan_scratch_dirs_skips_symlinked_stacks_container() {
+        let base = temp_test_dir("sweep_symlink_container");
+        let outside = temp_test_dir("sweep_outside");
+        let sentinel = outside.join(".nisar_gslc_scratch_pair_1_0_0");
+        fs::create_dir_all(&sentinel).expect("mk sentinel");
+        std::os::unix::fs::symlink(&outside, base.join("03_Ifg_Stacks")).expect("symlink");
+
+        sweep_orphan_scratch_dirs(&base);
+        assert!(
+            sentinel.is_dir(),
+            "must not traverse symlinked 03_Ifg_Stacks"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
