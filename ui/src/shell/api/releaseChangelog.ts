@@ -34,6 +34,63 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.5",
+    date: "2026-12-28",
+    title: "EOStage v0.1.5 正式版",
+    titleEn: "EOStage v0.1.5",
+    titleJa: "EOStage v0.1.5",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复自动更新在代理环境下的响应头超时、镜像切换计时未重置与异常文案不清的问题，补充可复制的 GitHub/GitCode 发布页链接与冷启动新版本提醒弹窗。",
+          "修复下载目录记忆在异步回滚时可能覆盖用户最新选择的问题，并避免地图左下角宽中文图例标签被裁切。",
+        ],
+        itemsEn: [
+          "Fixed auto-updater response-header timeouts under proxies, mirror failover timer resets, and unclear error messages, adding copyable GitHub/GitCode release links and a cold-start update toast.",
+          "Fixed download-directory persistence rollbacks overwriting newer user selections and prevented wide localized map legend labels from clipping.",
+        ],
+        itemsJa: [
+          "プロキシ環境での自動更新の応答ヘッダータイムアウト、ミラー切替時のタイマー未リセット、エラー文言の分かりにくさを修正し、コピー可能な GitHub/GitCode リリースリンクと起動時の更新通知トーストを追加しました。",
+          "ダウンロード先記憶の非同期ロールバックが新しい選択を上書きする問題と、地図左下の長い凡例ラベルが切れる問題を修正しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "为 Sentinel-1 SLC-BURST 多轨混选新增警告横幅、分轨 SBAS 公共 Burst 栈摘要、快捷单轨筛选胶囊与默认分轨子目录输出（如 T062_DESC/），保持单一批次任务不拆分。",
+          "折叠收敛单 Burst 重构 .SAFE 提示，新增可选的 ASF 相邻 Burst 实时查询（用于 ESD 精密配准）并预览补全期数、方向、Burst ID 与估算体积。",
+          "扩展配套 DEM、GACOS 与精密轨道规划范围以覆盖最终重构 .SAFE 栈（含 ASF 补全邻近 Burst 及跨反日界线区域）的空间与时间并集。",
+        ],
+        itemsEn: [
+          "Added Sentinel-1 SLC-BURST multi-track mix warnings, per-track SBAS common burst stack summaries, quick single-track filter pills, and default per-track subfolder output (e.g., T062_DESC/) without splitting batch jobs.",
+          "Collapsed the single-burst .SAFE reconstruction notice and added opt-in live ASF adjacent-burst lookup for ESD coregistration with epoch, direction, burst ID, and size previews.",
+          "Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial/temporal union of the reconstructed .SAFE stack, including ASF-added ESD neighbors and antimeridian-wrapped AOIs.",
+        ],
+        itemsJa: [
+          "Sentinel-1 SLC-BURST の複数軌道混在時に警告バナー、軌道別 SBAS 共通バースト要約、単一軌道フィルタ、既定の軌道別サブフォルダ出力（例: T062_DESC/）を追加し、バッチジョブは分割せず維持します。",
+          "単一バースト .SAFE 再構成通知を折りたたんで整理し、ESD 精密位置合わせ向けに ASF 隣接バーストのオプトイン取得（期数・方向・Burst ID・容量プレビュー付き）を追加しました。",
+          "再構成後 .SAFE スタック全体（ASF 追加の ESD 隣接バーストおよび日付変更線跨ぎ AOI を含む）の時空間和集合を覆うよう DEM・GACOS・精密軌道の計画範囲を拡張しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "升级智能体模型选择器为顶部对齐的双卡片渠道切换布局（零跳动高度、宽屏悬停/点击展开、返回操作与 6px 可见滚动条）。",
+          "为卫星底图上的研究区边界增加白色描边，统一青色 XYZ 瓦片覆盖范围样式并搭配精简紧凑的图例标签。",
+        ],
+        itemsEn: [
+          "Upgraded the assistant model picker to a top-aligned dual-card provider switching layout with zero-jump stability, wide-screen hover/click expansion, a Back control, and a visible 6px scrollbar.",
+          "Added white casing to AOI outlines over satellite basemaps and unified the cyan XYZ tile coverage extent style with a compact, tight legend.",
+        ],
+        itemsJa: [
+          "アシスタントのモデル選択を上揃えのデュアルカード切替レイアウトに刷新し、高さの揺れ解消、ワイド画面でのホバー/クリック展開、戻る操作、6px の視認しやすいスクロールバーを備えました。",
+          "衛星ベースマップ上の解析領域アウトラインに白縁を追加し、XYZ タイル範囲を統一シアン表示とコンパクトな凡例に整えました。",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.4",
     date: "2026-12-24",
     title: "EOStage v0.1.4 正式版",
