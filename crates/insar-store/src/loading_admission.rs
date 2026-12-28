@@ -816,4 +816,121 @@ mod tests {
 
         let _ = std::fs::remove_file(&db_path);
     }
+
+    #[test]
+    fn loading_admission_accepts_anchored_s1_esd_asf_neighbor_and_rejects_unanchored() {
+        let db_path = temp_db_path("burst-esd-asf-neighbor");
+        let mut store = TaskStore::open(&db_path).expect("open store");
+        publish_loading_burst_batch(&mut store, "req-burst-esd", "batch-burst-esd");
+
+        let parent_id = "ASF::SLC-BURST::S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+        let admission = store
+            .loading_admission_batch(
+                "batch-burst-esd",
+                std::slice::from_ref(&parent_id),
+                "progressive-admission-esd-1",
+                "2026-12-20T00:00:01Z",
+            )
+            .expect("loading admission batch")
+            .expect("admission exists");
+
+        // Build parent + out-of-batch ASF ESD neighbor burst items (2 assets each = 4 total).
+        let neighbor_product_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST";
+        let mut neighbor_parent = burst_parent_fixture(neighbor_product_id);
+        neighbor_parent
+            .metadata
+            .insert("product_id".to_owned(), json!(neighbor_product_id));
+        neighbor_parent
+            .metadata
+            .insert(insar_core::S1_ESD_ASF_NEIGHBOR_KEY.to_owned(), json!(true));
+        neighbor_parent.metadata.insert(
+            insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY.to_owned(),
+            json!(parent_id.clone()),
+        );
+        let combined_parents = [admission.candidates[0].clone(), neighbor_parent];
+        let mut burst_items = insar_core::freeze_burst_task_items(
+            &combined_parents.iter().collect::<Vec<_>>(),
+            insar_core::BurstAssetPolicy::All,
+        )
+        .expect("freeze parent + ESD neighbor burst assets");
+        for item in &mut burst_items {
+            item.metadata
+                .insert("s1_reconstruct_safe".to_owned(), json!(true));
+            item.metadata
+                .insert("s1_enforce_esd_min_bursts".to_owned(), json!(true));
+        }
+
+        let make_req = |task_id: &str, items: &[SnapshotItem]| StoreCreateTaskRequest {
+            task_id: task_id.to_owned(),
+            batch_id: admission.batch_id.clone(),
+            created_at: "2026-12-20T00:00:02Z".to_owned(),
+            output_root: std::env::temp_dir().join("eostage-burst-esd-out"),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            selected_item_ids: items.iter().map(|i| i.item_id.clone()).collect(),
+            checked_item_ids: items.iter().map(|i| i.item_id.clone()).collect(),
+            page_index: 0,
+            page_size: 24,
+        };
+
+        // (1) Unanchored / forged s1_esd_asf_neighbor (anchor not in parents) must be rejected.
+        let mut unanchored = burst_items.clone();
+        for item in &mut unanchored[2..] {
+            item.metadata.insert(
+                insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY.to_owned(),
+                json!("ASF::SLC-BURST::FORGED_NOT_IN_PARENTS-BURST"),
+            );
+        }
+        let unanchored_req = make_req("task-burst-esd-unanchored", &unanchored);
+        let err = store
+            .create_task_from_loading_admission(
+                "batch-burst-esd",
+                &admission,
+                &unanchored_req,
+                Some((std::slice::from_ref(&parent_id), &unanchored)),
+            )
+            .expect_err("unanchored s1_esd_asf_neighbor must be rejected");
+        assert!(
+            matches!(
+                &err,
+                crate::StoreError::InvalidSnapshot { reason }
+                    if reason.contains("loading Burst assets differ from source")
+            ),
+            "unexpected error for unanchored ESD neighbor: {err:?}"
+        );
+
+        // (2) Incomplete 1-asset neighbor (missing .xml metadata) must be rejected.
+        let single_asset_neighbor = burst_items[..3].to_vec();
+        let single_req = make_req("task-burst-esd-half", &single_asset_neighbor);
+        let err = store
+            .create_task_from_loading_admission(
+                "batch-burst-esd",
+                &admission,
+                &single_req,
+                Some((std::slice::from_ref(&parent_id), &single_asset_neighbor)),
+            )
+            .expect_err("single-asset s1_esd_asf_neighbor must be rejected");
+        assert!(
+            matches!(
+                &err,
+                crate::StoreError::InvalidSnapshot { reason }
+                    if reason.contains("loading Burst assets differ from source")
+            ),
+            "unexpected error for single-asset ESD neighbor: {err:?}"
+        );
+
+        // (3) Valid anchored s1_esd_asf_neighbor succeeds under progressive loading admission.
+        let ok_req = make_req("task-burst-esd-ok", &burst_items);
+        let created = store
+            .create_task_from_loading_admission(
+                "batch-burst-esd",
+                &admission,
+                &ok_req,
+                Some((std::slice::from_ref(&parent_id), &burst_items)),
+            )
+            .expect("valid anchored s1_esd_asf_neighbor must be admitted during BatchStillLoading");
+        assert_eq!(created.snapshot.candidates.len(), 4);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
 }

@@ -29,6 +29,7 @@ pub mod macos_self_update;
 pub mod mcp_client;
 mod oauth_login;
 pub mod pmtiles_writer;
+pub mod s1_burst_esd;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
@@ -2741,6 +2742,7 @@ fn run_desktop_with_application_service(
             commands::application_create_task_from_historical_source_batch,
             commands::application_create_burst_asset_task,
             commands::application_plan_s1_burst_safe,
+            s1_burst_esd::lookup_s1_burst_esd_neighbors,
             commands::application_plan_local_s1_burst_safe,
             commands::application_reconstruct_local_s1_burst_safe,
             commands::application_append_burst_asset_task,

@@ -3959,6 +3959,7 @@ pub async fn application_task_retry_fallback_eligibility(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn check_existing_downloaded_scenes(
     window: tauri::WebviewWindow,
     items: Vec<insar_application_service::ExistingDownloadCheckItem>,
@@ -3966,6 +3967,8 @@ pub async fn check_existing_downloaded_scenes(
     search_batch_id: Option<String>,
     selected_ids: Option<Vec<String>>,
     all_matching: Option<bool>,
+    group_by_track_subdir: Option<bool>,
+    predicate: Option<insar_application_service::BatchSelectionPredicate>,
 ) -> Result<insar_application_service::ExistingDownloadPrecheckResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
@@ -3978,6 +3981,8 @@ pub async fn check_existing_downloaded_scenes(
                     search_batch_id,
                     selected_ids: selected_ids.unwrap_or_default(),
                     all_matching: all_matching.unwrap_or(false),
+                    group_by_track_subdir: group_by_track_subdir.unwrap_or(false),
+                    predicate,
                 },
             )
             .map_err(application_error)
@@ -3986,7 +3991,7 @@ pub async fn check_existing_downloaded_scenes(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
-fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), ShellError> {
+pub(crate) fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), ShellError> {
     if !is_allowed_desktop_window_label(window.label()) {
         return Err(ShellError::window_not_allowed());
     }
@@ -10246,6 +10251,20 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "lookup_s1_burst_esd_neighbors" => {
+            let arg_request: crate::s1_burst_esd::S1BurstEsdNeighborLookupRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(
+                crate::s1_burst_esd::lookup_s1_burst_esd_neighbors(window.clone(), arg_request),
+            ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "application_plan_local_s1_burst_safe" => {
             let arg_request: insar_s1_safe::LocalBurstSafePlanRequest =
                 extract_cdp_arg(args, "request", "request")?;
@@ -10490,6 +10509,13 @@ pub fn dispatch_macos_cdp_command(
             let arg_all_matching: bool =
                 extract_cdp_arg::<Option<bool>>(args, "all_matching", "allMatching")?
                     .unwrap_or(false);
+            let arg_group_by_track_subdir: Option<bool> = extract_cdp_arg::<Option<bool>>(
+                args,
+                "group_by_track_subdir",
+                "groupByTrackSubdir",
+            )?;
+            let arg_predicate: Option<insar_application_service::BatchSelectionPredicate> =
+                extract_cdp_arg(args, "predicate", "predicate")?;
             match tauri::async_runtime::block_on(check_existing_downloaded_scenes(
                 window.clone(),
                 arg_items,
@@ -10497,6 +10523,8 @@ pub fn dispatch_macos_cdp_command(
                 arg_search_batch_id,
                 Some(arg_selected_ids),
                 Some(arg_all_matching),
+                arg_group_by_track_subdir,
+                arg_predicate,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

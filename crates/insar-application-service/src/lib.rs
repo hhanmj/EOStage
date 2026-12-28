@@ -75,11 +75,12 @@ mod unified_tasks;
 pub use insar_core::UnifiedSearchRequest;
 pub use retry_fallback::TaskRetryFallbackOutcome;
 pub use unified_tasks::{
-    compare_retry_fallback, BatchAllMatchCreateTaskRequest, BatchAllMatchPreview,
-    BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome, BatchSelectionPredicate,
-    ExistingDownloadCheckItem, ExistingDownloadFileProblem, ExistingDownloadFileState,
-    ExistingDownloadMatch, ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult,
-    ExistingDownloadProblemCode, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
+    compare_retry_fallback, compute_s1_burst_safe_companion_bbox, BatchAllMatchCreateTaskRequest,
+    BatchAllMatchPreview, BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome,
+    BatchAllMatchTrackSummary, BatchSelectionPredicate, ExistingDownloadCheckItem,
+    ExistingDownloadFileProblem, ExistingDownloadFileState, ExistingDownloadMatch,
+    ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult, ExistingDownloadProblemCode,
+    ExtraS1EsdBurstInput, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
     UnifiedCreateTaskOptions, UnifiedTaskAction, UnifiedTaskItemAction,
     ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES, MAX_ALL_MATCH_EXCLUSIONS,
 };
@@ -863,6 +864,8 @@ pub struct BurstCreateAssetTaskRequest {
     pub reconstruct_safe: bool,
     #[serde(default)]
     pub enforce_esd_min_bursts: bool,
+    #[serde(default)]
+    pub group_by_track_subdir: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1153,6 +1156,12 @@ pub struct StandaloneDemAoiTaskRequest {
     pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
+    /// Optional explicit bounded bbox `[west, south, east, north]` (e.g. expanded
+    /// Sentinel-1 Burst `.SAFE` union extent). When present, routes to
+    /// `create_standalone_dem_task` with that exact bbox instead of requiring
+    /// exact equality with the currently persisted working AOI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_bbox: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6265,6 +6274,21 @@ impl ApplicationService {
         &self,
         request: &StandaloneDemAoiTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
+        if let Some(explicit_bbox) = request.explicit_bbox.as_ref() {
+            return self.create_standalone_dem_task(&StandaloneDemTaskRequest {
+                request_id: request.request_id.clone(),
+                task_id: request.task_id.clone(),
+                dataset: request.dataset.clone(),
+                provider: request.provider.clone(),
+                bbox: explicit_bbox.clone(),
+                output_root: request.output_root.clone(),
+                convert: request.convert,
+                convert_to_wgs84_ellipsoid: request.convert_to_wgs84_ellipsoid,
+                export_sarscape: request.export_sarscape,
+                concurrency: request.concurrency,
+                created_at: request.created_at.clone(),
+            });
+        }
         self.ensure_formal_task_route()?;
         validate_standalone_dem_aoi_task_request(request)?;
         self.ensure_dem_provider_for_admission(&request.provider)?;
@@ -10491,6 +10515,16 @@ impl ApplicationService {
                             item.metadata
                                 .insert("s1_enforce_esd_min_bursts".to_owned(), Value::Bool(true));
                         }
+                    }
+                }
+                if request.group_by_track_subdir {
+                    for item in &mut task_items {
+                        let subdir =
+                            insar_core::extract_s1_track_subdir_from_metadata(&item.metadata);
+                        item.metadata.insert(
+                            insar_core::S1_TRACK_SUBDIR_KEY.to_owned(),
+                            Value::String(subdir),
+                        );
                     }
                 }
                 let task_item_ids = task_items

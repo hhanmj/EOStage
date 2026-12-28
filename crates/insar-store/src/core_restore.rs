@@ -1983,10 +1983,7 @@ impl TaskStore {
         {
             let mut by_source: HashMap<&str, Vec<&str>> = HashMap::new();
             for item in &task.snapshot.candidates {
-                let source_item_id = item
-                    .metadata
-                    .get("source_item_id")
-                    .and_then(Value::as_str)
+                let source_item_id = crate::repository::batch_bound_source_item_id(item)
                     .ok_or_else(|| {
                         StoreError::invalid("explicit task item lacks its source item ID")
                     })?;

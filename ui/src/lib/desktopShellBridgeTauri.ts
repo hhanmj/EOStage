@@ -50,6 +50,7 @@ import { canonicalDemIdentityTimestamp } from "./demIdentityTimestamp.ts";
 import { parseOpticalDeliveryAdmission } from "./opticalDeliveryAdmission.ts";
 import { isCredentialEditorField, validCredentialEditorValue } from "./credentialEditor.ts";
 import { parseOpticalPreparation, type OpticalPreparationResult } from "./opticalPreparation.ts";
+import { projectExtraS1EsdBurstInputs } from "./extraS1EsdBurstInput.ts";
 import { validSentinel2BandKeys, validSentinel2L1cBandKeys } from "./sentinel2BandSelection.ts";
 import type {
   DesktopAppInfo,
@@ -777,6 +778,7 @@ type ApplicationCommand =
   | "application_create_task_from_historical_source_batch"
   | "application_create_burst_asset_task"
   | "application_plan_s1_burst_safe"
+  | "lookup_s1_burst_esd_neighbors"
   | "application_append_burst_asset_task"
   | "application_create_historical_burst_asset_task"
   | "application_update_download_task"
@@ -2549,6 +2551,7 @@ export function createTauriDesktopShellBridge(
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
       planS1BurstSafe: async () => applicationFailed(),
+      lookupS1BurstEsdNeighbors: async () => applicationFailed(),
       planLocalS1BurstSafe: async () => applicationFailed(),
       reconstructLocalS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
@@ -4853,6 +4856,24 @@ export function createTauriDesktopShellBridge(
           };
         }
       },
+      lookupS1BurstEsdNeighbors: async (
+        request: import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupRequest,
+      ): Promise<
+        | import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse
+        | DesktopApplicationError
+      > => {
+        try {
+          return (await dependencies.invoke("lookup_s1_burst_esd_neighbors", {
+            request,
+          })) as import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "S1_BURST_ESD_LOOKUP_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
       planLocalS1BurstSafe: async (
         request: DesktopLocalBurstSafePlanRequest,
       ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> => {
@@ -5470,8 +5491,21 @@ export function createTauriDesktopShellBridge(
           dependencies.invoke("application_cancel_catalog_search", { requestId }) as Promise<SearchCancelOutcome>,
         batchPage: (batchId: string, revision: number, page: number, pageSize: number) =>
           dependencies.invoke("application_batch_page", { batchId, revision, page, pageSize }) as Promise<StoreBatchPage>,
-        createTask: (batchId: string, revision: number, itemIds: string[], options: CreateTaskOptions) =>
-          dependencies.invoke("application_create_task", { batchId, revision, itemIds, options }) as Promise<TaskRef>,
+        createTask: (batchId: string, revision: number, itemIds: string[], options: CreateTaskOptions) => {
+          const normalizedOptions =
+            Array.isArray(options?.extra_s1_esd_bursts) && options.extra_s1_esd_bursts.length > 0
+              ? {
+                  ...options,
+                  extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(options.extra_s1_esd_bursts),
+                }
+              : options;
+          return dependencies.invoke("application_create_task", {
+            batchId,
+            revision,
+            itemIds,
+            options: normalizedOptions,
+          }) as Promise<TaskRef>;
+        },
         previewAllMatchTask: async (request) => {
           const excluded = Array.isArray(request.excluded_item_ids) ? request.excluded_item_ids : [];
           const rawPredicate = request.predicate;
@@ -5490,6 +5524,72 @@ export function createTauriDesktopShellBridge(
           })) as Record<string, unknown>;
           const matchedCount = typeof raw.matched_count === "number" ? raw.matched_count : 0;
           const excludedCount = excluded.length;
+          const orbitDirections = Array.isArray(raw.orbit_directions)
+            ? raw.orbit_directions
+                .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+                .map((entry) => entry.trim())
+            : undefined;
+          const trackSummaries = Array.isArray(raw.track_summaries)
+            ? raw.track_summaries
+                .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+                .map((entry) => ({
+                  relative_orbit: typeof entry.relative_orbit === "number" ? entry.relative_orbit : 0,
+                  pass_direction: typeof entry.pass_direction === "string" ? entry.pass_direction : null,
+                  count: typeof entry.count === "number" ? entry.count : 0,
+                  admissible_count: typeof entry.admissible_count === "number" ? entry.admissible_count : 0,
+                }))
+            : undefined;
+          const companionUnionBbox: [number, number, number, number] | undefined =
+            Array.isArray(raw.companion_union_bbox) &&
+            raw.companion_union_bbox.length === 4 &&
+            raw.companion_union_bbox.every((n): n is number => typeof n === "number" && Number.isFinite(n))
+              ? [
+                  raw.companion_union_bbox[0],
+                  raw.companion_union_bbox[1],
+                  raw.companion_union_bbox[2],
+                  raw.companion_union_bbox[3],
+                ]
+              : undefined;
+          const companionDates = Array.isArray(raw.companion_dates)
+            ? raw.companion_dates
+                .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+                .map((entry) => entry.trim())
+            : undefined;
+          const s1BurstItems = Array.isArray(raw.s1_burst_items)
+            ? raw.s1_burst_items
+                .filter(
+                  (entry): entry is Record<string, unknown> =>
+                    Boolean(entry && typeof entry === "object" && !Array.isArray(entry)),
+                )
+                .map((entry) => {
+                  const itemId = typeof entry.item_id === "string" ? entry.item_id.trim() : "";
+                  const sceneId = typeof entry.scene_id === "string" ? entry.scene_id.trim() : "";
+                  if (!itemId || !sceneId) return null;
+                  const rawBbox = entry.bbox;
+                  const bbox: [number, number, number, number] | null =
+                    Array.isArray(rawBbox) &&
+                    rawBbox.length === 4 &&
+                    rawBbox.every((n): n is number => typeof n === "number" && Number.isFinite(n))
+                      ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
+                      : null;
+                  return {
+                    item_id: itemId,
+                    scene_id: sceneId,
+                    acquisition_datetime:
+                      typeof entry.acquisition_datetime === "string" ? entry.acquisition_datetime : null,
+                    relative_orbit:
+                      typeof entry.relative_orbit === "number" && Number.isFinite(entry.relative_orbit)
+                        ? entry.relative_orbit
+                        : null,
+                    pass_direction: typeof entry.pass_direction === "string" ? entry.pass_direction : null,
+                    polarization: typeof entry.polarization === "string" ? entry.polarization : null,
+                    subswath: typeof entry.subswath === "string" ? entry.subswath : null,
+                    platform: typeof entry.platform === "string" ? entry.platform : null,
+                    bbox,
+                  };
+                })
+                .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+            : undefined;
           return {
             batch_id: typeof raw.batch_id === "string" ? raw.batch_id : request.batch_id,
             revision: typeof raw.revision === "number" ? raw.revision : request.expected_revision,
@@ -5506,6 +5606,11 @@ export function createTauriDesktopShellBridge(
               : typeof raw.membership_digest === "string"
               ? raw.membership_digest
               : "",
+            ...(orbitDirections ? { orbit_directions: orbitDirections } : {}),
+            ...(trackSummaries ? { track_summaries: trackSummaries } : {}),
+            ...(companionUnionBbox ? { companion_union_bbox: companionUnionBbox } : {}),
+            ...(companionDates ? { companion_dates: companionDates } : {}),
+            ...(s1BurstItems ? { s1_burst_items: s1BurstItems } : {}),
           };
         },
         createAllMatchTask: async (request) => {
@@ -5531,6 +5636,12 @@ export function createTauriDesktopShellBridge(
           }
           if (request.enforce_esd_min_bursts === true) {
             options.enforce_esd_min_bursts = true;
+          }
+          if (request.group_by_track_subdir === true) {
+            options.group_by_track_subdir = true;
+          }
+          if (Array.isArray(request.extra_s1_esd_bursts) && request.extra_s1_esd_bursts.length > 0) {
+            options.extra_s1_esd_bursts = projectExtraS1EsdBurstInputs(request.extra_s1_esd_bursts);
           }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
@@ -5590,8 +5701,16 @@ export function createTauriDesktopShellBridge(
           items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
           targetDir: string | null = null,
           options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
-        ) =>
-          dependencies.invoke("check_existing_downloaded_scenes", {
+        ) => {
+          const rustPredicate: Record<string, unknown> = {};
+          if (options?.predicate?.orbit_direction) {
+            rustPredicate.orbit_direction = options.predicate.orbit_direction;
+          }
+          if (typeof options?.predicate?.relative_orbit === "number") {
+            rustPredicate.relative_orbit = options.predicate.relative_orbit;
+          }
+          const hasPredicate = Object.keys(rustPredicate).length > 0;
+          return dependencies.invoke("check_existing_downloaded_scenes", {
             items,
             targetDir,
             ...(options?.searchBatchId ? { searchBatchId: options.searchBatchId } : {}),
@@ -5599,7 +5718,10 @@ export function createTauriDesktopShellBridge(
               ? { selectedIds: options.selectedIds }
               : {}),
             ...(options?.allMatching ? { allMatching: true } : {}),
-          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
+            ...(options?.groupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
+            ...(hasPredicate ? { predicate: rustPredicate } : {}),
+          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>;
+        },
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");
           return parseTaskOverview(raw);

@@ -264,6 +264,8 @@ fn options() -> UnifiedCreateTaskOptions {
         reacquire_requested: false,
         reconstruct_safe: false,
         enforce_esd_min_bursts: false,
+        group_by_track_subdir: false,
+        extra_s1_esd_bursts: Vec::new(),
     }
 }
 
