@@ -2846,6 +2846,7 @@ mod tests {
             "2026-02-05T01:00:00Z",
         ];
         let stage_with_scratch = |scratch_tag: &str| -> Vec<NisarGslcEpochInput> {
+            fs::create_dir_all(tmp.join(scratch_tag)).unwrap();
             let mut out = Vec::new();
             for (i, d) in dates.iter().enumerate() {
                 let mut data = Vec::with_capacity(w * h);
