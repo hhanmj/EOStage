@@ -7,6 +7,7 @@ import {
   disableInsarMdowHillshade,
   enableInsarMdowHillshade,
   exportInsarQgisBundle,
+  formatInsarMdowHillshadeTitle,
   getInsarMdowHillshadeLayerId,
   resolveInsarDeformationTifPath,
   resolveInsarDemPath,
@@ -89,13 +90,16 @@ test("enableInsarMdowHillshade registers hillshade_mdow + raster_image with mult
   await enableInsarMdowHillshade({ workspaceId: "manual", layer, invoker, isCurrent: () => false });
   assert.equal(Object.keys(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById).length, 0);
 
-  const res = await enableInsarMdowHillshade({ workspaceId: "manual", layer, invoker, isCurrent: () => true });
+  const res = await enableInsarMdowHillshade({ workspaceId: "manual", layer, locale: "zh-CN", invoker, isCurrent: () => true });
   assert.equal(calls[1].command, "generate_mdow_hillshade");
   assert.equal(res.geotiff_path, "/tmp/insar_ws/exports/mdow_hillshade.tif");
 
   const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
   const hillshadeId = getInsarMdowHillshadeLayerId(layer.id);
   assert.equal(ws.layersById[hillshadeId]?.renderKind, "hillshade_mdow");
+  assert.equal(ws.layersById[hillshadeId]?.title, "多向山影 · Track 40 Velocity");
+  assert.equal(formatInsarMdowHillshadeTitle("Track 40 Velocity", "en"), "MDOW Hillshade · Track 40 Velocity");
+  assert.equal(formatInsarMdowHillshadeTitle("Track 40 Velocity", "ja"), "多方向陰影 · Track 40 Velocity");
   assert.equal(ws.layersById[hillshadeId]?.anchorSlot, "raster_bottom");
   assert.equal(ws.layersById[layer.id]?.style.blendMode, "multiply");
 

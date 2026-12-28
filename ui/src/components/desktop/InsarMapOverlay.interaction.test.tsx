@@ -883,8 +883,8 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
     const pathTitle = pathEl.getAttribute("title") ?? "";
     assert.ok(pathEl.className.includes("truncate"));
     assert.equal(pathEl.className.includes("break-all"), false);
-    assert.ok(pathText.includes("eostage-sbas-hefei.qgz"));
-    assert.ok(pathText.includes("velocity.qml"));
+    assert.equal(pathText, "eostage-sbas-hefei.qgz");
+    assert.equal(pathText.includes("velocity.qml"), false);
     assert.equal(pathText.includes("/tmp/mintpy_hefei/exports/"), false);
     assert.ok(pathTitle.includes("/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"));
     assert.ok(pathTitle.includes("styles/velocity.qml"));

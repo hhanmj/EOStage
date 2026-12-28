@@ -277,7 +277,7 @@ export function InsarMapHudAndInspector({
   onResetReference,
   onCloseInspector,
 }: InsarMapHudAndInspectorProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [cardCollapsed, setCardCollapsed] = useState(false);
   const [mdowPending, setMdowPending] = useState(false);
   const [mdowError, setMdowError] = useState<string | null>(null);
@@ -362,6 +362,7 @@ export function InsarMapHudAndInspector({
       const res = await enableInsarMdowHillshade({
         workspaceId,
         layer,
+        locale,
         invoker: qgisInvoker,
         isCurrent,
       });
@@ -907,9 +908,6 @@ export function InsarMapHudAndInspector({
                   </div>
                   {(() => {
                     const qgzName = qgisResult.qgz_path.split(/[\\/]/).pop() || qgisResult.qgz_path;
-                    const qmlName = qgisResult.deformation_qml_rel
-                      ? qgisResult.deformation_qml_rel.split(/[\\/]/).pop() || qgisResult.deformation_qml_rel
-                      : "";
                     const fullPathTitle = qgisResult.deformation_qml_rel
                       ? `${qgisResult.qgz_path} · ${qgisResult.deformation_qml_rel}`
                       : qgisResult.qgz_path;
@@ -920,7 +918,6 @@ export function InsarMapHudAndInspector({
                         className="font-mono text-xs text-sp-text-muted truncate"
                       >
                         {qgzName}
-                        {qmlName ? ` · ${qmlName}` : ""}
                       </div>
                     );
                   })()}

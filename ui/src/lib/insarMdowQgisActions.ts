@@ -110,13 +110,25 @@ function toBboxTuple(layer: InsarMapOverlayLayer): BboxTuple {
   return [layer.boundsWgs84.west, layer.boundsWgs84.south, layer.boundsWgs84.east, layer.boundsWgs84.north];
 }
 
+export function formatInsarMdowHillshadeTitle(baseTitle: string, locale?: string): string {
+  const cleaned = baseTitle.trim();
+  const normalizedLocale = (locale ?? "").trim().toLowerCase();
+  const prefix = normalizedLocale.startsWith("zh")
+    ? "多向山影"
+    : normalizedLocale.startsWith("ja")
+      ? "多方向陰影"
+      : "MDOW Hillshade";
+  return cleaned ? `${prefix} · ${cleaned}` : prefix;
+}
+
 export async function enableInsarMdowHillshade(params: {
   workspaceId: MapWorkspaceId;
   layer: InsarMapOverlayLayer;
+  locale?: string;
   invoker?: QgisInteropInvoker;
   isCurrent?: () => boolean;
 }): Promise<MdowHillshadeResponse> {
-  const { workspaceId, layer, invoker, isCurrent } = params;
+  const { workspaceId, layer, locale, invoker, isCurrent } = params;
   const demPath = resolveInsarDemPath(layer);
   if (!demPath) throw new Error("No DEM path is associated with this InSAR layer.");
   const outputDir = resolveInsarExportsDir(layer);
@@ -132,7 +144,7 @@ export async function enableInsarMdowHillshade(params: {
   const insarProjectId = layer.stackId ?? layer.id;
   registerLayer(workspaceId, {
     id: getInsarMdowHillshadeLayerId(layer.id),
-    title: `${layer.title} · MDOW Hillshade`,
+    title: formatInsarMdowHillshadeTitle(layer.title, locale),
     sourceKind: "insar_deck",
     renderKind: "hillshade_mdow",
     anchorSlot: "raster_bottom",

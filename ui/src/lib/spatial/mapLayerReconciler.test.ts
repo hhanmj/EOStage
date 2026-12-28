@@ -705,7 +705,7 @@ describe("pixel-level Multiply compositing over hillshade_mdow (Codex P2)", () =
     };
   }
 
-  it("multiplyPixelBuffers computes round((fg * hillshade_gray) / 255) and preserves foreground alpha", () => {
+  it("multiplyPixelBuffers computes round((fg * hillshade_gray) / 255), preserves valid alpha, and outputs strictly transparent zeroed pixels when fgAlpha === 0", () => {
     const fg = new Uint8ClampedArray([
       200, 100, 50, 220,
       255, 0, 128, 0,
@@ -720,11 +720,66 @@ describe("pixel-level Multiply compositing over hillshade_mdow (Codex P2)", () =
       Math.round((100 * 128) / 255),
       Math.round((50 * 128) / 255),
       220,
-      255,
       0,
-      128,
+      0,
+      0,
       0,
     ]);
+  });
+
+  it("[Visual-P1] suppresses hillshade_mdow raster-opacity to 0 while a visible multiply foreground exists and restores it on normal/hide/remove", () => {
+    const map = new FakeMapLibreMap();
+    const reconciler = new MapLayerReconciler({
+      compositeMultiplyImage: async () => ({ url: "data:image/png;multiply=ok" }),
+    });
+    const mdow = makeMdowRecord("mdow-p1", "/mock/mdow.png", true);
+    const mdowLayerId = makeReconcilerBaseLayerId("mdow-p1");
+    const fgMultiply = makeRasterImageRecord("vel-p1", 1, "/mock/vel.png", "multiply");
+    const fgNormal = makeRasterImageRecord("vel-p1", 1, "/mock/vel.png", "normal");
+    const fgHiddenMultiply: MapLayerRecord = {
+      ...fgMultiply,
+      visible: false,
+      style: { ...fgMultiply.style, visible: false },
+    };
+
+    const getMdowOpacity = () =>
+      (map.getLayer(mdowLayerId) as { paint?: Record<string, unknown> } | undefined)?.paint?.[
+        "raster-opacity"
+      ];
+
+    // 1. Initial mount with visible multiply foreground -> hillshade_mdow backdrop opacity suppressed to 0
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    assert.equal(
+      getMdowOpacity(),
+      0,
+      "hillshade_mdow raster-opacity must be 0 when multiply foreground is visible",
+    );
+
+    // 2. Foreground switches to normal -> hillshade_mdow restores its configured opacity
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    assert.equal(
+      getMdowOpacity(),
+      mdow.opacity,
+      "hillshade_mdow restores opacity when multiply is disabled",
+    );
+
+    // 3. Re-enable multiply -> suppressed to 0 again
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    assert.equal(getMdowOpacity(), 0);
+
+    // 4. Hide foreground while still multiply -> hillshade_mdow restores its configured opacity
+    reconciler.reconcile(map, [mdow, fgHiddenMultiply]);
+    assert.equal(
+      getMdowOpacity(),
+      mdow.opacity,
+      "hillshade_mdow restores opacity when multiply foreground is hidden",
+    );
+
+    // 5. Re-show multiply foreground -> suppressed to 0; remove foreground -> restores opacity
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    assert.equal(getMdowOpacity(), 0);
+    reconciler.reconcile(map, [mdow]);
+    assert.equal(getMdowOpacity(), mdow.opacity);
   });
 
   it("triggers pixel Multiply compositing via updateImage when hillshade_mdow is visible and restores original URL on normal/hide/remove", async () => {
