@@ -361,6 +361,7 @@ export function FloatingMapCard({
       if (event.button !== 0 || isInteractiveTarget(event.target)) {
         return;
       }
+      event.preventDefault();
       dragSessionRef.current = {
         pointerId: event.pointerId,
         startClientX: event.clientX,
@@ -492,6 +493,7 @@ export function FloatingMapCard({
         onContextMenu={stopMapEvent}
         className={cn(
           "pointer-events-auto",
+          dragging && "select-none",
           surfaceChromeClass,
           surfaceClassName,
           isCollapsed

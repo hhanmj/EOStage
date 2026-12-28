@@ -316,7 +316,7 @@ export function InsarMapHudAndInspector({
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
-      className="pointer-events-auto w-[360px] max-w-full rounded-xl bg-white/92 backdrop-blur-md ring-1 ring-black/[0.08] shadow-[0_8px_24px_-4px_rgba(0,0,0,0.10),0_2px_6px_-1px_rgba(0,0,0,0.05)] p-3 space-y-2 text-xs text-[#18181b] dark:bg-[#232323]/92 dark:ring-white/[0.08] dark:shadow-[0_10px_28px_-4px_rgba(0,0,0,0.45)] dark:text-white"
+      className="pointer-events-auto w-[360px] max-w-full min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-xl bg-white/92 backdrop-blur-md ring-1 ring-black/[0.08] shadow-[0_8px_24px_-4px_rgba(0,0,0,0.10),0_2px_6px_-1px_rgba(0,0,0,0.05)] p-3 space-y-2 text-xs text-[#18181b] dark:bg-[#232323]/92 dark:ring-white/[0.08] dark:shadow-[0_10px_28px_-4px_rgba(0,0,0,0.45)] dark:text-white"
     >
       <div className="flex items-center justify-between gap-2 border-b border-sp-line pb-2">
         <div className="flex items-center gap-1.5 font-semibold text-sp-text min-w-0">
@@ -601,7 +601,10 @@ export function InsarMapHudAndInspector({
       ariaLabel={t("panels.hyp3.mapLayerHeading")}
       zIndex={625}
       className="max-w-[min(420px,calc(100%-2rem))] max-h-[calc(100%-4.5rem)]"
-      expandedClassName="w-[400px] max-w-full text-xs"
+      expandedClassName={cn(
+        "w-[400px] max-w-full shrink-0 overflow-y-auto overscroll-contain text-xs",
+        showInspector && "max-h-[55%]",
+      )}
       collapsedClassName="w-auto max-w-full text-xs"
       belowCard={cardCollapsed ? null : inspectorNode}
       headerLeading={

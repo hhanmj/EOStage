@@ -2219,14 +2219,14 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       ariaLabel={t("panels.map.layerManagerTitle")}
       zIndex={790}
       surfaceClassName={props.floatingClassName}
-      expandedWrapperClassName="w-[min(348px,calc(100%-4.5rem))]"
-      style={props.floatingStyle}
-      expandedClassName={cn(
-        "w-full",
+      expandedWrapperClassName={cn(
+        "w-[min(348px,calc(100%-4.5rem))]",
         props.hasColorbarLegend
           ? "max-h-[min(56vh,calc(100%-13.5rem))]"
           : "max-h-[min(58vh,calc(100%-12.5rem))]",
       )}
+      style={props.floatingStyle}
+      expandedClassName="w-full min-h-0 flex-1"
       headerLeading={
         <div className="flex shrink-0 items-center gap-1.5">
           <Layers3 className="h-3.5 w-3.5 shrink-0 text-sp-accent" />

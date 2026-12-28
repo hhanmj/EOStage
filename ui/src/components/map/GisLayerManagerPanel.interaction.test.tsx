@@ -1278,9 +1278,11 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
   assert.equal(demTitleEl.querySelectorAll("span").length, 1);
   assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30");
 
-  // F-2 Bounded max-height when colorbar legend is mounted, scrollable body, shrink-0 footer
+  // F-2 Bounded max-height on outer positioned dock when colorbar legend is mounted, scrollable body, shrink-0 footer
+  const dock = view.getByTestId("gis-layer-manager-dock");
   const root = view.getByTestId("gis-layer-manager");
-  assert.ok(root.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(dock.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(root.className.includes("min-h-0") && root.className.includes("flex-1"));
   const listBody = view.getByRole("list");
   assert.ok(listBody.className.includes("overflow-y-auto"));
   assert.ok(listBody.className.includes("overflow-x-hidden"));
@@ -1296,7 +1298,7 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
       footer={<div>Basemap controls</div>}
     />,
   );
-  assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
+  assert.ok(view.getByTestId("gis-layer-manager-dock").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
 });
 
 test("Visual QC R1 P1-1: colorbar tabs use crisp semantic short labels with zero ND... slicing and zero (median) on static DEM", async () => {
