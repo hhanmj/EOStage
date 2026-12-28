@@ -762,6 +762,7 @@ export const agent: Messages["agent"] = {
     manageModels: "Manage models",
     collapseChannels: "Hide channels",
     switchChannel: "Switch model channel",
+    backToModels: "Back",
     syncOfficialTitle: "Sync latest official models",
     syncing: "Syncing",
     sync: "Sync",

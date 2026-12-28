@@ -1674,6 +1674,8 @@ export interface WorkbenchMapProps {
   aoiKind?: string;
   /** Rectangle-only DEM acquisition extent derived from the authoritative AOI bbox. */
   demEnvelopeBbox?: Bbox | null;
+  /** Web Mercator tile-grid envelope covering the active AOI in XYZ/Wayback mode. */
+  xyzTileCoverageBbox?: Bbox | null;
   /** Native-derived render-only authority for the persisted AOI, when available. */
   aoiDisplayAuthority?: CoreAoiDisplayAuthorityProjection | null;
   sceneBbox?: Bbox | null;
@@ -1909,6 +1911,7 @@ function WorkbenchMapComponent({
   aoiName = translateNow("panels.map.customAoi"),
   aoiKind = translateNow("panels.map.customAoi"),
   demEnvelopeBbox = null,
+  xyzTileCoverageBbox = null,
   aoiDisplayAuthority = null,
   sceneBbox,
   candidateBboxes = [],
@@ -2486,6 +2489,19 @@ function WorkbenchMapComponent({
       ? projectBboxForMapProvider(displayDemEnvelopeBbox, providerCrs)
       : null,
     [displayDemEnvelopeBbox, providerCrs],
+  );
+  const displayXyzTileCoverageBbox = useMemo(() => {
+    if (!isValidBbox(xyzTileCoverageBbox)) return null;
+    const shifted = aoiEnvelope
+      ? shiftBboxToDisplayDomain(xyzTileCoverageBbox, aoiEnvelope)
+      : xyzTileCoverageBbox;
+    return isLocalDisplayBbox(shifted) ? shifted : null;
+  }, [aoiEnvelope, xyzTileCoverageBbox]);
+  const renderedXyzTileCoverageBbox = useMemo(
+    () => displayXyzTileCoverageBbox
+      ? projectBboxForMapProvider(displayXyzTileCoverageBbox, providerCrs)
+      : null,
+    [displayXyzTileCoverageBbox, providerCrs],
   );
   const displayCandidateFocusBbox = useMemo(
     () => candidateViewBbox(displayCandidateBboxes),
@@ -3141,6 +3157,26 @@ function WorkbenchMapComponent({
         source: { bbox: aoiBbox },
       });
     }
+    if (isValidBbox(xyzTileCoverageBbox)) {
+      inputs.push({
+        id: "xyz:tile-coverage-extent",
+        kind: "external_vector",
+        group: "vector",
+        origin: "workbench",
+        title: t("panels.map.legendXyzTileCoverageExtent"),
+        persistence: "system",
+        visible: true,
+        opacity: 1,
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: { items: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: MAP_GENERAL_FOOTPRINT_COLOR }] },
+        source: { bbox: xyzTileCoverageBbox },
+      });
+    }
     if (scenes.length > 0) {
       const footprintBboxes = scenes
         .map((scene) => scene.footprint_bbox)
@@ -3392,7 +3428,7 @@ function WorkbenchMapComponent({
     return inputs;
   }, [
     mapWorkspaceId,
-    aoiBbox, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
+    aoiBbox, aoiName, aoiKind, xyzTileCoverageBbox, scenes, sceneBbox, orbitLabels, pinnedPreviews,
     geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
     effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
     effectiveLayerKey, effectiveAnnotations, hasTiandituToken, terrainEnabled, t,
@@ -3723,6 +3759,19 @@ function WorkbenchMapComponent({
       });
     }
 
+    if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
+      items.push({
+        key: "xyz-tile-coverage",
+        dot: (
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+          />
+        ),
+        label: t("panels.map.legendXyzTileCoverageExtent"),
+      });
+    }
+
     if (footprintCount > 0) {
       let hasAsc = false;
       let hasDesc = false;
@@ -3796,6 +3845,8 @@ function WorkbenchMapComponent({
     declutter,
     aoiOverlayRendered,
     renderedDemEnvelopeBbox,
+    renderedXyzTileCoverageBbox,
+    gisEffectiveVisible,
     footprintCount,
     visibleScenes,
     hasOrbitDirection,
@@ -3833,7 +3884,7 @@ function WorkbenchMapComponent({
       const measuredGridH = gridEl
         ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
         : 0;
-      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 176;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 196;
       const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
@@ -3848,10 +3899,16 @@ function WorkbenchMapComponent({
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       rafId = window.requestAnimationFrame(measureDock);
     }
+    let gridObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && legendGridContentRef.current) {
+      gridObserver = new ResizeObserver(measureDock);
+      gridObserver.observe(legendGridContentRef.current);
+    }
     return () => {
       if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
       }
+      gridObserver?.disconnect();
     };
   }, [
     declutterLegendItems,
@@ -4518,6 +4575,9 @@ function WorkbenchMapComponent({
       fillOpacity: number;
       lineWidth?: number;
       dashArray?: number[];
+      casingColor?: string;
+      casingWidth?: number;
+      casingOpacity?: number;
       opacity?: number;
     }> = [];
     const bboxToGeom = (b: Bbox) => ({
@@ -4536,6 +4596,24 @@ function WorkbenchMapComponent({
         fillOpacity: 0.08,
         lineWidth: 3,
         dashArray: [6, 4],
+      });
+    }
+    if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
+      extraVectorLayers.push({
+        id: "xyz-tile-coverage-extent",
+        geojson: {
+          type: "FeatureCollection",
+          features: [{
+            type: "Feature",
+            properties: { kind: "xyz-tile-coverage-extent" },
+            geometry: bboxToGeom(renderedXyzTileCoverageBbox),
+          }],
+        },
+        strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+        fillColor: MAP_GENERAL_FOOTPRINT_COLOR,
+        fillOpacity: 0,
+        lineWidth: 2,
+        opacity: gisLayerOpacity("xyz:tile-coverage-extent", 1),
       });
     }
     if (renderedCandidateBboxes.length > 0) {
@@ -4762,7 +4840,7 @@ function WorkbenchMapComponent({
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
-    renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
+    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer]);
 
@@ -5365,7 +5443,7 @@ function WorkbenchMapComponent({
                       ref={legendGridContentRef}
                       data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max border-t border-sp-divider",
                         declutterLegendItems.length === 1
                           ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
@@ -5379,7 +5457,7 @@ function WorkbenchMapComponent({
                           title={item.label}
                         >
                           <span className="sp-dock-item-bg" />
-                          <span className="relative z-10 flex items-center gap-2 min-w-0">
+                          <span className="relative z-10 flex items-center gap-2 shrink-0">
                             {item.dot}
                             <span className="whitespace-nowrap text-sp-text">{item.label}</span>
                           </span>
@@ -5423,6 +5501,18 @@ function WorkbenchMapComponent({
               <span className="hidden shrink-0 items-center gap-1 text-amber-700 md:inline-flex dark:text-amber-300">
                 <span className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-1 ring-amber-700/60" />
                 {t("panels.map.legendDemExtent")}
+              </span>
+            )}
+            {renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent") && (
+              <span
+                data-testid="legend-xyz-tile-coverage-extent"
+                className="hidden shrink-0 items-center gap-1 text-cyan-600 md:inline-flex dark:text-cyan-300"
+              >
+                <span
+                  className="h-2 w-2 rounded-full shrink-0"
+                  style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+                />
+                {t("panels.map.legendXyzTileCoverageExtent")}
               </span>
             )}
             <button
