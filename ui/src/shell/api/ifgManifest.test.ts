@@ -93,3 +93,29 @@ test("ifgManifest API dispatches through test adapter cleanly", async () => {
     setIfgManifestTestAdapterForTests(null);
   }
 });
+
+test("ifgManifest accepts nisar_gunw source kind as mintpy_ready", async () => {
+  const nisarStack: IfgStackSummary = {
+    ...makeSampleStack(),
+    stack_id: "local:nisar001",
+    name: "nisar_l2_gunw_subset",
+    source_kind: "nisar_gunw",
+    job_types: ["NISAR_L_GUNW_DESC"],
+    crs_epsg: 32649,
+    mintpy_ready: true,
+  };
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [nisarStack],
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+    }),
+  });
+  try {
+    const res = await ifgManifestList();
+    assert.equal(res.stacks[0].source_kind, "nisar_gunw");
+    assert.equal(res.stacks[0].mintpy_ready, true);
+  } finally {
+    setIfgManifestTestAdapterForTests(null);
+  }
+});

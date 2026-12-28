@@ -46,6 +46,7 @@ mod macos_cdp_bridge;
 pub mod macos_self_update;
 pub mod mcp_apps;
 pub mod mcp_client;
+mod nisar_l2_adapter;
 mod oauth_login;
 pub mod open_science_commands;
 pub mod pmtiles_writer;
