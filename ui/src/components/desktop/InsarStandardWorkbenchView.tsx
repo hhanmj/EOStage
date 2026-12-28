@@ -1412,6 +1412,7 @@ export function InsarStandardWorkbenchView({
             : null,
         referenceLat: refLl ? refLl[0] : null,
         referenceLon: refLl ? refLl[1] : null,
+        demPath: targetInsp.manifest.local_burst_inputs?.dem_path ?? null,
       });
     },
     [],

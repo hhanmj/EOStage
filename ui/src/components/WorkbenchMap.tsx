@@ -4820,12 +4820,17 @@ function WorkbenchMapComponent({
     }
     const insarLayer = insarMapBinding?.layer ?? null;
     if (insarLayer && insarLayer.visible && insarLayer.pngDataUrl && isValidBbox(insarLayer.boundsWgs84)) {
-      images.push({
-        id: `insar-velocity-${insarLayer.id}`,
-        bbox: insarLayer.boundsWgs84,
-        url: insarLayer.pngDataUrl,
-        opacity: insarLayer.opacity,
-      });
+      const insarOwnedByRegistry = selectRegistryOrderedLayers(registrySnap, mapWorkspaceId).some(
+        (rec) => rec.id === insarLayer.id && rec.renderKind === "raster_image",
+      );
+      if (!insarOwnedByRegistry) {
+        images.push({
+          id: `insar-velocity-${insarLayer.id}`,
+          bbox: insarLayer.boundsWgs84,
+          url: insarLayer.pngDataUrl,
+          opacity: insarLayer.opacity,
+        });
+      }
       const insarMarkers = buildInsarOverlayMarkerGeoJson(insarLayer, insarMapBinding?.pixelData ?? null);
       if (insarMarkers) {
         externalVectors.push({
@@ -5549,6 +5554,7 @@ function WorkbenchMapComponent({
         <InsarMapHudAndInspector
           layer={insarMapBinding.layer}
           providerCrs={providerCrs}
+          workspaceId={mapWorkspaceId}
           inspectMode={insarMapBinding.inspectMode}
           pixelData={insarMapBinding.pixelData}
           queryingPixel={insarMapBinding.queryingPixel}

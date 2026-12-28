@@ -130,6 +130,7 @@ import {
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import { cleanupInsarRegistryLayers } from "@/lib/insarMdowQgisActions";
 import { inspectLocalGisFile, pushLocalGisResultToMapLayer } from "@/lib/localGisDrop";
 import {
   insarMintpyApplyCorrections,
@@ -4851,7 +4852,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
         vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
       };
-      setInsarMapOverlay(layer);
+      setInsarMapOverlay((prev) => {
+        if (prev && prev.id !== layer.id) {
+          cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: prev.id });
+        }
+        return layer;
+      });
       setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
       setInsarMapInspectError(null);
@@ -5134,6 +5140,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       },
       onRemoveLayer: () => {
         insarMapGenTrackerRef.current.resetOverlay();
+        cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: insarMapOverlay.id });
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);

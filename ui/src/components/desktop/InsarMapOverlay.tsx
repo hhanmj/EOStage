@@ -1,13 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Crosshair,
+  Download,
   Eye,
   EyeOff,
+  FolderOpen,
   Loader2,
   LocateFixed,
+  Mountain,
   RotateCcw,
   Trash2,
   X,
@@ -18,12 +22,30 @@ import {
 } from "@/components/icons/InsarIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { revealLocalFile } from "@/lib/bridge";
+import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import type { MapProviderCrs } from "@/lib/mapProviderGeometry";
 import {
   formatInsarMetricNumber,
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import {
+  disableInsarMdowHillshade,
+  enableInsarMdowHillshade,
+  exportInsarQgisBundle,
+  getInsarMdowHillshadeLayerId,
+  resolveInsarDeformationTifPath,
+  resolveInsarDemPath,
+  syncInsarRegistryLayerState,
+} from "@/lib/insarMdowQgisActions";
+import {
+  getMapLayerRegistrySnapshot,
+  selectWorkspaceBucket,
+  subscribeMapLayerRegistry,
+} from "@/lib/mapLayers/mapLayerRegistry";
+import type { MapWorkspaceId } from "@/lib/mapLayers/types";
+import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import {
   buildMintpyTimeSeriesGeometry,
   getVelocityColormapGradient,
@@ -166,6 +188,9 @@ export function buildInsarOverlayMarkerGeoJson(
 export interface InsarMapHudAndInspectorProps {
   layer: InsarMapOverlayLayer | null;
   providerCrs: MapProviderCrs;
+  workspaceId?: MapWorkspaceId;
+  qgisInvoker?: QgisInteropInvoker;
+  onRevealExportPath?: (path: string) => Promise<unknown> | void;
   inspectMode: InsarMapInspectMode;
   pixelData: MintpyPixelData | null;
   queryingPixel: boolean;
@@ -226,6 +251,9 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
 export function InsarMapHudAndInspector({
   layer,
   providerCrs,
+  workspaceId = "manual",
+  qgisInvoker,
+  onRevealExportPath,
   inspectMode,
   pixelData,
   queryingPixel,
@@ -247,8 +275,114 @@ export function InsarMapHudAndInspector({
 }: InsarMapHudAndInspectorProps) {
   const { t } = useI18n();
   const [cardCollapsed, setCardCollapsed] = useState(false);
+  const [mdowPending, setMdowPending] = useState(false);
+  const [mdowError, setMdowError] = useState<string | null>(null);
+  const [mdowGeotiffPath, setMdowGeotiffPath] = useState<string | null>(null);
+  const [qgisPending, setQgisPending] = useState(false);
+  const [qgisError, setQgisError] = useState<string | null>(null);
+  const [qgisResult, setQgisResult] = useState<QgisExportResponse | null>(null);
+
+  const showMdowSpinner = useDelayedFlag(mdowPending, 300, 300);
+  const showQgisSpinner = useDelayedFlag(qgisPending, 300, 300);
+
+  const registrySnap = useSyncExternalStore(
+    subscribeMapLayerRegistry,
+    getMapLayerRegistrySnapshot,
+    getMapLayerRegistrySnapshot,
+  );
+
+  const layerId = layer?.id ?? null;
+  useEffect(() => {
+    setMdowError(null);
+    setMdowGeotiffPath(null);
+    setQgisError(null);
+    setQgisResult(null);
+  }, [layerId]);
+
+  useEffect(() => {
+    if (!layer) return;
+    syncInsarRegistryLayerState({ workspaceId, layer });
+  }, [
+    workspaceId,
+    layer,
+    layer?.visible,
+    layer?.opacity,
+    layer?.pngDataUrl,
+    layer?.p98AbsMmYr,
+    layer?.vabsOverrideMmYr,
+  ]);
 
   if (!layer) return null;
+
+  const workspaceLayers = selectWorkspaceBucket(registrySnap, workspaceId).layersById;
+  const hillshadeRecord = workspaceLayers[getInsarMdowHillshadeLayerId(layer.id)];
+  const insarRegistryRecord = workspaceLayers[layer.id];
+  const mdowActive = Boolean(
+    hillshadeRecord &&
+      hillshadeRecord.visible &&
+      insarRegistryRecord?.style.blendMode === "multiply",
+  );
+  const activeMdowGeotiff =
+    mdowGeotiffPath ??
+    (typeof hillshadeRecord?.provenance.localPath === "string" &&
+    /\.tiff?$/i.test(hillshadeRecord.provenance.localPath)
+      ? hillshadeRecord.provenance.localPath
+      : null);
+  const demPath = resolveInsarDemPath(layer);
+  const canExportQgis = Boolean(resolveInsarDeformationTifPath(layer));
+
+  const handleToggleMdow = async () => {
+    if (mdowPending) return;
+    setMdowError(null);
+    if (mdowActive) {
+      disableInsarMdowHillshade({ workspaceId, layerId: layer.id });
+      setMdowGeotiffPath(null);
+      return;
+    }
+    setMdowPending(true);
+    try {
+      const res = await enableInsarMdowHillshade({
+        workspaceId,
+        layer,
+        invoker: qgisInvoker,
+      });
+      setMdowGeotiffPath(res.geotiff_path ?? null);
+    } catch (err) {
+      setMdowError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMdowPending(false);
+    }
+  };
+
+  const handleExportQgis = async () => {
+    if (qgisPending) return;
+    setQgisError(null);
+    setQgisPending(true);
+    try {
+      const res = await exportInsarQgisBundle({
+        layer,
+        mdowHillshadeTif: mdowActive ? activeMdowGeotiff : null,
+        invoker: qgisInvoker,
+      });
+      setQgisResult(res);
+    } catch (err) {
+      setQgisError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQgisPending(false);
+    }
+  };
+
+  const handleRevealExport = async (targetPath: string) => {
+    try {
+      if (onRevealExportPath) {
+        await onRevealExportPath(targetPath);
+      } else {
+        await revealLocalFile(targetPath);
+      }
+    } catch (err) {
+      setQgisError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const p98 = layer.p98AbsMmYr;
   const prov = layer.provenance;
@@ -589,6 +723,168 @@ export function InsarMapHudAndInspector({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* MDOW Hillshade & One-Click QGIS (.qgz/.qml) Export Actions */}
+            <div
+              data-testid="insar-map-terrain-qgis-actions"
+              className="space-y-1.5 border-t border-sp-line pt-2"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="insar-map-mdow-toggle-btn"
+                  aria-pressed={mdowActive}
+                  disabled={!demPath || mdowPending}
+                  title={!demPath ? t("panels.hyp3.mapMdowMissingDemTooltip") : undefined}
+                  onClick={() => void handleToggleMdow()}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+                    !demPath || mdowPending
+                      ? "cursor-not-allowed opacity-45 border-sp-line bg-sp-card text-sp-text-muted"
+                      : mdowActive
+                        ? "cursor-pointer border-[#F4F4F5] bg-[#F4F4F5] text-[#09090B] hover:bg-[#E4E4E7]"
+                        : "cursor-pointer border-sp-line bg-sp-card text-sp-text hover:bg-sp-hover",
+                  )}
+                >
+                  {showMdowSpinner ? (
+                    <Loader2
+                      data-testid="insar-map-mdow-spinner"
+                      className="h-3.5 w-3.5 animate-spin shrink-0"
+                    />
+                  ) : (
+                    <Mountain className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {mdowPending
+                      ? t("panels.hyp3.mapMdowLoadingBtn")
+                      : mdowActive
+                        ? t("panels.hyp3.mapMdowActiveBtn")
+                        : t("panels.hyp3.mapMdowBtn")}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="insar-map-qgis-export-btn"
+                  disabled={!canExportQgis || qgisPending}
+                  onClick={() => void handleExportQgis()}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors",
+                    !canExportQgis || qgisPending
+                      ? "cursor-not-allowed opacity-45 border-sp-line bg-sp-card text-sp-text-muted"
+                      : "cursor-pointer border-[#F4F4F5] bg-[#F4F4F5] text-[#09090B] hover:bg-[#E4E4E7]",
+                  )}
+                >
+                  {showQgisSpinner ? (
+                    <Loader2
+                      data-testid="insar-map-qgis-spinner"
+                      className="h-3.5 w-3.5 animate-spin shrink-0"
+                    />
+                  ) : (
+                    <Download className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {qgisPending
+                      ? t("panels.hyp3.mapQgisExportingBtn")
+                      : t("panels.hyp3.mapQgisExportBtn")}
+                  </span>
+                </button>
+              </div>
+
+              {mdowError && (
+                <div
+                  role="alert"
+                  data-testid="insar-map-mdow-error"
+                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
+                >
+                  <div className="flex items-start gap-1.5 min-w-0">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span className="break-words">
+                      {t("panels.hyp3.mapMdowErrorPrefix")}: {mdowError}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="insar-map-mdow-retry-btn"
+                    onClick={() => void handleToggleMdow()}
+                    className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                  >
+                    {t("panels.hyp3.mapActionRetryBtn")}
+                  </button>
+                </div>
+              )}
+
+              {qgisError && (
+                <div
+                  role="alert"
+                  data-testid="insar-map-qgis-error"
+                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
+                >
+                  <div className="flex items-start gap-1.5 min-w-0">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span className="break-words">
+                      {t("panels.hyp3.mapQgisExportErrorPrefix")}: {qgisError}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="insar-map-qgis-retry-btn"
+                    onClick={() => void handleExportQgis()}
+                    className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                  >
+                    {t("panels.hyp3.mapActionRetryBtn")}
+                  </button>
+                </div>
+              )}
+
+              {qgisResult && (
+                <div
+                  data-testid="insar-map-qgis-export-card"
+                  className="rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-2 space-y-1 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium text-sp-text min-w-0">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                      <span className="truncate">{t("panels.hyp3.mapQgisExportTitle")}</span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="insar-map-qgis-card-dismiss-btn"
+                      onClick={() => setQgisResult(null)}
+                      aria-label={t("panels.map.close")}
+                      className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <div className="text-xs text-sp-text-secondary">
+                    {t("panels.hyp3.mapQgisExportMeta", {
+                      count: qgisResult.included_layers.length,
+                      vmax: qgisResult.deformation_v_max.toFixed(1),
+                      unit: layer.unit || "mm/yr",
+                    })}
+                  </div>
+                  <div
+                    data-testid="insar-map-qgis-export-path"
+                    className="font-mono text-xs text-sp-text-muted break-all"
+                  >
+                    {qgisResult.qgz_path}
+                    {qgisResult.deformation_qml_rel ? ` · ${qgisResult.deformation_qml_rel}` : ""}
+                  </div>
+                  <div className="pt-0.5">
+                    <button
+                      type="button"
+                      data-testid="insar-map-qgis-reveal-btn"
+                      onClick={() => void handleRevealExport(qgisResult.qgz_path)}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("panels.hyp3.mapQgisExportRevealBtn")}</span>
+                    </button>
                   </div>
                 </div>
               )}

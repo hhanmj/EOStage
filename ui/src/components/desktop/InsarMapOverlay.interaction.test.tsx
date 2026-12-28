@@ -706,3 +706,174 @@ test("R3-4: Twilight shifted and Viridis CSS gradients match preview.rs exact RG
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(38, 130, 142) 50%"));
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(253, 231, 37) 100%"));
 });
+
+test("Slice I2-C: MDOW Hillshade toggle registers hillshade_mdow + sets Multiply blendMode, handles missing DEM, error retry, and restores normal on toggle off", async () => {
+  const { getMapLayerRegistrySnapshot, resetMapLayerRegistryForTest, selectWorkspaceBucket } =
+    await import("@/lib/mapLayers/mapLayerRegistry");
+  const { getInsarMdowHillshadeLayerId } = await import("@/lib/insarMdowQgisActions");
+  resetMapLayerRegistryForTest();
+
+  const renderHud = (layer: InsarMapOverlayLayer, qgisInvoker?: any) =>
+    render(
+      <InsarMapHudAndInspector
+        layer={layer}
+        providerCrs="WGS84"
+        workspaceId="manual"
+        qgisInvoker={qgisInvoker}
+        inspectMode="off"
+        pixelData={null}
+        queryingPixel={false}
+        inspectError={null}
+        compareReferenceLalo={null}
+        fitModel="linear"
+        applyingFullRef={false}
+      />,
+    );
+
+  const noDemView = renderHud({ ...SAMPLE_LAYER, demPath: null });
+  const disabledBtn = noDemView.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
+  assert.equal(disabledBtn.disabled, true);
+  assert.ok((disabledBtn.getAttribute("title") ?? "").length > 0);
+  noDemView.unmount();
+  cleanup();
+
+  let callCount = 0;
+  const invoker = async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
+    assert.equal(command, "generate_mdow_hillshade");
+    assert.equal((args.request as Record<string, unknown>).dem_path, "/tmp/mintpy_hefei/dem.tif");
+    if (++callCount === 1) throw new Error("DEM projection mismatch");
+    return {
+      png_path: "/tmp/mintpy_hefei/exports/mdow.png",
+      png_data_url: "data:image/png;base64,hillshade==",
+      geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
+      wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
+      width: 512,
+      height: 512,
+      azimuths_deg: [225, 270, 315, 360],
+      altitude_deg: 30,
+      z_factor: 1.5,
+    } as T;
+  };
+
+  const layerWithDem: InsarMapOverlayLayer = { ...SAMPLE_LAYER, demPath: "/tmp/mintpy_hefei/dem.tif" };
+  const view = renderHud(layerWithDem, invoker);
+  try {
+    const mdowBtn = view.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
+    assert.equal(mdowBtn.disabled, false);
+
+    fireEvent.click(mdowBtn);
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-map-mdow-error").textContent?.includes("DEM projection mismatch"));
+    });
+
+    fireEvent.click(view.getByTestId("insar-map-mdow-retry-btn"));
+    await waitFor(() => {
+      assert.equal(mdowBtn.getAttribute("aria-pressed"), "true");
+    });
+
+    const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    const hillshadeId = getInsarMdowHillshadeLayerId(layerWithDem.id);
+    assert.equal(ws.layersById[hillshadeId]?.renderKind, "hillshade_mdow");
+    assert.equal(ws.layersById[hillshadeId]?.anchorSlot, "raster_bottom");
+    assert.equal(ws.layersById[layerWithDem.id]?.style.blendMode, "multiply");
+
+    fireEvent.click(mdowBtn);
+    await waitFor(() => {
+      assert.equal(mdowBtn.getAttribute("aria-pressed"), "false");
+    });
+    const wsAfter = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(wsAfter.layersById[hillshadeId], undefined);
+    assert.equal(wsAfter.layersById[layerWithDem.id]?.style.blendMode, "normal");
+  } finally {
+    view.unmount();
+    cleanup();
+    resetMapLayerRegistryForTest();
+  }
+});
+
+test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symmetric vmax + active hillshade, supports retry and Reveal in Folder", async () => {
+  const { resetMapLayerRegistryForTest } = await import("@/lib/mapLayers/mapLayerRegistry");
+  resetMapLayerRegistryForTest();
+
+  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  let exportAttempt = 0;
+  const invoker = async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
+    calls.push({ command, args });
+    if (command === "generate_mdow_hillshade") {
+      return {
+        png_path: "/tmp/mintpy_hefei/exports/mdow.png",
+        png_data_url: "data:image/png;base64,hillshade==",
+        geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
+        wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
+        width: 512,
+        height: 512,
+        azimuths_deg: [225, 270, 315, 360],
+        altitude_deg: 30,
+        z_factor: 1.5,
+      } as T;
+    }
+    if (++exportAttempt === 1) throw new Error("Disk full");
+    return {
+      package_dir: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei",
+      qgz_path: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz",
+      deformation_layer_rel: "rasters/velocity.tif",
+      deformation_qml_rel: "styles/velocity.qml",
+      deformation_v_max: 28.0,
+      blend_mode: "multiply",
+      included_layers: ["velocity", "mdow_hillshade"],
+    } as T;
+  };
+
+  const revealedPaths: string[] = [];
+  const view = render(
+    <InsarMapHudAndInspector
+      layer={{ ...SAMPLE_LAYER, demPath: "/tmp/mintpy_hefei/dem.tif", vabsOverrideMmYr: 28.0 }}
+      providerCrs="WGS84"
+      workspaceId="manual"
+      qgisInvoker={invoker}
+      onRevealExportPath={(p) => { revealedPaths.push(p); }}
+      inspectMode="off"
+      pixelData={null}
+      queryingPixel={false}
+      inspectError={null}
+      compareReferenceLalo={null}
+      fitModel="linear"
+      applyingFullRef={false}
+    />,
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-map-mdow-toggle-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("insar-map-mdow-toggle-btn").getAttribute("aria-pressed"), "true");
+    });
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("Disk full"));
+    });
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-retry-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-map-qgis-export-card"));
+    });
+
+    const exportCalls = calls.filter((c) => c.command === "export_insar_qgis_project");
+    assert.equal(exportCalls.length, 2);
+    const req = exportCalls[1].args.request as Record<string, unknown>;
+    assert.equal(req.deformation_v_max, 28.0);
+    assert.equal(req.mdow_hillshade_tif, "/tmp/mintpy_hefei/exports/mdow_hillshade.tif");
+
+    const pathText = view.getByTestId("insar-map-qgis-export-path").textContent ?? "";
+    assert.ok(pathText.includes("eostage-sbas-hefei.qgz"));
+    assert.ok(pathText.includes("styles/velocity.qml"));
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
+    await waitFor(() => {
+      assert.deepEqual(revealedPaths, ["/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"]);
+    });
+  } finally {
+    view.unmount();
+    cleanup();
+    resetMapLayerRegistryForTest();
+  }
+});

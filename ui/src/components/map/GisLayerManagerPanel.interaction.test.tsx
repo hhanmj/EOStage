@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
@@ -1944,4 +1944,66 @@ test("Slice I2-A R2 P1-2: gee:-mirrored insar_deck raster is enriched from autho
     view.getByTestId("gis-layer-subtitle-gee:los-mirrored").textContent?.trim(),
     "Ascending Track 40 (mm/yr)",
   );
+});
+
+test("Slice I2-C P2 #1: Multiply blend hint guides enabling MDOW hillshade when absent and confirms active relief when mounted", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  registerLayer("manual", {
+    id: "insar-vel-blend",
+    title: "MintPy Velocity",
+    sourceKind: "insar_deck",
+    renderKind: "raster_image",
+    insarProjectId: "p1",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "/vel.png",
+      bounds: [116.8, 31.5, 117.6, 32.1],
+    },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  try {
+    const row = view.getByTestId("gis-layer-row-insar-vel-blend");
+    fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+
+    // Enable Multiply mode without hillshade_mdow mounted yet
+    fireEvent.click(view.getByTestId("gis-layer-blend-insar-vel-blend"));
+    assert.equal(
+      view.getByTestId("gis-layer-blend-hint-insar-vel-blend").textContent?.trim(),
+      "切至地形晕渲底图生效",
+    );
+
+    // Mount hillshade_mdow -> hint switches to active terrain relief confirmation
+    act(() => {
+      registerLayer("manual", {
+        id: "mdow-hillshade:insar-vel-blend",
+        title: "MDOW Hillshade",
+        sourceKind: "insar_deck",
+        renderKind: "hillshade_mdow",
+        anchorSlot: "raster_bottom",
+        insarProjectId: "p1",
+        bbox: [116.8, 31.5, 117.6, 32.1],
+        renderSpec: {
+          renderKind: "hillshade_mdow",
+          imageUrl: "/mdow.png",
+          bounds: [116.8, 31.5, 117.6, 32.1],
+        },
+      });
+    });
+
+    assert.notEqual(
+      view.getByTestId("gis-layer-blend-hint-insar-vel-blend").textContent?.trim(),
+      "切至地形晕渲底图生效",
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+    resetMapLayerStoreForTest();
+    resetMapLayerRegistryForTest();
+  }
 });

@@ -1831,6 +1831,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </button>
                 {blendMode === "multiply" && (
                   <span
+                    data-testid={`gis-layer-blend-hint-${layer.id}`}
                     className="text-xs text-sp-text-muted"
                     title={
                       blendState.hasMdowBasemap
