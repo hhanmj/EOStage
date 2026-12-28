@@ -9,7 +9,7 @@ import {
   selectTimeSeriesXAxisLabelIndexes,
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
-import { emitTopToast } from "@/components/desktop/topToast";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 
 export interface InsarTimeSeriesReferencePixel {
@@ -407,6 +407,8 @@ export function InsarTimeSeriesDrawer({
   const handleCopyTsv = async () => {
     if (!geometry) return;
     const tsv = formatPixelSeriesTsv({
+      row: pixelData.row ?? 0,
+      col: pixelData.col ?? 0,
       dates: geometry.points.map((p) => p.date),
       rawMm: geometry.points.map((p) => p.rawMm),
       correctedMm: geometry.points.map((p) => p.valueMm),
@@ -414,13 +416,12 @@ export function InsarTimeSeriesDrawer({
       residualMm: geometry.points.map((p) => p.residualMm),
       lat: pixelData.lat,
       lon: pixelData.lon,
-      velocityMmYr: effectiveVelocity,
     });
     try {
-      await navigator.clipboard.writeText(tsv);
-      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionCopySeriesDone") });
+      await navigator.clipboard?.writeText(tsv);
+      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionCopySeriesSuccess") });
     } catch {
-      emitTopToast({ tone: "error", text: t("panels.hyp3.inversionCopySeriesFailed") });
+      // Clipboard blocked in non-secure context
     }
   };
 

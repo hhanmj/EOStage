@@ -1,8 +1,9 @@
+import "../../test-utils/setup-dom.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import React, { useState } from "react";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import "../../test-utils/setup-dom.ts";
+import { act, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
 import {
   setInsarMintpyTestAdapterForTests,
@@ -345,35 +346,65 @@ test("InsarInversionTab forwards active drawer custom reference pixel to CSV exp
   let queryCount = 0;
 
   setIfgManifestTestAdapterForTests({
-    listStacks: async () => [
-      {
-        stack_id: "local:ref-csv-stack",
-        name: "ref-csv-stack",
-        source_kind: "local",
-        source_deployment: null,
-        root_dir: "/tmp/ref-csv-stack",
-        workspace_dir: "/tmp/ref-csv-ws",
-        product_count: 3,
-        ready_product_count: 3,
-        missing_path_count: 0,
-        incomplete_layer_count: 0,
-        corrupt_count: 0,
-        total_bytes: 1024,
-        has_conncomp_all: true,
-        has_lv_phi_any: true,
-        epoch_dates: ["20240101", "20240701", "20250101"],
-        duplicate_pair_warnings: [],
-        job_types: ["INSAR_ISCE_BURST"],
-        geometry_status: "ready",
-        geometry_detail: null,
-        mintpy_ready: true,
-        mintpy_blocker: null,
-        products: [],
-      },
-    ],
+    listManifests: async () => ({
+      stacks: [
+        {
+          stack_id: "local:ref-csv-stack",
+          name: "ref-csv-stack",
+          source_kind: "local",
+          source_deployment: null,
+          root_dir: "/tmp/ref-csv-stack",
+          workspace_dir: "/tmp/ref-csv-ws",
+          product_count: 3,
+          ready_product_count: 3,
+          missing_path_count: 0,
+          incomplete_layer_count: 0,
+          corrupt_count: 0,
+          total_bytes: 1024,
+          has_conncomp_all: true,
+          has_lv_phi_any: true,
+          epoch_dates: ["20240101", "20240701", "20250101"],
+          duplicate_pair_warnings: [],
+          job_types: ["INSAR_ISCE_BURST"],
+          geometry_status: "ready",
+          geometry_detail: null,
+          mintpy_ready: true,
+          mintpy_blocker: null,
+          warnings: [],
+          products: [],
+        },
+      ],
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+    }),
+    prepareWorkspace: async (req) => ({
+      stack_id: req.stack_id,
+      effective_input_dir: "/tmp/ref-csv-stack",
+      workspace_dir: "/tmp/ref-csv-ws",
+      unpacked_pair_count: 3,
+      total_pair_count: 3,
+      valid_bperp_count: 3,
+      cfg_path: "/tmp/ref-csv-ws/smallbaselineApp.cfg",
+      prep_script_path: "/tmp/ref-csv-ws/prepare_hyp3_for_mintpy.py",
+      bperp_file_path: "/tmp/ref-csv-ws/bperp_file.txt",
+      plot_script_path: "/tmp/ref-csv-ws/plot_baseline_network.py",
+      run_script_sh_path: "/tmp/ref-csv-ws/run_mintpy.sh",
+      run_script_ps1_path: "/tmp/ref-csv-ws/run_mintpy.ps1",
+      generated_files: ["smallbaselineApp.cfg"],
+    }),
   });
 
   setInsarMintpyTestAdapterForTests({
+    getRunStatus: async (ws) => ({
+      run_id: "run-ref-csv",
+      workspace_dir: ws,
+      mintpy_dir: `${ws}/mintpy`,
+      state: "completed",
+      stages: [{ step: "load_data", status: "completed", fingerprint: "f1", duration_ms: 10, skipped_cached: false, finished_at: "2026-12-27T00:00:00Z" }],
+      cfg_path: `${ws}/mintpy/smallbaselineApp.cfg`,
+      updated_at: "2026-12-27T00:00:00Z",
+      logs_tail: [],
+    }),
     runPipeline: async (req) => ({
       run_id: "run-ref-csv",
       workspace_dir: req.workspace_dir,
@@ -409,6 +440,7 @@ test("InsarInversionTab forwards active drawer custom reference pixel to CSV exp
 
   function StatefulExportTab() {
     const [step, setStep] = useState<"03" | "04" | "05">("04");
+    const [batch, setBatch] = useState<string | null>("ref-csv-stack");
     return (
       <I18nProvider initialLocale="en">
         <InsarInversionTab
@@ -419,8 +451,8 @@ test("InsarInversionTab forwards active drawer custom reference pixel to CSV exp
           onSelectSubStep={setStep}
           deployment="basic"
           jobs={[]}
-          selectedBatchName={null}
-          onSelectBatchName={() => {}}
+          selectedBatchName={batch}
+          onSelectBatchName={setBatch}
           onOpenRuntimeSettings={() => {}}
           inspectExternalGisOverride={async () => ({
             installed: true,
@@ -437,7 +469,8 @@ test("InsarInversionTab forwards active drawer custom reference pixel to CSV exp
     const view = render(<StatefulExportTab />);
 
     await waitFor(() => {
-      assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+      const runBtn = view.getByTestId("insar-run-mintpy-pipeline-btn") as HTMLButtonElement;
+      assert.equal(runBtn.disabled, false);
     });
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
     await waitFor(() => {
