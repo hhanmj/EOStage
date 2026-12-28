@@ -1533,9 +1533,16 @@ export function InsarStandardWorkbenchView({
               fresh.manifest.aoi_summary?.bbox_wgs84 ??
               null;
             if (quicklookPath) {
+              const rawRid = evt.run_id?.replace(/^remote_/, "") ?? "";
+              const manifestStackId =
+                fresh.manifest.linked_manifest_id?.startsWith("remote_hpc:") &&
+                (!rawRid || fresh.manifest.linked_manifest_id.endsWith(`:${rawRid}`))
+                  ? fresh.manifest.linked_manifest_id
+                  : null;
+              const resolvedStackId = evt.stack_id ?? manifestStackId ?? evt.run_id ?? "remote";
               registerRemotePullbackLayer({
                 projectId: evt.project_id,
-                stackId: evt.stack_id ?? evt.run_id ?? "remote",
+                stackId: resolvedStackId,
                 runId: evt.run_id ?? null,
                 quicklookPath,
                 bboxWgs84,

@@ -25,6 +25,8 @@ import {
   getMapLayerRegistrySnapshot,
   resetMapLayerRegistryForTest,
   selectRegistryOrderedLayers,
+  setOpacity,
+  setVisibility,
 } from "@/lib/mapLayers/mapLayerRegistry";
 
 test.afterEach(() => {
@@ -59,9 +61,8 @@ const SAMPLE_PREFLIGHT: RemotePreflightResponse = {
     passed: true,
     engine_version: "isce2-2.6.3",
     detected_binaries: {
-      sbatch: "/usr/bin/sbatch",
-      squeue: "/usr/bin/squeue",
-      topsApp: "/opt/isce2/topsApp.py",
+      "stackSentinel.py": "/opt/isce2/stackSentinel.py",
+      snaphu: "/usr/bin/snaphu",
     },
     gpu_available: true,
     gpu_model: "NVIDIA V100",
@@ -232,6 +233,9 @@ test("InsarRemoteComputePanel: preflight -> inline submit confirm -> cancel -> r
   await waitFor(() => assert.equal(submittedSpecs.length, 2));
   assert.notEqual(submittedSpecs[0].run_id, submittedSpecs[1].run_id);
   assert.notEqual(submittedSpecs[0].zone_w_run_dir, submittedSpecs[1].zone_w_run_dir);
+  // Default isce2_tops_stack derives zone_r_aux_dir and zone_r_orbit_dir from zone_r_slc_dir parent
+  assert.equal(submittedSpecs[0].zone_r_aux_dir, "/ro/sar/aux");
+  assert.equal(submittedSpecs[0].zone_r_orbit_dir, "/ro/sar/orbits");
 });
 
 test("InsarRemoteComputePanel: restart auto-reconcile preserves saved opera_dolphin engine on pullback, shows warnings, and registers layer", async () => {
@@ -407,19 +411,119 @@ test("InsarRemoteComputePanel: disables pullback when projectRoot is missing (ne
   assert.match(errEl.textContent || "", /ERR_SSH_CONNECT_TIMEOUT/);
 });
 
-test("registerRemotePullbackLayer registers raster overlay with remote_hpc_pullback metadata", () => {
-  const rec = registerRemotePullbackLayer({
+test("registerRemotePullbackLayer converges event + receipt registrations idempotently to 1 layer with full metadata and preserved style", () => {
+  const stackId = "remote_hpc:isce2:run-evt-1";
+  // Order 1: lightweight event first, then full receipt
+  registerRemotePullbackLayer({
     projectId: "proj-event-test",
-    stackId: "stack-evt-1",
-    runId: "run-evt-1",
+    stackId,
+    runId: "remote_run-evt-1",
     quicklookPath: "/tmp/quicklook.png",
     bboxWgs84: [100.0, 20.0, 101.0, 21.0],
     productKind: "velocity",
   });
-  assert.ok(rec);
-  assert.equal(rec.renderKind, "raster_image");
-  assert.equal(rec.metadata?.source_kind, "remote_hpc_pullback");
-  const layers = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "insar:proj-event-test");
-  assert.equal(layers.length, 1);
-  assert.equal(layers[0].id, "remote-hpc-stack-evt-1");
+  registerRemotePullbackLayer({
+    projectId: "proj-event-test",
+    stackId,
+    runId: "run-evt-1",
+    quicklookPath: "/tmp/quicklook.png",
+    bboxWgs84: [100.0, 20.0, 101.0, 21.0],
+    totalBytes: 12_582_912,
+    qcSummaryPath: "/tmp/qc_summary.json",
+    verifiedFilesCount: 3,
+  });
+
+  // Simulate user customizing layer style before a late lightweight event arrives
+  const layerId = `remote-hpc-${stackId}`;
+  setOpacity("insar:proj-event-test", layerId, 0.55);
+  setVisibility("insar:proj-event-test", layerId, false);
+
+  // Order 2: late lightweight event must NOT duplicate layer, downgrade metadata, or clobber style
+  registerRemotePullbackLayer({
+    projectId: "proj-event-test",
+    stackId,
+    runId: "remote_run-evt-1",
+    quicklookPath: "/tmp/quicklook.png",
+    bboxWgs84: [100.0, 20.0, 101.0, 21.0],
+    productKind: "velocity",
+  });
+
+  const snap = getMapLayerRegistrySnapshot();
+  const projLayers = selectRegistryOrderedLayers(snap, "insar:proj-event-test");
+  const manualLayers = selectRegistryOrderedLayers(snap, "manual");
+  assert.equal(projLayers.length, 1);
+  assert.equal(manualLayers.length, 1);
+  assert.equal(projLayers[0].id, layerId);
+  assert.equal(projLayers[0].subtitle, "12.0 MB");
+  assert.equal(projLayers[0].metadata?.total_bytes, 12_582_912);
+  assert.equal(projLayers[0].metadata?.qc_summary_path, "/tmp/qc_summary.json");
+  assert.equal(projLayers[0].metadata?.verified_files_count, 3);
+  assert.equal(projLayers[0].opacity, 0.55);
+  assert.equal(projLayers[0].visible, false);
+});
+
+test("InsarRemoteComputePanel hydrates engine_kind slug and remote_work_root from backend RemoteComputeProjectBinding without localStorage", async () => {
+  const agentJob: RemoteJobRecord = {
+    client_submission_token: "tok-agent-dolphin",
+    project_id: "proj-agent",
+    run_id: "remote-agent-42",
+    profile_id: "hpc-01",
+    plan_digest_sha256: "cafe1234",
+    slurm_job_name: "eostage-agent-42",
+    slurm_job_id: "991122",
+    dependent_job_ids: [],
+    zone_w_run_dir: "/scratch/agent/run_42",
+    state: "succeeded",
+    created_at_epoch_ms: Date.now() - 2000,
+    updated_at_epoch_ms: Date.now(),
+    reconnect_history: [],
+  };
+
+  let capturedReq: RemotePullbackRequest | null = null;
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [agentJob], reconcile_warnings: [] }),
+    pullback: async (req) => {
+      capturedReq = req;
+      return {
+        stack_id: "remote_hpc:dolphin:remote-agent-42",
+        stack_dir: "/tmp/proj-agent/03_Ifg_Stacks/remote_dolphin_remote-agent-42",
+        handoff_dir: "/tmp/proj-agent/04_Inversion_Runs/remote_remote-agent-42",
+        qc_summary_path: "/tmp/proj-agent/qc_summary.json",
+        pullback_manifest_path: "/tmp/proj-agent/pullback_manifest.json",
+        quicklook_png_paths: [],
+        verified_files: ["qc_summary.json"],
+        total_bytes: 1024,
+        manifest_registered: true,
+        project_updated: true,
+        project_id: "proj-agent",
+      };
+    },
+  });
+
+  const view = render(
+    <InsarRemoteComputePanel
+      projectId="proj-agent"
+      projectRoot="/tmp/proj-agent"
+      projectAoiBbox={[-118.4, 34.1, -117.6, 34.9]}
+      remoteComputeBinding={{
+        profile_id: "hpc-01",
+        engine_kind: "dolphin",
+        remote_work_root: "/scratch/agent/run_42",
+        last_run_id: "remote-agent-42",
+        last_slurm_job_id: "991122",
+      }}
+    />,
+  );
+
+  await waitFor(() => {
+    const zoneWInput = view.getByTestId("remote-panel-zone-w-run") as HTMLInputElement;
+    assert.equal(zoneWInput.value, "/scratch/agent/run_42");
+  });
+
+  fireEvent.click(await waitFor(() => view.getByTestId("remote-pullback-load-btn")));
+  await waitFor(() => assert.ok(capturedReq));
+  assert.equal(capturedReq!.spec.engine, "opera_dolphin");
+  assert.equal(capturedReq!.handle.engine, "opera_dolphin");
+  assert.equal(capturedReq!.spec.zone_w_run_dir, "/scratch/agent/run_42");
 });

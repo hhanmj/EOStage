@@ -495,8 +495,19 @@ export interface LocalBurstProgressEvent {
   elapsed_ms: number;
 }
 
+export type RemoteComputeEngineSlug =
+  | "isce2"
+  | "isce2_alos"
+  | "gamma"
+  | "isce3"
+  | "dolphin";
+
 export interface RemoteComputeProjectBinding {
   profile_id?: string | null;
+  engine_kind?: RemoteComputeEngineSlug | string | null;
+  remote_work_root?: string | null;
+  last_run_id?: string | null;
+  last_slurm_job_id?: string | null;
   engine?: string | null;
   zone_r_slc_dir?: string | null;
   zone_r_dem_path?: string | null;

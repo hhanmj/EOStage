@@ -48,7 +48,7 @@ function makePreflightResponse(
       passed,
       engine_version: passed ? "isce2-2.6.3" : null,
       detected_binaries: passed
-        ? { sbatch: "/usr/bin/sbatch", squeue: "/usr/bin/squeue", topsApp: "/opt/isce2/topsApp.py" }
+        ? { "stackSentinel.py": "/opt/isce2/stackSentinel.py", snaphu: "/usr/bin/snaphu" }
         : {},
       gpu_available: false,
       gpu_model: null,
@@ -235,13 +235,20 @@ test("RemoteComputeSettingsSection: blocks tilde, parent traversal, and inline P
   );
 });
 
-test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engine lights accurately and avoids false SLURM green", async () => {
+test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engine lights accurately with realistic backend payload and derives isce2_tops_stack aux/orbit dirs", async () => {
   const profile = makeProfile();
   let nextResp: RemotePreflightResponse = makePreflightResponse(true);
+  const capturedSpecs: Array<{ zone_r_aux_dir?: string | null; zone_r_orbit_dir?: string | null }> = [];
 
   setRemoteComputeTestAdapterForTests({
     listProfiles: async () => [profile],
-    preflight: async () => nextResp,
+    preflight: async (spec) => {
+      capturedSpecs.push({
+        zone_r_aux_dir: spec.zone_r_aux_dir,
+        zone_r_orbit_dir: spec.zone_r_orbit_dir,
+      });
+      return nextResp;
+    },
   });
 
   const view = render(<RemoteComputeSettingsSection />);
@@ -257,26 +264,39 @@ test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engin
   assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "idle");
   assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "idle");
 
-  // Pass preflight with sbatch detected -> all 3 lights turn ok
+  // 1. passed: true with realistic detected_binaries (no fake sbatch/squeue) + plan.slurm_submit_argv[0] === "sbatch" -> all 3 ok
   fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
   await waitFor(() =>
     assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "ok"),
   );
   assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "ok");
   assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "ok");
+  assert.equal(capturedSpecs[0]?.zone_r_aux_dir, "/data/sar/aux");
+  assert.equal(capturedSpecs[0]?.zone_r_orbit_dir, "/data/sar/orbits");
 
-  // Missing sbatch/squeue binary even without explicit slurm blocker -> SLURM light must be error (no false green)
+  // 2. Non-SLURM blocker (passed: false) -> SLURM light is warn (no false green, no false red), Engine is error
+  nextResp = makePreflightResponse(false, {
+    detected_binaries: { snaphu: "/usr/bin/snaphu" },
+    blockers: ["stackSentinel.py not found in PATH"],
+  });
+  fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+  await waitFor(() =>
+    assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "warn"),
+  );
+  assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "ok");
+  assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "error");
+
+  // 3. Explicit empty sbatch key -> SLURM light turns error
   nextResp = makePreflightResponse(true, {
-    detected_binaries: { topsApp: "/opt/isce2/topsApp.py" },
+    detected_binaries: { "stackSentinel.py": "/opt/isce2/stackSentinel.py", sbatch: "" },
     blockers: [],
   });
   fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
   await waitFor(() =>
     assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "error"),
   );
-  assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "ok");
 
-  // Failed preflight -> SLURM and Engine lights turn error
+  // 4. SLURM blocker -> SLURM and Engine lights turn error
   nextResp = makePreflightResponse(false);
   fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
   await waitFor(() =>

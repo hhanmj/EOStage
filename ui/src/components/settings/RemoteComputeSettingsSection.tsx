@@ -13,6 +13,7 @@ import {
 import { useI18n, type MessageKey } from "../../i18n";
 import {
   deleteRemoteProfile,
+  deriveIsce2TopsAuxOrbitDirs,
   extractRemoteComputeError,
   listRemoteProfiles,
   MAX_CONNECT_TIMEOUT_SECS,
@@ -324,6 +325,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       REMOTE_ENGINE_OPTIONS[0];
     const zoneRRoot = (draft.default_zone_r_root.trim() || "/data").replace(/\/+$/, "");
     const zoneWRoot = (draft.default_zone_w_root.trim() || "/scratch").replace(/\/+$/, "");
+    const topsAuxOrbit =
+      probeEngine === "isce2_tops_stack"
+        ? deriveIsce2TopsAuxOrbitDirs({ zoneRRoot })
+        : null;
     const spec: InsarStackJobSpec = {
       target_profile_id: activeProfileId,
       project_id: "settings-probe",
@@ -333,6 +338,12 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       aoi_bbox_snwe: [34.0, 35.0, -118.5, -117.5],
       zone_r_slc_dir: `${zoneRRoot}/slc`,
       zone_r_dem_path: `${zoneRRoot}/dem.tif`,
+      ...(topsAuxOrbit
+        ? {
+            zone_r_aux_dir: topsAuxOrbit.zone_r_aux_dir,
+            zone_r_orbit_dir: topsAuxOrbit.zone_r_orbit_dir,
+          }
+        : {}),
       zone_w_run_dir: `${zoneWRoot}/probe_dryrun`,
       slurm_partition: draft.default_partition.trim() || "compute",
       slurm_account: draft.default_account.trim() || null,
@@ -367,19 +378,27 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     const { preflight } = probeResult;
     const blockersJoined = preflight.blockers.join(" ").toLowerCase();
     const ssh: TrafficState = blockersJoined.includes("ssh") ? "error" : "ok";
-    const hasSlurmBinary = Object.entries(preflight.detected_binaries ?? {}).some(
-      ([key, val]) => {
+    const slurmBinaryEntries = Object.entries(preflight.detected_binaries ?? {}).filter(
+      ([key]) => {
         const k = key.toLowerCase();
-        return (k === "sbatch" || k === "squeue" || k.includes("slurm")) && Boolean(val?.trim());
+        return k === "sbatch" || k === "squeue" || k.includes("slurm");
       },
+    );
+    const hasEmptySlurmBinary = slurmBinaryEntries.some(([, val]) => !val?.trim());
+    const hasExplicitSlurmBinary = slurmBinaryEntries.some(([, val]) =>
+      Boolean(val?.trim()),
     );
     const slurm: TrafficState =
       blockersJoined.includes("slurm") ||
       blockersJoined.includes("sbatch") ||
       blockersJoined.includes("squeue") ||
-      !hasSlurmBinary
+      blockersJoined.includes("partition") ||
+      hasEmptySlurmBinary
         ? "error"
-        : "ok";
+        : hasExplicitSlurmBinary ||
+            (preflight.passed && probeResult.plan?.slurm_submit_argv?.[0] === "sbatch")
+          ? "ok"
+          : "warn";
     const engine: TrafficState = preflight.passed
       ? preflight.warnings.length > 0
         ? "warn"

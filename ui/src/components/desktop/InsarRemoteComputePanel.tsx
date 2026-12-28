@@ -21,6 +21,7 @@ import {
   REMOTE_ENGINE_OPTIONS,
   bboxWgs84ToSnwe,
   cancelRemoteComputeJob,
+  deriveIsce2TopsAuxOrbitDirs,
   estimateRemoteResources,
   extractRemoteComputeError,
   formatBytesCompact,
@@ -31,6 +32,7 @@ import {
   preflightRemoteCompute,
   pullbackRemoteComputeJob,
   registerRemotePullbackLayer,
+  resolveRemoteEngineKind,
   snweToBboxWgs84,
   submitRemoteComputeJob,
   type ComputeJobState,
@@ -65,11 +67,10 @@ interface PersistedJobSpecSnapshot {
   max_pullback_bytes: number;
 }
 
-function isRemoteEngineKind(value: unknown): value is RemoteInsarEngineKind {
-  return (
-    typeof value === "string" &&
-    REMOTE_ENGINE_OPTIONS.some((opt) => opt.engine === value)
-  );
+function resolveBindingEngine(
+  binding: RemoteComputeProjectBinding | null | undefined,
+): RemoteInsarEngineKind | null {
+  return resolveRemoteEngineKind(binding?.engine_kind ?? binding?.engine);
 }
 
 function readJobSpecSnapshots(): Record<string, PersistedJobSpecSnapshot> {
@@ -155,9 +156,7 @@ export function InsarRemoteComputePanel({
   );
 
   const [engine, setEngine] = useState<RemoteInsarEngineKind>(
-    isRemoteEngineKind(remoteComputeBinding?.engine)
-      ? remoteComputeBinding.engine
-      : "isce2_tops_stack",
+    resolveBindingEngine(remoteComputeBinding) ?? "isce2_tops_stack",
   );
   const [zoneRSlcDir, setZoneRSlcDir] = useState<string>(
     remoteComputeBinding?.zone_r_slc_dir?.trim() || "",
@@ -166,7 +165,9 @@ export function InsarRemoteComputePanel({
     remoteComputeBinding?.zone_r_dem_path?.trim() || "",
   );
   const [zoneWRunDir, setZoneWRunDir] = useState<string>(
-    remoteComputeBinding?.zone_w_run_dir?.trim() || "",
+    remoteComputeBinding?.remote_work_root?.trim() ||
+      remoteComputeBinding?.zone_w_run_dir?.trim() ||
+      "",
   );
   const [slurmPartition, setSlurmPartition] = useState<string>(
     remoteComputeBinding?.slurm_partition?.trim() || "",
@@ -356,6 +357,14 @@ export function InsarRemoteComputePanel({
   const buildSpec = useCallback((): InsarStackJobSpec => {
     const engineMeta =
       REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === engine) ?? REMOTE_ENGINE_OPTIONS[0];
+    const slcTrimmed = zoneRSlcDir.trim();
+    const topsAuxOrbit =
+      engine === "isce2_tops_stack"
+        ? deriveIsce2TopsAuxOrbitDirs({
+            zoneRSlcDir: slcTrimmed,
+            zoneRRoot: slcTrimmed ? null : selectedProfile?.default_zone_r_root,
+          })
+        : null;
     return {
       target_profile_id: selectedProfileId,
       project_id: effectiveProjectId,
@@ -363,8 +372,14 @@ export function InsarRemoteComputePanel({
       engine,
       sensor: engineMeta.defaultSensor,
       aoi_bbox_snwe: aoiSnwe,
-      zone_r_slc_dir: zoneRSlcDir.trim(),
+      zone_r_slc_dir: slcTrimmed,
       zone_r_dem_path: zoneRDemPath.trim(),
+      ...(topsAuxOrbit
+        ? {
+            zone_r_aux_dir: topsAuxOrbit.zone_r_aux_dir,
+            zone_r_orbit_dir: topsAuxOrbit.zone_r_orbit_dir,
+          }
+        : {}),
       zone_w_run_dir: zoneWRunDir.trim(),
       slurm_partition: slurmPartition.trim(),
       slurm_account: selectedProfile?.default_account ?? null,
@@ -386,6 +401,7 @@ export function InsarRemoteComputePanel({
     memGb,
     runId,
     selectedProfile?.default_account,
+    selectedProfile?.default_zone_r_root,
     selectedProfileId,
     slurmPartition,
     walltimeHours,
@@ -626,14 +642,24 @@ export function InsarRemoteComputePanel({
         submittedHandle.client_submission_token === activeJob.client_submission_token
           ? submittedHandle.engine
           : null) ??
-        (isRemoteEngineKind(remoteComputeBinding?.engine)
-          ? remoteComputeBinding.engine
-          : null) ??
+        resolveBindingEngine(remoteComputeBinding) ??
         baseSpec.engine;
       const engineMeta =
         REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === resolvedEngine) ??
         REMOTE_ENGINE_OPTIONS[0];
       const profileZoneR = jobProfile?.default_zone_r_root?.replace(/\/+$/, "") || "";
+      const resolvedSlcDir =
+        savedSnap?.zone_r_slc_dir ||
+        remoteComputeBinding?.zone_r_slc_dir?.trim() ||
+        baseSpec.zone_r_slc_dir ||
+        (profileZoneR ? `${profileZoneR}/slc` : "");
+      const resolvedTopsAuxOrbit =
+        resolvedEngine === "isce2_tops_stack"
+          ? deriveIsce2TopsAuxOrbitDirs({
+              zoneRSlcDir: resolvedSlcDir,
+              zoneRRoot: resolvedSlcDir ? null : profileZoneR,
+            })
+          : null;
       const resolvedSpec: InsarStackJobSpec = {
         ...baseSpec,
         target_profile_id: activeJob.profile_id,
@@ -641,23 +667,25 @@ export function InsarRemoteComputePanel({
         run_id: activeJob.run_id,
         engine: resolvedEngine,
         sensor: engineMeta.defaultSensor,
-        zone_r_slc_dir:
-          savedSnap?.zone_r_slc_dir ||
-          remoteComputeBinding?.zone_r_slc_dir?.trim() ||
-          baseSpec.zone_r_slc_dir ||
-          (profileZoneR ? `${profileZoneR}/slc` : ""),
+        zone_r_slc_dir: resolvedSlcDir,
         zone_r_dem_path:
           savedSnap?.zone_r_dem_path ||
           remoteComputeBinding?.zone_r_dem_path?.trim() ||
           baseSpec.zone_r_dem_path ||
           (profileZoneR ? `${profileZoneR}/dem.tif` : ""),
+        zone_r_aux_dir: resolvedTopsAuxOrbit?.zone_r_aux_dir ?? baseSpec.zone_r_aux_dir,
+        zone_r_orbit_dir: resolvedTopsAuxOrbit?.zone_r_orbit_dir ?? baseSpec.zone_r_orbit_dir,
         slurm_partition:
           savedSnap?.slurm_partition ||
           remoteComputeBinding?.slurm_partition?.trim() ||
           baseSpec.slurm_partition ||
           jobProfile?.default_partition ||
           "",
-        zone_w_run_dir: activeJob.zone_w_run_dir || savedSnap?.zone_w_run_dir || baseSpec.zone_w_run_dir,
+        zone_w_run_dir:
+          activeJob.zone_w_run_dir ||
+          savedSnap?.zone_w_run_dir ||
+          remoteComputeBinding?.remote_work_root?.trim() ||
+          baseSpec.zone_w_run_dir,
         max_pullback_bytes: Math.min(
           DEFAULT_MAX_PULLBACK_BYTES,
           savedSnap?.max_pullback_bytes ?? baseSpec.max_pullback_bytes ?? DEFAULT_MAX_PULLBACK_BYTES,

@@ -1,5 +1,9 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { registerLayer } from "../../lib/mapLayers/mapLayerRegistry";
+import {
+  getMapLayerRegistrySnapshot,
+  registerLayer,
+  selectWorkspaceBucket,
+} from "../../lib/mapLayers/mapLayerRegistry";
 import type { BboxTuple, MapLayerRecord } from "../../lib/mapLayers/types";
 
 export type RemoteAuthMode =
@@ -445,6 +449,49 @@ export const REMOTE_ENGINE_OPTIONS: ReadonlyArray<{
   { engine: "opera_dolphin", defaultSensor: "opera-cslc", requiresGpu: true },
 ];
 
+const ENGINE_SLUG_TO_KIND: Record<string, RemoteInsarEngineKind> = {
+  isce2: "isce2_tops_stack",
+  isce2_tops_stack: "isce2_tops_stack",
+  isce2_alos: "isce2_alos_stack",
+  isce2_alos_stack: "isce2_alos_stack",
+  gamma: "gamma_commercial",
+  gamma_commercial: "gamma_commercial",
+  isce3: "isce3_compass_nisar",
+  isce3_compass_nisar: "isce3_compass_nisar",
+  dolphin: "opera_dolphin",
+  opera_dolphin: "opera_dolphin",
+};
+
+export function resolveRemoteEngineKind(
+  raw?: string | null,
+): RemoteInsarEngineKind | null {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim().toLowerCase();
+  return ENGINE_SLUG_TO_KIND[key] ?? null;
+}
+
+export function deriveIsce2TopsAuxOrbitDirs(opts: {
+  zoneRRoot?: string | null;
+  zoneRSlcDir?: string | null;
+}): { zone_r_aux_dir: string; zone_r_orbit_dir: string } | null {
+  const explicitRoot = opts.zoneRRoot?.trim().replace(/\/+$/, "") || "";
+  if (explicitRoot) {
+    return {
+      zone_r_aux_dir: `${explicitRoot}/aux`,
+      zone_r_orbit_dir: `${explicitRoot}/orbits`,
+    };
+  }
+  const slcClean = opts.zoneRSlcDir?.trim().replace(/\/+$/, "") || "";
+  if (!slcClean) return null;
+  const lastSlash = slcClean.lastIndexOf("/");
+  const parent =
+    lastSlash > 0 ? slcClean.slice(0, lastSlash) : lastSlash === 0 ? "" : slcClean;
+  return {
+    zone_r_aux_dir: `${parent}/aux`,
+    zone_r_orbit_dir: `${parent}/orbits`,
+  };
+}
+
 export const MAX_PULLBACK_MB = 256;
 export const MAX_CONNECT_TIMEOUT_SECS = 120;
 export const DEFAULT_MAX_PULLBACK_BYTES = MAX_PULLBACK_MB * 1024 * 1024; // 256 MiB
@@ -570,45 +617,74 @@ export function registerRemotePullbackLayer(
   const layerId = `remote-hpc-${params.stackId}`;
   const productKind = params.productKind ?? "velocity";
   const imageUrl = toRenderableAssetUrl(quicklookPath);
-  const input = {
-    id: layerId,
-    sourceKind: "insar_deck" as const,
-    insarProjectId: params.projectId,
-    productKind,
-    title: params.title ?? `Remote HPC · ${params.stackId}`,
-    subtitle:
-      params.subtitle ??
-      (params.totalBytes ? formatBytesCompact(params.totalBytes) : "Remote HPC Pullback"),
-    renderKind: "raster_image" as const,
-    renderSpec: {
-      renderKind: "raster_image" as const,
-      imageUrl,
-      bounds,
-    },
-    bbox: bounds,
-    provenance: {
-      insarProjectId: params.projectId,
-      localPath: quicklookPath,
-      operation: "remote_hpc_pullback",
-      createdAt: Date.now(),
-    },
-    metadata: {
-      source_kind: "remote_hpc_pullback",
-      stack_id: params.stackId,
-      run_id: params.runId ?? null,
-      qc_summary_path: params.qcSummaryPath ?? null,
-      total_bytes: params.totalBytes ?? null,
-      verified_files_count: params.verifiedFilesCount ?? null,
-    },
+  const isLightweightCall =
+    params.totalBytes === undefined &&
+    params.qcSummaryPath === undefined &&
+    params.verifiedFilesCount === undefined;
+
+  const registerIntoWorkspace = (
+    workspaceId: `insar:${string}` | "manual",
+  ): MapLayerRecord => {
+    const existing = selectWorkspaceBucket(
+      getMapLayerRegistrySnapshot(),
+      workspaceId,
+    ).layersById[layerId];
+    const preserveRichMetadata = Boolean(existing && isLightweightCall);
+    const existingMeta = (existing?.metadata ?? {}) as Record<string, unknown>;
+    const subtitle = preserveRichMetadata
+      ? (existing?.subtitle ?? params.subtitle ?? "Remote HPC Pullback")
+      : (params.subtitle ??
+          (params.totalBytes ? formatBytesCompact(params.totalBytes) : "Remote HPC Pullback"));
+    const metadata = preserveRichMetadata
+      ? {
+          ...existingMeta,
+          source_kind: "remote_hpc_pullback",
+          stack_id: params.stackId,
+          run_id: existingMeta.run_id ?? params.runId ?? null,
+        }
+      : {
+          source_kind: "remote_hpc_pullback",
+          stack_id: params.stackId,
+          run_id: params.runId ?? existingMeta.run_id ?? null,
+          qc_summary_path: params.qcSummaryPath ?? existingMeta.qc_summary_path ?? null,
+          total_bytes: params.totalBytes ?? existingMeta.total_bytes ?? null,
+          verified_files_count:
+            params.verifiedFilesCount ?? existingMeta.verified_files_count ?? null,
+        };
+
+    return registerLayer(
+      workspaceId,
+      {
+        id: layerId,
+        sourceKind: "insar_deck" as const,
+        insarProjectId: params.projectId,
+        productKind,
+        title: params.title ?? existing?.title ?? `Remote HPC · ${params.stackId}`,
+        subtitle,
+        renderKind: "raster_image" as const,
+        renderSpec: {
+          renderKind: "raster_image" as const,
+          imageUrl,
+          bounds,
+        },
+        bbox: bounds,
+        provenance: {
+          insarProjectId: params.projectId,
+          localPath: quicklookPath,
+          operation: "remote_hpc_pullback",
+          createdAt: existing?.provenance.createdAt ?? Date.now(),
+        },
+        metadata,
+      },
+      {
+        autoZoom: preserveRichMetadata ? false : autoZoom,
+        placeOnTop: true,
+        preserveExistingStyle: Boolean(existing),
+      },
+    );
   };
 
-  const record = registerLayer(`insar:${params.projectId}`, input, {
-    autoZoom,
-    placeOnTop: true,
-  });
-  registerLayer("manual", input, {
-    autoZoom,
-    placeOnTop: true,
-  });
+  const record = registerIntoWorkspace(`insar:${params.projectId}`);
+  registerIntoWorkspace("manual");
   return record;
 }
