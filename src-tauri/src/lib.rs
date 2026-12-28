@@ -34,6 +34,7 @@ mod insar_assistant_tools;
 mod insar_burst_l2_cmd;
 mod insar_burst_safe;
 mod insar_mintpy;
+pub mod insar_presets;
 mod insar_project;
 mod local_file_actions;
 mod local_gis_drop;
@@ -2958,6 +2959,7 @@ fn run_desktop_with_application_service(
             commands::hyp3_resolve_baselines,
             commands::hyp3_inspect_local_product,
             commands::hyp3_prepare_mintpy_workspace,
+            insar_presets::list_insar_study_area_presets,
             commands::insar_mintpy_list_operators,
             commands::insar_mintpy_probe,
             commands::insar_mintpy_clip_align,
