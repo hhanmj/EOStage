@@ -227,11 +227,13 @@ export function ArtifactFilesPanel({
     return Array.from(map.values());
   }, [scripts, inlineScriptOverride]);
 
+  const normalizeRelPath = (p: string): string =>
+    p.replace(/\\/g, "/").replace(/^\.\//, "");
+
   const scriptByPath = useMemo(() => {
     const map = new Map<string, ExecutableScriptArtifact>();
     for (const s of allScripts) {
-      map.set(s.script_rel_path, s);
-      map.set(baseNameOf(s.script_rel_path), s);
+      map.set(normalizeRelPath(s.script_rel_path), s);
     }
     return map;
   }, [allScripts]);
@@ -265,18 +267,21 @@ export function ArtifactFilesPanel({
   const resolveMatchedScript = useCallback(
     (file: AgentExportCard | null): ExecutableScriptArtifact | null => {
       if (!file) return null;
-      const direct = scriptByPath.get(file.path);
+      const normFile = normalizeRelPath(file.path);
+      const direct = scriptByPath.get(normFile);
       if (direct) return direct;
       for (const s of allScripts) {
-        if (
-          file.path === s.script_rel_path ||
-          file.path.endsWith(`/${s.script_rel_path}`) ||
-          file.path.endsWith(`\\${s.script_rel_path}`)
-        ) {
+        const normRel = normalizeRelPath(s.script_rel_path);
+        if (normFile === normRel) {
+          return s;
+        }
+        // Only allow suffix matching for directory-qualified relative paths (e.g. scripts/foo.py)
+        // so an unrelated exported file sharing a bare basename never hijacks a registered script.
+        if (normRel.includes("/") && normFile.endsWith(`/${normRel}`)) {
           return s;
         }
       }
-      return scriptByPath.get(file.filename) ?? null;
+      return null;
     },
     [allScripts, scriptByPath],
   );

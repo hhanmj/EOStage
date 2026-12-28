@@ -340,7 +340,7 @@ export function CodeRunnerPanel({
         }
 
         const layerRecord: Record<string, unknown> = {
-          layer_key: (typeof execRes?.artifact_id === "string" && execRes.artifact_id) || "gee_layer_0",
+          layer_key: "gee_layer_0",
           title: (typeof execRes?.title === "string" && execRes.title.trim()) || artifact.title,
           tile_url_template: execRes?.tile_url_template ?? null,
           preview_data_url: execRes?.preview_data_url ?? null,

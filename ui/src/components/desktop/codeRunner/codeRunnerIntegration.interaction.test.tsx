@@ -712,3 +712,118 @@ test("goto-map button forwards current script registeredLayerBounds so stale zoo
   fireEvent.click(view.getByTestId("code-runner-goto-map-btn"));
   assert.deepEqual(navigatedBounds, [120.5, 30.8, 121.8, 31.6]);
 });
+
+test("exported file sharing basename with registered script stays read-only and never loads unrelated script", async () => {
+  const registered: ExecutableScriptArtifact = {
+    ...LOCAL_SCRIPT,
+    script_id: "scr_nested_run",
+    title: "Nested Runner",
+    script_rel_path: "scripts/local/run.py",
+  };
+  const unrelatedExport: AgentExportCard = {
+    filename: "run.py",
+    format: "py",
+    path: "/exports/run.py",
+    size_bytes: 64,
+  };
+  let getScriptCalled = false;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <ArtifactFilesPanel
+        workspaceId="ws_int"
+        files={[unrelatedExport]}
+        scripts={[registered]}
+        selectedPath={unrelatedExport.path}
+        onSelectPath={() => {}}
+        onLoadScript={async () => {
+          getScriptCalled = true;
+          return { artifact: registered, code: "print('wrong registered script')", revisions: [] };
+        }}
+        onPreviewFile={async (path): Promise<FilePreviewPayloadResult> => ({
+          ok: true,
+          kind: "text",
+          path,
+          content: "print('exported copy only')",
+          language_hint: "python",
+          truncated: false,
+          size_bytes: 27,
+        })}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const panel = view.getByTestId("code-runner-panel");
+    assert.equal(panel.getAttribute("data-execution-mode"), "readonly_unregistered");
+    assert.equal((view.getByTestId("code-runner-run-btn") as HTMLButtonElement).disabled, true);
+  });
+  assert.equal(getScriptCalled, false);
+});
+
+test("inline GEE reruns reuse a stable layer_key so MapLayerRegistry updates one layer in place", async () => {
+  let execCount = 0;
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_inline_gee") {
+      return {
+        approval_id: "apr_stable",
+        findings: [],
+        blocked_reasons: [],
+      } as T;
+    }
+    throw new Error(`Unexpected code_runner cmd: ${cmd}`);
+  });
+  setGeeQueryInvokerForTest(async (req: Record<string, any>) => {
+    if (req.dataset === "gee_script_execute") {
+      execCount += 1;
+      return {
+        artifact_id: `gee_art_run_${execCount}`,
+        title: `Inline GEE Run ${execCount}`,
+        summary: `Run ${execCount} ok`,
+        tile_url_template: `https://earthengine.googleapis.com/v1/run_${execCount}/{z}/{x}/{y}`,
+        bbox: [120.5, 30.8, 121.8, 31.6],
+      };
+    }
+    throw new Error(`Unexpected GEE query: ${String(req.dataset)}`);
+  });
+
+  const events: Array<{ layerKey: string | undefined; lineageId: string | undefined }> = [];
+  const unsub = subscribeGlobalCodeRunnerArtifactUpdated((event) => {
+    const rec = event.layer_records[0] as Record<string, unknown> | undefined;
+    events.push({
+      layerKey: typeof rec?.layer_key === "string" ? rec.layer_key : undefined,
+      lineageId: event.lineage_entry_id,
+    });
+  });
+
+  const inlineArtifact: ExecutableScriptArtifact = {
+    ...GEE_SCRIPT,
+    script_id: "gee_inline_stable",
+    script_rel_path: "scripts/gee/inline_stable.py",
+  };
+
+  try {
+    const view = render(
+      <I18nProvider initialLocale="en">
+        <CodeRunnerPanel
+          workspaceId="__inline__"
+          artifact={inlineArtifact}
+          initialCode={"import ee\nprint('run')"}
+          executionMode="inline_gee"
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(view.getByTestId("code-runner-run-btn"));
+    await waitFor(() => { assert.equal(events.length, 1); });
+
+    fireEvent.click(view.getByTestId("code-runner-run-btn"));
+    await waitFor(() => { assert.equal(events.length, 2); });
+
+    assert.equal(events[0].layerKey, "gee_layer_0");
+    assert.equal(events[1].layerKey, "gee_layer_0");
+    assert.equal(events[0].lineageId, "gee_art_run_1");
+    assert.equal(events[1].lineageId, "gee_art_run_2");
+  } finally {
+    unsub();
+  }
+});
