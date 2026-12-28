@@ -1,0 +1,521 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { registerLayer } from "../../lib/mapLayers/mapLayerRegistry";
+import type { BboxTuple, MapLayerRecord } from "../../lib/mapLayers/types";
+
+export type RemoteAuthMode =
+  | { mode: "ssh_agent" }
+  | { mode: "identity_file"; identity_file: string; identities_only?: boolean };
+
+export type HostKeyPolicy = "strict_yes" | "accept_new";
+
+export interface RemoteSshProfileRecord {
+  profile_id: string;
+  display_name: string;
+  host: string;
+  port: number;
+  user: string;
+  auth: RemoteAuthMode;
+  host_key_policy: HostKeyPolicy;
+  known_hosts_file?: string | null;
+  proxy_jump?: string | null;
+  default_zone_r_root?: string | null;
+  default_zone_w_root?: string | null;
+  default_partition?: string | null;
+  default_account?: string | null;
+  connect_timeout_secs: number;
+}
+
+export type RemoteInsarEngineKind =
+  | "isce2_tops_stack"
+  | "isce2_alos_stack"
+  | "gamma_commercial"
+  | "isce3_compass_nisar"
+  | "opera_dolphin";
+
+export interface InsarStackJobSpec {
+  target_profile_id: string;
+  project_id: string;
+  run_id: string;
+  engine: RemoteInsarEngineKind;
+  sensor: string;
+  aoi_bbox_snwe: [number, number, number, number];
+  zone_r_slc_dir: string;
+  zone_r_dem_path: string;
+  zone_r_aux_dir?: string | null;
+  zone_r_orbit_dir?: string | null;
+  zone_w_run_dir: string;
+  slurm_partition: string;
+  slurm_account?: string | null;
+  cpus_per_task: number;
+  mem_gb: number;
+  gpus?: number;
+  walltime_hours: number;
+  engine_params?: Record<string, unknown>;
+  run_remote_mintpy?: boolean;
+  max_pullback_bytes?: number;
+}
+
+export type LicenseStatus =
+  | "not_required"
+  | "valid_external"
+  | "missing_or_expired";
+
+export interface AdapterPreflightReport {
+  engine: RemoteInsarEngineKind;
+  passed: boolean;
+  engine_version?: string | null;
+  detected_binaries: Record<string, string>;
+  gpu_available: boolean;
+  gpu_model?: string | null;
+  zone_r_readonly_verified: boolean;
+  zone_w_free_gb: number;
+  license_status: LicenseStatus;
+  warnings: string[];
+  blockers: string[];
+}
+
+export interface GeneratedScriptFile {
+  relative_path: string;
+  content: string;
+  executable: boolean;
+}
+
+export interface GeneratedEnginePlan {
+  engine: RemoteInsarEngineKind;
+  plan_digest_sha256: string;
+  entry_sbatch_path: string;
+  files_to_upload: GeneratedScriptFile[];
+  slurm_submit_argv: string[];
+  stage_chain_count: number;
+  estimated_disk_gb: number;
+  empirical_guardrails_applied: string[];
+  warnings: string[];
+}
+
+export interface RemotePreflightResponse {
+  preflight: AdapterPreflightReport;
+  plan: GeneratedEnginePlan;
+}
+
+export interface SubmittedJobHandle {
+  engine: RemoteInsarEngineKind;
+  project_id: string;
+  run_id: string;
+  plan_digest_sha256: string;
+  client_submission_token: string;
+  slurm_job_id: string;
+  slurm_job_name: string;
+  dependent_job_ids: string[];
+  zone_w_run_dir: string;
+  reused_existing_job: boolean;
+}
+
+export type ComputeJobState =
+  | "pending"
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "timed_out";
+
+export type SlurmReconcileSource =
+  | "squeue"
+  | "sacct"
+  | "exit_status_sentinel"
+  | "ledger_cached";
+
+export interface SlurmReconcileResult {
+  client_submission_token: string;
+  slurm_job_id?: string | null;
+  state: ComputeJobState;
+  raw_slurm_state?: string | null;
+  elapsed?: string | null;
+  reason?: string | null;
+  exit_code?: number | null;
+  reconnected: boolean;
+  source: SlurmReconcileSource;
+}
+
+export interface SlurmCancelReceipt {
+  client_submission_token: string;
+  cancelled_job_ids: string[];
+  already_terminal: boolean;
+}
+
+export interface RemotePullbackRequest {
+  spec: InsarStackJobSpec;
+  handle: SubmittedJobHandle;
+  project_root: string;
+  recipe_id?: string | null;
+}
+
+export interface RemotePullbackLandReceipt {
+  stack_id: string;
+  stack_dir: string;
+  handoff_dir: string;
+  qc_summary_path: string;
+  pullback_manifest_path: string;
+  recommended_mintpy_cfg_path?: string | null;
+  dolphin_handoff_hint?: string | null;
+  direct_velocity_h5_path?: string | null;
+  quicklook_png_paths: string[];
+  verified_files: string[];
+  total_bytes: number;
+  manifest_registered: boolean;
+  project_updated: boolean;
+  project_id?: string | null;
+}
+
+export interface ReconnectAuditEntry {
+  timestamp_epoch_ms: number;
+  previous_state: ComputeJobState;
+  reconciled_state: ComputeJobState;
+  source: string;
+  note?: string | null;
+}
+
+export interface RemoteJobRecord {
+  client_submission_token: string;
+  project_id: string;
+  run_id: string;
+  profile_id: string;
+  plan_digest_sha256: string;
+  slurm_job_name: string;
+  slurm_job_id?: string | null;
+  dependent_job_ids: string[];
+  zone_w_run_dir: string;
+  state: ComputeJobState;
+  created_at_epoch_ms: number;
+  updated_at_epoch_ms: number;
+  last_exit_code?: number | null;
+  last_reason?: string | null;
+  reconnect_history: ReconnectAuditEntry[];
+}
+
+export interface RemoteJobListResponse {
+  jobs: RemoteJobRecord[];
+  reconcile_warnings: string[];
+}
+
+export interface RemoteComputeTestAdapter {
+  listProfiles?: () => Promise<RemoteSshProfileRecord[]>;
+  upsertProfile?: (profile: RemoteSshProfileRecord) => Promise<RemoteSshProfileRecord>;
+  deleteProfile?: (profileId: string, force?: boolean) => Promise<boolean>;
+  preflight?: (spec: InsarStackJobSpec) => Promise<RemotePreflightResponse>;
+  submit?: (args: {
+    spec: InsarStackJobSpec;
+    plan: GeneratedEnginePlan;
+    expectedPlanDigestSha256?: string | null;
+  }) => Promise<SubmittedJobHandle>;
+  poll?: (profileId: string, clientSubmissionToken: string) => Promise<SlurmReconcileResult>;
+  cancel?: (profileId: string, clientSubmissionToken: string) => Promise<SlurmCancelReceipt>;
+  pullback?: (request: RemotePullbackRequest) => Promise<RemotePullbackLandReceipt>;
+  listJobs?: (args?: {
+    reconcileActive?: boolean;
+    profileId?: string | null;
+  }) => Promise<RemoteJobListResponse>;
+  pickIdentityFile?: () => Promise<string | null>;
+}
+
+let testAdapter: RemoteComputeTestAdapter | null = null;
+
+export function setRemoteComputeTestAdapterForTests(
+  adapter: RemoteComputeTestAdapter | null,
+): void {
+  testAdapter = adapter;
+}
+
+export function hasRemoteComputeTestAdapterForTests(): boolean {
+  return testAdapter !== null;
+}
+
+export async function listRemoteProfiles(): Promise<RemoteSshProfileRecord[]> {
+  if (testAdapter?.listProfiles) {
+    return testAdapter.listProfiles();
+  }
+  return invoke<RemoteSshProfileRecord[]>("remote_compute_profile_list");
+}
+
+export async function upsertRemoteProfile(
+  profile: RemoteSshProfileRecord,
+): Promise<RemoteSshProfileRecord> {
+  if (testAdapter?.upsertProfile) {
+    return testAdapter.upsertProfile(profile);
+  }
+  return invoke<RemoteSshProfileRecord>("remote_compute_profile_upsert", { profile });
+}
+
+export async function deleteRemoteProfile(
+  profileId: string,
+  force = false,
+): Promise<boolean> {
+  if (testAdapter?.deleteProfile) {
+    return testAdapter.deleteProfile(profileId, force);
+  }
+  return invoke<boolean>("remote_compute_profile_delete", { profileId, force });
+}
+
+export async function preflightRemoteCompute(
+  spec: InsarStackJobSpec,
+): Promise<RemotePreflightResponse> {
+  if (testAdapter?.preflight) {
+    return testAdapter.preflight(spec);
+  }
+  return invoke<RemotePreflightResponse>("remote_compute_preflight", { spec });
+}
+
+export async function submitRemoteComputeJob(args: {
+  spec: InsarStackJobSpec;
+  plan: GeneratedEnginePlan;
+  expectedPlanDigestSha256?: string | null;
+}): Promise<SubmittedJobHandle> {
+  if (testAdapter?.submit) {
+    return testAdapter.submit(args);
+  }
+  return invoke<SubmittedJobHandle>("remote_compute_submit", {
+    spec: args.spec,
+    plan: args.plan,
+    expectedPlanDigestSha256: args.expectedPlanDigestSha256 ?? args.plan.plan_digest_sha256,
+  });
+}
+
+export async function pollRemoteComputeJob(
+  profileId: string,
+  clientSubmissionToken: string,
+): Promise<SlurmReconcileResult> {
+  if (testAdapter?.poll) {
+    return testAdapter.poll(profileId, clientSubmissionToken);
+  }
+  return invoke<SlurmReconcileResult>("remote_compute_poll", {
+    profileId,
+    clientSubmissionToken,
+  });
+}
+
+export async function cancelRemoteComputeJob(
+  profileId: string,
+  clientSubmissionToken: string,
+): Promise<SlurmCancelReceipt> {
+  if (testAdapter?.cancel) {
+    return testAdapter.cancel(profileId, clientSubmissionToken);
+  }
+  return invoke<SlurmCancelReceipt>("remote_compute_cancel", {
+    profileId,
+    clientSubmissionToken,
+  });
+}
+
+export async function pullbackRemoteComputeJob(
+  request: RemotePullbackRequest,
+): Promise<RemotePullbackLandReceipt> {
+  if (testAdapter?.pullback) {
+    return testAdapter.pullback(request);
+  }
+  return invoke<RemotePullbackLandReceipt>("remote_compute_pullback", { request });
+}
+
+export async function listRemoteComputeJobs(args?: {
+  reconcileActive?: boolean;
+  profileId?: string | null;
+}): Promise<RemoteJobListResponse> {
+  if (testAdapter?.listJobs) {
+    return testAdapter.listJobs(args);
+  }
+  return invoke<RemoteJobListResponse>("remote_compute_list_jobs", {
+    reconcileActive: args?.reconcileActive ?? false,
+    profileId: args?.profileId ?? null,
+  });
+}
+
+export async function pickSshIdentityFilePath(): Promise<string | null> {
+  if (testAdapter?.pickIdentityFile) {
+    return testAdapter.pickIdentityFile();
+  }
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      directory: false,
+    });
+    return typeof picked === "string" && picked.trim() ? picked.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export const REMOTE_ENGINE_OPTIONS: ReadonlyArray<{
+  engine: RemoteInsarEngineKind;
+  defaultSensor: string;
+  requiresGpu: boolean;
+}> = [
+  { engine: "isce2_tops_stack", defaultSensor: "sentinel-1", requiresGpu: false },
+  { engine: "isce2_alos_stack", defaultSensor: "alos-2", requiresGpu: false },
+  { engine: "gamma_commercial", defaultSensor: "sentinel-1", requiresGpu: false },
+  { engine: "isce3_compass_nisar", defaultSensor: "nisar", requiresGpu: false },
+  { engine: "opera_dolphin", defaultSensor: "opera-cslc", requiresGpu: true },
+];
+
+export const DEFAULT_MAX_PULLBACK_BYTES = 268_435_456; // 256 MiB
+
+export function isTerminalJobState(state: ComputeJobState): boolean {
+  return (
+    state === "succeeded" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "timed_out"
+  );
+}
+
+export function estimateRemoteResources(
+  spec: Pick<
+    InsarStackJobSpec,
+    "cpus_per_task" | "gpus" | "walltime_hours" | "max_pullback_bytes"
+  >,
+  plan?: Pick<GeneratedEnginePlan, "stage_chain_count" | "estimated_disk_gb"> | null,
+): {
+  cpuCoreHours: number;
+  gpuHours: number;
+  pullbackCapMb: number;
+  estimatedDiskGb: number;
+} {
+  const stages = Math.max(1, plan?.stage_chain_count ?? 1);
+  const cpus = Math.max(1, Number(spec.cpus_per_task) || 1);
+  const gpus = Math.max(0, Number(spec.gpus) || 0);
+  const walltime = Math.max(0.5, Number(spec.walltime_hours) || 1);
+  const maxBytes = Math.max(
+    1_048_576,
+    Number(spec.max_pullback_bytes) || DEFAULT_MAX_PULLBACK_BYTES,
+  );
+  return {
+    cpuCoreHours: Math.round(cpus * walltime * stages * 10) / 10,
+    gpuHours: Math.round(gpus * walltime * stages * 10) / 10,
+    pullbackCapMb: Math.round((maxBytes / (1024 * 1024)) * 10) / 10,
+    estimatedDiskGb: Math.round((plan?.estimated_disk_gb ?? 0) * 10) / 10,
+  };
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function bboxWgs84ToSnwe(
+  bbox?: [number, number, number, number] | null,
+): [number, number, number, number] {
+  if (
+    Array.isArray(bbox) &&
+    bbox.length === 4 &&
+    bbox.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    // [west, south, east, north] -> [south, north, west, east]
+    return [bbox[1], bbox[3], bbox[0], bbox[2]];
+  }
+  return [34.0, 35.0, -118.5, -117.5];
+}
+
+export function snweToBboxWgs84(
+  snwe?: [number, number, number, number] | null,
+): BboxTuple {
+  if (
+    Array.isArray(snwe) &&
+    snwe.length === 4 &&
+    snwe.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    // [south, north, west, east] -> [west, south, east, north]
+    return [snwe[2], snwe[0], snwe[3], snwe[1]];
+  }
+  return [-118.5, 34.0, -117.5, 35.0];
+}
+
+function toRenderableAssetUrl(localPath: string): string {
+  if (
+    localPath.startsWith("data:") ||
+    localPath.startsWith("http://") ||
+    localPath.startsWith("https://") ||
+    localPath.startsWith("asset://") ||
+    localPath.startsWith("blob:")
+  ) {
+    return localPath;
+  }
+  try {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      return convertFileSrc(localPath);
+    }
+  } catch {
+    // Fall back to file URL in non-Tauri environments (e.g., Vitest).
+  }
+  return `file://${localPath}`;
+}
+
+export interface RegisterRemotePullbackLayerParams {
+  projectId: string;
+  stackId: string;
+  runId?: string | null;
+  quicklookPath?: string | null;
+  bboxWgs84?: BboxTuple | null;
+  title?: string;
+  subtitle?: string;
+  productKind?: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
+  totalBytes?: number;
+  qcSummaryPath?: string | null;
+  verifiedFilesCount?: number;
+}
+
+export function registerRemotePullbackLayer(
+  params: RegisterRemotePullbackLayerParams,
+): MapLayerRecord | null {
+  const quicklookPath = params.quicklookPath?.trim() || "";
+  if (!quicklookPath) return null;
+  const bounds: BboxTuple =
+    params.bboxWgs84 && params.bboxWgs84.length === 4
+      ? params.bboxWgs84
+      : [-118.5, 34.0, -117.5, 35.0];
+  const layerId = `remote-hpc-${params.stackId}`;
+  const productKind = params.productKind ?? "velocity";
+  const imageUrl = toRenderableAssetUrl(quicklookPath);
+  const input = {
+    id: layerId,
+    sourceKind: "insar_deck" as const,
+    insarProjectId: params.projectId,
+    productKind,
+    title: params.title ?? `Remote HPC · ${params.stackId}`,
+    subtitle:
+      params.subtitle ??
+      (params.totalBytes ? formatBytesCompact(params.totalBytes) : "Remote HPC Pullback"),
+    renderKind: "raster_image" as const,
+    renderSpec: {
+      renderKind: "raster_image" as const,
+      imageUrl,
+      bounds,
+    },
+    bbox: bounds,
+    provenance: {
+      insarProjectId: params.projectId,
+      localPath: quicklookPath,
+      operation: "remote_hpc_pullback",
+      createdAt: Date.now(),
+    },
+    metadata: {
+      source_kind: "remote_hpc_pullback",
+      stack_id: params.stackId,
+      run_id: params.runId ?? null,
+      qc_summary_path: params.qcSummaryPath ?? null,
+      total_bytes: params.totalBytes ?? null,
+      verified_files_count: params.verifiedFilesCount ?? null,
+    },
+  };
+
+  const record = registerLayer(`insar:${params.projectId}`, input, {
+    autoZoom: true,
+    placeOnTop: true,
+  });
+  registerLayer("manual", input, {
+    autoZoom: false,
+    placeOnTop: true,
+  });
+  return record;
+}

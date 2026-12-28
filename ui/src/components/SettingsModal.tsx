@@ -51,6 +51,7 @@ import {
   type UsageAnalyticsDashboardStats,
 } from "@/components/settings/UsageAnalyticsDashboard";
 import { TransferEngineSettingsSection } from "@/components/settings/TransferEngineSettingsSection";
+import { RemoteComputeSettingsSection } from "@/components/settings/RemoteComputeSettingsSection";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { UsageStatsSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -130,6 +131,7 @@ export type SettingsCategory =
   | "network"
   | "plugins_skills"
   | "runtime_tools"
+  | "remote_compute"
   | "web_search"
   | "usage_stats";
 
@@ -307,6 +309,7 @@ export function SettingsModal({
   const isWideCategory =
     activeCategory === "models" ||
     activeCategory === "runtime_tools" ||
+    activeCategory === "remote_compute" ||
     activeCategory === "web_search" ||
     activeCategory === "usage_stats";
 
@@ -607,6 +610,8 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          {activeCategory === "remote_compute" && <RemoteComputeSettingsSection />}
 
           {activeCategory === "web_search" && <AgentWebSearchSettingsTab />}
 

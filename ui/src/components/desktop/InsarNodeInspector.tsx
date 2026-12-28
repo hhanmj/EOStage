@@ -13,6 +13,8 @@ import { cn } from "@/lib/utils";
 import { isTauriDesktopHost } from "@/lib/bridge";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import { InsarRemoteComputePanel } from "./InsarRemoteComputePanel";
+import type { RemotePullbackLandReceipt } from "@/shell/api/remoteCompute";
 import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
@@ -118,6 +120,10 @@ export interface InsarNodeInspectorProps {
   onCancelLocalSbas?: () => Promise<void> | void;
   localSbasRunning?: boolean;
   mintpyRunning?: boolean;
+  projectRoot?: string | null;
+  projectAoiBbox?: [number, number, number, number] | null;
+  activeRecipeId?: string | null;
+  onRemotePullbackComplete?: (receipt: RemotePullbackLandReceipt) => void;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -631,6 +637,10 @@ export function InsarNodeInspector({
   onCancelLocalSbas,
   localSbasRunning = false,
   mintpyRunning = false,
+  projectRoot = null,
+  projectAoiBbox = null,
+  activeRecipeId = null,
+  onRemotePullbackComplete,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
@@ -1409,6 +1419,18 @@ export function InsarNodeInspector({
   ).filter((k) => !(isPlanned && k === "engine_support_state"));
 
   const renderNodeActionCta = () => {
+    if (activeL2Engine === "remote_ssh_slurm" && node.layer === "L2") {
+      return (
+        <InsarRemoteComputePanel
+          projectId={projectId}
+          projectRoot={projectRoot}
+          projectAoiBbox={projectAoiBbox}
+          activeRecipeId={activeRecipeId ?? recipe.recipe_id}
+          onPullbackComplete={onRemotePullbackComplete}
+        />
+      );
+    }
+
     if (isPlanned) {
       return (
         <div

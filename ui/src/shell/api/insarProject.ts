@@ -736,9 +736,12 @@ export interface InsarProjectUpdatedEvent {
 
 export interface InsarMapOverlayReadyEvent {
   project_id: string;
-  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc";
+  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc" | "remote_hpc_pullback";
   layer_kind: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
   run_id?: string | null;
+  quicklook_path?: string | null;
+  bbox_wgs84?: [number, number, number, number] | null;
+  stack_id?: string | null;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;

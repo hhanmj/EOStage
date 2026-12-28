@@ -42,6 +42,10 @@ import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarSyncedViewport, type InsarVelocityDisplayPatch } from "./InsarSyncedViewport";
+import {
+  registerRemotePullbackLayer,
+  type RemotePullbackLandReceipt,
+} from "@/shell/api/remoteCompute";
 import type { InsarVelocityColormap } from "@/lib/insarMintpyPlot";
 import {
   buildInsarMapOverlayFromLocalBurst,
@@ -1505,13 +1509,30 @@ export function InsarStandardWorkbenchView({
           .catch(() => undefined);
         return;
       }
-      if (evt.source_kind === "local_sbas_mintpy" || evt.source_kind === "remote_hpc") {
-        // [R3-3 / R4-1] Refresh project inspection and await fresh MintPy overview
-        // hydration before pushing; NEVER push if inspectInsarProject fails or returns null.
+      if (
+        evt.source_kind === "local_sbas_mintpy" ||
+        evt.source_kind === "remote_hpc" ||
+        evt.source_kind === "remote_hpc_pullback"
+      ) {
+        // [R3-3 / R4-1] Refresh project inspection and register pullback / MintPy overlay
+        // after hydration; NEVER push if inspectInsarProject fails or returns null.
         void inspectInsarProject({ project_id: evt.project_id })
           .then(async (fresh) => {
             if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
             applyInspection(fresh);
+            if (
+              (evt.source_kind === "remote_hpc" || evt.source_kind === "remote_hpc_pullback") &&
+              evt.quicklook_path
+            ) {
+              registerRemotePullbackLayer({
+                projectId: evt.project_id,
+                stackId: evt.stack_id ?? evt.run_id ?? "remote",
+                runId: evt.run_id ?? null,
+                quicklookPath: evt.quicklook_path,
+                bboxWgs84: evt.bbox_wgs84 ?? fresh.manifest.aoi_summary?.bbox_wgs84 ?? null,
+                productKind: evt.layer_kind,
+              });
+            }
             await onRequestPushToMap?.(fresh.manifest.linked_mintpy_workspace_dir ?? null);
           })
           .catch(() => undefined);
@@ -1748,6 +1769,28 @@ export function InsarStandardWorkbenchView({
             onCancelLocalSbas={handleCancelLocalSbas}
             localSbasRunning={activeSbasRunning}
             mintpyRunning={pipelineState === "running"}
+            projectRoot={inspection?.manifest.root_dir ?? null}
+            projectAoiBbox={inspection?.manifest.aoi_summary?.bbox_wgs84 ?? null}
+            activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
+            onRemotePullbackComplete={(receipt: RemotePullbackLandReceipt) => {
+              if (activeProjectId) {
+                void inspectInsarProject({ project_id: activeProjectId })
+                  .then((fresh) => {
+                    if (activeProjectIdRef.current === activeProjectId) {
+                      applyInspection(fresh);
+                    }
+                  })
+                  .catch(() => undefined);
+              }
+              setMobilePane("viewport");
+              emitTopToast({
+                tone: "success",
+                text: t("panels.insarRemote.pullbackDoneNotice", {
+                  files: String(receipt.verified_files.length),
+                  size: `${(receipt.total_bytes / (1024 * 1024)).toFixed(1)} MB`,
+                }),
+              });
+            }}
           />
         </div>
 
