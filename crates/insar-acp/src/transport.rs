@@ -534,7 +534,7 @@ async fn stdout_loop(
                             Ok(n) => {
                                 if let Err(TrySendError::Full(_)) = update_tx.try_send(n) {
                                     let prev = dropped_updates.fetch_add(1, Ordering::Relaxed);
-                                    if prev == 0 || (prev + 1) % 100 == 0 {
+                                    if prev == 0 || (prev + 1).is_multiple_of(100) {
                                         tracing::warn!(
                                             dropped = prev + 1,
                                             "ACP session/update channel full; dropping chunk to keep transport non-blocking"
@@ -591,7 +591,7 @@ async fn stderr_loop(mut reader: BufReader<ChildStderr>, buf: Arc<Mutex<VecDeque
     let mut truncated = false;
     loop {
         let avail = match reader.fill_buf().await {
-            Ok(b) if b.is_empty() => {
+            Ok([]) => {
                 if !line_buf.is_empty() {
                     push_redacted_stderr_line(&buf, &line_buf, truncated);
                 }
