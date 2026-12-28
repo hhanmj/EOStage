@@ -3111,6 +3111,40 @@ fn validate_explicit_task_items(
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| StoreError::invalid("explicit task item lacks its source item ID"))?;
+        let is_verified_asf_esd_neighbor = item
+            .metadata
+            .get(insar_core::S1_ESD_ASF_NEIGHBOR_KEY)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if is_verified_asf_esd_neighbor {
+            let anchor_id = item
+                .metadata
+                .get(insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    StoreError::invalid("ASF ESD neighbor item lacks its anchor source item ID")
+                })?;
+            let valid_burst_product = item
+                .metadata
+                .get("dataset")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.eq_ignore_ascii_case("SLC-BURST"))
+                && item
+                    .metadata
+                    .get("product_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|pid| pid.ends_with("-BURST"));
+            if batch.provider_id != "asf.catalog"
+                || !valid_burst_product
+                || !source_ids.contains(anchor_id)
+            {
+                return Err(StoreError::invalid(
+                    "ASF ESD neighbor item does not match an admitted burst source product",
+                ));
+            }
+            continue;
+        }
         if !source_ids.contains(source_item_id) {
             return Err(StoreError::invalid(
                 "explicit task item refers outside its source products",

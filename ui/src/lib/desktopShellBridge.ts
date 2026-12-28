@@ -370,6 +370,7 @@ export type DesktopBurstCreateAssetTaskRequest = {
   task_id: string;
   output_root: string;
   layout: DownloadLayout;
+  group_by_track_subdir?: boolean;
   concurrency: number;
   created_at: string;
   reconstruct_safe?: boolean;
@@ -413,6 +414,7 @@ export type DesktopS1BurstSafeSbasIncompleteDate = {
 
 export type DesktopS1BurstSafeSbasTrackSummary = {
   track_number: number;
+  pass_direction?: string;
   subswath: string;
   polarization: string;
   recommended_common_burst_ids: number[];
@@ -431,6 +433,68 @@ export type DesktopS1BurstSafePlanReport = {
   sbas_tracks: DesktopS1BurstSafeSbasTrackSummary[];
   requires_paired_assets: boolean;
   unparseable_burst_ids: string[];
+};
+
+export type DesktopS1BurstEsdAnchorInput = {
+  source_item_id: string;
+  product_id: string;
+  track_number: number;
+  pass_direction: string;
+  subswath: string;
+  polarization: string;
+  relative_burst_id: number;
+  acquisition_date: string;
+  platform?: string | null;
+};
+
+export type DesktopS1BurstEsdNeighborLookupRequest = {
+  anchors: DesktopS1BurstEsdAnchorInput[];
+};
+
+export type DesktopS1BurstEsdStackSummary = {
+  track_number: number;
+  pass_direction: string;
+  subswath: string;
+  polarization: string;
+  chosen_direction: string;
+  chosen_neighbor_burst_ids: number[];
+  total_dates: number;
+  covered_dates: number;
+  missing_boundary_dates: string[];
+  estimated_added_bytes: number;
+};
+
+export type DesktopS1BurstEsdNeighborItem = {
+  product_id: string;
+  anchor_source_item_id: string;
+  direction: string;
+  platform?: string | null;
+  acquisition_datetime?: string | null;
+  acquisition_date: string;
+  relative_orbit: number;
+  pass_direction: string;
+  subswath: string;
+  polarization: string;
+  relative_burst_id: number;
+  absolute_burst_id?: number | null;
+  full_burst_id?: string | null;
+  burst_index?: number | null;
+  tiff_url: string;
+  tiff_file_name: string;
+  tiff_size_bytes: number;
+  xml_url: string;
+  xml_file_name: string;
+  xml_size_bytes?: number | null;
+  footprint_geojson?: Record<string, unknown> | null;
+};
+
+export type DesktopS1BurstEsdNeighborLookupResponse = {
+  stacks: DesktopS1BurstEsdStackSummary[];
+  neighbors: DesktopS1BurstEsdNeighborItem[];
+  total_single_burst_dates: number;
+  covered_dates: number;
+  missing_boundary_dates: number;
+  estimated_added_bytes: number;
 };
 
 export type DesktopLocalBurstSafePlanRequest = {
@@ -2207,6 +2271,9 @@ export type DesktopApplicationBridge = {
   planS1BurstSafe?(
     request: DesktopS1BurstSafePlanRequest,
   ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError>;
+  lookupS1BurstEsdNeighbors?(
+    request: DesktopS1BurstEsdNeighborLookupRequest,
+  ): Promise<DesktopS1BurstEsdNeighborLookupResponse | DesktopApplicationError>;
   planLocalS1BurstSafe?(
     request: DesktopLocalBurstSafePlanRequest,
   ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError>;
@@ -2624,6 +2691,7 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
         const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
         return computeLocalS1BurstSafePlan(request);
       },
+      lookupS1BurstEsdNeighbors: async () => unavailableApplicationError(),
       planLocalS1BurstSafe: async () => unavailableApplicationError(),
       reconstructLocalS1BurstSafe: async () => unavailableApplicationError(),
       appendBurstAssetTask: async () => unavailableApplicationError(),

@@ -189,7 +189,12 @@ function defaultInvoke(): InvokeFn {
         if (args?.allMatching === true) {
           options.allMatching = true;
         }
-        const hasOptions = Boolean(options.searchBatchId || options.selectedIds || options.allMatching);
+        if (args?.groupByTrackSubdir === true) {
+          options.groupByTrackSubdir = true;
+        }
+        const hasOptions = Boolean(
+          options.searchBatchId || options.selectedIds || options.allMatching || options.groupByTrackSubdir
+        );
         return hasOptions
           ? unified.checkExistingDownloadedScenes(
               (args?.items as ExistingDownloadCheckItem[]) ?? [],
@@ -404,6 +409,9 @@ export class UnifiedClient {
     }
     if (options?.allMatching) {
       payload.allMatching = true;
+    }
+    if (options?.groupByTrackSubdir) {
+      payload.groupByTrackSubdir = true;
     }
     const raw = await this.invoke("check_existing_downloaded_scenes", payload);
     return normalizeExistingDownloadPrecheckResult(raw);

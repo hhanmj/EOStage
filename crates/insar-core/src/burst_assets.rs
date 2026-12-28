@@ -25,6 +25,93 @@ pub fn validate_burst_task_items(
 
 const S1_RECONSTRUCT_SAFE_KEY: &str = "s1_reconstruct_safe";
 const S1_ENFORCE_ESD_MIN_BURSTS_KEY: &str = "s1_enforce_esd_min_bursts";
+pub const S1_TRACK_SUBDIR_KEY: &str = "s1_track_subdir";
+pub const S1_ESD_ASF_NEIGHBOR_KEY: &str = "s1_esd_asf_neighbor";
+pub const S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY: &str = "s1_esd_anchor_source_item_id";
+
+/// Formats a deterministic, cross-platform-safe subdirectory name for a
+/// Sentinel-1 relative orbit + pass direction (e.g. `T084_ASC`, `T011_DESC`,
+/// `T084`, or `Track_Unknown` when the track number is absent/zero).
+pub fn format_s1_track_subdir(relative_orbit: Option<u32>, pass_direction: Option<&str>) -> String {
+    let Some(track) = relative_orbit.filter(|&t| t > 0) else {
+        return "Track_Unknown".to_owned();
+    };
+    let normalized_pass = pass_direction
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let upper = raw.to_ascii_uppercase();
+            if upper.starts_with("ASC") || raw.contains('升') {
+                Some("ASC")
+            } else if upper.starts_with("DESC") || raw.contains('降') {
+                Some("DESC")
+            } else {
+                None
+            }
+        });
+    match normalized_pass {
+        Some(dir) => format!("T{track:03}_{dir}"),
+        None => format!("T{track:03}"),
+    }
+}
+
+/// Validates a track subdirectory name strictly against path traversal,
+/// separators, Windows reserved names, and unexpected characters.
+pub fn is_valid_s1_track_subdir(raw: &str) -> bool {
+    if raw == "Track_Unknown" {
+        return true;
+    }
+    if raw.len() < 2 || raw.len() > 32 {
+        return false;
+    }
+    let Some(rest) = raw.strip_prefix('T') else {
+        return false;
+    };
+    let (digits, suffix) = match rest.split_once('_') {
+        Some((d, s)) => (d, Some(s)),
+        None => (rest, None),
+    };
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(suffix, None | Some("ASC") | Some("DESC"))
+}
+
+/// Extracts `(relative_orbit, pass_direction)` from burst item metadata and
+/// formats the canonical track subdirectory name.
+pub fn extract_s1_track_subdir_from_metadata(metadata: &Map<String, Value>) -> String {
+    let burst_obj = metadata.get("burst").and_then(Value::as_object);
+    let parse_u32 = |v: &Value| -> Option<u32> {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+    };
+    let relative_orbit = ["relative_orbit", "track_number", "track", "path_number"]
+        .into_iter()
+        .find_map(|key| {
+            metadata
+                .get(key)
+                .and_then(parse_u32)
+                .or_else(|| burst_obj.and_then(|b| b.get(key)).and_then(parse_u32))
+        })
+        .filter(|&n| n > 0);
+    let pass_direction = [
+        "pass_direction",
+        "flight_direction",
+        "orbit_direction",
+        "orbitDirection",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .or_else(|| burst_obj.and_then(|b| b.get(key)).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    format_s1_track_subdir(relative_orbit, pass_direction)
+}
 
 fn proposed_matches_expected_burst_item(
     expected: &SnapshotItem,
@@ -34,18 +121,20 @@ fn proposed_matches_expected_burst_item(
     if proposed == expected {
         return true;
     }
-    if policy != BurstAssetPolicy::All {
-        return false;
+    if let Some(val) = proposed.metadata.get(S1_TRACK_SUBDIR_KEY) {
+        if !val.as_str().is_some_and(is_valid_s1_track_subdir) {
+            return false;
+        }
     }
     let reconstruct_val = proposed.metadata.get(S1_RECONSTRUCT_SAFE_KEY);
     if let Some(val) = reconstruct_val {
-        if !val.is_boolean() {
+        if !val.is_boolean() || policy != BurstAssetPolicy::All {
             return false;
         }
     }
     let enforce_esd_val = proposed.metadata.get(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
     if let Some(val) = enforce_esd_val {
-        if !val.is_boolean() {
+        if !val.is_boolean() || policy != BurstAssetPolicy::All {
             return false;
         }
         if val.as_bool() == Some(true) && reconstruct_val.and_then(Value::as_bool) != Some(true) {
@@ -58,12 +147,14 @@ fn proposed_matches_expected_burst_item(
     normalized_expected
         .metadata
         .remove(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
+    normalized_expected.metadata.remove(S1_TRACK_SUBDIR_KEY);
 
     let mut normalized_proposed = proposed.clone();
     normalized_proposed.metadata.remove(S1_RECONSTRUCT_SAFE_KEY);
     normalized_proposed
         .metadata
         .remove(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
+    normalized_proposed.metadata.remove(S1_TRACK_SUBDIR_KEY);
 
     normalized_proposed == normalized_expected
 }
@@ -369,5 +460,73 @@ fn burst_asset_role_name(role: &AssetRole) -> Result<&'static str, BurstAssetEvi
         AssetRole::Primary => Ok("primary"),
         AssetRole::Metadata => Ok("metadata"),
         _ => Err(BurstAssetEvidenceInvalid),
+    }
+}
+
+#[cfg(test)]
+mod s1_track_subdir_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn formats_deterministic_track_subdirs_and_fallback() {
+        assert_eq!(
+            format_s1_track_subdir(Some(84), Some("ASCENDING")),
+            "T084_ASC"
+        );
+        assert_eq!(format_s1_track_subdir(Some(11), Some("asc")), "T011_ASC");
+        assert_eq!(
+            format_s1_track_subdir(Some(84), Some("DESCENDING")),
+            "T084_DESC"
+        );
+        assert_eq!(format_s1_track_subdir(Some(175), Some("降轨")), "T175_DESC");
+        assert_eq!(format_s1_track_subdir(Some(7), None), "T007");
+        assert_eq!(
+            format_s1_track_subdir(None, Some("ASCENDING")),
+            "Track_Unknown"
+        );
+        assert_eq!(
+            format_s1_track_subdir(Some(0), Some("ASCENDING")),
+            "Track_Unknown"
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_and_invalid_track_subdirs() {
+        assert!(is_valid_s1_track_subdir("T084_ASC"));
+        assert!(is_valid_s1_track_subdir("T011_DESC"));
+        assert!(is_valid_s1_track_subdir("T007"));
+        assert!(is_valid_s1_track_subdir("Track_Unknown"));
+        for bad in [
+            "",
+            "..",
+            "../T084_ASC",
+            "T084_ASC/..",
+            "T084\\ASC",
+            "CON",
+            "T084_INVALID",
+            "T_ASC",
+            "T084_ASC;rm",
+        ] {
+            assert!(
+                !is_valid_s1_track_subdir(bad),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_track_subdir_from_metadata_or_nested_burst() {
+        let mut meta = Map::new();
+        meta.insert("relative_orbit".to_owned(), json!(84));
+        meta.insert("flight_direction".to_owned(), json!("ASCENDING"));
+        assert_eq!(extract_s1_track_subdir_from_metadata(&meta), "T084_ASC");
+
+        let mut nested = Map::new();
+        nested.insert(
+            "burst".to_owned(),
+            json!({ "track": 11, "pass_direction": "DESCENDING" }),
+        );
+        assert_eq!(extract_s1_track_subdir_from_metadata(&nested), "T011_DESC");
     }
 }

@@ -91,11 +91,15 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
 
   await waitFor(() => {
     assert.ok(screen.getByTestId("confirm-s1-safe-esd-unavailable"));
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-single-burst-summary"));
     assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
   });
-  const unavailableText = screen.getByTestId("confirm-s1-safe-esd-unavailable").textContent ?? "";
-  assert.ok(unavailableText.includes("未在当前检索结果中找到相邻 Burst"));
-  assert.equal(unavailableText.includes("建议"), false);
+  const summaryText = screen.getByTestId("confirm-s1-safe-esd-single-burst-summary").textContent ?? "";
+  assert.ok(summaryText.includes("单 Burst"));
+  assert.ok(summaryText.includes("可直接重构 .SAFE"));
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-details-list"), null);
+  const asfToggle = screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup") as HTMLInputElement;
+  assert.equal(asfToggle.checked, false);
 
   const confirmBtn = screen.getByRole("button", { name: /创建下载任务/ });
   await act(async () => {
@@ -829,4 +833,265 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
   } finally {
     clearTestDesktopShellBridge();
   }
+});
+
+test("Requirement 1: mixed-track warning, SBAS per-row track/pass label, default-ON track-subdir toggle & single-track quick filter", async () => {
+  setCurrentLocale("zh-CN");
+  const t84d1 = "S1A_021658_IW1_20260916T100931_VV_A101-BURST";
+  const t84d2 = "S1A_021658_IW1_20260928T100931_VV_A102-BURST";
+  const t11d1 = "S1A_004321_IW2_20260917T101500_VV_B201-BURST";
+  const t11d2 = "S1A_004321_IW2_20260929T101500_VV_B202-BURST";
+  const makeScene = (id: string, date: string, orbit: number, dir: string) => ({
+    scene_id: id,
+    product_key: id,
+    provider: "asf.catalog",
+    dataset: "SLC-BURST",
+    acquisition_datetime: `${date}T10:09:31Z`,
+    platform: "S1A",
+    orbit_direction: dir,
+    relative_orbit: orbit,
+    polarization: "VV",
+  });
+  const selectedScenes = [
+    makeScene(t84d1, "2026-09-16", 84, "ASCENDING"),
+    makeScene(t84d2, "2026-09-28", 84, "ASCENDING"),
+    makeScene(t11d1, "2026-09-17", 11, "DESCENDING"),
+    makeScene(t11d2, "2026-09-29", 11, "DESCENDING"),
+  ];
+
+  let confirmedAll: ConfirmedDownloadTaskDraft | null = null;
+  let precheckGroupFlag: boolean | null = null;
+  const view1 = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([t84d1, t84d2, t11d1, t11d2]),
+      selectedScenes,
+      chooseDirectory: async () => null,
+      onGroupByTrackSubdirChange: (enabled) => {
+        precheckGroupFlag = enabled;
+      },
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmedAll = c;
+      },
+    }),
+  );
+
+  const warning = screen.getByTestId("confirm-s1-mixed-track-warning");
+  assert.ok(warning.textContent?.includes("检测到混选了 2 条不同轨道"));
+  assert.ok(warning.textContent?.includes("Track 84 · 升轨"));
+  assert.ok(warning.textContent?.includes("Track 11 · 降轨"));
+
+  const subdirCb = screen.getByTestId("confirm-checkbox-s1-group-by-track-subdir") as HTMLInputElement;
+  assert.equal(subdirCb.checked, true);
+  assert.equal(precheckGroupFlag, true);
+  const preview = screen.getByTestId("confirm-s1-track-subdir-preview");
+  assert.ok(preview.textContent?.includes("/data/s1-burst-out/T084_ASC/"));
+  assert.ok(preview.textContent?.includes("/data/s1-burst-out/T011_DESC/"));
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
+  });
+  const sbasText = screen.getByTestId("confirm-s1-safe-sbas-summary").textContent ?? "";
+  assert.ok(sbasText.includes("Track 84 · 升轨 · IW1 (VV)"), `expected Track 84 ASC in SBAS: ${sbasText}`);
+  assert.ok(sbasText.includes("Track 11 · 降轨 · IW2 (VV)"), `expected Track 11 DESC in SBAS: ${sbasText}`);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmedAll !== null);
+  });
+  assert.equal(confirmedAll!.groupByTrackSubdir, true);
+  assert.equal(confirmedAll!.selectedProductCount, 4);
+  view1.unmount();
+
+  let confirmedSingleTrack: ConfirmedDownloadTaskDraft | null = null;
+  const view2 = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([t84d1, t84d2, t11d1, t11d2]),
+      selectedScenes,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmedSingleTrack = c;
+      },
+    }),
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
+  });
+
+  assert.equal(screen.queryByTestId("confirm-s1-track-subdir-section"), null);
+  await waitFor(() => {
+    const filteredSbas = screen.getByTestId("confirm-s1-safe-sbas-summary").textContent ?? "";
+    assert.ok(filteredSbas.includes("Track 84 · 升轨"));
+    assert.equal(filteredSbas.includes("Track 11 · 降轨"), false);
+  });
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmedSingleTrack !== null);
+  });
+  assert.deepEqual(confirmedSingleTrack!.selectedProductIds, [t84d1, t84d2]);
+  assert.equal(confirmedSingleTrack!.selectedProductCount, 2);
+  assert.equal(confirmedSingleTrack!.groupByTrackSubdir, undefined);
+  view2.unmount();
+});
+
+test("Requirement 2: collapsed single-burst summary, expandable details, opt-in ASF ESD lookup with boundary partial fallback and lossless uncheck revert", async () => {
+  setCurrentLocale("zh-CN");
+  const d1 = "S1A_021658_IW1_20260904T100931_VV_A001-BURST";
+  const d2 = "S1A_021658_IW1_20260916T100931_VV_A002-BURST";
+  const d3 = "S1A_021658_IW1_20260928T100931_VV_A003-BURST";
+  const n1 = "S1A_021659_IW1_20260904T100934_VV_N001-BURST";
+  const n2 = "S1A_021659_IW1_20260916T100934_VV_N002-BURST";
+  const selectedScenes = [
+    { scene_id: d1, product_key: d1, provider: "asf.catalog", dataset: "SLC-BURST", acquisition_datetime: "2026-09-04T10:09:31Z", platform: "S1A", orbit_direction: "ASCENDING", relative_orbit: 84, polarization: "VV" },
+    { scene_id: d2, product_key: d2, provider: "asf.catalog", dataset: "SLC-BURST", acquisition_datetime: "2026-09-16T10:09:31Z", platform: "S1A", orbit_direction: "ASCENDING", relative_orbit: 84, polarization: "VV" },
+    { scene_id: d3, product_key: d3, provider: "asf.catalog", dataset: "SLC-BURST", acquisition_datetime: "2026-09-28T10:09:31Z", platform: "S1A", orbit_direction: "ASCENDING", relative_orbit: 84, polarization: "VV" },
+  ];
+
+  let lookupCalls = 0;
+  const mockLookup = async () => {
+    lookupCalls += 1;
+    return {
+      neighbors: [
+        {
+          product_id: n1,
+          anchor_source_item_id: d1,
+          direction: "+1",
+          platform: "S1A",
+          acquisition_datetime: "2026-09-04T10:09:34Z",
+          acquisition_date: "2026-09-04",
+          relative_orbit: 84,
+          pass_direction: "ASCENDING",
+          subswath: "IW1",
+          polarization: "VV",
+          relative_burst_id: 21659,
+          full_burst_id: "084_021659_IW1",
+          tiff_url: "mock://burst/n1.tiff",
+          tiff_file_name: `${n1}.tiff`,
+          tiff_size_bytes: 32_000_000,
+          xml_url: "mock://burst/n1.xml",
+          xml_file_name: `${n1}.xml`,
+          xml_size_bytes: 512_000,
+        },
+        {
+          product_id: n2,
+          anchor_source_item_id: d2,
+          direction: "+1",
+          platform: "S1A",
+          acquisition_datetime: "2026-09-16T10:09:34Z",
+          acquisition_date: "2026-09-16",
+          relative_orbit: 84,
+          pass_direction: "ASCENDING",
+          subswath: "IW1",
+          polarization: "VV",
+          relative_burst_id: 21659,
+          full_burst_id: "084_021659_IW1",
+          tiff_url: "mock://burst/n2.tiff",
+          tiff_file_name: `${n2}.tiff`,
+          tiff_size_bytes: 32_000_000,
+          xml_url: "mock://burst/n2.xml",
+          xml_file_name: `${n2}.xml`,
+          xml_size_bytes: 512_000,
+        },
+      ],
+      stacks: [
+        {
+          track_number: 84,
+          pass_direction: "ASCENDING",
+          subswath: "IW1",
+          polarization: "VV",
+          chosen_direction: "+1",
+          chosen_neighbor_burst_ids: [21659],
+          total_dates: 3,
+          covered_dates: 2,
+          missing_boundary_dates: ["2026-09-28"],
+          estimated_added_bytes: 65_024_000,
+        },
+      ],
+      total_single_burst_dates: 3,
+      covered_dates: 2,
+      missing_boundary_dates: 1,
+      estimated_added_bytes: 65_024_000,
+    };
+  };
+
+  let confirmedWithAsf: ConfirmedDownloadTaskDraft | null = null;
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([d1, d2, d3]),
+      selectedScenes,
+      lookupS1BurstEsdNeighbors: mockLookup,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmedWithAsf = c;
+      },
+    }),
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-single-burst-summary"));
+  });
+
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-details-list"), null);
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-safe-esd-details-toggle"));
+  });
+  assert.ok(screen.getByTestId("confirm-s1-safe-esd-details-list"));
+  assert.equal(lookupCalls, 0, "ASF lookup must NOT fire before user checks opt-in toggle");
+
+  const asfCb = screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup") as HTMLInputElement;
+  await act(async () => {
+    fireEvent.click(asfCb);
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-asf-summary"));
+  });
+  assert.equal(lookupCalls, 1);
+  const asfSummaryText = screen.getByTestId("confirm-s1-safe-esd-asf-summary").textContent ?? "";
+  assert.ok(asfSummaryText.includes("已补齐 2/3 期，1 期位于条带边界无邻居（保持单 Burst）"));
+  assert.ok(asfSummaryText.includes("+1 (21659)"));
+  await waitFor(() => {
+    assert.ok((screen.getByTestId("confirm-s1-safe-plan-summary").textContent ?? "").includes("5"));
+  });
+
+  await act(async () => {
+    fireEvent.click(asfCb);
+  });
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-asf-summary"), null);
+  await waitFor(() => {
+    assert.ok((screen.getByTestId("confirm-s1-safe-plan-summary").textContent ?? "").includes("3"));
+  });
+
+  await act(async () => {
+    fireEvent.click(asfCb);
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-asf-summary"));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmedWithAsf !== null);
+  });
+  assert.equal(confirmedWithAsf!.reconstructSafe, true);
+  assert.equal(confirmedWithAsf!.extraS1EsdBursts?.length, 2);
+  assert.equal(confirmedWithAsf!.extraS1EsdBursts?.[0]?.product_id, n1);
+  assert.equal(confirmedWithAsf!.extraS1EsdBursts?.[1]?.product_id, n2);
+  view.unmount();
 });

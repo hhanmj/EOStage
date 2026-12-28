@@ -69,6 +69,8 @@ pub struct S1BurstSafeSbasIncompleteDate {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct S1BurstSafeSbasTrackSummary {
     pub track_number: u32,
+    #[serde(default)]
+    pub pass_direction: String,
     pub subswath: String,
     pub polarization: String,
     pub recommended_common_burst_ids: Vec<u32>,
@@ -331,6 +333,7 @@ pub fn plan_s1_burst_safe(request: &S1BurstSafePlanRequest) -> S1BurstSafePlanRe
                 }
                 sbas_tracks.push(S1BurstSafeSbasTrackSummary {
                     track_number: track.track.relative_orbit,
+                    pass_direction: track.track.pass_direction.as_str().to_owned(),
                     subswath: track.track.subswath.as_str().to_owned(),
                     polarization: track.track.polarization.as_str().to_owned(),
                     recommended_common_burst_ids: track.recommended_contiguous_burst_ids,

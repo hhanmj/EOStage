@@ -39,6 +39,7 @@ export function useDownloadPrecheck({
   const [targetOutputDir, setTargetOutputDir] = useState<string>(() =>
     activeConfirmIds ? activeConfirmPrefill || "" : "",
   );
+  const [groupByTrackSubdir, setGroupByTrackSubdir] = useState<boolean>(false);
 
   const genRef = useRef(0);
   const lastCheckedTargetDirRef = useRef<string>("");
@@ -59,10 +60,12 @@ export function useDownloadPrecheck({
       setPrecheckLoading(false);
       setDuplicatePolicy("skip");
       setTargetOutputDir("");
+      setGroupByTrackSubdir(false);
       return;
     }
     setDuplicatePolicy("skip");
     setTargetOutputDir(activeConfirmPrefill || "");
+    setGroupByTrackSubdir(false);
   }, [activeConfirmTrigger, activeConfirmPrefill]);
 
   useEffect(() => {
@@ -95,6 +98,7 @@ export function useDownloadPrecheck({
         searchBatchId: activeConfirmBatchId,
         selectedIds: [...activeConfirmIds],
         allMatching: activeConfirmAllMatching,
+        ...(groupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
       })
         .then((result) => {
           if (!cancelled && gen === genRef.current) {
@@ -138,6 +142,7 @@ export function useDownloadPrecheck({
     activeConfirmBatchId,
     activeConfirmAllMatching,
     targetOutputDir,
+    groupByTrackSubdir,
     isFixtureMode,
     buildCheckItems,
     checkExisting,
@@ -153,6 +158,7 @@ export function useDownloadPrecheck({
         lastCheckedTargetDir?: string;
         batchId?: string | null;
         allMatching?: boolean;
+        groupByTrackSubdir?: boolean;
       },
     ): Promise<{ itemIds: string[]; skipIds: string[] }> => {
       const effectivePolicy = snapshot?.duplicatePolicy ?? duplicatePolicy;
@@ -165,6 +171,7 @@ export function useDownloadPrecheck({
       const effectiveBatchId =
         snapshot && "batchId" in snapshot ? snapshot.batchId ?? null : activeConfirmBatchId;
       const effectiveAllMatching = snapshot?.allMatching ?? activeConfirmAllMatching;
+      const effectiveGroupByTrack = snapshot?.groupByTrackSubdir ?? groupByTrackSubdir;
       const trimmedTarget = targetDir.trim();
       const needsFreshScan =
         Boolean(trimmedTarget) &&
@@ -187,6 +194,7 @@ export function useDownloadPrecheck({
             searchBatchId: effectiveBatchId,
             selectedIds: candidateIds,
             allMatching: effectiveAllMatching,
+            ...(effectiveGroupByTrack ? { groupByTrackSubdir: true } : {}),
           });
           matchedIds = new Set(
             (fresh.complete_existing.length > 0 ? fresh.complete_existing : fresh.existing_scenes).map(
@@ -212,6 +220,7 @@ export function useDownloadPrecheck({
       precheckResult,
       activeConfirmBatchId,
       activeConfirmAllMatching,
+      groupByTrackSubdir,
       isFixtureMode,
       buildCheckItems,
       checkExisting,
@@ -228,6 +237,8 @@ export function useDownloadPrecheck({
     setDuplicatePolicy,
     targetOutputDir,
     setTargetOutputDir,
+    groupByTrackSubdir,
+    setGroupByTrackSubdir,
     getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   };

@@ -297,6 +297,10 @@ export function buildProductionCreateTaskOptions(
     ...(options?.reacquire_requested === true ? { reacquire_requested: true } : {}),
     ...(options?.reconstruct_safe === true ? { reconstruct_safe: true } : {}),
     ...(options?.enforce_esd_min_bursts === true ? { enforce_esd_min_bursts: true } : {}),
+    ...(options?.group_by_track_subdir === true ? { group_by_track_subdir: true } : {}),
+    ...(Array.isArray(options?.extra_s1_esd_bursts) && options.extra_s1_esd_bursts.length > 0
+      ? { extra_s1_esd_bursts: options.extra_s1_esd_bursts }
+      : {}),
   };
 }
 

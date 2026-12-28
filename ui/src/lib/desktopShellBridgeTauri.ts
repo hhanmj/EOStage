@@ -777,6 +777,7 @@ type ApplicationCommand =
   | "application_create_task_from_historical_source_batch"
   | "application_create_burst_asset_task"
   | "application_plan_s1_burst_safe"
+  | "lookup_s1_burst_esd_neighbors"
   | "application_append_burst_asset_task"
   | "application_create_historical_burst_asset_task"
   | "application_update_download_task"
@@ -2549,6 +2550,7 @@ export function createTauriDesktopShellBridge(
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
       planS1BurstSafe: async () => applicationFailed(),
+      lookupS1BurstEsdNeighbors: async () => applicationFailed(),
       planLocalS1BurstSafe: async () => applicationFailed(),
       reconstructLocalS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
@@ -4853,6 +4855,24 @@ export function createTauriDesktopShellBridge(
           };
         }
       },
+      lookupS1BurstEsdNeighbors: async (
+        request: import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupRequest,
+      ): Promise<
+        | import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse
+        | DesktopApplicationError
+      > => {
+        try {
+          return (await dependencies.invoke("lookup_s1_burst_esd_neighbors", {
+            request,
+          })) as import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "S1_BURST_ESD_LOOKUP_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
       planLocalS1BurstSafe: async (
         request: DesktopLocalBurstSafePlanRequest,
       ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> => {
@@ -5532,6 +5552,12 @@ export function createTauriDesktopShellBridge(
           if (request.enforce_esd_min_bursts === true) {
             options.enforce_esd_min_bursts = true;
           }
+          if (request.group_by_track_subdir === true) {
+            options.group_by_track_subdir = true;
+          }
+          if (Array.isArray(request.extra_s1_esd_bursts) && request.extra_s1_esd_bursts.length > 0) {
+            options.extra_s1_esd_bursts = request.extra_s1_esd_bursts;
+          }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
               batch_id: request.batch_id,
@@ -5599,6 +5625,7 @@ export function createTauriDesktopShellBridge(
               ? { selectedIds: options.selectedIds }
               : {}),
             ...(options?.allMatching ? { allMatching: true } : {}),
+            ...(options?.groupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
           }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");

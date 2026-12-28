@@ -1,5 +1,7 @@
 import type { SceneRow } from "./bridge";
 import type {
+  DesktopS1BurstEsdAnchorInput,
+  DesktopS1BurstEsdNeighborItem,
   DesktopS1BurstSafeEsdWarning,
   DesktopS1BurstSafePlanBurstInput,
   DesktopS1BurstSafePlanReport,
@@ -437,7 +439,7 @@ export function computeLocalS1BurstSafePlan(
   if (distinctDates.size >= 2) {
     const byTrack = new Map<string, ParsedLocalBurst[]>();
     for (const b of selected) {
-      const tk = `${b.relative_orbit}|${b.subswath}|${b.polarization}`;
+      const tk = `${b.relative_orbit}|${b.pass_direction}|${b.subswath}|${b.polarization}`;
       const arr = byTrack.get(tk) ?? [];
       arr.push(b);
       byTrack.set(tk, arr);
@@ -481,6 +483,7 @@ export function computeLocalS1BurstSafePlan(
       const sample = trackBursts[0];
       sbas_tracks.push({
         track_number: sample.relative_orbit,
+        pass_direction: sample.pass_direction,
         subswath: sample.subswath,
         polarization: sample.polarization,
         recommended_common_burst_ids: recommended,
@@ -526,5 +529,196 @@ export function resolveS1SafeDuplicateSkipSelection(params: {
   return {
     itemIds: params.resolvedItemIds,
     skipIds: params.resolvedSkipIds,
+  };
+}
+
+export type S1PassDirectionNormalized = "ASCENDING" | "DESCENDING" | "";
+
+export function normalizeS1PassDirection(raw?: string | null): S1PassDirectionNormalized {
+  const upper = (raw ?? "").trim().toUpperCase();
+  if (!upper) return "";
+  if (upper.startsWith("ASC")) return "ASCENDING";
+  if (upper.startsWith("DESC")) return "DESCENDING";
+  return "";
+}
+
+/**
+ * Deterministic, cross-platform safe track subdirectory name mirroring Rust `format_s1_track_subdir`.
+ * Examples: `(84, "ASCENDING") -> "T084_ASC"`, `(11, "DESCENDING") -> "T011_DESC"`,
+ * `(84, "") -> "T084"`, `(0, "") -> "Track_Unknown"`.
+ */
+export function formatS1TrackSubdir(
+  trackNumber?: number | null,
+  passDirection?: string | null,
+): string {
+  const track = typeof trackNumber === "number" && Number.isFinite(trackNumber) && trackNumber > 0
+    ? Math.trunc(trackNumber)
+    : 0;
+  if (track <= 0) {
+    return "Track_Unknown";
+  }
+  const padded = String(track).padStart(3, "0");
+  const pass = normalizeS1PassDirection(passDirection);
+  if (pass === "ASCENDING") return `T${padded}_ASC`;
+  if (pass === "DESCENDING") return `T${padded}_DESC`;
+  return `T${padded}`;
+}
+
+export function joinPreviewSubdirPath(outputRoot: string, subdirName: string): string {
+  const trimmed = outputRoot.trim();
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  const cleanRoot = trimmed.replace(/[\\/]+$/, "");
+  if (!cleanRoot) {
+    return `${subdirName}${sep}`;
+  }
+  return `${cleanRoot}${sep}${subdirName}${sep}`;
+}
+
+export interface S1BurstTrackGroupSummary {
+  trackKey: string;
+  trackNumber: number;
+  passDirection: S1PassDirectionNormalized;
+  subdirName: string;
+  burstCount: number;
+  predictedSafeCount: number;
+  productIds: string[];
+  scenes: SceneRow[];
+}
+
+export function summarizeS1BurstTracks(
+  scenes: readonly SceneRow[],
+): S1BurstTrackGroupSummary[] {
+  const groups = new Map<
+    string,
+    {
+      trackNumber: number;
+      passDirection: S1PassDirectionNormalized;
+      subdirName: string;
+      safeKeys: Set<string>;
+      productIds: string[];
+      seenProductIds: Set<string>;
+      scenes: SceneRow[];
+    }
+  >();
+
+  for (const scene of scenes) {
+    const parsed = parseLocalBurst(sceneRowToBurstInput(scene));
+    const trackNumber =
+      parsed && parsed.relative_orbit > 0
+        ? parsed.relative_orbit
+        : typeof scene.relative_orbit === "number" && scene.relative_orbit > 0
+          ? Math.trunc(scene.relative_orbit)
+          : 0;
+    const passDirection = normalizeS1PassDirection(
+      parsed?.pass_direction || scene.orbit_direction,
+    );
+    const trackKey = `${trackNumber}|${passDirection}`;
+    const subdirName = formatS1TrackSubdir(trackNumber, passDirection);
+    let entry = groups.get(trackKey);
+    if (!entry) {
+      entry = {
+        trackNumber,
+        passDirection,
+        subdirName,
+        safeKeys: new Set<string>(),
+        productIds: [],
+        seenProductIds: new Set<string>(),
+        scenes: [],
+      };
+      groups.set(trackKey, entry);
+    }
+    const pid = sceneRowProductId(scene);
+    if (pid && !entry.seenProductIds.has(pid)) {
+      entry.seenProductIds.add(pid);
+      entry.productIds.push(pid);
+    }
+    entry.scenes.push(scene);
+    if (parsed) {
+      entry.safeKeys.add(parsed.group_key);
+    } else if (scene.acquisition_datetime) {
+      entry.safeKeys.add(scene.acquisition_datetime.slice(0, 10));
+    }
+  }
+
+  return Array.from(groups.entries())
+    .map(([trackKey, entry]) => ({
+      trackKey,
+      trackNumber: entry.trackNumber,
+      passDirection: entry.passDirection,
+      subdirName: entry.subdirName,
+      burstCount: entry.scenes.length,
+      predictedSafeCount: entry.safeKeys.size,
+      productIds: entry.productIds,
+      scenes: entry.scenes,
+    }))
+    .sort((a, b) => {
+      if (b.burstCount !== a.burstCount) return b.burstCount - a.burstCount;
+      if (a.trackNumber !== b.trackNumber) return a.trackNumber - b.trackNumber;
+      return a.passDirection.localeCompare(b.passDirection);
+    });
+}
+
+export function buildS1BurstEsdAnchorsFromGroups(
+  scenes: readonly SceneRow[],
+  unresolvedGroups: readonly S1BurstEsdUnresolvedGroup[],
+): DesktopS1BurstEsdAnchorInput[] {
+  if (unresolvedGroups.length === 0 || scenes.length === 0) return [];
+  const unresolvedKeys = new Set(
+    unresolvedGroups.map(
+      (g) => `${g.group_key}|${g.subswath.toUpperCase()}|${g.polarization.toUpperCase()}`,
+    ),
+  );
+  const anchors: DesktopS1BurstEsdAnchorInput[] = [];
+  const seen = new Set<string>();
+  for (const scene of scenes) {
+    const parsed = parseLocalBurst(sceneRowToBurstInput(scene));
+    if (!parsed) continue;
+    const key = `${parsed.group_key}|${parsed.subswath.toUpperCase()}|${parsed.polarization.toUpperCase()}`;
+    if (!unresolvedKeys.has(key) || seen.has(key)) continue;
+    const sourceItemId = sceneRowProductId(scene);
+    if (!sourceItemId || parsed.relative_orbit <= 0) continue;
+    seen.add(key);
+    anchors.push({
+      source_item_id: sourceItemId,
+      product_id: parsed.burst_id,
+      track_number: parsed.relative_orbit,
+      pass_direction: parsed.pass_direction || "",
+      subswath: parsed.subswath,
+      polarization: parsed.polarization,
+      relative_burst_id: parsed.relative_burst_id,
+      acquisition_date: parsed.acquisition_date,
+      platform: parsed.platform || null,
+    });
+  }
+  return anchors;
+}
+
+export function s1BurstEsdNeighborToSceneRow(
+  item: DesktopS1BurstEsdNeighborItem,
+): SceneRow {
+  return {
+    scene_id: item.product_id,
+    product_key: item.product_id,
+    product_id: item.product_id,
+    dataset: "SLC-BURST",
+    provider: "asf.catalog",
+    platform: item.platform || "S1A",
+    product_type: "BURST",
+    beam_mode: "IW",
+    polarization: item.polarization,
+    acquisition_datetime: item.acquisition_datetime || `${item.acquisition_date}T00:00:00Z`,
+    absolute_orbit: null,
+    relative_orbit: item.relative_orbit,
+    path: item.relative_orbit,
+    frame: null,
+    orbit_direction: item.pass_direction || "",
+    full_burst_id: item.full_burst_id ?? null,
+    burst_id: item.product_id,
+    has_url: Boolean(item.tiff_url),
+    file_name: item.tiff_file_name,
+    file_size_remote:
+      typeof item.tiff_size_bytes === "number"
+        ? item.tiff_size_bytes + (item.xml_size_bytes ?? 0)
+        : undefined,
   };
 }

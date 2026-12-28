@@ -94,6 +94,8 @@ export type ConfirmedDownloadTaskDraft = Readonly<{
   includePreciseOrbit?: boolean;
   includeGacos?: boolean;
   reconstructSafe?: boolean;
+  groupByTrackSubdir?: boolean;
+  extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
   autoCompletedProductIds?: readonly string[];
   autoCompletedScenes?: readonly SceneRow[];
 }>;
@@ -156,6 +158,9 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "all_match_preview_resolved"; preview: DownloadAllMatchPreview }>
   | Readonly<{
       type: "confirm";
+      filteredProductIds?: readonly string[];
+      groupByTrackSubdir?: boolean;
+      extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
       autoCompletedProductIds?: readonly string[];
       autoCompletedScenes?: readonly SceneRow[];
     }>
@@ -369,6 +374,9 @@ function confirmedDraft(
   draft: DownloadAcquisitionDraft,
   outputRoot: string,
   extra?: {
+    filteredProductIds?: readonly string[];
+    groupByTrackSubdir?: boolean;
+    extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
     autoCompletedProductIds?: readonly string[];
     autoCompletedScenes?: readonly SceneRow[];
   },
@@ -385,7 +393,15 @@ function confirmedDraft(
     && draft.acquisition.frozenParameters?.reconstruct_safe === true
     ? true
     : undefined;
-  const existingIds = new Set(draft.selectedProductIds);
+  const normalizedFilteredIds = Array.isArray(extra?.filteredProductIds) && extra.filteredProductIds.length > 0
+    ? Array.from(new Set(extra.filteredProductIds.map((id) => id.trim()).filter(Boolean)))
+    : null;
+  const baseProductIds = normalizedFilteredIds ?? draft.selectedProductIds;
+  const baseProductCount = normalizedFilteredIds ? normalizedFilteredIds.length : draft.selectedProductCount;
+  const effectiveSelectionScope = normalizedFilteredIds && draft.selectionScope === "all_matching"
+    ? ("checked" as const)
+    : draft.selectionScope;
+  const existingIds = new Set(baseProductIds);
   const uniqueAutoIds = reconstructSafe === true
     ? Array.from(
         new Set(
@@ -402,15 +418,21 @@ function confirmedDraft(
       })
     : [];
   const mergedSelectedProductIds = uniqueAutoIds.length > 0
-    ? [...draft.selectedProductIds, ...uniqueAutoIds]
-    : draft.selectedProductIds;
+    ? [...baseProductIds, ...uniqueAutoIds]
+    : baseProductIds;
   const mergedSelectedProductCount = uniqueAutoIds.length > 0
-    ? draft.selectedProductCount + uniqueAutoIds.length
-    : draft.selectedProductCount;
+    ? baseProductCount + uniqueAutoIds.length
+    : baseProductCount;
+  const extraS1EsdBursts = reconstructSafe === true && Array.isArray(extra?.extraS1EsdBursts) && extra.extraS1EsdBursts.length > 0
+    ? extra.extraS1EsdBursts
+    : undefined;
+  const groupByTrackSubdir = draft.acquisition.kind === "burst" && extra?.groupByTrackSubdir === true
+    ? true
+    : undefined;
   return cloneAndFreeze({
     sourceBatchId: draft.sourceBatchId,
     sourceBatchRevision: draft.sourceBatchRevision,
-    selectionScope: draft.selectionScope,
+    selectionScope: effectiveSelectionScope,
     selectedProductIds: mergedSelectedProductIds,
     selectedProductCount: mergedSelectedProductCount,
     ...(draft.excludedProductIds ? { excludedProductIds: draft.excludedProductIds } : {}),
@@ -423,6 +445,8 @@ function confirmedDraft(
     ...(downloadOrbit !== undefined ? { includePreciseOrbit: downloadOrbit } : {}),
     ...(requestGacos !== undefined ? { includeGacos: requestGacos } : {}),
     ...(reconstructSafe !== undefined ? { reconstructSafe } : {}),
+    ...(groupByTrackSubdir !== undefined ? { groupByTrackSubdir } : {}),
+    ...(extraS1EsdBursts ? { extraS1EsdBursts } : {}),
     ...(uniqueAutoIds.length > 0 ? { autoCompletedProductIds: uniqueAutoIds } : {}),
     ...(uniqueAutoScenes.length > 0 ? { autoCompletedScenes: uniqueAutoScenes } : {}),
   });
@@ -877,6 +901,9 @@ export function downloadDestinationConfirmationReducer(
       status: "submitting" as const,
       error: null,
       confirmedDraft: confirmedDraft(state.draft, outputRoot, {
+        filteredProductIds: event.filteredProductIds,
+        groupByTrackSubdir: event.groupByTrackSubdir,
+        extraS1EsdBursts: event.extraS1EsdBursts,
         autoCompletedProductIds: event.autoCompletedProductIds,
         autoCompletedScenes: event.autoCompletedScenes,
       }),

@@ -8596,6 +8596,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery,
     reacquireRequested,
     reconstructSafe,
+    groupByTrackSubdir,
+    extraS1EsdBursts,
     preparationId,
     managedByConfirmation,
   }: {
@@ -8626,6 +8628,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
     reconstructSafe?: boolean;
+    groupByTrackSubdir?: boolean;
+    extraS1EsdBursts?: readonly import("@/shell/api/types").ExtraS1EsdBurstInput[];
     preparationId?: string;
     managedByConfirmation?: boolean;
   }) => {
@@ -8775,6 +8779,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         opticalDelivery,
         reacquireRequested,
         reconstructSafe,
+        groupByTrackSubdir,
+        extraS1EsdBursts,
         preparationId: prepId,
       };
       const initialBaselineTaskIds = snapshotBaselineTaskIds();
@@ -9024,6 +9030,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
               ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
               ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
+              ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
+              ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
+                ? { extra_s1_esd_bursts: [...extraS1EsdBursts] }
+                : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
@@ -9032,6 +9042,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
           ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
           ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
+          ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
+          ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
+            ? { extra_s1_esd_bursts: [...extraS1EsdBursts] }
+            : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -14228,6 +14242,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDuplicatePolicy: setDownloadDuplicatePolicy,
     targetOutputDir: downloadTargetOutputDir,
     setTargetOutputDir: setDownloadTargetOutputDir,
+    setGroupByTrackSubdir: setDownloadGroupByTrackSubdir,
     getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   } = useDownloadPrecheck({
@@ -15643,6 +15658,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
+          onGroupByTrackSubdirChange={setDownloadGroupByTrackSubdir}
           onCancel={() => {
             opticalDraftRequestSeqRef.current += 1;
             allMatchPreviewSeqRef.current += 1;
@@ -16256,6 +16272,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lastCheckedTargetDir: getLastCheckedTargetDir(),
               batchId: confirmed.sourceBatchId,
               allMatching: confirmed.selectionScope === "all_matching",
+              groupByTrackSubdir: confirmed.groupByTrackSubdir === true,
             };
             const agentConfirmBatchMatch =
               effectivePageRouteRef.current === "agent"
@@ -16404,7 +16421,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const prepCount =
               confirmed.selectionScope === "all_matching"
                 ? (confirmed.allMatchPreview?.admissible_count ?? 1)
-                : (candidateProductIds.length || 1);
+                : ((candidateProductIds.length + (confirmed.extraS1EsdBursts?.length ?? 0)) || 1);
             const initialCreatedAtMs = Date.now();
             const initialDeferredBaselineIds = snapshotBaselineTaskIds();
             const runDeferredConfirm = async () => {
@@ -16529,6 +16546,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   opticalDelivery,
                   reacquireRequested: precheckSnapshot.duplicatePolicy === "overwrite",
                   reconstructSafe: confirmed.reconstructSafe === true,
+                  groupByTrackSubdir: confirmed.groupByTrackSubdir === true,
+                  extraS1EsdBursts: confirmed.extraS1EsdBursts,
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });

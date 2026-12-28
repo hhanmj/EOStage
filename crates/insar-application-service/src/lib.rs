@@ -79,9 +79,10 @@ pub use unified_tasks::{
     BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome, BatchSelectionPredicate,
     ExistingDownloadCheckItem, ExistingDownloadFileProblem, ExistingDownloadFileState,
     ExistingDownloadMatch, ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult,
-    ExistingDownloadProblemCode, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
-    UnifiedCreateTaskOptions, UnifiedTaskAction, UnifiedTaskItemAction,
-    ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES, MAX_ALL_MATCH_EXCLUSIONS,
+    ExistingDownloadProblemCode, ExtraS1EsdBurstInput, RetryFallbackComparison,
+    TaskAdmissionPreflight, TaskOverview, UnifiedCreateTaskOptions, UnifiedTaskAction,
+    UnifiedTaskItemAction, ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES,
+    MAX_ALL_MATCH_EXCLUSIONS,
 };
 
 pub use account_sessions::{AccountSessionStatus, AccountState};
@@ -863,6 +864,8 @@ pub struct BurstCreateAssetTaskRequest {
     pub reconstruct_safe: bool,
     #[serde(default)]
     pub enforce_esd_min_bursts: bool,
+    #[serde(default)]
+    pub group_by_track_subdir: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -10491,6 +10494,16 @@ impl ApplicationService {
                             item.metadata
                                 .insert("s1_enforce_esd_min_bursts".to_owned(), Value::Bool(true));
                         }
+                    }
+                }
+                if request.group_by_track_subdir {
+                    for item in &mut task_items {
+                        let subdir =
+                            insar_core::extract_s1_track_subdir_from_metadata(&item.metadata);
+                        item.metadata.insert(
+                            insar_core::S1_TRACK_SUBDIR_KEY.to_owned(),
+                            Value::String(subdir),
+                        );
                     }
                 }
                 let task_item_ids = task_items

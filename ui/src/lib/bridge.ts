@@ -2922,6 +2922,23 @@ export async function planApplicationS1BurstSafe(
   return computeLocalS1BurstSafePlan(request);
 }
 
+export async function lookupApplicationS1BurstEsdNeighbors(
+  request: import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupRequest,
+): Promise<
+  | import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse
+  | DesktopApplicationError
+> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.lookupS1BurstEsdNeighbors === "function") {
+    return bridge.lookupS1BurstEsdNeighbors(request);
+  }
+  return {
+    ok: false,
+    code: "S1_BURST_ESD_LOOKUP_UNAVAILABLE",
+    error: "ASF ESD neighbor lookup is unavailable in this environment.",
+  };
+}
+
 export async function planApplicationLocalS1BurstSafe(
   request: DesktopLocalBurstSafePlanRequest,
 ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> {
