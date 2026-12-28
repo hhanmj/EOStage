@@ -64,6 +64,7 @@ fn mk_tool(name: &str, desc: &str, props: Value, req: &[&str]) -> ToolDescriptio
             "type": "object",
             "properties": props,
             "required": req,
+            "additionalProperties": false,
         }),
     }
 }
@@ -140,8 +141,8 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         mk_tool(
             "remote_compute_poll_slurm",
             "Read-only: poll & reconcile SLURM job status.",
-            json!({"profile_id": s_prop("Profile ID."), "client_submission_token": s_prop("Submission token.")}),
-            &["profile_id", "client_submission_token"],
+            json!({"profile_id": s_prop("Profile ID."), "submission_id": s_prop("Submission ID returned by remote_compute_submit_slurm.")}),
+            &["profile_id", "submission_id"],
         ),
         mk_tool(
             "remote_compute_submit_slurm",
@@ -152,8 +153,8 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         mk_tool(
             "remote_compute_cancel_slurm",
             "Confirm-gated (propose_plan required): cancel active SLURM job via scancel.",
-            json!({"profile_id": s_prop("Profile ID."), "client_submission_token": s_prop("Submission token.")}),
-            &["profile_id", "client_submission_token"],
+            json!({"profile_id": s_prop("Profile ID."), "submission_id": s_prop("Submission ID returned by remote_compute_submit_slurm.")}),
+            &["profile_id", "submission_id"],
         ),
         mk_tool(
             "remote_compute_pullback_results",
@@ -163,7 +164,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                 "engine": s_prop("Remote engine."),
                 "project_id": s_prop("Project ID."),
                 "run_id": s_prop("Run ID."),
-                "job_id": s_prop("SLURM job ID or client_submission_token."),
+                "job_id": s_prop("SLURM job ID or submission_id."),
                 "zone_w_run_dir": s_prop("Remote Zone W run dir."),
                 "project_root": s_prop("Local InSAR project root directory."),
                 "sensor": s_prop("Optional sensor."),
@@ -225,6 +226,34 @@ fn req_s<'a>(i: &'a Value, k: &str, t: &str) -> Result<&'a str, Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err_val(t, "TOOL_ARGS_INVALID", format!("Missing `{k}`")))
+}
+
+fn req_submission_id<'a>(i: &'a Value, t: &str) -> Result<&'a str, Value> {
+    i.get("submission_id")
+        .or_else(|| i.get("client_submission_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_val(t, "TOOL_ARGS_INVALID", "Missing `submission_id`"))
+}
+
+fn project_agent_json(val: Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let new_k = if k == "client_submission_token" {
+                    "submission_id".to_owned()
+                } else {
+                    k
+                };
+                out.insert(new_k, project_agent_json(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(project_agent_json).collect()),
+        other => other,
+    }
 }
 
 fn parse_spec(i: &Value, t: &str) -> Result<InsarStackJobSpec, Value> {
@@ -303,7 +332,7 @@ pub fn validate_input(t: &str, i: &Value) -> Option<Value> {
             Ok(())
         }),
         "remote_compute_poll_slurm" | "remote_compute_cancel_slurm" => req_s(i, "profile_id", t)
-            .and_then(|_| req_s(i, "client_submission_token", t).map(|_| ())),
+            .and_then(|_| req_submission_id(i, t).map(|_| ())),
         "remote_compute_pullback_results" => [
             "profile_id",
             "engine",
@@ -563,10 +592,7 @@ pub fn execute(
         })()
         .unwrap_or_else(|e| e),
         "remote_compute_poll_slurm" => (|| -> Result<Value, Value> {
-            let (pid, tok) = (
-                req_s(i, "profile_id", t)?,
-                req_s(i, "client_submission_token", t)?,
-            );
+            let (pid, sid) = (req_s(i, "profile_id", t)?, req_submission_id(i, t)?);
             let p = get_profile(rc, d, pid)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let tx = open_tx(&p)
@@ -574,16 +600,13 @@ pub fn execute(
             let _guard = TransportCloseGuard(Arc::clone(&tx));
             let r = open_shared_ctrl(rc, d, &p, tx)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?
-                .poll_and_reconcile(tok, &rc.register_cancel_flag())
+                .poll_and_reconcile(sid, &rc.register_cancel_flag())
                 .map_err(|e| err_val(t, "REMOTE_POLL_FAILED", e.to_string()))?;
             Ok(json!({"ok": true, "tool_id": t, "status": r}))
         })()
         .unwrap_or_else(|e| e),
         "remote_compute_cancel_slurm" => (|| -> Result<Value, Value> {
-            let (pid, tok) = (
-                req_s(i, "profile_id", t)?,
-                req_s(i, "client_submission_token", t)?,
-            );
+            let (pid, sid) = (req_s(i, "profile_id", t)?, req_submission_id(i, t)?);
             let p = get_profile(rc, d, pid)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?;
             let tx = open_tx(&p)
@@ -591,7 +614,7 @@ pub fn execute(
             let _guard = TransportCloseGuard(Arc::clone(&tx));
             let r = open_shared_ctrl(rc, d, &p, tx)
                 .map_err(|e| err_val(t, &e.code, e.context.unwrap_or(e.message_key)))?
-                .cancel(tok, &rc.register_cancel_flag())
+                .cancel(sid, &rc.register_cancel_flag())
                 .map_err(|e| err_val(t, "REMOTE_CANCEL_FAILED", e.to_string()))?;
             Ok(json!({"ok": true, "tool_id": t, "receipt": r}))
         })()
@@ -679,7 +702,7 @@ pub fn execute(
         .unwrap_or_else(|e| e),
         _ => err_val(t, "TOOL_UNKNOWN", format!("Unknown `{t}`")),
     };
-    sanitize_for_agent_trace(&out)
+    sanitize_for_agent_trace(&project_agent_json(out))
 }
 
 #[cfg(test)]
@@ -865,5 +888,137 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn extension_tools_pass_outbound_safe_value_across_all_protocols_and_enforce_closed_schemas() {
+        use insar_agent_model::{transport::ModelRoute, Message, Protocol};
+
+        let tools = extension_tools();
+        assert_eq!(tools.len(), 6);
+        for tool in &tools {
+            assert_eq!(
+                tool.parameters["additionalProperties"],
+                json!(false),
+                "tool `{}` must set additionalProperties=false",
+                tool.name
+            );
+            let serialized = serde_json::to_string(&tool.parameters).unwrap();
+            assert!(
+                !serialized.contains("client_submission_token"),
+                "tool `{}` schema must not expose sensitive key client_submission_token",
+                tool.name
+            );
+        }
+
+        let msgs = vec![
+            Message {
+                role: "system".into(),
+                content: REMOTE_COMPUTE_SYSTEM_PROMPT.into(),
+            },
+            Message {
+                role: "user".into(),
+                content: "Check remote HPC profiles and poll SLURM status.".into(),
+            },
+        ];
+        for (protocol, url) in [
+            (Protocol::ChatCompletions, "https://example.invalid/v1"),
+            (Protocol::Responses, "https://example.invalid/v1"),
+            (Protocol::AnthropicMessages, "https://example.invalid"),
+            (
+                Protocol::GoogleGemini,
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+        ] {
+            let route = ModelRoute::new(protocol, url, "test-model")
+                .expect("route")
+                .with_max_output_tokens(Some(16384));
+            let (_, body) = route.request(&msgs, &tools).expect("request body");
+            assert_eq!(
+                insar_agent::run::safe_value(&body)
+                    .unwrap_or_else(|e| panic!("outbound blocked on {:?}: {e}", protocol)),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn submission_id_projection_survives_agent_trace_and_accepts_legacy_alias() {
+        use insar_agent::compute_target::ComputeJobState;
+        use insar_agent::insar_engine_adapter::InsarRemoteEngineKind;
+        use insar_agent::slurm_controller::{
+            ReconcileSource, SlurmCancelReceipt, SlurmReconcileResult,
+        };
+
+        // Both canonical `submission_id` and legacy `client_submission_token` are accepted on input.
+        for tool in ["remote_compute_poll_slurm", "remote_compute_cancel_slurm"] {
+            assert!(validate_input(
+                tool,
+                &json!({"profile_id": "hpc-a", "submission_id": "sub-123"})
+            )
+            .is_none());
+            assert!(validate_input(
+                tool,
+                &json!({"profile_id": "hpc-a", "client_submission_token": "sub-legacy"})
+            )
+            .is_none());
+            let missing = validate_input(tool, &json!({"profile_id": "hpc-a"}))
+                .expect("missing submission_id must fail");
+            assert_eq!(missing["code"], "TOOL_ARGS_INVALID");
+        }
+
+        // Projected outputs for submit / poll / cancel preserve `submission_id` across sanitize + safe_value.
+        let handle = SubmittedJobHandle {
+            engine: InsarRemoteEngineKind::Isce2TopsStack,
+            project_id: "proj-1".into(),
+            run_id: "run-1".into(),
+            plan_digest_sha256: "a".repeat(64),
+            client_submission_token: "sub-001".into(),
+            slurm_job_id: "12345".into(),
+            slurm_job_name: "eostage-run-1".into(),
+            dependent_job_ids: vec![],
+            zone_w_run_dir: "/scratch/u/run-1".into(),
+            reused_existing_job: false,
+        };
+        let status = SlurmReconcileResult {
+            client_submission_token: "sub-001".into(),
+            slurm_job_id: Some("12345".into()),
+            state: ComputeJobState::Running,
+            raw_slurm_state: Some("RUNNING".into()),
+            elapsed: Some("00:12:34".into()),
+            reason: None,
+            exit_code: None,
+            reconnected: false,
+            source: ReconcileSource::Squeue,
+        };
+        let receipt = SlurmCancelReceipt {
+            client_submission_token: "sub-001".into(),
+            cancelled_job_ids: vec!["12345".into()],
+            already_terminal: false,
+        };
+
+        for (label, envelope) in [
+            (
+                "handle",
+                json!({"ok": true, "tool_id": "remote_compute_submit_slurm", "handle": handle}),
+            ),
+            (
+                "status",
+                json!({"ok": true, "tool_id": "remote_compute_poll_slurm", "status": status}),
+            ),
+            (
+                "receipt",
+                json!({"ok": true, "tool_id": "remote_compute_cancel_slurm", "receipt": receipt}),
+            ),
+        ] {
+            let projected = sanitize_for_agent_trace(&project_agent_json(envelope));
+            assert_eq!(projected[label]["submission_id"], json!("sub-001"));
+            assert!(projected[label].get("client_submission_token").is_none());
+            assert_eq!(
+                insar_agent::run::safe_value(&projected)
+                    .unwrap_or_else(|e| panic!("{label} blocked by safe_value: {e}")),
+                projected
+            );
+        }
     }
 }
