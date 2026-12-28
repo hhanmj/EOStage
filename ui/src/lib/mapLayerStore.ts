@@ -3,19 +3,29 @@ import {
   clearUnpinned as clearRegistryUnpinned,
   copyWorkspaceTo as copyRegistryWorkspaceTo,
   migrateWorkspace as migrateRegistryWorkspace,
+  normalizeRegistryWorkspaceId,
   registerLayer as registerRegistryLayer,
   removeLayer as removeRegistryLayer,
   resetMapLayerRegistryForTest,
+  requestZoomToBbox as requestRegistryZoomToBbox,
   resetWorkspace as resetRegistryWorkspace,
+  selectRegistryOrderedLayers,
+  requestZoomToLayer as requestRegistryZoomToLayer,
   setOpacity as setRegistryOpacity,
   setPinned as setRegistryPinned,
   setSwipeState as setRegistrySwipeState,
   setVisibility as setRegistryVisibility,
+  subscribeMapLayerRegistry,
   syncWorkspaceLayerOrder as syncRegistryWorkspaceLayerOrder,
   truncateWorkspaceFromSeq as truncateRegistryWorkspaceFromSeq,
   updateLayer as updateRegistryLayer,
 } from "./mapLayers/mapLayerRegistry.ts";
-import { legacyCloudLayerToRegistryInput } from "./mapLayers/legacyAdapters.ts";
+import {
+  getMapLayerRegistrySnapshot,
+  selectWorkspaceBucket as selectRegistryBucket,
+} from "./mapLayers/mapLayerRegistry.ts";
+import type { MapLayerRecord as RegistryMapLayerRecord } from "./mapLayers/types.ts";
+import { legacyCloudLayerToRegistryInput, registryRecordToLegacyCloudLayer } from "./mapLayers/legacyAdapters.ts";
 import type { MapWorkspaceId } from "./mapLayers/types.ts";
 
 export type { MapWorkspaceId };
@@ -33,6 +43,9 @@ export type MapLayerKind =
   | "agent_synced"
   | "gee_raster"
   | "gee_vector"
+  | "local_raster"
+  | "local_vector"
+  | "insar_deck"
   | "basemap"
   | "place_labels"
   | "terrain"
@@ -48,7 +61,8 @@ export type MapLayerOrigin =
   | "agent"
   | "gee"
   | "geo_compute"
-  | "external";
+  | "external"
+  | "insar";
 
 export interface MapLayerLegendItem {
   label: string;
@@ -153,9 +167,10 @@ export interface MapViewportCommand {
 export interface CloudMapLayerItem {
   id: string;
   title: string;
+  subtitle?: string;
   datasetId: string;
   operation: string;
-  sourceKind?: "gee" | "local_raster" | "local_vector" | "geo_compute";
+  sourceKind?: "gee" | "local_raster" | "local_vector" | "geo_compute" | "insar_deck";
   localPath?: string | null;
   aoiGeometry?: Record<string, unknown> | null;
   aoiGeometryDeferred?: boolean;
@@ -203,7 +218,6 @@ export interface MapWorkspaceLayerState {
   groupVisible: Record<MapLayerGroup, boolean>;
   swipe: MapSwipeState;
   viewportCommand: MapViewportCommand | null;
-  cloud: CloudLayerStoreSnapshot;
   revision: number;
 }
 
@@ -225,20 +239,6 @@ const EMPTY_CLOUD_SWIPE_STATE: CloudSwipeState = Object.freeze({
   leftLayerId: null,
   rightLayerId: null,
 });
-
-const EMPTY_CLOUD_SNAPSHOT: CloudLayerStoreSnapshot = Object.freeze({
-  layers: [],
-  swipe: EMPTY_CLOUD_SWIPE_STATE,
-  zoomTarget: null,
-});
-
-function createEmptyCloudSnapshot(): CloudLayerStoreSnapshot {
-  return {
-    layers: [],
-    swipe: { ...EMPTY_CLOUD_SWIPE_STATE },
-    zoomTarget: null,
-  };
-}
 
 function deepCloneValue<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== "object") {
@@ -265,27 +265,138 @@ export function deepCloneCloudLayer(layer: CloudMapLayerItem): CloudMapLayerItem
   return deepCloneValue(layer);
 }
 
-function reconcileCloudSwipe(
-  swipe: CloudSwipeState,
-  layers: readonly CloudMapLayerItem[],
-): CloudSwipeState {
-  const validIds = new Set(layers.map((l) => l.id));
-  const nextLeft = swipe.leftLayerId && validIds.has(swipe.leftLayerId) ? swipe.leftLayerId : null;
-  const nextRight =
-    swipe.rightLayerId && validIds.has(swipe.rightLayerId) ? swipe.rightLayerId : null;
-  const enabled = Boolean(swipe.enabled && nextLeft && nextRight && nextLeft !== nextRight);
-  if (
-    nextLeft === swipe.leftLayerId &&
-    nextRight === swipe.rightLayerId &&
-    enabled === swipe.enabled
-  ) {
-    return swipe;
+/**
+ * Derives the legacy-compatible cloud snapshot DIRECTLY from
+ * MapLayerRegistry (single source of truth). There is no independent
+ * `workspace.cloud` storage anymore: every push / restyle / remove / swipe
+ * mutation lands in the registry first, and this view is recomputed on read
+ * so the two can never drift. Results are memoized per registry version so
+ * `useSyncExternalStore` consumers receive a stable snapshot identity.
+ */
+const cloudSnapshotCache = new Map<string, { version: number; snapshot: CloudLayerStoreSnapshot }>();
+
+/**
+ * True for records that entered the registry through the legacy cloud facade
+ * (GEE, local GIS, geo-compute and catalog pushes).
+ */
+function isLegacyCloudFacadeRecord(record: RegistryMapLayerRecord): boolean {
+  return record.metadata?.legacyCloudFacade === true;
+}
+
+/**
+ * Standard raster records registered directly through `registerLayer`
+ * (`gee_cloud` / `local_file` / `geo_compute` / `insar_deck` with raster
+ * render kinds) must surface in the derived cloud view too — WorkbenchMap's
+ * legend card, pixel probe and swipe HUD read this snapshot. Facade records
+ * are excluded here to avoid duplicate entries with the facade set below.
+ */
+function isStandardSurfacableRaster(record: RegistryMapLayerRecord): boolean {
+  if (isLegacyCloudFacadeRecord(record)) return false;
+  if (record.sourceKind !== "gee_cloud" && record.sourceKind !== "local_file" &&
+      record.sourceKind !== "geo_compute" && record.sourceKind !== "insar_deck") {
+    return false;
   }
+  return record.renderKind === "raster_tiles" || record.renderKind === "raster_image";
+}
+
+function deriveCloudSnapshot(workspaceId: MapWorkspaceId): CloudLayerStoreSnapshot {
+  const regSnap = getMapLayerRegistrySnapshot();
+  // Cache keys are normalized so "" / " manual " / "agent:" cannot create
+  // redundant entries that resetWorkspace / migrateWorkspace would miss.
+  const key = normalizeRegistryWorkspaceId(workspaceId);
+  const cached = cloudSnapshotCache.get(key);
+  if (cached && cached.version === regSnap.version) {
+    return cached.snapshot;
+  }
+  const bucket = selectRegistryBucket(regSnap, key);
+  const layers = selectRegistryOrderedLayers(regSnap, key)
+    .filter(
+      (record) =>
+        isLegacyCloudFacadeRecord(record) || isStandardSurfacableRaster(record),
+    )
+    .map((record) => registryRecordToLegacyCloudLayer(record) as CloudMapLayerItem);
+  const validCloudIds = new Set(layers.map((layer) => layer.id));
+  const leftLayerId =
+    bucket.swipe.leftLayerId && validCloudIds.has(bucket.swipe.leftLayerId)
+      ? bucket.swipe.leftLayerId
+      : null;
+  const rightLayerId =
+    bucket.swipe.rightLayerId && validCloudIds.has(bucket.swipe.rightLayerId)
+      ? bucket.swipe.rightLayerId
+      : null;
+  const enabled = Boolean(
+    bucket.swipe.enabled && leftLayerId && rightLayerId && leftLayerId !== rightLayerId,
+  );
+  const zoomCommand = bucket.zoomCommand;
+  const snapshot: CloudLayerStoreSnapshot = {
+    layers,
+    swipe: { enabled, leftLayerId, rightLayerId, positionPct: bucket.swipe.positionPct },
+    zoomTarget: zoomCommand
+      ? {
+          bbox: [...zoomCommand.bbox] as [number, number, number, number],
+          nonce: zoomCommand.nonce,
+          sourceKind:
+            (zoomCommand.layerId
+              ? layers.find((layer) => layer.id === zoomCommand.layerId)?.sourceKind
+              : undefined) ?? layers[0]?.sourceKind,
+        }
+      : null,
+  };
+  cloudSnapshotCache.set(key, { version: regSnap.version, snapshot });
+  return snapshot;
+}
+
+/** Drops derived-view cache entries so stale snapshots can never survive a
+ * workspace reset or migration. */
+function invalidateCloudSnapshotCache(workspaceIds: MapWorkspaceId[]): void {
+  for (const workspaceId of workspaceIds) {
+    cloudSnapshotCache.delete(normalizeRegistryWorkspaceId(workspaceId));
+  }
+}
+
+/**
+ * Projects the unified store swipe onto the registry bucket so GEE-side
+ * consumers see the same L/R pair. Store slots use the `gee:<id>` shell while
+ * registry keys are bare; non-cloud slots are dropped from the projection.
+ * Written atomically inside the same updater that mutates the store, so the
+ * two views can never drift apart.
+ */
+function mirrorSwipeToRegistry(workspaceId: MapWorkspaceId, swipe: MapSwipeState): void {
+  const toRegistrySlot = (id: string | null): string | null => {
+    if (!id || !id.startsWith(GEE_LAYER_ID_PREFIX)) return null;
+    const bare = id.slice(GEE_LAYER_ID_PREFIX.length);
+    return bare.length > 0 ? bare : null;
+  };
+  const left = toRegistrySlot(swipe.leftLayerId);
+  const right = toRegistrySlot(swipe.rightLayerId);
+  setRegistrySwipeState(workspaceId, {
+    enabled: Boolean(swipe.enabled && left && right && left !== right),
+    leftLayerId: left,
+    rightLayerId: right,
+    positionPct: swipe.positionPct,
+  });
+}
+
+/**
+ * Derives the latest swipe baseline from MapLayerRegistry when the registry
+ * holds an active or partially assigned cloud swipe state (e.g. immediately
+ * after `migrateWorkspaceCloudLayers`), falling back to `currentSwipe` for
+ * non-cloud swipe pairs.
+ */
+function resolveSwipeMergeBaseline(
+  workspaceId: MapWorkspaceId,
+  currentSwipe: MapSwipeState,
+): MapSwipeState {
+  const regSwipe = selectRegistryBucket(getMapLayerRegistrySnapshot(), workspaceId).swipe;
+  const hasRegistrySwipe = Boolean(
+    regSwipe.enabled || regSwipe.leftLayerId || regSwipe.rightLayerId,
+  );
+  if (!hasRegistrySwipe) return currentSwipe;
   return {
-    ...swipe,
-    leftLayerId: nextLeft,
-    rightLayerId: nextRight,
-    enabled,
+    enabled: regSwipe.enabled,
+    leftLayerId: mapLayerIdFromCloudId(regSwipe.leftLayerId),
+    rightLayerId: mapLayerIdFromCloudId(regSwipe.rightLayerId),
+    positionPct: regSwipe.positionPct,
   };
 }
 
@@ -322,101 +433,6 @@ function sameMapSwipe(a: MapSwipeState, b: MapSwipeState): boolean {
   );
 }
 
-function sameCloudSwipe(a: CloudSwipeState, b: CloudSwipeState): boolean {
-  return (
-    a.enabled === b.enabled &&
-    a.leftLayerId === b.leftLayerId &&
-    a.rightLayerId === b.rightLayerId &&
-    a.positionPct === b.positionPct
-  );
-}
-
-/**
- * Keeps `workspace.swipe` (generic map-layer panel) and `workspace.cloud.swipe`
- * (GEE layer stack HUD / cloud renderer) as two views over one swipe state.
- *
- * - A change in `workspace.swipe` rewrites `cloud.swipe` from its `gee:<id>` slots;
- *   when neither side is a GEE cloud layer `cloud.swipe.enabled` is cleared (the
- *   both-null case that used to be skipped).
- * - A change in `cloud.swipe` (auto-hydrated dual swipe or GeeLayerStackHud edits)
- *   rewrites the matching `gee:<id>` slots in `workspace.swipe`, so
- *   GisLayerManagerPanel always shows the same L/R pair.
- */
-function synchronizeDualSwipeStates(
-  current: MapWorkspaceLayerState,
-  next: MapWorkspaceLayerState,
-): MapWorkspaceLayerState {
-  const swipeChanged = !sameMapSwipe(current.swipe, next.swipe);
-  const cloudSwipeChanged = !sameCloudSwipe(current.cloud.swipe, next.cloud.swipe);
-  if (!swipeChanged || !cloudSwipeChanged) {
-    if (swipeChanged) {
-      const leftCloudId = cloudIdFromMapLayerId(next.swipe.leftLayerId);
-      const rightCloudId = cloudIdFromMapLayerId(next.swipe.rightLayerId);
-      const nextCloudSwipe: CloudSwipeState = {
-        enabled: Boolean(
-          next.swipe.enabled && leftCloudId && rightCloudId && leftCloudId !== rightCloudId,
-        ),
-        positionPct: next.swipe.positionPct,
-        leftLayerId: leftCloudId,
-        rightLayerId: rightCloudId,
-      };
-      if (sameCloudSwipe(current.cloud.swipe, nextCloudSwipe)) {
-        return next;
-      }
-      return {
-        ...next,
-        cloud: { ...next.cloud, swipe: nextCloudSwipe },
-      };
-    }
-    if (cloudSwipeChanged) {
-      const cloudSwipe = next.cloud.swipe;
-      const leftLayerId = mapLayerIdFromCloudId(cloudSwipe.leftLayerId);
-      const rightLayerId = mapLayerIdFromCloudId(cloudSwipe.rightLayerId);
-      let nextWorkspaceSwipe: MapSwipeState;
-      if (cloudSwipe.enabled && leftLayerId && rightLayerId && leftLayerId !== rightLayerId) {
-        nextWorkspaceSwipe = {
-          enabled: true,
-          leftLayerId,
-          rightLayerId,
-          positionPct: cloudSwipe.positionPct,
-        };
-      } else if (!cloudSwipe.leftLayerId && !cloudSwipe.rightLayerId) {
-        // Cloud swipe disabled/cleared: drop only GEE slots; keep a non-GEE pair intact.
-        const keptLeft = isGeeMapLayerId(next.swipe.leftLayerId) ? null : next.swipe.leftLayerId;
-        const keptRight = isGeeMapLayerId(next.swipe.rightLayerId) ? null : next.swipe.rightLayerId;
-        nextWorkspaceSwipe = {
-          enabled: Boolean(
-            next.swipe.enabled && keptLeft && keptRight && keptLeft !== keptRight,
-          ),
-          leftLayerId: keptLeft,
-          rightLayerId: keptRight,
-          positionPct: cloudSwipe.positionPct,
-        };
-      } else {
-        nextWorkspaceSwipe = {
-          enabled: Boolean(
-            cloudSwipe.enabled && leftLayerId && rightLayerId && leftLayerId !== rightLayerId,
-          ),
-          leftLayerId,
-          rightLayerId,
-          positionPct: cloudSwipe.positionPct,
-        };
-      }
-      if (sameMapSwipe(current.swipe, nextWorkspaceSwipe)) {
-        return next;
-      }
-      return {
-        ...next,
-        swipe: nextWorkspaceSwipe,
-      };
-    }
-    return next;
-  }
-  // Both changed in one atomic updater (e.g. truncate rollback): trust its own
-  // reconciliation of both views.
-  return next;
-}
-
 function createEmptyWorkspace(workspaceId: MapWorkspaceId): MapWorkspaceLayerState {
   return {
     workspaceId,
@@ -430,7 +446,6 @@ function createEmptyWorkspace(workspaceId: MapWorkspaceId): MapWorkspaceLayerSta
       positionPct: 50,
     },
     viewportCommand: null,
-    cloud: createEmptyCloudSnapshot(),
     revision: 0,
   };
 }
@@ -457,6 +472,43 @@ export function subscribeMapLayerStore(listener: () => void): () => void {
   };
 }
 
+/**
+ * Bridge subscription: MapLayerRegistry is the single source of truth, so ANY
+ * direct registry write (`registerLayer`, `updateLayer`, `setBlendMode`,
+ * `reorderLayer`, `removeLayer`, `setSwipeState`, `migrateWorkspace`, ...)
+ * must notify unified-store subscribers — and through them
+ * `subscribeGeeLayerStore` subscribers — with the FRESH snapshot.
+ *
+ * Compound store updaters that write the registry inside their body raise
+ * `registryMutationDepth` so the bridge stays silent until the updater has
+ * finished both writes and emits exactly once (never a stale intermediate).
+ */
+let registryMutationDepth = 0;
+
+function runRegistryBatch<T>(fn: () => T): T {
+  const isOuter = registryMutationDepth === 0;
+  const beforeStore = isOuter ? storeSnapshot : null;
+  const beforeRegVersion = isOuter ? getMapLayerRegistrySnapshot().version : -1;
+  registryMutationDepth += 1;
+  try {
+    return fn();
+  } finally {
+    registryMutationDepth -= 1;
+    if (
+      isOuter &&
+      (storeSnapshot !== beforeStore ||
+        getMapLayerRegistrySnapshot().version !== beforeRegVersion)
+    ) {
+      emitChange();
+    }
+  }
+}
+
+subscribeMapLayerRegistry(() => {
+  if (registryMutationDepth > 0) return;
+  emitChange();
+});
+
 export function getMapLayerStoreSnapshot(): MapLayerStoreSnapshot {
   return storeSnapshot;
 }
@@ -477,9 +529,8 @@ function updateWorkspace(
   if (!updated || updated === current) {
     return current;
   }
-  const next = synchronizeDualSwipeStates(current, updated);
   const stamped: MapWorkspaceLayerState = {
-    ...next,
+    ...updated,
     revision: current.revision + 1,
   };
   storeSnapshot = {
@@ -489,7 +540,9 @@ function updateWorkspace(
       [workspaceId]: stamped,
     },
   };
-  emitChange();
+  if (registryMutationDepth === 0) {
+    emitChange();
+  }
   return stamped;
 }
 
@@ -821,21 +874,26 @@ export function setLayerVisibility(
 ): void {
   const cloudId = cloudIdFromMapLayerId(layerId);
   if (cloudId) {
+    // Registry is the source of truth for cloud-backed rows.
     setRegistryVisibility(workspaceId, cloudId, visible);
+  } else {
+    const ws = storeSnapshot.workspaces[workspaceId];
+    if (!ws || !ws.layersById[layerId]) {
+      // Registry-native row (bare id, no unified-store counterpart): route
+      // straight to the registry so panel CRUD never silently no-ops.
+      setRegistryVisibility(workspaceId, layerId, visible);
+      return;
+    }
   }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.visible === visible) return null;
-    const nextCloudLayers = cloudId
-      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, visible } : item))
-      : current.cloud.layers;
     return {
       ...current,
       layersById: {
         ...current.layersById,
         [layerId]: { ...layer, visible },
       },
-      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
   });
 }
@@ -865,21 +923,25 @@ export function setLayerOpacity(
   const clamped = clamp(opacity, 0, 1);
   const cloudId = cloudIdFromMapLayerId(layerId);
   if (cloudId) {
+    // Registry is the source of truth for cloud-backed rows.
     setRegistryOpacity(workspaceId, cloudId, clamped);
+  } else {
+    const ws = storeSnapshot.workspaces[workspaceId];
+    if (!ws || !ws.layersById[layerId]) {
+      // Registry-native row (bare id): route straight to the registry.
+      setRegistryOpacity(workspaceId, layerId, clamped);
+      return;
+    }
   }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.opacity === clamped) return null;
-    const nextCloudLayers = cloudId
-      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, opacity: clamped } : item))
-      : current.cloud.layers;
     return {
       ...current,
       layersById: {
         ...current.layersById,
         [layerId]: { ...layer, opacity: clamped },
       },
-      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
   });
 }
@@ -891,14 +953,19 @@ export function setLayerPinned(
 ): void {
   const cloudId = cloudIdFromMapLayerId(layerId);
   if (cloudId) {
+    // Registry is the source of truth for cloud-backed rows.
     setRegistryPinned(workspaceId, cloudId, pinned);
+  } else {
+    const ws = storeSnapshot.workspaces[workspaceId];
+    if (!ws || !ws.layersById[layerId]) {
+      // Registry-native row (bare id): route straight to the registry.
+      setRegistryPinned(workspaceId, layerId, pinned);
+      return;
+    }
   }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.persistence !== "ephemeral" || layer.pinned === pinned) return null;
-    const nextCloudLayers = cloudId
-      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, pinned } : item))
-      : current.cloud.layers;
     // Pin is strictly clear-protection and never mutates orderedLayerIds.
     return {
       ...current,
@@ -906,22 +973,7 @@ export function setLayerPinned(
         ...current.layersById,
         [layerId]: { ...layer, pinned },
       },
-      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
-  });
-}
-
-function sortCloudLayersByOrder(
-  layers: readonly CloudMapLayerItem[],
-  orderedCloudIds: readonly string[],
-): CloudMapLayerItem[] {
-  if (layers.length < 2 || orderedCloudIds.length === 0) return [...layers];
-  const rank = new Map<string, number>();
-  orderedCloudIds.forEach((id, idx) => rank.set(id, idx));
-  return [...layers].sort((a, b) => {
-    const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
-    const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
-    return ra - rb;
   });
 }
 
@@ -930,38 +982,29 @@ export function moveLayerByDelta(
   layerId: string,
   delta: -1 | 1,
 ): boolean {
-  let moved = false;
   let nextCloudOrder: string[] | null = null;
-  updateWorkspace(workspaceId, (current) => {
+  // Registry FIRST (single source of truth), then the unified view, so
+  // subscribers never observe a stale pre-mutation snapshot.
+  return runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
     const idx = current.orderedLayerIds.indexOf(layerId);
     const targetIdx = idx + delta;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= current.orderedLayerIds.length) return null;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= current.orderedLayerIds.length) return false;
     const targetId = current.orderedLayerIds[targetIdx];
     const sourceLayer = current.layersById[layerId];
     const targetLayer = current.layersById[targetId];
-    if (!sourceLayer?.reorderable || !targetLayer?.reorderable) return null;
+    if (!sourceLayer?.reorderable || !targetLayer?.reorderable) return false;
     const nextOrder = [...current.orderedLayerIds];
     [nextOrder[idx], nextOrder[targetIdx]] = [nextOrder[targetIdx], nextOrder[idx]];
-    moved = true;
     nextCloudOrder = nextOrder
       .map((id) => cloudIdFromMapLayerId(id))
       .filter((id): id is string => Boolean(id));
-    return {
-      ...current,
-      orderedLayerIds: nextOrder,
-      cloud:
-        nextCloudOrder.length >= 2
-          ? {
-              ...current.cloud,
-              layers: sortCloudLayersByOrder(current.cloud.layers, nextCloudOrder),
-            }
-          : current.cloud,
-    };
+    if (nextCloudOrder.length >= 2) {
+      syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
+    }
+    updateWorkspace(workspaceId, (cur) => ({ ...cur, orderedLayerIds: nextOrder }));
+    return true;
   });
-  if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {
-    syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
-  }
-  return moved;
 }
 
 export function reorderLayer(
@@ -970,96 +1013,95 @@ export function reorderLayer(
   toId: string,
 ): boolean {
   if (fromId === toId) return false;
-  let moved = false;
   let nextCloudOrder: string[] | null = null;
-  updateWorkspace(workspaceId, (current) => {
+  // Registry FIRST (single source of truth), then the unified view.
+  return runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
     const fromIdx = current.orderedLayerIds.indexOf(fromId);
     const toIdx = current.orderedLayerIds.indexOf(toId);
-    if (fromIdx < 0 || toIdx < 0) return null;
+    if (fromIdx < 0 || toIdx < 0) return false;
     const fromLayer = current.layersById[fromId];
     const toLayer = current.layersById[toId];
-    if (!fromLayer?.reorderable || !toLayer?.reorderable) return null;
+    if (!fromLayer?.reorderable || !toLayer?.reorderable) return false;
     const nextOrder = [...current.orderedLayerIds];
     const [item] = nextOrder.splice(fromIdx, 1);
     nextOrder.splice(toIdx, 0, item);
-    moved = true;
     nextCloudOrder = nextOrder
       .map((id) => cloudIdFromMapLayerId(id))
       .filter((id): id is string => Boolean(id));
-    return {
-      ...current,
-      orderedLayerIds: nextOrder,
-      cloud:
-        nextCloudOrder.length >= 2
-          ? {
-              ...current.cloud,
-              layers: sortCloudLayersByOrder(current.cloud.layers, nextCloudOrder),
-            }
-          : current.cloud,
-    };
+    if (nextCloudOrder.length >= 2) {
+      syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
+    }
+    updateWorkspace(workspaceId, (cur) => ({ ...cur, orderedLayerIds: nextOrder }));
+    return true;
   });
-  if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {
-    syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
-  }
-  return moved;
 }
 
 export function removeLayer(workspaceId: MapWorkspaceId, layerId: string): boolean {
-  const cloudId = cloudIdFromMapLayerId(layerId);
-  let removed = false;
-  updateWorkspace(workspaceId, (current) => {
+  // Registry FIRST (bare id for native rows, cloud id for shell ids), then
+  // the unified view, so subscribers never observe a stale pre-mutation state.
+  return runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
     const layer = current.layersById[layerId];
-    if (!layer || !layer.removable) return null;
-    const nextLayersById = { ...current.layersById };
-    delete nextLayersById[layerId];
-    const nextCloudLayers = cloudId
-      ? current.cloud.layers.filter((item) => item.id !== cloudId)
-      : current.cloud.layers;
-    removed = true;
-    return {
-      ...current,
-      orderedLayerIds: current.orderedLayerIds.filter((id) => id !== layerId),
-      layersById: nextLayersById,
-      swipe: reconcileSwipe(current.swipe, nextLayersById),
-      cloud: cloudId
-        ? {
-            ...current.cloud,
-            layers: nextCloudLayers,
-            swipe: reconcileCloudSwipe(current.cloud.swipe, nextCloudLayers),
-          }
-        : current.cloud,
-    };
+    if (!layer || !layer.removable) {
+      // Registry-native row (bare id, no store counterpart): route straight to
+      // the registry so panel remove never silently no-ops.
+      if (!cloudIdFromMapLayerId(layerId)) {
+        return removeRegistryLayer(workspaceId, layerId);
+      }
+      return false;
+    }
+    removeRegistryLayer(workspaceId, cloudIdFromMapLayerId(layerId) ?? layerId);
+    updateWorkspace(workspaceId, (cur) => {
+      const nextLayersById = { ...cur.layersById };
+      delete nextLayersById[layerId];
+      return {
+        ...cur,
+        orderedLayerIds: cur.orderedLayerIds.filter((id) => id !== layerId),
+        layersById: nextLayersById,
+        swipe: reconcileSwipe(cur.swipe, nextLayersById),
+      };
+    });
+    return true;
   });
-  if (removed && cloudId) {
-    removeRegistryLayer(workspaceId, cloudId);
-  }
-  return removed;
 }
 
 export function clearEphemeralLayers(workspaceId: MapWorkspaceId): string[] {
   const removedIds: string[] = [];
-  updateWorkspace(workspaceId, (current) => {
-    const toRemove = new Set<string>();
-    for (const id of current.orderedLayerIds) {
-      const layer = current.layersById[id];
-      if (layer && layer.persistence === "ephemeral" && !layer.pinned) {
-        toRemove.add(id);
-        removedIds.push(id);
+  // Registry FIRST: unpinned registry layers must never resurrect on the next
+  // derived re-sync; then sweep the unified view.
+  return runRegistryBatch(() => {
+    const registryRemoved = clearRegistryUnpinned(workspaceId);
+    updateWorkspace(workspaceId, (current) => {
+      const toRemove = new Set<string>();
+      for (const id of current.orderedLayerIds) {
+        const layer = current.layersById[id];
+        if (layer && layer.persistence === "ephemeral" && !layer.pinned) {
+          toRemove.add(id);
+          removedIds.push(id);
+        }
+      }
+      if (toRemove.size === 0) return null;
+      const nextLayersById: Record<string, MapLayerRecord> = {};
+      for (const [id, layer] of Object.entries(current.layersById)) {
+        if (!toRemove.has(id)) nextLayersById[id] = layer;
+      }
+      return {
+        ...current,
+        orderedLayerIds: current.orderedLayerIds.filter((id) => !toRemove.has(id)),
+        layersById: nextLayersById,
+        swipe: reconcileSwipe(current.swipe, nextLayersById),
+      };
+    });
+    const removedSet = new Set(removedIds);
+    for (const regId of registryRemoved) {
+      if (!removedSet.has(regId) && !removedSet.has(`${GEE_LAYER_ID_PREFIX}${regId}`)) {
+        removedIds.push(regId);
+        removedSet.add(regId);
       }
     }
-    if (toRemove.size === 0) return null;
-    const nextLayersById: Record<string, MapLayerRecord> = {};
-    for (const [id, layer] of Object.entries(current.layersById)) {
-      if (!toRemove.has(id)) nextLayersById[id] = layer;
-    }
-    return {
-      ...current,
-      orderedLayerIds: current.orderedLayerIds.filter((id) => !toRemove.has(id)),
-      layersById: nextLayersById,
-      swipe: reconcileSwipe(current.swipe, nextLayersById),
-    };
+    return removedIds;
   });
-  return removedIds;
 }
 
 export function assignSwipeSlot(
@@ -1067,10 +1109,13 @@ export function assignSwipeSlot(
   side: "left" | "right",
   layerId: string | null,
 ): void {
-  const next = updateWorkspace(workspaceId, (current) => {
+  // Registry projection FIRST, then the unified-view emission, so subscribers
+  // reading derived cloud snapshots inside the callback see fresh state.
+  runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
     if (layerId) {
       const target = current.layersById[layerId];
-      if (!target || !target.swipeEligible) return null;
+      if (!target || !target.swipeEligible) return;
     }
     const nextLeft =
       side === "left"
@@ -1085,55 +1130,55 @@ export function assignSwipeSlot(
           ? null
           : current.swipe.rightLayerId;
     const enabled = Boolean(nextLeft && nextRight && nextLeft !== nextRight);
-    return {
-      ...current,
-      swipe: {
-        ...current.swipe,
-        leftLayerId: nextLeft,
-        rightLayerId: nextRight,
-        enabled,
-      },
+    const nextSwipe = {
+      ...current.swipe,
+      leftLayerId: nextLeft,
+      rightLayerId: nextRight,
+      enabled,
     };
+    mirrorSwipeToRegistry(workspaceId, nextSwipe);
+    updateWorkspace(workspaceId, (cur) => ({ ...cur, swipe: nextSwipe }));
   });
-  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: number): void {
   const clamped = clamp(positionPct, 2, 98);
-  const next = updateWorkspace(workspaceId, (current) => {
-    if (current.swipe.positionPct === clamped) return null;
-    return {
-      ...current,
-      swipe: {
-        ...current.swipe,
-        positionPct: clamped,
-      },
-    };
+  runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    if (baseSwipe.positionPct === clamped && sameMapSwipe(current.swipe, baseSwipe)) return;
+    const nextSwipe = { ...baseSwipe, positionPct: clamped };
+    mirrorSwipeToRegistry(workspaceId, nextSwipe);
+    updateWorkspace(workspaceId, (cur) =>
+      sameMapSwipe(cur.swipe, nextSwipe) ? null : { ...cur, swipe: nextSwipe },
+    );
   });
-  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 export function clearSwipe(workspaceId: MapWorkspaceId): void {
-  const next = updateWorkspace(workspaceId, (current) => {
+  runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
     if (
-      !current.swipe.enabled &&
-      current.swipe.leftLayerId === null &&
-      current.swipe.rightLayerId === null &&
-      current.swipe.positionPct === 50
+      !baseSwipe.enabled &&
+      baseSwipe.leftLayerId === null &&
+      baseSwipe.rightLayerId === null &&
+      baseSwipe.positionPct === 50 &&
+      sameMapSwipe(current.swipe, baseSwipe)
     ) {
-      return null;
+      return;
     }
-    return {
-      ...current,
-      swipe: {
-        enabled: false,
-        leftLayerId: null,
-        rightLayerId: null,
-        positionPct: 50,
-      },
+    const nextSwipe = {
+      enabled: false,
+      leftLayerId: null,
+      rightLayerId: null,
+      positionPct: 50,
     };
+    mirrorSwipeToRegistry(workspaceId, nextSwipe);
+    updateWorkspace(workspaceId, (cur) =>
+      sameMapSwipe(cur.swipe, nextSwipe) ? null : { ...cur, swipe: nextSwipe },
+    );
   });
-  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 let focusSequence = 0;
@@ -1166,15 +1211,21 @@ export function requestZoomToBbox(
 export function requestZoomToLayer(workspaceId: MapWorkspaceId, layerId: string): boolean {
   const ws = selectWorkspaceState(storeSnapshot, workspaceId);
   const layer = ws.layersById[layerId];
-  if (!layer?.source.bbox) return false;
-  requestZoomToBbox(workspaceId, layer.source.bbox, layerId);
-  return true;
+  if (layer?.source.bbox) {
+    requestZoomToBbox(workspaceId, layer.source.bbox, layerId);
+    return true;
+  }
+  // Registry-native row (bare id): route the focus request to the registry.
+  if (!cloudIdFromMapLayerId(layerId) && !layer) {
+    return requestRegistryZoomToLayer(workspaceId, layerId);
+  }
+  return false;
 }
 
 export function getWorkspaceCloudSnapshot(
   workspaceId: MapWorkspaceId = "manual",
 ): CloudLayerStoreSnapshot {
-  return storeSnapshot.workspaces[workspaceId]?.cloud ?? EMPTY_CLOUD_SNAPSHOT;
+  return deriveCloudSnapshot(workspaceId);
 }
 
 export function pushWorkspaceCloudLayer(
@@ -1192,32 +1243,22 @@ export function pushWorkspaceCloudLayer(
     opacity: clamp(input.opacity ?? 0.88, 0, 1),
     pinned: input.pinned ?? false,
   });
+  // Single source of truth: the registry owns the record with an explicit
+  // sourceKind resolved by the legacy adapter (local GIS files are classified
+  // as `local_file`, never smuggled behind a `gee:` shell); this function
+  // returns the same input shape while every read derives from the registry.
+  // The zoom nonce shares the store focus sequence so cross-store requests
+  // resolve newest-wins exactly like the legacy dual-write did.
+  const zoomNonce = nextFocusSequence();
   registerRegistryLayer(
     workspaceId,
     legacyCloudLayerToRegistryInput({
       ...nextLayer,
       tileUrlTemplate: nextLayer.tileUrlTemplate ?? null,
     }),
-    { autoZoom, placeOnTop: true },
+    { autoZoom, placeOnTop: true, zoomNonce },
   );
-  updateWorkspace(workspaceId, (current) => {
-    const filtered = current.cloud.layers.filter((item) => item.id !== nextLayer.id);
-    const layers = [nextLayer, ...filtered];
-    return {
-      ...current,
-      cloud: {
-        ...current.cloud,
-        layers,
-        zoomTarget: autoZoom
-          ? {
-              bbox: [...nextLayer.bbox] as [number, number, number, number],
-              nonce: nextFocusSequence(),
-              sourceKind: nextLayer.sourceKind,
-            }
-          : current.cloud.zoomTarget,
-      },
-    };
-  });
+  // The registry bridge notifies store subscribers with the fresh snapshot.
   return nextLayer;
 }
 
@@ -1230,50 +1271,43 @@ export function setWorkspaceCloudSwipePair(
 ): void {
   const clonedBefore = deepCloneCloudLayer(beforeLayer);
   const clonedAfter = deepCloneCloudLayer(afterLayer);
-  registerRegistryLayer(
-    workspaceId,
-    legacyCloudLayerToRegistryInput({
-      ...clonedBefore,
-      tileUrlTemplate: clonedBefore.tileUrlTemplate ?? null,
-    }),
-    { autoZoom: false, placeOnTop: true },
-  );
-  registerRegistryLayer(
-    workspaceId,
-    legacyCloudLayerToRegistryInput({
-      ...clonedAfter,
-      tileUrlTemplate: clonedAfter.tileUrlTemplate ?? null,
-    }),
-    { autoZoom, placeOnTop: true },
-  );
-  setRegistrySwipeState(workspaceId, {
-    enabled: true,
-    positionPct: 50,
-    leftLayerId: clonedBefore.id,
-    rightLayerId: clonedAfter.id,
-  });
-  updateWorkspace(workspaceId, (current) => {
-    const rest = current.cloud.layers.filter(
-      (l) => l.id !== clonedBefore.id && l.id !== clonedAfter.id,
+  // Registry FIRST (single source of truth) inside the transactional batch
+  // so subscribers receive exactly ONE notification after swipe & zoom settle.
+  runRegistryBatch(() => {
+    registerRegistryLayer(
+      workspaceId,
+      legacyCloudLayerToRegistryInput({
+        ...clonedBefore,
+        tileUrlTemplate: clonedBefore.tileUrlTemplate ?? null,
+      }),
+      { autoZoom: false, placeOnTop: true },
     );
-    return {
-      ...current,
-      cloud: {
-        layers: [clonedAfter, clonedBefore, ...rest],
-        swipe: {
-          enabled: true,
-          positionPct: 50,
-          leftLayerId: clonedBefore.id,
-          rightLayerId: clonedAfter.id,
-        },
-        zoomTarget: autoZoom
-          ? {
-              bbox: [...bbox] as [number, number, number, number],
-              nonce: nextFocusSequence(),
-            }
-          : current.cloud.zoomTarget,
-      },
+    registerRegistryLayer(
+      workspaceId,
+      legacyCloudLayerToRegistryInput({
+        ...clonedAfter,
+        tileUrlTemplate: clonedAfter.tileUrlTemplate ?? null,
+      }),
+      { autoZoom: false, placeOnTop: true },
+    );
+    // Unified swipe view carries the `gee:<id>` shell; mapLayerIdFromCloudId
+    // avoids double-prefixing ids that already carry the legacy shell.
+    // The registry projection keeps bare cloud ids.
+    const leftLayerId = mapLayerIdFromCloudId(clonedBefore.id);
+    const rightLayerId = mapLayerIdFromCloudId(clonedAfter.id);
+    const nextSwipe = {
+      enabled: Boolean(leftLayerId && rightLayerId && leftLayerId !== rightLayerId),
+      positionPct: 50,
+      leftLayerId,
+      rightLayerId,
     };
+    mirrorSwipeToRegistry(workspaceId, nextSwipe);
+    updateWorkspace(workspaceId, (current) => ({ ...current, swipe: nextSwipe }));
+    if (autoZoom) {
+      // Focus on the requested swipe extent with the SHARED focus sequence so
+      // resolveEffectiveFocusRequest never treats this request as stale.
+      requestRegistryZoomToBbox(workspaceId, bbox, null, nextFocusSequence());
+    }
   });
 }
 
@@ -1287,13 +1321,29 @@ export function updateWorkspaceCloudLayer(
   >,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
-  const existing = storeSnapshot.workspaces[workspaceId]?.cloud.layers.find((l) => l.id === id);
-  const nextPalette = patch.palette !== undefined ? [...patch.palette] : existing?.palette;
-  const nextVisMin = patch.visMin !== undefined ? patch.visMin : existing?.visMin;
-  const nextVisMax = patch.visMax !== undefined ? patch.visMax : existing?.visMax;
+  // Legacy callers may hold persisted `gee:<id>` shells; registry keys are bare.
+  const normalizedId = cloudIdFromMapLayerId(id) ?? id;
+  const regSnap = getMapLayerRegistrySnapshot();
+  const existing = selectRegistryOrderedLayers(regSnap, workspaceId).find(
+    (layer) =>
+      layer.id === normalizedId &&
+      (isLegacyCloudFacadeRecord(layer) || isStandardSurfacableRaster(layer)),
+  );
+  const nextPalette =
+    patch.palette !== undefined
+      ? [...patch.palette]
+      : (existing?.style.palette ?? existing?.legend.continuous?.palette);
+  const nextVisMin =
+    patch.visMin !== undefined
+      ? patch.visMin
+      : (existing?.style.visMin ?? existing?.legend.continuous?.min);
+  const nextVisMax =
+    patch.visMax !== undefined
+      ? patch.visMax
+      : (existing?.style.visMax ?? existing?.legend.continuous?.max);
   const hasLegendPatch =
     patch.visMin !== undefined || patch.visMax !== undefined || patch.palette !== undefined;
-  updateRegistryLayer(workspaceId, id, {
+  updateRegistryLayer(workspaceId, normalizedId, {
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.visible !== undefined ? { visible: patch.visible } : {}),
     ...(patch.opacity !== undefined ? { opacity: patch.opacity } : {}),
@@ -1303,8 +1353,10 @@ export function updateWorkspaceCloudLayer(
           renderSpec: {
             renderKind: "raster_tiles" as const,
             tileUrlTemplate: patch.tileUrlTemplate,
-            previewDataUrl: existing?.previewDataUrl ?? null,
-            bounds: existing?.bbox,
+            previewDataUrl: existing?.renderSpec.renderKind === "raster_image"
+              ? existing.renderSpec.imageUrl
+              : ((existing?.metadata?.legacyPreviewDataUrl as string | null | undefined) ?? null),
+            bounds: existing?.bbox ?? undefined,
           },
         }
       : {}),
@@ -1321,7 +1373,7 @@ export function updateWorkspaceCloudLayer(
                   continuous: {
                     min: nextVisMin ?? 0,
                     max: nextVisMax ?? 1,
-                    unit: existing?.unit || undefined,
+                    unit: existing?.legend.continuous?.unit,
                     palette: [...nextPalette],
                   },
                 },
@@ -1330,128 +1382,93 @@ export function updateWorkspaceCloudLayer(
         }
       : {}),
   });
-  updateWorkspace(workspaceId, (current) => {
-    let changed = false;
-    const nextLayers = current.cloud.layers.map((layer) => {
-      if (layer.id !== id) return layer;
-      changed = true;
-      return {
-        ...layer,
-        ...patch,
-        opacity:
-          typeof patch.opacity === "number" ? clamp(patch.opacity, 0, 1) : layer.opacity,
-      };
-    });
-    if (!changed) return null;
-    return {
-      ...current,
-      cloud: {
-        ...current.cloud,
-        layers: nextLayers,
-      },
-    };
-  });
+  // The registry bridge notifies store subscribers with the fresh snapshot.
 }
 
 export function removeWorkspaceCloudLayer(
   id: string,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
-  removeRegistryLayer(workspaceId, id);
-  updateWorkspace(workspaceId, (current) => {
-    const nextLayers = current.cloud.layers.filter((layer) => layer.id !== id);
-    if (nextLayers.length === current.cloud.layers.length) return null;
-    return {
-      ...current,
-      cloud: {
-        ...current.cloud,
-        layers: nextLayers,
-        swipe: reconcileCloudSwipe(current.cloud.swipe, nextLayers),
-      },
-    };
-  });
+  // Legacy callers may hold persisted `gee:<id>` shells; registry keys are bare.
+  removeRegistryLayer(workspaceId, cloudIdFromMapLayerId(id) ?? id);
 }
 
 export function clearUnpinnedWorkspaceCloudLayers(
   workspaceId: MapWorkspaceId = "manual",
 ): void {
   clearRegistryUnpinned(workspaceId);
-  updateWorkspace(workspaceId, (current) => {
-    const kept = current.cloud.layers.filter((layer) => layer.pinned);
-    if (kept.length === current.cloud.layers.length) return null;
-    return {
-      ...current,
-      cloud: {
-        ...current.cloud,
-        layers: kept,
-        swipe: reconcileCloudSwipe(current.cloud.swipe, kept),
-      },
-    };
-  });
 }
 
 export function setWorkspaceCloudSwipeState(
   patch: Partial<CloudSwipeState>,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
-  let finalSwipe: CloudSwipeState | null = null;
-  updateWorkspace(workspaceId, (current) => {
-    const merged: CloudSwipeState = {
-      ...current.cloud.swipe,
-      ...patch,
+  runRegistryBatch(() => {
+    const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    const regSnap = getMapLayerRegistrySnapshot();
+    const rasterCloudSlots = selectRegistryOrderedLayers(regSnap, workspaceId)
+      .filter(
+        (record) =>
+          isLegacyCloudFacadeRecord(record) || isStandardSurfacableRaster(record),
+      )
+      .filter((record) => record.renderKind === "raster_tiles" || record.renderKind === "raster_image")
+      .map((record) => `gee:${record.id}`);
+    const merged: MapSwipeState = {
+      ...baseSwipe,
+      enabled: patch.enabled ?? baseSwipe.enabled,
+      leftLayerId:
+        patch.leftLayerId === undefined
+          ? baseSwipe.leftLayerId
+          : mapLayerIdFromCloudId(patch.leftLayerId),
+      rightLayerId:
+        patch.rightLayerId === undefined
+          ? baseSwipe.rightLayerId
+          : mapLayerIdFromCloudId(patch.rightLayerId),
       positionPct:
         typeof patch.positionPct === "number"
           ? clamp(patch.positionPct, 2, 98)
-          : current.cloud.swipe.positionPct,
+          : baseSwipe.positionPct,
     };
-    const swipeableLayers = current.cloud.layers.filter((l) =>
-      Boolean(l.tileUrlTemplate || l.previewDataUrl),
-    );
+    // Auto-hydrate the L/R pair from raster cloud layers when enabling without
+    // explicit slots (mirrors the previous cloud-side auto-fill behavior).
     if (
       merged.enabled &&
       (!merged.leftLayerId || !merged.rightLayerId) &&
-      swipeableLayers.length >= 2
+      rasterCloudSlots.length >= 2
     ) {
-      merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
-      merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
+      merged.leftLayerId = merged.leftLayerId ?? rasterCloudSlots[1];
+      merged.rightLayerId = merged.rightLayerId ?? rasterCloudSlots[0];
     }
-    finalSwipe = merged;
-    return {
-      ...current,
-      cloud: {
-        ...current.cloud,
-        swipe: merged,
-      },
+    const enabled = Boolean(
+      merged.enabled &&
+      merged.leftLayerId &&
+      merged.rightLayerId &&
+      merged.leftLayerId !== merged.rightLayerId,
+    );
+    const nextSwipe: MapSwipeState = {
+      ...merged,
+      enabled,
     };
+    // Registry FIRST, then unified view inside runRegistryBatch so subscribers
+    // fire ONCE with the fresh swipe state.
+    mirrorSwipeToRegistry(workspaceId, nextSwipe);
+    updateWorkspace(workspaceId, (cur) =>
+      sameMapSwipe(cur.swipe, nextSwipe) ? null : { ...cur, swipe: nextSwipe },
+    );
   });
-  if (finalSwipe) {
-    setRegistrySwipeState(workspaceId, finalSwipe);
-  }
 }
 
 export function zoomToWorkspaceCloudBbox(
   bbox: [number, number, number, number],
   workspaceId: MapWorkspaceId = "manual",
 ): void {
-  updateWorkspace(workspaceId, (current) => ({
-    ...current,
-    cloud: {
-      ...current.cloud,
-      zoomTarget: {
-        bbox: [...bbox] as [number, number, number, number],
-        nonce: nextFocusSequence(),
-      },
-    },
-  }));
+  requestRegistryZoomToBbox(workspaceId, bbox, null, nextFocusSequence());
 }
 
 export function resetWorkspaceCloudLayers(workspaceId: MapWorkspaceId): void {
+  invalidateCloudSnapshotCache([workspaceId]);
   resetRegistryWorkspace(workspaceId);
-  if (!storeSnapshot.workspaces[workspaceId]) return;
-  updateWorkspace(workspaceId, (current) => ({
-    ...current,
-    cloud: createEmptyCloudSnapshot(),
-  }));
 }
 
 export function migrateWorkspaceCloudLayers(
@@ -1459,37 +1476,11 @@ export function migrateWorkspaceCloudLayers(
   toWorkspaceId: MapWorkspaceId,
 ): void {
   if (fromWorkspaceId === toWorkspaceId) return;
+  // Registry migration moves every layer (cloud, local, compute, InSAR deck)
+  // plus swipe and zoom state atomically; the derived cloud view follows and
+  // its cache entries are dropped so stale snapshots can never survive.
+  invalidateCloudSnapshotCache([fromWorkspaceId, toWorkspaceId]);
   migrateRegistryWorkspace(fromWorkspaceId, toWorkspaceId);
-  const src = getWorkspaceCloudSnapshot(fromWorkspaceId);
-  if (src.layers.length === 0) return;
-  const clonedSrcLayers = src.layers.map(deepCloneCloudLayer);
-  const srcIds = new Set(clonedSrcLayers.map((l) => l.id));
-  updateWorkspace(toWorkspaceId, (dst) => {
-    const mergedLayers = [
-      ...clonedSrcLayers,
-      ...dst.cloud.layers.filter((l) => !srcIds.has(l.id)),
-    ];
-    return {
-      ...dst,
-      cloud: {
-        layers: mergedLayers,
-        swipe: src.swipe.enabled ? { ...src.swipe } : dst.cloud.swipe,
-        zoomTarget: src.zoomTarget
-          ? {
-              ...src.zoomTarget,
-              bbox: [...src.zoomTarget.bbox] as [number, number, number, number],
-            }
-          : dst.cloud.zoomTarget,
-      },
-    };
-  });
-  // Clear only the legacy cloud bucket of fromWorkspaceId (registry already migrated atomically)
-  if (storeSnapshot.workspaces[fromWorkspaceId]) {
-    updateWorkspace(fromWorkspaceId, (current) => ({
-      ...current,
-      cloud: createEmptyCloudSnapshot(),
-    }));
-  }
 }
 
 /**
@@ -1526,61 +1517,47 @@ function computeUnionCloudBbox(
     : null;
 }
 
+/**
+ * Explicit Copy-on-Handoff helper: deep-clones cloud / vector / local GIS layers
+ * (and active swipe pair if present) from an Agent session workspace into `"manual"`
+ * with zero shared mutable references. Subsequent edits, deletions, or turn-reverts
+ * in the source Agent workspace never affect `"manual"`.
+ */
 export function copyWorkspaceCloudLayersToManual(
   sourceWorkspaceId: MapWorkspaceId,
 ): number {
   if (sourceWorkspaceId === "manual") return 0;
-  copyRegistryWorkspaceTo(sourceWorkspaceId, "manual", { clearTurnSeq: true });
-  const src = getWorkspaceCloudSnapshot(sourceWorkspaceId);
-  if (src.layers.length === 0) return 0;
-  const clonedLayers: CloudMapLayerItem[] = src.layers.map((layer) => {
-    const copy = deepCloneCloudLayer(layer);
-    copy.createdAtEventSeq = null;
-    return copy;
+  // Registry copy-on-handoff deep-clones every layer (cloud, local, compute,
+  // InSAR deck) plus swipe state into "manual" with zero shared references.
+  const copiedCount = copyRegistryWorkspaceTo(sourceWorkspaceId, "manual", {
+    clearTurnSeq: true,
   });
-  const copiedIds = new Set(clonedLayers.map((l) => l.id));
-  const unionBbox = computeUnionCloudBbox(clonedLayers);
-  updateWorkspace("manual", (dst) => {
-    const remainingDst = dst.cloud.layers.filter((l) => !copiedIds.has(l.id));
-    const nextSwipe = src.swipe.enabled ? { ...src.swipe } : dst.cloud.swipe;
-    const focusNonce = unionBbox ? nextFocusSequence() : 0;
-    const nextZoomTarget = unionBbox
-      ? {
-          bbox: unionBbox,
-          nonce: focusNonce,
-          sourceKind: clonedLayers[0]?.sourceKind,
-        }
-      : dst.cloud.zoomTarget;
-    const nextViewportCommand = unionBbox
-      ? {
-          nonce: focusNonce,
-          bbox: {
-            west: unionBbox[0],
-            south: unionBbox[1],
-            east: unionBbox[2],
-            north: unionBbox[3],
-            crs: "EPSG:4326",
-          },
-          layerId: clonedLayers[0]?.id,
-        }
-      : dst.viewportCommand;
-    return {
-      ...dst,
-      viewportCommand: nextViewportCommand,
-      cloud: {
-        layers: [...clonedLayers, ...remainingDst],
-        swipe: nextSwipe,
-        zoomTarget: nextZoomTarget,
-      },
-    };
-  });
-  return clonedLayers.length;
+  if (copiedCount === 0) return 0;
+  // Focus the manual viewport on the copied extent (store-level zoom command).
+  const manualCloud = deriveCloudSnapshot("manual");
+  const unionBbox = computeUnionCloudBbox(manualCloud.layers);
+  if (unionBbox) {
+    requestZoomToBbox(
+      "manual",
+      {
+        west: unionBbox[0],
+        south: unionBbox[1],
+        east: unionBbox[2],
+        north: unionBbox[3],
+        crs: "EPSG:4326",
+      } as Bbox,
+      manualCloud.layers[0]?.id ?? null,
+    );
+  }
+  // The registry bridge notifies store subscribers with the fresh snapshot.
+  return copiedCount;
 }
 
 /**
  * Atomic turn-revert rollback for session-scoped layers across ALL sourceKinds:
  * Removes all layers in `workspaceId` whose `createdAtEventSeq / agentTurnSeq >= beforeSeq`
- * and clears any dangling swipe references pointing to removed layers.
+ * (registry single source of truth) and drops the matching unified-stack rows so
+ * no dangling swipe or inspector references survive.
  */
 export function truncateWorkspaceCloudLayersFromSeq(
   workspaceId: MapWorkspaceId,
@@ -1589,45 +1566,27 @@ export function truncateWorkspaceCloudLayersFromSeq(
   if (!Number.isFinite(beforeSeq) || beforeSeq < 0) return [];
   const registryRemoved = truncateRegistryWorkspaceFromSeq(workspaceId, beforeSeq);
   const removedSet = new Set<string>(registryRemoved);
-  updateWorkspace(workspaceId, (current) => {
-    const kept: CloudMapLayerItem[] = [];
-    let cloudRemoved = false;
-    for (const layer of current.cloud.layers) {
-      if (
-        typeof layer.createdAtEventSeq === "number" &&
-        Number.isFinite(layer.createdAtEventSeq) &&
-        layer.createdAtEventSeq >= beforeSeq
-      ) {
-        removedSet.add(layer.id);
-        cloudRemoved = true;
-      } else {
-        kept.push(layer);
+  if (removedSet.size > 0) {
+    updateWorkspace(workspaceId, (current) => {
+      const nextLayersById: Record<string, MapLayerRecord> = {};
+      for (const [id, rec] of Object.entries(current.layersById)) {
+        if (
+          removedSet.has(id) ||
+          (rec.source.geeLayerId && removedSet.has(rec.source.geeLayerId))
+        ) {
+          continue;
+        }
+        nextLayersById[id] = rec;
       }
-    }
-    if (!cloudRemoved && removedSet.size === 0) return null;
-    const nextLayersById: Record<string, MapLayerRecord> = {};
-    for (const [id, rec] of Object.entries(current.layersById)) {
-      if (
-        removedSet.has(id) ||
-        (rec.source.geeLayerId && removedSet.has(rec.source.geeLayerId))
-      ) {
-        continue;
-      }
-      nextLayersById[id] = rec;
-    }
-    const nextOrdered = current.orderedLayerIds.filter((id) => Boolean(nextLayersById[id]));
-    return {
-      ...current,
-      orderedLayerIds: nextOrdered,
-      layersById: nextLayersById,
-      swipe: reconcileSwipe(current.swipe, nextLayersById),
-      cloud: {
-        ...current.cloud,
-        layers: kept,
-        swipe: reconcileCloudSwipe(current.cloud.swipe, kept),
-      },
-    };
-  });
+      const nextOrdered = current.orderedLayerIds.filter((id) => Boolean(nextLayersById[id]));
+      return {
+        ...current,
+        orderedLayerIds: nextOrdered,
+        layersById: nextLayersById,
+        swipe: reconcileSwipe(current.swipe, nextLayersById),
+      };
+    });
+  }
   return Array.from(removedSet);
 }
 
@@ -1638,6 +1597,7 @@ export function resetWorkspaceLayers(workspaceId: MapWorkspaceId): void {
 
 export function resetMapLayerStoreForTest(): void {
   resetMapLayerRegistryForTest();
+  cloudSnapshotCache.clear();
   storeSnapshot = {
     schemaVersion: 1,
     workspaces: {

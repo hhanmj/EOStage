@@ -798,6 +798,13 @@ export function truncateWorkspaceGeeLayersFromSeq(
   return truncateWorkspaceCloudLayersFromSeq(workspaceId, beforeSeq);
 }
 
+/**
+ * Registers a GIS layer (GEE cloud, local raster/vector, or geo-compute
+ * output) directly through the unified registry with an EXPLICIT sourceKind
+ * resolved by the legacy adapter — local and compute layers are never
+ * smuggled behind a `gee:` cloud shell. The registry is the single source of
+ * truth; the legacy cloud snapshot is derived from it on read.
+ */
 export function pushGeeMapLayer(
   input: Omit<GeeMapLayerItem, "visible" | "opacity" | "pinned"> & {
     visible?: boolean;
