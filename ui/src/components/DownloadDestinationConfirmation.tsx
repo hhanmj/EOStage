@@ -400,10 +400,13 @@ export function DownloadDestinationConfirmation({
   }, [draft, state.status, onOutputRootChange]);
   const isAllMatchPreviewLoading =
     state.status !== "idle" ? Boolean(state.draft.allMatchPreviewLoading) : false;
+  const incomingAllMatchPreviewLoading =
+    draft.selectionScope === "all_matching" && Boolean(draft.allMatchPreviewLoading);
   useEffect(() => {
     if (
       draft.selectionScope !== "all_matching" ||
       !draft.allMatchPreview ||
+      incomingAllMatchPreviewLoading ||
       state.status === "idle" ||
       state.status === "submitting"
     ) {
@@ -430,6 +433,7 @@ export function DownloadDestinationConfirmation({
     draft.selectionScope,
     draft.allMatchPreview,
     draft.allMatchPredicate,
+    incomingAllMatchPreviewLoading,
     state.status,
     isAllMatchPreviewLoading,
   ]);
@@ -525,7 +529,7 @@ export function DownloadDestinationConfirmation({
   const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
   const allMatchPreviewLoading =
     activeDraftForDisplay.selectionScope === "all_matching" &&
-    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
+    (Boolean(activeDraftForDisplay.allMatchPreviewLoading) || incomingAllMatchPreviewLoading);
   const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
   const allMatchAuthoritativeBurstScenes = useMemo<SceneRow[]>(() => {
     if (!isAllMatchingScope || !activeAllMatchPreview?.s1_burst_items?.length) {

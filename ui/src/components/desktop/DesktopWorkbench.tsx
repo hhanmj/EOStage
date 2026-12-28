@@ -235,6 +235,7 @@ import {
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
 import { resolveFinalCompanionBurstScenes } from "@/lib/s1BurstSafePlanFallback";
+import { projectExtraS1EsdBurstInputs } from "@/lib/extraS1EsdBurstInput";
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft, type DownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { DesktopBhoonidhiAccountPanel, DesktopCdseAccountPanel, DesktopEarthdataAccountPanel, DesktopUsgsAccountPanel } from "./DesktopAccountPanels";
@@ -9042,7 +9043,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
               ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
               ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
-                ? { extra_s1_esd_bursts: [...extraS1EsdBursts] }
+                ? { extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(extraS1EsdBursts) }
                 : {}),
             })
           : await createTask(batchId, revision, itemIds, {
@@ -9054,7 +9055,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
           ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
           ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
-            ? { extra_s1_esd_bursts: [...extraS1EsdBursts] }
+            ? { extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(extraS1EsdBursts) }
             : {}),
         });
       }

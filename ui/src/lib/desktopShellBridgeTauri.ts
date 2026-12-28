@@ -50,6 +50,7 @@ import { canonicalDemIdentityTimestamp } from "./demIdentityTimestamp.ts";
 import { parseOpticalDeliveryAdmission } from "./opticalDeliveryAdmission.ts";
 import { isCredentialEditorField, validCredentialEditorValue } from "./credentialEditor.ts";
 import { parseOpticalPreparation, type OpticalPreparationResult } from "./opticalPreparation.ts";
+import { projectExtraS1EsdBurstInputs } from "./extraS1EsdBurstInput.ts";
 import { validSentinel2BandKeys, validSentinel2L1cBandKeys } from "./sentinel2BandSelection.ts";
 import type {
   DesktopAppInfo,
@@ -5490,8 +5491,21 @@ export function createTauriDesktopShellBridge(
           dependencies.invoke("application_cancel_catalog_search", { requestId }) as Promise<SearchCancelOutcome>,
         batchPage: (batchId: string, revision: number, page: number, pageSize: number) =>
           dependencies.invoke("application_batch_page", { batchId, revision, page, pageSize }) as Promise<StoreBatchPage>,
-        createTask: (batchId: string, revision: number, itemIds: string[], options: CreateTaskOptions) =>
-          dependencies.invoke("application_create_task", { batchId, revision, itemIds, options }) as Promise<TaskRef>,
+        createTask: (batchId: string, revision: number, itemIds: string[], options: CreateTaskOptions) => {
+          const normalizedOptions =
+            Array.isArray(options?.extra_s1_esd_bursts) && options.extra_s1_esd_bursts.length > 0
+              ? {
+                  ...options,
+                  extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(options.extra_s1_esd_bursts),
+                }
+              : options;
+          return dependencies.invoke("application_create_task", {
+            batchId,
+            revision,
+            itemIds,
+            options: normalizedOptions,
+          }) as Promise<TaskRef>;
+        },
         previewAllMatchTask: async (request) => {
           const excluded = Array.isArray(request.excluded_item_ids) ? request.excluded_item_ids : [];
           const rawPredicate = request.predicate;
@@ -5627,7 +5641,7 @@ export function createTauriDesktopShellBridge(
             options.group_by_track_subdir = true;
           }
           if (Array.isArray(request.extra_s1_esd_bursts) && request.extra_s1_esd_bursts.length > 0) {
-            options.extra_s1_esd_bursts = request.extra_s1_esd_bursts;
+            options.extra_s1_esd_bursts = projectExtraS1EsdBurstInputs(request.extra_s1_esd_bursts);
           }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {

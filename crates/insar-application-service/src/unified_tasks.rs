@@ -7432,4 +7432,52 @@ mod all_match_tests {
             ])
         );
     }
+
+    #[test]
+    fn extra_s1_esd_burst_input_accepts_projected_shape_and_rejects_lookup_only_fields() {
+        let projected = json!({
+            "product_id": "S1A_052652_IW2_20240115T012348_VV_ABCD-BURST",
+            "anchor_source_item_id": "S1A_052651_IW2_20240115T012345_VV_ABCD-BURST",
+            "parent_scene_id": "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_2222",
+            "platform": "S1A",
+            "acquisition_datetime": "2024-01-15T01:23:48Z",
+            "relative_orbit": 84,
+            "pass_direction": "ASCENDING",
+            "subswath": "IW2",
+            "polarization": "VV",
+            "relative_burst_id": 52652,
+            "absolute_burst_id": 999002,
+            "full_burst_id": "084_052652_IW2",
+            "burst_index": 1,
+            "tiff_url": format!("https://{TEST_ASF_BURST_HOST}/scene/burst.tiff"),
+            "tiff_file_name": "burst.tiff",
+            "tiff_size_bytes": 2048,
+            "xml_url": format!("https://{TEST_ASF_BURST_HOST}/scene/burst.xml"),
+            "xml_file_name": "burst.xml",
+            "xml_size_bytes": 512,
+            "footprint_geojson": {
+                "type": "Polygon",
+                "coordinates": [[[110.0, 29.0], [110.5, 29.0], [110.5, 29.5], [110.0, 29.5], [110.0, 29.0]]]
+            },
+            "bbox": [110.0, 29.0, 110.5, 29.5]
+        });
+        let parsed: ExtraS1EsdBurstInput = serde_json::from_value(projected.clone())
+            .expect("projected ExtraS1EsdBurstInput payload must deserialize cleanly");
+        assert_eq!(parsed.relative_orbit, Some(84));
+        assert_eq!(parsed.bbox, Some([110.0, 29.0, 110.5, 29.5]));
+
+        for forbidden_key in ["direction", "acquisition_date"] {
+            let mut raw_lookup = projected.clone();
+            raw_lookup
+                .as_object_mut()
+                .unwrap()
+                .insert(forbidden_key.to_owned(), json!("unexpected"));
+            let err = serde_json::from_value::<ExtraS1EsdBurstInput>(raw_lookup)
+                .expect_err("lookup-only field must be rejected by deny_unknown_fields");
+            assert!(
+                err.to_string().contains(forbidden_key),
+                "unexpected serde error for {forbidden_key}: {err}"
+            );
+        }
+    }
 }

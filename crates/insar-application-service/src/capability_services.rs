@@ -1357,20 +1357,25 @@ impl ApplicationService {
             && !extra_scene_bboxes.is_empty()
         {
             for [w, s, e, n] in &extra_scene_bboxes {
-                effective_west = effective_west.min(*w);
+                let (next_west, next_east) =
+                    expand_longitude_interval_with_scene(effective_west, effective_east, *w, *e);
+                effective_west = next_west;
+                effective_east = next_east;
                 effective_south = effective_south.min(*s);
-                effective_east = effective_east.max(*e);
                 effective_north = effective_north.max(*n);
             }
-            let expanded_window = insar_core::BBox {
-                west: effective_west,
-                south: effective_south,
-                east: effective_east,
-                north: effective_north,
-                crs: "EPSG:4326".to_owned(),
-            };
-            super::validate_capability_windows(std::slice::from_ref(&expanded_window))?;
-            processing_windows = vec![super::capability_window_value(&expanded_window)];
+            let expanded_windows = super::buffered_capability_windows(
+                effective_west,
+                effective_east,
+                effective_south,
+                effective_north,
+                0.0,
+            )?;
+            super::validate_capability_windows(&expanded_windows)?;
+            processing_windows = expanded_windows
+                .iter()
+                .map(super::capability_window_value)
+                .collect::<Vec<_>>();
         }
         let scene_ids = scenes
             .iter()
@@ -1845,6 +1850,34 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
     Ok(json!({"type": "MultiPolygon", "coordinates": polygons}))
 }
 
+fn expand_longitude_interval_with_scene(
+    west: f64,
+    east: f64,
+    scene_west: f64,
+    scene_east: f64,
+) -> (f64, f64) {
+    let unwrapped_scene_east = if scene_west <= scene_east {
+        scene_east
+    } else {
+        scene_east + 360.0
+    };
+    let current_center = (west + east) * 0.5;
+    let scene_center = (scene_west + unwrapped_scene_east) * 0.5;
+    let base_k = ((current_center - scene_center) / 360.0).round() as i32;
+    let mut best = (west, east, f64::INFINITY, i32::MAX);
+    for k in [base_k - 1, base_k, base_k + 1] {
+        let shift = f64::from(k) * 360.0;
+        let cand_west = west.min(scene_west + shift);
+        let cand_east = east.max(unwrapped_scene_east + shift);
+        let width = cand_east - cand_west;
+        let abs_k = k.abs();
+        if width < best.2 || ((width - best.2).abs() < 1e-12 && abs_k < best.3) {
+            best = (cand_west, cand_east, width, abs_k);
+        }
+    }
+    (best.0, best.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService};
@@ -2144,5 +2177,22 @@ mod tests {
 
         let wrong_provider = make_batch("asf.nasa.earthdata", "SENTINEL-1", "SENTINEL-1");
         assert!(!super::gacos_sentinel1_source_batch(&wrong_provider));
+    }
+
+    #[test]
+    fn expand_longitude_interval_preserves_minimal_wrapped_span() {
+        // New Zealand (166..185) + west-side scene (165..172) + east-side scene (-179..-174)
+        let (w1, e1) = super::expand_longitude_interval_with_scene(166.0, 185.0, 165.0, 172.0);
+        assert_eq!((w1, e1), (165.0, 185.0));
+        let (w2, e2) = super::expand_longitude_interval_with_scene(w1, e1, -179.0, -174.0);
+        assert_eq!((w2, e2), (165.0, 186.0));
+
+        // Non-crossing AOI near +180 expanded by scene across antimeridian in [-180, 0]
+        let (w3, e3) = super::expand_longitude_interval_with_scene(175.0, 179.0, -179.5, -177.0);
+        assert_eq!((w3, e3), (175.0, 183.0));
+
+        // Ordinary non-crossing AOI + scene stays unwrapped in place
+        let (w4, e4) = super::expand_longitude_interval_with_scene(108.0, 116.0, 107.0, 117.0);
+        assert_eq!((w4, e4), (107.0, 117.0));
     }
 }

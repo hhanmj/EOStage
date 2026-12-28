@@ -1937,3 +1937,129 @@ test("Visual QA Round 1: en and ja dynamic save mode, calm resolved banner, and 
   }
 });
 
+test("all_matching confirm stays disabled while filtered preview is loading and re-enables on resolve", async () => {
+  setCurrentLocale("zh-CN");
+  const initialPreview = {
+    batch_id: "batch-all-match-loading-guard",
+    revision: 1,
+    batch_total_count: 5,
+    matched_count: 5,
+    excluded_count: 0,
+    skipped_active_count: 0,
+    rejected_count: 0,
+    admissible_count: 5,
+    known_bytes: 5000,
+    unknown_size_count: 0,
+    selection_digest: "digest-all-5",
+    track_summaries: [
+      { relative_orbit: 84, pass_direction: "ASCENDING", count: 3, admissible_count: 3 },
+      { relative_orbit: 157, pass_direction: "DESCENDING", count: 2, admissible_count: 2 },
+    ],
+  };
+  const filteredPreview = {
+    ...initialPreview,
+    matched_count: 2,
+    admissible_count: 2,
+    known_bytes: 2000,
+    selection_digest: "digest-track-157",
+    track_summaries: [
+      { relative_orbit: 157, pass_direction: "DESCENDING", count: 2, admissible_count: 2 },
+    ],
+  };
+  const makeDraft = (opts: {
+    preview: typeof initialPreview;
+    predicate?: { version: number; relative_orbit?: number; orbit_direction?: "ascending" | "descending" } | null;
+    loading: boolean;
+  }) =>
+    createDownloadAcquisitionDraft({
+      sourceBatchId: "batch-all-match-loading-guard",
+      sourceBatchRevision: 1,
+      selectionScope: "all_matching",
+      selectedProductIds: [],
+      selectedProductCount: opts.preview.admissible_count,
+      allMatchPreview: opts.preview,
+      allMatchPredicate: opts.predicate ?? null,
+      allMatchPreviewLoading: opts.loading,
+      destinationPrefill: "/data/s1-loading-guard",
+      layout: "direct",
+      taskPolicy: "manual",
+      concurrency: 2,
+      acquisition: {
+        kind: "burst",
+        frozenParameters: { reconstruct_safe: false },
+      },
+    });
+
+  let confirmed: ConfirmedDownloadTaskDraft | null = null;
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeDraft({ preview: initialPreview, predicate: null, loading: false }),
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmed = c;
+      },
+    }),
+  );
+
+  const confirmBtn = screen.getByRole("button", { name: /创建下载任务/ }) as HTMLButtonElement;
+  assert.equal(confirmBtn.disabled, false);
+
+  // User clicks Track 157; parent updates predicate and sets loading=true while keeping stale preview.
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T157_DESC"));
+    view.rerender(
+      React.createElement(DownloadDestinationConfirmation, {
+        draft: makeDraft({
+          preview: initialPreview,
+          predicate: { version: 1, relative_orbit: 157, orbit_direction: "descending" },
+          loading: true,
+        }),
+        chooseDirectory: async () => null,
+        onCancel: () => {},
+        onConfirm: async (c) => {
+          confirmed = c;
+        },
+      }),
+    );
+  });
+
+  // Must remain disabled while allMatchPreviewLoading=true so stale digest cannot be submitted.
+  assert.equal(confirmBtn.disabled, true);
+  await act(async () => {
+    fireEvent.click(confirmBtn);
+  });
+  assert.equal(confirmed, null);
+
+  // Once filtered preview resolves (loading=false + updated digest), confirm re-enables with fresh digest.
+  await act(async () => {
+    view.rerender(
+      React.createElement(DownloadDestinationConfirmation, {
+        draft: makeDraft({
+          preview: filteredPreview,
+          predicate: { version: 1, relative_orbit: 157, orbit_direction: "descending" },
+          loading: false,
+        }),
+        chooseDirectory: async () => null,
+        onCancel: () => {},
+        onConfirm: async (c) => {
+          confirmed = c;
+        },
+      }),
+    );
+  });
+
+  await waitFor(() => {
+    assert.equal(confirmBtn.disabled, false);
+  });
+  await act(async () => {
+    fireEvent.click(confirmBtn);
+  });
+  await waitFor(() => {
+    assert.ok(confirmed !== null);
+  });
+  assert.equal(confirmed!.allMatchPreview?.selection_digest, "digest-track-157");
+  assert.equal(confirmed!.allMatchPreview?.admissible_count, 2);
+  view.unmount();
+});
+

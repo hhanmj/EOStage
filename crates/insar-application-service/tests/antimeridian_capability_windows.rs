@@ -1699,3 +1699,142 @@ fn multi_page_all_matching_track_filter_resolves_page2_companion_dem_gacos_and_s
             < 1e-6
     );
 }
+
+#[test]
+fn gacos_expand_aoi_to_scenes_preserves_antimeridian_split_windows() {
+    let temp = TempStore::new("nz-gacos-expand-scenes");
+    let (service, _port) = service(&temp);
+    let geometry = fixture("new-zealand");
+    bind(
+        &service,
+        geometry.clone(),
+        "New Zealand",
+        vec![-179.0, -47.0, 179.0, -34.0],
+    );
+
+    let make_candidate = |scene_id: &str, acq_dt: &str, bbox: [f64; 4]| {
+        let item_id = format!("ASF::SLC-BURST::{scene_id}");
+        let download_href = format!("https://datapool.asf.alaska.edu/BURST/{scene_id}.tiff");
+        let mut meta = Map::new();
+        meta.insert("provider".to_owned(), json!("asf.catalog"));
+        meta.insert("dataset".to_owned(), json!("SLC-BURST"));
+        meta.insert("product_family".to_owned(), json!("BURST"));
+        meta.insert("product_id".to_owned(), json!(scene_id));
+        meta.insert("scene_id".to_owned(), json!(scene_id));
+        meta.insert("relative_orbit".to_owned(), json!(84));
+        meta.insert("pass_direction".to_owned(), json!("ASCENDING"));
+        meta.insert("polarization".to_owned(), json!("VV"));
+        meta.insert("subswath".to_owned(), json!("IW1"));
+        meta.insert("platform".to_owned(), json!("Sentinel-1A"));
+        meta.insert("download_url".to_owned(), json!(download_href.clone()));
+        meta.insert("bbox".to_owned(), json!(bbox));
+        insar_core::SnapshotItem {
+            item_id,
+            provider_id: "asf.catalog".to_owned(),
+            display_name: scene_id.to_owned(),
+            acquisition_datetime: Some(acq_dt.to_owned()),
+            footprint_geojson: None,
+            metadata: meta,
+            payload: json!({
+                "url": download_href,
+                "download_url": download_href,
+                "file_name": format!("{scene_id}.tiff"),
+                "file_size_remote": 1024
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    };
+
+    let batch = insar_core::FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "batch-nz-antimeridian".to_owned(),
+        provider_id: "asf.catalog".to_owned(),
+        created_at: "2026-12-28T00:00:00Z".to_owned(),
+        aoi_name: "New Zealand".to_owned(),
+        aoi_geojson: Some(geometry.clone()),
+        query: json!({"dataset": "SLC-BURST", "provider_id": "asf.catalog"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: None,
+        candidates: vec![
+            make_candidate(
+                "S1A_001001_IW1_20250615T100000_VV_AAAA-BURST",
+                "2025-06-15T10:00:00Z",
+                [165.0, -48.0, 172.0, -40.0],
+            ),
+            make_candidate(
+                "S1A_001002_IW1_20250615T100003_VV_BBBB-BURST",
+                "2025-06-15T10:00:03Z",
+                [-179.0, -46.0, -174.0, -39.0],
+            ),
+        ],
+    };
+    let mut store = insar_store::TaskStore::open(&temp.database).unwrap();
+    store
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            batch,
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: "batch-nz-antimeridian".to_owned(),
+                checked_item_ids: Vec::new(),
+                page_index: 0,
+                page_size: 50,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    drop(store);
+
+    let gacos = service
+        .gacos_plan(&json!({
+            "request_id": "gacos-nz-expand-both-sides",
+            "source_kind": "online_batch",
+            "import_scope": "all",
+            "source_batch_id": "batch-nz-antimeridian",
+            "aoi_geojson": geometry,
+            "aoi_name": "New Zealand",
+            "expand_aoi_to_scenes": true,
+            "output_format": "geotiff",
+            "output_dir": temp.root.join("gacos").to_string_lossy()
+        }))
+        .expect("gacos_plan with expand_aoi_to_scenes across antimeridian must succeed");
+
+    let processing = gacos["plan"]["processing_windows"].as_array().unwrap();
+    assert_eq!(processing.len(), 2);
+    assert_eq!(processing[0]["west"], 165.0);
+    assert_eq!(processing[0]["east"], 180.0);
+    assert_eq!(processing[0]["south"], -48.0);
+    assert_eq!(processing[0]["north"], -34.0);
+    assert_eq!(processing[1]["west"], -180.0);
+    assert_eq!(processing[1]["east"], -174.0);
+    assert_eq!(processing[1]["south"], -48.0);
+    assert_eq!(processing[1]["north"], -34.0);
+
+    let request = gacos["plan"]["request_windows"].as_array().unwrap();
+    assert_eq!(request.len(), 2);
+    assert_eq!(request[0]["west"], 164.95);
+    assert_eq!(request[0]["east"], 180.0);
+    assert_eq!(request[0]["south"], -48.05);
+    assert_eq!(request[0]["north"], -33.95);
+    assert_eq!(request[1]["west"], -180.0);
+    assert_eq!(request[1]["east"], -173.95);
+    assert_eq!(request[1]["south"], -48.05);
+    assert_eq!(request[1]["north"], -33.95);
+    for window in processing.iter().chain(request.iter()) {
+        let west = window["west"].as_f64().unwrap();
+        let east = window["east"].as_f64().unwrap();
+        let south = window["south"].as_f64().unwrap();
+        let north = window["north"].as_f64().unwrap();
+        assert!((-180.0..=180.0).contains(&west));
+        assert!((-180.0..=180.0).contains(&east));
+        assert!(west < east);
+        assert!((-90.0..=90.0).contains(&south));
+        assert!((-90.0..=90.0).contains(&north));
+        assert!(south < north);
+    }
+}
