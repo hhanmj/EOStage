@@ -905,3 +905,163 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
     resetMapLayerRegistryForTest();
   }
 });
+
+test("Slice I2-C P2: concurrent MDOW hillshade and QGIS export never deadlock pending state in either order and MDOW commits live layer props", async () => {
+  const { getMapLayerRegistrySnapshot, resetMapLayerRegistryForTest, selectWorkspaceBucket } =
+    await import("@/lib/mapLayers/mapLayerRegistry");
+  const { getInsarMdowHillshadeLayerId } = await import("@/lib/insarMdowQgisActions");
+  resetMapLayerRegistryForTest();
+
+  let resolveMdow: (() => void) | null = null;
+  let resolveQgis: (() => void) | null = null;
+
+  const invoker = async <T,>(command: string): Promise<T> => {
+    if (command === "generate_mdow_hillshade") {
+      await new Promise<void>((resolve) => {
+        resolveMdow = resolve;
+      });
+      return {
+        png_path: "/tmp/mintpy_hefei/exports/mdow.png",
+        png_data_url: "data:image/png;base64,hillshade==",
+        geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
+        wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
+        width: 512,
+        height: 512,
+        azimuths_deg: [225, 270, 315, 360],
+        altitude_deg: 30,
+        z_factor: 1.5,
+      } as T;
+    }
+    await new Promise<void>((resolve) => {
+      resolveQgis = resolve;
+    });
+    return {
+      package_dir: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei",
+      qgz_path: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz",
+      deformation_layer_rel: "rasters/velocity.tif",
+      deformation_qml_rel: "styles/velocity.qml",
+      deformation_v_max: 45.0,
+      blend_mode: 6,
+      included_layers: ["velocity"],
+    } as T;
+  };
+
+  const baseLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    demPath: "/tmp/mintpy_hefei/dem.tif",
+    deformationTifPath: "/tmp/mintpy_hefei/exports/velocity.tif",
+  };
+
+  const renderHud = (layer: InsarMapOverlayLayer) => (
+    <InsarMapHudAndInspector
+      layer={layer}
+      providerCrs="WGS84"
+      workspaceId="manual"
+      qgisInvoker={invoker}
+      inspectMode="off"
+      pixelData={null}
+      queryingPixel={false}
+      inspectError={null}
+      compareReferenceLalo={null}
+      fitModel="linear"
+      applyingFullRef={false}
+    />
+  );
+
+  // Order 1: Start MDOW first, then start QGIS while MDOW is in-flight
+  const view = render(renderHud(baseLayer));
+  try {
+    const mdowBtn = view.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
+    const qgisBtn = view.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+
+    fireEvent.click(mdowBtn);
+    assert.equal(mdowBtn.disabled, true);
+    assert.equal(qgisBtn.disabled, false);
+
+    fireEvent.click(qgisBtn);
+    assert.equal(mdowBtn.disabled, true);
+    assert.equal(qgisBtn.disabled, true);
+
+    await act(async () => {
+      resolveQgis?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      assert.equal(qgisBtn.disabled, false);
+      assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null);
+    });
+    assert.equal(mdowBtn.disabled, true);
+
+    await act(async () => {
+      resolveMdow?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      assert.equal(mdowBtn.disabled, false);
+      assert.equal(mdowBtn.getAttribute("aria-pressed"), "true");
+    });
+
+    // Order 2: Start QGIS first, then toggle MDOW off and back on while QGIS is in-flight
+    fireEvent.click(view.getByTestId("insar-map-qgis-card-dismiss-btn"));
+    resolveQgis = null;
+    resolveMdow = null;
+
+    fireEvent.click(qgisBtn);
+    assert.equal(qgisBtn.disabled, true);
+
+    // Turning MDOW off increments mdowGenRef only and must not deadlock QGIS pending
+    fireEvent.click(mdowBtn);
+    assert.equal(mdowBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(qgisBtn.disabled, true);
+
+    // Turning MDOW back on while QGIS is still in-flight, and mutating layer visibility/image mid-flight
+    fireEvent.click(mdowBtn);
+    assert.equal(mdowBtn.disabled, true);
+    assert.equal(qgisBtn.disabled, true);
+
+    view.rerender(
+      renderHud({
+        ...baseLayer,
+        visible: false,
+        opacity: 0.4,
+        pngDataUrl: "data:image/png;base64,UPDATED==",
+      }),
+    );
+
+    await act(async () => {
+      resolveMdow?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      assert.equal(mdowBtn.disabled, false);
+    });
+    assert.equal(qgisBtn.disabled, true);
+
+    // Verify MDOW committed the live (hidden, updated opacity & image) layer state
+    const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    const hillshadeId = getInsarMdowHillshadeLayerId(baseLayer.id);
+    assert.equal(ws.layersById[hillshadeId]?.visible, false);
+    assert.equal(ws.layersById[baseLayer.id]?.visible, false);
+    assert.equal(ws.layersById[baseLayer.id]?.opacity, 0.4);
+    if (ws.layersById[baseLayer.id]?.renderSpec.renderKind === "raster_image") {
+      assert.equal(
+        ws.layersById[baseLayer.id].renderSpec.imageUrl,
+        "data:image/png;base64,UPDATED==",
+      );
+    }
+
+    // Resolving QGIS now must cleanly clear qgisPending and render export card
+    await act(async () => {
+      resolveQgis?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      assert.equal(qgisBtn.disabled, false);
+      assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null);
+    });
+  } finally {
+    view.unmount();
+    cleanup();
+    resetMapLayerRegistryForTest();
+  }
+});

@@ -127,8 +127,9 @@ export async function enableInsarMdowHillshade(params: {
   locale?: string;
   invoker?: QgisInteropInvoker;
   isCurrent?: () => boolean;
+  getCurrentLayer?: () => InsarMapOverlayLayer | null;
 }): Promise<MdowHillshadeResponse> {
-  const { workspaceId, layer, locale, invoker, isCurrent } = params;
+  const { workspaceId, layer, locale, invoker, isCurrent, getCurrentLayer } = params;
   const demPath = resolveInsarDemPath(layer);
   if (!demPath) throw new Error("No DEM path is associated with this InSAR layer.");
   const outputDir = resolveInsarExportsDir(layer);
@@ -141,15 +142,19 @@ export async function enableInsarMdowHillshade(params: {
   );
   if (isCurrent && !isCurrent()) return response;
 
-  const insarProjectId = layer.stackId ?? layer.id;
+  const liveLayer = getCurrentLayer ? getCurrentLayer() : layer;
+  if (!liveLayer || liveLayer.id !== layer.id) return response;
+
+  const liveBbox = toBboxTuple(liveLayer);
+  const insarProjectId = liveLayer.stackId ?? liveLayer.id;
   registerLayer(workspaceId, {
-    id: getInsarMdowHillshadeLayerId(layer.id),
-    title: formatInsarMdowHillshadeTitle(layer.title, locale),
+    id: getInsarMdowHillshadeLayerId(liveLayer.id),
+    title: formatInsarMdowHillshadeTitle(liveLayer.title, locale),
     sourceKind: "insar_deck",
     renderKind: "hillshade_mdow",
     anchorSlot: "raster_bottom",
     bbox: response.wgs84_bbox,
-    visible: layer.visible,
+    visible: liveLayer.visible,
     opacity: 1,
     pinned: false,
     removable: true,
@@ -165,33 +170,33 @@ export async function enableInsarMdowHillshade(params: {
     },
     insarProjectId,
     productKind: "hillshade_mdow",
-    mintpyWorkspaceDir: layer.workspaceDir,
+    mintpyWorkspaceDir: liveLayer.workspaceDir,
     provenance: { operation: "generate_mdow_hillshade", localPath: response.geotiff_path ?? response.png_path, insarProjectId },
   });
 
   registerLayer(workspaceId, {
-    id: layer.id,
-    title: layer.title,
+    id: liveLayer.id,
+    title: liveLayer.title,
     sourceKind: "insar_deck",
     renderKind: "raster_image",
     anchorSlot: "raster_top",
-    bbox: targetBbox,
-    visible: layer.visible,
-    opacity: layer.opacity,
+    bbox: liveBbox,
+    visible: liveLayer.visible,
+    opacity: liveLayer.opacity,
     pinned: false,
     removable: true,
     reorderable: true,
     swipeEligible: true,
-    renderSpec: { renderKind: "raster_image", imageUrl: layer.pngDataUrl, bounds: targetBbox },
+    renderSpec: { renderKind: "raster_image", imageUrl: liveLayer.pngDataUrl, bounds: liveBbox },
     insarProjectId,
-    productKind: layer.layerKind ?? "velocity",
-    colormapSymmetricMaxMmYr: resolveInsarSymmetricVmax(layer),
-    referenceLatLon: layer.referenceLat != null && layer.referenceLon != null ? [layer.referenceLat, layer.referenceLon] : undefined,
-    mintpyWorkspaceDir: layer.workspaceDir,
-    provenance: { operation: `${layer.provenance.engine} · ${layer.provenance.algorithm}`, insarProjectId },
+    productKind: liveLayer.layerKind ?? "velocity",
+    colormapSymmetricMaxMmYr: resolveInsarSymmetricVmax(liveLayer),
+    referenceLatLon: liveLayer.referenceLat != null && liveLayer.referenceLon != null ? [liveLayer.referenceLat, liveLayer.referenceLon] : undefined,
+    mintpyWorkspaceDir: liveLayer.workspaceDir,
+    provenance: { operation: `${liveLayer.provenance.engine} · ${liveLayer.provenance.algorithm}`, insarProjectId },
   });
 
-  setBlendMode(workspaceId, layer.id, "multiply");
+  setBlendMode(workspaceId, liveLayer.id, "multiply");
   return response;
 }
 

@@ -241,3 +241,101 @@ test("Windows verbatim drive-letter paths normalize cleanly while UNC and device
     assert.equal(canExportInsarQgisBundle(blocked), false, `Expected ${blockedWs} to be blocked`);
   }
 });
+
+test("enableInsarMdowHillshade commits latest liveLayer state after await and aborts if layer removed or replaced", async () => {
+  resetMapLayerRegistryForTest();
+  const initialLayer = makeLayer({
+    visible: true,
+    opacity: 0.85,
+    pngDataUrl: "data:image/png;base64,OLD==",
+    boundsWgs84: { west: 116.5, south: 31.2, east: 117.1, north: 31.8 },
+  });
+
+  const mdowPayload = {
+    png_path: "/tmp/insar_ws/exports/mdow.png",
+    png_data_url: "data:image/png;base64,hillshade==",
+    geotiff_path: "/tmp/insar_ws/exports/mdow_hillshade.tif",
+    wgs84_bbox: [116.5, 31.2, 117.1, 31.8] as [number, number, number, number],
+    width: 512,
+    height: 512,
+    azimuths_deg: [225, 270, 315, 360],
+    altitude_deg: 30,
+    z_factor: 1.5,
+  };
+
+  // Case 1: layer mutates visible, opacity, pngDataUrl, and bounds during await
+  let resolveMdow!: () => void;
+  let liveLayer: InsarMapOverlayLayer | null = initialLayer;
+  const invoker: QgisInteropInvoker = async <T,>() => {
+    await new Promise<void>((resolve) => {
+      resolveMdow = resolve;
+    });
+    return mdowPayload as T;
+  };
+
+  const pending = enableInsarMdowHillshade({
+    workspaceId: "manual",
+    layer: initialLayer,
+    invoker,
+    getCurrentLayer: () => liveLayer,
+  });
+
+  liveLayer = {
+    ...initialLayer,
+    visible: false,
+    opacity: 0.35,
+    pngDataUrl: "data:image/png;base64,NEW==",
+    boundsWgs84: { west: 116.6, south: 31.3, east: 117.2, north: 31.9 },
+  };
+  resolveMdow();
+  await pending;
+
+  const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+  const hillshadeId = getInsarMdowHillshadeLayerId(initialLayer.id);
+  assert.equal(ws.layersById[hillshadeId]?.visible, false);
+  const raster = ws.layersById[initialLayer.id];
+  assert.ok(raster);
+  assert.equal(raster.visible, false);
+  assert.equal(raster.opacity, 0.35);
+  assert.equal(raster.style.blendMode, "multiply");
+  assert.deepEqual(raster.bbox, [116.6, 31.3, 117.2, 31.9]);
+  assert.equal(raster.renderSpec.renderKind, "raster_image");
+  if (raster.renderSpec.renderKind === "raster_image") {
+    assert.equal(raster.renderSpec.imageUrl, "data:image/png;base64,NEW==");
+    assert.deepEqual(raster.renderSpec.bounds, [116.6, 31.3, 117.2, 31.9]);
+  }
+
+  // Case 2: layer removed (null) during await -> abort registration
+  resetMapLayerRegistryForTest();
+  liveLayer = initialLayer;
+  const pendingRemoved = enableInsarMdowHillshade({
+    workspaceId: "manual",
+    layer: initialLayer,
+    invoker,
+    getCurrentLayer: () => liveLayer,
+  });
+  liveLayer = null;
+  resolveMdow();
+  await pendingRemoved;
+  assert.equal(
+    Object.keys(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById).length,
+    0,
+  );
+
+  // Case 3: layer replaced with different id during await -> abort registration
+  resetMapLayerRegistryForTest();
+  liveLayer = initialLayer;
+  const pendingReplaced = enableInsarMdowHillshade({
+    workspaceId: "manual",
+    layer: initialLayer,
+    invoker,
+    getCurrentLayer: () => liveLayer,
+  });
+  liveLayer = makeLayer({ id: "insar-vel:stack-02:different" });
+  resolveMdow();
+  await pendingReplaced;
+  assert.equal(
+    Object.keys(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById).length,
+    0,
+  );
+});

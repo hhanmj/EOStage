@@ -296,10 +296,14 @@ export function InsarMapHudAndInspector({
   );
 
   const layerId = layer?.id ?? null;
-  const actionGenRef = useRef(0);
+  const latestLayerRef = useRef<InsarMapOverlayLayer | null>(layer);
+  latestLayerRef.current = layer;
+  const mdowGenRef = useRef(0);
+  const qgisGenRef = useRef(0);
   const activeScopeRef = useRef<string>(`${workspaceId}::${layerId ?? ""}`);
   useEffect(() => {
-    actionGenRef.current += 1;
+    mdowGenRef.current += 1;
+    qgisGenRef.current += 1;
     activeScopeRef.current = `${workspaceId}::${layerId ?? ""}`;
     setMdowPending(false);
     setMdowError(null);
@@ -308,7 +312,8 @@ export function InsarMapHudAndInspector({
     setQgisError(null);
     setQgisResult(null);
     return () => {
-      actionGenRef.current += 1;
+      mdowGenRef.current += 1;
+      qgisGenRef.current += 1;
     };
   }, [workspaceId, layerId]);
 
@@ -349,14 +354,14 @@ export function InsarMapHudAndInspector({
     if (mdowPending) return;
     setMdowError(null);
     if (mdowActive) {
-      actionGenRef.current += 1;
+      mdowGenRef.current += 1;
       disableInsarMdowHillshade({ workspaceId, layerId: layer.id });
       setMdowGeotiffPath(null);
       return;
     }
-    const requestGen = ++actionGenRef.current;
+    const gen = ++mdowGenRef.current;
     const scope = `${workspaceId}::${layer.id}`;
-    const isCurrent = () => actionGenRef.current === requestGen && activeScopeRef.current === scope;
+    const isCurrent = () => mdowGenRef.current === gen && activeScopeRef.current === scope;
     setMdowPending(true);
     try {
       const res = await enableInsarMdowHillshade({
@@ -365,6 +370,7 @@ export function InsarMapHudAndInspector({
         locale,
         invoker: qgisInvoker,
         isCurrent,
+        getCurrentLayer: () => latestLayerRef.current,
       });
       if (isCurrent()) {
         setMdowGeotiffPath(res.geotiff_path ?? null);
@@ -374,7 +380,7 @@ export function InsarMapHudAndInspector({
         setMdowError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (isCurrent()) {
+      if (mdowGenRef.current === gen) {
         setMdowPending(false);
       }
     }
@@ -382,9 +388,9 @@ export function InsarMapHudAndInspector({
 
   const handleExportQgis = async () => {
     if (qgisPending) return;
-    const requestGen = ++actionGenRef.current;
+    const gen = ++qgisGenRef.current;
     const scope = `${workspaceId}::${layer.id}`;
-    const isCurrent = () => actionGenRef.current === requestGen && activeScopeRef.current === scope;
+    const isCurrent = () => qgisGenRef.current === gen && activeScopeRef.current === scope;
     setQgisError(null);
     setQgisPending(true);
     try {
@@ -402,7 +408,7 @@ export function InsarMapHudAndInspector({
         setQgisError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (isCurrent()) {
+      if (qgisGenRef.current === gen) {
         setQgisPending(false);
       }
     }
