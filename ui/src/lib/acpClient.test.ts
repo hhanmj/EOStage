@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  ACP_EVENT_AOI_CHANGED,
   ACP_EVENT_MAP_LAYER_LOAD,
   ACP_EVENT_PERMISSION_REQUEST,
+  ACP_EVENT_SEARCH_UPDATED,
   ACP_EVENT_SESSION_UPDATE,
   acpDiscoverAdapters,
   acpProbeAdapter,
@@ -12,12 +14,16 @@ import {
   acpSessionClose,
   acpSessionPrompt,
   acpSessionStart,
+  onAcpAoiChanged,
   onAcpMapLayerLoad,
   onAcpPermissionRequest,
+  onAcpSearchUpdated,
   onAcpSessionUpdate,
+  type AcpAoiChangedEvent,
   type AcpInvoker,
   type AcpMapLayerLoadEvent,
   type AcpPermissionRequestEvent,
+  type AcpSearchUpdatedEvent,
   type AcpSessionUpdateEvent,
 } from "./acpClient.ts";
 
@@ -266,4 +272,104 @@ test("acpClient event listeners enforce sessionId isolation and wire payload par
   unsubPerm();
   unsubLayer();
   assert.equal(unlistenCount, 3);
+});
+
+test("onAcpAoiChanged and onAcpSearchUpdated enforce session_id isolation and map_scope parity", async () => {
+  const handlers = new Map<string, (ev: { payload: unknown }) => void>();
+  let unlistenCount = 0;
+
+  const fakeListen = async <T>(
+    event: string,
+    handler: (ev: { payload: T }) => void,
+  ) => {
+    handlers.set(event, handler as (ev: { payload: unknown }) => void);
+    return () => {
+      unlistenCount += 1;
+      handlers.delete(event);
+    };
+  };
+
+  const receivedAoi: AcpAoiChangedEvent[] = [];
+  const receivedSearch: AcpSearchUpdatedEvent[] = [];
+
+  const unsubAoi = await onAcpAoiChanged((ev) => receivedAoi.push(ev), {
+    sessionId: "acp-sess-A",
+    listener: fakeListen,
+  });
+  const unsubSearch = await onAcpSearchUpdated(
+    (ev) => receivedSearch.push(ev),
+    { sessionId: "acp-sess-A", listener: fakeListen },
+  );
+
+  assert.equal(ACP_EVENT_AOI_CHANGED, "acp:aoi-changed");
+  assert.equal(ACP_EVENT_SEARCH_UPDATED, "acp:search-updated");
+
+  const emitAoi = handlers.get(ACP_EVENT_AOI_CHANGED)!;
+  emitAoi({
+    payload: {
+      source: "acp_mcp_bridge",
+      session_id: "acp-sess-B",
+      map_scope: "agent:acp-sess-B",
+      working_aoi: {
+        state: "Working",
+        source_kind: "agent_mcp",
+        geometry: { type: "Polygon", coordinates: [] },
+        bbox: [10, 20, 11, 21],
+        crs: "EPSG:4326",
+        display_name: "Other AOI",
+      },
+    },
+  });
+  emitAoi({
+    payload: {
+      source: "acp_mcp_bridge",
+      session_id: "acp-sess-A",
+      map_scope: "agent:acp-sess-A",
+      working_aoi: {
+        state: "Working",
+        source_kind: "agent_mcp",
+        geometry: { type: "Polygon", coordinates: [] },
+        bbox: [103.5, 30.2, 104.2, 30.9],
+        crs: "EPSG:4326",
+        display_name: "ACP Isolated AOI",
+      },
+    },
+  });
+
+  const emitSearch = handlers.get(ACP_EVENT_SEARCH_UPDATED)!;
+  emitSearch({
+    payload: {
+      source: "acp_mcp_bridge",
+      session_id: "acp-sess-B",
+      map_scope: "agent:acp-sess-B",
+      batch_id: "acp-batch-other",
+      aoi_name: "Other AOI",
+      total_items: 4,
+    },
+  });
+  emitSearch({
+    payload: {
+      source: "acp_mcp_bridge",
+      session_id: "acp-sess-A",
+      map_scope: "agent:acp-sess-A",
+      batch_id: "acp-batch-123",
+      aoi_name: "ACP Isolated AOI",
+      total_items: 2,
+    },
+  });
+
+  assert.equal(receivedAoi.length, 1);
+  assert.equal(receivedAoi[0].session_id, "acp-sess-A");
+  assert.equal(receivedAoi[0].map_scope, "agent:acp-sess-A");
+  assert.equal(receivedAoi[0].working_aoi.display_name, "ACP Isolated AOI");
+
+  assert.equal(receivedSearch.length, 1);
+  assert.equal(receivedSearch[0].session_id, "acp-sess-A");
+  assert.equal(receivedSearch[0].map_scope, "agent:acp-sess-A");
+  assert.equal(receivedSearch[0].batch_id, "acp-batch-123");
+  assert.equal(receivedSearch[0].total_items, 2);
+
+  unsubAoi();
+  unsubSearch();
+  assert.equal(unlistenCount, 2);
 });

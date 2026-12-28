@@ -3,8 +3,9 @@
  * local ACP Host (`src-tauri/src/acp_host.rs`).
  *
  * Strictly 1:1 aligned with the 7 `acp_*` Tauri commands and the session-scoped
- * streaming/permission/map events (`acp:session-update`, `acp:permission-request`,
- * `acp:map-layer-load`).
+ * streaming/permission/map/AOI/search events (`acp:session-update`,
+ * `acp:permission-request`, `acp:map-layer-load`, `acp:aoi-changed`,
+ * `acp:search-updated`).
  */
 
 export type AcpUnlistenFn = () => void;
@@ -12,6 +13,8 @@ export type AcpUnlistenFn = () => void;
 export const ACP_EVENT_SESSION_UPDATE = "acp:session-update" as const;
 export const ACP_EVENT_PERMISSION_REQUEST = "acp:permission-request" as const;
 export const ACP_EVENT_MAP_LAYER_LOAD = "acp:map-layer-load" as const;
+export const ACP_EVENT_AOI_CHANGED = "acp:aoi-changed" as const;
+export const ACP_EVENT_SEARCH_UPDATED = "acp:search-updated" as const;
 
 export type AcpAdapterId =
   | "gemini_cli"
@@ -183,6 +186,31 @@ export interface AcpMapLayerLoadEvent {
   layer: AcpMapLayerSpec;
 }
 
+export interface AcpWorkingAoiSpec {
+  state: string;
+  source_kind: string;
+  geometry: Record<string, unknown>;
+  bbox: [number, number, number, number] | number[];
+  crs: string;
+  display_name: string;
+}
+
+export interface AcpAoiChangedEvent {
+  source: string;
+  session_id: string;
+  map_scope: string;
+  working_aoi: AcpWorkingAoiSpec;
+}
+
+export interface AcpSearchUpdatedEvent {
+  source: string;
+  session_id: string;
+  map_scope: string;
+  batch_id: string;
+  aoi_name: string;
+  total_items: number;
+}
+
 export type AcpInvoker = <T>(
   cmd: string,
   args?: Record<string, unknown>,
@@ -305,6 +333,40 @@ export async function onAcpMapLayerLoad(
   const targetSessionId = options?.sessionId;
   return listenFn<AcpMapLayerLoadEvent>(ACP_EVENT_MAP_LAYER_LOAD, (ev) => {
     if (targetSessionId && ev.payload.sessionId !== targetSessionId) {
+      return;
+    }
+    handler(ev.payload);
+  });
+}
+
+/**
+ * Subscribe to `acp:aoi-changed` events, optionally filtered to a single `sessionId`.
+ */
+export async function onAcpAoiChanged(
+  handler: (event: AcpAoiChangedEvent) => void,
+  options?: { sessionId?: string; listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  const listenFn = options?.listener ?? defaultListen;
+  const targetSessionId = options?.sessionId;
+  return listenFn<AcpAoiChangedEvent>(ACP_EVENT_AOI_CHANGED, (ev) => {
+    if (targetSessionId && ev.payload.session_id !== targetSessionId) {
+      return;
+    }
+    handler(ev.payload);
+  });
+}
+
+/**
+ * Subscribe to `acp:search-updated` events, optionally filtered to a single `sessionId`.
+ */
+export async function onAcpSearchUpdated(
+  handler: (event: AcpSearchUpdatedEvent) => void,
+  options?: { sessionId?: string; listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  const listenFn = options?.listener ?? defaultListen;
+  const targetSessionId = options?.sessionId;
+  return listenFn<AcpSearchUpdatedEvent>(ACP_EVENT_SEARCH_UPDATED, (ev) => {
+    if (targetSessionId && ev.payload.session_id !== targetSessionId) {
       return;
     }
     handler(ev.payload);

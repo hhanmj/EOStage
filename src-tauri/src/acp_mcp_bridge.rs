@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,8 @@ use insar_agent::script_artifact::{
 };
 use insar_agent::session::StoreAccess;
 use insar_application_service::{
-    ApplicationCatalogSearchAndFreezeRequest, ApplicationSetWorkingAoiRequest,
+    ApplicationAoiState, ApplicationCatalogSearchAndFreezeRequest, ApplicationWorkingAoi,
+    StoreBatchPageRequest,
 };
 use insar_core::{CatalogSearchQuery, DownloadLayout, SnapshotItem, StoreCreateTaskRequest};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,9 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_SERVER_NAME: &str = "eostage-rs";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MCP_EVENT_MAP_LAYER_LOAD: &str = "acp:map-layer-load";
+pub const MCP_EVENT_AOI_CHANGED: &str = "acp:aoi-changed";
+pub const MCP_EVENT_SEARCH_UPDATED: &str = "acp:search-updated";
+const MAX_SESSION_RECENT_BATCHES: usize = 20;
 pub const MCP_MAX_BODY_BYTES: usize = MAX_JSON_RPC_MESSAGE_BYTES;
 pub const MCP_MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const MCP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -122,7 +126,11 @@ pub trait McpHostBackend: Send + Sync {
     fn set_working_aoi(&self, session_id: &str, args: &Map<String, Value>)
         -> Result<Value, String>;
     fn list_satellite_sources(&self) -> Result<Value, String>;
-    fn search_satellite_scenes(&self, args: &Map<String, Value>) -> Result<Value, String>;
+    fn search_satellite_scenes(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String>;
     fn load_map_layer(&self, session_id: &str, args: &Map<String, Value>) -> Result<Value, String>;
     fn code_runner_write(
         &self,
@@ -929,7 +937,9 @@ pub fn dispatch_mcp_jsonrpc(
                 "eostage_get_workspace_state" => backend.get_workspace_state(),
                 "eostage_set_working_aoi" => backend.set_working_aoi(session_id, arguments),
                 "eostage_list_satellite_sources" => backend.list_satellite_sources(),
-                "eostage_search_satellite_scenes" => backend.search_satellite_scenes(arguments),
+                "eostage_search_satellite_scenes" => {
+                    backend.search_satellite_scenes(session_id, arguments)
+                }
                 "eostage_load_map_layer" => backend.load_map_layer(session_id, arguments),
                 "eostage_code_runner_write" => backend.code_runner_write(session_id, arguments),
                 "eostage_code_runner_run" => backend.code_runner_run(session_id, arguments),
@@ -1661,6 +1671,8 @@ pub struct TauriMcpHostBackend {
     app: tauri::AppHandle,
     workspace_root: PathBuf,
     confirm_handler: Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync>,
+    session_working_aoi: StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: StdMutex<Vec<Value>>,
 }
 
 impl TauriMcpHostBackend {
@@ -1673,6 +1685,8 @@ impl TauriMcpHostBackend {
             app,
             workspace_root,
             confirm_handler,
+            session_working_aoi: StdMutex::new(None),
+            session_recent_batches: StdMutex::new(Vec::new()),
         }
     }
 
@@ -1778,6 +1792,316 @@ impl TauriMcpHostBackend {
     }
 }
 
+fn get_session_workspace_state_inner(
+    svc: &ApplicationServiceState,
+    workspace_root: &Path,
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: &StdMutex<Vec<Value>>,
+) -> Result<Value, String> {
+    let session_aoi = session_working_aoi
+        .lock()
+        .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
+        .clone();
+    // Read-only fallback to the global Manual Workbench AOI snapshot when the
+    // ACP session has not yet set its own private AOI; never writes back globally.
+    let aoi = match session_aoi {
+        Some(private_aoi) => Some(private_aoi),
+        None => svc
+            .working_aoi()
+            .map_err(|e| format!("failed to load working AOI: {e}"))?,
+    };
+    let overview = svc
+        .task_overview()
+        .map_err(|e| format!("failed to load task overview: {e}"))?;
+    let recent_batches = session_recent_batches
+        .lock()
+        .map_err(|_| "session_recent_batches mutex poisoned".to_string())?
+        .clone();
+    Ok(json!({
+        "workspace_root": workspace_root.display().to_string(),
+        "working_aoi": aoi,
+        "task_overview": overview,
+        "search_batch_count": recent_batches.len(),
+        "recent_batches": recent_batches
+    }))
+}
+
+fn set_session_working_aoi_inner<F>(
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_id: &str,
+    args: &Map<String, Value>,
+    emit_event: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str, Value),
+{
+    let bbox_vals = args
+        .get("bbox")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required 'bbox' array [west, south, east, north]".to_string())?;
+    if bbox_vals.len() != 4 {
+        return Err("bbox must contain exactly 4 numbers [west, south, east, north]".to_string());
+    }
+    let mut bbox = Vec::with_capacity(4);
+    for item in bbox_vals {
+        let n = item
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "bbox entries must be finite numbers".to_string())?;
+        bbox.push(n);
+    }
+    let (west, south, east, north) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+        || west >= east
+        || south >= north
+    {
+        return Err("bbox coordinates are out of range or inverted".to_string());
+    }
+
+    let geometry: Map<String, Value> = match args.get("geometry").and_then(Value::as_object) {
+        Some(g) => {
+            validate_geojson_aoi_geometry(g)?;
+            g.clone()
+        }
+        None => {
+            let poly = json!({
+                "type": "Polygon",
+                "coordinates": [[
+                    [west, south],
+                    [east, south],
+                    [east, north],
+                    [west, north],
+                    [west, south]
+                ]]
+            });
+            poly.as_object().cloned().unwrap_or_default()
+        }
+    };
+
+    let display_name = args
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("ACP Working AOI")
+        .to_string();
+    let crs = args
+        .get("crs")
+        .and_then(Value::as_str)
+        .unwrap_or("EPSG:4326")
+        .to_string();
+    let source_kind = args
+        .get("source_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("agent_mcp")
+        .to_string();
+
+    // Strictly session-private: never mutate global Manual Map Workbench SQLite AOI.
+    let saved = ApplicationWorkingAoi {
+        state: ApplicationAoiState::Working,
+        source_kind,
+        geometry,
+        bbox,
+        crs,
+        display_name,
+    };
+    {
+        let mut guard = session_working_aoi
+            .lock()
+            .map_err(|_| "session_working_aoi mutex poisoned".to_string())?;
+        *guard = Some(saved.clone());
+    }
+
+    let map_scope = format!("agent:{session_id}");
+    emit_event(
+        MCP_EVENT_AOI_CHANGED,
+        json!({
+            "source": "acp_mcp_bridge",
+            "session_id": session_id,
+            "map_scope": &map_scope,
+            "working_aoi": &saved
+        }),
+    );
+
+    let mut out = serde_json::to_value(&saved)
+        .map_err(|e| format!("failed to serialize working AOI: {e}"))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(session_id));
+        obj.insert("map_scope".to_string(), json!(map_scope));
+    }
+    Ok(out)
+}
+
+fn search_satellite_scenes_isolated_inner<F>(
+    svc: &ApplicationServiceState,
+    session_working_aoi: &StdMutex<Option<ApplicationWorkingAoi>>,
+    session_recent_batches: &StdMutex<Vec<Value>>,
+    session_id: &str,
+    args: &Map<String, Value>,
+    emit_event: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str, Value),
+{
+    let logical_dataset = args
+        .get("logical_dataset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'logical_dataset'".to_string())?
+        .to_string();
+    let provider_id = args
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'provider_id'".to_string())?
+        .to_string();
+    let native_collection_id = args
+        .get("native_collection_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'native_collection_id'".to_string())?
+        .to_string();
+    let result_limit = args
+        .get("result_limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(25)
+        .clamp(1, 200);
+    let filters = args
+        .get("filters")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Prefer session-private AOI; fall back read-only to global AOI without writing back.
+    let session_aoi = session_working_aoi
+        .lock()
+        .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
+        .clone();
+    let working_aoi = session_aoi.or_else(|| svc.working_aoi().ok().flatten());
+    let aoi_geojson = args
+        .get("aoi_geojson")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| working_aoi.as_ref().map(|a| a.geometry.clone()));
+    let aoi_name = args
+        .get("aoi_name")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| working_aoi.as_ref().map(|a| a.display_name.clone()))
+        .unwrap_or_else(|| "ACP Search AOI".to_string());
+
+    let now_ms = unix_now_ms();
+    let batch_id = format!("acp-batch-{now_ms}");
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let req = ApplicationCatalogSearchAndFreezeRequest {
+        request_id: format!("acp-search-{now_ms}"),
+        search: CatalogSearchQuery {
+            logical_dataset,
+            provider_id,
+            native_collection_id,
+            aoi_geojson: aoi_geojson.clone(),
+            cursor: None,
+            result_limit: Some(result_limit),
+            filters,
+        },
+        batch_id: batch_id.clone(),
+        created_at: created_at.clone(),
+        aoi_name: aoi_name.clone(),
+        aoi_geojson,
+        workbench_page_size: result_limit.min(50),
+    };
+
+    // Non-activating freeze (`activate_workbench = false`): persists the frozen
+    // batch in SQLite for downstream `estimate_download_bytes` / `create_download_task`
+    // while leaving Manual Map Workbench's active batch and `source_views` untouched.
+    let _snapshot = svc
+        .catalog_search_and_freeze_isolated(&req)
+        .map_err(|e| format!("catalog search failed: {e}"))?;
+
+    let batch_page = svc
+        .batch_page(&StoreBatchPageRequest {
+            batch_id: batch_id.clone(),
+            revision: 0,
+            page: 0,
+            page_size: result_limit.min(50),
+        })
+        .ok();
+    let total_items = batch_page.as_ref().map_or(0, |p| p.total_count);
+    let map_scope = format!("agent:{session_id}");
+
+    let batch_summary = json!({
+        "batch_id": &batch_id,
+        "aoi_name": &aoi_name,
+        "total_items": total_items,
+        "created_at": &created_at,
+        "session_id": session_id,
+        "map_scope": &map_scope
+    });
+    {
+        let mut guard = session_recent_batches
+            .lock()
+            .map_err(|_| "session_recent_batches mutex poisoned".to_string())?;
+        guard.insert(0, batch_summary);
+        guard.truncate(MAX_SESSION_RECENT_BATCHES);
+    }
+
+    emit_event(
+        MCP_EVENT_SEARCH_UPDATED,
+        json!({
+            "source": "acp_mcp_bridge",
+            "session_id": session_id,
+            "map_scope": &map_scope,
+            "batch_id": &batch_id,
+            "aoi_name": &aoi_name,
+            "total_items": total_items
+        }),
+    );
+
+    Ok(json!({
+        "session_id": session_id,
+        "map_scope": map_scope,
+        "batch_id": batch_id,
+        "total_items": total_items,
+        "batch": batch_page
+    }))
+}
+
+fn estimate_download_bytes_from_store_access<S: StoreAccess>(
+    store_access: &S,
+    args: &Map<String, Value>,
+) -> Result<Option<u64>, String> {
+    let batch_id = args
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'batch_id'".to_string())?;
+    let selected_ids: Vec<&str> = args
+        .get("selected_item_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required 'selected_item_ids' array".to_string())?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if selected_ids.is_empty() {
+        return Err("selected_item_ids must contain at least one scene ID".to_string());
+    }
+
+    let batch_opt = store_access
+        .with_store(|s| s.load_search_batch(batch_id).map_err(|e| e.to_string()))
+        .map_err(|e| format!("failed to access search batch store: {e}"))?
+        .map_err(|e| format!("failed to load frozen search batch '{batch_id}': {e}"))?;
+    let batch = batch_opt.ok_or_else(|| format!("frozen search batch '{batch_id}' not found"))?;
+
+    let mut total_bytes: u64 = 0;
+    for id in &selected_ids {
+        let item = batch
+            .candidates
+            .iter()
+            .find(|c| c.item_id == *id)
+            .ok_or_else(|| format!("scene '{id}' not found in frozen search batch '{batch_id}'"))?;
+        total_bytes = total_bytes.saturating_add(snapshot_item_full_bytes(item));
+    }
+    Ok(Some(total_bytes))
+}
+
 impl McpHostBackend for TauriMcpHostBackend {
     fn workspace_root(&self) -> PathBuf {
         self.workspace_root.clone()
@@ -1785,36 +2109,12 @@ impl McpHostBackend for TauriMcpHostBackend {
 
     fn get_workspace_state(&self) -> Result<Value, String> {
         let svc = self.app_service()?;
-        let aoi = svc
-            .working_aoi()
-            .map_err(|e| format!("failed to load working AOI: {e}"))?;
-        let overview = svc
-            .task_overview()
-            .map_err(|e| format!("failed to load task overview: {e}"))?;
-        let snapshot = svc
-            .snapshot(false)
-            .map_err(|e| format!("failed to load workspace snapshot: {e}"))?;
-        let recent_batches: Vec<Value> = snapshot
-            .restore
-            .workbench_batch
-            .as_ref()
-            .map(|b| {
-                json!({
-                    "batch_id": b.batch_id,
-                    "aoi_name": b.aoi_name,
-                    "total_items": b.candidates.len(),
-                    "created_at": b.created_at
-                })
-            })
-            .into_iter()
-            .collect();
-        Ok(json!({
-            "workspace_root": self.workspace_root.display().to_string(),
-            "working_aoi": aoi,
-            "task_overview": overview,
-            "search_batch_count": recent_batches.len(),
-            "recent_batches": recent_batches
-        }))
+        get_session_workspace_state_inner(
+            &svc,
+            &self.workspace_root,
+            &self.session_working_aoi,
+            &self.session_recent_batches,
+        )
     }
 
     fn set_working_aoi(
@@ -1822,103 +2122,14 @@ impl McpHostBackend for TauriMcpHostBackend {
         session_id: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, String> {
-        let bbox_vals = args.get("bbox").and_then(Value::as_array).ok_or_else(|| {
-            "missing required 'bbox' array [west, south, east, north]".to_string()
-        })?;
-        if bbox_vals.len() != 4 {
-            return Err(
-                "bbox must contain exactly 4 numbers [west, south, east, north]".to_string(),
-            );
-        }
-        let mut bbox = Vec::with_capacity(4);
-        for item in bbox_vals {
-            let n = item
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| "bbox entries must be finite numbers".to_string())?;
-            bbox.push(n);
-        }
-        let (west, south, east, north) = (bbox[0], bbox[1], bbox[2], bbox[3]);
-        if !(-180.0..=180.0).contains(&west)
-            || !(-180.0..=180.0).contains(&east)
-            || !(-90.0..=90.0).contains(&south)
-            || !(-90.0..=90.0).contains(&north)
-            || west >= east
-            || south >= north
-        {
-            return Err("bbox coordinates are out of range or inverted".to_string());
-        }
-
-        let geometry: Map<String, Value> = match args.get("geometry").and_then(Value::as_object) {
-            Some(g) => {
-                validate_geojson_aoi_geometry(g)?;
-                g.clone()
-            }
-            None => {
-                let poly = json!({
-                    "type": "Polygon",
-                    "coordinates": [[
-                        [west, south],
-                        [east, south],
-                        [east, north],
-                        [west, north],
-                        [west, south]
-                    ]]
-                });
-                poly.as_object().cloned().unwrap_or_default()
-            }
-        };
-
-        let display_name = args
-            .get("display_name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("ACP Working AOI")
-            .to_string();
-        let crs = args
-            .get("crs")
-            .and_then(Value::as_str)
-            .unwrap_or("EPSG:4326")
-            .to_string();
-        let source_kind = args
-            .get("source_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("agent_mcp")
-            .to_string();
-
-        let req = ApplicationSetWorkingAoiRequest {
-            source_kind,
-            geometry,
-            bbox: bbox.clone(),
-            crs,
-            display_name,
-        };
-        let svc = self.app_service()?;
-        let saved = svc
-            .set_working_aoi(&req)
-            .map_err(|e| format!("failed to set working AOI: {e}"))?;
-
-        crate::emit_host_event(
-            &self.app,
-            "workbench:aoi-changed",
-            json!({
-                "source": "acp_mcp_bridge",
-                "sessionId": session_id,
-                "mapScope": format!("agent:{session_id}"),
-                "working_aoi": &saved
-            }),
-        );
-
-        let mut out = serde_json::to_value(&saved)
-            .map_err(|e| format!("failed to serialize working AOI: {e}"))?;
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("session_id".to_string(), json!(session_id));
-            obj.insert(
-                "map_scope".to_string(),
-                json!(format!("agent:{session_id}")),
-            );
-        }
-        Ok(out)
+        set_session_working_aoi_inner(
+            &self.session_working_aoi,
+            session_id,
+            args,
+            |ev, payload| {
+                crate::emit_host_event(&self.app, ev, payload);
+            },
+        )
     }
 
     fn list_satellite_sources(&self) -> Result<Value, String> {
@@ -1936,93 +2147,22 @@ impl McpHostBackend for TauriMcpHostBackend {
         }))
     }
 
-    fn search_satellite_scenes(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let logical_dataset = args
-            .get("logical_dataset")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing required 'logical_dataset'".to_string())?
-            .to_string();
-        let provider_id = args
-            .get("provider_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing required 'provider_id'".to_string())?
-            .to_string();
-        let native_collection_id = args
-            .get("native_collection_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing required 'native_collection_id'".to_string())?
-            .to_string();
-        let result_limit = args
-            .get("result_limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(25)
-            .clamp(1, 200);
-        let filters = args
-            .get("filters")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-
+    fn search_satellite_scenes(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
         let svc = self.app_service()?;
-        let working_aoi = svc.working_aoi().ok().flatten();
-        let aoi_geojson = args
-            .get("aoi_geojson")
-            .and_then(Value::as_object)
-            .cloned()
-            .or_else(|| working_aoi.as_ref().map(|a| a.geometry.clone()));
-        let aoi_name = args
-            .get("aoi_name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| working_aoi.as_ref().map(|a| a.display_name.clone()))
-            .unwrap_or_else(|| "ACP Search AOI".to_string());
-
-        let now_ms = unix_now_ms();
-        let batch_id = format!("acp-batch-{now_ms}");
-        let req = ApplicationCatalogSearchAndFreezeRequest {
-            request_id: format!("acp-search-{now_ms}"),
-            search: CatalogSearchQuery {
-                logical_dataset,
-                provider_id,
-                native_collection_id,
-                aoi_geojson: aoi_geojson.clone(),
-                cursor: None,
-                result_limit: Some(result_limit),
-                filters,
+        search_satellite_scenes_isolated_inner(
+            &svc,
+            &self.session_working_aoi,
+            &self.session_recent_batches,
+            session_id,
+            args,
+            |ev, payload| {
+                crate::emit_host_event(&self.app, ev, payload);
             },
-            batch_id: batch_id.clone(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            aoi_name,
-            aoi_geojson,
-            workbench_page_size: result_limit.min(50),
-        };
-
-        let snapshot = svc
-            .catalog_search_and_freeze(&req)
-            .map_err(|e| format!("catalog search failed: {e}"))?;
-
-        let matched_batch = snapshot
-            .core
-            .workbench
-            .as_ref()
-            .filter(|b| b.batch_id == batch_id);
-        let total_items = matched_batch.map_or(0, |b| b.candidate_count);
-
-        crate::emit_host_event(
-            &self.app,
-            "workbench:search-updated",
-            json!({
-                "source": "acp_mcp_bridge",
-                "batch_id": batch_id,
-                "total_items": total_items
-            }),
-        );
-
-        Ok(json!({
-            "batch_id": batch_id,
-            "total_items": total_items,
-            "batch": matched_batch
-        }))
+        )
     }
 
     fn load_map_layer(&self, session_id: &str, args: &Map<String, Value>) -> Result<Value, String> {
@@ -2234,44 +2374,10 @@ impl McpHostBackend for TauriMcpHostBackend {
     }
 
     fn estimate_download_bytes(&self, args: &Map<String, Value>) -> Result<Option<u64>, String> {
-        let batch_id = args
-            .get("batch_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing required 'batch_id'".to_string())?;
-        let selected_ids: Vec<&str> = args
-            .get("selected_item_ids")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "missing required 'selected_item_ids' array".to_string())?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        if selected_ids.is_empty() {
-            return Err("selected_item_ids must contain at least one scene ID".to_string());
-        }
-
         let host = self.app.try_state::<AgentHostState>().ok_or_else(|| {
             "application store unavailable for server-side download size verification".to_string()
         })?;
-        let batch_opt = host
-            .application()
-            .with_store(|s| s.load_search_batch(batch_id).map_err(|e| e.to_string()))
-            .map_err(|e| format!("failed to access search batch store: {e}"))?
-            .map_err(|e| format!("failed to load frozen search batch '{batch_id}': {e}"))?;
-        let batch =
-            batch_opt.ok_or_else(|| format!("frozen search batch '{batch_id}' not found"))?;
-
-        let mut total_bytes: u64 = 0;
-        for id in &selected_ids {
-            let item = batch
-                .candidates
-                .iter()
-                .find(|c| c.item_id == *id)
-                .ok_or_else(|| {
-                    format!("scene '{id}' not found in frozen search batch '{batch_id}'")
-                })?;
-            total_bytes = total_bytes.saturating_add(snapshot_item_full_bytes(item));
-        }
-        Ok(Some(total_bytes))
+        estimate_download_bytes_from_store_access(host.application(), args)
     }
 
     fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String> {
@@ -2395,7 +2501,11 @@ mod tests {
         fn list_satellite_sources(&self) -> Result<Value, String> {
             Ok(json!({ "sources": ["sentinel1_slc", "nisar_gslc"] }))
         }
-        fn search_satellite_scenes(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        fn search_satellite_scenes(
+            &self,
+            _session_id: &str,
+            _args: &Map<String, Value>,
+        ) -> Result<Value, String> {
             Ok(json!({ "batch_id": "mock-batch-1", "total_items": 3 }))
         }
         fn load_map_layer(
@@ -2845,5 +2955,369 @@ mod tests {
         assert!(!note.contains("MOCK_BASE64_BODY_LINE_1"));
         assert!(note.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(note.contains("trailing"));
+    }
+
+    #[test]
+    fn acp_session_aoi_and_search_stay_isolated_from_manual_workbench() {
+        use crate::compat_worker::CompatWorkerState;
+        use insar_application_service::{ApplicationSetWorkingAoiRequest, UiSmokeLoopbackCatalog};
+
+        struct IsolatedServiceTestBackend {
+            svc: Arc<ApplicationServiceState>,
+            workspace_root: PathBuf,
+            session_working_aoi: StdMutex<Option<ApplicationWorkingAoi>>,
+            session_recent_batches: StdMutex<Vec<Value>>,
+            emitted_events: StdMutex<Vec<(String, Value)>>,
+        }
+
+        impl IsolatedServiceTestBackend {
+            fn new(svc: Arc<ApplicationServiceState>, workspace_root: PathBuf) -> Self {
+                Self {
+                    svc,
+                    workspace_root,
+                    session_working_aoi: StdMutex::new(None),
+                    session_recent_batches: StdMutex::new(Vec::new()),
+                    emitted_events: StdMutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl McpHostBackend for IsolatedServiceTestBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.workspace_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                get_session_workspace_state_inner(
+                    &self.svc,
+                    &self.workspace_root,
+                    &self.session_working_aoi,
+                    &self.session_recent_batches,
+                )
+            }
+            fn set_working_aoi(
+                &self,
+                session_id: &str,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                set_session_working_aoi_inner(
+                    &self.session_working_aoi,
+                    session_id,
+                    args,
+                    |ev, payload| {
+                        self.emitted_events
+                            .lock()
+                            .unwrap()
+                            .push((ev.to_string(), payload));
+                    },
+                )
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                Ok(json!({ "sources": [] }))
+            }
+            fn search_satellite_scenes(
+                &self,
+                session_id: &str,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                search_satellite_scenes_isolated_inner(
+                    &self.svc,
+                    &self.session_working_aoi,
+                    &self.session_recent_batches,
+                    session_id,
+                    args,
+                    |ev, payload| {
+                        self.emitted_events
+                            .lock()
+                            .unwrap()
+                            .push((ev.to_string(), payload));
+                    },
+                )
+            }
+            fn load_map_layer(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "loaded": true }))
+            }
+            fn code_runner_write(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "written": true }))
+            }
+            fn code_runner_run(
+                &self,
+                _session_id: &str,
+                _args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({ "status": "succeeded" }))
+            }
+            fn insar_preset_plan(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "plan": "ok" }))
+            }
+            fn insar_qc_diagnose(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+            fn create_download_task(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({ "task_id": "t-1" }))
+            }
+            fn request_confirmation(&self, _req: McpConfirmRequest) -> McpConfirmOutcome {
+                McpConfirmOutcome::Approved
+            }
+            fn estimate_download_bytes(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Option<u64>, String> {
+                let agent_app = self.svc.agent_application();
+                estimate_download_bytes_from_store_access(&agent_app, args)
+            }
+        }
+
+        let unique = format!("acp-iso-{}-{}", std::process::id(), unix_now_ms());
+        let store_path = std::env::temp_dir().join(format!("{unique}.sqlite3"));
+        let ws_root = std::env::temp_dir().join(format!("{unique}-ws"));
+        let _ = std::fs::create_dir_all(&ws_root);
+
+        let loopback = UiSmokeLoopbackCatalog::new().expect("loopback catalog");
+        let compat_worker = Arc::new(CompatWorkerState::ui_smoke());
+        let svc = Arc::new(
+            ApplicationServiceState::with_ui_smoke_loopback_and_compat_worker(
+                store_path.clone(),
+                loopback,
+                compat_worker,
+            ),
+        );
+
+        // 1. Seed Manual Map Workbench with its own global AOI and active batch.
+        let manual_geom = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [116.1, 39.7],
+                [116.5, 39.7],
+                [116.5, 40.0],
+                [116.1, 40.0],
+                [116.1, 39.7]
+            ]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let manual_aoi = svc
+            .set_working_aoi(&ApplicationSetWorkingAoiRequest {
+                source_kind: "manual_bbox".to_string(),
+                geometry: manual_geom.clone(),
+                bbox: vec![116.1, 39.7, 116.5, 40.0],
+                crs: "EPSG:4326".to_string(),
+                display_name: "Manual Workbench AOI".to_string(),
+            })
+            .expect("seed manual AOI");
+
+        let manual_search_req = ApplicationCatalogSearchAndFreezeRequest {
+            request_id: "manual-search-1".to_string(),
+            search: CatalogSearchQuery {
+                logical_dataset: "sar.alos-2.palsar-2.scansar.l1.1.v1".to_string(),
+                provider_id: "asf.nasa.earthdata".to_string(),
+                native_collection_id: "C3315903479-ASF".to_string(),
+                aoi_geojson: Some(manual_geom.clone()),
+                cursor: None,
+                result_limit: Some(25),
+                filters: json!({
+                    "datetime": {"start": "2023-03-31T00:00:00Z", "end": "2023-04-01T00:00:00Z"},
+                    "beam_mode": "WBD",
+                    "polarizations": ["HH", "HV"],
+                    "flight_direction": "DESCENDING",
+                    "look_direction": "RIGHT",
+                    "path": 161,
+                    "frame": 3150
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            batch_id: "manual-batch-1".to_string(),
+            created_at: "2026-08-06T00:00:00Z".to_string(),
+            aoi_name: "Manual Workbench AOI".to_string(),
+            aoi_geojson: Some(manual_geom),
+            workbench_page_size: 10,
+        };
+        svc.catalog_search_and_freeze(&manual_search_req)
+            .expect("seed manual active workbench batch");
+
+        let manual_batch_before = svc
+            .snapshot(false)
+            .expect("snapshot before ACP")
+            .restore
+            .workbench_batch
+            .expect("manual workbench_batch exists");
+        assert_eq!(manual_batch_before.batch_id, "manual-batch-1");
+
+        // 2. Run ACP session tools via JSON-RPC dispatch.
+        let backend = IsolatedServiceTestBackend::new(Arc::clone(&svc), ws_root.clone());
+        let session_id = "sess-acp-iso-1";
+
+        let set_aoi_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_set_working_aoi",
+                    "arguments": {
+                        "bbox": [103.5, 30.2, 104.2, 30.9],
+                        "display_name": "ACP Isolated AOI"
+                    }
+                }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("set_working_aoi response");
+        assert_eq!(set_aoi_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["display_name"],
+            json!("ACP Isolated AOI")
+        );
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["session_id"],
+            json!(session_id)
+        );
+        assert_eq!(
+            set_aoi_resp["result"]["structuredContent"]["map_scope"],
+            json!("agent:sess-acp-iso-1")
+        );
+
+        let search_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_search_satellite_scenes",
+                    "arguments": {
+                        "logical_dataset": "sar.alos-2.palsar-2.scansar.l1.1.v1",
+                        "provider_id": "asf.nasa.earthdata",
+                        "native_collection_id": "C3315903479-ASF",
+                        "result_limit": 25,
+                        "filters": {
+                            "datetime": {"start": "2023-03-31T00:00:00Z", "end": "2023-04-01T00:00:00Z"},
+                            "beam_mode": "WBD",
+                            "polarizations": ["HH", "HV"],
+                            "flight_direction": "DESCENDING",
+                            "look_direction": "RIGHT",
+                            "path": 161,
+                            "frame": 3150
+                        }
+                    }
+                }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("search_satellite_scenes response");
+        assert_eq!(search_resp["result"]["isError"], json!(false));
+        let acp_batch_id = search_resp["result"]["structuredContent"]["batch_id"]
+            .as_str()
+            .expect("acp batch_id")
+            .to_string();
+        assert_ne!(acp_batch_id, "manual-batch-1");
+        let total_items = search_resp["result"]["structuredContent"]["total_items"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(total_items >= 1, "expected at least 1 frozen candidate");
+
+        // 3. Global Manual Map Workbench AOI and active workbench_batch must be untouched.
+        let manual_aoi_after = svc.working_aoi().expect("global AOI after");
+        assert_eq!(manual_aoi_after, Some(manual_aoi.clone()));
+        let manual_batch_after = svc
+            .snapshot(false)
+            .expect("snapshot after ACP")
+            .restore
+            .workbench_batch
+            .expect("manual workbench_batch still exists");
+        assert_eq!(manual_batch_after.batch_id, "manual-batch-1");
+        assert_eq!(manual_batch_after.aoi_name, "Manual Workbench AOI");
+
+        // 4. Emitted events must be strictly ACP-scoped (never workbench:*).
+        let events = backend.emitted_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, MCP_EVENT_AOI_CHANGED);
+        assert_eq!(events[0].1["session_id"], json!(session_id));
+        assert_eq!(events[0].1["map_scope"], json!("agent:sess-acp-iso-1"));
+        assert_eq!(events[1].0, MCP_EVENT_SEARCH_UPDATED);
+        assert_eq!(events[1].1["session_id"], json!(session_id));
+        assert_eq!(events[1].1["map_scope"], json!("agent:sess-acp-iso-1"));
+        assert_eq!(events[1].1["batch_id"], json!(&acp_batch_id));
+        assert!(events
+            .iter()
+            .all(|(name, _)| !name.starts_with("workbench:")));
+
+        // 5. ACP session's get_workspace_state reads its private AOI and frozen batch.
+        let ws_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "eostage_get_workspace_state", "arguments": {} }
+            }),
+            session_id,
+            "tok",
+            &backend,
+        )
+        .expect("get_workspace_state response");
+        assert_eq!(ws_resp["result"]["isError"], json!(false));
+        let ws_state = &ws_resp["result"]["structuredContent"];
+        assert_eq!(
+            ws_state["working_aoi"]["display_name"],
+            json!("ACP Isolated AOI")
+        );
+        assert_eq!(ws_state["search_batch_count"], json!(1));
+        assert_eq!(
+            ws_state["recent_batches"][0]["batch_id"],
+            json!(&acp_batch_id)
+        );
+        assert_eq!(
+            ws_state["recent_batches"][0]["aoi_name"],
+            json!("ACP Isolated AOI")
+        );
+
+        // 6. Downstream estimate_download_bytes(batch_id) loads the isolated batch from SQLite.
+        let first_item_id = search_resp["result"]["structuredContent"]["batch"]["items"][0]
+            ["item_id"]
+            .as_str()
+            .expect("candidate item_id")
+            .to_string();
+        let est_args = json!({
+            "batch_id": &acp_batch_id,
+            "selected_item_ids": [first_item_id]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let est_bytes = backend
+            .estimate_download_bytes(&est_args)
+            .expect("estimate_download_bytes succeeds on isolated frozen batch");
+        assert!(est_bytes.is_some());
+
+        // 7. A second fresh ACP session falls back read-only to global AOI and sees no leaked batches.
+        let fresh_backend = IsolatedServiceTestBackend::new(Arc::clone(&svc), ws_root.clone());
+        let fresh_state = fresh_backend
+            .get_workspace_state()
+            .expect("fresh session workspace state");
+        assert_eq!(
+            fresh_state["working_aoi"]["display_name"],
+            json!("Manual Workbench AOI")
+        );
+        assert_eq!(fresh_state["search_batch_count"], json!(0));
+        assert_eq!(fresh_state["recent_batches"], json!([]));
+
+        svc.shutdown().expect("shutdown test service");
+        let _ = std::fs::remove_dir_all(&ws_root);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
+        }
     }
 }

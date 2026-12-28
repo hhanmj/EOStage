@@ -1381,7 +1381,11 @@ mod tests {
         fn list_satellite_sources(&self) -> Result<Value, String> {
             Ok(json!({ "sources": ["sentinel1_slc"] }))
         }
-        fn search_satellite_scenes(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        fn search_satellite_scenes(
+            &self,
+            _session_id: &str,
+            _args: &Map<String, Value>,
+        ) -> Result<Value, String> {
             Ok(json!({ "batch_id": "b-1", "total_items": 1 }))
         }
         fn load_map_layer(
