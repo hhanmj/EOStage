@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -182,6 +182,11 @@ export interface InsarMintpyResultPanelProps {
   mapActive?: boolean;
   /** Hide the inline single-pixel time-series card when an external drawer renders it. */
   hideInlinePixelTimeSeries?: boolean;
+  /** Optional top slot (e.g., InsarTimeSeriesDrawer) rendered inside the result panel. */
+  topSlot?: ReactNode;
+  /** Optional controlled pinned comparison pixels shared with external drawer. */
+  pinnedPoints?: PinnedPixelSeriesInput[];
+  onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
 }
 
 export function InsarMintpyResultPanel({
@@ -222,6 +227,9 @@ export function InsarMintpyResultPanel({
   onInterpretResults,
   mapActive = true,
   hideInlinePixelTimeSeries = false,
+  topSlot,
+  pinnedPoints: controlledPinnedPoints,
+  onChangePinnedPoints,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -234,7 +242,9 @@ export function InsarMintpyResultPanel({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [coordJumpText, setCoordJumpText] = useState("");
   const [coordJumpError, setCoordJumpError] = useState<string | null>(null);
-  const [pinnedPoints, setPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const [internalPinnedPoints, setInternalPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const pinnedPoints = controlledPinnedPoints ?? internalPinnedPoints;
+  const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
   const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
   const [showDataTable, setShowDataTable] = useState(false);
   const hasOverlay = Boolean(
@@ -545,6 +555,7 @@ export function InsarMintpyResultPanel({
       data-testid="insar-mintpy-result-panel"
       className="rounded-sp-md border border-sp-line bg-sp-surface p-3 space-y-3"
     >
+      {topSlot}
       {/* Header Bar with CRS / Grid / Epochs Telemetry */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-line pb-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -826,6 +837,9 @@ export function InsarMintpyResultPanel({
 
           {/* Synced velocity colorbar + Spatial Stats */}
           <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs text-sp-text-muted">
+              <span>{t("panels.hyp3.kpiLosVelocity")}</span>
+            </div>
             <InsarVelocityColorbar
               vabs={p98Abs}
               colormap={overview.colormap}

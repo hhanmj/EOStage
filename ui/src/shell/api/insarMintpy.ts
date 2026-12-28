@@ -504,6 +504,9 @@ export interface InsarExportRequest {
   lon?: number;
   row?: number;
   col?: number;
+  ref_row?: number;
+  ref_col?: number;
+  compare_reference_lalo?: string;
   fit_model?: "linear" | "linear_seasonal";
 }
 

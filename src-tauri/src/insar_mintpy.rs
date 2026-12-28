@@ -485,6 +485,12 @@ pub struct InsarExportRequest {
     #[serde(default)]
     pub col: Option<i64>,
     #[serde(default)]
+    pub ref_row: Option<i64>,
+    #[serde(default)]
+    pub ref_col: Option<i64>,
+    #[serde(default)]
+    pub compare_reference_lalo: Option<String>,
+    #[serde(default)]
     pub fit_model: Option<String>,
     #[serde(default)]
     pub allow_temp_for_test: bool,
@@ -1675,6 +1681,22 @@ fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
 
 fn parse_cfg_tropo_method(cfg_text: &str) -> Option<String> {
     parse_cfg_key_value(cfg_text, "mintpy.troposphericDelay.method").map(|s| s.to_ascii_lowercase())
+}
+
+pub(crate) fn parse_cfg_solid_earth_tides(cfg_text: &str) -> Option<bool> {
+    parse_cfg_key_value(cfg_text, "mintpy.solidEarthTides").map(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "yes" | "true" | "1"
+        )
+    })
+}
+
+pub(crate) fn resolve_effective_solid_earth_tides(
+    params: &InsarPipelineConfigParams,
+    custom_cfg_set: Option<bool>,
+) -> bool {
+    custom_cfg_set.unwrap_or_else(|| resolve_solid_earth_tides(params))
 }
 
 pub(crate) fn compute_custom_cfg_context(cfg_text: &str) -> (String, String) {
@@ -3679,18 +3701,19 @@ pub fn run_pipeline_with_events(
         };
 
         let coh_table = workspace_dir.join("coherenceSpatialAvg.txt");
-        let (custom_cfg_hash, custom_cfg_tropo) = if let Some(custom_cfg) =
+        let (custom_cfg_hash, custom_cfg_tropo, custom_cfg_set) = if let Some(custom_cfg) =
             req.params.custom_cfg_path.as_deref()
         {
             let text = fs::read_to_string(custom_cfg)
                 .map_err(|e| insar_err("INSAR_CFG_READ", &format!("读取自定义模板失败: {e}")))?;
             write_atomic_bytes(&cfg_path, text.as_bytes())?;
             let (cfg_hash, cfg_tropo) = compute_custom_cfg_context(&text);
+            let cfg_set = parse_cfg_solid_earth_tides(&text).unwrap_or(false);
             status.custom_cfg_hash = Some(cfg_hash.clone());
             status.custom_cfg_tropo = Some(cfg_tropo.clone());
             persist_run_status(&mintpy_dir, &status);
             runtime.record_status(&run_key, &status);
-            (Some(cfg_hash), Some(cfg_tropo))
+            (Some(cfg_hash), Some(cfg_tropo), Some(cfg_set))
         } else if is_nisar_gunw_input {
             let rel_root = compute_relative_glob_root(&mintpy_dir, &effective_input);
             let manifest = crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
@@ -3752,7 +3775,7 @@ pub fn run_pipeline_with_events(
                 },
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
-            (None, None)
+            (None, None, None)
         } else {
             let cfg_text = generate_hyp3_mintpy_cfg(
                 &mintpy_dir,
@@ -3761,7 +3784,7 @@ pub fn run_pipeline_with_events(
                 &req.params,
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
-            (None, None)
+            (None, None, None)
         };
 
         if req.params.force_restart {
@@ -3769,7 +3792,8 @@ pub fn run_pipeline_with_events(
         }
 
         let effective_unwrap_is_no = resolved_unwrap_method == "no";
-        let effective_set_enabled = resolve_solid_earth_tides(&effective_params);
+        let effective_set_enabled =
+            resolve_effective_solid_earth_tides(&effective_params, custom_cfg_set);
         let resolved_tropo_method = custom_cfg_tropo
             .clone()
             .unwrap_or_else(|| resolve_tropo_method(&req.params));
@@ -4505,6 +4529,9 @@ pub fn export_result(
         "lon": req.lon,
         "row": req.row,
         "col": req.col,
+        "ref_row": req.ref_row,
+        "ref_col": req.ref_col,
+        "compare_reference_lalo": req.compare_reference_lalo,
         "fit_model": req.fit_model.as_deref().unwrap_or("linear"),
     });
     let res = run_worker_sync(
@@ -7267,5 +7294,46 @@ print("OK")
             let err = validate_apply_corrections_params(&apply_bad).unwrap_err();
             assert_eq!(err.code, "INSAR_PRESET_CONFIG_INVALID");
         }
+    }
+
+    #[test]
+    fn custom_cfg_solid_earth_tides_enables_correct_set_when_param_omitted() {
+        let omitted_params = InsarPipelineConfigParams {
+            solid_earth_tides: None,
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(!resolve_effective_solid_earth_tides(&omitted_params, None));
+
+        for enabled_cfg in [
+            "mintpy.solidEarthTides = yes\n",
+            "mintpy.solidEarthTides = YES # inline comment\n",
+            "mintpy.solidEarthTides = true\n",
+            "mintpy.solidEarthTides = 1\n",
+        ] {
+            let parsed = parse_cfg_solid_earth_tides(enabled_cfg);
+            assert_eq!(parsed, Some(true), "expected true for {enabled_cfg}");
+            assert!(
+                resolve_effective_solid_earth_tides(&omitted_params, Some(parsed.unwrap_or(false))),
+                "custom_cfg_path with SET enabled must not skip correct_SET when solid_earth_tides is None"
+            );
+        }
+
+        for disabled_cfg in [
+            "mintpy.solidEarthTides = no\n",
+            "mintpy.solidEarthTides = false\n",
+            "mintpy.solidEarthTides = 0\n",
+        ] {
+            let parsed = parse_cfg_solid_earth_tides(disabled_cfg);
+            assert_eq!(parsed, Some(false), "expected false for {disabled_cfg}");
+            assert!(!resolve_effective_solid_earth_tides(
+                &omitted_params,
+                Some(parsed.unwrap_or(false))
+            ));
+        }
+
+        assert_eq!(
+            parse_cfg_solid_earth_tides("mintpy.troposphericDelay.method = pyaps\n"),
+            None
+        );
     }
 }

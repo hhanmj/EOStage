@@ -98,6 +98,7 @@ import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
+import type { PinnedPixelSeriesInput } from "@/lib/insarMintpyPlot";
 import {
   InsarTimeSeriesDrawer,
   computeReReferencedSeries,
@@ -497,6 +498,7 @@ export function InsarInversionTab({
   const [inversionMaskThreshold, setInversionMaskThreshold] = useState<number | undefined>(undefined);
   const [drawerReferencePixel, setDrawerReferencePixel] =
     useState<InsarTimeSeriesReferencePixel | null>(null);
+  const [pinnedPixels, setPinnedPixels] = useState<PinnedPixelSeriesInput[]>([]);
 
   const [corrDeramp, setCorrDeramp] = useState<"no" | "linear" | "quadratic">("linear");
   const [corrTopoRes, setCorrTopoRes] = useState<boolean>(true);
@@ -2136,15 +2138,29 @@ export function InsarInversionTab({
     const sep = activePipelineWs.includes("\\") ? "\\" : "/";
     const outPath = `${activePipelineWs.replace(/[\\/]+$/, "")}${sep}exports${sep}${extMap[fmt]}`;
     try {
+      const csvRefParams =
+        fmt === "csv" && drawerReferencePixel
+          ? drawerReferencePixel.row != null && drawerReferencePixel.col != null
+            ? {
+                ref_row: drawerReferencePixel.row,
+                ref_col: drawerReferencePixel.col,
+              }
+            : drawerReferencePixel.lat != null && drawerReferencePixel.lon != null
+              ? {
+                  compare_reference_lalo: `${drawerReferencePixel.lat},${drawerReferencePixel.lon}`,
+                }
+              : {}
+          : {};
       const res = await insarMintpyExport({
         workspace_dir: activePipelineWs,
         format: fmt,
         output_path: outPath,
         conda_env_path: effectiveCondaPrefix,
         max_points: 2000,
-        row: lastPickedCoords?.row,
-        col: lastPickedCoords?.col,
+        row: effectiveStep05PixelData?.row ?? lastPickedCoords?.row,
+        col: effectiveStep05PixelData?.col ?? lastPickedCoords?.col,
         fit_model: fitModel,
+        ...csvRefParams,
       });
       const outStr = String(res.output_path || outPath);
       const sizeNum = Number(res.size_bytes || 0);
@@ -3650,14 +3666,26 @@ export function InsarInversionTab({
           className="flex-1 min-h-0 overflow-y-auto p-4 bg-sp-surface"
         >
           {overviewData && activePipelineWs ? (
-            <div className="space-y-3.5">
-              <InsarTimeSeriesDrawer
-                pixelData={pixelData}
-                referencePixel={drawerReferencePixel}
-                onSetReferencePixel={setDrawerReferencePixel}
-                onResetReferencePixel={() => setDrawerReferencePixel(null)}
-              />
-              <InsarMintpyResultPanel
+            <InsarMintpyResultPanel
+              topSlot={
+                <InsarTimeSeriesDrawer
+                  pixelData={pixelData}
+                  referencePixel={drawerReferencePixel}
+                  onSetReferencePixel={setDrawerReferencePixel}
+                  onResetReferencePixel={() => setDrawerReferencePixel(null)}
+                  fitModel={fitModel}
+                  onChangeFitModel={(m) => {
+                    setFitModel(m);
+                    if (activePipelineWs && lastPickedCoords) {
+                      void loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col, m);
+                    }
+                  }}
+                  pinnedPoints={pinnedPixels}
+                  onChangePinnedPoints={setPinnedPixels}
+                />
+              }
+              pinnedPoints={pinnedPixels}
+              onChangePinnedPoints={setPinnedPixels}
               hideInlinePixelTimeSeries={Boolean(
                 pixelData?.status === "ok" &&
                   Array.isArray(pixelData.dates) &&
@@ -3734,7 +3762,6 @@ export function InsarInversionTab({
                   : undefined
               }
             />
-            </div>
           ) : (
             <div className="h-full flex items-center justify-center py-12">
               <EmptyState

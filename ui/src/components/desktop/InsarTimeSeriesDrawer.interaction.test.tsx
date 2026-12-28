@@ -1,9 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import React, { useState } from "react";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import "../../test-utils/setup-dom.ts";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
+import {
+  setInsarMintpyTestAdapterForTests,
+  type InsarExportRequest,
+} from "@/shell/api/insarMintpy";
+import { setIfgManifestTestAdapterForTests } from "@/shell/api/ifgManifest";
+import { InsarInversionTab } from "./InsarInversionTab";
 import {
   InsarTimeSeriesDrawer,
   computeReReferencedSeries,
@@ -73,7 +79,7 @@ test("computeReReferencedSeries subtracts reference pixel epoch displacements cl
 
 test("InsarTimeSeriesDrawer renders SVG chart, hover tooltip, reference-point delta subtraction, and reset", () => {
   const view = render(<Harness />);
-  assert.ok(view.getByTestId("insar-ts-drawer-svg"));
+  assert.ok(view.getByTestId("insar-pixel-timeseries-svg"));
   assert.ok(view.getByTestId("insar-ts-drawer-line"));
   assert.ok(view.getByTestId("insar-ts-drawer-trend"));
   assert.match(view.getByTestId("insar-ts-drawer-coord").textContent ?? "", /39\.9042, 116\.4074/);
@@ -180,25 +186,25 @@ test("InsarTimeSeriesDrawer uses wide-screen two-column layout and ResizeObserve
     const layout = view.getByTestId("insar-ts-drawer-layout");
     assert.match(layout.className, /lg:grid-cols-\[260px_minmax\(0,1fr\)\]/);
 
-    const svg = view.getByTestId("insar-ts-drawer-svg");
-    assert.equal(svg.getAttribute("viewBox"), "0 0 760 184");
-    assert.match(svg.getAttribute("class") ?? "", /block w-full h-\[184px\]/);
+    const svg = view.getByTestId("insar-pixel-timeseries-svg");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 760 220");
+    assert.match(svg.getAttribute("class") ?? "", /block w-full h-\[220px\]/);
 
     assert.ok(resizeCb, "ResizeObserver callback should be registered");
     act(() => {
       resizeCb!([{ contentRect: { width: 1280 } }]);
     });
-    assert.equal(svg.getAttribute("viewBox"), "0 0 1280 184");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 1280 220");
 
     act(() => {
       resizeCb!([{ contentRect: { width: 2200 } }]);
     });
-    assert.equal(svg.getAttribute("viewBox"), "0 0 1400 184");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 1400 220");
 
     act(() => {
       resizeCb!([{ contentRect: { width: 320 } }]);
     });
-    assert.equal(svg.getAttribute("viewBox"), "0 0 480 184");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 480 220");
   } finally {
     globalThis.ResizeObserver = origResizeObserver;
   }
@@ -302,4 +308,172 @@ test("InsarMintpyResultPanel hides inline pixel time-series card when hideInline
     </I18nProvider>,
   );
   assert.ok(defaultView.getByTestId("insar-pixel-timeseries-card"));
+});
+
+test("InsarTimeSeriesDrawer surfaces fit selector, pin comparison, copy button, and collapsible epoch table", () => {
+  function ControlsHarness() {
+    const [fit, setFit] = useState<"linear" | "linear_seasonal">("linear");
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarTimeSeriesDrawer
+          pixelData={PIXEL_A}
+          referencePixel={null}
+          onSetReferencePixel={() => {}}
+          onResetReferencePixel={() => {}}
+          fitModel={fit}
+          onChangeFitModel={setFit}
+        />
+      </I18nProvider>
+    );
+  }
+  const view = render(<ControlsHarness />);
+  assert.equal(view.getByTestId("insar-fit-linear-btn").getAttribute("data-active"), "true");
+  fireEvent.click(view.getByTestId("insar-fit-seasonal-btn"));
+  assert.equal(view.getByTestId("insar-fit-seasonal-btn").getAttribute("data-active"), "true");
+
+  fireEvent.click(view.getByTestId("insar-pin-pixel-btn"));
+  assert.ok(view.getByTestId("insar-pinned-chip-1"));
+  assert.ok(view.getByTestId("insar-copy-ts-btn"));
+
+  assert.equal(view.queryByTestId("insar-pixel-data-table"), null);
+  fireEvent.click(view.getByTestId("insar-toggle-ts-table-btn"));
+  assert.ok(view.getByTestId("insar-pixel-data-table"));
+});
+
+test("InsarInversionTab forwards active drawer custom reference pixel to CSV export", async () => {
+  let capturedExportReq: InsarExportRequest | null = null;
+  let queryCount = 0;
+
+  setIfgManifestTestAdapterForTests({
+    listStacks: async () => [
+      {
+        stack_id: "local:ref-csv-stack",
+        name: "ref-csv-stack",
+        source_kind: "local",
+        source_deployment: null,
+        root_dir: "/tmp/ref-csv-stack",
+        workspace_dir: "/tmp/ref-csv-ws",
+        product_count: 3,
+        ready_product_count: 3,
+        missing_path_count: 0,
+        incomplete_layer_count: 0,
+        corrupt_count: 0,
+        total_bytes: 1024,
+        has_conncomp_all: true,
+        has_lv_phi_any: true,
+        epoch_dates: ["20240101", "20240701", "20250101"],
+        duplicate_pair_warnings: [],
+        job_types: ["INSAR_ISCE_BURST"],
+        geometry_status: "ready",
+        geometry_detail: null,
+        mintpy_ready: true,
+        mintpy_blocker: null,
+        products: [],
+      },
+    ],
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    runPipeline: async (req) => ({
+      run_id: "run-ref-csv",
+      workspace_dir: req.workspace_dir,
+      mintpy_dir: `${req.workspace_dir}/mintpy`,
+      state: "completed",
+      stages: [{ step: "load_data", status: "completed", fingerprint: "f1", duration_ms: 10, skipped_cached: false, finished_at: "2026-12-27T00:00:00Z" }],
+      cfg_path: `${req.workspace_dir}/mintpy/smallbaselineApp.cfg`,
+      updated_at: "2026-12-27T00:00:00Z",
+      logs_tail: [],
+    }),
+    applyCorrections: async () => ({ ok: true, deramp: "linear", troposphere: "no", warnings: [] }),
+    queryResult: async () => ({
+      ok: true,
+      preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      shape: [64, 64],
+      crs_epsg: 32650,
+      bounds_latlon: [39.8, 116.3, 40.0, 116.5],
+      dates: ["20240101", "20240701", "20250101"],
+      stats: { min_mm_yr: -30, max_mm_yr: 10, mean_mm_yr: -4, p98_abs_mm_yr: 25 },
+    }),
+    queryPixel: async (req) => {
+      queryCount += 1;
+      if (req.lat != null && Math.abs(req.lat - PIXEL_B.lat!) < 0.005) {
+        return { ok: true, ...PIXEL_B };
+      }
+      return { ok: true, ...PIXEL_A };
+    },
+    exportResult: async (req) => {
+      capturedExportReq = req;
+      return { ok: true, format: req.format, output_path: req.output_path, size_bytes: 256 };
+    },
+  });
+
+  function StatefulExportTab() {
+    const [step, setStep] = useState<"03" | "04" | "05">("04");
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep={step}
+          onSelectSubStep={setStep}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={null}
+          onSelectBatchName={() => {}}
+          onOpenRuntimeSettings={() => {}}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  try {
+    const view = render(<StatefulExportTab />);
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    });
+    fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-step04-next-btn"));
+    });
+    fireEvent.click(view.getByTestId("insar-step04-next-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-ts-set-ref-btn"));
+    });
+
+    // Set PIXEL_A (row 10, col 20) as custom reference pixel
+    fireEvent.click(view.getByTestId("insar-ts-set-ref-btn"));
+    assert.ok(view.getByTestId("insar-ts-active-ref-pill"));
+
+    // Probe PIXEL_B (row 14, col 28) via coordinate jump
+    fireEvent.change(view.getByTestId("insar-coord-jump-input"), {
+      target: { value: "39.9150, 116.4250" },
+    });
+    fireEvent.click(view.getByTestId("insar-coord-jump-btn"));
+    await waitFor(() => {
+      assert.ok(queryCount >= 2);
+      assert.match(view.getByTestId("insar-ts-drawer-coord").textContent ?? "", /39\.9150, 116\.4250/);
+    });
+
+    // Export CSV -> must carry custom reference pixel coordinates (ref_row=10, ref_col=20)
+    fireEvent.click(view.getByTestId("insar-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(capturedExportReq !== null);
+    });
+    assert.equal(capturedExportReq!.format, "csv");
+    assert.equal(capturedExportReq!.row, 14);
+    assert.equal(capturedExportReq!.col, 28);
+    assert.equal(capturedExportReq!.ref_row, 10);
+    assert.equal(capturedExportReq!.ref_col, 20);
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
 });

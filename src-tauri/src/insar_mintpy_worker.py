@@ -5430,7 +5430,11 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     tcoh_path = mintpy_dir / "temporalCoherence.h5"
     fit_model = str(cfg.get("fit_model") or "linear").lower()
     compare_ref_lalo = cfg.get("compare_reference_lalo")
-    has_compare_ref = bool(compare_ref_lalo and str(compare_ref_lalo).strip())
+    has_compare_ref_lalo = bool(compare_ref_lalo and str(compare_ref_lalo).strip())
+    ref_row_cfg = cfg.get("ref_row")
+    ref_col_cfg = cfg.get("ref_col")
+    has_ref_rc = ref_row_cfg is not None and ref_col_cfg is not None
+    has_compare_ref = has_ref_rc or has_compare_ref_lalo
 
     with h5py.File(ts_path, "r") as ft:
         attrs = read_h5_attrs(ft)
@@ -5479,15 +5483,37 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
                 "lon": round(p_lon, 6),
             }
 
-    if has_compare_ref and not base_path.is_file():
+        ref_corr_series_m: Any = None
+        compare_ref_y: int | None = None
+        compare_ref_x: int | None = None
+        if has_ref_rc:
+            ry_ref = int(ref_row_cfg)
+            rx_ref = int(ref_col_cfg)
+            if not (0 <= ry_ref < n_rows and 0 <= rx_ref < n_cols):
+                raise WorkerError("REF_POINT_OUT_OF_BOUNDS", "对比参考点超出栅格范围")
+            ref_masked = False
+            if msk_path is not None and msk_path.is_file():
+                with h5py.File(msk_path, "r") as fm:
+                    msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                    ref_masked = not bool(fm[msk_key][ry_ref, rx_ref])
+            ref_corr_series_m = np.array(ds_ts[:, ry_ref, rx_ref], dtype=np.float64)
+            if ref_masked or not np.all(np.isfinite(ref_corr_series_m)):
+                raise WorkerError("REF_POINT_NODATA", "对比参考点落在掩膜/无效区")
+            corr_series_m = corr_series_m - ref_corr_series_m
+            compare_ref_y = ry_ref
+            compare_ref_x = rx_ref
+
+    if has_compare_ref_lalo and not has_ref_rc and not base_path.is_file():
         raise WorkerError("MINTPY_BASE_MISSING", "切换参考点需要未更改的 timeseries_base.h5，当前工作区缺少该基础栈。")
 
-    compare_ref_y: int | None = None
-    compare_ref_x: int | None = None
     if base_path.is_file():
         with h5py.File(base_path, "r") as fb:
             raw_series_m = np.array(fb["timeseries"][:, row, col], dtype=np.float64)
-            if has_compare_ref:
+            if has_ref_rc and compare_ref_y is not None and compare_ref_x is not None:
+                ref_raw_m = np.array(fb["timeseries"][:, compare_ref_y, compare_ref_x], dtype=np.float64)
+                if np.all(np.isfinite(ref_raw_m)):
+                    raw_series_m = raw_series_m - ref_raw_m
+            elif has_compare_ref_lalo:
                 try:
                     p2 = [float(x.strip()) for x in str(compare_ref_lalo).split(",")]
                 except ValueError:
@@ -5835,7 +5861,15 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
         px = mode_query_pixel(cfg)
         if px.get("status") != "ok":
             raise WorkerError("EXPORT_PIXEL_UNAVAILABLE", f"目标像元不可导出 CSV: {px.get('status')}")
-        lines = ["date,raw_mm,corrected_mm,fitted_mm,residual_mm"]
+        lines: list[str] = []
+        if px.get("compare_reference_applied"):
+            ref_lat_s = f"{px['reference_lat']:.6f}" if px.get("reference_lat") is not None else ""
+            ref_lon_s = f"{px['reference_lon']:.6f}" if px.get("reference_lon") is not None else ""
+            vel_s = f"{px['velocity_mm_yr']:.4f}" if px.get("velocity_mm_yr") is not None else ""
+            lines.append(
+                f"# pixel_row={px['row']},pixel_col={px['col']},reference_row={px.get('reference_y')},reference_col={px.get('reference_x')},reference_lat={ref_lat_s},reference_lon={ref_lon_s},velocity_mm_yr={vel_s}"
+            )
+        lines.append("date,raw_mm,corrected_mm,fitted_mm,residual_mm")
         for d, r_mm, c_mm, f_mm, res_mm in zip(
             px["dates"], px["raw_mm"], px["corrected_mm"], px["fitted_mm"], px["residual_mm"]
         ):
@@ -5847,6 +5881,12 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
             "output_path": str(out_path),
             "row_count": len(px["dates"]),
             "size_bytes": out_path.stat().st_size,
+            "reference_row": px.get("reference_y"),
+            "reference_col": px.get("reference_x"),
+            "reference_lat": px.get("reference_lat"),
+            "reference_lon": px.get("reference_lon"),
+            "compare_reference_applied": bool(px.get("compare_reference_applied")),
+            "velocity_mm_yr": px.get("velocity_mm_yr"),
         }
 
     raise WorkerError("UNSUPPORTED_EXPORT_FORMAT", f"不支持的导出格式: {fmt}")
