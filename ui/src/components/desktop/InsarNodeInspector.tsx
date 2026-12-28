@@ -33,6 +33,7 @@ import {
   type LocalSbasEpochSubswath,
   type LocalSbasPreflightResponse,
   type LocalSbasStackInputs,
+  type RemoteComputeProjectBinding,
   type StageQcReport,
   type StageQcStatus,
 } from "@/shell/api/insarProject";
@@ -123,6 +124,7 @@ export interface InsarNodeInspectorProps {
   projectRoot?: string | null;
   projectAoiBbox?: [number, number, number, number] | null;
   activeRecipeId?: string | null;
+  remoteComputeBinding?: RemoteComputeProjectBinding | null;
   onRemotePullbackComplete?: (receipt: RemotePullbackLandReceipt) => void;
 }
 
@@ -640,6 +642,7 @@ export function InsarNodeInspector({
   projectRoot = null,
   projectAoiBbox = null,
   activeRecipeId = null,
+  remoteComputeBinding = null,
   onRemotePullbackComplete,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
@@ -1422,10 +1425,12 @@ export function InsarNodeInspector({
     if (activeL2Engine === "remote_ssh_slurm" && node.layer === "L2") {
       return (
         <InsarRemoteComputePanel
+          key={projectId ?? "no-project"}
           projectId={projectId}
           projectRoot={projectRoot}
           projectAoiBbox={projectAoiBbox}
           activeRecipeId={activeRecipeId ?? recipe.recipe_id}
+          remoteComputeBinding={remoteComputeBinding}
           onPullbackComplete={onRemotePullbackComplete}
         />
       );

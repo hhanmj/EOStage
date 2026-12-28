@@ -75,9 +75,10 @@ export interface AdapterPreflightReport {
 }
 
 export interface GeneratedScriptFile {
-  relative_path: string;
+  remote_abs_path: string;
   content: string;
-  executable: boolean;
+  posix_mode: number;
+  sha256: string;
 }
 
 export interface GeneratedEnginePlan {
@@ -169,10 +170,98 @@ export interface RemotePullbackLandReceipt {
 
 export interface ReconnectAuditEntry {
   timestamp_epoch_ms: number;
-  previous_state: ComputeJobState;
-  reconciled_state: ComputeJobState;
-  source: string;
-  note?: string | null;
+  reason: string;
+  recovered_slurm_job_id?: string | null;
+  resulting_state: ComputeJobState;
+}
+
+export type ReconnectEvent = ReconnectAuditEntry;
+
+export interface ParsedRemoteComputeError {
+  code: string | null;
+  message: string;
+}
+
+function extractFromErrorRecord(obj: Record<string, unknown>): ParsedRemoteComputeError | null {
+  const code =
+    typeof obj.code === "string" && obj.code.trim().length > 0
+      ? obj.code.trim()
+      : null;
+  const context =
+    typeof obj.context === "string" && obj.context.trim().length > 0
+      ? obj.context.trim()
+      : null;
+  const message =
+    typeof obj.message === "string" && obj.message.trim().length > 0
+      ? obj.message.trim()
+      : null;
+  const messageKey =
+    typeof obj.message_key === "string" && obj.message_key.trim().length > 0
+      ? obj.message_key.trim()
+      : null;
+  const primary = context ?? message ?? messageKey;
+  if (!code && !primary) return null;
+  const formatted =
+    code && primary
+      ? primary.includes(code)
+        ? primary
+        : `${code}: ${primary}`
+      : (primary ?? code ?? "");
+  return { code, message: formatted };
+}
+
+export function extractRemoteComputeError(err: unknown): ParsedRemoteComputeError {
+  if (err && typeof err === "object" && !(err instanceof Error)) {
+    const parsed = extractFromErrorRecord(err as Record<string, unknown>);
+    if (parsed) return parsed;
+  }
+  if (err instanceof Error) {
+    const raw = err.message.trim();
+    if (raw.startsWith("{") && raw.endsWith("}")) {
+      try {
+        const json = JSON.parse(raw);
+        if (json && typeof json === "object") {
+          const parsed = extractFromErrorRecord(json as Record<string, unknown>);
+          if (parsed) return parsed;
+        }
+      } catch {
+        // Fall through to plain Error.message
+      }
+    }
+    const codeMatch = raw.match(/\b(ERR_[A-Z0-9_]+)\b/);
+    return {
+      code: codeMatch ? codeMatch[1] : null,
+      message: raw || err.name || "Unknown error",
+    };
+  }
+  if (typeof err === "string") {
+    const raw = err.trim();
+    if (raw.startsWith("{") && raw.endsWith("}")) {
+      try {
+        const json = JSON.parse(raw);
+        if (json && typeof json === "object") {
+          const parsed = extractFromErrorRecord(json as Record<string, unknown>);
+          if (parsed) return parsed;
+        }
+      } catch {
+        // Fall through to plain string
+      }
+    }
+    const codeMatch = raw.match(/\b(ERR_[A-Z0-9_]+)\b/);
+    return {
+      code: codeMatch ? codeMatch[1] : null,
+      message: raw || "Unknown error",
+    };
+  }
+  try {
+    const serialized = JSON.stringify(err);
+    if (serialized && serialized !== "{}") {
+      return { code: null, message: serialized };
+    }
+  } catch {
+    // Ignore non-serializable values
+  }
+  return { code: null, message: String(err ?? "Unknown error") };
 }
 
 export interface RemoteJobRecord {
@@ -356,7 +445,9 @@ export const REMOTE_ENGINE_OPTIONS: ReadonlyArray<{
   { engine: "opera_dolphin", defaultSensor: "opera-cslc", requiresGpu: true },
 ];
 
-export const DEFAULT_MAX_PULLBACK_BYTES = 268_435_456; // 256 MiB
+export const MAX_PULLBACK_MB = 256;
+export const MAX_CONNECT_TIMEOUT_SECS = 120;
+export const DEFAULT_MAX_PULLBACK_BYTES = MAX_PULLBACK_MB * 1024 * 1024; // 256 MiB
 
 export function isTerminalJobState(state: ComputeJobState): boolean {
   return (
@@ -463,6 +554,7 @@ export interface RegisterRemotePullbackLayerParams {
   totalBytes?: number;
   qcSummaryPath?: string | null;
   verifiedFilesCount?: number;
+  autoZoom?: boolean;
 }
 
 export function registerRemotePullbackLayer(
@@ -474,6 +566,7 @@ export function registerRemotePullbackLayer(
     params.bboxWgs84 && params.bboxWgs84.length === 4
       ? params.bboxWgs84
       : [-118.5, 34.0, -117.5, 35.0];
+  const autoZoom = params.autoZoom ?? true;
   const layerId = `remote-hpc-${params.stackId}`;
   const productKind = params.productKind ?? "velocity";
   const imageUrl = toRenderableAssetUrl(quicklookPath);
@@ -510,11 +603,11 @@ export function registerRemotePullbackLayer(
   };
 
   const record = registerLayer(`insar:${params.projectId}`, input, {
-    autoZoom: true,
+    autoZoom,
     placeOnTop: true,
   });
   registerLayer("manual", input, {
-    autoZoom: false,
+    autoZoom,
     placeOnTop: true,
   });
   return record;

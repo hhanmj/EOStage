@@ -7,6 +7,7 @@ import { waitFor } from "@testing-library/react";
 import { RemoteComputeSettingsSection } from "@/components/settings/RemoteComputeSettingsSection";
 import { SettingsModal } from "@/components/SettingsModal";
 import {
+  extractRemoteComputeError,
   setRemoteComputeTestAdapterForTests,
   type RemotePreflightResponse,
   type RemoteSshProfileRecord,
@@ -37,13 +38,18 @@ function makeProfile(overrides?: Partial<RemoteSshProfileRecord>): RemoteSshProf
   };
 }
 
-function makePreflightResponse(passed: boolean): RemotePreflightResponse {
+function makePreflightResponse(
+  passed: boolean,
+  overrides?: Partial<RemotePreflightResponse["preflight"]>,
+): RemotePreflightResponse {
   return {
     preflight: {
       engine: "isce2_tops_stack",
       passed,
       engine_version: passed ? "isce2-2.6.3" : null,
-      detected_binaries: passed ? { topsApp: "/opt/isce2/topsApp.py" } : {},
+      detected_binaries: passed
+        ? { sbatch: "/usr/bin/sbatch", squeue: "/usr/bin/squeue", topsApp: "/opt/isce2/topsApp.py" }
+        : {},
       gpu_available: false,
       gpu_model: null,
       zone_r_readonly_verified: passed,
@@ -51,12 +57,20 @@ function makePreflightResponse(passed: boolean): RemotePreflightResponse {
       license_status: "not_required",
       warnings: [],
       blockers: passed ? [] : ["slurm partition unreachable"],
+      ...overrides,
     },
     plan: {
       engine: "isce2_tops_stack",
       plan_digest_sha256: "abc123def4567890",
       entry_sbatch_path: "/scratch/insar/run.sbatch",
-      files_to_upload: [],
+      files_to_upload: [
+        {
+          remote_abs_path: "/scratch/insar/run.sbatch",
+          content: "#!/bin/bash\nsrun topsApp.py\n",
+          posix_mode: 0o755,
+          sha256: "deadbeef00112233",
+        },
+      ],
       slurm_submit_argv: ["sbatch", "/scratch/insar/run.sbatch"],
       stage_chain_count: 2,
       estimated_disk_gb: 35,
@@ -66,7 +80,19 @@ function makePreflightResponse(passed: boolean): RemotePreflightResponse {
   };
 }
 
-test("RemoteComputeSettingsSection: empty state shows create form directly, enforces zero plaintext secret inputs, and supports Profile CRUD + active-job force delete", async () => {
+test("extractRemoteComputeError parses structured Tauri ShellError objects without [object Object]", () => {
+  const parsed = extractRemoteComputeError({
+    code: "ERR_PROFILE_HAS_ACTIVE_JOBS",
+    message_key: "remote_compute.error",
+    context: "Profile hpc-alpha still has 2 active SLURM jobs",
+  });
+  assert.equal(parsed.code, "ERR_PROFILE_HAS_ACTIVE_JOBS");
+  assert.equal(parsed.message.includes("[object Object]"), false);
+  assert.match(parsed.message, /ERR_PROFILE_HAS_ACTIVE_JOBS/);
+  assert.match(parsed.message, /2 active SLURM jobs/);
+});
+
+test("RemoteComputeSettingsSection: empty state shows create form directly, enforces zero plaintext secret inputs, and handles real Tauri ShellError for active-job force delete", async () => {
   let store: RemoteSshProfileRecord[] = [];
   const deleteCalls: Array<{ id: string; force: boolean }> = [];
 
@@ -84,7 +110,12 @@ test("RemoteComputeSettingsSection: empty state shows create form directly, enfo
     deleteProfile: async (profileId, force = false) => {
       deleteCalls.push({ id: profileId, force });
       if (!force) {
-        throw new Error("ERR_PROFILE_HAS_ACTIVE_JOBS: 1 active SLURM job");
+        // Real Tauri ShellError plain JSON object (not an Error instance)
+        throw {
+          code: "ERR_PROFILE_HAS_ACTIVE_JOBS",
+          message_key: "remote_compute.error",
+          context: "Profile has 1 active SLURM job",
+        };
       }
       store = store.filter((p) => p.profile_id !== profileId);
       return true;
@@ -93,11 +124,10 @@ test("RemoteComputeSettingsSection: empty state shows create form directly, enfo
 
   const view = render(<RemoteComputeSettingsSection />);
 
-  // Empty state renders create form directly on the right without dead whitespace
   const form = await waitFor(() => view.getByTestId("remote-profile-form"));
   assert.ok(form);
 
-  // Hard Redline #2: zero plaintext password / passphrase / private_key inputs
+  // Zero plaintext password / passphrase / private_key inputs
   assert.equal(form.querySelectorAll('input[type="password"]').length, 0);
   const allInputs = Array.from(form.querySelectorAll("input, textarea"));
   for (const el of allInputs) {
@@ -105,34 +135,42 @@ test("RemoteComputeSettingsSection: empty state shows create form directly, enfo
     assert.equal(/password|passphrase|private_key|secret/.test(sig), false);
   }
 
-  // Hard Redline #4: primary button uses .eo-settings-btn-primary and never bg-blue-600
+  // Primary button uses .eo-settings-btn-primary and never bg-blue-600
   const saveBtn = view.getByTestId("remote-profile-save-btn");
   assert.equal(saveBtn.className.includes("eo-settings-btn-primary"), true);
   assert.equal(saveBtn.className.includes("bg-blue-600"), false);
 
-  // Create a new profile
-  fireEvent.change(form.querySelector("#rc-display-name")!,
-    { target: { value: "Cluster One" } },
-  );
-  fireEvent.change(form.querySelector("#rc-host")!,
-    { target: { value: "hpc1.example.org" } },
-  );
-  fireEvent.change(form.querySelector("#rc-user")!,
-    { target: { value: "alice" } },
-  );
-  fireEvent.click(saveBtn);
+  // Create a new profile with timeout > 120 to verify clamping to 120
+  fireEvent.change(form.querySelector("#rc-display-name")!, {
+    target: { value: "Cluster One" },
+  });
+  fireEvent.change(form.querySelector("#rc-host")!, {
+    target: { value: "hpc1.example.org" },
+  });
+  fireEvent.change(form.querySelector("#rc-user")!, {
+    target: { value: "alice" },
+  });
+  const timeoutInput = form.querySelector("#rc-timeout") as HTMLInputElement;
+  assert.equal(timeoutInput.max, "120");
+  fireEvent.change(timeoutInput, {
+    target: { value: "180" },
+  });
+  // Submit form directly to verify JS-side clamping to 120 in addition to HTML max=120
+  fireEvent.submit(form);
 
   await waitFor(() => assert.equal(store.length, 1));
   assert.equal(store[0].host, "hpc1.example.org");
   assert.equal(store[0].auth.mode, "ssh_agent");
+  assert.equal(store[0].connect_timeout_secs, 120);
 
-  // Delete triggers ERR_PROFILE_HAS_ACTIVE_JOBS -> inline force-delete confirm
+  // Delete throws structured ShellError -> inline force-delete confirm appears
   fireEvent.click(view.getByTestId("remote-profile-delete-btn"));
   const forceConfirmBtn = await waitFor(() =>
     view.getByTestId("remote-profile-force-delete-confirm-btn"),
   );
   assert.equal(deleteCalls.length, 1);
   assert.equal(deleteCalls[0].force, false);
+  assert.equal((view.container.textContent || "").includes("[object Object]"), false);
 
   fireEvent.click(forceConfirmBtn);
   await waitFor(() => assert.equal(store.length, 0));
@@ -140,24 +178,86 @@ test("RemoteComputeSettingsSection: empty state shows create form directly, enfo
   assert.equal(deleteCalls[1].force, true);
 });
 
-test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engine traffic lights", async () => {
+test("RemoteComputeSettingsSection: blocks tilde, parent traversal, and inline PEM keys in identity_file", async () => {
+  const savedProfiles: RemoteSshProfileRecord[] = [];
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [...savedProfiles],
+    upsertProfile: async (profile) => {
+      savedProfiles.push(profile);
+      return profile;
+    },
+  });
+
+  const view = render(<RemoteComputeSettingsSection />);
+  const form = await waitFor(() => view.getByTestId("remote-profile-form"));
+
+  fireEvent.change(form.querySelector("#rc-display-name")!, {
+    target: { value: "Key Cluster" },
+  });
+  fireEvent.change(form.querySelector("#rc-host")!, {
+    target: { value: "key.hpc.edu" },
+  });
+  fireEvent.change(form.querySelector("#rc-user")!, {
+    target: { value: "bob" },
+  });
+
+  const radios = form.querySelectorAll('input[name="rc-auth-mode"]');
+  fireEvent.click(radios[1]);
+
+  const idInput = await waitFor(() => form.querySelector("#rc-identity-file") as HTMLInputElement);
+  const saveBtn = view.getByTestId("remote-profile-save-btn");
+
+  // 1. Tilde path rejected
+  fireEvent.change(idInput, { target: { value: "~/.ssh/id_ed25519" } });
+  fireEvent.click(saveBtn);
+  await waitFor(() => view.getByTestId("remote-profile-notice"));
+  assert.equal(savedProfiles.length, 0);
+
+  // 2. Parent traversal rejected
+  fireEvent.change(idInput, { target: { value: "/Users/bob/../alice/.ssh/id_ed25519" } });
+  fireEvent.click(saveBtn);
+  await waitFor(() => view.getByTestId("remote-profile-notice"));
+  assert.equal(savedProfiles.length, 0);
+
+  // 3. Inline PEM private key rejected
+  fireEvent.change(idInput, { target: { value: "-----BEGIN OPENSSH PRIVATE KEY-----" } });
+  fireEvent.click(saveBtn);
+  await waitFor(() => view.getByTestId("remote-profile-notice"));
+  assert.equal(savedProfiles.length, 0);
+
+  // 4. Valid absolute path accepted
+  fireEvent.change(idInput, { target: { value: "/Users/bob/.ssh/id_ed25519" } });
+  fireEvent.click(saveBtn);
+  await waitFor(() => assert.equal(savedProfiles.length, 1));
+  assert.equal(
+    savedProfiles[0].auth.mode === "identity_file" ? savedProfiles[0].auth.identity_file : "",
+    "/Users/bob/.ssh/id_ed25519",
+  );
+});
+
+test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engine lights accurately and avoids false SLURM green", async () => {
   const profile = makeProfile();
-  let nextPass = true;
+  let nextResp: RemotePreflightResponse = makePreflightResponse(true);
 
   setRemoteComputeTestAdapterForTests({
     listProfiles: async () => [profile],
-    preflight: async () => makePreflightResponse(nextPass),
+    preflight: async () => nextResp,
   });
 
   const view = render(<RemoteComputeSettingsSection />);
   await waitFor(() => view.getByTestId(`remote-profile-item-${profile.profile_id}`));
+
+  // Engine probe selector shows localized display name rather than raw enum id
+  const probeSelect = view.getByTestId("remote-probe-engine-select") as HTMLSelectElement;
+  const firstOptText = probeSelect.options[0]?.textContent || "";
+  assert.notEqual(firstOptText.trim(), "isce2_tops_stack");
 
   // Initially idle
   assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "idle");
   assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "idle");
   assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "idle");
 
-  // Pass preflight -> all 3 lights turn ok
+  // Pass preflight with sbatch detected -> all 3 lights turn ok
   fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
   await waitFor(() =>
     assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "ok"),
@@ -165,13 +265,24 @@ test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engin
   assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "ok");
   assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "ok");
 
-  // Failed preflight -> lights turn error
-  nextPass = false;
+  // Missing sbatch/squeue binary even without explicit slurm blocker -> SLURM light must be error (no false green)
+  nextResp = makePreflightResponse(true, {
+    detected_binaries: { topsApp: "/opt/isce2/topsApp.py" },
+    blockers: [],
+  });
   fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
   await waitFor(() =>
     assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "error"),
   );
-  assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "error");
+  assert.equal(view.getByTestId("remote-preflight-dot-ssh").getAttribute("data-status"), "ok");
+
+  // Failed preflight -> SLURM and Engine lights turn error
+  nextResp = makePreflightResponse(false);
+  fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+  await waitFor(() =>
+    assert.equal(view.getByTestId("remote-preflight-dot-engine").getAttribute("data-status"), "error"),
+  );
+  assert.equal(view.getByTestId("remote-preflight-dot-slurm").getAttribute("data-status"), "error");
 });
 
 test("SettingsModal exposes remote_compute navigation item and mounts RemoteComputeSettingsSection", async () => {

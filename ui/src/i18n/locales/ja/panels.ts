@@ -2085,6 +2085,8 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
       timed_out: "タイムアウト",
     },
     validationPathsRequired: "Zone-R SLC・DEM パス・Zone-W 出力先・SLURM パーティションを入力してください",
+    pullbackMissingProjectRoot: "結果を取得する前にローカルの InSAR プロジェクトを開くか作成してください",
+    reconcileWarningsTitle: "リモート状態照合の警告",
     errorPrefix: "操作に失敗しました：{error}",
   },
 };

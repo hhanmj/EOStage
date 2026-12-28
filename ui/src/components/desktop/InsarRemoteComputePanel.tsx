@@ -14,12 +14,15 @@ import {
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { SpSelect } from "@/components/ui/SpSelect";
+import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
 import {
   DEFAULT_MAX_PULLBACK_BYTES,
+  MAX_PULLBACK_MB,
   REMOTE_ENGINE_OPTIONS,
   bboxWgs84ToSnwe,
   cancelRemoteComputeJob,
   estimateRemoteResources,
+  extractRemoteComputeError,
   formatBytesCompact,
   isTerminalJobState,
   listRemoteComputeJobs,
@@ -46,10 +49,58 @@ export interface InsarRemoteComputePanelProps {
   projectRoot?: string | null;
   projectAoiBbox?: [number, number, number, number] | null;
   activeRecipeId?: string | null;
+  remoteComputeBinding?: RemoteComputeProjectBinding | null;
   onPullbackComplete?: (receipt: RemotePullbackLandReceipt) => void;
 }
 
 const POLL_INTERVAL_MS = 10_000;
+export const REMOTE_JOB_SPECS_STORAGE_KEY = "eostage.remoteCompute.jobSpecs.v1";
+
+interface PersistedJobSpecSnapshot {
+  engine: RemoteInsarEngineKind;
+  zone_r_slc_dir: string;
+  zone_r_dem_path: string;
+  slurm_partition: string;
+  zone_w_run_dir: string;
+  max_pullback_bytes: number;
+}
+
+function isRemoteEngineKind(value: unknown): value is RemoteInsarEngineKind {
+  return (
+    typeof value === "string" &&
+    REMOTE_ENGINE_OPTIONS.some((opt) => opt.engine === value)
+  );
+}
+
+function readJobSpecSnapshots(): Record<string, PersistedJobSpecSnapshot> {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(REMOTE_JOB_SPECS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, PersistedJobSpecSnapshot>;
+  } catch {
+    return {};
+  }
+}
+
+function saveJobSpecSnapshot(token: string, snapshot: PersistedJobSpecSnapshot): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    const store = readJobSpecSnapshots();
+    store[token] = snapshot;
+    const keys = Object.keys(store);
+    if (keys.length > 50) {
+      for (const oldKey of keys.slice(0, keys.length - 50)) {
+        delete store[oldKey];
+      }
+    }
+    window.localStorage.setItem(REMOTE_JOB_SPECS_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota or restricted context errors
+  }
+}
 
 function jobStateBadgeClass(state: ComputeJobState): string {
   switch (state) {
@@ -76,8 +127,10 @@ function makeRunId(): string {
     String(now.getUTCDate()).padStart(2, "0"),
     String(now.getUTCHours()).padStart(2, "0"),
     String(now.getUTCMinutes()).padStart(2, "0"),
+    String(now.getUTCSeconds()).padStart(2, "0"),
   ].join("");
-  return `remote-${stamp}`;
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `remote-${stamp}-${rand}`;
 }
 
 export function InsarRemoteComputePanel({
@@ -85,30 +138,47 @@ export function InsarRemoteComputePanel({
   projectRoot = null,
   projectAoiBbox = null,
   activeRecipeId = null,
+  remoteComputeBinding = null,
   onPullbackComplete,
 }: InsarRemoteComputePanelProps) {
   const { t } = useI18n();
   const effectiveProjectId = projectId?.trim() || "default-project";
+  const trimmedProjectRoot = projectRoot?.trim() || "";
+  const hasProjectRoot = trimmedProjectRoot.length > 0;
   const aoiSnwe = useMemo(() => bboxWgs84ToSnwe(projectAoiBbox), [projectAoiBbox]);
   const aoiBboxWgs84 = useMemo(() => snweToBboxWgs84(aoiSnwe), [aoiSnwe]);
 
   const [profiles, setProfiles] = useState<RemoteSshProfileRecord[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
-  const [selectedProfileId, setSelectedProfileId] = useState<string>("");
+  const [selectedProfileId, setSelectedProfileId] = useState<string>(
+    remoteComputeBinding?.profile_id?.trim() || "",
+  );
 
-  const [engine, setEngine] = useState<RemoteInsarEngineKind>("isce2_tops_stack");
-  const [zoneRSlcDir, setZoneRSlcDir] = useState<string>("");
-  const [zoneRDemPath, setZoneRDemPath] = useState<string>("");
-  const [zoneWRunDir, setZoneWRunDir] = useState<string>("");
-  const [slurmPartition, setSlurmPartition] = useState<string>("");
+  const [engine, setEngine] = useState<RemoteInsarEngineKind>(
+    isRemoteEngineKind(remoteComputeBinding?.engine)
+      ? remoteComputeBinding.engine
+      : "isce2_tops_stack",
+  );
+  const [zoneRSlcDir, setZoneRSlcDir] = useState<string>(
+    remoteComputeBinding?.zone_r_slc_dir?.trim() || "",
+  );
+  const [zoneRDemPath, setZoneRDemPath] = useState<string>(
+    remoteComputeBinding?.zone_r_dem_path?.trim() || "",
+  );
+  const [zoneWRunDir, setZoneWRunDir] = useState<string>(
+    remoteComputeBinding?.zone_w_run_dir?.trim() || "",
+  );
+  const [slurmPartition, setSlurmPartition] = useState<string>(
+    remoteComputeBinding?.slurm_partition?.trim() || "",
+  );
   const [cpusPerTask, setCpusPerTask] = useState<number>(8);
   const [memGb, setMemGb] = useState<number>(32);
   const [gpus, setGpus] = useState<number>(0);
   const [walltimeHours, setWalltimeHours] = useState<number>(12);
   const [maxPullbackMb, setMaxPullbackMb] = useState<number>(
-    Math.round(DEFAULT_MAX_PULLBACK_BYTES / (1024 * 1024)),
+    Math.min(MAX_PULLBACK_MB, Math.round(DEFAULT_MAX_PULLBACK_BYTES / (1024 * 1024))),
   );
-  const [runId] = useState<string>(() => makeRunId());
+  const [runId, setRunId] = useState<string>(() => makeRunId());
 
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightResult, setPreflightResult] = useState<RemotePreflightResponse | null>(null);
@@ -116,6 +186,7 @@ export function InsarRemoteComputePanel({
   const [submittedHandle, setSubmittedHandle] = useState<SubmittedJobHandle | null>(null);
 
   const [jobs, setJobs] = useState<RemoteJobRecord[]>([]);
+  const [reconcileWarnings, setReconcileWarnings] = useState<string[]>([]);
   const [activeToken, setActiveToken] = useState<string | null>(null);
   const [latestPoll, setLatestPoll] = useState<SlurmReconcileResult | null>(null);
   const [refreshingJobs, setRefreshingJobs] = useState(false);
@@ -126,12 +197,20 @@ export function InsarRemoteComputePanel({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const runIdRef = useRef(runId);
+  runIdRef.current = runId;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setCancelConfirmArmed(false);
+  }, [activeToken]);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.profile_id === selectedProfileId) ?? null,
@@ -142,16 +221,20 @@ export function InsarRemoteComputePanel({
     (profile: RemoteSshProfileRecord, overwrite = false) => {
       setZoneRSlcDir((prev) => {
         if (!overwrite && prev.trim()) return prev;
-        return profile.default_zone_r_root ? `${profile.default_zone_r_root.replace(/\/+$/, "")}/slc` : "";
+        return profile.default_zone_r_root
+          ? `${profile.default_zone_r_root.replace(/\/+$/, "")}/slc`
+          : "";
       });
       setZoneRDemPath((prev) => {
         if (!overwrite && prev.trim()) return prev;
-        return profile.default_zone_r_root ? `${profile.default_zone_r_root.replace(/\/+$/, "")}/dem.tif` : "";
+        return profile.default_zone_r_root
+          ? `${profile.default_zone_r_root.replace(/\/+$/, "")}/dem.tif`
+          : "";
       });
       setZoneWRunDir((prev) => {
         if (!overwrite && prev.trim()) return prev;
         return profile.default_zone_w_root
-          ? `${profile.default_zone_w_root.replace(/\/+$/, "")}/${effectiveProjectId}/${runId}`
+          ? `${profile.default_zone_w_root.replace(/\/+$/, "")}/${effectiveProjectId}/${runIdRef.current}`
           : "";
       });
       setSlurmPartition((prev) => {
@@ -159,27 +242,32 @@ export function InsarRemoteComputePanel({
         return profile.default_partition ?? "";
       });
     },
-    [effectiveProjectId, runId],
+    [effectiveProjectId],
   );
 
   const loadProfilesAndJobs = useCallback(
     async (reconcileActive: boolean) => {
+      const reqSeq = ++requestSeqRef.current;
       setRefreshingJobs(true);
       try {
         const [profileList, jobRes] = await Promise.all([
           listRemoteProfiles(),
           listRemoteComputeJobs({ reconcileActive }),
         ]);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
         setProfiles(profileList);
         if (profileList.length > 0) {
           setSelectedProfileId((prev) => {
             const existing = profileList.find((p) => p.profile_id === prev);
-            const chosen = existing ?? profileList[0];
+            const fromBinding = remoteComputeBinding?.profile_id
+              ? profileList.find((p) => p.profile_id === remoteComputeBinding.profile_id)
+              : undefined;
+            const chosen = existing ?? fromBinding ?? profileList[0];
             applyProfileDefaults(chosen, false);
             return chosen.profile_id;
           });
         }
+        setReconcileWarnings(jobRes.reconcile_warnings ?? []);
         const projectJobs = jobRes.jobs
           .filter((j) => !projectId || j.project_id === projectId)
           .sort((a, b) => b.updated_at_epoch_ms - a.updated_at_epoch_ms);
@@ -190,22 +278,24 @@ export function InsarRemoteComputePanel({
               ? prev
               : projectJobs[0].client_submission_token,
           );
+        } else {
+          setActiveToken(null);
         }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
         setErrorMessage(
           t("panels.insarRemote.errorPrefix", {
-            error: err instanceof Error ? err.message : String(err),
+            error: extractRemoteComputeError(err).message,
           }),
         );
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && reqSeq === requestSeqRef.current) {
           setLoadingProfiles(false);
           setRefreshingJobs(false);
         }
       }
     },
-    [applyProfileDefaults, projectId, t],
+    [applyProfileDefaults, projectId, remoteComputeBinding?.profile_id, t],
   );
 
   useEffect(() => {
@@ -260,13 +350,16 @@ export function InsarRemoteComputePanel({
     return () => window.clearInterval(timer);
   }, [activeJob, activeJobState]);
 
+  const clampedPullbackMb = Math.max(1, Math.min(MAX_PULLBACK_MB, Math.round(maxPullbackMb) || 1));
+
+  // Always uses fresh independent `runId` for new preflight/submit (never reuses activeJob.run_id).
   const buildSpec = useCallback((): InsarStackJobSpec => {
     const engineMeta =
       REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === engine) ?? REMOTE_ENGINE_OPTIONS[0];
     return {
       target_profile_id: selectedProfileId,
       project_id: effectiveProjectId,
-      run_id: activeJob?.run_id ?? runId,
+      run_id: runId,
       engine,
       sensor: engineMeta.defaultSensor,
       aoi_bbox_snwe: aoiSnwe,
@@ -281,16 +374,15 @@ export function InsarRemoteComputePanel({
       walltime_hours: Math.max(1, Math.trunc(walltimeHours) || 1),
       engine_params: {},
       run_remote_mintpy: false,
-      max_pullback_bytes: Math.max(1, Math.round(maxPullbackMb)) * 1024 * 1024,
+      max_pullback_bytes: clampedPullbackMb * 1024 * 1024,
     };
   }, [
-    activeJob?.run_id,
     aoiSnwe,
+    clampedPullbackMb,
     cpusPerTask,
     effectiveProjectId,
     engine,
     gpus,
-    maxPullbackMb,
     memGb,
     runId,
     selectedProfile?.default_account,
@@ -309,11 +401,11 @@ export function InsarRemoteComputePanel({
           cpus_per_task: cpusPerTask,
           gpus,
           walltime_hours: walltimeHours,
-          max_pullback_bytes: maxPullbackMb * 1024 * 1024,
+          max_pullback_bytes: clampedPullbackMb * 1024 * 1024,
         },
         preflightResult?.plan ?? null,
       ),
-    [cpusPerTask, gpus, maxPullbackMb, preflightResult?.plan, walltimeHours],
+    [clampedPullbackMb, cpusPerTask, gpus, preflightResult?.plan, walltimeHours],
   );
 
   const handleEngineChange = (nextEngine: string) => {
@@ -337,7 +429,13 @@ export function InsarRemoteComputePanel({
 
   const handlePreflight = async () => {
     setErrorMessage(null);
-    if (!selectedProfileId || !zoneRSlcDir.trim() || !zoneRDemPath.trim() || !zoneWRunDir.trim() || !slurmPartition.trim()) {
+    if (
+      !selectedProfileId ||
+      !zoneRSlcDir.trim() ||
+      !zoneRDemPath.trim() ||
+      !zoneWRunDir.trim() ||
+      !slurmPartition.trim()
+    ) {
       setErrorMessage(t("panels.insarRemote.validationPathsRequired"));
       return;
     }
@@ -350,7 +448,7 @@ export function InsarRemoteComputePanel({
       if (!mountedRef.current) return;
       setErrorMessage(
         t("panels.insarRemote.errorPrefix", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       );
     } finally {
@@ -364,40 +462,71 @@ export function InsarRemoteComputePanel({
     setSubmitBusy(true);
     try {
       const spec = buildSpec();
+      const submittedRunId = spec.run_id;
       const handle = await submitRemoteComputeJob({
         spec,
         plan: preflightResult.plan,
         expectedPlanDigestSha256: preflightResult.plan.plan_digest_sha256,
       });
       if (!mountedRef.current) return;
+
+      saveJobSpecSnapshot(handle.client_submission_token, {
+        engine: handle.engine ?? spec.engine,
+        zone_r_slc_dir: spec.zone_r_slc_dir,
+        zone_r_dem_path: spec.zone_r_dem_path,
+        slurm_partition: spec.slurm_partition,
+        zone_w_run_dir: handle.zone_w_run_dir || spec.zone_w_run_dir,
+        max_pullback_bytes: spec.max_pullback_bytes ?? DEFAULT_MAX_PULLBACK_BYTES,
+      });
+
       setSubmittedHandle(handle);
       const now = Date.now();
-      const syntheticRecord: RemoteJobRecord = {
-        client_submission_token: handle.client_submission_token,
-        project_id: handle.project_id,
-        run_id: handle.run_id,
-        profile_id: spec.target_profile_id,
-        plan_digest_sha256: handle.plan_digest_sha256,
-        slurm_job_name: handle.slurm_job_name,
-        slurm_job_id: handle.slurm_job_id,
-        dependent_job_ids: handle.dependent_job_ids,
-        zone_w_run_dir: handle.zone_w_run_dir,
-        state: "queued",
-        created_at_epoch_ms: now,
-        updated_at_epoch_ms: now,
-        reconnect_history: [],
-      };
-      setJobs((prev) => [
-        syntheticRecord,
-        ...prev.filter((j) => j.client_submission_token !== handle.client_submission_token),
-      ]);
+      const handleState = (handle as SubmittedJobHandle & { state?: ComputeJobState }).state;
+      setJobs((prev) => {
+        const existing = prev.find(
+          (j) => j.client_submission_token === handle.client_submission_token,
+        );
+        const nextState: ComputeJobState =
+          handleState ??
+          (handle.reused_existing_job && existing ? existing.state : "pending");
+        const record: RemoteJobRecord = {
+          client_submission_token: handle.client_submission_token,
+          project_id: handle.project_id,
+          run_id: handle.run_id,
+          profile_id: spec.target_profile_id,
+          plan_digest_sha256: handle.plan_digest_sha256,
+          slurm_job_name: handle.slurm_job_name,
+          slurm_job_id: handle.slurm_job_id,
+          dependent_job_ids: handle.dependent_job_ids,
+          zone_w_run_dir: handle.zone_w_run_dir,
+          state: nextState,
+          created_at_epoch_ms: existing?.created_at_epoch_ms ?? now,
+          updated_at_epoch_ms: now,
+          reconnect_history: existing?.reconnect_history ?? [],
+        };
+        return [
+          record,
+          ...prev.filter((j) => j.client_submission_token !== handle.client_submission_token),
+        ];
+      });
       setActiveToken(handle.client_submission_token);
       setPreflightResult(null);
+
+      // Roll a fresh runId for the next submission and keep default zoneWRunDir in sync.
+      const nextRunId = makeRunId();
+      setRunId(nextRunId);
+      setZoneWRunDir((prev) => {
+        const trimmed = prev.trim();
+        if (trimmed.endsWith(`/${submittedRunId}`)) {
+          return `${trimmed.slice(0, -submittedRunId.length)}${nextRunId}`;
+        }
+        return prev;
+      });
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(
         t("panels.insarRemote.errorPrefix", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       );
     } finally {
@@ -437,7 +566,7 @@ export function InsarRemoteComputePanel({
       if (!mountedRef.current) return;
       setErrorMessage(
         t("panels.insarRemote.errorPrefix", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       );
     } finally {
@@ -473,7 +602,7 @@ export function InsarRemoteComputePanel({
       if (!mountedRef.current) return;
       setErrorMessage(
         t("panels.insarRemote.errorPrefix", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       );
     } finally {
@@ -482,16 +611,65 @@ export function InsarRemoteComputePanel({
   };
 
   const handlePullback = async () => {
-    if (!activeJob) return;
+    if (!activeJob || !hasProjectRoot) return;
     setPullbackBusy(true);
     setErrorMessage(null);
     try {
-      const spec = buildSpec();
+      const baseSpec = buildSpec();
+      const snapshots = readJobSpecSnapshots();
+      const savedSnap = snapshots[activeJob.client_submission_token] ?? null;
+      const jobProfile =
+        profiles.find((p) => p.profile_id === activeJob.profile_id) ?? selectedProfile;
+      const resolvedEngine: RemoteInsarEngineKind =
+        savedSnap?.engine ??
+        (submittedHandle &&
+        submittedHandle.client_submission_token === activeJob.client_submission_token
+          ? submittedHandle.engine
+          : null) ??
+        (isRemoteEngineKind(remoteComputeBinding?.engine)
+          ? remoteComputeBinding.engine
+          : null) ??
+        baseSpec.engine;
+      const engineMeta =
+        REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === resolvedEngine) ??
+        REMOTE_ENGINE_OPTIONS[0];
+      const profileZoneR = jobProfile?.default_zone_r_root?.replace(/\/+$/, "") || "";
+      const resolvedSpec: InsarStackJobSpec = {
+        ...baseSpec,
+        target_profile_id: activeJob.profile_id,
+        project_id: activeJob.project_id,
+        run_id: activeJob.run_id,
+        engine: resolvedEngine,
+        sensor: engineMeta.defaultSensor,
+        zone_r_slc_dir:
+          savedSnap?.zone_r_slc_dir ||
+          remoteComputeBinding?.zone_r_slc_dir?.trim() ||
+          baseSpec.zone_r_slc_dir ||
+          (profileZoneR ? `${profileZoneR}/slc` : ""),
+        zone_r_dem_path:
+          savedSnap?.zone_r_dem_path ||
+          remoteComputeBinding?.zone_r_dem_path?.trim() ||
+          baseSpec.zone_r_dem_path ||
+          (profileZoneR ? `${profileZoneR}/dem.tif` : ""),
+        slurm_partition:
+          savedSnap?.slurm_partition ||
+          remoteComputeBinding?.slurm_partition?.trim() ||
+          baseSpec.slurm_partition ||
+          jobProfile?.default_partition ||
+          "",
+        zone_w_run_dir: activeJob.zone_w_run_dir || savedSnap?.zone_w_run_dir || baseSpec.zone_w_run_dir,
+        max_pullback_bytes: Math.min(
+          DEFAULT_MAX_PULLBACK_BYTES,
+          savedSnap?.max_pullback_bytes ?? baseSpec.max_pullback_bytes ?? DEFAULT_MAX_PULLBACK_BYTES,
+        ),
+      };
+
       const handle: SubmittedJobHandle =
-        submittedHandle && submittedHandle.client_submission_token === activeJob.client_submission_token
+        submittedHandle &&
+        submittedHandle.client_submission_token === activeJob.client_submission_token
           ? submittedHandle
           : {
-              engine: spec.engine,
+              engine: resolvedEngine,
               project_id: activeJob.project_id,
               run_id: activeJob.run_id,
               plan_digest_sha256: activeJob.plan_digest_sha256,
@@ -503,15 +681,9 @@ export function InsarRemoteComputePanel({
               reused_existing_job: false,
             };
       const receipt = await pullbackRemoteComputeJob({
-        spec: {
-          ...spec,
-          target_profile_id: activeJob.profile_id,
-          project_id: activeJob.project_id,
-          run_id: activeJob.run_id,
-          zone_w_run_dir: activeJob.zone_w_run_dir,
-        },
+        spec: resolvedSpec,
         handle,
-        project_root: projectRoot?.trim() || `.`,
+        project_root: trimmedProjectRoot,
         recipe_id: activeRecipeId,
       });
       if (!mountedRef.current) return;
@@ -534,7 +706,7 @@ export function InsarRemoteComputePanel({
       if (!mountedRef.current) return;
       setErrorMessage(
         t("panels.insarRemote.errorPrefix", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       );
     } finally {
@@ -557,6 +729,25 @@ export function InsarRemoteComputePanel({
           {t("panels.insarRemote.subtitle")}
         </p>
       </div>
+
+      {/* Reconcile warnings banner */}
+      {reconcileWarnings.length > 0 && (
+        <div
+          role="status"
+          data-testid="remote-reconcile-warnings"
+          className="rounded-sp-sm bg-sp-warning-bg px-2.5 py-2 space-y-1 text-xs text-sp-warning-text"
+        >
+          <div className="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span>{t("panels.insarRemote.reconcileWarningsTitle")}</span>
+          </div>
+          {reconcileWarnings.map((w, idx) => (
+            <div key={idx} className="break-words">
+              • {w}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* No profile notice */}
       {!loadingProfiles && profiles.length === 0 && (
@@ -745,11 +936,17 @@ export function InsarRemoteComputePanel({
               </span>
               <input
                 type="number"
+                data-testid="remote-panel-max-pullback"
                 min={8}
-                max={4096}
+                max={MAX_PULLBACK_MB}
                 value={maxPullbackMb}
                 onChange={(e) => {
-                  setMaxPullbackMb(Number.parseInt(e.target.value, 10) || 256);
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  setMaxPullbackMb(
+                    Number.isFinite(parsed)
+                      ? Math.max(1, Math.min(MAX_PULLBACK_MB, parsed))
+                      : MAX_PULLBACK_MB,
+                  );
                   setPreflightResult(null);
                 }}
                 className="eo-settings-input h-7 w-full font-mono text-xs tabular-nums"
@@ -1004,24 +1201,34 @@ export function InsarRemoteComputePanel({
           </div>
 
           {activeJobState === "succeeded" && (
-            <button
-              type="button"
-              data-testid="remote-pullback-load-btn"
-              disabled={pullbackBusy}
-              onClick={() => void handlePullback()}
-              className="eo-settings-btn-primary h-8 w-full justify-center px-3 text-xs disabled:opacity-50"
-            >
-              {pullbackBusy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
-              ) : (
-                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                data-testid="remote-pullback-load-btn"
+                disabled={pullbackBusy || !hasProjectRoot}
+                onClick={() => void handlePullback()}
+                className="eo-settings-btn-primary h-8 w-full justify-center px-3 text-xs disabled:opacity-50"
+              >
+                {pullbackBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+                <span>
+                  {pullbackBusy
+                    ? t("panels.insarRemote.pullingBackBtn")
+                    : t("panels.insarRemote.pullbackBtn")}
+                </span>
+              </button>
+              {!hasProjectRoot && (
+                <p
+                  data-testid="remote-pullback-missing-root-hint"
+                  className="text-xs text-sp-warning-text"
+                >
+                  {t("panels.insarRemote.pullbackMissingProjectRoot")}
+                </p>
               )}
-              <span>
-                {pullbackBusy
-                  ? t("panels.insarRemote.pullingBackBtn")
-                  : t("panels.insarRemote.pullbackBtn")}
-              </span>
-            </button>
+            </div>
           )}
 
           {pullbackReceipt && (

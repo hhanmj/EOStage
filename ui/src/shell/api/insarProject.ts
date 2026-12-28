@@ -495,6 +495,15 @@ export interface LocalBurstProgressEvent {
   elapsed_ms: number;
 }
 
+export interface RemoteComputeProjectBinding {
+  profile_id?: string | null;
+  engine?: string | null;
+  zone_r_slc_dir?: string | null;
+  zone_r_dem_path?: string | null;
+  zone_w_run_dir?: string | null;
+  slurm_partition?: string | null;
+}
+
 export interface InsarProjectManifest {
   schema_version: number;
   project_id: string;
@@ -508,9 +517,11 @@ export interface InsarProjectManifest {
   linked_mintpy_workspace_dir?: string | null;
   local_burst_inputs?: LocalBurstPairInputs | null;
   local_sbas_inputs?: LocalSbasStackInputs | null;
+  remote_compute_binding?: RemoteComputeProjectBinding | null;
   aoi_summary?: InsarProjectAoiSummary | null;
   param_overrides: Record<string, unknown>;
   runs: InsarProjectRunEntry[];
+  recent_runs?: InsarProjectRunEntry[];
 }
 
 export interface InsarAssetNode {

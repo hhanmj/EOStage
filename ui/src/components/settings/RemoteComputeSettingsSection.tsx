@@ -10,10 +10,12 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useI18n } from "../../i18n";
+import { useI18n, type MessageKey } from "../../i18n";
 import {
   deleteRemoteProfile,
+  extractRemoteComputeError,
   listRemoteProfiles,
+  MAX_CONNECT_TIMEOUT_SECS,
   pickSshIdentityFilePath,
   preflightRemoteCompute,
   REMOTE_ENGINE_OPTIONS,
@@ -83,7 +85,9 @@ function recordToDraft(record: RemoteSshProfileRecord): ProfileDraft {
     default_zone_w_root: record.default_zone_w_root ?? "",
     default_partition: record.default_partition ?? "",
     default_account: record.default_account ?? "",
-    connect_timeout_secs: String(record.connect_timeout_secs || 20),
+    connect_timeout_secs: String(
+      Math.min(MAX_CONNECT_TIMEOUT_SECS, Math.max(5, record.connect_timeout_secs || 20)),
+    ),
   };
 }
 
@@ -96,18 +100,37 @@ function slugifyProfileId(displayName: string, host: string): string {
   return base || `hpc-${Date.now().toString(36)}`;
 }
 
+function validateIdentityFilePath(raw: string): MessageKey | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "settings.remoteCompute.validationIdentityRequired";
+  }
+  if (trimmed.includes("-----BEGIN")) {
+    return "settings.remoteCompute.validationIdentityNoInlineKey";
+  }
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(trimmed)) {
+    return "settings.remoteCompute.validationIdentityNoParentRef";
+  }
+  const isPosixAbsolute = trimmed.startsWith("/");
+  const isWindowsAbsolute = /^[a-zA-Z]:[\\/]/.test(trimmed);
+  if (trimmed.startsWith("~") || (!isPosixAbsolute && !isWindowsAbsolute)) {
+    return "settings.remoteCompute.validationIdentityAbsolute";
+  }
+  return null;
+}
+
 type TrafficState = "idle" | "ok" | "warn" | "error";
 
 function dotToneClass(state: TrafficState): string {
   switch (state) {
     case "ok":
-      return "bg-emerald-500";
+      return "bg-sp-success-text";
     case "warn":
-      return "bg-amber-500";
+      return "bg-sp-warning-text";
     case "error":
-      return "bg-rose-500";
+      return "bg-sp-danger-text";
     default:
-      return "bg-zinc-400 dark:bg-zinc-600";
+      return "bg-sp-text-muted";
   }
 }
 
@@ -146,7 +169,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.loadFailed", {
-            error: err instanceof Error ? err.message : String(err),
+            error: extractRemoteComputeError(err).message,
           }),
         });
       } finally {
@@ -199,15 +222,21 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       setNotice({ kind: "error", text: t("settings.remoteCompute.validationRequired") });
       return;
     }
-    if (draft.authMode === "identity_file" && !draft.identity_file.trim()) {
-      setNotice({ kind: "error", text: t("settings.remoteCompute.validationIdentityRequired") });
-      return;
+    if (draft.authMode === "identity_file") {
+      const identityErrKey = validateIdentityFilePath(draft.identity_file);
+      if (identityErrKey) {
+        setNotice({ kind: "error", text: t(identityErrKey) });
+        return;
+      }
     }
 
     const profileId =
       selectedId || draft.profile_id.trim() || slugifyProfileId(displayName, host);
     const portNum = Math.max(1, Math.min(65535, Number(draft.port) || 22));
-    const timeoutNum = Math.max(5, Math.min(180, Number(draft.connect_timeout_secs) || 20));
+    const timeoutNum = Math.max(
+      5,
+      Math.min(MAX_CONNECT_TIMEOUT_SECS, Number(draft.connect_timeout_secs) || 20),
+    );
 
     const payload: RemoteSshProfileRecord = {
       profile_id: profileId,
@@ -245,7 +274,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       setNotice({
         kind: "error",
         text: t("settings.remoteCompute.saveFailed", {
-          error: err instanceof Error ? err.message : String(err),
+          error: extractRemoteComputeError(err).message,
         }),
       });
     } finally {
@@ -265,13 +294,17 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       await loadProfiles();
       setNotice({ kind: "ok", text: t("settings.remoteCompute.deletedNotice") });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!force && msg.includes("ERR_PROFILE_HAS_ACTIVE_JOBS")) {
+      const parsed = extractRemoteComputeError(err);
+      if (
+        !force &&
+        (parsed.code === "ERR_PROFILE_HAS_ACTIVE_JOBS" ||
+          parsed.message.includes("ERR_PROFILE_HAS_ACTIVE_JOBS"))
+      ) {
         setForceDeleteId(selectedId);
       } else {
         setNotice({
           kind: "error",
-          text: t("settings.remoteCompute.deleteFailed", { error: msg }),
+          text: t("settings.remoteCompute.deleteFailed", { error: parsed.message }),
         });
       }
     } finally {
@@ -314,7 +347,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       const res = await preflightRemoteCompute(spec);
       setProbeResult(res);
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : String(err));
+      setProbeError(extractRemoteComputeError(err).message);
     } finally {
       setProbing(false);
     }
@@ -334,8 +367,17 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     const { preflight } = probeResult;
     const blockersJoined = preflight.blockers.join(" ").toLowerCase();
     const ssh: TrafficState = blockersJoined.includes("ssh") ? "error" : "ok";
+    const hasSlurmBinary = Object.entries(preflight.detected_binaries ?? {}).some(
+      ([key, val]) => {
+        const k = key.toLowerCase();
+        return (k === "sbatch" || k === "squeue" || k.includes("slurm")) && Boolean(val?.trim());
+      },
+    );
     const slurm: TrafficState =
-      blockersJoined.includes("slurm") || blockersJoined.includes("sbatch")
+      blockersJoined.includes("slurm") ||
+      blockersJoined.includes("sbatch") ||
+      blockersJoined.includes("squeue") ||
+      !hasSlurmBinary
         ? "error"
         : "ok";
     const engine: TrafficState = preflight.passed
@@ -346,46 +388,46 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     return { ssh, slurm, engine };
   }, [probeError, probeResult]);
 
-  const inputClass =
-    "w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-zinc-400/40";
-  const labelClass = "block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1";
+  const inputClass = "eo-settings-input w-full px-3 py-1.5 text-xs";
+  const labelClass = "block text-xs font-medium text-sp-text-secondary mb-1";
 
   return (
     <div
       data-testid="remote-compute-settings-section"
-      className="space-y-4 text-xs text-zinc-800 dark:text-zinc-200"
+      className="space-y-4 text-xs text-sp-text"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+          <h3 className="text-sm font-semibold text-sp-text">
             {t("settings.remoteCompute.title")}
           </h3>
-          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-xs text-sp-text-muted">
             {t("settings.remoteCompute.subtitle")}
           </p>
         </div>
         <button
           type="button"
           onClick={handleNewProfile}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+          className="eo-settings-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>{t("settings.remoteCompute.newProfileBtn")}</span>
         </button>
       </div>
 
-      <div className="flex items-start gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200">
-        <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+      <div className="flex items-start gap-2 rounded-lg border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text">
+        <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
         <span>{t("settings.remoteCompute.securityBanner")}</span>
       </div>
 
       {notice && (
         <div
           role="status"
-          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+          data-testid="remote-profile-notice"
+          className={`flex items-center gap-2 rounded-lg border border-sp-line px-3 py-2 text-xs ${
             notice.kind === "ok"
-              ? "border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200"
-              : "border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200"
+              ? "bg-sp-success-bg text-sp-success-text"
+              : "bg-sp-danger-bg text-sp-danger-text"
           }`}
         >
           {notice.kind === "ok" ? (
@@ -398,22 +440,22 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-5 items-start">
-        <aside className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-3 space-y-2">
+        <aside className="rounded-xl border border-sp-line bg-sp-card p-3 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+            <span className="text-xs font-semibold text-sp-text-secondary">
               {t("settings.remoteCompute.profilesHeading")}
             </span>
-            <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            <span className="text-xs text-sp-text-muted tabular-nums">
               {profiles.length}
             </span>
           </div>
 
           {loading ? (
-            <div className="py-4 text-xs text-zinc-500 dark:text-zinc-400">
+            <div className="py-4 text-xs text-sp-text-muted">
               {t("settings.accounts.loading")}
             </div>
           ) : profiles.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 p-3 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+            <p className="rounded-lg border border-dashed border-sp-line p-3 text-xs text-sp-text-muted leading-relaxed">
               {t("settings.remoteCompute.emptyProfilesHint")}
             </p>
           ) : (
@@ -428,15 +470,15 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                       onClick={() => handleSelectProfile(profile)}
                       className={`w-full text-left rounded-lg border px-2.5 py-2 transition-colors ${
                         active
-                          ? "border-zinc-900 dark:border-zinc-200 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                          : "border-transparent hover:border-zinc-200 dark:hover:border-zinc-700 hover:bg-white/70 dark:hover:bg-zinc-800/50 text-zinc-700 dark:text-zinc-300"
+                          ? "border-sp-accent bg-sp-surface text-sp-text"
+                          : "border-transparent hover:border-sp-line hover:bg-sp-hover text-sp-text-secondary"
                       }`}
                     >
                       <div className="flex items-center gap-1.5 font-medium text-xs truncate">
-                        <Server className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                        <Server className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                         <span className="truncate">{profile.display_name}</span>
                       </div>
-                      <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                      <div className="mt-0.5 text-xs text-sp-text-muted truncate font-mono">
                         {profile.user}@{profile.host}:{profile.port}
                       </div>
                     </button>
@@ -451,10 +493,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
           <form
             data-testid="remote-profile-form"
             onSubmit={handleSave}
-            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-4"
+            className="rounded-xl border border-sp-line bg-sp-surface p-4 space-y-4"
           >
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              <h4 className="text-xs font-semibold text-sp-text">
                 {selectedId
                   ? t("settings.remoteCompute.editTitle", {
                       name: draft.display_name || selectedId,
@@ -467,7 +509,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   data-testid="remote-profile-delete-btn"
                   disabled={deleting}
                   onClick={() => void handleDelete(false)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/60 px-2.5 py-1 text-xs text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50"
+                  className="eo-settings-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-sp-danger-text disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>{t("settings.remoteCompute.deleteProfileBtn")}</span>
@@ -476,8 +518,8 @@ export const RemoteComputeSettingsSection: React.FC = () => {
             </div>
 
             {forceDeleteId && (
-              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2">
-                <div className="flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+              <div className="rounded-lg border border-sp-line bg-sp-warning-bg p-3 space-y-2">
+                <div className="flex items-start gap-2 text-xs text-sp-warning-text">
                   <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                   <span>{t("settings.remoteCompute.forceDeletePrompt")}</span>
                 </div>
@@ -487,14 +529,14 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     data-testid="remote-profile-force-delete-confirm-btn"
                     disabled={deleting}
                     onClick={() => void handleDelete(true)}
-                    className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                    className="rounded-lg border border-sp-danger-text/40 bg-sp-danger-bg px-3 py-1.5 text-xs font-medium text-sp-danger-text hover:opacity-90 disabled:opacity-50"
                   >
                     {t("settings.remoteCompute.confirmForceDeleteBtn")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setForceDeleteId(null)}
-                    className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs text-zinc-700 dark:text-zinc-300"
+                    className="eo-settings-btn-secondary rounded-lg px-3 py-1.5 text-xs"
                   >
                     {t("settings.remoteCompute.cancelBtn")}
                   </button>
@@ -580,7 +622,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
             <div className="space-y-2">
               <span className={labelClass}>{t("settings.remoteCompute.authModeLabel")}</span>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs cursor-pointer">
+                <label className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-card px-3 py-2 text-xs cursor-pointer">
                   <input
                     type="radio"
                     name="rc-auth-mode"
@@ -589,7 +631,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   />
                   <span>{t("settings.remoteCompute.authSshAgent")}</span>
                 </label>
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs cursor-pointer">
+                <label className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-card px-3 py-2 text-xs cursor-pointer">
                   <input
                     type="radio"
                     name="rc-auth-mode"
@@ -612,18 +654,18 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                       value={draft.identity_file}
                       onChange={(e) => setDraft({ ...draft, identity_file: e.target.value })}
                       placeholder={t("settings.remoteCompute.identityFilePlaceholder")}
-                      className={inputClass}
+                      className={`${inputClass} font-mono`}
                     />
                     <button
                       type="button"
                       onClick={() => void handleBrowseIdentityFile()}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      className="eo-settings-btn-secondary inline-flex shrink-0 items-center gap-1 rounded-lg px-3 py-1.5 text-xs"
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       <span>{t("settings.remoteCompute.browseIdentityFile")}</span>
                     </button>
                   </div>
-                  <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                  <label className="inline-flex items-center gap-2 text-xs text-sp-text-secondary">
                     <input
                       type="checkbox"
                       checked={draft.identities_only}
@@ -677,7 +719,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   value={draft.default_zone_r_root}
                   onChange={(e) => setDraft({ ...draft, default_zone_r_root: e.target.value })}
                   placeholder={t("settings.remoteCompute.zoneRRootPlaceholder")}
-                  className={inputClass}
+                  className={`${inputClass} font-mono`}
                 />
               </div>
 
@@ -691,7 +733,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   value={draft.default_zone_w_root}
                   onChange={(e) => setDraft({ ...draft, default_zone_w_root: e.target.value })}
                   placeholder={t("settings.remoteCompute.zoneWRootPlaceholder")}
-                  className={inputClass}
+                  className={`${inputClass} font-mono`}
                 />
               </div>
 
@@ -730,10 +772,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     id="rc-timeout"
                     type="number"
                     min={5}
-                    max={180}
+                    max={MAX_CONNECT_TIMEOUT_SECS}
                     value={draft.connect_timeout_secs}
                     onChange={(e) => setDraft({ ...draft, connect_timeout_secs: e.target.value })}
-                    className={inputClass}
+                    className={`${inputClass} tabular-nums`}
                   />
                 </div>
               </div>
@@ -756,24 +798,25 @@ export const RemoteComputeSettingsSection: React.FC = () => {
           </form>
 
           {selectedId && (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-4 space-y-3">
+            <div className="rounded-xl border border-sp-line bg-sp-surface p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Activity className="h-4 w-4 text-zinc-500" />
-                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  <Activity className="h-4 w-4 text-sp-text-muted" />
+                  <span className="text-xs font-semibold text-sp-text">
                     {t("settings.remoteCompute.probeHeading")}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <select
                     aria-label={t("settings.remoteCompute.probeEngineLabel")}
+                    data-testid="remote-probe-engine-select"
                     value={probeEngine}
                     onChange={(e) => setProbeEngine(e.target.value as RemoteInsarEngineKind)}
-                    className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs text-zinc-900 dark:text-zinc-100"
+                    className="eo-settings-input px-2.5 py-1 text-xs"
                   >
                     {REMOTE_ENGINE_OPTIONS.map((opt) => (
                       <option key={opt.engine} value={opt.engine}>
-                        {opt.engine}
+                        {t(`panels.insarRemote.engines.${opt.engine}` as MessageKey)}
                       </option>
                     ))}
                   </select>
@@ -818,14 +861,14 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 ).map((item) => (
                   <div
                     key={item.id}
-                    className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900 px-2.5 py-2"
+                    className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-card px-2.5 py-2"
                   >
                     <span
                       data-testid={item.id}
                       data-status={item.state}
                       className={`h-2.5 w-2.5 rounded-full shrink-0 ${dotToneClass(item.state)}`}
                     />
-                    <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 truncate">
+                    <span className="text-xs font-medium text-sp-text-secondary truncate">
                       {item.label}
                     </span>
                   </div>
@@ -833,19 +876,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
               </div>
 
               {probeError && (
-                <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                <div className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">
                   {t("settings.remoteCompute.probeFailed", { error: probeError })}
                 </div>
               )}
 
               {probeResult && (
-                <div className="space-y-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-900/40 p-3 text-xs">
+                <div className="space-y-2 rounded-lg border border-sp-line bg-sp-card p-3 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={`font-semibold ${
                         probeResult.preflight.passed
-                          ? "text-emerald-700 dark:text-emerald-300"
-                          : "text-rose-700 dark:text-rose-300"
+                          ? "text-sp-success-text"
+                          : "text-sp-danger-text"
                       }`}
                     >
                       {probeResult.preflight.passed
@@ -853,17 +896,17 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                         : t("settings.remoteCompute.probeBlocked")}
                     </span>
                     {probeResult.preflight.engine_version && (
-                      <span className="text-zinc-500 dark:text-zinc-400">
+                      <span className="text-sp-text-muted">
                         · {probeResult.preflight.engine_version}
                       </span>
                     )}
-                    <span className="text-zinc-500 dark:text-zinc-400">
+                    <span className="text-sp-text-muted">
                       ·{" "}
                       {t("settings.remoteCompute.probeZoneWFree", {
                         gb: probeResult.preflight.zone_w_free_gb.toFixed(1),
                       })}
                     </span>
-                    <span className="text-zinc-500 dark:text-zinc-400">
+                    <span className="text-sp-text-muted">
                       ·{" "}
                       {probeResult.preflight.gpu_available
                         ? t("settings.remoteCompute.probeGpuAvailable", {
@@ -874,7 +917,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   </div>
 
                   {probeResult.preflight.blockers.length > 0 && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-rose-700 dark:text-rose-300">
+                    <ul className="list-disc pl-4 space-y-0.5 text-sp-danger-text">
                       {probeResult.preflight.blockers.map((b, i) => (
                         <li key={i}>{b}</li>
                       ))}
@@ -882,7 +925,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   )}
 
                   {probeResult.preflight.warnings.length > 0 && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-amber-700 dark:text-amber-300">
+                    <ul className="list-disc pl-4 space-y-0.5 text-sp-warning-text">
                       {probeResult.preflight.warnings.map((w, i) => (
                         <li key={i}>{w}</li>
                       ))}

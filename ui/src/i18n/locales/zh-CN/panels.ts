@@ -2083,6 +2083,8 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
       timed_out: "已超时",
     },
     validationPathsRequired: "请先填写 Zone-R SLC 目录、DEM 路径、Zone-W 输出目录与 SLURM 分区",
+    pullbackMissingProjectRoot: "请先打开或创建本地 InSAR 工程，再执行一键拉回",
+    reconcileWarningsTitle: "远端状态对账提示",
     errorPrefix: "操作失败：{error}",
   },
 } as const;

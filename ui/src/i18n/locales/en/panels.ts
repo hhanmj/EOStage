@@ -2088,6 +2088,8 @@ layerManagerGeodataMosaic: "Tile mosaic result",
       timed_out: "Timed out",
     },
     validationPathsRequired: "Zone-R SLC dir, DEM path, Zone-W run dir, and SLURM partition are required",
+    pullbackMissingProjectRoot: "Open or create a local InSAR project before pulling back results",
+    reconcileWarningsTitle: "Remote reconciliation warnings",
     errorPrefix: "Action failed: {error}",
   },
 };
