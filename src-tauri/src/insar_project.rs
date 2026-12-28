@@ -1848,6 +1848,78 @@ fn load_sbas_run_signature(stack_dir: &Path, canon_root: &Path) -> Option<LocalS
     serde_json::from_str::<LocalSbasStackSignature>(&text).ok()
 }
 
+fn nisar_gslc_sbas_to_stack_qc(
+    r: insar_burst_l2::nisar_gslc::NisarGslcSbasReport,
+) -> insar_burst_l2::SbasStackReport {
+    let target_grid = insar_burst_l2::TargetGrid {
+        west_deg: 0.0,
+        north_deg: 0.0,
+        width: 0,
+        height: 0,
+        resolution_deg: 0.0,
+    };
+    let pairs = r
+        .pairs
+        .into_iter()
+        .map(|p| {
+            let parts: Vec<&str> = p.pair_stem.split('_').collect();
+            let reference_date = parts.get(1).copied().unwrap_or_default().to_owned();
+            let secondary_date = parts.get(2).copied().unwrap_or_default().to_owned();
+            insar_burst_l2::SbasPairResultSummary {
+                pair_slug: p.pair_stem.clone(),
+                hyp3_stem: p.pair_stem,
+                reference_date,
+                secondary_date,
+                temporal_baseline_days: p.temporal_baseline_days,
+                perp_baseline_m: 0.0,
+                skipped_resumed: p.resumed,
+                mean_coherence: p.mean_coherence,
+                valid_pixel_ratio: 1.0,
+                unwrapped_valid_ratio: p.unwrapped_valid_ratio,
+                unwrapper: "mcf".to_owned(),
+                elapsed_ms: 0,
+                subswath_merge_qc: None,
+                esd_qc: None,
+                warnings: Vec::new(),
+            }
+        })
+        .collect();
+    insar_burst_l2::SbasStackReport {
+        schema_version: r.schema_version,
+        epoch_count: r.epoch_count,
+        pair_count: r.pair_count,
+        completed_pairs: r.completed_pairs,
+        resumed_pairs: r.resumed_pairs,
+        target_grid,
+        dem_source: "NISAR_GSLC_UTM".to_owned(),
+        subswaths: Vec::new(),
+        max_seam_residual_rad: None,
+        low_overlap_warning_pairs: 0,
+        max_post_merge_rewrap_rmse_rad: None,
+        esd_eligible: false,
+        esd_enabled: false,
+        esd_metadata_present: false,
+        esd_applied_pairs: 0,
+        esd_median_offset_px: None,
+        esd_median_coherence: None,
+        pairs,
+        network: insar_burst_l2::SbasNetworkPlan {
+            epochs: Vec::new(),
+            pairs: Vec::new(),
+            reference_epoch_index: 0,
+            connected_components: 1,
+            target_grid,
+            dem_source: "NISAR_GSLC_UTM".to_owned(),
+            subswaths: Vec::new(),
+            effective_geocode_resolution_deg: 0.0,
+            warnings: Vec::new(),
+        },
+        total_elapsed_ms: r.total_elapsed_ms,
+        cancelled: false,
+        warnings: r.warnings,
+    }
+}
+
 fn find_latest_sbas_stack_qc(canon_root: &Path) -> Option<LoadedSbasStackQc> {
     let stacks_dir = canon_root.join("03_Ifg_Stacks");
     let stacks_meta = fs::symlink_metadata(&stacks_dir).ok()?;
@@ -1855,7 +1927,7 @@ fn find_latest_sbas_stack_qc(canon_root: &Path) -> Option<LoadedSbasStackQc> {
         return None;
     }
     let read_dir = fs::read_dir(&stacks_dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf, bool)> = Vec::new();
     for entry in read_dir.flatten().take(MAX_BURST_QC_SCAN_DIRS) {
         let dir_path = entry.path();
         let Ok(d_meta) = fs::symlink_metadata(&dir_path) else {
@@ -1864,34 +1936,52 @@ fn find_latest_sbas_stack_qc(canon_root: &Path) -> Option<LoadedSbasStackQc> {
         if d_meta.file_type().is_symlink() || !d_meta.is_dir() {
             continue;
         }
-        let qc_path = dir_path.join(insar_burst_l2::SBAS_STACK_QC_FILENAME);
-        let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
-            continue;
-        };
-        if q_meta.file_type().is_symlink() || !q_meta.is_file() {
-            continue;
+        for (fname, is_nisar) in [
+            (insar_burst_l2::SBAS_STACK_QC_FILENAME, false),
+            (
+                insar_burst_l2::nisar_gslc::NISAR_GSLC_SBAS_QC_FILENAME,
+                true,
+            ),
+        ] {
+            let qc_path = dir_path.join(fname);
+            let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
+                continue;
+            };
+            if q_meta.file_type().is_symlink() || !q_meta.is_file() {
+                continue;
+            }
+            if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
+                continue;
+            }
+            let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
+                continue;
+            };
+            if !canon_qc.starts_with(canon_root) {
+                continue;
+            }
+            let mtime = q_meta
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, dir_path.clone(), canon_qc, is_nisar));
         }
-        if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
-            continue;
-        }
-        let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
-            continue;
-        };
-        if !canon_qc.starts_with(canon_root) {
-            continue;
-        }
-        let mtime = q_meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        candidates.push((mtime, dir_path, canon_qc));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
-    for (_, stack_dir, qc_path) in candidates {
+    for (_, stack_dir, qc_path, is_nisar) in candidates {
         let Ok(text) = fs::read_to_string(&qc_path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_str::<insar_burst_l2::SbasStackReport>(&text) else {
-            continue;
+        let report = if is_nisar {
+            let Ok(nr) =
+                serde_json::from_str::<insar_burst_l2::nisar_gslc::NisarGslcSbasReport>(&text)
+            else {
+                continue;
+            };
+            nisar_gslc_sbas_to_stack_qc(nr)
+        } else {
+            let Ok(sr) = serde_json::from_str::<insar_burst_l2::SbasStackReport>(&text) else {
+                continue;
+            };
+            sr
         };
         let signature = load_sbas_run_signature(&stack_dir, canon_root);
         return Some(LoadedSbasStackQc {
@@ -2414,6 +2504,60 @@ fn compute_sop01_stale_flags(
     }
 }
 
+fn nisar_gslc_qc_to_burst_qc(
+    r: insar_burst_l2::nisar_gslc::NisarGslcQcReport,
+) -> insar_burst_l2::BurstIfgQcReport {
+    let geocode_qc = Some(insar_burst_l2::GeocodeQcReport {
+        crs_epsg: r.epsg,
+        width: r.output_shape[0],
+        height: r.output_shape[1],
+        resolution_deg: 0.0,
+        wgs84_bbox: r.wgs84_bbox,
+        valid_pixel_ratio: r.valid_pixel_ratio,
+        dem_fallback_ratio: 0.0,
+    });
+    insar_burst_l2::BurstIfgQcReport {
+        schema_version: r.schema_version,
+        master_burst_id: format!("NISAR_GSLC_{}_{}", r.master_date, r.frequency),
+        secondary_burst_id: format!("NISAR_GSLC_{}_{}", r.secondary_date, r.frequency),
+        platform: "NISAR".to_owned(),
+        subswath: format!("FREQ_{}", r.frequency),
+        polarization: r.polarization,
+        pass_direction: r.pass_direction,
+        master_date: r.master_date,
+        secondary_date: r.secondary_date,
+        radar_wavelength_m: r.wavelength_m,
+        multilook: [1, 1],
+        coherence_window: [5, 5],
+        output_shape: r.output_shape,
+        footprint_wgs84_bbox: r.wgs84_bbox,
+        temporal_baseline_days: r.temporal_baseline_days,
+        perp_baseline_m: 0.0,
+        parallel_baseline_m: 0.0,
+        master_orbit_source: "NISAR_GSLC_UTM".to_owned(),
+        secondary_orbit_source: "NISAR_GSLC_UTM".to_owned(),
+        dem_source: "NISAR_GSLC_UTM".to_owned(),
+        dem_coverage_ratio: r.overlap_ratio,
+        mean_range_offset_px: 0.0,
+        mean_azimuth_offset_px: 0.0,
+        coreg_lut_max_residual_px: 0.0,
+        warnings: r.warnings,
+        valid_pixel_ratio: r.valid_pixel_ratio,
+        mean_coherence: r.mean_coherence,
+        median_coherence: r.mean_coherence,
+        p90_coherence: r.mean_coherence,
+        goldstein_enabled: r.goldstein_mean_alpha > 0.0,
+        goldstein_mean_alpha: r.goldstein_mean_alpha,
+        unwrap_qc: Some(r.unwrap_qc),
+        geocode_qc,
+        esd_qc: None,
+        subswath_merge_qc: None,
+        elapsed_ms_by_stage: BTreeMap::new(),
+        total_elapsed_ms: r.total_elapsed_ms,
+        artifacts: r.artifacts,
+    }
+}
+
 fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
     let stacks_dir = canon_root.join("03_Ifg_Stacks");
     let stacks_meta = fs::symlink_metadata(&stacks_dir).ok()?;
@@ -2421,7 +2565,7 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
         return None;
     }
     let read_dir = fs::read_dir(&stacks_dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf, bool)> = Vec::new();
     for entry in read_dir.flatten().take(MAX_BURST_QC_SCAN_DIRS) {
         let dir_path = entry.path();
         let Ok(d_meta) = fs::symlink_metadata(&dir_path) else {
@@ -2430,34 +2574,49 @@ fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
         if d_meta.file_type().is_symlink() || !d_meta.is_dir() {
             continue;
         }
-        let qc_path = dir_path.join("burst_ifg_qc.json");
-        let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
-            continue;
-        };
-        if q_meta.file_type().is_symlink() || !q_meta.is_file() {
-            continue;
+        for (fname, is_nisar) in [
+            ("burst_ifg_qc.json", false),
+            (insar_burst_l2::nisar_gslc::NISAR_GSLC_QC_FILENAME, true),
+        ] {
+            let qc_path = dir_path.join(fname);
+            let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
+                continue;
+            };
+            if q_meta.file_type().is_symlink() || !q_meta.is_file() {
+                continue;
+            }
+            if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
+                continue;
+            }
+            let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
+                continue;
+            };
+            if !canon_qc.starts_with(canon_root) {
+                continue;
+            }
+            let mtime = q_meta
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, dir_path.clone(), canon_qc, is_nisar));
         }
-        if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
-            continue;
-        }
-        let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
-            continue;
-        };
-        if !canon_qc.starts_with(canon_root) {
-            continue;
-        }
-        let mtime = q_meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        candidates.push((mtime, dir_path, canon_qc));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
-    for (_, pair_dir, qc_path) in candidates {
+    for (_, pair_dir, qc_path, is_nisar) in candidates {
         let Ok(text) = fs::read_to_string(&qc_path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_str::<insar_burst_l2::BurstIfgQcReport>(&text) else {
-            continue;
+        let report = if is_nisar {
+            let Ok(nr) =
+                serde_json::from_str::<insar_burst_l2::nisar_gslc::NisarGslcQcReport>(&text)
+            else {
+                continue;
+            };
+            nisar_gslc_qc_to_burst_qc(nr)
+        } else {
+            let Ok(br) = serde_json::from_str::<insar_burst_l2::BurstIfgQcReport>(&text) else {
+                continue;
+            };
+            br
         };
         let signature = load_burst_run_signature(&pair_dir, canon_root);
         let wp_url = encode_safe_png_data_url(
@@ -10290,5 +10449,98 @@ mod tests {
             .blocking_error
             .as_deref()
             .is_some_and(|e| e.contains("NISAR_GUNW_UNSUPPORTED_CRS")));
+    }
+
+    #[test]
+    fn nisar_gslc_qc_and_sbas_qc_are_discovered_by_project_inspection() {
+        let base =
+            std::env::temp_dir().join(format!("eostage_nisar_proj_qc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pair_dir = base.join("03_Ifg_Stacks").join("nisar_gslc_pair_demo");
+        let sbas_dir = base.join("03_Ifg_Stacks").join("nisar_gslc_sbas_A_HH");
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::create_dir_all(&sbas_dir).unwrap();
+        let canon = fs::canonicalize(&base).unwrap();
+
+        let pair_qc = serde_json::json!({
+            "schema_version": 1,
+            "epsg": 32645,
+            "origin_m": [500000.0, 3400000.0],
+            "pixel_scale_m": [20.0, 20.0],
+            "output_shape": [32, 32],
+            "overlap_ratio": 1.0,
+            "wavelength_m": 0.2384035,
+            "pass_direction": "ASCENDING",
+            "frequency": "A",
+            "polarization": "HH",
+            "master_date": "20260112",
+            "secondary_date": "20260124",
+            "temporal_baseline_days": 12.0,
+            "wgs84_bbox": [87.0, 28.0, 87.2, 28.2],
+            "valid_pixel_ratio": 0.95,
+            "mean_coherence": 0.82,
+            "goldstein_mean_alpha": 0.4,
+            "unwrap_qc": {
+                "unwrapper": "mcf",
+                "unwrap_method": "mcf",
+                "unwrapped_valid_ratio": 0.94,
+                "residue_count": 0,
+                "residue_density": 0.0,
+                "connected_components": 1,
+                "main_component_ratio": 1.0,
+                "re_wrapped_rmse_rad": 0.01,
+                "reference_pixel": [16, 16],
+                "reference_latlon": [28.1, 87.1],
+                "reference_wrapped_phase_rad": 0.0,
+                "los_min_mm": -10.0,
+                "los_max_mm": 10.0,
+                "los_mean_mm": 0.0,
+                "los_p98_abs_mm": 8.0
+            },
+            "mintpy_pair_stem": "NISAR_20260112_20260124",
+            "warnings": [],
+            "total_elapsed_ms": 120,
+            "artifacts": []
+        });
+        fs::write(
+            pair_dir.join(insar_burst_l2::nisar_gslc::NISAR_GSLC_QC_FILENAME),
+            pair_qc.to_string(),
+        )
+        .unwrap();
+
+        let sbas_qc = serde_json::json!({
+            "schema_version": 1,
+            "output_dir": sbas_dir.to_string_lossy(),
+            "mintpy_ready_dir": sbas_dir.join("mintpy_ready").to_string_lossy(),
+            "epoch_count": 3,
+            "pair_count": 2,
+            "completed_pairs": 2,
+            "resumed_pairs": 0,
+            "pairs": [{
+                "pair_stem": "NISAR_20260112_20260124_A_HH",
+                "temporal_baseline_days": 12.0,
+                "resumed": false,
+                "mean_coherence": 0.81,
+                "unwrapped_valid_ratio": 0.96,
+                "pair_dir": sbas_dir.join("pairs").join("NISAR_20260112_20260124_A_HH").to_string_lossy()
+            }],
+            "warnings": [],
+            "total_elapsed_ms": 240
+        });
+        fs::write(
+            sbas_dir.join(insar_burst_l2::nisar_gslc::NISAR_GSLC_SBAS_QC_FILENAME),
+            sbas_qc.to_string(),
+        )
+        .unwrap();
+
+        let loaded_pair = find_latest_burst_ifg_qc(&canon).expect("discover gslc_ifg_qc.json");
+        assert_eq!(loaded_pair.report.platform, "NISAR");
+        assert!((loaded_pair.report.radar_wavelength_m - 0.2384035).abs() < 1e-6);
+
+        let loaded_sbas = find_latest_sbas_stack_qc(&canon).expect("discover nisar_sbas_qc.json");
+        assert_eq!(loaded_sbas.report.pair_count, 2);
+        assert_eq!(loaded_sbas.report.dem_source, "NISAR_GSLC_UTM");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

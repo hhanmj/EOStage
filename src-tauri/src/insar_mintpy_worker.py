@@ -1971,6 +1971,298 @@ def build_mintpy_inputs_from_nisar_adapted(
     }
 
 
+def _parse_rsc_kv(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                out[parts[0].upper()] = parts[1].strip()
+    except OSError:
+        pass
+    return out
+
+
+def _find_layer_tif(pair_dir: Path, stem: str, layer: str) -> Path | None:
+    for suffix in (f"_{layer}_clip.tif", f"_{layer}_clipped.tif", f"_{layer}.tif"):
+        cand = pair_dir / f"{stem}{suffix}"
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
+
+
+def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
+    """Discovers NISAR L2 GSLC MintPy-compatible pair directories and reads
+    authoritative wavelength and platform metadata from `*_nisar_mintpy_meta.json`
+    (or `.rsc` with `PLATFORM = NISAR`), never falling back to C-band defaults."""
+    candidates: list[Path] = []
+    if gslc_dir.is_dir() and not gslc_dir.is_symlink():
+        candidates.append(gslc_dir)
+        for child in sorted(gslc_dir.iterdir()):
+            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+                continue
+            candidates.append(child)
+    discovered: list[dict[str, Any]] = []
+    for pdir in candidates:
+        meta_files = sorted(
+            p for p in pdir.glob("*_nisar_mintpy_meta.json") if p.is_file() and not p.is_symlink()
+        )
+        rsc_files = sorted(
+            p for p in pdir.glob("*.rsc") if p.is_file() and not p.is_symlink()
+        )
+        meta: dict[str, Any] = {}
+        stem = ""
+        if meta_files:
+            mf = meta_files[0]
+            stem = mf.name[: -len("_nisar_mintpy_meta.json")]
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+        elif rsc_files:
+            rf = rsc_files[0]
+            kv = _parse_rsc_kv(rf)
+            if kv.get("PLATFORM", "").upper() != "NISAR":
+                continue
+            stem = rf.name
+            for trim in ("_unw_phase_clip.tif.rsc", "_unw_phase.tif.rsc", ".tif.rsc", ".rsc"):
+                if stem.endswith(trim):
+                    stem = stem[: -len(trim)]
+                    break
+            meta = {
+                "platform": "NISAR",
+                "wavelength_m": float(kv["WAVELENGTH"]) if "WAVELENGTH" in kv else None,
+                "epsg": int(kv["EPSG"]) if kv.get("EPSG", "").isdigit() else None,
+                "utm_zone": kv.get("UTM_ZONE"),
+                "date12": kv.get("DATE12"),
+                "range_looks": int(kv["RLOOKS"]) if kv.get("RLOOKS", "").isdigit() else 1,
+                "azimuth_looks": int(kv["ALOOKS"]) if kv.get("ALOOKS", "").isdigit() else 1,
+                "pass_direction": kv.get("ORBIT_DIRECTION", "DESCENDING"),
+            }
+        else:
+            continue
+        if str(meta.get("platform") or "").upper() != "NISAR":
+            continue
+        unw_p = _find_layer_tif(pdir, stem, "unw_phase")
+        coh_p = _find_layer_tif(pdir, stem, "corr")
+        if unw_p is None or coh_p is None:
+            continue
+        date12 = str(meta.get("date12") or "").strip()
+        d1, d2 = "", ""
+        if "_" in date12:
+            parts = date12.split("_", 1)
+            d1, d2 = parts[0][:8], parts[1][:8]
+        if not (_is_valid_yyyymmdd(d1) and _is_valid_yyyymmdd(d2)):
+            m = re.search(r"(\d{8})T?\d{0,6}_(\d{8})", stem)
+            if m:
+                d1, d2 = m.group(1), m.group(2)
+        lam = meta.get("wavelength_m")
+        if lam is None or not math.isfinite(float(lam)) or float(lam) <= 0.0:
+            lam = NISAR_NOMINAL_WAVELENGTH_M["L"]
+        discovered.append({
+            "pair_dir": pdir,
+            "pair_stem": stem,
+            "date1": d1,
+            "date2": d2,
+            "wavelength_m": float(lam),
+            "epsg": int(meta["epsg"]) if meta.get("epsg") is not None else None,
+            "utm_zone": meta.get("utm_zone"),
+            "alooks": int(meta.get("azimuth_looks") or 1),
+            "rlooks": int(meta.get("range_looks") or 1),
+            "pass_direction": str(meta.get("pass_direction") or "DESCENDING").upper(),
+            "unw_phase": unw_p,
+            "corr": coh_p,
+            "conncomp": _find_layer_tif(pdir, stem, "conncomp"),
+            "dem": _find_layer_tif(pdir, stem, "dem"),
+            "lv_theta": _find_layer_tif(pdir, stem, "lv_theta"),
+            "lv_phi": _find_layer_tif(pdir, stem, "lv_phi"),
+        })
+    return discovered
+
+
+def build_mintpy_inputs_from_nisar_gslc(
+    mintpy_dir: Path,
+    gslc_dir: Path,
+) -> dict[str, Any]:
+    """Builds native MintPy `inputs/ifgramStack.h5` and `inputs/geometryGeo.h5` directly
+    from NISAR L2 GSLC `mintpy_ready` / `mintpy_compat` pairs, preserving authoritative
+    NISAR L/S-band `WAVELENGTH` and `PLATFORM = NISAR` without invoking `prep_hyp3.py`."""
+    import h5py
+    import numpy as np
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    pairs = discover_nisar_gslc_mintpy_pairs(gslc_dir)
+    if not pairs:
+        raise WorkerError("NISAR_GSLC_EMPTY_STACK", "NISAR GSLC 目录中未找到有效干涉对。")
+
+    def _read_tif(path: Path) -> tuple[Any, list[float]]:
+        ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+        if ds is None:
+            raise WorkerError("GDAL_OPEN_FAILED", f"无法读取 NISAR GSLC 栅格: {path}")
+        try:
+            arr = ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+            gt = [float(v) for v in ds.GetGeoTransform()]
+            return arr, gt
+        finally:
+            ds = None
+
+    epsg = pairs[0].get("epsg")
+    metas: list[tuple[list[float], int, int]] = []
+    for rec in pairs:
+        arr, gt = _read_tif(rec["unw_phase"])
+        metas.append((gt, int(arr.shape[1]), int(arr.shape[0])))
+
+    bounds = [
+        (gt[0], gt[3] + h * gt[5], gt[0] + w * gt[1], gt[3], abs(gt[1]), abs(gt[5]))
+        for gt, w, h in metas
+    ]
+    inter_xmin = max(b[0] for b in bounds)
+    inter_ymin = max(b[1] for b in bounds)
+    inter_xmax = min(b[2] for b in bounds)
+    inter_ymax = min(b[3] for b in bounds)
+    ref_dx = min(b[4] for b in bounds)
+    ref_dy = min(b[5] for b in bounds)
+    if inter_xmax <= inter_xmin or inter_ymax <= inter_ymin or ref_dx <= 0 or ref_dy <= 0:
+        raise WorkerError("INSAR_NO_COMMON_OVERLAP", "NISAR GSLC 干涉对之间没有空间公共重叠区域。")
+
+    width = max(1, int(round((inter_xmax - inter_xmin) / ref_dx)))
+    height = max(1, int(round((inter_ymax - inter_ymin) / ref_dy)))
+    ref_gt = [inter_xmin, ref_dx, 0.0, inter_ymax, 0.0, -ref_dy]
+
+    wavelength = float(pairs[0]["wavelength_m"])
+    center_freq = float(NISAR_SPEED_OF_LIGHT_M_S / wavelength)
+    orbit_dir = str(pairs[0].get("pass_direction") or "DESCENDING").upper()
+    alooks = max(1, int(pairs[0].get("alooks") or 1))
+    rlooks = max(1, int(pairs[0].get("rlooks") or 1))
+    ncorrlooks = float(alooks * rlooks)
+
+    inputs_dir = mintpy_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    ifgram_path = inputs_dir / "ifgramStack.h5"
+    geom_path = inputs_dir / "geometryGeo.h5"
+
+    n = len(pairs)
+    unw_stack = np.full((n, height, width), np.nan, dtype=np.float32)
+    coh_stack = np.full((n, height, width), np.nan, dtype=np.float32)
+    has_cc_any = any(rec.get("conncomp") is not None for rec in pairs)
+    cc_stack = np.zeros((n, height, width), dtype=np.float32) if has_cc_any else None
+    dates = np.empty((n, 2), dtype="S8")
+    bperp = np.zeros((n,), dtype=np.float32)
+    drop_ifgram = np.ones((n,), dtype=np.bool_)
+
+    dem_arr = np.zeros((height, width), dtype=np.float32)
+    inc_arr = np.full((height, width), 38.0, dtype=np.float32)
+    az_arr = np.zeros((height, width), dtype=np.float32)
+    wrote_dem = wrote_inc = wrote_az = False
+
+    for i, rec in enumerate(pairs):
+        d1, d2 = rec["date1"], rec["date2"]
+        if not _is_valid_yyyymmdd(d1) or not _is_valid_yyyymmdd(d2) or d1 == d2:
+            raise WorkerError(
+                "NISAR_GSLC_INVALID_PAIR_DATES",
+                f"干涉对 `{rec['pair_stem']}` 缺少合法采集日期 (date1={d1!r}, date2={d2!r})。",
+            )
+        dates[i, 0] = d1.encode("ascii")
+        dates[i, 1] = d2.encode("ascii")
+        unw_a, unw_gt = _read_tif(rec["unw_phase"])
+        coh_a, coh_gt = _read_tif(rec["corr"])
+        unw_stack[i] = _reproject_array_to_grid(unw_a, unw_gt, epsg, ref_gt, width, height, nearest=False)
+        coh_stack[i] = _reproject_array_to_grid(coh_a, coh_gt, epsg, ref_gt, width, height, nearest=False)
+        if cc_stack is not None and rec.get("conncomp") is not None:
+            cc_a, cc_gt = _read_tif(rec["conncomp"])
+            cc_al = _reproject_array_to_grid(cc_a, cc_gt, epsg, ref_gt, width, height, nearest=True)
+            cc_stack[i] = np.where(np.isfinite(cc_al), cc_al, 0.0)
+        if not wrote_dem and rec.get("dem") is not None:
+            a, gt_a = _read_tif(rec["dem"])
+            dem_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            wrote_dem = True
+        if not wrote_inc and rec.get("lv_theta") is not None:
+            a, gt_a = _read_tif(rec["lv_theta"])
+            inc_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            wrote_inc = True
+        if not wrote_az and rec.get("lv_phi") is not None:
+            a, gt_a = _read_tif(rec["lv_phi"])
+            az_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            wrote_az = True
+
+    coord_unit = "degrees" if epsg == 4326 else "meters"
+    common_attrs: dict[str, str] = {
+        "PROCESSOR": "nisar",
+        "PLATFORM": "NISAR",
+        "WAVELENGTH": f"{wavelength:.9f}",
+        "CENTER_FREQUENCY": f"{center_freq:.3f}",
+        "ORBIT_DIRECTION": orbit_dir,
+        "WIDTH": str(width),
+        "LENGTH": str(height),
+        "X_FIRST": f"{ref_gt[0]:.8f}",
+        "Y_FIRST": f"{ref_gt[3]:.8f}",
+        "X_STEP": f"{ref_gt[1]:.8f}",
+        "Y_STEP": f"{ref_gt[5]:.8f}",
+        "X_UNIT": coord_unit,
+        "Y_UNIT": coord_unit,
+        "ALOOKS": str(alooks),
+        "RLOOKS": str(rlooks),
+        "NCORRLOOKS": f"{ncorrlooks:.6f}",
+        "CENTER_LINE_UTC": "0.000",
+        "HEIGHT": f"{NISAR_NOMINAL_HEIGHT_M:.1f}",
+        "EARTH_RADIUS": f"{NISAR_EARTH_RADIUS_M:.1f}",
+        "RANGE_PIXEL_SIZE": f"{ref_dx:.6f}",
+        "AZIMUTH_PIXEL_SIZE": f"{ref_dy:.6f}",
+        "DATA_TYPE": "float32",
+        "UNIT": "radian",
+        "NO_DATA_VALUE": "nan",
+    }
+    if epsg is not None:
+        common_attrs["EPSG"] = str(epsg)
+        utm_zone = pairs[0].get("utm_zone") or _compute_utm_zone_from_epsg(epsg)
+        if utm_zone:
+            common_attrs["UTM_ZONE"] = str(utm_zone)
+    all_dates = sorted({d.decode("ascii") for pair in dates for d in pair})
+    if all_dates:
+        common_attrs["START_DATE"] = all_dates[0]
+        common_attrs["END_DATE"] = all_dates[-1]
+
+    tmp_ifgram = inputs_dir / f".ifgramStack.h5.{os.getpid()}_{os.urandom(3).hex()}.tmp"
+    tmp_geom = inputs_dir / f".geometryGeo.h5.{os.getpid()}_{os.urandom(3).hex()}.tmp"
+    try:
+        with h5py.File(tmp_ifgram, "w") as f:
+            for k, v in common_attrs.items():
+                f.attrs[k] = v
+            f.attrs["FILE_TYPE"] = "ifgramStack"
+            f.create_dataset("unwrapPhase", data=unw_stack, dtype=np.float32)
+            f.create_dataset("coherence", data=coh_stack, dtype=np.float32)
+            if cc_stack is not None:
+                f.create_dataset("connectComponent", data=cc_stack, dtype=np.float32)
+            f.create_dataset("date", data=dates)
+            f.create_dataset("bperp", data=bperp, dtype=np.float32)
+            f.create_dataset("dropIfgram", data=drop_ifgram, dtype=np.bool_)
+        with h5py.File(tmp_geom, "w") as f:
+            for k, v in common_attrs.items():
+                f.attrs[k] = v
+            f.attrs["FILE_TYPE"] = "geometry"
+            f.attrs["UNIT"] = "m"
+            f.create_dataset("height", data=dem_arr, dtype=np.float32)
+            f.create_dataset("incidenceAngle", data=inc_arr, dtype=np.float32)
+            f.create_dataset("azimuthAngle", data=az_arr, dtype=np.float32)
+        _promote_file_pair_atomically(tmp_ifgram, ifgram_path, tmp_geom, geom_path)
+    except Exception:
+        for tp in (tmp_ifgram, tmp_geom):
+            if tp.exists():
+                try:
+                    tp.unlink()
+                except OSError:
+                    pass
+        raise
+
+    return {
+        "ifgram_stack_path": str(ifgram_path),
+        "geometry_path": str(geom_path),
+        "wavelength_m": wavelength,
+        "platform": "NISAR",
+        "pair_count": n,
+        "epoch_count": len(all_dates),
+        "dem_available": wrote_dem,
+    }
+
+
 def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
     from osgeo import gdal
     import numpy as np
@@ -2026,14 +2318,15 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
             if prod_stem.endswith(trim_suf):
                 prod_stem = prod_stem[: -len(trim_suf)]
                 break
-        # Copy *.txt metadata sidecars (e.g. <product_name>.txt) for prep_hyp3.py
+        # Copy *.txt, *.rsc, and *_nisar_mintpy_meta.json sidecars for MintPy loaders
         import shutil
         src_pair_dir = Path(pair["dir"])
-        for meta_txt in sorted(src_pair_dir.glob("*.txt")):
-            if meta_txt.name.startswith("."):
-                continue
-            if meta_txt.is_file():
-                shutil.copy2(meta_txt, p_out_dir / meta_txt.name)
+        for pattern in ("*.txt", "*.rsc", "*_nisar_mintpy_meta.json"):
+            for sidecar in sorted(src_pair_dir.glob(pattern)):
+                if sidecar.name.startswith(".") or sidecar.is_symlink():
+                    continue
+                if sidecar.is_file():
+                    shutil.copy2(sidecar, p_out_dir / sidecar.name)
 
         out_record: dict[str, Any] = {
             "name": pair["name"],
@@ -2849,6 +3142,17 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
     if step == "load_data" and cfg.get("source_kind") == "nisar_gunw" and cfg.get("nisar_adapted_dir"):
         nisar_res = build_mintpy_inputs_from_nisar_adapted(
             mintpy_dir, Path(str(cfg["nisar_adapted_dir"]))
+        )
+        return {
+            "ok": True,
+            "step": step,
+            "status": "completed",
+            "timeseries_base_sha256": None,
+            **nisar_res,
+        }
+    if step == "load_data" and cfg.get("source_kind") == "nisar_gslc" and cfg.get("nisar_gslc_dir"):
+        nisar_res = build_mintpy_inputs_from_nisar_gslc(
+            mintpy_dir, Path(str(cfg["nisar_gslc_dir"]))
         )
         return {
             "ok": True,

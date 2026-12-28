@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_complex::Complex32;
@@ -885,12 +885,29 @@ pub fn preflight_nisar_gslc_pair(req: &NisarGslcIfgRequest) -> Res<NisarGslcPref
     })
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Res<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(inv("NISAR_GSLC_CANCELLED: job cancelled by user"));
+    }
+    Ok(())
+}
+
 /// Runs the single-pair NISAR L2 GSLC interferometry pipeline with fail-closed validation.
 pub fn run_nisar_gslc_pair(
     req: &NisarGslcIfgRequest,
     progress: Option<&dyn Fn(StageProgress)>,
 ) -> Res<NisarGslcPairResult> {
+    run_nisar_gslc_pair_cancellable(req, progress, None)
+}
+
+/// Runs the single-pair NISAR L2 GSLC interferometry pipeline with cooperative cancellation.
+pub fn run_nisar_gslc_pair_cancellable(
+    req: &NisarGslcIfgRequest,
+    progress: Option<&dyn Fn(StageProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Res<NisarGslcPairResult> {
     let t0 = Instant::now();
+    check_cancelled(cancel)?;
     emit(progress, "validate_grid", 0.05);
     let inputs = [
         req.master_meta_json.as_path(),
@@ -900,22 +917,28 @@ pub fn run_nisar_gslc_pair(
     ];
     check_safe_output_dir(&req.output_dir, &inputs, req.overwrite, false)?;
     let pre = preflight_nisar_gslc_pair(req)?;
+    check_cancelled(cancel)?;
     let (o, load) = (pre.overlap, GslcExtractedLayer::load_from_files);
     let master = load(&req.master_meta_json, &req.master_complex_bin)?;
     let sec = load(&req.secondary_meta_json, &req.secondary_complex_bin)?;
+    check_cancelled(cancel)?;
     emit(progress, "interferogram", 0.35);
     let ifg = compute_ifg(&master, &sec, o, req)?;
     let (w, h) = (ifg.w, ifg.h);
     let mask: Vec<bool> = ifg.wph.iter().map(|v| v.is_finite()).collect();
+    check_cancelled(cancel)?;
     let (filt, alpha) = if req.goldstein.enabled {
+        emit(progress, "goldstein", 0.55);
         let g = apply_goldstein_filter(w, h, &ifg.ml_c, &ifg.coh, &mask, &req.goldstein)?;
         (Some(g.filtered_phase), g.mean_alpha)
     } else {
         (None, 0.0)
     };
+    check_cancelled(cancel)?;
     let phase = filt.as_deref().unwrap_or(&ifg.wph);
     emit(progress, "unwrap", 0.70);
     let (unw, uname, wopt) = unwrap_phase_2d(w, h, phase, &ifg.coh, pre.wavelength_m, &req.unwrap)?;
+    check_cancelled(cancel)?;
     let mut warnings = pre.warnings;
     let method = wopt.map_or(req.unwrap.method, |msg| {
         warnings.push(msg);
@@ -945,6 +968,7 @@ pub fn run_nisar_gslc_pair(
         los_mean_mm: unw.los_mean_mm,
         los_p98_abs_mm: unw.los_p98_abs_mm,
     };
+    check_cancelled(cancel)?;
     emit(progress, "export_geotiff", 0.85);
     let staging = StagingDir::create_sibling(&req.output_dir, "nisar_gslc")?;
     let sdir = staging.path();
@@ -1224,7 +1248,17 @@ pub fn run_nisar_gslc_sbas(
     req: &NisarGslcSbasRequest,
     progress: Option<&dyn Fn(StageProgress)>,
 ) -> Res<NisarGslcSbasReport> {
+    run_nisar_gslc_sbas_cancellable(req, progress, None)
+}
+
+/// Runs multi-pair NISAR L2 GSLC SBAS interferometry with cooperative cancellation.
+pub fn run_nisar_gslc_sbas_cancellable(
+    req: &NisarGslcSbasRequest,
+    progress: Option<&dyn Fn(StageProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Res<NisarGslcSbasReport> {
     let t0 = Instant::now();
+    check_cancelled(cancel)?;
     let input_paths: Vec<&Path> = req
         .epochs
         .iter()
@@ -1232,6 +1266,7 @@ pub fn run_nisar_gslc_sbas(
         .collect();
     check_safe_output_dir(&req.output_dir, &input_paths, req.overwrite, true)?;
     let (epochs, plan) = build_sbas_plan(req)?;
+    check_cancelled(cancel)?;
     fs::create_dir_all(&req.output_dir).map_err(ioe("create SBAS dir"))?;
     let mp_root = req.output_dir.join("mintpy_ready");
     if req.export_mintpy_compat {
@@ -1265,6 +1300,7 @@ pub fn run_nisar_gslc_sbas(
     let (mut sums, mut done_n, mut res_n, mut warns) = (Vec::new(), 0usize, 0usize, Vec::new());
     let np = plan.pairs.len().max(1);
     for (i, p) in plan.pairs.iter().enumerate() {
+        check_cancelled(cancel)?;
         let pdir = req.output_dir.join(&p.pair_stem);
         check_no_symlink_ancestors(&pdir, "pair_dir")?;
         let done_p = pdir.join(NISAR_GSLC_PAIR_DONE_FILENAME);
@@ -1355,7 +1391,8 @@ pub fn run_nisar_gslc_sbas(
                 overwrite: req.overwrite || req.resume_skip_valid,
                 target_window: Some(g),
             };
-            let res = run_nisar_gslc_pair(&preq, None)?;
+            let res = run_nisar_gslc_pair_cancellable(&preq, None, cancel)?;
+            check_cancelled(cancel)?;
             if let Some(ref mp) = res.mintpy_pair_dir {
                 let dst = mp_root.join(&p.pair_stem);
                 check_no_symlink_ancestors(&dst, "mintpy_ready pair dir")?;
@@ -1379,7 +1416,13 @@ pub fn run_nisar_gslc_sbas(
         } else {
             "sbas_pair_done"
         };
-        emit(progress, st, (i + 1) as f64 / np as f64);
+        if let Some(cb) = progress {
+            cb(StageProgress {
+                stage: st.into(),
+                fraction: (i + 1) as f64 / np as f64,
+                message: format!("{}|{}|{}", p.pair_stem, i + 1, plan.pairs.len()),
+            });
+        }
         sums.push(NisarGslcSbasPairSummary {
             pair_stem: p.pair_stem.clone(),
             temporal_baseline_days: p.temporal_baseline_days,

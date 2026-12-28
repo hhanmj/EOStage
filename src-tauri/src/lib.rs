@@ -2513,8 +2513,8 @@ fn run_desktop_with_application_service(
                         .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
                     {
                         cr_state.cancel_all();
-                        nisar_gslc_cmd::cancel_all_jobs();
                     }
+                    nisar_gslc_cmd::cancel_all_jobs();
                     let app_handle = window.app_handle().clone();
                     let spawn_result = std::thread::Builder::new()
                         .name("eostage-shutdown".to_owned())

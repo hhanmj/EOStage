@@ -571,5 +571,109 @@ class NisarGslcExtractTests(unittest.TestCase):
             self.assertEqual(out_sym["error_code"], "NISAR_GSLC_INVALID_AOI")
 
 
+WORKER_PATH = REPO_ROOT / "src-tauri" / "src" / "insar_mintpy_worker.py"
+
+
+def _load_mintpy_worker_module():
+    spec = importlib.util.spec_from_file_location("insar_mintpy_worker", WORKER_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    from osgeo import gdal as _gdal  # type: ignore
+
+    HAS_GDAL_H5PY = HAS_H5PY_NUMPY and _gdal is not None
+except ImportError:
+    _gdal = None
+    HAS_GDAL_H5PY = False
+
+
+class NisarGslcMintpyLoaderTests(unittest.TestCase):
+    """Proves NISAR GSLC mintpy_ready stacks preserve L-band WAVELENGTH and PLATFORM=NISAR."""
+
+    def test_discover_nisar_gslc_mintpy_pairs_preserves_lband_meta_and_clip_tifs(self) -> None:
+        worker = _load_mintpy_worker_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            stem = "NISAR_20260112T001530_20260124T001530_A_HHP012"
+            pdir = root / stem
+            pdir.mkdir(parents=True)
+            (pdir / f"{stem}_unw_phase_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_corr_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "utm_zone": "45N",
+                        "date12": "20260112_20260124",
+                        "range_looks": 2,
+                        "azimuth_looks": 2,
+                        "pass_direction": "ASCENDING",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual(len(pairs), 1)
+            self.assertAlmostEqual(pairs[0]["wavelength_m"], 0.2384035, places=7)
+            self.assertGreater(abs(pairs[0]["wavelength_m"] - 0.05546576), 0.1)
+            self.assertEqual(pairs[0]["date1"], "20260112")
+            self.assertEqual(pairs[0]["date2"], "20260124")
+            self.assertTrue(pairs[0]["unw_phase"].name.endswith("_unw_phase_clip.tif"))
+            self.assertTrue(pairs[0]["corr"].name.endswith("_corr_clip.tif"))
+
+    @unittest.skipUnless(HAS_GDAL_H5PY, "GDAL, h5py, and numpy are required for MintPy HDF5 test")
+    def test_build_mintpy_inputs_from_nisar_gslc_preserves_lband_wavelength(self) -> None:
+        worker = _load_mintpy_worker_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            mintpy_dir = Path(tmp) / "mintpy"
+            mintpy_dir.mkdir(parents=True)
+            stem = "NISAR_20260112T001530_20260124T001530_A_HHP012"
+            pdir = root / stem
+            pdir.mkdir(parents=True)
+
+            drv = _gdal.GetDriverByName("GTiff")
+            for suffix, val in (("_unw_phase_clip.tif", 1.25), ("_corr_clip.tif", 0.85)):
+                ds = drv.Create(str(pdir / f"{stem}{suffix}"), 8, 8, 1, _gdal.GDT_Float32)
+                ds.SetGeoTransform([500000.0, 20.0, 0.0, 3400000.0, 0.0, -20.0])
+                ds.GetRasterBand(1).WriteArray(np.full((8, 8), val, dtype=np.float32))
+                ds.FlushCache()
+                ds = None
+
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "utm_zone": "45N",
+                        "date12": "20260112_20260124",
+                        "range_looks": 2,
+                        "azimuth_looks": 2,
+                        "pass_direction": "ASCENDING",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            worker.build_mintpy_inputs_from_nisar_gslc(mintpy_dir, root)
+            ifgram_h5 = mintpy_dir / "inputs" / "ifgramStack.h5"
+            geom_h5 = mintpy_dir / "inputs" / "geometryGeo.h5"
+            self.assertTrue(ifgram_h5.is_file())
+            self.assertTrue(geom_h5.is_file())
+            with h5py.File(str(ifgram_h5), "r") as f:
+                self.assertEqual(str(f.attrs["PLATFORM"]), "NISAR")
+                self.assertEqual(str(f.attrs["PROCESSOR"]), "nisar")
+                lam = float(f.attrs["WAVELENGTH"])
+                self.assertAlmostEqual(lam, 0.2384035, places=7)
+                # Zero Sentinel-1 C-band 0.05546576 m corruption.
+                self.assertGreater(abs(lam - 0.05546576), 0.15)
+
+
 if __name__ == "__main__":
     unittest.main()

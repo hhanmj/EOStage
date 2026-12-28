@@ -2976,6 +2976,59 @@ pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Detect whether `dir` (or its immediate non-symlink pair subdirectories)
+/// holds a NISAR L2 GSLC `mintpy_ready` stack exported by `insar_burst_l2::nisar_gslc`.
+pub(crate) fn is_nisar_gslc_mintpy_dir(dir: &Path) -> bool {
+    fn dir_has_nisar_marker(d: &Path) -> bool {
+        let Ok(rd) = fs::read_dir(d) else {
+            return false;
+        };
+        for entry in rd.flatten().take(128) {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with("_nisar_mintpy_meta.json") {
+                return true;
+            }
+            if name.ends_with(".rsc") && meta.len() <= 65_536 {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    if txt.lines().any(|line| {
+                        let up = line.trim().to_ascii_uppercase();
+                        up.starts_with("PLATFORM") && up.contains("NISAR")
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    if dir_has_nisar_marker(dir) {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten().take(256) {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if dir_has_nisar_marker(&p) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn run_pipeline_with_events(
     runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
@@ -2991,6 +3044,7 @@ pub fn run_pipeline_with_events(
     let nisar_gunw_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
     let is_nisar_gunw_input =
         !nisar_gunw_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
+    let is_nisar_gslc_input = !is_nisar_gunw_input && is_nisar_gslc_mintpy_dir(&input_dir);
     let nisar_adapter_cfg = if is_nisar_gunw_input {
         let companion_dem =
             crate::nisar_l2_adapter::discover_companion_dem(&input_dir, &workspace_dir)
@@ -3387,7 +3441,7 @@ pub fn run_pipeline_with_events(
             persist_run_status(&mintpy_dir, &status);
             runtime.record_status(&run_key, &status);
             (Some(cfg_hash), Some(cfg_tropo))
-        } else if is_nisar_gunw_input {
+        } else if is_nisar_gunw_input || is_nisar_gslc_input {
             let rel_root = compute_relative_glob_root(&mintpy_dir, &effective_input);
             let manifest = crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
             let has_conncomp_any = any_pair_has_layer(&effective_input, CONNCOMP_SUFFIXES);
@@ -3640,6 +3694,14 @@ pub fn run_pipeline_with_events(
                     obj.insert("source_kind".to_owned(), serde_json::json!("nisar_gunw"));
                     obj.insert(
                         "nisar_adapted_dir".to_owned(),
+                        serde_json::json!(effective_input.to_string_lossy().to_string()),
+                    );
+                }
+            } else if *step == "load_data" && is_nisar_gslc_input {
+                if let Some(obj) = stage_cfg.as_object_mut() {
+                    obj.insert("source_kind".to_owned(), serde_json::json!("nisar_gslc"));
+                    obj.insert(
+                        "nisar_gslc_dir".to_owned(),
                         serde_json::json!(effective_input.to_string_lossy().to_string()),
                     );
                 }
@@ -6499,5 +6561,41 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert_eq!(err.code, "INSAR_UNSAFE_PATH");
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn is_nisar_gslc_mintpy_dir_detects_meta_and_rsc_only_for_nisar() {
+        let base = temp_test_dir("nisar_gslc_detect");
+        let s1_dir = base.join("s1_hyp3");
+        let s1_pair = s1_dir.join("S1AA_20260101_20260113");
+        fs::create_dir_all(&s1_pair).unwrap();
+        fs::write(
+            s1_pair.join("S1AA_20260101_20260113.rsc"),
+            "PLATFORM SENTINEL-1\n",
+        )
+        .unwrap();
+        assert!(!is_nisar_gslc_mintpy_dir(&s1_dir));
+
+        let nisar_meta_dir = base.join("nisar_meta");
+        let nm_pair = nisar_meta_dir.join("NISAR_20260112_20260124");
+        fs::create_dir_all(&nm_pair).unwrap();
+        fs::write(
+            nm_pair.join("NISAR_20260112_20260124_nisar_mintpy_meta.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(is_nisar_gslc_mintpy_dir(&nisar_meta_dir));
+
+        let nisar_rsc_dir = base.join("nisar_rsc");
+        let nr_pair = nisar_rsc_dir.join("NISAR_20260112_20260124");
+        fs::create_dir_all(&nr_pair).unwrap();
+        fs::write(
+            nr_pair.join("NISAR_20260112_20260124_unw_phase.tif.rsc"),
+            "PLATFORM NISAR\nWAVELENGTH 0.2384035\n",
+        )
+        .unwrap();
+        assert!(is_nisar_gslc_mintpy_dir(&nisar_rsc_dir));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -5,7 +5,7 @@
 //! pure-Rust `insar_burst_l2::nisar_gslc` interferometry, Goldstein filtering,
 //! MCF/QGFF unwrapping, UTM GeoTIFF export, and MintPy SBAS packaging.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -16,10 +16,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use insar_burst_l2::goldstein::GoldsteinConfig;
 use insar_burst_l2::nisar_gslc::{
-    run_nisar_gslc_pair as engine_run_pair, run_nisar_gslc_sbas as engine_run_sbas,
-    validate_gslc_grid_pair, GslcGridMeta, NisarGslcEpochInput, NisarGslcIfgRequest,
-    NisarGslcPairResult, NisarGslcQcReport as EngineQcReport,
-    NisarGslcSbasRequest as EngineSbasRequest, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+    run_nisar_gslc_pair_cancellable as engine_run_pair_cancellable,
+    run_nisar_gslc_sbas_cancellable as engine_run_sbas_cancellable, validate_gslc_grid_pair,
+    GslcGridMeta, NisarGslcEpochInput, NisarGslcIfgRequest, NisarGslcPairResult,
+    NisarGslcQcReport as EngineQcReport, NisarGslcSbasRequest as EngineSbasRequest,
+    NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
 };
 use insar_burst_l2::types::{ArtifactEntry as EngineArtifactEntry, StageProgress};
 use insar_burst_l2::unwrap::{UnwrapConfig, UnwrapMethod};
@@ -35,7 +36,9 @@ use crate::external_gis_bridge::{
     prepend_conda_env_path, resolve_conda_env_python,
 };
 use crate::ifg_manifest::{IfgImportLocalDirRequest, IfgManifestRuntimeState};
-use crate::insar_burst_l2_cmd::{resolve_contained_output_dir, validate_input_file_path};
+use crate::insar_burst_l2_cmd::{
+    resolve_contained_output_dir, try_claim_dinsar_run, validate_input_file_path, DinsarRunGuard,
+};
 use crate::insar_mintpy::encode_safe_png_data_url;
 use crate::insar_project::{
     resolve_canonical_project_root, update_project_recipe, InsarProjectRuntimeState,
@@ -48,6 +51,8 @@ const EXTRACT_PY_SRC: &str = include_str!("../resources/python/nisar_gslc_extrac
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_SBAS_EPOCHS: usize = 256;
+const SBAS_SIGNATURE_FILENAME: &str = ".eostage_sbas_signature.json";
+const SCRATCH_DIR_PREFIX: &str = ".nisar_gslc_scratch_";
 
 static SCRATCH_NONCE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_JOBS: OnceLock<Mutex<HashMap<String, ActiveNisarJob>>> = OnceLock::new();
@@ -60,6 +65,24 @@ fn err(code: impl Into<String>, msg: impl Into<String>) -> ShellError {
 
 fn io_err(e: impl std::fmt::Display) -> ShellError {
     err("NISAR_GSLC_IO_ERROR", e.to_string())
+}
+
+fn extract_nisar_error_code(msg: &str) -> String {
+    if let Some(pos) = msg.find("NISAR_GSLC_") {
+        let code: String = msg[pos..]
+            .chars()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+            .collect();
+        if code.len() > "NISAR_GSLC_".len() {
+            return code;
+        }
+    }
+    "NISAR_GSLC_RUN_FAILED".to_owned()
+}
+
+fn map_engine_err(e: impl std::fmt::Display) -> ShellError {
+    let msg = e.to_string();
+    err(extract_nisar_error_code(&msg), msg)
 }
 
 async fn run_blocking<T: Send + 'static>(
@@ -87,20 +110,33 @@ fn active_jobs() -> &'static Mutex<HashMap<String, ActiveNisarJob>> {
     ACTIVE_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct JobGuard(String, Arc<AtomicBool>);
+struct JobGuard {
+    key: String,
+    cancel_flag: Arc<AtomicBool>,
+    _dinsar_guard: DinsarRunGuard,
+}
+
 impl Drop for JobGuard {
     fn drop(&mut self) {
         if let Ok(mut m) = active_jobs().lock() {
-            if m.get(&self.0)
-                .is_some_and(|j| Arc::ptr_eq(&j.cancel_flag, &self.1))
+            if m.get(&self.key)
+                .is_some_and(|j| Arc::ptr_eq(&j.cancel_flag, &self.cancel_flag))
             {
-                m.remove(&self.0);
+                m.remove(&self.key);
             }
         }
     }
 }
 
 fn try_claim_job(key: &str) -> Result<(ActiveNisarJob, JobGuard), ShellError> {
+    let dinsar_guard = try_claim_dinsar_run(key).map_err(|e| {
+        err(
+            "NISAR_GSLC_BUSY",
+            e.context.unwrap_or_else(|| {
+                "Another L2 InSAR job is already running for this project.".into()
+            }),
+        )
+    })?;
     let mut m = active_jobs()
         .lock()
         .map_err(|_| err("NISAR_GSLC_LOCK_ERROR", "Lock error."))?;
@@ -113,7 +149,14 @@ fn try_claim_job(key: &str) -> Result<(ActiveNisarJob, JobGuard), ShellError> {
                 process_ctrl: ProcessTreeController::new(),
             };
             slot.insert(job.clone());
-            Ok((job, JobGuard(key.to_owned(), flag)))
+            Ok((
+                job,
+                JobGuard {
+                    key: key.to_owned(),
+                    cancel_flag: flag,
+                    _dinsar_guard: dinsar_guard,
+                },
+            ))
         }
     }
 }
@@ -136,6 +179,25 @@ struct ScratchDirGuard(PathBuf);
 impl Drop for ScratchDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sweep_orphan_scratch_dirs(canon_root: &Path) {
+    let stacks_dir = canon_root.join("03_Ifg_Stacks");
+    let Ok(rd) = fs::read_dir(&stacks_dir) else {
+        return;
+    };
+    for entry in rd.flatten().take(256) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(SCRATCH_DIR_PREFIX) {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
     }
 }
 
@@ -281,6 +343,12 @@ pub struct NisarGslcProgressEvent {
     pub total_pairs: Option<usize>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SbasRunSignatureFile {
+    schema_version: u32,
+    signature: String,
+}
+
 fn map_artifact_entry(e: EngineArtifactEntry) -> NisarGslcArtifactEntry {
     NisarGslcArtifactEntry {
         relative_path: e.rel_path,
@@ -306,7 +374,7 @@ fn build_pair_response(res: NisarGslcPairResult, root: &Path) -> NisarGslcPairRe
     }
 }
 
-// --- Validation, Python Resolution & Subprocess Execution ---
+// --- Validation, SBAS Signature, Python Resolution & Subprocess Execution ---
 
 struct ValidatedRunParams {
     freq: &'static str,
@@ -323,7 +391,7 @@ fn validate_frequency(raw: &str) -> Result<&'static str, ShellError> {
         "A" | "FREQUENCYA" | "FREQ_A" => Ok("A"),
         "B" | "FREQUENCYB" | "FREQ_B" => Ok("B"),
         _ => Err(err(
-            "NISAR_GSLC_INVALID_INPUT",
+            "NISAR_GSLC_PASS_OR_FREQ_MISMATCH",
             format!("Bad freq '{raw}'."),
         )),
     }
@@ -387,6 +455,142 @@ fn validate_run_params(
     })
 }
 
+fn compute_sbas_signature(
+    h5s: &[PathBuf],
+    p: &ValidatedRunParams,
+    max_dt: f64,
+    k_nearest: usize,
+) -> String {
+    let mut entries: Vec<String> = h5s
+        .iter()
+        .map(|path| {
+            let norm = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let (len, secs, nanos) = fs::metadata(&norm)
+                .ok()
+                .map(|m| {
+                    let (s, n) = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs(), d.subsec_nanos()))
+                        .unwrap_or((0, 0));
+                    (m.len(), s, n)
+                })
+                .unwrap_or((0, 0, 0));
+            format!("{}|{len}|{secs}:{nanos}", norm.to_string_lossy())
+        })
+        .collect();
+    entries.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-nisar-gslc-sbas-sig-v1|");
+    for e in &entries {
+        hasher.update(e.as_bytes());
+        hasher.update(b";");
+    }
+    let aoi_str = p
+        .aoi_bbox
+        .map(|[w, s, e, n]| format!("{w:.6},{s:.6},{e:.6},{n:.6}"))
+        .unwrap_or_else(|| "none".to_owned());
+    let params = format!(
+        "f={}|pol={}|aoi={aoi_str}|ml={}x{}|g={}|u={}|coh={:.6}|dt={:.6}|k={k_nearest}",
+        p.freq,
+        p.pol,
+        p.ml_x,
+        p.ml_y,
+        p.goldstein.enabled,
+        p.unwrap.method.as_str(),
+        p.unwrap.coherence_threshold,
+        max_dt,
+    );
+    hasher.update(params.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn remove_non_symlink_subdir(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn prepare_sbas_output_dir(out_dir: &Path, sig: &str, resume: bool) -> Result<bool, ShellError> {
+    if !out_dir.is_dir() {
+        return Ok(resume);
+    }
+    let sig_path = out_dir.join(SBAS_SIGNATURE_FILENAME);
+    let stored = fs::symlink_metadata(&sig_path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .and_then(|_| fs::read_to_string(&sig_path).ok())
+        .and_then(|s| serde_json::from_str::<SbasRunSignatureFile>(&s).ok())
+        .map(|f| f.signature);
+    if stored.as_deref() == Some(sig) {
+        return Ok(resume);
+    }
+    // Signature mismatch or legacy un-fingerprinted output: wipe stale grids so
+    // changed AOI / multilook / unwrap parameters never reuse stale pairs.
+    remove_non_symlink_subdir(&out_dir.join("pairs"));
+    remove_non_symlink_subdir(&out_dir.join("mintpy_ready"));
+    if let Ok(rd) = fs::read_dir(out_dir) {
+        for entry in rd.flatten().take(512) {
+            remove_non_symlink_subdir(&entry.path());
+        }
+    }
+    Ok(false)
+}
+
+fn prune_stale_sbas_pairs(out_dir: &Path, mintpy_ready_dir: &Path, active_stems: &HashSet<String>) {
+    for container in [out_dir.join("pairs"), mintpy_ready_dir.to_path_buf()] {
+        let Ok(rd) = fs::read_dir(&container) else {
+            continue;
+        };
+        for entry in rd.flatten().take(512) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !active_stems.contains(&name) {
+                remove_non_symlink_subdir(&entry.path());
+            }
+        }
+    }
+}
+
+fn write_sbas_signature(out_dir: &Path, sig: &str) -> Result<(), ShellError> {
+    let payload = SbasRunSignatureFile {
+        schema_version: 1,
+        signature: sig.to_owned(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(io_err)?;
+    let target = out_dir.join(SBAS_SIGNATURE_FILENAME);
+    let n = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = out_dir.join(format!(".tmp_sbas_sig_{}_{n}.json", std::process::id()));
+    let res = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&tmp, &target));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(e));
+    }
+    Ok(())
+}
+
+fn parse_sbas_progress_message(msg: &str) -> (Option<String>, Option<usize>, Option<usize>) {
+    let mut parts = msg.split('|');
+    let Some(stem) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None, None);
+    };
+    let done = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
+    let total = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
+    if done.is_some() && total.is_some() && parts.next().is_none() {
+        (Some(stem.to_owned()), done, total)
+    } else {
+        (None, None, None)
+    }
+}
+
 fn validate_conda_env_path(raw: &str) -> Result<PathBuf, ShellError> {
     let (t, p) = (raw.trim(), PathBuf::from(raw.trim()));
     let bad = raw.chars().any(char::is_control)
@@ -429,11 +633,14 @@ fn resolve_python_for_nisar(
     let envs = discover_conda_environments(&prefs, data_dir, false);
     let has = |pkgs: &[String], k: &str| pkgs.iter().any(|p| p == k);
     let pref = prefs.preferred_conda_env.as_deref();
+    let is_pref = |id: &str, name: &str| pref.is_some_and(|p| id == p || name == p);
     let found = [
-        pref.and_then(|id| envs.iter().find(|e| e.id == id || e.name == id)),
+        envs.iter()
+            .find(|e| is_pref(&e.id, &e.name) && has(&e.geo_packages, "h5py")),
         envs.iter()
             .find(|e| has(&e.geo_packages, "h5py") && has(&e.geo_packages, "mintpy")),
         envs.iter().find(|e| has(&e.geo_packages, "h5py")),
+        envs.iter().find(|e| is_pref(&e.id, &e.name)),
         envs.iter().find(|e| has(&e.geo_packages, "mintpy")),
         envs.first(),
     ]
@@ -597,6 +804,7 @@ impl ExtractorCtx<'_> {
 struct JobRuntime {
     project_id: String,
     canon_root: PathBuf,
+    data_dir: PathBuf,
     job: ActiveNisarJob,
     _guard: JobGuard,
     env_prefix: PathBuf,
@@ -615,6 +823,7 @@ impl JobRuntime {
         let (pid, rdir) = (c.project_id.as_deref(), c.root_dir.as_deref());
         let (project_id, canon_root) = resolve_canonical_project_root(proj, data_dir, pid, rdir)?;
         let (job, _guard) = try_claim_job(&project_id)?;
+        sweep_orphan_scratch_dirs(&canon_root);
         let (env_prefix, python_exe) =
             resolve_python_for_nisar(data_dir, c.conda_env_path.as_deref())?;
         let script = materialize_extractor_script(data_dir)?;
@@ -624,12 +833,13 @@ impl JobRuntime {
             .unwrap_or_default()
             .as_nanos()
             % 1_000_000;
-        let slug = format!(".nisar_gslc_scratch_{tag}_{}_{n}_{ts}", std::process::id());
+        let slug = format!("{SCRATCH_DIR_PREFIX}{tag}_{}_{n}_{ts}", std::process::id());
         let dir = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &slug, true)?;
         fs::create_dir_all(&dir).map_err(io_err)?;
         Ok(Self {
             project_id,
             canon_root,
+            data_dir: data_dir.to_path_buf(),
             job,
             _guard,
             env_prefix,
@@ -637,6 +847,9 @@ impl JobRuntime {
             script,
             scratch: ScratchDirGuard(dir),
         })
+    }
+    fn is_cancelled(&self) -> bool {
+        self.job.cancel_flag.load(Ordering::SeqCst)
     }
     fn ctx(&self, p: &ValidatedRunParams) -> ExtractorCtx<'_> {
         ExtractorCtx {
@@ -670,13 +883,16 @@ impl JobRuntime {
         &self,
         proj: &InsarProjectRuntimeState,
         ifg: &IfgManifestRuntimeState,
-        data_dir: &Path,
         dir: &Path,
         name: &str,
         env: Option<String>,
-    ) {
+        link_mintpy_workspace: bool,
+    ) -> Result<(), ShellError> {
         if !dir.is_dir() {
-            return;
+            return Err(err(
+                "NISAR_GSLC_IO_ERROR",
+                format!("Missing MintPy output directory: {}", dir.display()),
+            ));
         }
         let s = dir.to_string_lossy().into_owned();
         let imp = IfgImportLocalDirRequest {
@@ -684,17 +900,15 @@ impl JobRuntime {
             stack_name: Some(name.into()),
             conda_env_path: env,
         };
-        let linked_manifest_id = ifg
-            .import_local_dir(data_dir, &imp)
-            .ok()
-            .map(|x| Some(x.stack_id));
+        let stack = ifg.import_local_dir(&self.data_dir, &imp)?;
         let req = InsarProjectUpdateRecipeRequest {
             project_id: Some(self.project_id.clone()),
-            linked_manifest_id,
-            linked_mintpy_workspace_dir: Some(Some(s)),
+            linked_manifest_id: Some(Some(stack.stack_id)),
+            linked_mintpy_workspace_dir: link_mintpy_workspace.then_some(Some(s)),
             ..Default::default()
         };
-        let _ = update_project_recipe(proj, ifg, data_dir, &req);
+        let _ = update_project_recipe(proj, ifg, &self.data_dir, &req)?;
+        Ok(())
     }
 }
 
@@ -724,11 +938,31 @@ fn emit_progress(app: &tauri::AppHandle, stage: &str, p: f64, msg: impl Into<Str
 pub async fn preflight_nisar_gslc_pair(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, ApplicationServiceState>,
+    project_state: tauri::State<'_, InsarProjectRuntimeState>,
     request: NisarGslcPreflightRequest,
 ) -> Result<NisarGslcPreflightResponse, ShellError> {
     validate_application_window(&window)?;
     let data_dir = resolve_app_data_dir(&state);
+    let proj = project_state.inner().clone();
     run_blocking(move || {
+        let has_proj_scope = request
+            .common
+            .project_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || request
+                .common
+                .root_dir
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_proj_scope {
+            let _ = resolve_canonical_project_root(
+                &proj,
+                &data_dir,
+                request.common.project_id.as_deref(),
+                request.common.root_dir.as_deref(),
+            )?;
+        }
         let m_h5 = validate_input_file_path("master_h5", &request.master_h5)?;
         let s_h5 = validate_input_file_path("secondary_h5", &request.secondary_h5)?;
         let (env_prefix, python_exe) =
@@ -810,13 +1044,15 @@ pub async fn run_nisar_gslc_pair(
             g.compact_date()
                 .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))
         };
-        let slug = format!("nisar_gslc_{}_{}_{}_{}", d(&m)?, d(&s)?, p.freq, p.pol);
+        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S");
+        let slug = format!("nisar_gslc_{}_{}_{}_{}_{ts}", d(&m)?, d(&s)?, p.freq, p.pol);
+        let out_dir = rt.out_dir(&slug)?;
         let engine_req = NisarGslcIfgRequest {
             master_meta_json: m_dir.join("meta.json"),
             master_complex_bin: m_dir.join("complex_f32.bin"),
             secondary_meta_json: s_dir.join("meta.json"),
             secondary_complex_bin: s_dir.join("complex_f32.bin"),
-            output_dir: rt.out_dir(&slug)?,
+            output_dir: out_dir.clone(),
             multilook_x: p.ml_x,
             multilook_y: p.ml_y,
             coherence_window: [5, 5],
@@ -831,17 +1067,32 @@ pub async fn run_nisar_gslc_pair(
             let pct = (0.30 + st.fraction.clamp(0.0, 1.0) * 0.70).clamp(0.0, 1.0);
             emit_progress(&app_cb, &st.stage, pct, st.message);
         };
-        let res = engine_run_pair(&engine_req, Some(&cb))
-            .map_err(|e| err("NISAR_GSLC_RUN_FAILED", e.to_string()))?;
+        let res =
+            match engine_run_pair_cancellable(&engine_req, Some(&cb), Some(&rt.job.cancel_flag)) {
+                Ok(r) => r,
+                Err(e) => {
+                    if rt.is_cancelled() {
+                        remove_non_symlink_subdir(&out_dir);
+                        return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+                    }
+                    return Err(map_engine_err(e));
+                }
+            };
+        if rt.is_cancelled() {
+            remove_non_symlink_subdir(&out_dir);
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
         if export_mintpy {
+            // Single-pair DInSAR registers its manifest without overwriting
+            // the project-level multi-pair SBAS MintPy workspace directory.
             rt.register(
                 &proj,
                 &ifg,
-                &data_dir,
                 &res.output_dir.join("mintpy_compat"),
                 &slug,
                 request.common.conda_env_path,
-            );
+                false,
+            )?;
         }
         Ok(build_pair_response(res, &rt.canon_root))
     })
@@ -883,6 +1134,7 @@ pub async fn run_nisar_gslc_sbas(
             ));
         }
         let resume = request.resume_skip_valid.unwrap_or(true);
+        let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest);
         let rt = JobRuntime::open(&proj, &data_dir, &request.common, "sbas")?;
         let ctx = rt.ctx(&p);
         let mut epochs = Vec::with_capacity(h5s.len());
@@ -902,9 +1154,11 @@ pub async fn run_nisar_gslc_sbas(
             });
         }
         let slug = format!("nisar_gslc_sbas_{}_{}", p.freq, p.pol);
+        let out_dir = rt.out_dir(&slug)?;
+        let effective_resume = prepare_sbas_output_dir(&out_dir, &sig, resume)?;
         let engine_req = EngineSbasRequest {
             epochs,
-            output_dir: rt.out_dir(&slug)?,
+            output_dir: out_dir.clone(),
             max_temporal_baseline_days: max_dt,
             k_nearest,
             multilook_x: p.ml_x,
@@ -913,20 +1167,69 @@ pub async fn run_nisar_gslc_sbas(
             goldstein: p.goldstein,
             unwrap: p.unwrap,
             export_mintpy_compat: true,
-            resume_skip_valid: resume,
-            overwrite: !resume,
+            resume_skip_valid: effective_resume,
+            overwrite: !effective_resume,
         };
         let app_cb = app.clone();
         let cb = move |st: StageProgress| {
-            let s = match st.stage.as_str() {
-                "sbas_pair_done" | "sbas_resume_skip" => "export_geotiff",
-                x => x,
+            let is_pair_step = matches!(st.stage.as_str(), "sbas_pair_done" | "sbas_resume_skip");
+            let stage = if is_pair_step {
+                "export_geotiff"
+            } else {
+                st.stage.as_str()
             };
             let pct = (0.40 + st.fraction.clamp(0.0, 1.0) * 0.60).clamp(0.0, 1.0);
-            emit_progress(&app_cb, s, pct, st.message);
+            let (pair_stem, completed_pairs, total_pairs) = if is_pair_step {
+                parse_sbas_progress_message(&st.message)
+            } else {
+                (None, None, None)
+            };
+            emit_evt(
+                &app_cb,
+                NisarGslcProgressEvent {
+                    stage: stage.to_owned(),
+                    progress: Some(pct),
+                    message: Some(st.message),
+                    pair_stem,
+                    completed_pairs,
+                    total_pairs,
+                },
+            );
         };
-        let rep = engine_run_sbas(&engine_req, Some(&cb))
-            .map_err(|e| err("NISAR_GSLC_RUN_FAILED", e.to_string()))?;
+        let rep =
+            match engine_run_sbas_cancellable(&engine_req, Some(&cb), Some(&rt.job.cancel_flag)) {
+                Ok(r) => r,
+                Err(e) => {
+                    if rt.is_cancelled() {
+                        return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+                    }
+                    return Err(map_engine_err(e));
+                }
+            };
+        if rt.is_cancelled() {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        let active_stems: HashSet<String> = rep
+            .pairs
+            .iter()
+            .flat_map(|pr| {
+                let mut names = vec![pr.pair_stem.clone()];
+                if let Some(bn) = Path::new(&pr.pair_dir).file_name().and_then(|s| s.to_str()) {
+                    names.push(bn.to_owned());
+                }
+                names
+            })
+            .collect();
+        prune_stale_sbas_pairs(&out_dir, Path::new(&rep.mintpy_ready_dir), &active_stems);
+        write_sbas_signature(&out_dir, &sig)?;
+        rt.register(
+            &proj,
+            &ifg,
+            Path::new(&rep.mintpy_ready_dir),
+            &slug,
+            request.common.conda_env_path,
+            true,
+        )?;
         emit_evt(
             &app,
             NisarGslcProgressEvent {
@@ -937,14 +1240,6 @@ pub async fn run_nisar_gslc_sbas(
                 completed_pairs: Some(rep.completed_pairs + rep.resumed_pairs),
                 total_pairs: Some(rep.pair_count),
             },
-        );
-        rt.register(
-            &proj,
-            &ifg,
-            &data_dir,
-            Path::new(&rep.mintpy_ready_dir),
-            &slug,
-            request.common.conda_env_path,
         );
         Ok(NisarGslcSbasResponse {
             output_dir: rep.output_dir,
@@ -1057,7 +1352,14 @@ mod tests {
     fn input_validators_reject_invalid_freq_pol_aoi_and_unsafe_paths() {
         assert_eq!(validate_frequency("a").expect("A"), "A");
         assert_eq!(validate_polarization("hh").expect("HH"), "HH");
-        assert!(validate_frequency("C").is_err() && validate_polarization("HV").is_err());
+        assert_eq!(
+            validate_frequency("C").expect_err("bad freq").code,
+            "NISAR_GSLC_PASS_OR_FREQ_MISMATCH"
+        );
+        assert_eq!(
+            validate_polarization("HV").expect_err("bad pol").code,
+            "NISAR_GSLC_POL_UNSUPPORTED"
+        );
         assert!(validate_aoi_bbox(Some([90.0, 29.0, 91.0, 30.0])).is_ok());
         assert!(validate_aoi_bbox(Some([f64::NAN, 29.0, 91.0, 30.0])).is_err());
         assert!(validate_aoi_bbox(Some([91.0, 29.0, 90.0, 30.0])).is_err());
@@ -1090,22 +1392,102 @@ mod tests {
     }
 
     #[test]
-    fn active_job_guard_rejects_concurrent_duplicate_and_supports_cancellation() {
+    fn active_job_guard_rejects_concurrent_duplicate_cross_engine_and_supports_cancellation() {
         let key = format!("test_nisar_job_{}", std::process::id());
         let (job, guard) = try_claim_job(&key).expect("claim");
         assert_eq!(
             try_claim_job(&key).err().expect("dup").code,
             "NISAR_GSLC_BUSY"
         );
+        // Cross-engine contention with insar_burst_l2_cmd on same project_id must fail.
+        assert!(try_claim_dinsar_run(&key).is_err());
         assert!(
             cancel_job_by_key(&key)
                 && job.cancel_flag.load(Ordering::SeqCst)
                 && job.process_ctrl.is_cancelled()
         );
-        drop(JobGuard(key.clone(), Arc::new(AtomicBool::new(false))));
-        assert!(try_claim_job(&key).is_err());
         drop(guard);
-        assert!(!cancel_job_by_key(&key) && try_claim_job(&key).is_ok());
+        assert!(!cancel_job_by_key(&key));
+        // If Sentinel-1 L2 engine holds the project lock, NISAR GSLC must reject as busy.
+        let s1_guard = try_claim_dinsar_run(&key).expect("s1 claim");
+        assert_eq!(
+            try_claim_job(&key).err().expect("cross busy").code,
+            "NISAR_GSLC_BUSY"
+        );
+        drop(s1_guard);
+        assert!(try_claim_job(&key).is_ok());
+    }
+
+    #[test]
+    fn extract_nisar_error_code_preserves_embedded_codes_and_falls_back() {
+        assert_eq!(
+            extract_nisar_error_code("InvalidInput: NISAR_GSLC_CRS_MISMATCH: epsg differs"),
+            "NISAR_GSLC_CRS_MISMATCH"
+        );
+        assert_eq!(
+            extract_nisar_error_code("NISAR_GSLC_CANCELLED: aborted"),
+            "NISAR_GSLC_CANCELLED"
+        );
+        assert_eq!(
+            extract_nisar_error_code("generic io failure"),
+            "NISAR_GSLC_RUN_FAILED"
+        );
+    }
+
+    #[test]
+    fn sbas_signature_invalidates_stale_outputs_and_prunes_removed_pairs() {
+        let base = temp_test_dir("sbas_sig");
+        let out_dir = base.join("nisar_gslc_sbas_A_HH");
+        let stale_pair = out_dir.join("pairs").join("NISAR_20260101_20260113");
+        let keep_pair = out_dir.join("pairs").join("NISAR_20260112_20260124");
+        let stale_mp = out_dir.join("mintpy_ready").join("NISAR_20260101_20260113");
+        let keep_mp = out_dir.join("mintpy_ready").join("NISAR_20260112_20260124");
+        fs::create_dir_all(&stale_pair).expect("mk1");
+        fs::create_dir_all(&keep_pair).expect("mk2");
+        fs::create_dir_all(&stale_mp).expect("mk3");
+        fs::create_dir_all(&keep_mp).expect("mk4");
+        write_sbas_signature(&out_dir, "sig-old").expect("sig");
+
+        // Matching signature preserves resume=true.
+        assert!(prepare_sbas_output_dir(&out_dir, "sig-old", true).expect("prep match"));
+        assert!(stale_pair.is_dir() && keep_pair.is_dir());
+
+        // Pruning removes pairs not in active set.
+        let active: HashSet<String> = ["NISAR_20260112_20260124".to_owned()].into_iter().collect();
+        prune_stale_sbas_pairs(&out_dir, &out_dir.join("mintpy_ready"), &active);
+        assert!(!stale_pair.exists() && !stale_mp.exists());
+        assert!(keep_pair.is_dir() && keep_mp.is_dir());
+
+        // Changed signature disables resume and wipes old pairs + mintpy_ready.
+        assert!(!prepare_sbas_output_dir(&out_dir, "sig-new", true).expect("prep mismatch"));
+        assert!(!keep_pair.exists() && !keep_mp.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sweep_orphan_scratch_dirs_removes_stale_scratch_only() {
+        let base = temp_test_dir("sweep_scratch");
+        let stacks = base.join("03_Ifg_Stacks");
+        let orphan = stacks.join(".nisar_gslc_scratch_pair_999_0_123");
+        let keep = stacks.join("nisar_gslc_20260112_20260124_A_HH_20261227T120000");
+        fs::create_dir_all(&orphan).expect("mk orphan");
+        fs::create_dir_all(&keep).expect("mk keep");
+        sweep_orphan_scratch_dirs(&base);
+        assert!(!orphan.exists());
+        assert!(keep.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_sbas_progress_message_extracts_pair_counters() {
+        let (stem, done, total) = parse_sbas_progress_message("NISAR_20260112_20260124_A_HH|2|5");
+        assert_eq!(stem.as_deref(), Some("NISAR_20260112_20260124_A_HH"));
+        assert_eq!((done, total), (Some(2), Some(5)));
+        assert_eq!(
+            parse_sbas_progress_message("plain message"),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -1155,7 +1537,19 @@ mod tests {
             overwrite: true,
             target_window: None,
         };
-        let resp = build_pair_response(engine_run_pair(&req, None).expect("pair"), &canon);
+        // Cooperative cancellation before pair starts must abort cleanly.
+        let cancel_now = AtomicBool::new(true);
+        let cancelled_err =
+            engine_run_pair_cancellable(&req, None, Some(&cancel_now)).expect_err("must cancel");
+        assert_eq!(
+            extract_nisar_error_code(&cancelled_err.to_string()),
+            "NISAR_GSLC_CANCELLED"
+        );
+
+        let resp = build_pair_response(
+            engine_run_pair_cancellable(&req, None, None).expect("pair"),
+            &canon,
+        );
         assert!(resp.mintpy_pair_dir.is_some() && resp.qc_report.0.epsg == 32645);
         assert_eq!(resp.qc_report.0.unwrap_qc.unwrap_method, UnwrapMethod::Mcf);
         let urls = [
