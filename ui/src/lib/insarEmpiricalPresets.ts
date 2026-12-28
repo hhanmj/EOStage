@@ -725,15 +725,123 @@ export interface PresetDriftResult {
   overriddenKeys: string[];
 }
 
+function normalizeUnwrapMethodAlias(raw: string | null | undefined): string {
+  const lower = (raw ?? 'no').trim().toLowerCase().replace(/-/g, '_');
+  if (lower === 'bridging_phase_closure') {
+    return 'bridging+phase_closure';
+  }
+  return lower;
+}
+
+/**
+ * Normalizes comma-separated stepFuncDate tokens into MintPy's compact
+ * `YYYYMMDD[,YYYYMMDD...]` / `YYYYMMDDTHHMM` form.
+ * Rejects control characters, empty tokens, non-strict date syntax (e.g. `2023-2-6`),
+ * invalid calendar dates, and years outside `1990..=2100`.
+ * Returns `null` when empty or invalid.
+ */
+export function normalizeStepFuncDateForMintpy(
+  raw: string | null | undefined,
+): string | null {
+  if (raw == null) {
+    return null;
+  }
+  if (/[\r\n\0\u2028\u2029]/.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const tokens = trimmed.split(',').map((t) => t.trim());
+  if (tokens.some((t) => !t)) {
+    return null;
+  }
+  const normalized: string[] = [];
+  for (const token of tokens) {
+    let yearStr: string;
+    let monthStr: string;
+    let dayStr: string;
+    let timeSuffix = '';
+
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(token);
+    if (isoMatch) {
+      [, yearStr, monthStr, dayStr] = isoMatch;
+    } else {
+      const compactMatch = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?$/.exec(token);
+      if (!compactMatch) {
+        return null;
+      }
+      [, yearStr, monthStr, dayStr] = compactMatch;
+      if (compactMatch[4] !== undefined && compactMatch[5] !== undefined) {
+        const hour = Number(compactMatch[4]);
+        const minute = Number(compactMatch[5]);
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+          return null;
+        }
+        timeSuffix = `T${compactMatch[4]}${compactMatch[5]}`;
+      }
+    }
+
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const day = Number(dayStr);
+    if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
+    }
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    normalized.push(`${yearStr}${monthStr}${dayStr}${timeSuffix}`);
+  }
+  return normalized.join(',');
+}
+
+/** Validates empty or comma-separated YYYY-MM-DD / YYYYMMDD / YYYYMMDDTHHMM stepFuncDate tokens. */
+export function isValidStepFuncDateInput(raw: string | null | undefined): boolean {
+  if (raw == null) {
+    return true;
+  }
+  if (/[\r\n\0\u2028\u2029]/.test(raw)) {
+    return false;
+  }
+  if (!raw.trim()) {
+    return true;
+  }
+  return normalizeStepFuncDateForMintpy(raw) !== null;
+}
+
 export function evaluatePresetDrift(
   preset: InsarEmpiricalPresetSpec,
   currentMintPy: Partial<InsarPresetMintPyParams>,
+  sourceKind?: string | null,
 ): PresetDriftResult {
   const overriddenKeys: string[] = [];
   const base = preset.mintpy;
+  const isNisar = sourceKind === 'nisar_gunw';
   for (const key of Object.keys(currentMintPy) as Array<keyof InsarPresetMintPyParams>) {
     const candidate = currentMintPy[key];
     if (candidate === undefined) {
+      continue;
+    }
+    if (key === 'unwrapErrorMethod') {
+      if (
+        normalizeUnwrapMethodAlias(String(candidate)) !==
+        normalizeUnwrapMethodAlias(String(base[key]))
+      ) {
+        overriddenKeys.push(key);
+      }
+      continue;
+    }
+    if (key === 'inversionMaskDataset' && isNisar) {
+      if (candidate !== 'avgSpatialCoh') {
+        overriddenKeys.push(key);
+      }
       continue;
     }
     if (candidate !== base[key]) {
@@ -760,4 +868,84 @@ export function formatPresetOverrideLabel(
   return locale === 'zh'
     ? `${baseLabel} (已自定义 ${count} 项)`
     : `${baseLabel} (Custom: ${count} override${count === 1 ? '' : 's'})`;
+}
+
+export type InsarPresetRedlineSeverity = 'error' | 'warning' | 'info';
+
+export type InsarPresetRedlineCode =
+  | 'coseismic_deramp'
+  | 'volcano_deramp'
+  | 'permafrost_deramp'
+  | 'tropo_height_correlation_bias'
+  | 'l_band_ionosphere_off'
+  | 'nisar_zero_redundancy_coh'
+  | 'coseismic_missing_step_date'
+  | 'invalid_step_func_date'
+  | 'mining_phase_closure_low_redundancy';
+
+export interface InsarPresetRedlineWarning {
+  code: InsarPresetRedlineCode;
+  severity: InsarPresetRedlineSeverity;
+  field:
+    | 'deramp'
+    | 'tropoMethod'
+    | 'nisarApplyIonosphere'
+    | 'inversionMaskDataset'
+    | 'topographicResidualStepFuncDate'
+    | 'unwrapErrorMethod';
+}
+
+export interface InsarPresetRedlineInput {
+  presetId?: InsarStudyAreaPresetId | null;
+  deramp?: string | null;
+  tropoMethod?: string | null;
+  unwrapErrorMethod?: string | null;
+  topographicResidual?: boolean;
+  topographicResidualStepFuncDate?: string | null;
+  sourceKind?: 'hyp3' | 'nisar_gunw' | string | null;
+  nisarApplyIonosphere?: boolean;
+  inversionMaskDataset?: string | null;
+}
+
+/** Evaluates active MintPy parameters against physical redlines from the 6-scenario KB. */
+export function evaluateInsarPresetRedlines(
+  input: InsarPresetRedlineInput,
+): InsarPresetRedlineWarning[] {
+  const out: InsarPresetRedlineWarning[] = [];
+  const preset = input.presetId ?? null;
+  const deramp = (input.deramp ?? 'no').trim().toLowerCase();
+  const tropo = (input.tropoMethod ?? 'no').trim().toLowerCase();
+  const unwrap = normalizeUnwrapMethodAlias(input.unwrapErrorMethod);
+  const maskDataset = (input.inversionMaskDataset ?? '').trim();
+  const isNisar = input.sourceKind === 'nisar_gunw';
+
+  if (preset === 'earthquake_co_postseismic' && deramp !== 'no') {
+    out.push({ code: 'coseismic_deramp', severity: 'error', field: 'deramp' });
+  } else if (preset === 'volcanic_deformation' && deramp !== 'no') {
+    out.push({ code: 'volcano_deramp', severity: 'warning', field: 'deramp' });
+  } else if (preset === 'permafrost_seasonal_freeze_thaw' && deramp !== 'no') {
+    out.push({ code: 'permafrost_deramp', severity: 'warning', field: 'deramp' });
+  }
+  if ((preset === 'urban_subsidence' || preset === 'volcanic_deformation') && tropo === 'height_correlation') {
+    out.push({ code: 'tropo_height_correlation_bias', severity: 'warning', field: 'tropoMethod' });
+  }
+  if (preset === 'mining_large_gradient_collapse' && unwrap.includes('phase_closure')) {
+    out.push({ code: 'mining_phase_closure_low_redundancy', severity: 'warning', field: 'unwrapErrorMethod' });
+  }
+  if (isNisar && input.nisarApplyIonosphere === false) {
+    out.push({ code: 'l_band_ionosphere_off', severity: 'warning', field: 'nisarApplyIonosphere' });
+  }
+  if (isNisar && maskDataset !== 'avgSpatialCoh') {
+    out.push({ code: 'nisar_zero_redundancy_coh', severity: 'info', field: 'inversionMaskDataset' });
+  }
+  if (!isValidStepFuncDateInput(input.topographicResidualStepFuncDate)) {
+    out.push({ code: 'invalid_step_func_date', severity: 'error', field: 'topographicResidualStepFuncDate' });
+  } else if (
+    (preset === 'earthquake_co_postseismic' || preset === 'volcanic_deformation') &&
+    input.topographicResidual &&
+    !(input.topographicResidualStepFuncDate ?? '').trim()
+  ) {
+    out.push({ code: 'coseismic_missing_step_date', severity: 'info', field: 'topographicResidualStepFuncDate' });
+  }
+  return out;
 }

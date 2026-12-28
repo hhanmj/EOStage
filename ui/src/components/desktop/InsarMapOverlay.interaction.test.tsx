@@ -143,12 +143,12 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
   );
 
   try {
-    // Anchored at top-center, clear of all 4 reserved corners
+    // Anchored at top-right via FloatingMapCard (never top-center)
     const dock = view.getByTestId("insar-map-hud-dock");
-    assert.ok(dock.className.includes("top-2.5"));
-    assert.ok(dock.className.includes("left-1/2"));
-    assert.ok(!dock.className.includes("right-"));
-    assert.ok(!dock.className.includes("bottom-"));
+    assert.equal(dock.getAttribute("data-floating-anchor"), "top-right");
+    assert.ok(!dock.className.includes("left-1/2"), "must not anchor at top-center");
+    assert.ok(!dock.className.includes("-translate-x-1/2"), "must not translate-center");
+    assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
 
     // Alignment badge & GCJ-02 notice
     assert.ok(view.queryByTestId("insar-map-alignment-badge") !== null);
@@ -187,14 +187,25 @@ test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collaps
     fireEvent.click(view.getByTestId("insar-map-reset-ref-btn"));
     assert.equal(refResetCalls, 1);
 
-    // Collapsing switches card to compact slim pill and hides slider
+    // Collapsing switches card to compact slim pill with mini colorbar, hides slider AND hides belowCard inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.getByTestId("insar-map-layer-card").className.includes("rounded-full"));
+    assert.ok(view.queryByTestId("insar-map-mini-colorbar") !== null, "collapsed pill must show mini colorbar");
+    assert.ok(view.queryByTestId("insar-map-visibility-btn") !== null, "collapsed pill must keep eye toggle");
     assert.ok(view.queryByTestId("insar-map-opacity-slider") === null);
+    assert.equal(
+      view.queryByTestId("insar-map-pixel-timeseries-svg"),
+      null,
+      "collapsed capsule must hide belowCard pixel inspector",
+    );
 
-    // Expanding restores slider
+    // Expanding restores slider and belowCard pixel inspector
     fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
     assert.ok(view.queryByTestId("insar-map-opacity-slider") !== null);
+    assert.ok(
+      view.queryByTestId("insar-map-pixel-timeseries-svg") !== null,
+      "expanding must restore belowCard pixel inspector",
+    );
 
     fireEvent.click(view.getByTestId("insar-map-remove-btn"));
     assert.equal(removed, 1);
@@ -707,361 +718,182 @@ test("R3-4: Twilight shifted and Viridis CSS gradients match preview.rs exact RG
   assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(253, 231, 37) 100%"));
 });
 
-test("Slice I2-C: MDOW Hillshade toggle registers hillshade_mdow + sets Multiply blendMode, handles missing DEM, error retry, and restores normal on toggle off", async () => {
-  const { getMapLayerRegistrySnapshot, resetMapLayerRegistryForTest, selectWorkspaceBucket } =
-    await import("@/lib/mapLayers/mapLayerRegistry");
-  const { getInsarMdowHillshadeLayerId } = await import("@/lib/insarMdowQgisActions");
-  resetMapLayerRegistryForTest();
-
-  const renderHud = (layer: InsarMapOverlayLayer, qgisInvoker?: any) =>
-    render(
-      <InsarMapHudAndInspector
-        layer={layer}
-        providerCrs="WGS84"
-        workspaceId="manual"
-        qgisInvoker={qgisInvoker}
-        inspectMode="off"
-        pixelData={null}
-        queryingPixel={false}
-        inspectError={null}
-        compareReferenceLalo={null}
-        fitModel="linear"
-        applyingFullRef={false}
-      />,
-    );
-
-  const noDemView = renderHud({ ...SAMPLE_LAYER, demPath: null });
-  const disabledBtn = noDemView.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
-  assert.equal(disabledBtn.disabled, true);
-  assert.ok((disabledBtn.getAttribute("title") ?? "").length > 0);
-  noDemView.unmount();
-  cleanup();
-
-  let callCount = 0;
-  const invoker = async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
-    assert.equal(command, "generate_mdow_hillshade");
-    assert.equal((args.request as Record<string, unknown>).dem_path, "/tmp/mintpy_hefei/dem.tif");
-    if (++callCount === 1) throw new Error("DEM projection mismatch");
-    return {
-      png_path: "/tmp/mintpy_hefei/exports/mdow.png",
-      png_data_url: "data:image/png;base64,hillshade==",
-      geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
-      wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
-      width: 512,
-      height: 512,
-      azimuths_deg: [225, 270, 315, 360],
-      altitude_deg: 30,
-      z_factor: 1.5,
-    } as T;
-  };
-
-  const layerWithDem: InsarMapOverlayLayer = { ...SAMPLE_LAYER, demPath: "/tmp/mintpy_hefei/dem.tif" };
-  const view = renderHud(layerWithDem, invoker);
-  try {
-    const mdowBtn = view.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
-    assert.equal(mdowBtn.disabled, false);
-
-    fireEvent.click(mdowBtn);
-    await waitFor(() => {
-      assert.ok(view.getByTestId("insar-map-mdow-error").textContent?.includes("DEM projection mismatch"));
-    });
-
-    fireEvent.click(view.getByTestId("insar-map-mdow-retry-btn"));
-    await waitFor(() => {
-      assert.equal(mdowBtn.getAttribute("aria-pressed"), "true");
-    });
-
-    const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
-    const hillshadeId = getInsarMdowHillshadeLayerId(layerWithDem.id);
-    assert.equal(ws.layersById[hillshadeId]?.renderKind, "hillshade_mdow");
-    assert.equal(ws.layersById[hillshadeId]?.anchorSlot, "raster_bottom");
-    assert.equal(ws.layersById[layerWithDem.id]?.style.blendMode, "multiply");
-
-    fireEvent.click(mdowBtn);
-    await waitFor(() => {
-      assert.equal(mdowBtn.getAttribute("aria-pressed"), "false");
-    });
-    const wsAfter = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
-    assert.equal(wsAfter.layersById[hillshadeId], undefined);
-    assert.equal(wsAfter.layersById[layerWithDem.id]?.style.blendMode, "normal");
-  } finally {
-    view.unmount();
-    cleanup();
-    resetMapLayerRegistryForTest();
-  }
-});
-
-test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symmetric vmax + active hillshade, supports retry and Reveal in Folder", async () => {
-  const { resetMapLayerRegistryForTest } = await import("@/lib/mapLayers/mapLayerRegistry");
-  resetMapLayerRegistryForTest();
-
-  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
-  let exportAttempt = 0;
-  const invoker = async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
-    calls.push({ command, args });
-    if (command === "generate_mdow_hillshade") {
-      return {
-        png_path: "/tmp/mintpy_hefei/exports/mdow.png",
-        png_data_url: "data:image/png;base64,hillshade==",
-        geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
-        wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
-        width: 512,
-        height: 512,
-        azimuths_deg: [225, 270, 315, 360],
-        altitude_deg: 30,
-        z_factor: 1.5,
-      } as T;
-    }
-    if (++exportAttempt === 1) throw new Error("Disk full");
-    return {
-      package_dir: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei",
-      qgz_path: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz",
-      deformation_layer_rel: "rasters/velocity.tif",
-      deformation_qml_rel: "styles/velocity.qml",
-      deformation_v_max: 28.0,
-      blend_mode: 6,
-      included_layers: ["velocity", "mdow_hillshade"],
-    } as T;
-  };
-
+test("InsarMapHudAndInspector exposes one-click QGIS export without any MDOW hillshade controls", async () => {
   const revealedPaths: string[] = [];
-  let revealAttempt = 0;
+  const invokedCmds: Array<{ cmd: string; payload: Record<string, unknown> }> = [];
+  let mintpyExportCalls = 0;
+
   const view = render(
-    <InsarMapHudAndInspector
-      layer={{
-        ...SAMPLE_LAYER,
-        demPath: "/tmp/mintpy_hefei/dem.tif",
-        deformationTifPath: "/tmp/mintpy_hefei/exports/velocity.tif",
-        vabsOverrideMmYr: 28.0,
-      }}
-      providerCrs="WGS84"
-      workspaceId="manual"
-      qgisInvoker={invoker}
-      onRevealExportPath={(p) => {
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      mintpyExporter: async (req) => {
+        mintpyExportCalls += 1;
+        return { output_path: req.output_path };
+      },
+      qgisInvoker: async <T,>(cmd: string, payload: Record<string, unknown>) => {
+        invokedCmds.push({ cmd, payload });
+        return {
+          qgz_path: "/tmp/mintpy_hefei/exports/hyp3_basic_eostage-sbas-hefei.qgz",
+          output_dir: "/tmp/mintpy_hefei/exports",
+          deformation_qml_rel: "styles/velocity_mm_yr.qml",
+          included_layers: ["velocity_mm_yr", "reference_point"],
+          deformation_v_max: 45.0,
+        } as unknown as T;
+      },
+      onRevealExportPath: async (p) => {
         revealedPaths.push(p);
-        revealAttempt += 1;
-        return revealAttempt === 1
-          ? { ok: true }
-          : { ok: false, error: "V3_LOCAL_FILE_ROOT_DENIED" };
-      }}
-      inspectMode="off"
-      pixelData={null}
-      queryingPixel={false}
-      inspectError={null}
-      compareReferenceLalo={null}
-      fitModel="linear"
-      applyingFullRef={false}
-    />,
-  );
-  try {
-    fireEvent.click(view.getByTestId("insar-map-mdow-toggle-btn"));
-    await waitFor(() => {
-      assert.equal(view.getByTestId("insar-map-mdow-toggle-btn").getAttribute("aria-pressed"), "true");
-    });
-
-    fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
-    await waitFor(() => {
-      assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("Disk full"));
-    });
-
-    fireEvent.click(view.getByTestId("insar-map-qgis-retry-btn"));
-    await waitFor(() => {
-      assert.ok(view.getByTestId("insar-map-qgis-export-card"));
-    });
-
-    const cardText = view.getByTestId("insar-map-qgis-export-card").textContent ?? "";
-    assert.ok(!cardText.includes("{") && !cardText.includes("}"), `no literal brace residue: ${cardText}`);
-
-    const exportCalls = calls.filter((c) => c.command === "export_insar_qgis_project");
-    assert.equal(exportCalls.length, 2);
-    const req = exportCalls[1].args.request as Record<string, unknown>;
-    assert.equal(req.deformation_v_max, 28.0);
-    assert.equal(req.mdow_hillshade_tif, "/tmp/mintpy_hefei/exports/mdow_hillshade.tif");
-
-    const pathEl = view.getByTestId("insar-map-qgis-export-path");
-    const pathText = pathEl.textContent ?? "";
-    const pathTitle = pathEl.getAttribute("title") ?? "";
-    assert.ok(pathEl.className.includes("truncate"));
-    assert.equal(pathEl.className.includes("break-all"), false);
-    assert.equal(pathText, "eostage-sbas-hefei.qgz");
-    assert.equal(pathText.includes("velocity.qml"), false);
-    assert.equal(pathText.includes("/tmp/mintpy_hefei/exports/"), false);
-    assert.ok(pathTitle.includes("/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"));
-    assert.ok(pathTitle.includes("styles/velocity.qml"));
-
-    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
-    await waitFor(() => {
-      assert.deepEqual(revealedPaths, ["/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"]);
-    });
-
-    // Second reveal returning { ok: false } must surface error instead of swallowing it
-    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
-    await waitFor(() => {
-      assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("V3_LOCAL_FILE_ROOT_DENIED"));
-    });
-  } finally {
-    view.unmount();
-    cleanup();
-    resetMapLayerRegistryForTest();
-  }
-});
-
-test("Slice I2-C P2: concurrent MDOW hillshade and QGIS export never deadlock pending state in either order and MDOW commits live layer props", async () => {
-  const { getMapLayerRegistrySnapshot, resetMapLayerRegistryForTest, selectWorkspaceBucket } =
-    await import("@/lib/mapLayers/mapLayerRegistry");
-  const { getInsarMdowHillshadeLayerId } = await import("@/lib/insarMdowQgisActions");
-  resetMapLayerRegistryForTest();
-
-  let resolveMdow: (() => void) | null = null;
-  let resolveQgis: (() => void) | null = null;
-
-  const invoker = async <T,>(command: string): Promise<T> => {
-    if (command === "generate_mdow_hillshade") {
-      await new Promise<void>((resolve) => {
-        resolveMdow = resolve;
-      });
-      return {
-        png_path: "/tmp/mintpy_hefei/exports/mdow.png",
-        png_data_url: "data:image/png;base64,hillshade==",
-        geotiff_path: "/tmp/mintpy_hefei/exports/mdow_hillshade.tif",
-        wgs84_bbox: [117.0, 31.6, 117.5, 32.0],
-        width: 512,
-        height: 512,
-        azimuths_deg: [225, 270, 315, 360],
-        altitude_deg: 30,
-        z_factor: 1.5,
-      } as T;
-    }
-    await new Promise<void>((resolve) => {
-      resolveQgis = resolve;
-    });
-    return {
-      package_dir: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei",
-      qgz_path: "/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz",
-      deformation_layer_rel: "rasters/velocity.tif",
-      deformation_qml_rel: "styles/velocity.qml",
-      deformation_v_max: 45.0,
-      blend_mode: 6,
-      included_layers: ["velocity"],
-    } as T;
-  };
-
-  const baseLayer: InsarMapOverlayLayer = {
-    ...SAMPLE_LAYER,
-    demPath: "/tmp/mintpy_hefei/dem.tif",
-    deformationTifPath: "/tmp/mintpy_hefei/exports/velocity.tif",
-  };
-
-  const renderHud = (layer: InsarMapOverlayLayer) => (
-    <InsarMapHudAndInspector
-      layer={layer}
-      providerCrs="WGS84"
-      workspaceId="manual"
-      qgisInvoker={invoker}
-      inspectMode="off"
-      pixelData={null}
-      queryingPixel={false}
-      inspectError={null}
-      compareReferenceLalo={null}
-      fitModel="linear"
-      applyingFullRef={false}
-    />
+        return { ok: true };
+      },
+    }),
   );
 
-  // Order 1: Start MDOW first, then start QGIS while MDOW is in-flight
-  const view = render(renderHud(baseLayer));
   try {
-    const mdowBtn = view.getByTestId("insar-map-mdow-toggle-btn") as HTMLButtonElement;
-    const qgisBtn = view.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+    // Must NOT expose any MDOW hillshade toggle or error chrome
+    assert.equal(view.queryByTestId("insar-map-mdow-toggle-btn"), null);
+    assert.equal(view.queryByTestId("insar-map-mdow-error"), null);
 
-    fireEvent.click(mdowBtn);
-    assert.equal(mdowBtn.disabled, true);
-    assert.equal(qgisBtn.disabled, false);
+    const exportBtn = view.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+    assert.equal(exportBtn.disabled, false);
 
-    fireEvent.click(qgisBtn);
-    assert.equal(mdowBtn.disabled, true);
-    assert.equal(qgisBtn.disabled, true);
+    fireEvent.click(exportBtn);
 
-    await act(async () => {
-      resolveQgis?.();
-      await Promise.resolve();
-    });
     await waitFor(() => {
-      assert.equal(qgisBtn.disabled, false);
       assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null);
     });
-    assert.equal(mdowBtn.disabled, true);
 
-    await act(async () => {
-      resolveMdow?.();
-      await Promise.resolve();
-    });
+    assert.equal(mintpyExportCalls, 1);
+    assert.equal(invokedCmds.length, 1);
+    assert.equal(invokedCmds[0].cmd, "export_insar_qgis_project");
+    assert.equal(
+      view.getByTestId("insar-map-qgis-export-path").textContent,
+      "hyp3_basic_eostage-sbas-hefei.qgz",
+    );
+
+    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
     await waitFor(() => {
-      assert.equal(mdowBtn.disabled, false);
-      assert.equal(mdowBtn.getAttribute("aria-pressed"), "true");
+      assert.deepEqual(revealedPaths, [
+        "/tmp/mintpy_hefei/exports/hyp3_basic_eostage-sbas-hefei.qgz",
+      ]);
     });
 
-    // Order 2: Start QGIS first, then toggle MDOW off and back on while QGIS is in-flight
     fireEvent.click(view.getByTestId("insar-map-qgis-card-dismiss-btn"));
-    resolveQgis = null;
-    resolveMdow = null;
+    assert.equal(view.queryByTestId("insar-map-qgis-export-card"), null);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
 
-    fireEvent.click(qgisBtn);
-    assert.equal(qgisBtn.disabled, true);
+test("InsarMapHudAndInspector disables QGIS export on auxiliary layers, retries errors, and isolates layer switches", async () => {
+  const phaseLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    id: "insar-burst:p1:wrapped_phase",
+    layerKind: "wrapped_phase",
+    unit: "rad",
+    provenance: { ...SAMPLE_LAYER.provenance, sourceKind: "rust_local" },
+  };
+  const auxView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: phaseLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const btn = auxView.getByTestId("insar-map-qgis-export-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, true);
+    assert.ok(Boolean(btn.getAttribute("title")));
+  } finally {
+    auxView.unmount();
+    cleanup();
+  }
 
-    // Turning MDOW off increments mdowGenRef only and must not deadlock QGIS pending
-    fireEvent.click(mdowBtn);
-    assert.equal(mdowBtn.getAttribute("aria-pressed"), "false");
-    assert.equal(qgisBtn.disabled, true);
+  // Error + retry + stale layer-switch isolation
+  let attempt = 0;
+  let resolveSlow!: (val: unknown) => void;
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      mintpyExporter: async (req) => ({ output_path: req.output_path }),
+      qgisInvoker: async <T,>() => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error("Disk full");
+        }
+        return (await new Promise((resolve) => {
+          resolveSlow = resolve;
+        })) as T;
+      },
+    }),
+  );
 
-    // Turning MDOW back on while QGIS is still in-flight, and mutating layer visibility/image mid-flight
-    fireEvent.click(mdowBtn);
-    assert.equal(mdowBtn.disabled, true);
-    assert.equal(qgisBtn.disabled, true);
+  try {
+    fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-map-qgis-error") !== null);
+    });
+    assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("Disk full"));
+
+    // Retry starts second export; switch layer before it resolves
+    fireEvent.click(view.getByTestId("insar-map-qgis-retry-btn"));
+    await waitFor(() => {
+      assert.equal(attempt, 2);
+    });
 
     view.rerender(
-      renderHud({
-        ...baseLayer,
-        visible: false,
-        opacity: 0.4,
-        pngDataUrl: "data:image/png;base64,UPDATED==",
+      React.createElement(InsarMapHudAndInspector, {
+        layer: { ...SAMPLE_LAYER, id: "insar-vel:other:99999999", title: "other-stack" },
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: null,
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
       }),
     );
 
     await act(async () => {
-      resolveMdow?.();
+      resolveSlow({
+        qgz_path: "/tmp/stale.qgz",
+        output_dir: "/tmp",
+        deformation_qml_rel: "styles/velocity_mm_yr.qml",
+        included_layers: ["velocity_mm_yr"],
+        deformation_v_max: 45.0,
+      });
       await Promise.resolve();
     });
-    await waitFor(() => {
-      assert.equal(mdowBtn.disabled, false);
-    });
-    assert.equal(qgisBtn.disabled, true);
 
-    // Verify MDOW committed the live (hidden, updated opacity & image) layer state
-    const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
-    const hillshadeId = getInsarMdowHillshadeLayerId(baseLayer.id);
-    assert.equal(ws.layersById[hillshadeId]?.visible, false);
-    assert.equal(ws.layersById[baseLayer.id]?.visible, false);
-    assert.equal(ws.layersById[baseLayer.id]?.opacity, 0.4);
-    if (ws.layersById[baseLayer.id]?.renderSpec.renderKind === "raster_image") {
-      assert.equal(
-        ws.layersById[baseLayer.id].renderSpec.imageUrl,
-        "data:image/png;base64,UPDATED==",
-      );
-    }
-
-    // Resolving QGIS now must cleanly clear qgisPending and render export card
-    await act(async () => {
-      resolveQgis?.();
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      assert.equal(qgisBtn.disabled, false);
-      assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null);
-    });
+    assert.equal(
+      view.queryByTestId("insar-map-qgis-export-card"),
+      null,
+      "stale QGIS export response from previous layer must be discarded",
+    );
   } finally {
     view.unmount();
     cleanup();
-    resetMapLayerRegistryForTest();
   }
 });

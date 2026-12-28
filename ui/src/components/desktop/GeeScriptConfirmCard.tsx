@@ -186,6 +186,17 @@ function renderHealingAndEecuStrip(
 import { formatBytes } from "@/shell/api/agentStreamLogic";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
+export interface GeeOpenInCodeRunnerPayload {
+  scriptId?: string | null;
+  title: string;
+  code: string;
+  language: "python" | "javascript";
+  bbox?: [number, number, number, number] | null;
+  scaleM?: number | null;
+  projectId?: string | null;
+  approvalId?: string | null;
+}
+
 export interface GeeStreamCardProps {
   toolId: string;
   toolArgs?: Record<string, any>;
@@ -197,6 +208,7 @@ export interface GeeStreamCardProps {
   runId?: string | null;
   mapWorkspaceId?: MapWorkspaceId;
   onViewOnMap?: () => void;
+  onOpenInCodeRunner?: (payload: GeeOpenInCodeRunnerPayload) => void;
 }
 
 type TranslateFn = (key: MessageKey, values?: MessageValues) => string;
@@ -334,6 +346,7 @@ export function GeeScriptConfirmCard({
   runId = null,
   mapWorkspaceId = "manual",
   onViewOnMap,
+  onOpenInCodeRunner,
 }: GeeStreamCardProps) {
   const { locale, t } = useI18n();
   const propArtifactId =
@@ -675,24 +688,60 @@ export function GeeScriptConfirmCard({
           </div>
         )}
 
-        {!isBlocked && (
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={busy || awaitingRedactedHydration}
-              data-testid="gee-approve-run-script-btn"
-              onClick={() => void handleApproveRun()}
-              className="h-8 px-4 rounded-sp-card bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
-            >
-              {busy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {busy ? t("agent.gee.runningScriptBtn") : t("agent.gee.approveRunScriptBtn")}
-              </span>
-            </button>
+        {(!isBlocked || (onOpenInCodeRunner && codeText)) && (
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            {onOpenInCodeRunner && codeText && !awaitingRedactedHydration && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="gee-open-in-code-runner-btn"
+                onClick={() => {
+                  const bbox = Array.isArray(toolArgs?.bbox) && toolArgs.bbox.length === 4
+                    ? (toolArgs.bbox as [number, number, number, number])
+                    : null;
+                  const lang = String(toolArgs?.language || summary?.language || "").toLowerCase() === "javascript"
+                    ? "javascript"
+                    : "python";
+                  onOpenInCodeRunner({
+                    scriptId: typeof summary?.script_id === "string" ? summary.script_id : null,
+                    title: planDataset || planSummary || t("agent.gee.scriptConfirmTitle"),
+                    code: codeText,
+                    language: lang,
+                    bbox,
+                    scaleM: typeof rawScale === "number" && rawScale > 0 ? rawScale : null,
+                    projectId:
+                      typeof toolArgs?.project_id === "string"
+                        ? toolArgs.project_id
+                        : typeof summary?.project_id === "string"
+                          ? summary.project_id
+                          : null,
+                    approvalId: approvalId || null,
+                  });
+                }}
+                className="h-8 px-3 rounded-sp-card border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Code2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("agent.gee.openInCodeRunnerBtn")}</span>
+              </button>
+            )}
+            {!isBlocked && (
+              <button
+                type="button"
+                disabled={busy || awaitingRedactedHydration}
+                data-testid="gee-approve-run-script-btn"
+                onClick={() => void handleApproveRun()}
+                className="h-8 px-4 rounded-sp-card bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+              >
+                {busy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {busy ? t("agent.gee.runningScriptBtn") : t("agent.gee.approveRunScriptBtn")}
+                </span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -974,6 +1023,15 @@ export function GeeScriptConfirmCard({
       ? effectiveSummary.bytes_written
       : null);
 
+  const doneScriptCode =
+    (resolvedPreview.approvalId === approvalId ? resolvedPreview.script : null) ||
+    scriptPreview ||
+    (typeof toolArgs?.script === "string" ? toolArgs.script : "");
+  const canOpenDoneInCodeRunner = Boolean(
+    onOpenInCodeRunner &&
+      (doneScriptCode || effectiveSummary?.script_id || summary?.script_id)
+  );
+
   return (
     <div
       data-testid="gee-artifact-card"
@@ -1080,23 +1138,26 @@ export function GeeScriptConfirmCard({
         t
       )}
 
-      {artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson) && (
+      {((artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson)) ||
+        canOpenDoneInCodeRunner) && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            type="button"
-            data-testid="gee-push-to-map-btn"
-            onClick={() => {
-              pushGeeArtifactToMap(artifact, "single", mapWorkspaceId, {
-                createdAtEventSeq: eventSeq,
-              });
-              onViewOnMap?.();
-            }}
-            className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
-          >
-            <Layers className="h-3.5 w-3.5 text-sp-accent" />
-            <span>{t("agent.gee.pushToMapBtn")}</span>
-          </button>
-          {hasSwipePair && (
+          {artifact && (artifact.tile_url_template || artifact.preview_data_url || artifact.vector_geojson) && (
+            <button
+              type="button"
+              data-testid="gee-push-to-map-btn"
+              onClick={() => {
+                pushGeeArtifactToMap(artifact, "single", mapWorkspaceId, {
+                  createdAtEventSeq: eventSeq,
+                });
+                onViewOnMap?.();
+              }}
+              className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
+            >
+              <Layers className="h-3.5 w-3.5 text-sp-accent" />
+              <span>{t("agent.gee.pushToMapBtn")}</span>
+            </button>
+          )}
+          {hasSwipePair && artifact && (
             <button
               type="button"
               data-testid="gee-push-swipe-btn"
@@ -1110,6 +1171,51 @@ export function GeeScriptConfirmCard({
             >
               <Columns2 className="h-3.5 w-3.5" />
               <span>{t("agent.gee.enableSwipeBtn")}</span>
+            </button>
+          )}
+          {canOpenDoneInCodeRunner && onOpenInCodeRunner && (
+            <button
+              type="button"
+              data-testid="gee-artifact-open-in-code-runner-btn"
+              onClick={() => {
+                const bbox = Array.isArray(toolArgs?.bbox) && toolArgs.bbox.length === 4
+                  ? (toolArgs.bbox as [number, number, number, number])
+                  : Array.isArray(artifact?.bbox) && artifact.bbox.length === 4
+                    ? (artifact.bbox as [number, number, number, number])
+                    : null;
+                const lang = String(toolArgs?.language || effectiveSummary?.language || "").toLowerCase() === "javascript"
+                  ? "javascript"
+                  : "python";
+                onOpenInCodeRunner({
+                  scriptId:
+                    typeof effectiveSummary?.script_id === "string"
+                      ? effectiveSummary.script_id
+                      : typeof summary?.script_id === "string"
+                        ? summary.script_id
+                        : null,
+                  title,
+                  code: doneScriptCode,
+                  language: lang,
+                  bbox,
+                  scaleM:
+                    typeof toolArgs?.scale_m === "number"
+                      ? toolArgs.scale_m
+                      : typeof effectiveSummary?.scale_m === "number"
+                        ? effectiveSummary.scale_m
+                        : null,
+                  projectId:
+                    typeof toolArgs?.project_id === "string"
+                      ? toolArgs.project_id
+                      : typeof effectiveSummary?.project_id === "string"
+                        ? effectiveSummary.project_id
+                        : null,
+                  approvalId: approvalId || null,
+                });
+              }}
+              className="h-7 px-3 rounded-sp-md border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover inline-flex items-center gap-2 cursor-pointer"
+            >
+              <Code2 className="h-3.5 w-3.5 shrink-0" />
+              <span>{t("agent.gee.openInCodeRunnerBtn")}</span>
             </button>
           )}
         </div>

@@ -94,7 +94,49 @@ pub const EO_EXTENSIONS: &[&str] = &[
 /// Sensitivity scan of a cleaned path: system trees, credential stores and
 /// the well-known secret file names are refused on every platform. Component
 /// matching is case-insensitive so `C:\Windows` cannot be spelled `c:\WINDOws`.
+fn is_sensitive_eostage_filename(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "tasks.sqlite3"
+            | "store.sqlite3"
+            | "vault.json"
+            | "gee_credentials.json"
+            | "credentials.json"
+    ) || lower.ends_with(".key")
+        || lower.ends_with(".sqlite3")
+}
+
+/// Returns true only when components after `Library/Application Support` point
+/// strictly inside EOStage's managed workspace Zone W subtree
+/// (`(EOStage|org.eostage.desktop)/v3/workspaces/<workspace_id>/(scripts|scratch)(/...)?`)
+/// and do not reference any protected EOStage database, vault, credential, or key file.
+fn is_managed_eostage_workspace_subpath(components: &[String], app_support_index: usize) -> bool {
+    let rest = &components[app_support_index + 1..];
+    if rest.len() < 5 {
+        return false;
+    }
+    let app_dir_ok = rest[0].eq_ignore_ascii_case("eostage")
+        || rest[0].eq_ignore_ascii_case("org.eostage.desktop");
+    let v3_ok = rest[1].eq_ignore_ascii_case("v3");
+    let workspaces_ok = rest[2].eq_ignore_ascii_case("workspaces");
+    let ws_id = &rest[3];
+    let ws_id_ok = !ws_id.is_empty() && !ws_id.starts_with('.');
+    let zone_ok =
+        rest[4].eq_ignore_ascii_case("scripts") || rest[4].eq_ignore_ascii_case("scratch");
+    if !(app_dir_ok && v3_ok && workspaces_ok && ws_id_ok && zone_ok) {
+        return false;
+    }
+    !rest[4..]
+        .iter()
+        .any(|seg| is_sensitive_eostage_filename(seg))
+}
+
 fn sensitive_reason(path: &Path) -> Option<String> {
+    sensitive_reason_with_options(path, false)
+}
+
+fn sensitive_reason_with_options(path: &Path, allow_managed_app_support: bool) -> Option<String> {
     let components: Vec<String> = path
         .components()
         .filter_map(|part| match part {
@@ -163,6 +205,12 @@ fn sensitive_reason(path: &Path) -> Option<String> {
                     .get(index + 1)
                     .is_some_and(|next| next.to_ascii_lowercase().eq_ignore_ascii_case(sensitive))
                 {
+                    if allow_managed_app_support
+                        && sensitive == "application support"
+                        && is_managed_eostage_workspace_subpath(&components, index + 1)
+                    {
+                        continue;
+                    }
                     return Some(format!(
                         "~/Library/{} is a protected credential location",
                         sensitive
@@ -636,11 +684,15 @@ fn canonicalize_existing_prefix_depth(path: &Path, depth: u8) -> Result<PathBuf,
     Ok(path.to_path_buf())
 }
 
-fn workspace_forbidden_reason(path: &Path, lineage_canon: &Path) -> Option<String> {
+fn workspace_forbidden_reason(
+    path: &Path,
+    lineage_canon: &Path,
+    allow_managed_app_support: bool,
+) -> Option<String> {
     if path == lineage_canon {
         return Some("lineage audit log is immutable and forbidden".to_owned());
     }
-    if let Some(reason) = sensitive_reason(path) {
+    if let Some(reason) = sensitive_reason_with_options(path, allow_managed_app_support) {
         return Some(reason);
     }
     let components: Vec<String> = path
@@ -824,7 +876,15 @@ pub fn classify_workspace_path(
     let scratch_canon = canonicalize_existing_prefix(&policy.scratch_dir)
         .unwrap_or_else(|_| policy.scratch_dir.clone());
 
-    if workspace_forbidden_reason(path, &lineage_canon).is_some() {
+    let lexical_in_scripts = path_starts_with_normalized(path, &policy.scripts_dir);
+    let lexical_in_scratch = path_starts_with_normalized(path, &policy.scratch_dir);
+    if workspace_forbidden_reason(
+        path,
+        &lineage_canon,
+        lexical_in_scripts || lexical_in_scratch,
+    )
+    .is_some()
+    {
         return Ok(WorkspaceZone::Forbidden);
     }
 
@@ -835,16 +895,20 @@ pub fn classify_workspace_path(
             resolved.display()
         )));
     }
-    if workspace_forbidden_reason(&resolved, &lineage_canon).is_some() {
+    let resolved_in_scripts = path_starts_with_normalized(&resolved, &scripts_canon);
+    let resolved_in_scratch = path_starts_with_normalized(&resolved, &scratch_canon);
+    if workspace_forbidden_reason(
+        &resolved,
+        &lineage_canon,
+        resolved_in_scripts || resolved_in_scratch,
+    )
+    .is_some()
+    {
         return Ok(WorkspaceZone::Forbidden);
     }
 
     // Check symlink escape: a path lexically inside Zone W that resolves
     // through a non-root symlink to anywhere outside the same zone is denied.
-    let lexical_in_scripts = path_starts_with_normalized(path, &policy.scripts_dir);
-    let lexical_in_scratch = path_starts_with_normalized(path, &policy.scratch_dir);
-    let resolved_in_scripts = path_starts_with_normalized(&resolved, &scripts_canon);
-    let resolved_in_scratch = path_starts_with_normalized(&resolved, &scratch_canon);
     if has_non_root_symlink(path)
         && ((lexical_in_scripts && !resolved_in_scripts)
             || (lexical_in_scratch && !resolved_in_scratch))
@@ -5969,5 +6033,86 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_managed_eostage_workspace_allows_zone_w_while_blocking_sensitive_app_support_paths() {
+        let root = unique_dir("macos-managed-ws");
+        let app_support = root.join("Library").join("Application Support");
+        let ws_root = app_support
+            .join("EOStage")
+            .join("v3")
+            .join("workspaces")
+            .join("workspace-default");
+        let scripts_dir = ws_root.join("scripts");
+        let scratch_dir = ws_root.join("scratch");
+        let other_ws_scratch = app_support
+            .join("EOStage")
+            .join("v3")
+            .join("workspaces")
+            .join("workspace-other")
+            .join("scratch");
+        let chrome_dir = app_support.join("Google").join("Chrome");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+        fs::create_dir_all(&other_ws_scratch).unwrap();
+        fs::create_dir_all(&chrome_dir).unwrap();
+        fs::create_dir_all(ws_root.join(".eostage")).unwrap();
+
+        let policy = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+
+        // Active managed workspace Zone W paths are allowed and writable.
+        let scratch_geojson = scratch_dir.join("out.geojson");
+        let script_py = scripts_dir.join("run.py");
+        assert_eq!(
+            classify_workspace_path(&scratch_geojson, &policy).unwrap(),
+            WorkspaceZone::WritableScratch
+        );
+        assert_eq!(
+            classify_workspace_path(&script_py, &policy).unwrap(),
+            WorkspaceZone::WritableScripts
+        );
+        write_atomic_in_place(
+            &scratch_geojson,
+            b"{\"type\":\"FeatureCollection\"}",
+            &policy,
+        )
+        .unwrap();
+        write_atomic_in_place(&script_py, b"print('ok')\n", &policy).unwrap();
+
+        // Non-workspace sensitive_reason still flags Application Support without blanket exemption.
+        assert!(sensitive_reason(&scratch_geojson).is_some());
+
+        // Other apps, EOStage databases/credentials/keys, lineage log, and unbound workspaces remain Forbidden.
+        let blocked_paths = [
+            chrome_dir.join("Cookies"),
+            app_support
+                .join("EOStage")
+                .join("v3")
+                .join("gee_credentials.json"),
+            app_support.join("EOStage").join("tasks.sqlite3"),
+            app_support.join("EOStage").join("store.sqlite3"),
+            app_support.join("EOStage").join("vault.json"),
+            scratch_dir.join("vault.json"),
+            scratch_dir.join("secret.key"),
+            scratch_dir.join("cache.sqlite3"),
+            ws_root.join(".eostage").join("lineage.jsonl"),
+            other_ws_scratch.join("out.geojson"),
+        ];
+        for blocked in &blocked_paths {
+            assert_eq!(
+                classify_workspace_path(blocked, &policy).unwrap(),
+                WorkspaceZone::Forbidden,
+                "expected forbidden for {}",
+                blocked.display()
+            );
+            assert!(
+                write_atomic_in_place(blocked, b"blocked", &policy).is_err(),
+                "write must fail for {}",
+                blocked.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

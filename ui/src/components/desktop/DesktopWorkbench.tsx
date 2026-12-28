@@ -17,7 +17,7 @@ function dispatchPendingAccountCardFocus(accountId?: string) {
     window.dispatchEvent(new window.CustomEvent("eostage:focus-account-card", { detail: { accountId } }));
   }
 }
-import { DesktopTitlebar } from "./DesktopTitlebar";
+import { DesktopTitlebar, type WorkbenchPanelToggles } from "./DesktopTitlebar";
 import { DesktopWelcomeOnboarding, WELCOME_ONBOARDING_STORAGE_KEY } from "./DesktopWelcomeOnboarding";
 import {
   DesktopGuidedTour,
@@ -130,7 +130,6 @@ import {
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
-import { cleanupInsarRegistryLayers } from "@/lib/insarMdowQgisActions";
 import { inspectLocalGisFile, pushLocalGisResultToMapLayer } from "@/lib/localGisDrop";
 import {
   insarMintpyApplyCorrections,
@@ -1799,6 +1798,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
   const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
+  const [manualPanelToggles, setManualPanelToggles] = useState<WorkbenchPanelToggles | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
     if (typeof window !== "undefined" && import.meta.env.DEV) {
       return window.location.search.includes("panel=open") || window.location.hash.includes("panel=open");
@@ -4852,12 +4852,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
         vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
       };
-      setInsarMapOverlay((prev) => {
-        if (prev && prev.id !== layer.id) {
-          cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: prev.id });
-        }
-        return layer;
-      });
+      setInsarMapOverlay(layer);
       setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
       setInsarMapInspectError(null);
@@ -5018,7 +5013,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   id: prev.id,
                   visible: prev.visible,
                   opacity: prev.opacity,
-                  demPath: prev.demPath ?? rebuilt.demPath ?? null,
                   deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
                   coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 }
@@ -5106,7 +5100,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 id: prev.id,
                 visible: prev.visible,
                 opacity: prev.opacity,
-                demPath: prev.demPath ?? rebuilt.demPath ?? null,
                 deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
                 coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 provenance: prev.provenance,
@@ -5147,7 +5140,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       },
       onRemoveLayer: () => {
         insarMapGenTrackerRef.current.resetOverlay();
-        cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: insarMapOverlay.id });
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
@@ -12527,12 +12519,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
         insarMapGenTrackerRef.current.resetOverlay();
-        setInsarMapOverlay((prev) => {
-          if (prev) {
-            cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: prev.id });
-          }
-          return null;
-        });
+        setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
         setInsarMapInspectError(null);
@@ -15473,6 +15460,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               }
             : undefined
         }
+        workbenchPanelToggles={
+          route !== "settings" && effectivePageRoute === "workbench"
+            ? (manualPanelToggles ?? undefined)
+            : undefined
+        }
         panelToggle={
           route !== "settings" && effectivePageRoute === "agent"
             ? {
@@ -15847,6 +15839,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
               <ManualWorkbench
               isVisible={route === "workbench"}
+              panelTogglesInTitlebar={true}
+              onPanelTogglesChange={setManualPanelToggles}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
               scientificMode={scientificMode}

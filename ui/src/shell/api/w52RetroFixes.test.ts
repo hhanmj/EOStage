@@ -528,11 +528,11 @@ test("W5-2e Specification (E2: Titlebar Panel Toggle, Edge Handle Z-Index, Scrol
     );
   });
 
-  await t.test("E2b: DesktopAgentWorkbench.tsx handle className contains z-[1001] and no longer z-10 w-6 h-12", () => {
-    assert.match(
+  await t.test("E2b: DesktopAgentWorkbench.tsx no longer renders mid-waist expand ear handle", () => {
+    assert.doesNotMatch(
       workbenchContent,
-      /handle[\s\S]*?z-\[1001\]/,
-      "DesktopAgentWorkbench.tsx handle className must contain 'z-[1001]'"
+      /data-testid="agent-expand-map-handle"/,
+      "DesktopAgentWorkbench.tsx must no longer render the mid-waist agent-expand-map-handle ear"
     );
     assert.doesNotMatch(
       workbenchContent,

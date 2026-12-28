@@ -24,6 +24,19 @@ use crate::compute_target::{
 const MAX_STDIO_BYTES: u64 = 256 * 1024;
 static ARTIFACT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
+pub const ALLOWED_PYTHON_PROBE_PACKAGES: &[&str] = &[
+    "whirlwind",
+    "tophu",
+    "spurt",
+    "snaphu",
+    "isce",
+    "dolphin",
+    "isce3",
+    "nisar",
+    "compass",
+];
+pub const PYTHON_PKG_VERSION_PROBE_SCRIPT: &str = "import importlib,sys;p=sys.argv[1];mod=importlib.import_module(p);print(getattr(mod,'__version__',getattr(mod,'release_version','installed')))";
+
 #[cfg(unix)]
 static SOCKET_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -378,6 +391,26 @@ fn validate_paths_after_separator(argv: &[String], sep_idx: usize, label: &str) 
     Ok(())
 }
 
+pub(crate) fn is_untrusted_temp_posix_path(path: &str) -> bool {
+    let norm = path.trim_end_matches('/');
+    ["/tmp", "/var/tmp", "/dev/shm"]
+        .iter()
+        .any(|p| norm == *p || norm.starts_with(&format!("{p}/")))
+}
+
+fn looks_like_openssh_transport_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "ssh:",
+        "kex_exchange_identification",
+        "connection",
+        "permission denied",
+        "host key verification failed",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
 pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) -> Result<(), TE> {
     if argv.is_empty() || argv.len() > 64 {
         return Err(TE::CommandNotAllowed("invalid argv length".to_owned()));
@@ -443,19 +476,47 @@ pub fn validate_allowlisted_argv(kind: AllowedRemoteCommand, argv: &[String]) ->
                     ));
                 }
             }
+            "dolphin" => {
+                if argv.len() != 2 || argv[1] != "--version" {
+                    return Err(TE::CommandNotAllowed(
+                        "dolphin probe restricted to --version".to_owned(),
+                    ));
+                }
+            }
+            b if b == "multi_look" || b.ends_with("/multi_look") => {
+                if b != "multi_look" {
+                    validate_abs_posix_path(b, "multi_look")
+                        .map_err(|e| TE::SecurityRejected(e.to_string()))?;
+                    if is_untrusted_temp_posix_path(b) {
+                        return Err(TE::SecurityRejected(
+                            "multi_look probe disallowed under /tmp, /var/tmp, or /dev/shm"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                if argv.len() != 1 {
+                    return Err(TE::CommandNotAllowed(
+                        "multi_look license probe restricted to zero arguments".to_owned(),
+                    ));
+                }
+            }
             "python3" => {
                 let ok = match argv.len() {
                     2 => matches!(argv[1].as_str(), "--version" | "-V"),
                     4 => {
-                        argv[1] == "-m"
+                        (argv[1] == "-m"
                             && is_valid_strict_identifier(&argv[2])
-                            && argv[3] == "--version"
+                            && argv[3] == "--version")
+                            || (argv[1] == "-c"
+                                && argv[2] == PYTHON_PKG_VERSION_PROBE_SCRIPT
+                                && ALLOWED_PYTHON_PROBE_PACKAGES.contains(&argv[3].as_str()))
                     }
                     _ => false,
                 };
                 if !ok {
                     return Err(TE::CommandNotAllowed(
-                        "python3 probe restricted to read-only --version checks".to_owned(),
+                        "python3 probe restricted to read-only --version or allowlisted package checks"
+                            .to_owned(),
                     ));
                 }
             }
@@ -910,7 +971,7 @@ impl OpenSshTransport {
         }
         let code = st.code().unwrap_or(-1);
         let stderr = String::from_utf8_lossy(&err_b).into_owned();
-        if code == 255 {
+        if code == 255 && (out_b.is_empty() || looks_like_openssh_transport_error(&stderr)) {
             return Err(TE::Disconnected(stderr));
         }
         Ok((code, out_b, stderr, started.elapsed().as_millis() as u64))
@@ -1029,9 +1090,6 @@ impl RemoteTransportExecutor for OpenSshTransport {
     ) -> Result<PulledArtifactReceipt, TE> {
         validate_abs_posix_path(remote_path, "pull")
             .map_err(|e| TE::SecurityRejected(e.to_string()))?;
-        if max_bytes == 0 {
-            return Err(TE::InvalidConfig("max_bytes == 0".to_owned()));
-        }
         if let Ok(meta) = fs::symlink_metadata(local_dest) {
             if meta.file_type().is_symlink() {
                 return Err(TE::SecurityRejected(
@@ -1402,6 +1460,33 @@ mod tests {
             &["python3".to_owned(), "--version".to_owned()]
         )
         .is_ok());
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &[
+                "python3".to_owned(),
+                "-c".to_owned(),
+                PYTHON_PKG_VERSION_PROBE_SCRIPT.to_owned(),
+                "whirlwind".to_owned()
+            ]
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_allowlisted_argv(
+                AllowedRemoteCommand::PreflightProbe,
+                &[
+                    "python3".to_owned(),
+                    "-c".to_owned(),
+                    PYTHON_PKG_VERSION_PROBE_SCRIPT.to_owned(),
+                    "os".to_owned()
+                ]
+            ),
+            Err(TE::CommandNotAllowed(_))
+        ));
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &["dolphin".to_owned(), "--version".to_owned()]
+        )
+        .is_ok());
         assert!(matches!(
             validate_allowlisted_argv(
                 AllowedRemoteCommand::ReadBoundedArtifact,
@@ -1488,5 +1573,63 @@ mod tests {
         ));
         assert_eq!(fs::read(&target).unwrap(), b"original");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_p1_1_multi_look_probe_rejects_untrusted_temp_dirs() {
+        assert!(validate_allowlisted_argv(
+            AllowedRemoteCommand::PreflightProbe,
+            &["/opt/gamma/ISP/bin/multi_look".to_owned()]
+        )
+        .is_ok());
+        for bad in [
+            "/tmp/multi_look",
+            "/tmp/payload/bin/multi_look",
+            "/var/tmp/multi_look",
+            "/dev/shm/x/multi_look",
+        ] {
+            assert!(
+                matches!(
+                    validate_allowlisted_argv(
+                        AllowedRemoteCommand::PreflightProbe,
+                        &[bad.to_owned()]
+                    ),
+                    Err(TE::SecurityRejected(_))
+                ),
+                "expected SecurityRejected for {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_p0_2_run_ssh_raw_distinguishes_remote_exit_255_with_stdout_from_ssh_disconnect() {
+        let mut p = profile();
+        p.control_master.enabled = false;
+        let mut t = OpenSshTransport::new(p, ComputeTargetKind::SlurmHpc).unwrap();
+        t.ssh_binary = PathBuf::from("/bin/sh");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Remote GAMMA multi_look printing usage to stdout then exiting -1 (255) must pass through.
+        let ok_args = vec![
+            "-c".to_owned(),
+            "printf '*** multi_look (GAMMA Remote Sensing) usage: multi_look ***\n'; exit 255"
+                .to_owned(),
+        ];
+        let (code, out, _err, _ms) = t
+            .run_ssh_raw(&ok_args, None, 4096, Duration::from_secs(5), &cancel)
+            .expect("remote exit 255 with stdout and clean stderr must not be Disconnected");
+        assert_eq!(code, 255);
+        assert!(String::from_utf8_lossy(&out).contains("multi_look"));
+
+        // OpenSSH transport error on stderr with exit 255 must still fail as Disconnected.
+        let err_args = vec![
+            "-c".to_owned(),
+            "printf 'ssh: connect to host x: Connection refused\n' >&2; exit 255".to_owned(),
+        ];
+        assert!(matches!(
+            t.run_ssh_raw(&err_args, None, 4096, Duration::from_secs(5), &cancel),
+            Err(TE::Disconnected(_))
+        ));
     }
 }

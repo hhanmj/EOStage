@@ -68,7 +68,11 @@ export interface CodeRunnerCancelResponse { cancelled: boolean; }
 export interface CodeRunnerVersionDiffResponse {
   hunks: LineDiffHunk[]; added_lines: number; removed_lines: number; truncated?: boolean;
 }
-export interface CodeRunnerRollbackResponse { new_version: number; code: string; }
+export interface CodeRunnerRollbackResponse {
+  new_version: number;
+  code: string;
+  parameters?: ScriptParameterBinding[];
+}
 
 export interface CodeRunnerLogChunkEvent {
   run_id: string; script_id: string; stream: "stdout" | "stderr"; seq: number; text: string; truncated: boolean;

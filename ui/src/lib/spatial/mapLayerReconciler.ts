@@ -70,14 +70,6 @@ export function multiplyPixelBuffers(
   const len = Math.min(fgRgba.length, hillshadeRgba.length);
   const out = new Uint8ClampedArray(len);
   for (let i = 0; i + 3 < len; i += 4) {
-    const fgAlpha = fgRgba[i + 3]!;
-    if (fgAlpha === 0) {
-      out[i] = 0;
-      out[i + 1] = 0;
-      out[i + 2] = 0;
-      out[i + 3] = 0;
-      continue;
-    }
     const hr = hillshadeRgba[i]!;
     const hg = hillshadeRgba[i + 1]!;
     const hb = hillshadeRgba[i + 2]!;
@@ -85,7 +77,7 @@ export function multiplyPixelBuffers(
     out[i] = Math.round((fgRgba[i]! * gray) / 255);
     out[i + 1] = Math.round((fgRgba[i + 1]! * gray) / 255);
     out[i + 2] = Math.round((fgRgba[i + 2]! * gray) / 255);
-    out[i + 3] = fgAlpha;
+    out[i + 3] = fgRgba[i + 3]!;
   }
   return out;
 }
@@ -408,19 +400,6 @@ export class MapLayerReconciler {
       }
     }
 
-    // When at least one visible foreground raster_image uses Multiply compositing,
-    // MDOW relief is baked directly into valid foreground pixels (fgAlpha > 0).
-    // Suppress the raw north-up hillshade_mdow backdrop opacity to 0 so it never
-    // paints a gray rectangular frame in the transparent corners around inclined swaths.
-    const suppressHillshadeBackdrop =
-      activeHillshadeUrl !== null &&
-      mapLibreRecords.some(
-        (rec) =>
-          rec.renderSpec.renderKind === "raster_image" &&
-          rec.visible &&
-          rec.style.blendMode === "multiply",
-      );
-
     // 1. Remove stale entries no longer in desired set
     for (const [recordId, entry] of Array.from(this.owned.entries())) {
       if (!desiredIds.has(recordId)) {
@@ -447,26 +426,13 @@ export class MapLayerReconciler {
         existing.sourceSignature === nextSig &&
         existing.anchorId === nextAnchor
       ) {
-        this.updateExistingEntry(
-          map,
-          existing,
-          record,
-          activeHillshadeUrl,
-          suppressHillshadeBackdrop,
-        );
+        this.updateExistingEntry(map, existing, record, activeHillshadeUrl);
       } else {
         if (existing) {
           this.teardownEntry(map, existing);
           this.owned.delete(record.id);
         }
-        const mounted = this.mountEntry(
-          map,
-          record,
-          nextAnchor,
-          nextSig,
-          activeHillshadeUrl,
-          suppressHillshadeBackdrop,
-        );
+        const mounted = this.mountEntry(map, record, nextAnchor, nextSig, activeHillshadeUrl);
         if (mounted) {
           this.owned.set(record.id, mounted);
         }
@@ -503,16 +469,11 @@ export class MapLayerReconciler {
     anchorId: MapLayerAnchorId,
     sourceSignature: string,
     activeHillshadeUrl: string | null,
-    suppressHillshadeBackdrop: boolean,
   ): OwnedLayerEntry | null {
     const sourceId = makeReconcilerSourceId(record.id);
     const baseLayerId = makeReconcilerBaseLayerId(record.id);
     const visibility = record.visible ? "visible" : "none";
     const opacity = Math.max(0, Math.min(1, record.opacity));
-    const effectiveRasterOpacity =
-      record.renderSpec.renderKind === "hillshade_mdow" && suppressHillshadeBackdrop
-        ? 0
-        : opacity;
     const beforeId = map.getLayer(anchorId) ? anchorId : undefined;
 
     if (record.renderSpec.renderKind === "raster_tiles") {
@@ -569,30 +530,28 @@ export class MapLayerReconciler {
         activeHillshadeUrl !== null;
       const blendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
       if (!map.getSource(sourceId)) {
-        if (this.imageLoader) {
+        if (this.imageLoader && !shouldMultiply) {
           map.addSource(sourceId, {
             type: "image",
             coordinates,
           });
-          if (!shouldMultiply) {
-            const epoch = this.styleEpoch;
-            this.nextImageToken += 1;
-            const token = this.nextImageToken;
-            this.imageLoadTokens.set(record.id, token);
-            void this.imageLoader(imageUrl)
-              .then((loaded) => {
-                if (epoch !== this.styleEpoch || this.imageLoadTokens.get(record.id) !== token) {
-                  return;
-                }
-                const liveSource = map.getSource(sourceId) as
-                  | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
-                  | undefined;
-                liveSource?.updateImage?.({ image: loaded, coordinates });
-              })
-              .catch(() => {
-                // Ignore failed image decodes; layer remains safely non-fatal.
-              });
-          }
+          const epoch = this.styleEpoch;
+          this.nextImageToken += 1;
+          const token = this.nextImageToken;
+          this.imageLoadTokens.set(record.id, token);
+          void this.imageLoader(imageUrl)
+            .then((loaded) => {
+              if (epoch !== this.styleEpoch || this.imageLoadTokens.get(record.id) !== token) {
+                return;
+              }
+              const liveSource = map.getSource(sourceId) as
+                | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
+                | undefined;
+              liveSource?.updateImage?.({ image: loaded, coordinates });
+            })
+            .catch(() => {
+              // Ignore failed image decodes; layer remains safely non-fatal.
+            });
         } else {
           map.addSource(sourceId, {
             type: "image",
@@ -609,7 +568,7 @@ export class MapLayerReconciler {
             source: sourceId,
             layout: { visibility },
             paint: {
-              "raster-opacity": effectiveRasterOpacity,
+              "raster-opacity": opacity,
               "raster-fade-duration": 0,
             },
           },
@@ -718,14 +677,9 @@ export class MapLayerReconciler {
     entry: OwnedLayerEntry,
     record: MapLayerRecord,
     activeHillshadeUrl: string | null,
-    suppressHillshadeBackdrop: boolean,
   ): void {
     const visibility = record.visible ? "visible" : "none";
     const opacity = Math.max(0, Math.min(1, record.opacity));
-    const effectiveRasterOpacity =
-      record.renderSpec.renderKind === "hillshade_mdow" && suppressHillshadeBackdrop
-        ? 0
-        : opacity;
 
     if (
       record.renderSpec.renderKind === "raster_tiles" ||
@@ -734,7 +688,7 @@ export class MapLayerReconciler {
     ) {
       const layerId = entry.layerIds[0];
       map.setLayoutProperty(layerId, "visibility", visibility);
-      map.setPaintProperty(layerId, "raster-opacity", effectiveRasterOpacity);
+      map.setPaintProperty(layerId, "raster-opacity", opacity);
       if (record.renderSpec.renderKind === "raster_image") {
         const shouldMultiply =
           record.style.blendMode === "multiply" && activeHillshadeUrl !== null;
@@ -792,19 +746,11 @@ export class MapLayerReconciler {
       | { updateImage?: (opts: { url?: string; image?: unknown; coordinates?: unknown }) => void }
       | undefined;
     if (liveSource?.updateImage) {
-      if (update.image !== undefined) {
-        liveSource.updateImage({
-          image: update.image,
-          coordinates,
-        });
-        return;
-      }
-      if (update.url !== undefined) {
-        liveSource.updateImage({
-          url: update.url,
-          coordinates,
-        });
-      }
+      liveSource.updateImage({
+        ...(update.url !== undefined ? { url: update.url } : {}),
+        ...(update.image !== undefined ? { image: update.image } : {}),
+        coordinates,
+      });
       return;
     }
     if (update.url === undefined) return;
@@ -894,57 +840,17 @@ export class MapLayerReconciler {
     void compositor({ foregroundUrl, hillshadeUrl })
       .then((result) => {
         if (
+          !result ||
           epoch !== this.styleEpoch ||
           this.imageLoadTokens.get(record.id) !== token ||
           !this.owned.has(record.id)
         ) {
           return;
         }
-        if (!result) {
-          if (this.imageLoader) {
-            this.restoreOriginalRasterImage(map, entry, record, coordinates);
-          }
-          return;
-        }
-        if (result.image !== undefined) {
-          this.applyImageSourceUpdate(map, entry, record, coordinates, { image: result.image });
-          return;
-        }
-        if (result.url !== undefined && this.imageLoader && /^data:/i.test(result.url)) {
-          void this.imageLoader(result.url)
-            .then((loaded) => {
-              if (
-                epoch !== this.styleEpoch ||
-                this.imageLoadTokens.get(record.id) !== token ||
-                !this.owned.has(record.id)
-              ) {
-                return;
-              }
-              this.applyImageSourceUpdate(map, entry, record, coordinates, { image: loaded });
-            })
-            .catch(() => {
-              if (
-                epoch === this.styleEpoch &&
-                this.imageLoadTokens.get(record.id) === token &&
-                this.owned.has(record.id)
-              ) {
-                this.restoreOriginalRasterImage(map, entry, record, coordinates);
-              }
-            });
-          return;
-        }
         this.applyImageSourceUpdate(map, entry, record, coordinates, result);
       })
       .catch(() => {
-        // Safe fallback: restore original raster when imageLoader is active.
-        if (
-          this.imageLoader &&
-          epoch === this.styleEpoch &&
-          this.imageLoadTokens.get(record.id) === token &&
-          this.owned.has(record.id)
-        ) {
-          this.restoreOriginalRasterImage(map, entry, record, coordinates);
-        }
+        // Safe fallback: leave original image source intact.
       });
   }
 
@@ -1000,8 +906,8 @@ export class MapLayerReconciler {
       }
       ctx.putImageData(outImageData, 0, 0);
 
-      if (isHtmlCanvas) {
-        return { image: canvas };
+      if (isHtmlCanvas && typeof canvas.toDataURL === "function") {
+        return { url: canvas.toDataURL("image/png") };
       }
       if (typeof canvas.transferToImageBitmap === "function") {
         return { image: canvas.transferToImageBitmap() };

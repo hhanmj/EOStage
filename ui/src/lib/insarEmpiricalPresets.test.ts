@@ -8,10 +8,13 @@ import {
   C_BAND_MAX_GRADIENT_CM_PER_PX,
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   L_BAND_MAX_GRADIENT_CM_PER_PX,
+  evaluateInsarPresetRedlines,
   evaluatePresetDrift,
   formatPresetOverrideLabel,
   getInsarStudyAreaPresetById,
+  isValidStepFuncDateInput,
   listInsarStudyAreaPresets,
+  normalizeStepFuncDateForMintpy,
   type InsarStudyAreaPresetId,
 } from './insarEmpiricalPresets.ts';
 
@@ -214,4 +217,106 @@ test('evaluatePresetDrift and formatPresetOverrideLabel track custom overrides',
     formatPresetOverrideLabel(quake, modifiedDrift, 'en'),
     `${quake.labelEn} (Custom: 2 overrides)`,
   );
+});
+
+test('evaluateInsarPresetRedlines catches coseismic/volcano/permafrost deramp, height_correlation, and NISAR L-band rules', () => {
+  const c = evaluateInsarPresetRedlines({
+    presetId: 'earthquake_co_postseismic', deramp: 'linear', tropoMethod: 'pyaps',
+    topographicResidual: true, topographicResidualStepFuncDate: '',
+  });
+  assert.ok(c.some((w) => w.code === 'coseismic_deramp' && w.severity === 'error'));
+  assert.ok(c.some((w) => w.code === 'coseismic_missing_step_date'));
+
+  const v = evaluateInsarPresetRedlines({
+    presetId: 'volcanic_deformation', deramp: 'quadratic', tropoMethod: 'height_correlation',
+    topographicResidual: true, topographicResidualStepFuncDate: '20240501',
+  });
+  assert.ok(v.some((w) => w.code === 'volcano_deramp' && w.severity === 'warning'));
+  assert.ok(v.some((w) => w.code === 'tropo_height_correlation_bias'));
+  assert.ok(!v.some((w) => w.code === 'coseismic_missing_step_date'));
+
+  const n = evaluateInsarPresetRedlines({
+    presetId: 'urban_subsidence', deramp: 'linear', tropoMethod: 'pyaps',
+    sourceKind: 'nisar_gunw', nisarApplyIonosphere: false,
+  });
+  assert.ok(n.some((w) => w.code === 'l_band_ionosphere_off' && w.severity === 'warning'));
+  assert.ok(n.some((w) => w.code === 'nisar_zero_redundancy_coh' && w.severity === 'info'));
+
+  const m = evaluateInsarPresetRedlines({
+    presetId: 'mining_large_gradient_collapse', unwrapErrorMethod: 'bridging+phase_closure',
+  });
+  assert.ok(m.some((w) => w.code === 'mining_phase_closure_low_redundancy'));
+
+  // Alias normalization: bridging_phase_closure matches bridging+phase_closure in both redlines and drift
+  const mAlias = evaluateInsarPresetRedlines({
+    presetId: 'mining_large_gradient_collapse', unwrapErrorMethod: 'bridging_phase_closure',
+  });
+  assert.ok(mAlias.some((w) => w.code === 'mining_phase_closure_low_redundancy'));
+  const urban = getInsarStudyAreaPresetById('urban_subsidence')!;
+  const aliasDrift = evaluatePresetDrift(urban, { unwrapErrorMethod: 'bridging_phase_closure' });
+  assert.equal(aliasDrift.hasOverrides, false);
+
+  // NISAR avgSpatialCoh suppresses nisar_zero_redundancy_coh info advisory
+  const nFixed = evaluateInsarPresetRedlines({
+    presetId: 'urban_subsidence', deramp: 'linear', tropoMethod: 'pyaps',
+    sourceKind: 'nisar_gunw', nisarApplyIonosphere: true, inversionMaskDataset: 'avgSpatialCoh',
+  });
+  assert.ok(!nFixed.some((w) => w.code === 'nisar_zero_redundancy_coh'));
+  assert.ok(!nFixed.some((w) => w.code === 'l_band_ionosphere_off'));
+
+  // Malformed stepFuncDate raises blocking invalid_step_func_date error
+  const badDate = evaluateInsarPresetRedlines({
+    presetId: 'earthquake_co_postseismic', deramp: 'no', tropoMethod: 'pyaps',
+    topographicResidual: true, topographicResidualStepFuncDate: '2024-05-01,bad',
+  });
+  assert.ok(badDate.some((w) => w.code === 'invalid_step_func_date' && w.severity === 'error'));
+});
+
+test('normalizeStepFuncDateForMintpy and isValidStepFuncDateInput enforce strict MintPy date syntax and 1990..=2100 bounds', () => {
+  assert.equal(normalizeStepFuncDateForMintpy(''), null);
+  assert.equal(normalizeStepFuncDateForMintpy('   '), null);
+  assert.equal(isValidStepFuncDateInput(''), true);
+  assert.equal(isValidStepFuncDateInput('   '), true);
+
+  assert.equal(normalizeStepFuncDateForMintpy('2023-02-06'), '20230206');
+  assert.equal(normalizeStepFuncDateForMintpy('20230206, 2023-02-20'), '20230206,20230220');
+  assert.equal(normalizeStepFuncDateForMintpy('20230206T0117'), '20230206T0117');
+  assert.equal(isValidStepFuncDateInput('2023-02-06'), true);
+  assert.equal(isValidStepFuncDateInput('20230206, 2023-02-20'), true);
+  assert.equal(isValidStepFuncDateInput('20230206T0117'), true);
+
+  for (const bad of ['1989-12-31', '2023-2-6', '20230230', '\n', '20230206\n', '20230206,', '20230-206']) {
+    assert.equal(normalizeStepFuncDateForMintpy(bad), null, `expected null for ${JSON.stringify(bad)}`);
+    assert.equal(isValidStepFuncDateInput(bad), false, `expected invalid for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('evaluatePresetDrift aligns inversionMaskDataset baseline to avgSpatialCoh for NISAR L-band stacks across all 6 presets', () => {
+  for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+    const nisarDrift = evaluatePresetDrift(
+      preset,
+      {
+        networkMinCoherence: preset.mintpy.networkMinCoherence,
+        solidEarthTides: preset.mintpy.solidEarthTides,
+        deramp: preset.mintpy.deramp,
+        topographicResidual: preset.mintpy.topographicResidual,
+        tropoMethod: preset.mintpy.tropoMethod,
+        unwrapErrorMethod: preset.mintpy.unwrapErrorMethod,
+        inversionWeightFunc: preset.mintpy.inversionWeightFunc,
+        inversionMaskDataset: 'avgSpatialCoh',
+        inversionMaskThreshold: preset.mintpy.inversionMaskThreshold,
+      },
+      'nisar_gunw',
+    );
+    assert.equal(nisarDrift.hasOverrides, false, `expected 0 drift for NISAR preset ${preset.id}`);
+    assert.deepEqual(nisarDrift.overriddenKeys, []);
+
+    const modifiedNisar = evaluatePresetDrift(
+      preset,
+      { inversionMaskDataset: 'coherence' },
+      'nisar_gunw',
+    );
+    assert.equal(modifiedNisar.hasOverrides, true);
+    assert.deepEqual(modifiedNisar.overriddenKeys, ['inversionMaskDataset']);
+  }
 });

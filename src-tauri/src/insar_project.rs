@@ -57,6 +57,7 @@ const MINTPY_STAGE_ORDER: &[&str] = &[
     "reference_point",
     "correct_unwrap_error",
     "invert_network",
+    "correct_SET",
     "correct_troposphere",
 ];
 
@@ -1742,8 +1743,21 @@ fn params_from_effective_map(
                 lower
             }
         }),
+        unwrap_conn_comp_min_area: get_f64("unwrap_conn_comp_min_area"),
+        unwrap_error_ramp: get_str("unwrap_error_ramp"),
+        unwrap_error_bridge_pts_radius: eff
+            .get("unwrap_error_bridge_pts_radius")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
         tropo_method: get_str("tropo_method"),
         inversion_weight_func: get_str("inversion_weight_func"),
+        inversion_mask_dataset: get_str("inversion_mask_dataset"),
+        inversion_mask_threshold: get_f64("inversion_mask_threshold"),
+        solid_earth_tides: get_bool("solid_earth_tides"),
+        deramp: get_str("deramp"),
+        topographic_residual: get_bool("topographic_residual"),
+        topographic_residual_step_func_date: get_str("topographic_residual_step_func_date"),
+        study_area_preset_id: get_str("study_area_preset_id"),
         nisar_apply_ionosphere_correction: get_bool("nisar_apply_ionosphere_correction"),
         nisar_frequency: get_str("nisar_frequency").map(|s| {
             let up = s.to_ascii_uppercase();
@@ -3383,6 +3397,34 @@ fn aggregate_stage_qc_reports(
                 } else {
                     Vec::new()
                 };
+
+                // Chain intermediate `correct_SET` fingerprint before `correct_troposphere`
+                // whenever `correct_SET` is not a standalone recipe node so `prev_fp` matches
+                // `STAGE_ORDER` in `insar_mintpy.rs` identically.
+                if step == "correct_troposphere"
+                    && !recipe.nodes.iter().any(|n| n.node_id == "correct_SET")
+                {
+                    prev_fp = compute_stage_fingerprint_with_context(
+                        "correct_SET",
+                        &prev_fp,
+                        &[],
+                        &[],
+                        &cfg_params,
+                        custom_cfg_tropo.as_deref(),
+                        custom_cfg_hash.as_deref(),
+                    );
+                    if legacy_cfg_hash.is_some() {
+                        legacy_prev_fp = compute_stage_fingerprint_with_context(
+                            "correct_SET",
+                            &legacy_prev_fp,
+                            &[],
+                            &[],
+                            &cfg_params,
+                            legacy_cfg_tropo.as_deref(),
+                            legacy_cfg_hash.as_deref(),
+                        );
+                    }
+                }
 
                 let expected_fp = if step == "load_data" {
                     if !pair_signatures.is_empty() {

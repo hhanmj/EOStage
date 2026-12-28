@@ -97,6 +97,21 @@ import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
+import type { PinnedPixelSeriesInput } from "@/lib/insarMintpyPlot";
+import {
+  InsarTimeSeriesDrawer,
+  computeReReferencedSeries,
+  type InsarTimeSeriesReferencePixel,
+} from "./InsarTimeSeriesDrawer";
+import {
+  INSAR_STUDY_AREA_PRESETS_FALLBACK,
+  evaluateInsarPresetRedlines,
+  listInsarStudyAreaPresets,
+  normalizeStepFuncDateForMintpy,
+  type InsarEmpiricalPresetSpec,
+  type InsarStudyAreaPresetId,
+} from "@/lib/insarEmpiricalPresets";
 import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
 import type { InsarL2EngineKind, InsarSopRecipeId } from "@/shell/api/insarProject";
 import {
@@ -470,9 +485,70 @@ export function InsarInversionTab({
   const [correctionsReport, setCorrectionsReport] = useState<MintpyCorrectionsSummary | null>(null);
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
 
+  const [studyAreaPresets, setStudyAreaPresets] = useState<readonly InsarEmpiricalPresetSpec[]>(
+    INSAR_STUDY_AREA_PRESETS_FALLBACK,
+  );
+  const [selectedPresetId, setSelectedPresetId] = useState<InsarStudyAreaPresetId | null>(null);
+  const [solidEarthTides, setSolidEarthTides] = useState<boolean>(false);
+  const [stepFuncDate, setStepFuncDate] = useState<string>("");
+  const [unwrapErrorRamp, setUnwrapErrorRamp] = useState<"no" | "linear" | "quadratic">("no");
+  const [unwrapConnCompMinArea, setUnwrapConnCompMinArea] = useState<number | undefined>(undefined);
+  const [unwrapBridgePtsRadius, setUnwrapBridgePtsRadius] = useState<number | undefined>(undefined);
+  const [inversionMaskDataset, setInversionMaskDataset] = useState<string>("");
+  const [inversionMaskThreshold, setInversionMaskThreshold] = useState<number | undefined>(undefined);
+  const [drawerReferencePixel, setDrawerReferencePixel] =
+    useState<InsarTimeSeriesReferencePixel | null>(null);
+  const [pinnedPixels, setPinnedPixels] = useState<PinnedPixelSeriesInput[]>([]);
+
   const [corrDeramp, setCorrDeramp] = useState<"no" | "linear" | "quadratic">("linear");
   const [corrTopoRes, setCorrTopoRes] = useState<boolean>(true);
   const [tempCohText, setTempCohText] = useState<string>("0.60");
+
+  useEffect(() => {
+    let cancelled = false;
+    void listInsarStudyAreaPresets().then((list) => {
+      if (!cancelled && list.length > 0) {
+        setStudyAreaPresets(list);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSelectStudyAreaPreset = useCallback(
+    (preset: InsarEmpiricalPresetSpec, isNisar: boolean) => {
+      const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
+        raw === "linear" || raw === "quadratic" ? raw : "no";
+      setSelectedPresetId(preset.id);
+      setCoherenceThresholdText(String(preset.mintpy.networkMinCoherence));
+      setUnwrapErrorMethod(preset.mintpy.unwrapErrorMethod as Hyp3MintpyUnwrapErrorMethod);
+      setTropoMethod(preset.mintpy.tropoMethod as Hyp3MintpyTropoMethod);
+      setInversionWeightFunc(preset.mintpy.inversionWeightFunc);
+      setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
+      setInversionMaskThreshold(preset.mintpy.inversionMaskThreshold);
+      setSolidEarthTides(preset.mintpy.solidEarthTides);
+      setCorrDeramp(toRamp(preset.mintpy.deramp));
+      setCorrTopoRes(preset.mintpy.topographicResidual);
+      setStepFuncDate("");
+      setUnwrapErrorRamp(
+        toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
+      );
+      setUnwrapBridgePtsRadius(preset.mintpy.unwrapErrorBridgePtsRadius);
+      setUnwrapConnCompMinArea(
+        isNisar
+          ? preset.lBandAdaptation.unwrapConnCompMinArea80m
+          : preset.mintpy.unwrapConnCompMinArea,
+      );
+      setTempCohText(
+        String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
+      );
+      if (isNisar) {
+        setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
+      }
+    },
+    [],
+  );
   const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
   const [corrRefDate, setCorrRefDate] = useState<string>("auto");
   const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
@@ -596,6 +672,7 @@ export function InsarInversionTab({
     setNisarApplyIono(true);
     setNisarFrequency("A");
     setNisarPolarization("AUTO");
+    setDrawerReferencePixel(null);
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -611,6 +688,31 @@ export function InsarInversionTab({
       null,
     [manifestStacks, selectedBatchName],
   );
+
+  const activeSourceKind = activeStack?.source_kind ?? null;
+  useEffect(() => {
+    if (!selectedPresetId) return;
+    const preset = studyAreaPresets.find((p) => p.id === selectedPresetId);
+    if (!preset) return;
+    const isNisar = activeSourceKind === "nisar_gunw";
+    const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
+      raw === "linear" || raw === "quadratic" ? raw : "no";
+    setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
+    setUnwrapConnCompMinArea(
+      isNisar
+        ? preset.lBandAdaptation.unwrapConnCompMinArea80m
+        : preset.mintpy.unwrapConnCompMinArea,
+    );
+    setTempCohText(
+      String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
+    );
+    setUnwrapErrorRamp(
+      toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
+    );
+    if (isNisar) {
+      setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
+    }
+  }, [activeSourceKind, selectedPresetId, studyAreaPresets]);
 
   // WS2: derive true readiness from layer completeness, not from a stack name.
   // A named stack with missing/incomplete/corrupt layers is not ready; a valid
@@ -1157,6 +1259,7 @@ export function InsarInversionTab({
     setOverviewData(null);
     setPixelData(null);
     setLastPickedCoords(null);
+    setDrawerReferencePixel(null);
     pixelQueryTrackerRef.current.resetOverlay();
     setWeatherReport(null);
     setLastExportInfo(null);
@@ -1225,8 +1328,19 @@ export function InsarInversionTab({
       network_keep_min_span_tree: effKeepMst,
       reference_lalo: effRefLalo ?? "",
       unwrap_error_method: effUnwrap,
+      unwrap_conn_comp_min_area: unwrapConnCompMinArea ?? null,
+      unwrap_error_ramp: unwrapErrorRamp !== "no" ? unwrapErrorRamp : "no",
+      unwrap_error_bridge_pts_radius: unwrapBridgePtsRadius ?? null,
       tropo_method: effTropo,
       inversion_weight_func: effWeightFunc,
+      inversion_mask_dataset: inversionMaskDataset || null,
+      inversion_mask_threshold: inversionMaskThreshold ?? null,
+      solid_earth_tides: solidEarthTides,
+      deramp: corrDeramp,
+      topographic_residual: corrTopoRes,
+      topographic_residual_step_func_date:
+        normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
+      study_area_preset_id: selectedPresetId ?? null,
       ...nisarOpts,
     };
 
@@ -1365,9 +1479,20 @@ export function InsarInversionTab({
           network_keep_min_span_tree: effKeepMst,
           reference_lalo: effRefLalo,
           unwrap_error_method: effUnwrap,
+          unwrap_conn_comp_min_area: unwrapConnCompMinArea,
+          unwrap_error_ramp: unwrapErrorRamp !== "no" ? unwrapErrorRamp : undefined,
+          unwrap_error_bridge_pts_radius: unwrapBridgePtsRadius,
           troposphere: effTropo,
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
+          inversion_mask_dataset: inversionMaskDataset || undefined,
+          inversion_mask_threshold: inversionMaskThreshold,
+          solid_earth_tides: solidEarthTides,
+          deramp: corrDeramp,
+          topographic_residual: corrTopoRes,
+          topographic_residual_step_func_date:
+            normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || undefined),
+          study_area_preset_id: selectedPresetId ?? undefined,
           auto_clip_align: true,
           ...nisarOpts,
         },
@@ -1414,6 +1539,9 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: effTropo,
         topographic_residual: corrTopoRes,
+        step_func_date:
+          normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
+        study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
@@ -1551,6 +1679,7 @@ export function InsarInversionTab({
         setCorrectionsReport(null);
         setPixelData(null);
         setLastPickedCoords(null);
+        setDrawerReferencePixel(null);
         setWeatherReport(null);
         setLastExportInfo(null);
         setPipelineStatus(null);
@@ -1894,6 +2023,9 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: tropoMethod,
         topographic_residual: corrTopoRes,
+        step_func_date:
+          normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
+        study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
@@ -1905,6 +2037,7 @@ export function InsarInversionTab({
         return;
       }
       setCorrectionsReport(corrRes);
+      setDrawerReferencePixel(null);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
@@ -2005,15 +2138,29 @@ export function InsarInversionTab({
     const sep = activePipelineWs.includes("\\") ? "\\" : "/";
     const outPath = `${activePipelineWs.replace(/[\\/]+$/, "")}${sep}exports${sep}${extMap[fmt]}`;
     try {
+      const csvRefParams =
+        fmt === "csv" && drawerReferencePixel
+          ? drawerReferencePixel.row != null && drawerReferencePixel.col != null
+            ? {
+                ref_row: drawerReferencePixel.row,
+                ref_col: drawerReferencePixel.col,
+              }
+            : drawerReferencePixel.lat != null && drawerReferencePixel.lon != null
+              ? {
+                  compare_reference_lalo: `${drawerReferencePixel.lat},${drawerReferencePixel.lon}`,
+                }
+              : {}
+          : {};
       const res = await insarMintpyExport({
         workspace_dir: activePipelineWs,
         format: fmt,
         output_path: outPath,
         conda_env_path: effectiveCondaPrefix,
         max_points: 2000,
-        row: lastPickedCoords?.row,
-        col: lastPickedCoords?.col,
+        row: effectiveStep05PixelData?.row ?? lastPickedCoords?.row,
+        col: effectiveStep05PixelData?.col ?? lastPickedCoords?.col,
         fit_model: fitModel,
+        ...csvRefParams,
       });
       const outStr = String(res.output_path || outPath);
       const sizeNum = Number(res.size_bytes || 0);
@@ -2100,8 +2247,61 @@ export function InsarInversionTab({
     });
   };
 
+  const activePresetRedlines = useMemo(
+    () =>
+      evaluateInsarPresetRedlines({
+        presetId: selectedPresetId,
+        sourceKind: activeStack?.source_kind ?? null,
+        deramp: corrDeramp,
+        tropoMethod,
+        topographicResidual: corrTopoRes,
+        topographicResidualStepFuncDate: stepFuncDate,
+        unwrapErrorMethod,
+        nisarApplyIonosphere: nisarApplyIono,
+        inversionMaskDataset: inversionMaskDataset || null,
+      }),
+    [
+      selectedPresetId,
+      activeStack?.source_kind,
+      corrDeramp,
+      tropoMethod,
+      corrTopoRes,
+      stepFuncDate,
+      unwrapErrorMethod,
+      nisarApplyIono,
+      inversionMaskDataset,
+    ],
+  );
+  const hasBlockingRedline = useMemo(
+    () => activePresetRedlines.some((w) => w.severity === "error"),
+    [activePresetRedlines],
+  );
+  const effectiveStep05PixelData = useMemo<MintpyPixelData | null>(() => {
+    if (!pixelData) return null;
+    if (!drawerReferencePixel || !pixelData.dates?.length || !pixelData.corrected_mm?.length) {
+      return pixelData;
+    }
+    const reRef = computeReReferencedSeries(
+      pixelData.dates,
+      pixelData.corrected_mm,
+      drawerReferencePixel,
+    );
+    if (reRef.dates.length === 0) return pixelData;
+    return {
+      ...pixelData,
+      dates: reRef.dates,
+      corrected_mm: reRef.valuesMm,
+      fitted_mm: reRef.trendMm,
+      velocity_mm_yr: reRef.velocityMmYr,
+      fitted_velocity_mm_yr: reRef.velocityMmYr,
+      reference_lat: drawerReferencePixel.lat ?? pixelData.reference_lat,
+      reference_lon: drawerReferencePixel.lon ?? pixelData.reference_lon,
+    };
+  }, [pixelData, drawerReferencePixel]);
+
   const canRunMintpy =
     !runningPipeline &&
+    !hasBlockingRedline &&
     Boolean(activeStack && activeStack.mintpy_ready);
 
   const totalStageDurationMs = useMemo(
@@ -2908,6 +3108,30 @@ export function InsarInversionTab({
                   : t("panels.hyp3.inversionNoBatchSelectedHint")}
               </div>
 
+              <InsarStudyAreaPresetSelector
+                presets={studyAreaPresets}
+                selectedPresetId={selectedPresetId}
+                onSelectPreset={(preset) =>
+                  handleSelectStudyAreaPreset(preset, activeStack?.source_kind === "nisar_gunw")
+                }
+                solidEarthTides={solidEarthTides}
+                onChangeSolidEarthTides={setSolidEarthTides}
+                deramp={corrDeramp}
+                onChangeDeramp={setCorrDeramp}
+                topographicResidual={corrTopoRes}
+                onChangeTopographicResidual={setCorrTopoRes}
+                stepFuncDate={stepFuncDate}
+                onChangeStepFuncDate={setStepFuncDate}
+                tropoMethod={tropoMethod}
+                unwrapErrorMethod={unwrapErrorMethod}
+                coherenceThreshold={Number.parseFloat(coherenceThresholdText)}
+                inversionWeightFunc={inversionWeightFunc}
+                inversionMaskDataset={inversionMaskDataset || null}
+                inversionMaskThreshold={inversionMaskThreshold ?? null}
+                sourceKind={activeStack?.source_kind ?? null}
+                nisarApplyIonosphere={nisarApplyIono}
+              />
+
               {condaEnvs.length > 1 && (
                 <div className="space-y-1" data-testid="insar-conda-env-picker">
                   <label className="text-[12px] font-medium text-sp-text-secondary">
@@ -3443,13 +3667,39 @@ export function InsarInversionTab({
         >
           {overviewData && activePipelineWs ? (
             <InsarMintpyResultPanel
+              topSlot={
+                <InsarTimeSeriesDrawer
+                  pixelData={pixelData}
+                  referencePixel={drawerReferencePixel}
+                  onSetReferencePixel={setDrawerReferencePixel}
+                  onResetReferencePixel={() => setDrawerReferencePixel(null)}
+                  fitModel={fitModel}
+                  onChangeFitModel={(m) => {
+                    setFitModel(m);
+                    if (activePipelineWs && lastPickedCoords) {
+                      void loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col, m);
+                    }
+                  }}
+                  pinnedPoints={pinnedPixels}
+                  onChangePinnedPoints={setPinnedPixels}
+                />
+              }
+              pinnedPoints={pinnedPixels}
+              onChangePinnedPoints={setPinnedPixels}
+              hideInlinePixelTimeSeries={Boolean(
+                pixelData?.status === "ok" &&
+                  Array.isArray(pixelData.dates) &&
+                  Array.isArray(pixelData.corrected_mm) &&
+                  pixelData.dates.length > 0,
+              )}
               workspaceDir={activePipelineWs}
               overview={overviewData}
-              pixelData={pixelData}
+              pixelData={effectiveStep05PixelData}
               correctionsReport={correctionsReport}
               weatherReport={weatherReport}
               queryingPixel={queryingPixel}
               applyingCorrections={applyingCorrections}
+              applyCorrectionsDisabled={hasBlockingRedline}
               checkingWeather={checkingWeather}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}

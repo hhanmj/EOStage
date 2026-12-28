@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
-import React, { act } from "react";
+import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
@@ -1278,9 +1278,11 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
   assert.equal(demTitleEl.querySelectorAll("span").length, 1);
   assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30");
 
-  // F-2 Bounded max-height when colorbar legend is mounted, scrollable body, shrink-0 footer
+  // F-2 Bounded max-height on outer positioned dock when colorbar legend is mounted, scrollable body, shrink-0 footer
+  const dock = view.getByTestId("gis-layer-manager-dock");
   const root = view.getByTestId("gis-layer-manager");
-  assert.ok(root.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(dock.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  assert.ok(root.className.includes("min-h-0") && root.className.includes("flex-1"));
   const listBody = view.getByRole("list");
   assert.ok(listBody.className.includes("overflow-y-auto"));
   assert.ok(listBody.className.includes("overflow-x-hidden"));
@@ -1296,7 +1298,7 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
       footer={<div>Basemap controls</div>}
     />,
   );
-  assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
+  assert.ok(view.getByTestId("gis-layer-manager-dock").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
 });
 
 test("Visual QC R1 P1-1: colorbar tabs use crisp semantic short labels with zero ND... slicing and zero (median) on static DEM", async () => {
@@ -1946,64 +1948,55 @@ test("Slice I2-A R2 P1-2: gee:-mirrored insar_deck raster is enriched from autho
   );
 });
 
-test("Slice I2-C P2 #1: Multiply blend hint guides enabling MDOW hillshade when absent and confirms active relief when mounted", () => {
-  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
-  setCurrentLocale("zh-CN");
+test("GisLayerManagerPanel anchors at top-left via FloatingMapCard, supports dragging, and collapses to compact pill", () => {
   resetMapLayerStoreForTest();
   resetMapLayerRegistryForTest();
-
-  registerLayer("manual", {
-    id: "insar-vel-blend",
-    title: "MintPy Velocity",
-    sourceKind: "insar_deck",
-    renderKind: "raster_image",
-    insarProjectId: "p1",
-    bbox: [116.8, 31.5, 117.6, 32.1],
-    renderSpec: {
-      renderKind: "raster_image",
-      imageUrl: "/vel.png",
-      bounds: [116.8, 31.5, 117.6, 32.1],
+  syncDerivedMapLayers("manual", [
+    {
+      id: "aoi:active",
+      kind: "aoi",
+      group: "vector",
+      origin: "aoi",
+      title: "Active AOI",
+      persistence: "persistent",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX },
     },
-  });
+  ]);
 
-  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
-  try {
-    const row = view.getByTestId("gis-layer-row-insar-vel-blend");
-    fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" floatingClassName="sp-popover-blur-in" />,
+  );
+  const dock = view.getByTestId("gis-layer-manager-dock");
+  const surface = view.getByTestId("gis-layer-manager");
+  assert.equal(dock.getAttribute("data-floating-anchor"), "top-left");
+  assert.ok(dock.querySelector("[data-floating-drag-handle='true']"), "must expose drag handle");
+  // Entrance animation lives on inner surfaceRef, never on outer transform wrapperRef
+  assert.ok(!dock.className.includes("sp-popover-blur-in"), "wrapperRef must not carry sp-popover-blur-in");
+  assert.ok(surface.className.includes("sp-popover-blur-in"), "surfaceRef must receive sp-popover-blur-in");
+  assert.ok(!dock.className.includes("transition-transform"), "wrapperRef must not carry transition-transform");
+  assert.ok(dock.className.includes("sp-floating-card-dock"), "wrapperRef must carry sp-floating-card-dock");
+  // Container-relative width (no 100vw)
+  assert.ok(dock.className.includes("w-[min(348px,calc(100%-4.5rem))]"));
+  assert.ok(!surface.className.includes("100vw"));
 
-    // Enable Multiply mode without hillshade_mdow mounted yet
-    fireEvent.click(view.getByTestId("gis-layer-blend-insar-vel-blend"));
-    assert.equal(
-      view.getByTestId("gis-layer-blend-hint-insar-vel-blend").textContent?.trim(),
-      "切至地形晕渲底图生效",
-    );
+  // Collapse to compact capsule showing title + count + expand button
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "true");
+  assert.ok(view.getByTestId("gis-layer-manager").className.includes("rounded-full"));
+  assert.equal(view.getByTestId("gis-layer-manager-count").textContent?.trim(), "1/1");
+  assert.equal(view.queryByTestId("gis-layer-group-study_area_vector"), null);
 
-    // Mount hillshade_mdow -> hint switches to active terrain relief confirmation
-    act(() => {
-      registerLayer("manual", {
-        id: "mdow-hillshade:insar-vel-blend",
-        title: "MDOW Hillshade",
-        sourceKind: "insar_deck",
-        renderKind: "hillshade_mdow",
-        anchorSlot: "raster_bottom",
-        insarProjectId: "p1",
-        bbox: [116.8, 31.5, 117.6, 32.1],
-        renderSpec: {
-          renderKind: "hillshade_mdow",
-          imageUrl: "/mdow.png",
-          bounds: [116.8, 31.5, 117.6, 32.1],
-        },
-      });
-    });
-
-    assert.notEqual(
-      view.getByTestId("gis-layer-blend-hint-insar-vel-blend").textContent?.trim(),
-      "切至地形晕渲底图生效",
-    );
-  } finally {
-    view.unmount();
-    cleanup();
-    resetMapLayerStoreForTest();
-    resetMapLayerRegistryForTest();
-  }
+  // Expand back to full grouped list
+  fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
+  assert.equal(dock.getAttribute("data-floating-collapsed"), "false");
+  assert.ok(view.queryByTestId("gis-layer-group-study_area_vector") !== null);
 });

@@ -247,23 +247,6 @@ export function InsarProcessingPage({
   const workbenchControllerRef = useRef<InsarInversionWorkbenchController | null>(null);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
 
-  const handleEnrichedPushToMap = useCallback(
-    (layer: InsarMapOverlayLayer) => {
-      if (!onPushToMap) return;
-      const manifest = activeProjectRef.current?.manifest;
-      const fallbackDem =
-        manifest?.local_sbas_inputs?.dem_path?.trim() ||
-        manifest?.local_burst_inputs?.dem_path?.trim() ||
-        null;
-      const enriched: InsarMapOverlayLayer =
-        layer.demPath?.trim() || !fallbackDem
-          ? layer
-          : { ...layer, demPath: fallbackDem };
-      onPushToMap(enriched);
-    },
-    [onPushToMap],
-  );
-
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
     try {
@@ -2033,7 +2016,7 @@ export function InsarProcessingPage({
                 }
               : undefined
           }
-          onPushLocalBurstToMap={handleEnrichedPushToMap}
+          onPushLocalBurstToMap={onPushToMap}
         />
       )}
 
@@ -2258,7 +2241,7 @@ export function InsarProcessingPage({
             onOpenRuntimeSettings={onOpenRuntimeSettings}
             onOpenInsarHyp3={() => setActiveModule("01")}
             onOpenGacosRequest={onOpenGacosRequest}
-            onPushToMap={handleEnrichedPushToMap}
+            onPushToMap={onPushToMap}
             onPreviewExportOnMap={onPreviewExportOnMap}
             inspectExternalGisOverride={inspectExternalGisOverride}
             onRecommendTropoMode={() => triggerAssistantScenario("tropo_mode")}
