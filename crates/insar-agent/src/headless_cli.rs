@@ -3177,7 +3177,9 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
 }
 
 const MCP_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MCP_BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(310);
+// Server permits up to 300s for user confirmation + 300s for script execution;
+// leave 60s headroom for process/setup overhead so valid tool calls never time out early.
+const MCP_BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(660);
 const MCP_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_BRIDGE_MAX_HEADER_BYTES: usize = 32 * 1024;
 

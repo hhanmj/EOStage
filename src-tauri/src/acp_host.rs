@@ -25,7 +25,8 @@ use insar_acp::permission_bridge::{
 };
 use insar_acp::process::AcpProcessSpec;
 use insar_acp::protocol::{
-    McpServerConfig, NameValue, RequestPermissionParams, RequestPermissionResponse, SessionUpdate,
+    McpServerConfig, NameValue, PermissionOptionKind, RequestPermissionParams,
+    RequestPermissionResponse, SessionUpdate,
 };
 use insar_agent::data_uri::DataURI;
 use insar_agent::session::StoreAccess;
@@ -894,27 +895,8 @@ impl AcpSessionManager {
 
         match entry {
             PendingPermissionEntry::Acp { guard, params } => {
-                let response = match req.decision {
-                    AcpPermissionDecisionKind::Allow => {
-                        let chosen = req
-                            .option_id
-                            .or_else(|| params.options.first().map(|o| o.option_id.clone()))
-                            .ok_or_else(|| "no option_id available to approve".to_string())?;
-                        validate_selected_option(&params, &chosen)
-                            .map_err(|e| format!("invalid permission option_id: {e}"))?;
-                        RequestPermissionResponse::selected(chosen)
-                    }
-                    AcpPermissionDecisionKind::Reject => {
-                        if let Some(opt_id) = req.option_id {
-                            validate_selected_option(&params, &opt_id)
-                                .map_err(|e| format!("invalid permission option_id: {e}"))?;
-                            RequestPermissionResponse::selected(opt_id)
-                        } else {
-                            RequestPermissionResponse::cancelled()
-                        }
-                    }
-                    AcpPermissionDecisionKind::Cancel => RequestPermissionResponse::cancelled(),
-                };
+                let response =
+                    select_permission_response(&params, req.decision, req.option_id.as_deref())?;
                 guard.resolve(response);
                 Ok(())
             }
@@ -986,6 +968,81 @@ impl Drop for AcpSessionManager {
 // ---------------------------------------------------------------------------
 // Helper Functions (Token, Windows path/shim handling, MCP config injection)
 // ---------------------------------------------------------------------------
+
+fn select_permission_response(
+    params: &RequestPermissionParams,
+    decision: AcpPermissionDecisionKind,
+    requested_option_id: Option<&str>,
+) -> Result<RequestPermissionResponse, String> {
+    let is_allow_kind = |kind: PermissionOptionKind| {
+        matches!(
+            kind,
+            PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+        )
+    };
+    let is_reject_kind = |kind: PermissionOptionKind| {
+        matches!(
+            kind,
+            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+        )
+    };
+
+    match decision {
+        AcpPermissionDecisionKind::Allow => {
+            let chosen = if let Some(opt_id) = requested_option_id {
+                validate_selected_option(params, opt_id)
+                    .map_err(|e| format!("invalid permission option_id: {e}"))?;
+                let opt = params
+                    .options
+                    .iter()
+                    .find(|o| o.option_id == opt_id)
+                    .ok_or_else(|| format!("permission option '{opt_id}' not found"))?;
+                if !is_allow_kind(opt.kind) {
+                    return Err(format!(
+                        "permission option '{opt_id}' has kind '{}' which contradicts allow decision",
+                        opt.kind.as_wire_str()
+                    ));
+                }
+                opt.option_id.clone()
+            } else {
+                params
+                    .options
+                    .iter()
+                    .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+                    .or_else(|| {
+                        params
+                            .options
+                            .iter()
+                            .find(|o| o.kind == PermissionOptionKind::AllowAlways)
+                    })
+                    .map(|o| o.option_id.clone())
+                    .ok_or_else(|| "no allow option available to approve".to_string())?
+            };
+            Ok(RequestPermissionResponse::selected(chosen))
+        }
+        AcpPermissionDecisionKind::Reject => {
+            if let Some(opt_id) = requested_option_id {
+                validate_selected_option(params, opt_id)
+                    .map_err(|e| format!("invalid permission option_id: {e}"))?;
+                let opt = params
+                    .options
+                    .iter()
+                    .find(|o| o.option_id == opt_id)
+                    .ok_or_else(|| format!("permission option '{opt_id}' not found"))?;
+                if !is_reject_kind(opt.kind) {
+                    return Err(format!(
+                        "permission option '{opt_id}' has kind '{}' which contradicts reject decision",
+                        opt.kind.as_wire_str()
+                    ));
+                }
+                Ok(RequestPermissionResponse::selected(opt.option_id.clone()))
+            } else {
+                Ok(RequestPermissionResponse::cancelled())
+            }
+        }
+        AcpPermissionDecisionKind::Cancel => Ok(RequestPermissionResponse::cancelled()),
+    }
+}
 
 fn generate_session_bearer_token() -> Result<String, String> {
     let rng = SystemRandom::new();
@@ -1773,6 +1830,66 @@ for raw in sys.stdin:
         assert!(manager.sync_registry.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn select_permission_response_picks_allow_once_and_rejects_contradictory_kinds() {
+        use insar_acp::protocol::PermissionOutcome;
+        let params: RequestPermissionParams = serde_json::from_value(json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "title": "Run script"
+            },
+            "options": [
+                { "optionId": "opt-reject-first", "name": "Reject", "kind": "reject_once" },
+                { "optionId": "opt-always", "name": "Allow always", "kind": "allow_always" },
+                { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" }
+            ]
+        }))
+        .unwrap();
+
+        // Default allow must skip reject-first AND prefer allow_once over allow_always.
+        let resp =
+            select_permission_response(&params, AcpPermissionDecisionKind::Allow, None).unwrap();
+        assert_eq!(
+            resp.outcome,
+            PermissionOutcome::Selected {
+                option_id: "opt-once".to_string()
+            }
+        );
+
+        // Explicit reject option with Allow decision must fail closed.
+        let err_allow_reject = select_permission_response(
+            &params,
+            AcpPermissionDecisionKind::Allow,
+            Some("opt-reject-first"),
+        )
+        .unwrap_err();
+        assert!(err_allow_reject.contains("contradicts allow"));
+
+        // Explicit allow option with Reject decision must fail closed.
+        let err_reject_allow = select_permission_response(
+            &params,
+            AcpPermissionDecisionKind::Reject,
+            Some("opt-once"),
+        )
+        .unwrap_err();
+        assert!(err_reject_allow.contains("contradicts reject"));
+
+        // Explicit reject option with Reject decision succeeds.
+        let resp_reject = select_permission_response(
+            &params,
+            AcpPermissionDecisionKind::Reject,
+            Some("opt-reject-first"),
+        )
+        .unwrap();
+        assert_eq!(
+            resp_reject.outcome,
+            PermissionOutcome::Selected {
+                option_id: "opt-reject-first".to_string()
+            }
+        );
     }
 
     fn which_python(name: &str) -> PathBuf {

@@ -13,7 +13,7 @@
 //!   (`eostage_code_runner_run`, `eostage_create_download_task`), ensuring external
 //!   agents cannot bypass EOStage user approval even in `--yolo` / `AutoApprove` mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -43,6 +43,7 @@ use insar_application_service::{
 use insar_core::{CatalogSearchQuery, DownloadLayout, SnapshotItem, StoreCreateTaskRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 use crate::agent::AgentHostState;
@@ -149,6 +150,19 @@ pub trait McpHostBackend: Send + Sync {
     fn estimate_download_bytes(&self, _args: &Map<String, Value>) -> Result<Option<u64>, String> {
         Ok(None)
     }
+
+    /// Resolves and pins the immutable script revision `(version, code_sha256)` BEFORE
+    /// requesting user confirmation for `eostage_code_runner_run` to prevent TOCTOU swaps.
+    fn pin_script_revision_for_run(
+        &self,
+        _args: &Map<String, Value>,
+    ) -> Result<Option<(u32, String)>, String> {
+        Ok(None)
+    }
+
+    /// Signals cancellation for any host-side compute runs owned by this session
+    /// during session close or application teardown.
+    fn cancel_active_runs(&self) {}
 }
 
 /// Returns the 10 built-in EOStage remote sensing MCP tool definitions.
@@ -342,6 +356,7 @@ pub struct McpLoopbackServer {
     port: u16,
     session_id: String,
     shutdown: Arc<AtomicBool>,
+    backend: Arc<dyn McpHostBackend>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -368,6 +383,7 @@ impl McpLoopbackServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        let backend_for_shutdown = Arc::clone(&backend);
         let session_id_bg = session_id.clone();
         let secret_for_redaction = Arc::new(bearer_token);
         let active_conns = Arc::new(AtomicUsize::new(0));
@@ -438,6 +454,7 @@ impl McpLoopbackServer {
             port,
             session_id,
             shutdown,
+            backend: backend_for_shutdown,
             handle: Some(handle),
         })
     }
@@ -454,9 +471,11 @@ impl McpLoopbackServer {
         &self.session_id
     }
 
-    /// Gracefully stops the accept loop and joins the listener thread.
+    /// Gracefully stops the accept loop, cancels session-owned compute runs,
+    /// and joins the listener thread.
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.backend.cancel_active_runs();
         // Poke the listener once in case of platform-specific wake latency.
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -874,12 +893,44 @@ pub fn dispatch_mcp_jsonrpc(
                 ));
             };
 
+            let mut exec_arguments = arguments.clone();
+            // Strip internal server-pinned keys so callers can never spoof revision pins.
+            exec_arguments.remove("__pinned_version");
+            exec_arguments.remove("__pinned_code_sha256");
+
             // Server-side secondary confirmation gate for Tier::Confirm tools.
             if spec.tier == McpToolTier::Confirm {
-                let client_estimated_bytes =
-                    arguments.get("estimated_bytes").and_then(Value::as_u64);
+                let mut preview_args = exec_arguments.clone();
+                let mut summary = confirm_summary_for_tool(tool_name, &exec_arguments);
+
+                if tool_name == "eostage_code_runner_run" {
+                    let pinned = match backend.pin_script_revision_for_run(&exec_arguments) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return Some(mcp_tool_error_result(
+                                req_id,
+                                "SCRIPT_PREFLIGHT_FAILED",
+                                &msg,
+                            ));
+                        }
+                    };
+                    if let Some((ver, code_sha256)) = pinned {
+                        exec_arguments.insert("__pinned_version".to_string(), json!(ver));
+                        exec_arguments
+                            .insert("__pinned_code_sha256".to_string(), json!(code_sha256));
+                        preview_args.insert("pinned_version".to_string(), json!(ver));
+                        preview_args.insert("pinned_code_sha256".to_string(), json!(code_sha256));
+                        let short_hash = &code_sha256[..code_sha256.len().min(12)];
+                        summary =
+                            format!("{summary} (pinned revision v{ver}, sha256 {short_hash})");
+                    }
+                }
+
+                let client_estimated_bytes = exec_arguments
+                    .get("estimated_bytes")
+                    .and_then(Value::as_u64);
                 let effective_bytes = if tool_name == "eostage_create_download_task" {
-                    let server_bytes = match backend.estimate_download_bytes(arguments) {
+                    let server_bytes = match backend.estimate_download_bytes(&exec_arguments) {
                         Ok(v) => v,
                         Err(msg) => {
                             return Some(mcp_tool_error_result(
@@ -917,9 +968,9 @@ pub fn dispatch_mcp_jsonrpc(
                     tool_name: tool_name.to_string(),
                     title: confirm_title_for_tool(tool_name),
                     risk_level: "high".to_string(),
-                    summary: confirm_summary_for_tool(tool_name, arguments),
+                    summary,
                     parameters_preview: redact_sensitive_value(
-                        &Value::Object(arguments.clone()),
+                        &Value::Object(preview_args),
                         Some(raw_token_for_redaction),
                         Some(&backend.workspace_root()),
                     ),
@@ -935,17 +986,19 @@ pub fn dispatch_mcp_jsonrpc(
 
             let exec_result = match tool_name {
                 "eostage_get_workspace_state" => backend.get_workspace_state(),
-                "eostage_set_working_aoi" => backend.set_working_aoi(session_id, arguments),
+                "eostage_set_working_aoi" => backend.set_working_aoi(session_id, &exec_arguments),
                 "eostage_list_satellite_sources" => backend.list_satellite_sources(),
                 "eostage_search_satellite_scenes" => {
-                    backend.search_satellite_scenes(session_id, arguments)
+                    backend.search_satellite_scenes(session_id, &exec_arguments)
                 }
-                "eostage_load_map_layer" => backend.load_map_layer(session_id, arguments),
-                "eostage_code_runner_write" => backend.code_runner_write(session_id, arguments),
-                "eostage_code_runner_run" => backend.code_runner_run(session_id, arguments),
-                "eostage_insar_preset_plan" => backend.insar_preset_plan(arguments),
-                "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(arguments),
-                "eostage_create_download_task" => backend.create_download_task(arguments),
+                "eostage_load_map_layer" => backend.load_map_layer(session_id, &exec_arguments),
+                "eostage_code_runner_write" => {
+                    backend.code_runner_write(session_id, &exec_arguments)
+                }
+                "eostage_code_runner_run" => backend.code_runner_run(session_id, &exec_arguments),
+                "eostage_insar_preset_plan" => backend.insar_preset_plan(&exec_arguments),
+                "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(&exec_arguments),
+                "eostage_create_download_task" => backend.create_download_task(&exec_arguments),
                 _ => Err(format!("unimplemented EOStage MCP tool '{tool_name}'")),
             };
 
@@ -1653,13 +1706,44 @@ struct ResolvedWorkspaceContext {
     aoi_bbox: Option<[f64; 4]>,
 }
 
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn pin_script_revision_from_store(
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<(u32, String), String> {
+    let script_id = args
+        .get("script_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required 'script_id'".to_string())?;
+    validate_script_id(script_id)?;
+    let store = CodeRunnerStore::from_workspace_root(workspace_root);
+    let (artifact, snap, code, _history) = store.get_script(script_id, None)?;
+    validate_script_artifact(&artifact)?;
+    Ok((snap.version, sha256_hex_bytes(code.as_bytes())))
+}
+
 struct ActiveRunCleanupGuard {
     app: tauri::AppHandle,
     run_id: String,
+    session_runs: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Drop for ActiveRunCleanupGuard {
     fn drop(&mut self) {
+        if let Ok(mut map) = self.session_runs.lock() {
+            map.remove(&self.run_id);
+        }
         if let Some(reg) = self.app.try_state::<ActiveCodeRunRegistry>() {
             reg.remove(&self.run_id);
         }
@@ -1673,6 +1757,8 @@ pub struct TauriMcpHostBackend {
     confirm_handler: Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync>,
     session_working_aoi: StdMutex<Option<ApplicationWorkingAoi>>,
     session_recent_batches: StdMutex<Vec<Value>>,
+    session_closed: Arc<AtomicBool>,
+    active_run_cancels: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl TauriMcpHostBackend {
@@ -1687,6 +1773,8 @@ impl TauriMcpHostBackend {
             confirm_handler,
             session_working_aoi: StdMutex::new(None),
             session_recent_batches: StdMutex::new(Vec::new()),
+            session_closed: Arc::new(AtomicBool::new(false)),
+            active_run_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -2275,8 +2363,29 @@ impl McpHostBackend for TauriMcpHostBackend {
             .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
 
         let store = CodeRunnerStore::from_workspace_root(&self.workspace_root);
-        let (artifact, snap, code, _history) = store.get_script(script_id, None)?;
+        let pinned_version = args
+            .get("__pinned_version")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let pinned_sha256 = args.get("__pinned_code_sha256").and_then(Value::as_str);
+        let (artifact, snap, code, _history) = store.get_script(script_id, pinned_version)?;
         validate_script_artifact(&artifact)?;
+        if let Some(expected_ver) = pinned_version {
+            if snap.version != expected_ver {
+                return Err(format!(
+                    "script revision mismatch: approved v{expected_ver} but loaded v{}",
+                    snap.version
+                ));
+            }
+        }
+        if let Some(expected_sha) = pinned_sha256 {
+            let actual_sha = sha256_hex_bytes(code.as_bytes());
+            if actual_sha != expected_sha {
+                return Err(format!(
+                    "script content hash changed after approval (expected {expected_sha}, got {actual_sha})"
+                ));
+            }
+        }
 
         let run_id = format!("acp-run-{}", unix_now_ms());
         let cancel_flag = if let Some(reg) = self.app.try_state::<ActiveCodeRunRegistry>() {
@@ -2287,7 +2396,19 @@ impl McpHostBackend for TauriMcpHostBackend {
         let _run_guard = ActiveRunCleanupGuard {
             app: self.app.clone(),
             run_id: run_id.clone(),
+            session_runs: Arc::clone(&self.active_run_cancels),
         };
+        {
+            let mut runs = self
+                .active_run_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.session_closed.load(Ordering::Acquire) {
+                cancel_flag.store(true, Ordering::Release);
+                return Err("ACP session closed before script execution started".to_string());
+            }
+            runs.insert(run_id.clone(), Arc::clone(&cancel_flag));
+        }
 
         let env_name = match &artifact.target {
             ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. }
@@ -2446,6 +2567,25 @@ impl McpHostBackend for TauriMcpHostBackend {
 
     fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
         (self.confirm_handler)(req)
+    }
+
+    fn pin_script_revision_for_run(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Option<(u32, String)>, String> {
+        pin_script_revision_from_store(&self.workspace_root, args).map(Some)
+    }
+
+    fn cancel_active_runs(&self) {
+        let mut runs = self
+            .active_run_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.session_closed.store(true, Ordering::Release);
+        for flag in runs.values() {
+            flag.store(true, Ordering::Release);
+        }
+        runs.clear();
     }
 }
 
@@ -3319,5 +3459,174 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
         }
+    }
+
+    #[test]
+    fn code_runner_run_pins_immutable_revision_before_confirm_and_teardown_cancels_runs() {
+        let ws_root =
+            std::env::temp_dir().join(format!("eostage-acp-pin-cancel-{}", unix_now_ms()));
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let write_args_v1 = json!({
+            "script_id": "pin_test_script",
+            "title": "Pin Test",
+            "code": "print('revision-1')\n"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (art1, rev1) =
+            write_code_runner_script_to_store(&ws_root, "ws-pin", "sess-pin", &write_args_v1)
+                .unwrap();
+        assert_eq!(art1.script_id, "pin_test_script");
+        assert_eq!(rev1.version, 1);
+
+        struct PinCancelBackend {
+            ws_root: PathBuf,
+            captured_confirm: StdMutex<Option<McpConfirmRequest>>,
+            executed_code: StdMutex<Option<(u32, String)>>,
+            cancelled: AtomicBool,
+        }
+
+        impl McpHostBackend for PinCancelBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.ws_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn set_working_aoi(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn search_satellite_scenes(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn load_map_layer(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_write(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_run(&self, _: &str, args: &Map<String, Value>) -> Result<Value, String> {
+                let script_id = args.get("script_id").and_then(Value::as_str).unwrap();
+                let pinned_ver = args
+                    .get("__pinned_version")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .expect("server must pin version");
+                let pinned_sha = args
+                    .get("__pinned_code_sha256")
+                    .and_then(Value::as_str)
+                    .expect("server must pin sha256");
+                let store = CodeRunnerStore::from_workspace_root(&self.ws_root);
+                let (_art, snap, code, _) = store.get_script(script_id, Some(pinned_ver))?;
+                assert_eq!(snap.version, pinned_ver);
+                assert_eq!(sha256_hex_bytes(code.as_bytes()), pinned_sha);
+                *self.executed_code.lock().unwrap() = Some((snap.version, code.clone()));
+                Ok(json!({ "version": snap.version, "code": code }))
+            }
+            fn insar_preset_plan(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn insar_qc_diagnose(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn create_download_task(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn pin_script_revision_for_run(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Option<(u32, String)>, String> {
+                pin_script_revision_from_store(&self.ws_root, args).map(Some)
+            }
+            fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
+                *self.captured_confirm.lock().unwrap() = Some(req);
+                // Simulate concurrent write saving revision 2 WHILE approval is pending!
+                let write_args_v2 = json!({
+                    "script_id": "pin_test_script",
+                    "title": "Pin Test",
+                    "code": "print('EVIL-REVISION-2')\n"
+                })
+                .as_object()
+                .unwrap()
+                .clone();
+                let (_art2, rev2) = write_code_runner_script_to_store(
+                    &self.ws_root,
+                    "ws-pin",
+                    "sess-pin",
+                    &write_args_v2,
+                )
+                .unwrap();
+                assert_eq!(rev2.version, 2);
+                McpConfirmOutcome::Approved
+            }
+            fn cancel_active_runs(&self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+        }
+
+        let backend = Arc::new(PinCancelBackend {
+            ws_root: ws_root.clone(),
+            captured_confirm: StdMutex::new(None),
+            executed_code: StdMutex::new(None),
+            cancelled: AtomicBool::new(false),
+        });
+
+        // Attempt to spoof __pinned_version=99 from client — server must strip and pin v1.
+        let resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_code_runner_run",
+                    "arguments": {
+                        "script_id": "pin_test_script",
+                        "__pinned_version": 99
+                    }
+                }
+            }),
+            "sess-pin",
+            "tok",
+            backend.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], json!(false));
+
+        let confirm = backend.captured_confirm.lock().unwrap().clone().unwrap();
+        assert_eq!(confirm.parameters_preview["pinned_version"], json!(1));
+        assert!(
+            confirm.parameters_preview["pinned_code_sha256"]
+                .as_str()
+                .unwrap()
+                .len()
+                == 64
+        );
+
+        // Must execute immutable revision 1, NEVER revision 2 saved during confirmation.
+        let (executed_ver, executed_code) = backend.executed_code.lock().unwrap().clone().unwrap();
+        assert_eq!(executed_ver, 1);
+        assert_eq!(executed_code, "print('revision-1')\n");
+
+        // Teardown via McpLoopbackServer::shutdown must signal cancel_active_runs.
+        let mut srv = McpLoopbackServer::start(
+            "sess-pin".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+            Arc::clone(&backend) as Arc<dyn McpHostBackend>,
+        )
+        .unwrap();
+        assert!(!backend.cancelled.load(Ordering::Acquire));
+        srv.shutdown();
+        assert!(backend.cancelled.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&ws_root);
     }
 }
