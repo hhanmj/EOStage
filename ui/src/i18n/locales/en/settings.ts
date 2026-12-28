@@ -670,6 +670,7 @@ export const settings: Messages["settings"] = {
     errorExeRequired: "Please enter an absolute executable path.",
     errorNotAbsolute: "Path must be absolute.",
     errorUnsafePath: "Path contains unsafe control or shell characters.",
+    errorPathTraversal: "Path must not contain parent directory traversal segments (..).",
     errorInvalidArgs: "Invalid arguments syntax (check closing quotes).",
   },
 };

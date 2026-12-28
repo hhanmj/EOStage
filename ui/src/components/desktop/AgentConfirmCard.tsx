@@ -5,7 +5,7 @@
  */
 
 import React, { useState, useId, useMemo } from "react";
-import { MapPin, Download, ChevronRight, RotateCw } from "lucide-react";
+import { MapPin, Download, ChevronRight, RotateCw, ShieldCheck } from "lucide-react";
 import { AgentStatusBadge, AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 import { cn } from "@/lib/utils";
 import type {
@@ -249,6 +249,23 @@ export function AgentConfirmCard({
   const [chosenDir, setChosenDir] = useState<string | null>(null);
   const [manifestExpanded, setManifestExpanded] = useState(false);
   const snapshotRecord = (item.snapshot ?? {}) as unknown as Record<string, unknown>;
+  const acpPermissionReq =
+    snapshotRecord.acp_permission_request &&
+    typeof snapshotRecord.acp_permission_request === "object" &&
+    !Array.isArray(snapshotRecord.acp_permission_request)
+      ? (snapshotRecord.acp_permission_request as Record<string, unknown>)
+      : null;
+  const isAcpPermission = Boolean(acpPermissionReq);
+  const acpActionTitle =
+    asNonEmptyString(acpPermissionReq?.title) ??
+    asNonEmptyString(acpPermissionReq?.toolName) ??
+    asNonEmptyString(snapshotRecord.action);
+  const acpSummary =
+    asNonEmptyString(acpPermissionReq?.summary) ??
+    asNonEmptyString(snapshotRecord.summary_zh);
+  const acpRiskLevel =
+    asNonEmptyString(acpPermissionReq?.riskLevel) ??
+    asNonEmptyString(snapshotRecord.risk_level);
   const snapshotDisplayName = asNonEmptyString(snapshotRecord.source_display_name_zh);
   const snapshotResourceId = asNonEmptyString(snapshotRecord.source_resource_id);
   const sourceIdentifier = item.snapshot?.source || snapshotResourceId || sourceLabel || "";
@@ -486,7 +503,11 @@ export function AgentConfirmCard({
       <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
         <AgentStatusIcon status={confirmStatus} label={confirmStatusLabel} />
         <span className="text-xs font-semibold text-sp-text flex-1 tracking-tight">
-          {proj.hyp3 ? t("agent.confirm.hyp3Title") : t("agent.confirm.title")}
+          {isAcpPermission
+            ? t("agent.confirm.acpTitle")
+            : proj.hyp3
+              ? t("agent.confirm.hyp3Title")
+              : t("agent.confirm.title")}
         </span>
 
         {/* 状态 / 模式徽章 */}
@@ -601,28 +622,49 @@ export function AgentConfirmCard({
           </>
         )}
 
-        {!proj.hyp3 && proj.resultLine && (
+        {isAcpPermission && acpActionTitle && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.acpActionLabel")}</dt>
+            <dd className="m-0 text-sp-text font-medium break-words">{acpActionTitle}</dd>
+          </>
+        )}
+
+        {isAcpPermission && acpSummary && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.acpSummaryLabel")}</dt>
+            <dd className="m-0 text-sp-text break-words whitespace-pre-wrap">{acpSummary}</dd>
+          </>
+        )}
+
+        {isAcpPermission && acpRiskLevel && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.acpRiskLabel")}</dt>
+            <dd className="m-0 text-sp-text font-medium">{acpRiskLevel}</dd>
+          </>
+        )}
+
+        {!proj.hyp3 && !isAcpPermission && proj.resultLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.resultCount")}</dt>
             <dd className="m-0 text-sp-text font-medium">{proj.resultLine}</dd>
           </>
         )}
 
-        {!proj.hyp3 && proj.aoiLine && (
+        {!proj.hyp3 && !isAcpPermission && proj.aoiLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">AOI</dt>
             <dd className="m-0 text-sp-text">{proj.aoiLine}</dd>
           </>
         )}
 
-        {!proj.hyp3 && (
+        {!proj.hyp3 && !isAcpPermission && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.estimatedSize")}</dt>
             <dd className="m-0 text-sp-text font-medium">{effectiveEstimatedSizeZh}</dd>
           </>
         )}
 
-        {isNisarProduct && (
+        {!isAcpPermission && isNisarProduct && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.nisarSubsetLabel")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
@@ -717,7 +759,7 @@ export function AgentConfirmCard({
           </>
         )}
 
-        {preciseOrbitApplicable && (
+        {!isAcpPermission && preciseOrbitApplicable && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.preciseOrbit")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
@@ -735,7 +777,7 @@ export function AgentConfirmCard({
         )}
 
         {/* 保存位置（非 editable：task_action 或旧快照） */}
-        {!row.editable && row.dir && (
+        {!isAcpPermission && !row.editable && row.dir && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.saveLocation")}</dt>
             <dd
@@ -748,7 +790,7 @@ export function AgentConfirmCard({
         )}
 
         {/* 下载目录（editable：create_task 快照） */}
-        {row.editable && (
+        {!isAcpPermission && row.editable && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.downloadDirectory")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-2">
@@ -919,15 +961,17 @@ export function AgentConfirmCard({
         <span className="text-xs text-sp-text-muted">
           {isAuto
             ? t("agent.confirm.autoNote")
-            : proj.hyp3
-              ? t("agent.confirm.hyp3ManualNote")
-              : proj.state === "expired"
-                ? t("agent.confirm.regeneratePlanHint")
-                : t("agent.confirm.manualNote")}
+            : isAcpPermission
+              ? t("agent.confirm.acpManualNote")
+              : proj.hyp3
+                ? t("agent.confirm.hyp3ManualNote")
+                : proj.state === "expired"
+                  ? t("agent.confirm.regeneratePlanHint")
+                  : t("agent.confirm.manualNote")}
         </span>
 
         <div className="flex items-center gap-2 ml-auto">
-          {!isAuto && onViewOnMap && (
+          {!isAuto && !isAcpPermission && onViewOnMap && (
             <button
               type="button"
               onClick={onViewOnMap}
@@ -979,23 +1023,33 @@ export function AgentConfirmCard({
                 </button>
                 <button
                   type="button"
-                  disabled={row.approveBlocked}
-                  aria-disabled={row.approveBlocked ? "true" : undefined}
-                  title={row.approveBlocked ? t("agent.confirm.selectDirectoryFirst") : undefined}
+                  disabled={!isAcpPermission && row.approveBlocked}
+                  aria-disabled={!isAcpPermission && row.approveBlocked ? "true" : undefined}
+                  title={!isAcpPermission && row.approveBlocked ? t("agent.confirm.selectDirectoryFirst") : undefined}
                   onClick={() => {
-                    if (row.approveBlocked) return;
+                    if (!isAcpPermission && row.approveBlocked) return;
                     onApprove?.(
                       item.plan_id,
                       item.snapshot,
-                      approveOutputDirArg(item.snapshot, chosenDir),
-                      includePreciseOrbit,
-                      isNisarProduct ? { nisarSubset: includeNisarSubset } : undefined
+                      isAcpPermission ? undefined : approveOutputDirArg(item.snapshot, chosenDir),
+                      isAcpPermission ? false : includePreciseOrbit,
+                      !isAcpPermission && isNisarProduct ? { nisarSubset: includeNisarSubset } : undefined
                     );
                   }}
                   className="cds-btn-squish h-8 px-3.5 gap-2 flex items-center rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold shadow-card enabled:hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-opacity duration-fast ease-sp"
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{proj.hyp3 ? t("agent.confirm.hyp3Approve") : t("agent.confirm.enqueue")}</span>
+                  {isAcpPermission ? (
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {isAcpPermission
+                      ? t("agent.confirm.acpApprove")
+                      : proj.hyp3
+                        ? t("agent.confirm.hyp3Approve")
+                        : t("agent.confirm.enqueue")}
+                  </span>
                 </button>
               </>
             )

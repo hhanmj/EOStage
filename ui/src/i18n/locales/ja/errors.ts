@@ -37,6 +37,12 @@ export const errors: Messages["errors"] = {
     LANDSAT_PUBLIC_ASSET_FROZEN_EVIDENCE_INVALID: "この Landsat シーンの固定済み検索情報がダウンロード前の検証に通りませんでした。再検索してから再試行してください",
     LANDSAT_PUBLIC_ASSET_REQUEST_DUPLICATE: "この Landsat シーンのダウンロードリクエストは処理中です。しばらくお待ちください",
     LANDSAT_PUBLIC_ASSET_CANCELLED: "この Landsat シーンのダウンロード準備をキャンセルしました",
+    ACP_PROBE_FAILED: "ローカル ACP Agent のハンドシェイク確認に失敗しました。実行パスとログイン状態を確認してください",
+    ACP_SESSION_START_FAILED: "ローカル ACP Agent セッションの開始に失敗しました。ワークスペースとアダプターを確認してください",
+    ACP_SESSION_PROMPT_FAILED: "ローカル ACP Agent のリクエスト実行に失敗しました",
+    ACP_SESSION_CANCEL_FAILED: "ローカル ACP Agent の実行キャンセルに失敗しました",
+    ACP_PERMISSION_RESPOND_FAILED: "ローカル ACP Agent への権限承認結果の送信に失敗しました",
+    ACP_SESSION_CLOSE_FAILED: "ローカル ACP Agent セッションの終了に失敗しました",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "続行するには CDSE へのログインが必要です。設定で Copernicus Data Space アカウントを保存してください。保存済みの資格情報があれば自動でセッションを確立します。",

@@ -56,6 +56,7 @@ import {
 } from "./codeRunner/codeRunnerSessionStore";
 import {
   getMapLayerRegistrySnapshot,
+  registerLayer,
   selectWorkspaceBucket,
 } from "@/lib/mapLayers/mapLayerRegistry";
 import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
@@ -365,6 +366,7 @@ import {
   acpSessionPrompt,
   acpSessionStart,
   acpDiscoverAdapters,
+  formatAcpShellError,
   onAcpAoiChanged,
   onAcpMapLayerLoad,
   onAcpPermissionRequest,
@@ -376,6 +378,8 @@ import {
 import {
   acpAdapterKey,
   buildAcpPickerAdapters,
+  buildAcpSessionStartLaunchOverrides,
+  isSyntheticAcpUiSessionId,
   loadAcpSettingsConfig,
   readSessionExecutionTrack,
   resolveTrackSwitchNotice,
@@ -385,10 +389,13 @@ import {
   type AgentExecutionTrack,
 } from "@/lib/acpConfig";
 import {
+  buildAcpPermissionResolutionProgressEvent,
   dispatchAcpAoiChanged,
   dispatchAcpMapLayerLoad,
   dispatchAcpSearchUpdated,
+  finalizeAcpTurnEvents,
   isAcpPermissionPlanId,
+  mergeAcpStreamEvents,
   normalizeAcpPermissionRequestToConfirmCard,
   normalizeAcpSessionUpdate,
   parseAcpPermissionPlanId,
@@ -2318,6 +2325,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   // 活动会话：响应 openSessionId 切换与「新对话」nonce（各对话独立保存草稿，新建对话开启空白草稿），真正变化时上报上层
   const createdSessionPendingSendRef = useRef<string | null>(null);
+  const closeActiveAcpSessionRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId, sessionGuard] = useAgentActiveSession({
@@ -2325,6 +2333,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     newChatNonce,
     onActiveSessionChange,
     onOpenSession: () => {
+      void closeActiveAcpSessionRef.current();
       setPendingSessionMode(null);
       liveDeltaStore.setImmediate(null);
       // A different session has its own seq space: reset both cursors and drop
@@ -2349,6 +2358,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setActiveRunId(null);
     },
     onNewChat: () => {
+      void closeActiveAcpSessionRef.current();
       createdSessionPendingSendRef.current = null;
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
@@ -3673,6 +3683,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
   }, [cleanupAcpListeners]);
+  closeActiveAcpSessionRef.current = closeActiveAcpSession;
 
   useEffect(() => {
     if (isFixtureMode || !isRealDesktop) return;
@@ -4613,7 +4624,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setPermissionStatus("loading");
       const reqSeq = ++permissionReqSeqRef.current;
       try {
-        const view = await bridge.agent.permissionModeGet(activeSessionId || null);
+        const effectivePermSessionId =
+          activeSessionId && !isSyntheticAcpUiSessionId(activeSessionId)
+            ? activeSessionId
+            : null;
+        const view = await bridge.agent.permissionModeGet(effectivePermSessionId);
         if (!cancelled && reqSeq === permissionReqSeqRef.current) {
           setPermissionView(view);
           setPermissionStatus("ready");
@@ -4712,6 +4727,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setEvents([]);
       setRuns([]);
       cursorRef.current = 0;
+      return;
+    }
+    if (isSyntheticAcpUiSessionId(sessionId)) {
+      setLoadingSessionHistory(false);
       return;
     }
 
@@ -4867,7 +4886,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     const readAttachment = bridge?.agent?.readSessionAttachment;
-    if (isFixtureMode || !activeSessionId || !readAttachment) return;
+    if (isFixtureMode || !activeSessionId || isSyntheticAcpUiSessionId(activeSessionId) || !readAttachment) return;
     const pending: Array<{ sessionId: string; attachmentId: string; cacheKey: string }> = [];
     for (const ev of events) {
       if (ev.kind !== "message" || ev.payload?.role !== "user") continue;
@@ -4940,7 +4959,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 轮询逻辑：活动 Run 期间每 1 秒 streamPoll 一次（配合 agent:stream-event 推送实时唤醒）
   const pollTriggerRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!activeRunId || !activeSessionId || !bridge?.agent || isFixtureMode) {
+    if (!activeRunId || !activeSessionId || isSyntheticAcpUiSessionId(activeSessionId) || !bridge?.agent || isFixtureMode) {
       pollTriggerRef.current = null;
       return;
     }
@@ -6614,6 +6633,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       try {
         if (mustStartNew) {
           await closeActiveAcpSession();
+          const launchOverrides = buildAcpSessionStartLaunchOverrides(selectedAcpAdapter);
           const startResp = await acpSessionStart({
             adapterId: selectedAcpAdapter.adapterId,
             workspaceRoot: activeWorkspaceRootDir,
@@ -6621,18 +6641,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
               displayedPermissionViewValue?.effective === "auto_approve"
                 ? "auto_approve"
                 : "confirm_changes",
-            ...(selectedAcpAdapter.executable
-              ? { customExecutable: selectedAcpAdapter.executable }
-              : {}),
-            ...(selectedAcpAdapter.args?.length
-              ? { customArgs: selectedAcpAdapter.args }
-              : {}),
+            ...launchOverrides,
             injectBuiltinMcp: true,
           });
           acpSessId = startResp.sessionId;
           activeAcpSessionIdRef.current = acpSessId;
           activeAcpSeqRef.current = 1;
           uiSessId = `acp-ui-${acpSessId}`;
+          activeSessionIdRef.current = uiSessId;
           setActiveSessionId(uiSessId);
           setEvents([]);
           setSessionTrackMeta("acp_local");
@@ -6644,49 +6660,31 @@ function saveStoredSessionDraft(key: string, value: string): void {
             acp_display_name: selectedAcpAdapter.displayName,
           });
 
+          const boundAcpSessId = acpSessId;
+          const boundUiSessId = uiSessId;
+          const isBoundAcpSessionActive = () =>
+            activeAcpSessionIdRef.current === boundAcpSessId &&
+            activeSessionIdRef.current === boundUiSessId;
+
           const unsubs = await Promise.all([
             onAcpSessionUpdate(
               (ev) => {
+                if (!isBoundAcpSessionActive()) return;
                 const normState = activeAcpNormStateRef.current;
                 if (!normState) return;
                 const mapped = normalizeAcpSessionUpdate(ev, normState);
                 if (mapped.length === 0) return;
                 setEvents((prev) => {
-                  const next = [...prev];
-                  for (const item of mapped) {
-                    if (item.kind === "thinking") {
-                      const idx = next.findIndex(
-                        (e) =>
-                          e.kind === "thinking" &&
-                          (e.payload as Record<string, unknown>)?.run_id === normState.runId &&
-                          (e.payload as Record<string, unknown>)?.step_index === normState.thoughtStepIndex
-                      );
-                      if (idx >= 0) {
-                        next[idx] = item;
-                        continue;
-                      }
-                    } else if (item.kind === "message") {
-                      const idx = next.findIndex(
-                        (e) =>
-                          e.kind === "message" &&
-                          (e.payload as Record<string, unknown>)?.run_id === normState.runId &&
-                          (e.payload as Record<string, unknown>)?.role === "assistant"
-                      );
-                      if (idx >= 0) {
-                        next[idx] = item;
-                        continue;
-                      }
-                    }
-                    next.push(item);
-                  }
+                  const next = mergeAcpStreamEvents(prev, mapped, normState);
                   eventsRef.current = next;
                   return next;
                 });
               },
-              { sessionId: acpSessId }
+              { sessionId: boundAcpSessId }
             ),
             onAcpPermissionRequest(
               (ev) => {
+                if (!isBoundAcpSessionActive()) return;
                 const runId = activeAcpNormStateRef.current?.runId ?? `acp-run-${Date.now().toString(36)}`;
                 const seq = activeAcpSeqRef.current++;
                 const cardEvent = normalizeAcpPermissionRequestToConfirmCard(ev, runId, seq);
@@ -6696,20 +6694,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   return next;
                 });
               },
-              { sessionId: acpSessId }
+              { sessionId: boundAcpSessId }
             ),
             onAcpAoiChanged(
               (ev) => {
+                if (!isBoundAcpSessionActive()) return;
                 dispatchAcpAoiChanged(ev, {
                   onOpenMap: () => openSplitPanel("map"),
+                  onUpdateAoi: (bounds, displayName, geometry) => {
+                    onUpdateWorkbenchAoi?.(
+                      bounds,
+                      displayName,
+                      geometry ?? null,
+                      activeSessionIdRef.current || null
+                    );
+                  },
                   onSyncWorkingAoi: () => void onSyncWorkingAoi?.(),
                   onFocusBounds: (bounds) => triggerFocusBounds(bounds),
                 });
               },
-              { sessionId: acpSessId }
+              { sessionId: boundAcpSessId }
             ),
             onAcpSearchUpdated(
               (ev) => {
+                if (!isBoundAcpSessionActive()) return;
                 dispatchAcpSearchUpdated(ev, {
                   onOpenMap: () => openSplitPanel("map"),
                   onSearchUpdated: (payload) => {
@@ -6728,24 +6736,86 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   },
                 });
               },
-              { sessionId: acpSessId }
+              { sessionId: boundAcpSessId }
             ),
             onAcpMapLayerLoad(
               (ev) => {
+                if (!isBoundAcpSessionActive()) return;
                 dispatchAcpMapLayerLoad(ev, {
                   onOpenMap: () => openSplitPanel("map"),
+                  onFocusBounds: (bounds) => triggerFocusBounds(bounds),
                   onMapLayerLoad: (payload) => {
-                    try {
-                      window.dispatchEvent(
-                        new window.CustomEvent("eostage:acp-map-layer-load", { detail: payload })
+                    const targetWorkspace = (payload.mapScope?.trim() || agentMapWorkspaceId) as MapWorkspaceId;
+                    const layer = payload.layer;
+                    const rawBbox = layer.bbox;
+                    const validBbox:
+                      | [number, number, number, number]
+                      | undefined =
+                      Array.isArray(rawBbox) &&
+                      rawBbox.length >= 4 &&
+                      rawBbox.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n))
+                        ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
+                        : undefined;
+                    const isVector = layer.layerKind === "vector";
+                    const registerFallback = () => {
+                      registerLayer(
+                        targetWorkspace,
+                        {
+                          id: layer.layerId,
+                          title: layer.title,
+                          sourceKind: "local_file",
+                          localSubkind: isVector ? "local_vector" : "local_raster",
+                          localPath: layer.sourcePath || null,
+                          renderKind: isVector ? "vector_geojson" : "raster_image",
+                          renderSpec: isVector
+                            ? {
+                                renderKind: "vector_geojson",
+                                data: { type: "FeatureCollection", features: [] },
+                              }
+                            : {
+                                renderKind: "raster_image",
+                                imageUrl: "",
+                                bounds: validBbox ?? [-180, -85, 180, 85],
+                              },
+                          bbox: validBbox ?? null,
+                          visible: true,
+                          opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
+                          provenance: {
+                            localPath: layer.sourcePath,
+                            toolName: "eostage_load_map_layer",
+                          },
+                        },
+                        { autoZoom: Boolean(layer.flyTo), placeOnTop: true }
                       );
-                    } catch {
-                      /* optional event */
+                    };
+                    if (
+                      layer.sourcePath &&
+                      typeof getDesktopShellBridge().application.inspectLocalGisFile === "function"
+                    ) {
+                      void inspectLocalGisFile(layer.sourcePath, { renderPreview: true })
+                        .then((inspected) => {
+                          if (!isBoundAcpSessionActive()) return;
+                          const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
+                          if (pushed.ok) {
+                            if (layer.flyTo && !validBbox && pushed.layer.bbox) {
+                              const [west, south, east, north] = pushed.layer.bbox;
+                              triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+                            }
+                          } else {
+                            registerFallback();
+                          }
+                        })
+                        .catch(() => {
+                          if (!isBoundAcpSessionActive()) return;
+                          registerFallback();
+                        });
+                    } else {
+                      registerFallback();
                     }
                   },
                 });
               },
-              { sessionId: acpSessId }
+              { sessionId: boundAcpSessId }
             ),
           ]);
           activeAcpUnlistenersRef.current = unsubs;
@@ -6760,6 +6830,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           messageText: "",
           thoughtStepIndex: 0,
           startedAtMs: Date.now(),
+          messageSegmentIndex: 0,
+          activeMessageSegmentSeq: null,
+          activeSegmentText: "",
+          activeThoughtSeq: null,
         };
         const userSeq = activeAcpSeqRef.current++;
         setEvents((prev) => {
@@ -6778,28 +6852,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setActiveRunId(runId);
 
         const promptRes = await acpSessionPrompt({ sessionId: acpSessId, text: trimmed });
-        const conclusionSeq = activeAcpSeqRef.current++;
-        const finalText = activeAcpNormStateRef.current?.messageText || "";
+        const fallbackSeq = activeAcpSeqRef.current++;
         setEvents((prev) => {
-          const next = [
-            ...prev,
-            {
-              seq: conclusionSeq,
-              kind: "conclusion",
-              payload: {
-                run_id: runId,
-                text: finalText,
-                claims: [],
-                reasoning_off_refused: false,
-                stop_reason: promptRes.stopReason,
-              },
-            } as unknown as AgentStreamEvent,
-          ];
+          const next = finalizeAcpTurnEvents(prev, {
+            runId,
+            stopReason: promptRes.stopReason,
+            state: activeAcpNormStateRef.current,
+            fallbackSeq,
+          });
           eventsRef.current = next;
           return next;
         });
       } catch (err: unknown) {
-        setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+        setActionError(formatAcpShellError(err, t("agent.workbench.sendFailed")));
       } finally {
         setActiveRunId(null);
       }
@@ -7748,8 +7813,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       try {
         await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
-      } catch {
-        setActionError(t("agent.workbench.cancelRunFailed"));
+      } catch (err: unknown) {
+        setActionError(formatAcpShellError(err, t("agent.workbench.cancelRunFailed")));
       }
       setActiveRunId(null);
       return;
@@ -7810,22 +7875,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
           decision: "allow",
           ...(optionId ? { optionId } : {}),
         });
-        setEvents((prev) =>
-          prev.map((ev) =>
+        const matchingEv = eventsRef.current.find(
+          (ev) =>
             ev.kind === "confirm_card" &&
             (ev.payload as Record<string, unknown>)?.plan_id === planId
-              ? ({
-                  ...ev,
-                  payload: {
-                    ...(ev.payload as Record<string, unknown>),
-                    approval: { state: "approved" },
-                  },
-                } as AgentStreamEvent)
-              : ev
-          )
         );
+        const cardRunId =
+          (matchingEv && matchingEv.payload && typeof matchingEv.payload === "object"
+            ? String((matchingEv.payload as Record<string, unknown>).run_id || "")
+            : "") ||
+          activeAcpNormStateRef.current?.runId ||
+          `acp-run-${Date.now().toString(36)}`;
+        const progressEv = buildAcpPermissionResolutionProgressEvent(
+          planId,
+          cardRunId,
+          "approved",
+          activeAcpSeqRef.current++
+        );
+        setEvents((prev) => {
+          const next = [...prev, progressEv];
+          eventsRef.current = next;
+          return next;
+        });
       } catch (err: unknown) {
-        setActionError(explainActionError(err, t("agent.workbench.approveFailed")));
+        setActionError(formatAcpShellError(err, t("agent.workbench.approveFailed")));
       }
       return;
     }
@@ -7972,22 +8045,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
           decision: "reject",
           ...(optionId ? { optionId } : {}),
         });
-        setEvents((prev) =>
-          prev.map((ev) =>
-            ev.kind === "confirm_card" &&
-            (ev.payload as Record<string, unknown>)?.plan_id === planId
-              ? ({
-                  ...ev,
-                  payload: {
-                    ...(ev.payload as Record<string, unknown>),
-                    approval: { state: "rejected" },
-                  },
-                } as AgentStreamEvent)
-              : ev
-          )
+        const cardRunId =
+          (matchingEv && matchingEv.payload && typeof matchingEv.payload === "object"
+            ? String((matchingEv.payload as Record<string, unknown>).run_id || "")
+            : "") ||
+          activeAcpNormStateRef.current?.runId ||
+          `acp-run-${Date.now().toString(36)}`;
+        const progressEv = buildAcpPermissionResolutionProgressEvent(
+          planId,
+          cardRunId,
+          "rejected",
+          activeAcpSeqRef.current++
         );
+        setEvents((prev) => {
+          const next = [...prev, progressEv];
+          eventsRef.current = next;
+          return next;
+        });
       } catch (err: unknown) {
-        setActionError(explainActionError(err, t("agent.workbench.rejectFailed")));
+        setActionError(formatAcpShellError(err, t("agent.workbench.rejectFailed")));
       }
       return;
     }
@@ -8136,6 +8212,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       const nextSession = sessions[nextIdx];
       if (nextSession) {
+        void closeActiveAcpSessionRef.current();
         threadLedger.recordSessionEntry(nextSession.session_id);
         lastFencedSessionIdRef.current = nextSession.session_id;
         setActiveSessionId(nextSession.session_id);

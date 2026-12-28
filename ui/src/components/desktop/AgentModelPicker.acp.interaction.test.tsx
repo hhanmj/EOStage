@@ -100,3 +100,71 @@ test("AgentModelPicker renders ACP detail pane when an ACP adapter is selected a
   fireEvent.click(selectedView.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => selectedView.getByTestId("model-picker-acp-detail-pane"));
 });
+
+test("AgentConfirmCard renders generic ACP permission copy and transitions on progress_card resolution", async () => {
+  const { AgentConfirmCard } = await import("./AgentConfirmCard");
+  const {
+    buildAcpPermissionResolutionProgressEvent,
+    normalizeAcpPermissionRequestToConfirmCard,
+  } = await import("@/shell/api/acpEventBridge");
+
+  const confirmEv = normalizeAcpPermissionRequestToConfirmCard(
+    {
+      sessionId: "acp-sess-ui",
+      requestId: "req-1",
+      source: "mcp",
+      title: "Execute Python script",
+      riskLevel: "high",
+      summary: "Run NDVI computation in workspace",
+      toolName: "eostage_code_runner_run",
+      options: [
+        { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-1", name: "Reject", kind: "reject_once" },
+      ],
+    },
+    "acp-run-ui",
+    1,
+  );
+  const confirmItem = {
+    seq: confirmEv.seq,
+    ...(confirmEv.payload as Record<string, unknown>),
+  } as any;
+
+  let approvedPlanId: string | null = null;
+  const view = render(
+    <AgentConfirmCard
+      item={confirmItem}
+      onApprove={(planId) => {
+        approvedPlanId = planId;
+      }}
+    />,
+  );
+
+  const card = view.getByTestId("eo-confirm-card");
+  assert.ok(card.textContent?.includes("Execute Python script"));
+  assert.ok(card.textContent?.includes("Run NDVI computation in workspace"));
+  assert.equal(card.textContent?.includes("下载目录"), false);
+  assert.equal(card.textContent?.includes("预计大小"), false);
+
+  const approveBtn = Array.from(card.querySelectorAll("button")).find((b) =>
+    b.textContent?.includes("批准执行"),
+  );
+  assert.ok(approveBtn, "ACP confirm card should render generic approve button");
+  assert.equal(approveBtn.disabled, false);
+  fireEvent.click(approveBtn);
+  assert.equal(approvedPlanId, "acp-perm:acp-sess-ui:req-1");
+
+  const approvedProgress = buildAcpPermissionResolutionProgressEvent(
+    confirmItem.plan_id,
+    "acp-run-ui",
+    "approved",
+    2,
+  );
+  view.rerender(
+    <AgentConfirmCard
+      item={confirmItem}
+      subsequentProgress={{ seq: approvedProgress.seq, ...(approvedProgress.payload as any) }}
+    />,
+  );
+  assert.ok(view.getByTestId("agent-confirm-approved-badge"));
+});

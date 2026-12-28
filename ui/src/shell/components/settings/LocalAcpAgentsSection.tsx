@@ -29,6 +29,7 @@ import { isTauriDesktopHost } from "@/lib/bridge.ts";
 import {
   acpDiscoverAdapters,
   acpProbeAdapter,
+  formatAcpShellError,
   type AcpAdapterId,
   type AcpDiscoveredAdapter,
   type AcpHealthStatus,
@@ -106,7 +107,7 @@ export function LocalAcpAgentsSection({
       const list = discoverFn ? await discoverFn() : await acpDiscoverAdapters();
       setDiscovered(Array.isArray(list) ? list : []);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatAcpShellError(err, t("settings.acp.statusError"));
       emitTopToast({
         text: t("settings.acp.scanFailed", { error: message }),
         tone: "danger",
@@ -176,7 +177,7 @@ export function LocalAcpAgentsSection({
           });
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = formatAcpShellError(err, t("settings.acp.statusError"));
         emitTopToast({
           text: t("settings.acp.probeFailedToast", { error: message }),
           tone: "danger",
@@ -212,7 +213,9 @@ export function LocalAcpAgentsSection({
             [adapterId]:
               validExe.code === "not_absolute"
                 ? t("settings.acp.errorNotAbsolute")
-                : t("settings.acp.errorUnsafePath"),
+                : validExe.code === "invalidTraversal"
+                  ? t("settings.acp.errorPathTraversal")
+                  : t("settings.acp.errorUnsafePath"),
           }));
           return;
         }
@@ -256,7 +259,9 @@ export function LocalAcpAgentsSection({
           ? t("settings.acp.errorExeRequired")
           : exeValid.code === "not_absolute"
             ? t("settings.acp.errorNotAbsolute")
-            : t("settings.acp.errorUnsafePath"),
+            : exeValid.code === "invalidTraversal"
+              ? t("settings.acp.errorPathTraversal")
+              : t("settings.acp.errorUnsafePath"),
       );
       return;
     }

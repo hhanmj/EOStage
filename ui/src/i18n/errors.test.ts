@@ -38,6 +38,12 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     guest_free_disabled,
     guest_free_unconfigured,
     guest_vision_unavailable,
+    ACP_PROBE_FAILED,
+    ACP_SESSION_START_FAILED,
+    ACP_SESSION_PROMPT_FAILED,
+    ACP_SESSION_CANCEL_FAILED,
+    ACP_PERMISSION_RESPOND_FAILED,
+    ACP_SESSION_CLOSE_FAILED,
     ...legacyExplanations
   } = zh.explanations;
   assert.deepEqual(legacyExplanations, fixture.explanations);
@@ -47,6 +53,12 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     guest_free_disabled: _guestFreeDisabled,
     guest_free_unconfigured: _guestFreeUnconfigured,
     guest_vision_unavailable: _guestVisionUnavailable,
+    ACP_PROBE_FAILED: _acpProbeFailed,
+    ACP_SESSION_START_FAILED: _acpSessionStartFailed,
+    ACP_SESSION_PROMPT_FAILED: _acpSessionPromptFailed,
+    ACP_SESSION_CANCEL_FAILED: _acpSessionCancelFailed,
+    ACP_PERMISSION_RESPOND_FAILED: _acpPermissionRespondFailed,
+    ACP_SESSION_CLOSE_FAILED: _acpSessionCloseFailed,
     ...legacyErrorCodeMap
   } = ERROR_CODE_MAP;
   assert.deepEqual(legacyErrorCodeMap, fixture.explanations);
@@ -55,6 +67,12 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(guest_free_disabled, "管理员暂时关闭了免费模型访问");
   assert.equal(guest_free_unconfigured, "免费模型访问尚未完成服务端配置");
   assert.equal(guest_vision_unavailable, "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试");
+  assert.equal(ACP_PROBE_FAILED, "本机 ACP Agent 握手探测失败，请检查可执行路径与登录状态");
+  assert.equal(ACP_SESSION_START_FAILED, "启动本机 ACP Agent 会话失败，请确认工作区目录与适配器可用");
+  assert.equal(ACP_SESSION_PROMPT_FAILED, "本机 ACP Agent 执行请求失败");
+  assert.equal(ACP_SESSION_CANCEL_FAILED, "取消本机 ACP Agent 运行失败");
+  assert.equal(ACP_PERMISSION_RESPOND_FAILED, "回传本机 ACP Agent 权限审批结果失败");
+  assert.equal(ACP_SESSION_CLOSE_FAILED, "关闭本机 ACP Agent 会话失败");
   assert.equal(
     explainActionError({ code: "guest_vision_unavailable" }, "FALLBACK"),
     guest_vision_unavailable,
@@ -73,7 +91,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(OPEN_SCIENCE_UNSUPPORTED_REPO, "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。");
   assert.equal(OPEN_SCIENCE_BLOCKED_URL, "开放科学数据源或文件链接未通过安全校验，请求已安全停止。");
   assert.equal(OPEN_SCIENCE_UPSTREAM_ERROR, "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。");
-  assert.equal(Object.keys(zh.explanations).length, 35);
+  assert.equal(Object.keys(zh.explanations).length, 41);
   assert.equal(Object.keys(zh.bridge).length, 262);
 });
 

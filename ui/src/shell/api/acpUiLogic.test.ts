@@ -4,22 +4,29 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { formatAcpShellError } from "../../lib/acpClient.ts";
 import {
   ACP_ADAPTER_PRESETS,
   acpAdapterKey,
   buildAcpChannelId,
   buildAcpPickerAdapters,
+  buildAcpSessionStartLaunchOverrides,
   isAcpChannelId,
+  isSyntheticAcpUiSessionId,
   parseAcpChannelId,
   parseStaticArgsInput,
   resolveTrackSwitchNotice,
   validateCustomAcpExecutable,
 } from "../../lib/acpConfig.ts";
 import {
+  EOSTAGE_MCP_SERVER_NAME,
+  buildAcpPermissionResolutionProgressEvent,
   dispatchAcpAoiChanged,
   dispatchAcpMapLayerLoad,
   dispatchAcpSearchUpdated,
+  finalizeAcpTurnEvents,
   isAcpPermissionPlanId,
+  mergeAcpStreamEvents,
   normalizeAcpPermissionRequestToConfirmCard,
   normalizeAcpSessionUpdate,
   parseAcpPermissionPlanId,
@@ -27,6 +34,9 @@ import {
   resolveAcpToolMeta,
   type AcpStreamNormalizationState,
 } from "./acpEventBridge.ts";
+import { projectConfirmCard } from "./agentConversationLogic.ts";
+import type { StreamConfirmCardItem, StreamProgressCardItem } from "./agentStreamLogic.ts";
+import { MESSAGES } from "../../i18n/locales.ts";
 import {
   findControlFontViolations,
   findLineViolations,
@@ -375,4 +385,297 @@ test("LocalAcpAgentsSection obeys W5-4/W5-5 token guards, zero hand-drawn SVG, a
     const acpSlice = localeContent.slice(acpIdx);
     assert.equal(/脚印|足迹/.test(acpSlice), false, `Forbidden term found in ${rel} acp block`);
   }
+});
+
+test("[P0-1] isSyntheticAcpUiSessionId identifies acp-ui-* synthetic sessions cleanly", () => {
+  assert.equal(isSyntheticAcpUiSessionId("acp-ui-sess-1"), true);
+  assert.equal(isSyntheticAcpUiSessionId("acp-ui-"), true);
+  assert.equal(isSyntheticAcpUiSessionId("native-sess-1"), false);
+  assert.equal(isSyntheticAcpUiSessionId(""), false);
+  assert.equal(isSyntheticAcpUiSessionId(null), false);
+  assert.equal(isSyntheticAcpUiSessionId(undefined), false);
+});
+
+test("[P0-2] resolveAcpPermissionOptionId never falls back across allow/reject kinds and progress_card closes state machine", () => {
+  const allowOnly = [{ optionId: "allow-1", name: "Allow once", kind: "allow_once" as const }];
+  assert.equal(resolveAcpPermissionOptionId(allowOnly, "allow"), "allow-1");
+  assert.equal(resolveAcpPermissionOptionId(allowOnly, "reject"), undefined);
+
+  const rejectOnly = [{ optionId: "reject-1", name: "Reject once", kind: "reject_once" as const }];
+  assert.equal(resolveAcpPermissionOptionId(rejectOnly, "reject"), "reject-1");
+  assert.equal(resolveAcpPermissionOptionId(rejectOnly, "allow"), undefined);
+
+  const confirmEv = normalizeAcpPermissionRequestToConfirmCard(
+    {
+      sessionId: "acp-sess-2",
+      requestId: "req-9",
+      source: "mcp",
+      title: "Run tool",
+      riskLevel: "high",
+      summary: "Run local script",
+      toolName: "eostage_code_runner_run",
+      options: allowOnly,
+    },
+    "acp-run-2",
+    10,
+  );
+  const confirmItem = {
+    seq: confirmEv.seq,
+    ...(confirmEv.payload as Record<string, unknown>),
+  } as unknown as StreamConfirmCardItem;
+  assert.equal(projectConfirmCard(confirmItem, null).state, "pending");
+
+  const approvedProgressEv = buildAcpPermissionResolutionProgressEvent(
+    confirmItem.plan_id,
+    "acp-run-2",
+    "approved",
+    11,
+  );
+  const approvedProgress = {
+    seq: approvedProgressEv.seq,
+    ...(approvedProgressEv.payload as Record<string, unknown>),
+  } as unknown as StreamProgressCardItem;
+  assert.equal(projectConfirmCard(confirmItem, approvedProgress).state, "approved");
+
+  const rejectedProgressEv = buildAcpPermissionResolutionProgressEvent(
+    confirmItem.plan_id,
+    "acp-run-2",
+    "rejected",
+    12,
+  );
+  const rejectedProgress = {
+    seq: rejectedProgressEv.seq,
+    ...(rejectedProgressEv.payload as Record<string, unknown>),
+  } as unknown as StreamProgressCardItem;
+  assert.equal(projectConfirmCard(confirmItem, rejectedProgress).state, "rejected");
+});
+
+test("[P0-3] DesktopAgentWorkbench closes ACP session on switch/new chat and fences all 5 onAcp* listeners", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  const closeCalls = wbContent.match(/closeActiveAcpSessionRef\.current\(\)/g) ?? [];
+  assert.ok(closeCalls.length >= 3, "Expected closeActiveAcpSessionRef.current() in onOpenSession, onNewChat, and Alt+Up/Down");
+  const fenceCalls = wbContent.match(/if\s*\(!isBoundAcpSessionActive\(\)\)\s*return;/g) ?? [];
+  assert.ok(fenceCalls.length >= 5, "Expected session fence in all 5 onAcp* listeners");
+});
+
+test("[P1-1] MCP server name aligns with eostage-rs (+ legacy alias), AOI updates workbench polygon, and map layer flyTo focuses bounds", () => {
+  assert.equal(EOSTAGE_MCP_SERVER_NAME, "eostage-rs");
+  const primaryMeta = resolveAcpToolMeta({
+    sessionUpdate: "tool_call",
+    title: "search",
+    _meta: { "gemini-cli": { mcp: { server_name: "eostage-rs", tool_name: "search_scenes" } } },
+  });
+  assert.equal(primaryMeta.isEostageMcp, true);
+
+  const legacyMeta = resolveAcpToolMeta({
+    sessionUpdate: "tool_call",
+    title: "search",
+    _meta: { "gemini-cli": { mcp: { server_name: "eostage-rs-mcp", tool_name: "search_scenes" } } },
+  });
+  assert.equal(legacyMeta.isEostageMcp, true);
+
+  let updatedAoi: { name?: string; hasGeom: boolean; west: number } | null = null;
+  dispatchAcpAoiChanged(
+    {
+      source: "acp_mcp_bridge",
+      session_id: "acp-sess-1",
+      map_scope: "agent:acp-sess-1",
+      working_aoi: {
+        state: "Working",
+        source_kind: "agent_mcp",
+        geometry: { type: "Polygon", coordinates: [[[100, 30], [101, 30], [101, 31], [100, 31], [100, 30]]] },
+        bbox: [100, 30, 101, 31],
+        crs: "EPSG:4326",
+        display_name: "Chengdu Basin",
+      },
+    },
+    {
+      onUpdateAoi: (bounds, displayName, geometry) => {
+        updatedAoi = { name: displayName, hasGeom: Boolean(geometry), west: bounds.west };
+      },
+    },
+  );
+  assert.deepEqual(updatedAoi, { name: "Chengdu Basin", hasGeom: true, west: 100 });
+
+  let focusedLayerBounds: number[] | null = null;
+  dispatchAcpMapLayerLoad(
+    {
+      source: "acp_mcp_bridge",
+      sessionId: "acp-sess-1",
+      mapScope: "agent:acp-sess-1",
+      layer: {
+        layerId: "layer-1",
+        title: "Velocity",
+        sourcePath: "/ws/vel.tif",
+        layerKind: "raster",
+        bbox: [102, 29, 103, 30],
+        flyTo: true,
+      },
+    },
+    {
+      onFocusBounds: (b) => {
+        focusedLayerBounds = [b.west, b.south, b.east, b.north];
+      },
+    },
+  );
+  assert.deepEqual(focusedLayerBounds, [102, 29, 103, 30]);
+});
+
+test("[P1-2] formatAcpShellError parses Tauri ShellError objects and all 6 ACP_*_FAILED codes are trilingual symmetric", () => {
+  const formatted = formatAcpShellError(
+    {
+      code: "ACP_SESSION_START_FAILED",
+      message: "internal",
+      context: JSON.stringify({ detail: "spawn ENOENT" }),
+    },
+    "fallback",
+  );
+  assert.ok(formatted.includes("spawn ENOENT"));
+  assert.equal(formatted.includes("[object Object]"), false);
+
+  const messageOnly = formatAcpShellError({ message: "plain shell msg" }, "fallback");
+  assert.equal(messageOnly, "plain shell msg");
+
+  const emptyObj = formatAcpShellError({}, "fallback text");
+  assert.equal(emptyObj, "fallback text");
+
+  const acpErrorCodes = [
+    "ACP_PROBE_FAILED",
+    "ACP_SESSION_START_FAILED",
+    "ACP_SESSION_PROMPT_FAILED",
+    "ACP_SESSION_CANCEL_FAILED",
+    "ACP_PERMISSION_RESPOND_FAILED",
+    "ACP_SESSION_CLOSE_FAILED",
+  ] as const;
+  for (const locale of ["zh-CN", "en", "ja"] as const) {
+    const table = MESSAGES[locale].errors.explanations as Record<string, string>;
+    for (const code of acpErrorCodes) {
+      assert.ok(typeof table[code] === "string" && table[code].length > 0, `Missing ${code} in ${locale}`);
+    }
+    assert.ok(MESSAGES[locale].settings.acp.errorPathTraversal.length > 0);
+    assert.ok(MESSAGES[locale].agent.confirm.acpTitle.length > 0);
+    assert.ok(MESSAGES[locale].agent.confirm.acpApprove.length > 0);
+  }
+});
+
+test("[P1-3] validateCustomAcpExecutable blocks .. traversal and builtin adapters omit customExecutable/customArgs unless overridden", () => {
+  assert.deepEqual(validateCustomAcpExecutable("/usr/local/../bin/gemini"), {
+    ok: false,
+    code: "invalidTraversal",
+  });
+  assert.deepEqual(validateCustomAcpExecutable("/opt/homebrew/bin/.."), {
+    ok: false,
+    code: "invalidTraversal",
+  });
+  assert.deepEqual(validateCustomAcpExecutable("C:\\Program Files\\agent\\..\\gemini.exe"), {
+    ok: false,
+    code: "invalidTraversal",
+  });
+
+  const adapters = buildAcpPickerAdapters(
+    [
+      { adapterId: "gemini_cli", displayName: "Gemini CLI", status: "ready", executable: "/opt/homebrew/bin/gemini", args: ["--acp"] },
+      { adapterId: "claude_code", displayName: "Claude Code", status: "ready", executable: "/opt/homebrew/bin/claude-agent-acp", args: [] },
+    ],
+    {
+      adapters: {
+        claude_code: { enabled: true, executableOverride: "/custom/bin/claude", argsOverride: ["--stdio"] },
+      },
+      customAdapters: [
+        { id: "c1", displayName: "Lab ACP", executable: "/usr/local/bin/lab-acp", args: ["--acp"], enabled: true },
+      ],
+    },
+  );
+
+  const gemini = adapters.find((a) => a.adapterId === "gemini_cli")!;
+  assert.equal(gemini.resolvedExecutable, "/opt/homebrew/bin/gemini");
+  assert.equal(gemini.customExecutableOverride, undefined);
+  assert.deepEqual(buildAcpSessionStartLaunchOverrides(gemini), {});
+
+  const claude = adapters.find((a) => a.adapterId === "claude_code")!;
+  assert.deepEqual(buildAcpSessionStartLaunchOverrides(claude), {
+    customExecutable: "/custom/bin/claude",
+    customArgs: ["--stdio"],
+  });
+
+  const custom = adapters.find((a) => a.adapterId === "custom")!;
+  assert.deepEqual(buildAcpSessionStartLaunchOverrides(custom), {
+    customExecutable: "/usr/local/bin/lab-acp",
+    customArgs: ["--acp"],
+  });
+});
+
+test("[P1-4] ACP stream segments stay sealed across tool calls and final turn upgrades trailing message to conclusion without duplication", () => {
+  let seq = 1;
+  const state: AcpStreamNormalizationState = {
+    runId: "acp-run-seg",
+    nextSeq: () => seq++,
+    thoughtText: "",
+    messageText: "",
+    thoughtStepIndex: 0,
+    startedAtMs: 1000,
+    messageSegmentIndex: 0,
+    activeMessageSegmentSeq: null,
+    activeSegmentText: "",
+    activeThoughtSeq: null,
+  };
+
+  let events = mergeAcpStreamEvents(
+    [],
+    normalizeAcpSessionUpdate(
+      { sessionId: "s1", agentSessionId: "a1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Searching " } } },
+      state,
+    ),
+    state,
+  );
+  events = mergeAcpStreamEvents(
+    events,
+    normalizeAcpSessionUpdate(
+      { sessionId: "s1", agentSessionId: "a1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "now." } } },
+      state,
+    ),
+    state,
+  );
+  assert.equal(events.length, 1);
+  const seg0Seq = events[0].seq;
+  assert.equal((events[0].payload as Record<string, unknown>).text, "Searching now.");
+
+  events = mergeAcpStreamEvents(
+    events,
+    normalizeAcpSessionUpdate(
+      { sessionId: "s1", agentSessionId: "a1", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "eostage_search", status: "in_progress" } },
+      state,
+    ),
+    state,
+  );
+  events = mergeAcpStreamEvents(
+    events,
+    normalizeAcpSessionUpdate(
+      { sessionId: "s1", agentSessionId: "a1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Found 3 scenes." } } },
+      state,
+    ),
+    state,
+  );
+  assert.equal(events.length, 3);
+  assert.equal(events[0].seq, seg0Seq);
+  assert.equal((events[0].payload as Record<string, unknown>).text, "Searching now.");
+  assert.equal(events[1].kind, "tool_round");
+  assert.equal(events[2].kind, "message");
+  assert.equal((events[2].payload as Record<string, unknown>).text, "Found 3 scenes.");
+
+  const finalized = finalizeAcpTurnEvents(events, {
+    runId: "acp-run-seg",
+    stopReason: "end_turn",
+    state,
+    fallbackSeq: seq++,
+  });
+  assert.equal(finalized.length, 3);
+  assert.equal(finalized[0].kind, "message");
+  assert.equal((finalized[0].payload as Record<string, unknown>).text, "Searching now.");
+  assert.equal(finalized[1].kind, "tool_round");
+  assert.equal(finalized[2].kind, "conclusion");
+  assert.equal((finalized[2].payload as Record<string, unknown>).text, "Found 3 scenes.");
 });

@@ -671,6 +671,7 @@ export const settings: Messages["settings"] = {
     errorExeRequired: "実行ファイルの絶対パスを入力してください。",
     errorNotAbsolute: "絶対パスを指定してください。",
     errorUnsafePath: "パスに不正な制御文字またはシェル記号が含まれています。",
+    errorPathTraversal: "パスに親ディレクトリ参照（..）を含めることはできません。",
     errorInvalidArgs: "起動引数の形式が不正です（引用符の閉じを確認してください）。",
   },
 };

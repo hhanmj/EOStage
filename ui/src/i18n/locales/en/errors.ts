@@ -37,6 +37,12 @@ export const errors: Messages["errors"] = {
     LANDSAT_PUBLIC_ASSET_FROZEN_EVIDENCE_INVALID: "The frozen search record for this Landsat scene failed the pre-download check. Search again, then retry",
     LANDSAT_PUBLIC_ASSET_REQUEST_DUPLICATE: "A download request for this Landsat scene is already in progress. Please wait",
     LANDSAT_PUBLIC_ASSET_CANCELLED: "Download preparation for this Landsat scene was cancelled",
+    ACP_PROBE_FAILED: "Local ACP agent handshake probe failed. Check the executable path and sign-in status",
+    ACP_SESSION_START_FAILED: "Failed to start local ACP agent session. Check the workspace folder and adapter",
+    ACP_SESSION_PROMPT_FAILED: "Local ACP agent failed to run the prompt",
+    ACP_SESSION_CANCEL_FAILED: "Failed to cancel the local ACP agent run",
+    ACP_PERMISSION_RESPOND_FAILED: "Failed to send permission decision to the local ACP agent",
+    ACP_SESSION_CLOSE_FAILED: "Failed to close the local ACP agent session",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "Sign in to CDSE to continue. Save your Copernicus Data Space account in Settings; with saved credentials the app opens a session automatically.",

@@ -21,6 +21,15 @@ export const ACP_CONFIG_STORAGE_KEY = "eostage.acp.config.v1";
 export const ACP_SESSION_TRACK_STORAGE_KEY = "eostage.agent.sessionExecutionTracks.v1";
 export const ACP_CONFIG_CHANGED_EVENT = "eostage:acp-config-changed";
 export const ACP_CHANNEL_PREFIX = "acp:";
+export const ACP_UI_SESSION_PREFIX = "acp-ui-";
+
+/**
+ * Returns true when `sessionId` is a synthetic frontend-only ACP UI session ID
+ * (`acp-ui-*`) that must never be sent to native `bridge.agent.*` endpoints.
+ */
+export function isSyntheticAcpUiSessionId(sessionId: string | null | undefined): boolean {
+  return typeof sessionId === "string" && sessionId.startsWith(ACP_UI_SESSION_PREFIX);
+}
 
 export type BuiltinAcpAdapterId = Exclude<AcpAdapterId, "custom">;
 
@@ -93,7 +102,15 @@ export interface AcpPickerAdapterItem {
   displayName: string;
   status: AcpHealthStatus;
   protocolVersion?: number;
+  /** Resolved executable path for display (discovered/probed or overridden). */
+  resolvedExecutable?: string;
+  /** Explicit user-configured executable override (or custom adapter executable). */
+  customExecutableOverride?: string;
+  /** Explicit user-configured args override (or custom adapter args). */
+  customArgsOverride?: string[];
+  /** Display executable path (alias of resolvedExecutable for backward compatibility). */
   executable?: string;
+  /** Display args list (for UI preview only, not automatically sent as customArgs). */
   args?: string[];
   enabled: boolean;
 }
@@ -218,12 +235,14 @@ export function acpAdapterDisplayName(
 
 /**
  * Validates a user-provided ACP executable path (mirrors Rust host guards
- * without touching the filesystem). Rejects relative paths, control chars,
- * shell operators, and empty strings.
+ * without touching the filesystem). Rejects relative paths, `..` traversal
+ * segments, control chars, shell operators, and empty strings.
  */
 export function validateCustomAcpExecutable(
   rawPath: string,
-): { ok: true; normalized: string } | { ok: false; code: "empty" | "not_absolute" | "unsafe_chars" } {
+):
+  | { ok: true; normalized: string }
+  | { ok: false; code: "empty" | "not_absolute" | "unsafe_chars" | "invalidTraversal" } {
   const trimmed = rawPath.trim();
   if (!trimmed) {
     return { ok: false, code: "empty" };
@@ -235,6 +254,10 @@ export function validateCustomAcpExecutable(
   const isWindowsAbs = /^[A-Za-z]:[\\/]/.test(trimmed);
   if (!isPosixAbs && !isWindowsAbs) {
     return { ok: false, code: "not_absolute" };
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.some((seg) => seg === "..")) {
+    return { ok: false, code: "invalidTraversal" };
   }
   return { ok: true, normalized: trimmed };
 }
@@ -346,14 +369,20 @@ export function buildAcpPickerAdapters(
     if (!enabled) continue;
     // Include adapters that are discovered, ready, auth_required, missing_adapter, or overridden.
     if (status === "not_installed" && !hasOverride) continue;
+    const resolvedExecutable =
+      entry?.executableOverride?.trim() || probe?.resolvedExecutable || found?.executable;
+    const customExecutableOverride = entry?.executableOverride?.trim() || undefined;
+    const customArgsOverride = entry?.argsOverride?.length ? entry.argsOverride : undefined;
     items.push({
       channelId: buildAcpChannelId(preset.id),
       adapterId: preset.id,
       displayName: found?.displayName || preset.displayName,
       status,
       ...(typeof probe?.protocolVersion === "number" ? { protocolVersion: probe.protocolVersion } : {}),
-      executable: entry?.executableOverride || probe?.resolvedExecutable || found?.executable,
-      args: entry?.argsOverride?.length ? entry.argsOverride : probe?.resolvedArgs ?? found?.args ?? [],
+      ...(resolvedExecutable ? { resolvedExecutable, executable: resolvedExecutable } : {}),
+      ...(customExecutableOverride ? { customExecutableOverride } : {}),
+      ...(customArgsOverride ? { customArgsOverride } : {}),
+      args: customArgsOverride ?? probe?.resolvedArgs ?? found?.args ?? [],
       enabled: true,
     });
   }
@@ -368,6 +397,9 @@ export function buildAcpPickerAdapters(
       displayName: custom.displayName,
       status: probe?.status ?? "auth_required",
       ...(typeof probe?.protocolVersion === "number" ? { protocolVersion: probe.protocolVersion } : {}),
+      resolvedExecutable: custom.executable,
+      customExecutableOverride: custom.executable,
+      ...(custom.args.length > 0 ? { customArgsOverride: custom.args } : {}),
       executable: custom.executable,
       args: custom.args,
       enabled: true,
@@ -375,6 +407,30 @@ export function buildAcpPickerAdapters(
   }
 
   return items;
+}
+
+/**
+ * Builds optional `customExecutable` / `customArgs` fields for `acpSessionStart`.
+ * Built-in adapters without explicit user overrides return `{}` so the Rust host
+ * can reuse its cached `probed_launches` resolution.
+ */
+export function buildAcpSessionStartLaunchOverrides(
+  adapter: AcpPickerAdapterItem,
+): { customExecutable?: string; customArgs?: string[] } {
+  if (adapter.adapterId === "custom") {
+    const exe = (adapter.customExecutableOverride || adapter.resolvedExecutable || adapter.executable || "").trim();
+    const args = adapter.customArgsOverride ?? adapter.args;
+    return {
+      ...(exe ? { customExecutable: exe } : {}),
+      ...(args && args.length > 0 ? { customArgs: args } : {}),
+    };
+  }
+  const overrideExe = adapter.customExecutableOverride?.trim();
+  const overrideArgs = adapter.customArgsOverride;
+  return {
+    ...(overrideExe ? { customExecutable: overrideExe } : {}),
+    ...(overrideArgs && overrideArgs.length > 0 ? { customArgs: overrideArgs } : {}),
+  };
 }
 
 export interface TrackSwitchEvaluation {

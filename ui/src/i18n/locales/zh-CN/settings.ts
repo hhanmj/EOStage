@@ -806,6 +806,7 @@ export const settings = {
     errorExeRequired: "请填写可执行文件绝对路径。",
     errorNotAbsolute: "必须使用绝对路径。",
     errorUnsafePath: "路径包含非法控制字符或 shell 符号。",
+    errorPathTraversal: "路径不能包含上级目录穿越段（..）。",
     errorInvalidArgs: "启动参数格式无效（请检查引号是否闭合）。",
   },
 } as const;

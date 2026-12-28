@@ -92,12 +92,16 @@ test("LocalAcpAgentsSection renders 4 presets with statuses, probes handshake, v
     assert.ok(view.getByTestId("acp-adapter-row-gemini_cli").textContent?.includes("37 ms"));
   });
 
-  // Path override rejects relative path and accepts absolute path
+  // Path override rejects relative path, rejects .. traversal, and accepts absolute path
   fireEvent.click(view.getByTestId("acp-expand-gemini_cli"));
   const overrideInput = view.getByTestId("acp-override-input-gemini_cli") as HTMLInputElement;
   fireEvent.change(overrideInput, { target: { value: "./bad-relative" } });
   fireEvent.click(view.getByTestId("acp-save-override-gemini_cli"));
   assert.ok(view.getByRole("alert"));
+
+  fireEvent.change(overrideInput, { target: { value: "/opt/homebrew/../bin/gemini" } });
+  fireEvent.click(view.getByTestId("acp-save-override-gemini_cli"));
+  assert.ok(view.getByRole("alert").textContent?.includes(".."));
 
   fireEvent.change(overrideInput, { target: { value: "/opt/homebrew/bin/gemini-custom" } });
   fireEvent.click(view.getByTestId("acp-save-override-gemini_cli"));
