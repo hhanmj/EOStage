@@ -791,7 +791,12 @@ export type GacosPlanOptions = {
   manual_dates?: string[];
   hour?: number;
   minute?: number;
-  source_kind?: "online_selected" | "local" | "mixed" | string;
+  source_kind?: "online_selected" | "online_batch" | "local" | "mixed" | string;
+  import_scope?: "all" | "selected";
+  predicate?: Record<string, unknown> | null;
+  excluded_item_ids?: string[];
+  extra_scenes?: Array<Record<string, unknown>>;
+  expand_aoi_to_scenes?: boolean;
   selected_scene_ids?: string[];
   snapshot_scenes?: SceneRow[];
   local_sources?: Array<string | Json>;
@@ -3033,6 +3038,23 @@ export async function planApplicationS1BurstSafe(
   }
   const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
   return computeLocalS1BurstSafePlan(request);
+}
+
+export async function lookupApplicationS1BurstEsdNeighbors(
+  request: import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupRequest,
+): Promise<
+  | import("./desktopShellBridge").DesktopS1BurstEsdNeighborLookupResponse
+  | DesktopApplicationError
+> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.lookupS1BurstEsdNeighbors === "function") {
+    return bridge.lookupS1BurstEsdNeighbors(request);
+  }
+  return {
+    ok: false,
+    code: "S1_BURST_ESD_LOOKUP_UNAVAILABLE",
+    error: "ASF ESD neighbor lookup is unavailable in this environment.",
+  };
 }
 
 export async function planApplicationLocalS1BurstSafe(
@@ -6651,6 +6673,8 @@ function mockAsfPlan(): Json {
 export interface DemExportOptions {
   convertToWgs84Ellipsoid?: boolean;
   exportSarscape?: boolean;
+  /** Allow an explicit companion bbox (e.g. expanded S1 Burst .SAFE union) that differs from the current Store working AOI. */
+  allowExplicitBboxOverride?: boolean;
 }
 
 function resolveDemExportFlags(
@@ -8249,18 +8273,55 @@ async function startTauriDemForCurrentAoi(
 ): Promise<DemTaskCommandResult> {
   const context = await getContext();
   if (!context.ok) return context;
-  const aoi = await exactOperationAoi(context);
-  if (!aoi.ok) return aoi;
-  if (expectedBbox) {
-    const requested = [expectedBbox.west, expectedBbox.east, expectedBbox.south, expectedBbox.north];
-    const authoritative = [aoi.bbox.west, aoi.bbox.east, aoi.bbox.south, aoi.bbox.north];
-    if (!requested.every(Number.isFinite) || requested.some((value, index) => value !== authoritative[index])) {
+  const allowExplicitOverride = options?.allowExplicitBboxOverride === true && Boolean(expectedBbox);
+  let explicitBboxPayload: [number, number, number, number] | undefined;
+  let aoiGeometry: Record<string, unknown> = {};
+  let aoiName = "Companion DEM Extent";
+  if (allowExplicitOverride && expectedBbox) {
+    const coords: [number, number, number, number] = [
+      expectedBbox.west,
+      expectedBbox.south,
+      expectedBbox.east,
+      expectedBbox.north,
+    ];
+    if (!coords.every(Number.isFinite) || expectedBbox.west >= expectedBbox.east || expectedBbox.south >= expectedBbox.north) {
       return {
         ok: false,
-        error: "DEM 显式 bbox 与当前 Store 权威 AOI 不一致，请重新从当前 AOI 发起任务",
-        code: "DEM_AOI_BBOX_STALE",
+        error: "伴随 DEM 显式空间范围无效",
+        code: "V3_APPLICATION_INVALID_REQUEST",
       };
     }
+    explicitBboxPayload = coords;
+    aoiGeometry = {
+      type: "Polygon",
+      coordinates: [[
+        [expectedBbox.west, expectedBbox.south],
+        [expectedBbox.east, expectedBbox.south],
+        [expectedBbox.east, expectedBbox.north],
+        [expectedBbox.west, expectedBbox.north],
+        [expectedBbox.west, expectedBbox.south],
+      ]],
+    };
+    const existingAoi = await exactOperationAoi(context);
+    if (existingAoi.ok && existingAoi.display_name.trim()) {
+      aoiName = existingAoi.display_name.trim();
+    }
+  } else {
+    const aoi = await exactOperationAoi(context);
+    if (!aoi.ok) return aoi;
+    if (expectedBbox) {
+      const requested = [expectedBbox.west, expectedBbox.east, expectedBbox.south, expectedBbox.north];
+      const authoritative = [aoi.bbox.west, aoi.bbox.east, aoi.bbox.south, aoi.bbox.north];
+      if (!requested.every(Number.isFinite) || requested.some((value, index) => value !== authoritative[index])) {
+        return {
+          ok: false,
+          error: "DEM 显式 bbox 与当前 Store 权威 AOI 不一致，请重新从当前 AOI 发起任务",
+          code: "DEM_AOI_BBOX_STALE",
+        };
+      }
+    }
+    aoiGeometry = (recordValue(aoi.geometry) ?? {}) as Record<string, unknown>;
+    aoiName = aoi.display_name.trim();
   }
   const identity = formalDemIdentity(dataset, provider);
   if (!identity) {
@@ -8294,8 +8355,8 @@ async function startTauriDemForCurrentAoi(
     task_id: taskId,
     dataset: identity.dataset,
     provider: identity.provider,
-    aoi_geojson: (recordValue(aoi.geometry) ?? {}) as Record<string, unknown>,
-    aoi_name: aoi.display_name.trim(),
+    aoi_geojson: aoiGeometry,
+    aoi_name: aoiName,
     output_root: root,
     convert: flags.convertToWgs84Ellipsoid || flags.exportSarscape,
     convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
@@ -8304,6 +8365,7 @@ async function startTauriDemForCurrentAoi(
     // native scheduler from its persisted limit, never by this request field.
     concurrency: 1,
     created_at: new Date().toISOString(),
+    ...(explicitBboxPayload ? { explicit_bbox: explicitBboxPayload } : {}),
   });
 }
 

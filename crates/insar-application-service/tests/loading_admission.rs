@@ -168,6 +168,8 @@ fn options() -> UnifiedCreateTaskOptions {
         reacquire_requested: false,
         reconstruct_safe: false,
         enforce_esd_min_bursts: false,
+        group_by_track_subdir: false,
+        extra_s1_esd_bursts: Vec::new(),
     }
 }
 
@@ -443,6 +445,8 @@ fn s1_safe_loading_admission_admits_reconstruct_safe_burst_and_preserves_metadat
                 reacquire_requested: false,
                 reconstruct_safe: true,
                 enforce_esd_min_bursts: true,
+                group_by_track_subdir: false,
+                extra_s1_esd_bursts: Vec::new(),
             },
             &AllowPreflight,
         )

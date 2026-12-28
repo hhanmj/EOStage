@@ -513,8 +513,7 @@ impl TaskStore {
             .snapshot
             .candidates
             .iter()
-            .filter_map(|item| item.metadata.get("source_item_id"))
-            .filter_map(Value::as_str)
+            .filter_map(crate::repository::batch_bound_source_item_id)
             .collect::<BTreeSet<_>>();
         if source_ids.len() != request.source_item_ids.len()
             || !source_ids.is_subset(&batch_ids)
@@ -549,11 +548,8 @@ impl TaskStore {
             ));
         }
         for item in &request.task_items {
-            let source_item_id = item
-                .metadata
-                .get("source_item_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
+            let source_item_id =
+                crate::repository::batch_bound_source_item_id(item).ok_or_else(|| {
                     StoreError::invalid("explicit appended item lacks its source item ID")
                 })?;
             if !source_ids.contains(source_item_id) {

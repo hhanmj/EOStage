@@ -352,7 +352,11 @@ export function setSavedCompanionDemPreference(resourceId: string, enabled: bool
 export async function startCompanionDemForExplicitBbox(
   bbox: Bbox,
   outputDir: string,
-  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  options: {
+    convertToWgs84Ellipsoid: boolean;
+    exportSarscape: boolean;
+    allowExplicitBboxOverride?: boolean;
+  },
   startDemDownloadBboxFn: (
     west: number,
     east: number,
@@ -363,7 +367,11 @@ export async function startCompanionDemForExplicitBbox(
     keySource: string,
     convert: boolean,
     provider: string,
-    options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+    options: {
+      convertToWgs84Ellipsoid: boolean;
+      exportSarscape: boolean;
+      allowExplicitBboxOverride?: boolean;
+    },
   ) => Promise<{ ok: boolean; code?: string | null; error?: string | null }>,
 ): Promise<{ ok: boolean; code?: string | null; error?: string | null }> {
   const anyGisWork = options.convertToWgs84Ellipsoid || options.exportSarscape;
@@ -708,6 +716,35 @@ export function extractSceneBbox(scene: SceneRow): Bbox | null {
 }
 
 /**
+ * 构造强类型的全批次并集外包框合成 SceneRow（使用标准 footprint_bbox，供 extractSceneBbox 识别）
+ */
+export function buildAllMatchUnionEnvelopeScene(
+  bbox?: readonly number[] | null
+): SceneRow | null {
+  if (
+    !Array.isArray(bbox) ||
+    bbox.length !== 4 ||
+    !bbox.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    return null;
+  }
+  const [west, south, east, north] = bbox;
+  if (west >= east || south >= north) {
+    return null;
+  }
+  return {
+    scene_id: "all-matching-union-envelope",
+    footprint_bbox: {
+      west,
+      south,
+      east,
+      north,
+      crs: "EPSG:4326",
+    },
+  } as SceneRow;
+}
+
+/**
  * 从 SceneRow 列表中提取外包框
  */
 export function scenesCoverageBbox(scenes: SceneRow[]): Bbox | null {
@@ -738,25 +775,34 @@ export function clampBboxToMaxSpan(bbox: Bbox, maxSpanDegrees = 9.8): Bbox {
 }
 
 /**
- * 根据所选模式计算有效的辅助数据范围 Bbox
+ * 根据所选模式计算有效的辅助数据范围 Bbox。
+ * 当 `options.envelopeScenes === true`（例如 Sentinel-1 Burst 启用 `.SAFE` 重构并补齐相邻 Burst）时，
+ * 始终将所有最终有效影像的外包框并入结果，确保伴随 DEM / GACOS 100% 包络最终 `.SAFE` 空间范围，
+ * 且不缩小原有研究区 AOI。
  */
 export function resolveAuxiliaryExtent(
   mode: AuxiliaryExtentMode,
   studyArea: Bbox | number[] | null,
   scenes: SceneRow[],
-  customRedrawBbox?: Bbox | number[] | null
+  customRedrawBbox?: Bbox | number[] | null,
+  options?: { envelopeScenes?: boolean }
 ): Bbox | null {
   const normalizedStudyArea = normalizeBbox(studyArea);
   const normalizedCustom = normalizeBbox(customRedrawBbox);
+  const scBbox = scenesCoverageBbox(scenes);
+  let baseExtent: Bbox | null;
   if (mode === "redraw_on_map" && normalizedCustom) {
-    return normalizedCustom;
+    baseExtent = normalizedCustom;
+  } else if (mode === "scene_coverage") {
+    baseExtent = scBbox || normalizedStudyArea;
+  } else {
+    // study_area 模式：若有 studyArea 则带轻微缓冲（或直接使用）
+    baseExtent = normalizedStudyArea || scBbox;
   }
-  if (mode === "scene_coverage") {
-    const scBbox = scenesCoverageBbox(scenes);
-    return scBbox || normalizedStudyArea;
+  if (options?.envelopeScenes && scBbox) {
+    return unionBboxes([baseExtent, scBbox]);
   }
-  // study_area 模式：若有 studyArea 则带轻微缓冲（或直接使用）
-  return normalizedStudyArea || scenesCoverageBbox(scenes);
+  return baseExtent;
 }
 
 /**
@@ -779,15 +825,32 @@ export function bboxToPolygonGeojson(bbox: Bbox): Record<string, unknown> {
 }
 
 /**
- * 根据辅助数据范围模式解析用于 GACOS / DEM 的 GeoJSON 几何体
+ * 根据辅助数据范围模式解析用于 GACOS / DEM 的 GeoJSON 几何体。
+ * 当 `options.envelopeScenes === true` 时，返回严格包络研究区与所有最终有效 Burst 并集的外包多边形。
  */
 export function resolveAuxiliaryExtentGeojson(
   mode: AuxiliaryExtentMode,
   studyAreaGeometry: Record<string, unknown> | null | undefined,
   studyAreaBbox: Bbox | number[] | null | undefined,
-  scenes: SceneRow[]
+  scenes: SceneRow[],
+  options?: { envelopeScenes?: boolean }
 ): Record<string, unknown> | null {
   const MAX_SAFE_GACOS_SPAN = 9.8;
+  if (options?.envelopeScenes) {
+    const scBbox = scenesCoverageBbox(scenes);
+    const aoiBbox =
+      normalizeBbox(studyAreaBbox) ??
+      (studyAreaGeometry && Object.keys(studyAreaGeometry).length > 0
+        ? geojsonToBbox(studyAreaGeometry)
+        : null);
+    const merged =
+      mode === "scene_coverage"
+        ? (scBbox ?? aoiBbox)
+        : unionBboxes([aoiBbox, scBbox]);
+    if (merged) {
+      return bboxToPolygonGeojson(clampBboxToMaxSpan(merged, MAX_SAFE_GACOS_SPAN));
+    }
+  }
   if (mode === "study_area" && studyAreaGeometry && Object.keys(studyAreaGeometry).length > 0) {
     const geomBbox = geojsonToBbox(studyAreaGeometry);
     if (
@@ -810,7 +873,7 @@ export function resolveAuxiliaryExtentGeojson(
       return bboxToPolygonGeojson(clampBboxToMaxSpan(geomBbox, MAX_SAFE_GACOS_SPAN));
     }
   }
-  const extent = resolveAuxiliaryExtent(mode, studyAreaBbox ?? null, scenes);
+  const extent = resolveAuxiliaryExtent(mode, studyAreaBbox ?? null, scenes, undefined, options);
   if (extent) {
     return bboxToPolygonGeojson(clampBboxToMaxSpan(extent, MAX_SAFE_GACOS_SPAN));
   }

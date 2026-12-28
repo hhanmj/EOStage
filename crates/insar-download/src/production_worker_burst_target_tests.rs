@@ -158,3 +158,63 @@ fn a_burst_asset_outside_the_direct_layout_is_refused() {
         );
     }
 }
+
+#[test]
+fn burst_assets_with_track_subdir_land_in_isolated_track_subfolders() {
+    let root = "fixture-burst-output";
+    let mut track84 = burst_asset_work(
+        "S1_084_179123_IW1_20261006T054934_VV_A25C-BURST",
+        "0.tiff",
+        root,
+    );
+    track84.item.metadata.insert(
+        insar_core::S1_TRACK_SUBDIR_KEY.to_owned(),
+        json!("T084_ASC"),
+    );
+    let mut track11 = burst_asset_work(
+        "S1_011_051200_IW2_20261006T054934_VV_B33D-BURST",
+        "0.tiff",
+        root,
+    );
+    track11.item.metadata.insert(
+        insar_core::S1_TRACK_SUBDIR_KEY.to_owned(),
+        json!("T011_DESC"),
+    );
+
+    let p84 = plan_work_target(&track84, "0.tiff").unwrap();
+    let p11 = plan_work_target(&track11, "0.tiff").unwrap();
+    assert_eq!(
+        p84,
+        std::path::Path::new(root)
+            .join("T084_ASC")
+            .join("S1_084_179123_IW1_20261006T054934_VV_A25C-BURST")
+            .join("0.tiff")
+    );
+    assert_eq!(
+        p11,
+        std::path::Path::new(root)
+            .join("T011_DESC")
+            .join("S1_011_051200_IW2_20261006T054934_VV_B33D-BURST")
+            .join("0.tiff")
+    );
+}
+
+#[test]
+fn burst_assets_reject_unsafe_track_subdir_traversal() {
+    let root = "fixture-burst-output";
+    for bad in ["../escape", "T084/ASC", "T084\\ASC", "CON", ""] {
+        let mut work = burst_asset_work(
+            "S1_084_179123_IW1_20261006T054934_VV_A25C-BURST",
+            "0.tiff",
+            root,
+        );
+        work.item
+            .metadata
+            .insert(insar_core::S1_TRACK_SUBDIR_KEY.to_owned(), json!(bad));
+        assert_eq!(
+            plan_work_target(&work, "0.tiff").unwrap_err().code(),
+            "V3_INVALID_TARGET_PATH",
+            "expected unsafe track subdir {bad:?} to be rejected"
+        );
+    }
+}

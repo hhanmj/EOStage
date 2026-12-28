@@ -226,11 +226,40 @@ where
         });
     }
 
-    let mut grouped: BTreeMap<(Platform, u32), Vec<BurstMetadata>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(Option<String>, Platform, u32), Vec<BurstMetadata>> =
+        BTreeMap::new();
     for pair in &prepared.pairs {
         if should_abort() {
             return None;
         }
+        let track_subdir = match pair
+            .metadata
+            .get(insar_core::S1_TRACK_SUBDIR_KEY)
+            .and_then(Value::as_str)
+        {
+            Some(sub) => {
+                if !insar_core::is_valid_s1_track_subdir(sub) {
+                    return Some(CompletedS1BurstSafeSynthesis {
+                        task_id: prepared.task_id.clone(),
+                        occurred_at,
+                        events: vec![PendingSynthesisEvent {
+                            status: "fallback_separate",
+                            group_key: "all".to_owned(),
+                            static_code: Some("S1_BURST_SAFE_IO"),
+                        }],
+                        outcome: S1BurstSafeSynthesisOutcome {
+                            deliverables: Vec::new(),
+                            fallback_groups: vec![(
+                                "all".to_owned(),
+                                "S1_BURST_SAFE_IO".to_owned(),
+                            )],
+                        },
+                    });
+                }
+                Some(sub.to_owned())
+            }
+            None => None,
+        };
         let selector = build_burst_selector(
             pair.source_item_id.as_deref(),
             &pair.metadata,
@@ -239,7 +268,7 @@ where
         match parse_asf_burst_xml_file(&pair.xml_path, &pair.tiff_path, &selector) {
             Ok(meta) => {
                 grouped
-                    .entry((meta.platform, meta.mission_data_take_id))
+                    .entry((track_subdir, meta.platform, meta.mission_data_take_id))
                     .or_default()
                     .push(meta);
             }
@@ -272,14 +301,30 @@ where
     let mut fallback_groups = Vec::new();
     let mut events = Vec::new();
 
-    for ((platform, mission_data_take_id), bursts) in grouped {
+    for ((track_subdir, platform, mission_data_take_id), bursts) in grouped {
         if should_abort() {
             return None;
         }
-        let group_key = format!("{}:{mission_data_take_id:06}", platform.as_str());
+        let group_key = match track_subdir.as_deref() {
+            Some(sub) => format!("{sub}:{}:{mission_data_take_id:06}", platform.as_str()),
+            None => format!("{}:{mission_data_take_id:06}", platform.as_str()),
+        };
+        let target_output_root = match track_subdir.as_deref() {
+            Some(sub) => prepared.output_root.join(sub),
+            None => prepared.output_root.clone(),
+        };
         let assembly_result = plan_burst_topology(bursts, &planner_options).and_then(|plan| {
+            if track_subdir.is_some() {
+                std::fs::create_dir_all(&target_output_root).map_err(|source| S1SafeError::Io {
+                    context: format!(
+                        "create S1 track subdirectory {}",
+                        target_output_root.display()
+                    ),
+                    source,
+                })?;
+            }
             let safe_dir =
-                match assemble_safe_product(&plan, &prepared.output_root, &assemble_options) {
+                match assemble_safe_product(&plan, &target_output_root, &assemble_options) {
                     Ok(report) => {
                         verify_safe_directory(&report.safe_dir)?;
                         report.safe_dir
