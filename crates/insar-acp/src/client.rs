@@ -16,7 +16,7 @@ use crate::protocol::{
     SessionPromptResponse, SessionUpdateNotification, ACP_PROTOCOL_VERSION,
 };
 use crate::transport::{AcpTransport, InboundRequest};
-use crate::{AcpError, AcpResult};
+use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(20);
@@ -27,7 +27,9 @@ pub fn validate_session_cwd(cwd: &Path) -> AcpResult<String> {
     if !cwd.is_absolute() {
         return Err(AcpError::InvalidCwd("cwd must be absolute".into()));
     }
-    let canonical = std::fs::canonicalize(cwd).map_err(|e| AcpError::InvalidCwd(e.to_string()))?;
+    let canonical = strip_verbatim_prefix(
+        &std::fs::canonicalize(cwd).map_err(|e| AcpError::InvalidCwd(e.to_string()))?,
+    );
     if !canonical.is_dir() || canonical.parent().is_none() {
         return Err(AcpError::InvalidCwd(
             "cwd must be a non-root directory".into(),
@@ -38,6 +40,7 @@ pub fn validate_session_cwd(cwd: &Path) -> AcpResult<String> {
         .map(PathBuf::from);
     if home
         .and_then(|h| std::fs::canonicalize(h).ok())
+        .map(|h| strip_verbatim_prefix(&h))
         .is_some_and(|h| canonical == h)
     {
         return Err(AcpError::InvalidCwd("cwd must not be user home".into()));

@@ -8,6 +8,8 @@ pub mod process;
 pub mod protocol;
 pub mod transport;
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 use thiserror::Error;
 
@@ -20,6 +22,24 @@ pub use protocol::*;
 pub use transport::*;
 
 pub type AcpResult<T> = Result<T, AcpError>;
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...`,
+/// `\\?\UNC\server\share`, case-insensitively) returned by `std::fs::canonicalize`
+/// so external child processes and ACP wire payloads receive standard paths.
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(after_verbatim) = s.strip_prefix(r"\\?\") {
+        if after_verbatim
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"unc\"))
+        {
+            return PathBuf::from(format!(r"\\{}", &after_verbatim[4..]));
+        }
+        return PathBuf::from(after_verbatim);
+    }
+    path.to_path_buf()
+}
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -54,4 +74,37 @@ pub enum AcpError {
     ProcessTree(String),
     #[error("ACP cancelled")]
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_case_and_non_verbatim() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\alice\workspace")),
+            PathBuf::from(r"C:\Users\alice\workspace")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\fileserver\share\project")),
+            PathBuf::from(r"\\fileserver\share\project")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\unc\fileserver\share\project")),
+            PathBuf::from(r"\\fileserver\share\project")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\Unc\fileserver\share\project")),
+            PathBuf::from(r"\\fileserver\share\project")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\alice\workspace")),
+            PathBuf::from(r"C:\Users\alice\workspace")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/Users/alice/workspace")),
+            PathBuf::from("/Users/alice/workspace")
+        );
+    }
 }

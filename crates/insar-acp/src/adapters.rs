@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{AcpError, AcpResult};
+use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const MAX_CUSTOM_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -143,8 +143,9 @@ pub fn validate_custom_executable(path: &Path, args: &[String]) -> AcpResult<(Pa
             )));
         }
     }
-    let canonical =
-        std::fs::canonicalize(path).map_err(|e| AcpError::InvalidExecutable(e.to_string()))?;
+    let canonical = strip_verbatim_prefix(
+        &std::fs::canonicalize(path).map_err(|e| AcpError::InvalidExecutable(e.to_string()))?,
+    );
     let meta =
         std::fs::metadata(&canonical).map_err(|e| AcpError::InvalidExecutable(e.to_string()))?;
     if !meta.is_file() {

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::protocol::{PermissionOptionKind, RequestPermissionParams, RequestPermissionResponse};
-use crate::{AcpError, AcpResult};
+use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const AUTO_APPROVE_MAX_BYTES: u64 = 20 * 1_000_000_000;
 pub const MAX_OPTION_ID_LEN: usize = 128;
@@ -262,17 +262,6 @@ pub fn evaluate_permission(
             reject_option_id: reject,
             downgrade_reasons: reasons,
         }),
-    }
-}
-
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
     }
 }
 

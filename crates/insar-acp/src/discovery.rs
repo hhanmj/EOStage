@@ -12,7 +12,7 @@ use crate::adapters::{builtin_adapters, AcpAdapterId, AcpAdapterSpec};
 use crate::client::AcpClient;
 use crate::process::AcpProcessSpec;
 use crate::protocol::{InitializeResponse, ACP_ERROR_AUTH_REQUIRED};
-use crate::{AcpError, AcpResult};
+use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -32,7 +32,28 @@ pub struct DiscoveredAdapter {
     pub status: AcpHealthStatus,
     pub executable: Option<PathBuf>,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_path: Option<PathBuf>,
     pub detail: Option<String>,
+}
+
+impl DiscoveredAdapter {
+    /// Returns the original `.cmd` shim path when discovered via a Windows npm
+    /// shim, or otherwise the resolved executable path.
+    pub fn probe_target(&self) -> Option<&Path> {
+        self.shim_path.as_deref().or(self.executable.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterProbeResult {
+    pub status: AcpHealthStatus,
+    pub initialize_response: Option<InitializeResponse>,
+    pub latency_ms: u64,
+    pub detail: Option<String>,
+    /// Resolved `(program, args)` launch pair (e.g. `(node.exe, [entry_js, ...winning_args])`
+    /// for Windows `.cmd` shims, or `(executable, winning_args)` for direct binaries).
+    pub launch: Option<(PathBuf, Vec<String>)>,
 }
 
 /// Pure-Rust deterministic PATH augmentation (no `zsh -lic`; rejects `.`,
@@ -231,10 +252,14 @@ pub fn resolve_windows_cmd_launch(
         .parent()
         .ok_or_else(|| AcpError::InvalidExecutable("shim has no parent dir".into()))?;
     let raw_entry = parse_windows_npm_cmd_shim(shim_path, &std::fs::read_to_string(shim_path)?)?;
-    let canon_nm = std::fs::canonicalize(shim_dir.join("node_modules"))
-        .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim node_modules: {e}")))?;
-    let canon_entry = std::fs::canonicalize(&raw_entry)
-        .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim entrypoint: {e}")))?;
+    let canon_nm = strip_verbatim_prefix(
+        &std::fs::canonicalize(shim_dir.join("node_modules"))
+            .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim node_modules: {e}")))?,
+    );
+    let canon_entry = strip_verbatim_prefix(
+        &std::fs::canonicalize(&raw_entry)
+            .map_err(|e| AcpError::InvalidExecutable(format!("invalid shim entrypoint: {e}")))?,
+    );
     if !canon_entry.starts_with(&canon_nm) || !canon_entry.is_file() {
         return Err(AcpError::InvalidExecutable(
             "shim entrypoint escapes node_modules or is not a file".into(),
@@ -248,7 +273,9 @@ pub fn resolve_windows_cmd_launch(
 
     let colocated_node = shim_dir.join("node.exe");
     let node_exe = if colocated_node.is_file() && !is_world_writable(&colocated_node) {
-        std::fs::canonicalize(&colocated_node).unwrap_or(colocated_node)
+        std::fs::canonicalize(&colocated_node)
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or(colocated_node)
     } else {
         find_binary_in_dirs("node", search_dirs)
             .ok_or_else(|| AcpError::InvalidExecutable("node not found".into()))?
@@ -275,7 +302,11 @@ pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         for n in &names {
             let cand = dir.join(n);
             if cand.is_file() && !is_world_writable(&cand) {
-                return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
+                return Some(
+                    std::fs::canonicalize(&cand)
+                        .map(|p| strip_verbatim_prefix(&p))
+                        .unwrap_or(cand),
+                );
             }
         }
     }
@@ -303,6 +334,7 @@ fn discover_one(spec: &AcpAdapterSpec, dirs: &[PathBuf]) -> DiscoveredAdapter {
                     status: AcpHealthStatus::Ready,
                     executable: Some(node_exe),
                     args: argv,
+                    shim_path: Some(exe),
                     detail: None,
                 },
                 Err(e) => DiscoveredAdapter {
@@ -310,6 +342,7 @@ fn discover_one(spec: &AcpAdapterSpec, dirs: &[PathBuf]) -> DiscoveredAdapter {
                     status: AcpHealthStatus::Error,
                     executable: None,
                     args: Vec::new(),
+                    shim_path: Some(exe),
                     detail: Some(e.to_string()),
                 },
             };
@@ -319,6 +352,7 @@ fn discover_one(spec: &AcpAdapterSpec, dirs: &[PathBuf]) -> DiscoveredAdapter {
             status: AcpHealthStatus::Ready,
             executable: Some(exe),
             args: default_args,
+            shim_path: None,
             detail: None,
         };
     }
@@ -336,6 +370,7 @@ fn discover_one(spec: &AcpAdapterSpec, dirs: &[PathBuf]) -> DiscoveredAdapter {
         status,
         executable: None,
         args: Vec::new(),
+        shim_path: None,
         detail: Some(spec.install_hint.to_owned()),
     }
 }
@@ -393,68 +428,144 @@ pub async fn probe_acp_health(
     }
 }
 
+fn prefix_args_before_default(args: &[String], default_args: &[&str]) -> usize {
+    if default_args.is_empty() {
+        return args.len();
+    }
+    if args.len() >= default_args.len() {
+        let split = args.len() - default_args.len();
+        if args[split..]
+            .iter()
+            .zip(default_args.iter())
+            .all(|(a, b)| a == b)
+        {
+            return split;
+        }
+    }
+    args.len()
+}
+
+async fn probe_with_prefix(
+    adapter_spec: &AcpAdapterSpec,
+    program: &Path,
+    prefix_args: &[String],
+    search_dirs: &[PathBuf],
+    probe_timeout: Duration,
+) -> AdapterProbeResult {
+    let build_spec = |raw_args: &[&str]| -> (AcpProcessSpec, Vec<String>) {
+        let mut final_args = Vec::with_capacity(prefix_args.len() + raw_args.len());
+        final_args.extend(prefix_args.iter().cloned());
+        final_args.extend(raw_args.iter().map(|s| (*s).to_owned()));
+        let mut proc_spec = AcpProcessSpec::new(program.to_path_buf(), final_args.clone());
+        proc_spec.path_override = join_search_dirs_as_path(search_dirs);
+        (proc_spec, final_args)
+    };
+
+    let (primary_spec, primary_args) = build_spec(adapter_spec.default_args);
+    let (status, resp, ms, detail) = probe_acp_health(&primary_spec, probe_timeout).await;
+    if status != AcpHealthStatus::Error || adapter_spec.legacy_args.is_empty() {
+        return AdapterProbeResult {
+            status,
+            initialize_response: resp,
+            latency_ms: ms,
+            detail,
+            launch: Some((program.to_path_buf(), primary_args)),
+        };
+    }
+
+    let (legacy_spec, legacy_args) = build_spec(adapter_spec.legacy_args);
+    let (l_status, l_resp, l_ms, l_detail) = probe_acp_health(&legacy_spec, probe_timeout).await;
+    if matches!(
+        l_status,
+        AcpHealthStatus::Ready | AcpHealthStatus::AuthRequired
+    ) {
+        return AdapterProbeResult {
+            status: l_status,
+            initialize_response: l_resp,
+            latency_ms: ms.saturating_add(l_ms),
+            detail: l_detail,
+            launch: Some((program.to_path_buf(), legacy_args)),
+        };
+    }
+
+    AdapterProbeResult {
+        status,
+        initialize_response: resp,
+        latency_ms: ms,
+        detail,
+        launch: Some((program.to_path_buf(), primary_args)),
+    }
+}
+
 /// Probes an adapter using `spec.default_args`, automatically retrying with
 /// `spec.legacy_args` (e.g. Gemini CLI `--experimental-acp`) if primary fails
 /// with an error such as an unsupported flag or immediate transport close.
+///
+/// When `executable` is a Windows `.cmd` npm shim, resolves `(node.exe, [entry_js])`
+/// once and preserves both `program` and `entry_js` across primary and legacy probes,
+/// returning the winning `(program, final_args)` launch tuple.
 pub async fn probe_adapter_with_fallback(
     adapter_spec: &AcpAdapterSpec,
     executable: &Path,
     search_dirs: &[PathBuf],
     probe_timeout: Duration,
-) -> (
-    AcpHealthStatus,
-    Option<InitializeResponse>,
-    u64,
-    Option<String>,
-    Vec<String>,
-) {
-    let build_spec = |raw_args: &[&str]| -> AcpResult<(AcpProcessSpec, Vec<String>)> {
-        let args: Vec<String> = raw_args.iter().map(|s| (*s).to_owned()).collect();
-        let (program, final_args) = if is_cmd_shim(executable) {
-            resolve_windows_cmd_launch(executable, &args, search_dirs)?
-        } else {
-            (executable.to_path_buf(), args)
+) -> AdapterProbeResult {
+    let (program, prefix_args) = if is_cmd_shim(executable) {
+        match resolve_windows_cmd_launch(executable, &[], search_dirs) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return AdapterProbeResult {
+                    status: AcpHealthStatus::Error,
+                    initialize_response: None,
+                    latency_ms: 0,
+                    detail: Some(e.to_string()),
+                    launch: None,
+                };
+            }
+        }
+    } else {
+        (executable.to_path_buf(), Vec::new())
+    };
+    probe_with_prefix(
+        adapter_spec,
+        &program,
+        &prefix_args,
+        search_dirs,
+        probe_timeout,
+    )
+    .await
+}
+
+/// Probes a [`DiscoveredAdapter`] while preserving Windows `.cmd` shim resolution
+/// (or any pre-resolved prefix args such as `entry_js`) across `default_args` and
+/// `legacy_args` fallback.
+pub async fn probe_discovered_adapter(
+    adapter_spec: &AcpAdapterSpec,
+    discovered: &DiscoveredAdapter,
+    search_dirs: &[PathBuf],
+    probe_timeout: Duration,
+) -> AdapterProbeResult {
+    if let Some(shim) = discovered.shim_path.as_deref() {
+        return probe_adapter_with_fallback(adapter_spec, shim, search_dirs, probe_timeout).await;
+    }
+    let Some(exe) = discovered.executable.as_deref() else {
+        return AdapterProbeResult {
+            status: discovered.status,
+            initialize_response: None,
+            latency_ms: 0,
+            detail: discovered.detail.clone(),
+            launch: None,
         };
-        let mut proc_spec = AcpProcessSpec::new(program, final_args.clone());
-        proc_spec.path_override = join_search_dirs_as_path(search_dirs);
-        Ok((proc_spec, final_args))
     };
-
-    let (primary_spec, primary_args) = match build_spec(adapter_spec.default_args) {
-        Ok(pair) => pair,
-        Err(e) => {
-            return (
-                AcpHealthStatus::Error,
-                None,
-                0,
-                Some(e.to_string()),
-                Vec::new(),
-            )
-        }
-    };
-    let (status, resp, ms, detail) = probe_acp_health(&primary_spec, probe_timeout).await;
-    if status != AcpHealthStatus::Error || adapter_spec.legacy_args.is_empty() {
-        return (status, resp, ms, detail, primary_args);
-    }
-
-    if let Ok((legacy_spec, legacy_args)) = build_spec(adapter_spec.legacy_args) {
-        let (l_status, l_resp, l_ms, l_detail) =
-            probe_acp_health(&legacy_spec, probe_timeout).await;
-        if matches!(
-            l_status,
-            AcpHealthStatus::Ready | AcpHealthStatus::AuthRequired
-        ) {
-            return (
-                l_status,
-                l_resp,
-                ms.saturating_add(l_ms),
-                l_detail,
-                legacy_args,
-            );
-        }
-    }
-
-    (status, resp, ms, detail, primary_args)
+    let prefix_len = prefix_args_before_default(&discovered.args, adapter_spec.default_args);
+    probe_with_prefix(
+        adapter_spec,
+        exe,
+        &discovered.args[..prefix_len],
+        search_dirs,
+        probe_timeout,
+    )
+    .await
 }
 
 pub fn join_search_dirs_as_path(dirs: &[PathBuf]) -> Option<OsString> {

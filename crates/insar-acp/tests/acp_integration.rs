@@ -324,9 +324,12 @@ fn mock_agent_entrypoint() {
 }
 
 #[test]
+#[ignore = "helper entrypoint invoked by probe_adapter_with_fallback tests"]
 fn mock_agent_legacy_ok() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--exact")
+    if args.iter().any(|a| a == "--ignored")
+        && args.iter().any(|a| a == "--quiet")
+        && args.iter().any(|a| a == "--exact")
         && args.iter().any(|a| a == "mock_agent_legacy_ok")
         && args.iter().any(|a| a == "--nocapture")
         && args.iter().any(|a| a == "--test-threads=1")
@@ -531,7 +534,7 @@ async fn oversize_frame_bad_version_auth_probe_cancel_escalation_and_legacy_fall
     assert_eq!(status, AcpHealthStatus::AuthRequired);
     assert!(resp.is_none());
 
-    // 4. P1-3: probe_adapter_with_fallback retries legacy_args when primary fails.
+    // 4. P1-1 / P1-3: probe_adapter_with_fallback retries legacy_args when primary fails.
     let fallback_spec = AcpAdapterSpec {
         id: AcpAdapterId::GeminiCli,
         display_name: "Gemini CLI",
@@ -539,6 +542,8 @@ async fn oversize_frame_bad_version_auth_probe_cancel_escalation_and_legacy_fall
         fallback_cli_names: &[],
         default_args: &["--acp"],
         legacy_args: &[
+            "--ignored",
+            "--quiet",
             "--exact",
             "mock_agent_legacy_ok",
             "--nocapture",
@@ -547,11 +552,82 @@ async fn oversize_frame_bad_version_auth_probe_cancel_escalation_and_legacy_fall
         install_hint: "",
     };
     let exe = std::env::current_exe().expect("current_exe");
-    let (fb_status, fb_resp, _, _, used_args) =
-        probe_adapter_with_fallback(&fallback_spec, &exe, &[], Duration::from_secs(5)).await;
-    assert_eq!(fb_status, AcpHealthStatus::Ready);
-    assert!(fb_resp.is_some());
+    let fb = probe_adapter_with_fallback(&fallback_spec, &exe, &[], Duration::from_secs(5)).await;
+    assert_eq!(fb.status, AcpHealthStatus::Ready);
+    assert!(fb.initialize_response.is_some());
+    let (fb_prog, used_args) = fb.launch.expect("fallback launch");
+    assert_eq!(fb_prog, exe);
     assert!(used_args.iter().any(|a| a == "mock_agent_legacy_ok"));
+
+    // 4b. P1-1: Windows .cmd shim probing & legacy_args fallback preserve both
+    // node.exe program and entry_js across probe_adapter_with_fallback and
+    // probe_discovered_adapter without leaking `\\?\` prefixes.
+    let shim_dir = tmp.path().join("cmd_probe_fallback");
+    let shim_js_dir = shim_dir.join("node_modules/@google/gemini cli/dist");
+    std::fs::create_dir_all(&shim_js_dir).expect("shim_js_dir");
+    let shim_entry = shim_js_dir.join("index.js");
+    std::fs::write(&shim_entry, "console.log('mock');").expect("shim_entry");
+    let shim_node = shim_dir.join("node.exe");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&exe, &shim_node).expect("symlink node.exe");
+    #[cfg(not(unix))]
+    std::fs::copy(&exe, &shim_node).expect("copy node.exe");
+    let shim_file = shim_dir.join("gemini.cmd");
+    std::fs::write(
+        &shim_file,
+        "\"%dp0%\\node.exe\" \"%dp0%\\node_modules\\@google\\gemini cli\\dist\\index.js\" %*",
+    )
+    .expect("write gemini.cmd");
+
+    let shim_probe =
+        probe_adapter_with_fallback(&fallback_spec, &shim_file, &[], Duration::from_secs(5)).await;
+    assert_eq!(shim_probe.status, AcpHealthStatus::Ready);
+    assert!(shim_probe.initialize_response.is_some());
+    let (shim_prog, shim_args) = shim_probe.launch.expect("shim fallback launch");
+    assert!(!shim_prog.to_string_lossy().starts_with(r"\\?\"));
+    assert!(!shim_args[0].starts_with(r"\\?\"));
+    assert!(shim_args[0].ends_with("index.js"));
+    assert!(shim_args.iter().any(|a| a == "mock_agent_legacy_ok"));
+
+    let discovered_with_shim = DiscoveredAdapter {
+        adapter_id: AcpAdapterId::GeminiCli,
+        status: AcpHealthStatus::Ready,
+        executable: Some(shim_prog.clone()),
+        args: vec![shim_args[0].clone(), "--acp".into()],
+        shim_path: Some(shim_file.clone()),
+        detail: None,
+    };
+    assert_eq!(
+        discovered_with_shim.probe_target(),
+        Some(shim_file.as_path())
+    );
+    let disc_probe = probe_discovered_adapter(
+        &fallback_spec,
+        &discovered_with_shim,
+        &[],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(disc_probe.status, AcpHealthStatus::Ready);
+    assert_eq!(
+        disc_probe.launch,
+        Some((shim_prog.clone(), shim_args.clone()))
+    );
+
+    // Even without shim_path, probe_discovered_adapter preserves pre-resolved entry_js.
+    let discovered_no_shim = DiscoveredAdapter {
+        shim_path: None,
+        ..discovered_with_shim
+    };
+    let disc_probe_no_shim = probe_discovered_adapter(
+        &fallback_spec,
+        &discovered_no_shim,
+        &[],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(disc_probe_no_shim.status, AcpHealthStatus::Ready);
+    assert_eq!(disc_probe_no_shim.launch, Some((shim_prog, shim_args)));
 
     // 5. P1-4: cancel_with_timeout escalates when prompt hangs past deadline.
     let (mut hang_client, _u3, _i3) =
@@ -810,10 +886,14 @@ fn permission_matrix_confinement_raw_input_redaction_and_windows_shim() {
     std::fs::write(&real_shim, spaced_cmd).expect("gemini.cmd");
     let (node_path, argv) =
         resolve_windows_cmd_launch(&real_shim, &["--acp".into()], &[]).expect("resolve cmd");
+    assert!(!node_path.to_string_lossy().starts_with(r"\\?\"));
+    assert!(!argv[0].starts_with(r"\\?\"));
     assert_eq!(
-        node_path,
+        std::fs::canonicalize(&node_path).expect("canon resolved node"),
         std::fs::canonicalize(&colocated_node).expect("canon node")
     );
     assert_eq!(argv.len(), 2);
     assert_eq!(argv[1], "--acp");
+    let validated_cwd = validate_session_cwd(&ws).expect("validate_session_cwd");
+    assert!(!validated_cwd.starts_with(r"\\?\"));
 }
