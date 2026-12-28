@@ -292,9 +292,10 @@ export function CodeRunnerPanel({
         const approvalId = typeof inspectRes?.approval_id === "string" ? inspectRes.approval_id : "";
 
         if (blockedReasons.length > 0 || !approvalId) {
+          const firstErrorFinding = geeFindings.find((f) => f.severity.toUpperCase() === "ERROR")?.message;
           const reason = blockedReasons.length > 0
             ? blockedReasons.join("; ")
-            : (typeof inspectRes?.error === "string" && inspectRes.error) || "GEE script inspection did not issue an approval token";
+            : firstErrorFinding || geeFindings[0]?.message || "GEE script inspection did not issue an approval token";
           updateScriptSession(targetWs, targetScriptId, (prev) => ({
             ...prev,
             findings: geeFindings,
