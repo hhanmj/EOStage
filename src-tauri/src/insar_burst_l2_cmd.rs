@@ -184,13 +184,20 @@ pub(crate) fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf
             &format!("{label} must be a non-empty path without control characters."),
         ));
     }
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    let normalized = crate::workspace_commands::strip_windows_verbatim_disk_prefix(trimmed)
+        .map_err(|_| {
+            shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                &format!("{label} must not use UNC or device path prefixes."),
+            )
+        })?;
+    if normalized.starts_with("\\\\") || normalized.starts_with("//") {
         return Err(shell_err(
             "INSAR_L2_UNSAFE_PATH",
             &format!("{label} must not use UNC or device path prefixes."),
         ));
     }
-    let path = PathBuf::from(trimmed);
+    let path = PathBuf::from(&normalized);
     if !path.is_absolute() {
         return Err(shell_err(
             "INSAR_L2_UNSAFE_PATH",
@@ -2158,6 +2165,27 @@ mod tests {
         assert_ne!(
             derive_multi_subswath_slug(&pipe_a, "20250105", "20250117", "VV"),
             derive_multi_subswath_slug(&pipe_b, "20250105", "20250117", "VV"),
+        );
+    }
+
+    #[test]
+    fn validate_input_file_path_strips_windows_verbatim_disk_and_rejects_unc_and_device() {
+        for bad in [
+            r"\\?\UNC\server\share\file.h5",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\file.h5",
+            "//server/share/file.h5",
+        ] {
+            let err = validate_input_file_path("test", bad).expect_err("must reject UNC/device");
+            assert_eq!(err.code, "INSAR_L2_UNSAFE_PATH");
+        }
+        // Verbatim local drive prefix is stripped rather than rejected as UNC/device.
+        let res = validate_input_file_path("test", r"\\?\C:\nonexistent\file.h5");
+        let err = res.expect_err("non-existent path should fail after prefix stripping");
+        let detail = format!("{err:?}");
+        assert!(
+            !detail.contains("UNC or device"),
+            "unexpected UNC/device rejection: {detail}"
         );
     }
 }

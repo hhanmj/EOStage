@@ -958,6 +958,11 @@ fn run_worker_sync_with_logs(
             "NISAR_GUNW_DEM_REQUIRED_FOR_HEIGHT_CORR" => "NISAR_GUNW_DEM_REQUIRED_FOR_HEIGHT_CORR",
             "NISAR_GUNW_UNSUPPORTED_CRS" => "NISAR_GUNW_UNSUPPORTED_CRS",
             "NISAR_GUNW_HDF5_INVALID" => "NISAR_GUNW_HDF5_INVALID",
+            "NISAR_GSLC_EMPTY_STACK" => "NISAR_GSLC_EMPTY_STACK",
+            "NISAR_GSLC_INVALID_PAIR_DATES" => "NISAR_GSLC_INVALID_PAIR_DATES",
+            "NISAR_GSLC_MIXED_UTM" => "NISAR_GSLC_MIXED_UTM",
+            "NISAR_GSLC_MIXED_ORBIT_DIRECTION" => "NISAR_GSLC_MIXED_ORBIT_DIRECTION",
+            "NISAR_GSLC_MIXED_WAVELENGTH" => "NISAR_GSLC_MIXED_WAVELENGTH",
             _ => "INSAR_WORKER_ERROR",
         };
         return Err(insar_err(leaked_code, msg));
@@ -1246,8 +1251,53 @@ pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
     ]
 }
 
+/// Verifies that `aligned/clip_manifest.json` belongs to the expected source kind and input dir
+/// so switching between HyP3, NISAR GUNW, and NISAR GSLC in the same workspace never reuses stale `aligned/`.
+fn clip_manifest_matches_source(
+    aligned_dir: &Path,
+    expected_source_kind: &str,
+    expected_input_dir: Option<&Path>,
+) -> bool {
+    let manifest_path = aligned_dir.join("clip_manifest.json");
+    if !manifest_path.is_file() {
+        return false;
+    }
+    let Ok(txt) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return false;
+    };
+    match val.get("source_kind").and_then(|v| v.as_str()) {
+        Some(kind) => {
+            if kind != expected_source_kind {
+                return false;
+            }
+        }
+        None => {
+            // Legacy clip_manifest.json without `source_kind` only applies to HyP3.
+            if expected_source_kind != "hyp3" {
+                return false;
+            }
+        }
+    }
+    if let (Some(recorded), Some(expected)) = (
+        val.get("source_input_dir").and_then(|v| v.as_str()),
+        expected_input_dir,
+    ) {
+        let rec_canon =
+            fs::canonicalize(Path::new(recorded)).unwrap_or_else(|_| PathBuf::from(recorded));
+        let exp_canon = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+        if rec_canon != exp_canon {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolves the effective input directory explicitly scoped to the active source kind
-/// so cross-source workspace reuse can never mix HyP3 `aligned/` with NISAR `nisar_gunw_adapted/`.
+/// so cross-source workspace reuse can never mix HyP3 `aligned/`, NISAR GUNW `nisar_gunw_adapted/`,
+/// and NISAR GSLC stacks.
 pub(crate) fn locate_effective_input_root_for_source(
     input_dir: &Path,
     workspace_dir: &Path,
@@ -1262,8 +1312,10 @@ pub(crate) fn locate_effective_input_root_for_source(
         }
         return input_dir.to_path_buf();
     }
+    let is_nisar_gslc = is_nisar_gslc_mintpy_dir(input_dir);
+    let expected_kind = if is_nisar_gslc { "nisar_gslc" } else { "hyp3" };
     let aligned = workspace_dir.join("aligned");
-    if aligned.join("clip_manifest.json").is_file() {
+    if clip_manifest_matches_source(&aligned, expected_kind, Some(input_dir)) {
         return aligned;
     }
     for sub in ["interferograms", "hyp3"] {
@@ -1286,14 +1338,21 @@ pub(crate) fn locate_effective_input_root_for_source(
 
 pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
     let cfg_path = workspace_dir.join("mintpy").join("smallbaselineApp.cfg");
-    let cfg_is_nisar = fs::read_to_string(&cfg_path)
-        .ok()
+    let cfg_txt = fs::read_to_string(&cfg_path).ok();
+    let cfg_is_nisar_gunw = cfg_txt
+        .as_deref()
         .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gunw"));
-    if cfg_is_nisar {
+    if cfg_is_nisar_gunw {
         return locate_effective_input_root_for_source(input_dir, workspace_dir, true);
     }
+    let cfg_is_nisar_gslc = cfg_txt
+        .as_deref()
+        .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gslc"));
+    if cfg_is_nisar_gslc || is_nisar_gslc_mintpy_dir(input_dir) {
+        return locate_effective_input_root_for_source(input_dir, workspace_dir, false);
+    }
     let aligned = workspace_dir.join("aligned");
-    if aligned.join("clip_manifest.json").is_file() {
+    if clip_manifest_matches_source(&aligned, "hyp3", Some(input_dir)) {
         return aligned;
     }
     for sub in ["interferograms", "hyp3"] {
@@ -3120,7 +3179,13 @@ pub fn clip_align_workspace(
         .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建对齐目录失败: {e}")))?;
     let coh_path = workspace_dir.join("coherenceSpatialAvg.txt");
 
+    let source_kind = if is_nisar_gslc_mintpy_dir(&input_dir) {
+        "nisar_gslc"
+    } else {
+        "hyp3"
+    };
     let cfg = serde_json::json!({
+        "source_kind": source_kind,
         "input_dir": input_dir.to_string_lossy().to_string(),
         "aligned_dir": aligned_dir.to_string_lossy().to_string(),
         "coherence_table_path": coh_path.to_string_lossy().to_string(),
@@ -3301,6 +3366,79 @@ pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Detect whether `dir` (or its depth-1 / depth-2 container non-symlink pair subdirectories)
+/// holds a NISAR L2 GSLC `mintpy_ready` stack exported by `insar_burst_l2::nisar_gslc`.
+pub(crate) fn is_nisar_gslc_mintpy_dir(dir: &Path) -> bool {
+    fn dir_has_nisar_marker(d: &Path) -> bool {
+        let Ok(rd) = fs::read_dir(d) else {
+            return false;
+        };
+        for entry in rd.flatten().take(128) {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            if name.ends_with("_nisar_mintpy_meta.json") {
+                return true;
+            }
+            if name.ends_with(".rsc") && meta.len() <= 65_536 {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    if txt.lines().any(|line| {
+                        let up = line.trim().to_ascii_uppercase();
+                        up.starts_with("PLATFORM") && up.contains("NISAR")
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    if dir_has_nisar_marker(dir) {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten().take(256) {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if dir_has_nisar_marker(&p) {
+            return true;
+        }
+        let cname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if matches!(cname.as_str(), "interferograms" | "hyp3" | "aligned") {
+            if let Ok(sub_rd) = fs::read_dir(&p) {
+                for sub_entry in sub_rd.flatten().take(256) {
+                    let sp = sub_entry.path();
+                    let Ok(smeta) = fs::symlink_metadata(&sp) else {
+                        continue;
+                    };
+                    if smeta.file_type().is_symlink() || !smeta.is_dir() {
+                        continue;
+                    }
+                    if dir_has_nisar_marker(&sp) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn run_pipeline_with_events(
     runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
@@ -3317,6 +3455,7 @@ pub fn run_pipeline_with_events(
     let nisar_gunw_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
     let is_nisar_gunw_input =
         !nisar_gunw_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
+    let is_nisar_gslc_input = !is_nisar_gunw_input && is_nisar_gslc_mintpy_dir(&input_dir);
     let nisar_adapter_cfg = if is_nisar_gunw_input {
         let companion_dem =
             crate::nisar_l2_adapter::discover_companion_dem(&input_dir, &workspace_dir)
@@ -3593,7 +3732,15 @@ pub fn run_pipeline_with_events(
                 );
             }
         } else if (req.params.auto_clip_align || needs_clip)
-            && !aligned_dir.join("clip_manifest.json").is_file()
+            && !clip_manifest_matches_source(
+                &aligned_dir,
+                if is_nisar_gslc_input {
+                    "nisar_gslc"
+                } else {
+                    "hyp3"
+                },
+                Some(&input_dir),
+            )
         {
             status.current_step = Some("clip_align".to_owned());
             status.updated_at = Utc::now().to_rfc3339();
@@ -3619,8 +3766,14 @@ pub fn run_pipeline_with_events(
                 },
             );
 
+            let clip_source_kind = if is_nisar_gslc_input {
+                "nisar_gslc"
+            } else {
+                "hyp3"
+            };
             let clip_t0 = Instant::now();
             let clip_cfg = serde_json::json!({
+                "source_kind": clip_source_kind,
                 "input_dir": input_dir.to_string_lossy().to_string(),
                 "aligned_dir": aligned_dir.to_string_lossy().to_string(),
                 "coherence_table_path": workspace_dir.join("coherenceSpatialAvg.txt").to_string_lossy().to_string(),
@@ -3714,7 +3867,7 @@ pub fn run_pipeline_with_events(
             persist_run_status(&mintpy_dir, &status);
             runtime.record_status(&run_key, &status);
             (Some(cfg_hash), Some(cfg_tropo), Some(cfg_set))
-        } else if is_nisar_gunw_input {
+        } else if is_nisar_gunw_input || is_nisar_gslc_input {
             let rel_root = compute_relative_glob_root(&mintpy_dir, &effective_input);
             let manifest = crate::nisar_l2_adapter::read_adaptation_manifest(&effective_input);
             let has_conncomp_any = any_pair_has_layer(&effective_input, CONNCOMP_SUFFIXES);
@@ -3768,6 +3921,7 @@ pub fn run_pipeline_with_events(
                     mask_dataset: &mask_dataset,
                     mask_thresh,
                     tropo_method: &tropo_method,
+                    is_gslc: is_nisar_gslc_input,
                     solid_earth_tides,
                     deramp: &deramp,
                     topographic_residual,
@@ -3997,6 +4151,14 @@ pub fn run_pipeline_with_events(
                     obj.insert("source_kind".to_owned(), serde_json::json!("nisar_gunw"));
                     obj.insert(
                         "nisar_adapted_dir".to_owned(),
+                        serde_json::json!(effective_input.to_string_lossy().to_string()),
+                    );
+                }
+            } else if *step == "load_data" && is_nisar_gslc_input {
+                if let Some(obj) = stage_cfg.as_object_mut() {
+                    obj.insert("source_kind".to_owned(), serde_json::json!("nisar_gslc"));
+                    obj.insert(
+                        "nisar_gslc_dir".to_owned(),
                         serde_json::json!(effective_input.to_string_lossy().to_string()),
                     );
                 }
@@ -6916,6 +7078,169 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert_eq!(err.code, "INSAR_UNSAFE_PATH");
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn is_nisar_gslc_mintpy_dir_detects_meta_and_rsc_only_for_nisar() {
+        let base = temp_test_dir("nisar_gslc_detect");
+        let s1_dir = base.join("s1_hyp3");
+        let s1_pair = s1_dir.join("S1AA_20260101_20260113");
+        fs::create_dir_all(&s1_pair).unwrap();
+        fs::write(
+            s1_pair.join("S1AA_20260101_20260113.rsc"),
+            "PLATFORM SENTINEL-1\n",
+        )
+        .unwrap();
+        assert!(!is_nisar_gslc_mintpy_dir(&s1_dir));
+
+        let nisar_meta_dir = base.join("nisar_meta");
+        let nm_pair = nisar_meta_dir.join("NISAR_20260112_20260124");
+        fs::create_dir_all(&nm_pair).unwrap();
+        fs::write(
+            nm_pair.join("NISAR_20260112_20260124_nisar_mintpy_meta.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(is_nisar_gslc_mintpy_dir(&nisar_meta_dir));
+
+        let nisar_rsc_dir = base.join("nisar_rsc");
+        let nr_pair = nisar_rsc_dir.join("NISAR_20260112_20260124");
+        fs::create_dir_all(&nr_pair).unwrap();
+        fs::write(
+            nr_pair.join("NISAR_20260112_20260124_unw_phase.tif.rsc"),
+            "PLATFORM NISAR\nWAVELENGTH 0.2384035\n",
+        )
+        .unwrap();
+        assert!(is_nisar_gslc_mintpy_dir(&nisar_rsc_dir));
+
+        // Depth-2 container subdirectories (`interferograms/*`, `hyp3/*`, `aligned/*`) must be detected.
+        let depth2 = base.join("nisar_depth2");
+        let d2_pair = depth2
+            .join("interferograms")
+            .join("NISAR_20260112_20260124");
+        fs::create_dir_all(&d2_pair).unwrap();
+        fs::write(
+            d2_pair.join("._NISAR_20260112_20260124_nisar_mintpy_meta.json"),
+            "garbage",
+        )
+        .unwrap();
+        // AppleDouble-only directory must NOT trigger false positive.
+        assert!(!is_nisar_gslc_mintpy_dir(&depth2));
+        fs::write(
+            d2_pair.join("NISAR_20260112_20260124_nisar_mintpy_meta.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(is_nisar_gslc_mintpy_dir(&depth2));
+
+        // Source isolation: NISAR GSLC input must NEVER reuse stale HyP3 `aligned/clip_manifest.json`.
+        let ws = base.join("shared_ws");
+        let aligned = ws.join("aligned");
+        fs::create_dir_all(&aligned).unwrap();
+        fs::write(
+            aligned.join("clip_manifest.json"),
+            r#"{"source_kind":"hyp3","pair_count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            locate_effective_input_root_for_source(&nisar_meta_dir, &ws, false),
+            nisar_meta_dir
+        );
+        assert_eq!(
+            locate_effective_input_root(&nisar_meta_dir, &ws),
+            nisar_meta_dir
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nisar_gslc_cfg_tag_prevents_gunw_fallback_on_nested_interferograms() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_nisar_gslc_cfg_root_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let input_dir = base.join("gslc_input");
+        let nested_pair = input_dir
+            .join("interferograms")
+            .join("NISAR_20260112_20260124");
+        fs::create_dir_all(&nested_pair).unwrap();
+        fs::write(
+            nested_pair.join("NISAR_20260112_20260124_unw_phase.tif"),
+            b"tif",
+        )
+        .unwrap();
+        fs::write(
+            nested_pair.join("NISAR_20260112_20260124_nisar_mintpy_meta.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let ws = base.join("ws");
+        let mintpy_dir = ws.join("mintpy");
+        let stale_gunw = ws.join("nisar_gunw_adapted");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        fs::create_dir_all(&stale_gunw).unwrap();
+        fs::write(
+            stale_gunw.join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME),
+            r#"{"schema_version":1,"pair_count":1}"#,
+        )
+        .unwrap();
+
+        let cfg = crate::nisar_l2_adapter::generate_nisar_mintpy_cfg(
+            &crate::nisar_l2_adapter::NisarMintpyCfgOptions {
+                rel_root: "../gslc_input/interferograms",
+                manifest: None,
+                has_conncomp_any: true,
+                has_lv_phi: false,
+                coh_based: true,
+                min_coh: 0.45,
+                keep_mst: true,
+                ref_lalo: "auto",
+                unwrap_method: "no",
+                unwrap_conn_comp_min_area: None,
+                unwrap_error_bridge_pts_radius: None,
+                unwrap_error_ramp: None,
+                weight_func: "var",
+                mask_dataset: "coherence",
+                mask_thresh: 0.4,
+                tropo_method: "no",
+                is_gslc: true,
+                solid_earth_tides: false,
+                deramp: "no",
+                topographic_residual: false,
+                topographic_residual_step_func_date: None,
+            },
+        );
+        assert!(cfg.contains("# EOStage-Source: nisar_l2_gslc"));
+        assert!(!cfg.contains("# EOStage-Source: nisar_l2_gunw"));
+        fs::write(mintpy_dir.join("smallbaselineApp.cfg"), cfg).unwrap();
+
+        // Even with stale `nisar_gunw_adapted/adaptation_manifest.json` present,
+        // GSLC nested `interferograms/` must never fall back into the GUNW branch.
+        assert_eq!(
+            locate_effective_input_root(&input_dir, &ws),
+            input_dir.join("interferograms")
+        );
+
+        // When `aligned/clip_manifest.json` matches `nisar_gslc` for this input_dir,
+        // `locate_effective_input_root` reuses `aligned/`.
+        let aligned = ws.join("aligned");
+        fs::create_dir_all(&aligned).unwrap();
+        fs::write(
+            aligned.join("clip_manifest.json"),
+            serde_json::json!({
+                "source_kind": "nisar_gslc",
+                "input_dir": input_dir.to_string_lossy().to_string(),
+                "pair_count": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(locate_effective_input_root(&input_dir, &ws), aligned);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

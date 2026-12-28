@@ -4,7 +4,9 @@ import {
   NISAR_GSLC_ALL_ERROR_CODES,
   NISAR_GSLC_ERROR_CODES,
   NISAR_GSLC_EXTRACTOR_ERROR_CODES,
+  NISAR_GSLC_IPC_ERROR_CODES,
   NISAR_GSLC_PROGRESS_EVENT,
+  cancelNisarGslcJob,
   extractNisarGslcErrorCode,
   isNisarGslcAllErrorCode,
   isNisarGslcErrorCode,
@@ -13,6 +15,7 @@ import {
   preflightNisarGslcPair,
   runNisarGslcPair,
   runNisarGslcSbas,
+  type NisarGslcCancelResponse,
   type NisarGslcPairResponse,
   type NisarGslcPreflightResponse,
   type NisarGslcProgressEvent,
@@ -20,10 +23,11 @@ import {
   type NisarGslcTransport,
 } from "./nisarGslcClient.ts";
 
-test("NISAR GSLC error code guards recognize all 6 grid codes and 3 extractor codes", () => {
+test("NISAR GSLC error code guards recognize all grid, extractor, and IPC codes", () => {
   assert.equal(NISAR_GSLC_ERROR_CODES.length, 6);
   assert.equal(NISAR_GSLC_EXTRACTOR_ERROR_CODES.length, 3);
-  assert.equal(NISAR_GSLC_ALL_ERROR_CODES.length, 9);
+  assert.equal(NISAR_GSLC_IPC_ERROR_CODES.length, 9);
+  assert.equal(NISAR_GSLC_ALL_ERROR_CODES.length, 18);
 
   for (const code of NISAR_GSLC_ERROR_CODES) {
     assert.equal(isNisarGslcErrorCode(code), true);
@@ -32,12 +36,22 @@ test("NISAR GSLC error code guards recognize all 6 grid codes and 3 extractor co
     assert.equal(extractNisarGslcErrorCode(new Error(`backend rejected: ${code}`)), code);
     assert.equal(extractNisarGslcErrorCode({ error_code: code }), code);
     assert.equal(extractNisarGslcErrorCode({ code }), code);
+    assert.equal(
+      extractNisarGslcErrorCode({ code: "GENERIC", message_key: "k", context: `detail: ${code}` }),
+      code,
+    );
   }
   for (const code of NISAR_GSLC_EXTRACTOR_ERROR_CODES) {
     assert.equal(isNisarGslcErrorCode(code), false);
     assert.equal(isNisarGslcAllErrorCode(code), true);
     assert.equal(extractNisarGslcErrorCode(new Error(`${code}: detail`)), code);
     assert.equal(extractNisarGslcErrorCode({ error_code: code }), code);
+  }
+  for (const code of NISAR_GSLC_IPC_ERROR_CODES) {
+    assert.equal(isNisarGslcErrorCode(code), false);
+    assert.equal(isNisarGslcAllErrorCode(code), true);
+    assert.equal(extractNisarGslcErrorCode({ code, message_key: "k", context: "msg" }), code);
+    assert.equal(extractNisarGslcErrorCode({ context: `wrapped ${code}` }), code);
   }
   assert.equal(isNisarGslcErrorCode("UNKNOWN_ERROR"), false);
   assert.equal(isNisarGslcAllErrorCode("UNKNOWN_ERROR"), false);
@@ -157,12 +171,15 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
     warnings: [],
   };
 
+  const mockCancel: NisarGslcCancelResponse = { cancelled: true };
+
   const transport: NisarGslcTransport = {
     invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
       calls.push({ command, args });
       if (command === "preflight_nisar_gslc_pair") return mockPreflight as T;
       if (command === "run_nisar_gslc_pair") return mockPair as T;
       if (command === "run_nisar_gslc_sbas") return mockSbas as T;
+      if (command === "cancel_nisar_gslc_job") return mockCancel as T;
       throw new Error(`unexpected command: ${command}`);
     },
   };
@@ -214,6 +231,10 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
   );
   assert.equal(sbas.pair_count, 3);
   assert.equal(calls[2]?.command, "run_nisar_gslc_sbas");
+
+  const cancelled = await cancelNisarGslcJob({ project_id: "proj-1" }, transport);
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(calls[3]?.command, "cancel_nisar_gslc_job");
 });
 
 test("fail-closed client validation rejects cross-pol, out-of-range WGS84 AOI, and blank SBAS paths", async () => {

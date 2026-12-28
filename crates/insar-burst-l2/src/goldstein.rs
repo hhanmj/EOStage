@@ -91,6 +91,20 @@ pub fn apply_goldstein_filter(
     valid_mask: &[bool],
     cfg: &GoldsteinConfig,
 ) -> Result<GoldsteinProduct, BurstL2Error> {
+    apply_goldstein_filter_cancellable(width, height, ifg_complex, coherence, valid_mask, cfg, None)
+}
+
+/// Same as [`apply_goldstein_filter`], polling `cancel` periodically (every 16 patches)
+/// so long-running Goldstein passes abort promptly when cancelled.
+pub fn apply_goldstein_filter_cancellable(
+    width: usize,
+    height: usize,
+    ifg_complex: &[Complex32],
+    coherence: &[f32],
+    valid_mask: &[bool],
+    cfg: &GoldsteinConfig,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<GoldsteinProduct, BurstL2Error> {
     cfg.validate()?;
     let total = width
         .checked_mul(height)
@@ -140,9 +154,17 @@ pub fn apply_goldstein_filter(
         patch_count: usize,
     }
 
+    let is_cancelled =
+        || -> bool { cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) };
+
     let patch_rows: Result<Vec<PatchRowResult>, BurstL2Error> = row_starts
         .par_iter()
         .map(|&r0| {
+            if is_cancelled() {
+                return Err(BurstL2Error::InvalidRequest(
+                    "NISAR_GSLC_CANCELLED: job cancelled by user".to_string(),
+                ));
+            }
             let band_h = n.min(height.saturating_sub(r0));
             let mut bands = vec![Complex64::new(0.0, 0.0); band_h * width];
             let mut weights = vec![0.0f64; band_h * width];
@@ -154,7 +176,12 @@ pub fn apply_goldstein_filter(
             let mut smooth_row = vec![0.0f64; n * n];
             let mut smooth = vec![0.0f64; n * n];
 
-            for &c0 in &col_starts {
+            for (col_idx, &c0) in col_starts.iter().enumerate() {
+                if col_idx % 16 == 0 && is_cancelled() {
+                    return Err(BurstL2Error::InvalidRequest(
+                        "NISAR_GSLC_CANCELLED: job cancelled by user".to_string(),
+                    ));
+                }
                 let mut valid_n = 0usize;
                 let mut coh_sum = 0.0f64;
                 for pr in 0..n {
