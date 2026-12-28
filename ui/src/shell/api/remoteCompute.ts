@@ -521,6 +521,66 @@ export function resolveRemoteEngineKind(
   return ENGINE_SLUG_TO_KIND[key] ?? null;
 }
 
+export type DolphinBandwidthMode = "opera_s1_cslc" | "nisar40_mhz" | "nisar20_mhz";
+export type DolphinPolarization = "VV" | "VH" | "HH" | "HV";
+
+export const DOLPHIN_BANDWIDTH_OPTIONS: ReadonlyArray<{
+  value: DolphinBandwidthMode;
+  sensor: string;
+  defaultPolarization: DolphinPolarization;
+}> = [
+  { value: "opera_s1_cslc", sensor: "opera-cslc", defaultPolarization: "VV" },
+  { value: "nisar40_mhz", sensor: "NISAR", defaultPolarization: "HH" },
+  { value: "nisar20_mhz", sensor: "NISAR", defaultPolarization: "HH" },
+];
+
+export const DOLPHIN_POLARIZATION_OPTIONS: ReadonlyArray<DolphinPolarization> = [
+  "VV",
+  "VH",
+  "HH",
+  "HV",
+];
+
+export function resolveDolphinSensor(bandwidthMode: DolphinBandwidthMode): string {
+  return (
+    DOLPHIN_BANDWIDTH_OPTIONS.find((opt) => opt.value === bandwidthMode)?.sensor ??
+    "opera-cslc"
+  );
+}
+
+export function deriveFreshRemoteRunDir(
+  baseOrPrevRunDir: string,
+  newRunId: string,
+  previousRunId?: string | null,
+): string {
+  const cleaned = baseOrPrevRunDir.trim().replace(/\/+$/, "");
+  const freshRun = newRunId.trim().replace(/^\/+|\/+$/g, "");
+  if (!cleaned) return "";
+  if (!freshRun) return cleaned;
+
+  const lastSlash = cleaned.lastIndexOf("/");
+  if (lastSlash < 0) return `${cleaned}/${freshRun}`;
+  const parent = lastSlash === 0 ? "" : cleaned.slice(0, lastSlash);
+  const basename = cleaned.slice(lastSlash + 1);
+  const prevTrimmed = previousRunId?.trim() || "";
+
+  const matchesPrevRunId =
+    prevTrimmed.length > 0 &&
+    (basename === prevTrimmed ||
+      basename === `remote_${prevTrimmed}` ||
+      basename === `remote-${prevTrimmed}` ||
+      basename === `insar_run_${prevTrimmed}` ||
+      basename === `insar_run-${prevTrimmed}` ||
+      basename === `run_${prevTrimmed}` ||
+      basename === `run-${prevTrimmed}`);
+  const looksLikeRunSegment = /^(?:remote|insar_run|run)[_-][A-Za-z0-9._-]+$/i.test(
+    basename,
+  );
+
+  const root = matchesPrevRunId || looksLikeRunSegment ? parent : cleaned;
+  return `${root}/${freshRun}`;
+}
+
 export function deriveIsce2TopsAuxOrbitDirs(opts: {
   zoneRRoot?: string | null;
   zoneRSlcDir?: string | null;

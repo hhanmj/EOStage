@@ -17,10 +17,13 @@ import { SpSelect } from "@/components/ui/SpSelect";
 import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
 import {
   DEFAULT_MAX_PULLBACK_BYTES,
+  DOLPHIN_BANDWIDTH_OPTIONS,
+  DOLPHIN_POLARIZATION_OPTIONS,
   MAX_PULLBACK_MB,
   REMOTE_ENGINE_OPTIONS,
   bboxWgs84ToSnwe,
   cancelRemoteComputeJob,
+  deriveFreshRemoteRunDir,
   deriveIsce2TopsAuxOrbitDirs,
   estimateRemoteResources,
   formatBytesCompact,
@@ -32,10 +35,13 @@ import {
   preflightRemoteCompute,
   pullbackRemoteComputeJob,
   registerRemotePullbackLayer,
+  resolveDolphinSensor,
   resolveRemoteEngineKind,
   snweToBboxWgs84,
   submitRemoteComputeJob,
   type ComputeJobState,
+  type DolphinBandwidthMode,
+  type DolphinPolarization,
   type InsarStackJobSpec,
   type RemoteInsarEngineKind,
   type RemoteJobRecord,
@@ -60,6 +66,8 @@ export const REMOTE_JOB_SPECS_STORAGE_KEY = "eostage.remoteCompute.jobSpecs.v1";
 
 interface PersistedJobSpecSnapshot {
   engine: RemoteInsarEngineKind;
+  sensor?: string;
+  engine_params?: Record<string, unknown>;
   zone_r_slc_dir: string;
   zone_r_dem_path: string;
   slurm_partition: string;
@@ -162,17 +170,25 @@ export function InsarRemoteComputePanel({
   const [engine, setEngine] = useState<RemoteInsarEngineKind>(
     resolveBindingEngine(remoteComputeBinding) ?? "isce2_tops_stack",
   );
+  const [dolphinBandwidthMode, setDolphinBandwidthMode] =
+    useState<DolphinBandwidthMode>("opera_s1_cslc");
+  const [dolphinPolarization, setDolphinPolarization] =
+    useState<DolphinPolarization>("VV");
+  const [runId, setRunId] = useState<string>(() => makeRunId());
   const [zoneRSlcDir, setZoneRSlcDir] = useState<string>(
     remoteComputeBinding?.zone_r_slc_dir?.trim() || "",
   );
   const [zoneRDemPath, setZoneRDemPath] = useState<string>(
     remoteComputeBinding?.zone_r_dem_path?.trim() || "",
   );
-  const [zoneWRunDir, setZoneWRunDir] = useState<string>(
-    remoteComputeBinding?.remote_work_root?.trim() ||
+  const [zoneWRunDir, setZoneWRunDir] = useState<string>(() => {
+    const rawRoot =
+      remoteComputeBinding?.remote_work_root?.trim() ||
       remoteComputeBinding?.zone_w_run_dir?.trim() ||
-      "",
-  );
+      "";
+    if (!rawRoot) return "";
+    return deriveFreshRemoteRunDir(rawRoot, runId, remoteComputeBinding?.last_run_id);
+  });
   const [slurmPartition, setSlurmPartition] = useState<string>(
     remoteComputeBinding?.slurm_partition?.trim() || "",
   );
@@ -183,7 +199,6 @@ export function InsarRemoteComputePanel({
   const [maxPullbackMb, setMaxPullbackMb] = useState<number>(
     Math.min(MAX_PULLBACK_MB, Math.round(DEFAULT_MAX_PULLBACK_BYTES / (1024 * 1024))),
   );
-  const [runId, setRunId] = useState<string>(() => makeRunId());
 
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightResult, setPreflightResult] = useState<RemotePreflightResponse | null>(null);
@@ -385,12 +400,22 @@ export function InsarRemoteComputePanel({
             zoneRRoot: slcTrimmed ? null : selectedProfile?.default_zone_r_root,
           })
         : null;
+    const isDolphin = engine === "opera_dolphin";
+    const resolvedSensor = isDolphin
+      ? resolveDolphinSensor(dolphinBandwidthMode)
+      : engineMeta.defaultSensor;
+    const resolvedEngineParams: Record<string, unknown> = isDolphin
+      ? {
+          bandwidth_mode: dolphinBandwidthMode,
+          polarization: dolphinPolarization,
+        }
+      : {};
     return {
       target_profile_id: selectedProfileId,
       project_id: effectiveProjectId,
       run_id: runId,
       engine,
-      sensor: engineMeta.defaultSensor,
+      sensor: resolvedSensor,
       aoi_bbox_snwe: aoiSnwe,
       zone_r_slc_dir: slcTrimmed,
       zone_r_dem_path: zoneRDemPath.trim(),
@@ -407,7 +432,7 @@ export function InsarRemoteComputePanel({
       mem_gb: Math.max(1, Math.trunc(memGb) || 1),
       gpus: Math.max(0, Math.trunc(gpus) || 0),
       walltime_hours: Math.max(1, Math.trunc(walltimeHours) || 1),
-      engine_params: {},
+      engine_params: resolvedEngineParams,
       run_remote_mintpy: false,
       max_pullback_bytes: clampedPullbackMb * 1024 * 1024,
     };
@@ -415,6 +440,8 @@ export function InsarRemoteComputePanel({
     aoiSnwe,
     clampedPullbackMb,
     cpusPerTask,
+    dolphinBandwidthMode,
+    dolphinPolarization,
     effectiveProjectId,
     engine,
     gpus,
@@ -504,6 +531,8 @@ export function InsarRemoteComputePanel({
 
       saveJobSpecSnapshot(handle.client_submission_token, {
         engine: handle.engine ?? spec.engine,
+        sensor: spec.sensor,
+        engine_params: spec.engine_params,
         zone_r_slc_dir: spec.zone_r_slc_dir,
         zone_r_dem_path: spec.zone_r_dem_path,
         slurm_partition: spec.slurm_partition,
@@ -664,13 +693,35 @@ export function InsarRemoteComputePanel({
               zoneRRoot: resolvedSlcDir ? null : profileZoneR,
             })
           : null;
+      const resolvedEngineParams: Record<string, unknown> =
+        savedSnap?.engine_params ??
+        (resolvedEngine === "opera_dolphin"
+          ? engine === "opera_dolphin"
+            ? {
+                bandwidth_mode: dolphinBandwidthMode,
+                polarization: dolphinPolarization,
+              }
+            : {
+                bandwidth_mode: "opera_s1_cslc",
+                polarization: "VV",
+              }
+          : {});
+      const resolvedSensor: string =
+        savedSnap?.sensor ??
+        (resolvedEngine === "opera_dolphin"
+          ? resolveDolphinSensor(
+              ((resolvedEngineParams.bandwidth_mode as DolphinBandwidthMode | undefined) ??
+                "opera_s1_cslc"),
+            )
+          : engineMeta.defaultSensor);
       const resolvedSpec: InsarStackJobSpec = {
         ...baseSpec,
         target_profile_id: activeJob.profile_id,
         project_id: activeJob.project_id,
         run_id: activeJob.run_id,
         engine: resolvedEngine,
-        sensor: engineMeta.defaultSensor,
+        sensor: resolvedSensor,
+        engine_params: resolvedEngineParams,
         zone_r_slc_dir: resolvedSlcDir,
         zone_r_dem_path:
           savedSnap?.zone_r_dem_path ||
@@ -816,6 +867,52 @@ export function InsarRemoteComputePanel({
               onChange={handleEngineChange}
             />
           </div>
+
+          {engine === "opera_dolphin" && (
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1 min-w-0">
+                <span className="block text-xs text-sp-text-secondary">
+                  {t("panels.insarRemote.dolphinModeLabel")}
+                </span>
+                <SpSelect
+                  data-testid="remote-panel-dolphin-mode-select"
+                  value={dolphinBandwidthMode}
+                  options={DOLPHIN_BANDWIDTH_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: t(`panels.insarRemote.dolphinModes.${opt.value}` as MessageKey),
+                  }))}
+                  onChange={(val) => {
+                    const nextMode = val as DolphinBandwidthMode;
+                    const modeMeta = DOLPHIN_BANDWIDTH_OPTIONS.find(
+                      (opt) => opt.value === nextMode,
+                    );
+                    setDolphinBandwidthMode(nextMode);
+                    if (modeMeta) {
+                      setDolphinPolarization(modeMeta.defaultPolarization);
+                    }
+                    setPreflightResult(null);
+                  }}
+                />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <span className="block text-xs text-sp-text-secondary">
+                  {t("panels.insarRemote.dolphinPolLabel")}
+                </span>
+                <SpSelect
+                  data-testid="remote-panel-dolphin-pol-select"
+                  value={dolphinPolarization}
+                  options={DOLPHIN_POLARIZATION_OPTIONS.map((pol) => ({
+                    value: pol,
+                    label: pol,
+                  }))}
+                  onChange={(val) => {
+                    setDolphinPolarization(val as DolphinPolarization);
+                    setPreflightResult(null);
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Zone-R / Zone-W paths */}
           <div className="space-y-1.5">
@@ -1183,6 +1280,35 @@ export function InsarRemoteComputePanel({
               </span>
             </div>
           </div>
+
+          {jobs.length > 1 && (
+            <div className="space-y-1">
+              <span className="block text-xs text-sp-text-muted">
+                {t("panels.insarRemote.activeJobSelectLabel")}
+              </span>
+              <SpSelect
+                data-testid="remote-job-select"
+                aria-label={t("panels.insarRemote.activeJobSelectLabel")}
+                value={activeJob.client_submission_token}
+                options={jobs.map((job) => {
+                  const stateLabel = t(`panels.insarRemote.states.${job.state}` as MessageKey);
+                  const idPart = job.slurm_job_id ? `#${job.slurm_job_id}` : job.run_id;
+                  return {
+                    value: job.client_submission_token,
+                    label: `${job.run_id} (${idPart}) · ${stateLabel}`,
+                  };
+                })}
+                onChange={(nextToken) => {
+                  setActiveToken(nextToken);
+                  setLatestPoll((prev) =>
+                    prev?.client_submission_token === nextToken ? prev : null,
+                  );
+                  setPullbackReceipt(null);
+                  setErrorState(null);
+                }}
+              />
+            </div>
+          )}
 
           {submittedHandle?.reused_existing_job &&
             submittedHandle.client_submission_token === activeJob.client_submission_token && (

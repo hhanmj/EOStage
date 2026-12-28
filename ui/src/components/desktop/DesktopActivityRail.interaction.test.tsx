@@ -1344,7 +1344,7 @@ test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and c
 
   const settingsView = render(<SettingsRailHarness />);
   const initialGroupedNav = settingsView.getByTestId("rail-settings-grouped-nav");
-  assert.equal(nav(settingsView.container).querySelectorAll("button").length, 10, "expanded settings rail has Back + 9 category buttons");
+  assert.equal(nav(settingsView.container).querySelectorAll("button").length, 11, "expanded settings rail has Back + 10 category buttons");
   const webSearchBtn = settingsView.container.querySelector('button[aria-label="联网搜索"]') as HTMLButtonElement | null;
   assert.ok(webSearchBtn, "settings rail must render Web Search category button");
 
@@ -1354,7 +1354,7 @@ test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and c
   assert.equal(nav(settingsView.container).style.width, "52px");
   assert.equal(settingsView.getByTestId("rail-settings-grouped-nav"), initialGroupedNav, "settings nav container keeps DOM identity across collapse");
   const collapsedBtns = Array.from(nav(settingsView.container).querySelectorAll("button"));
-  assert.equal(collapsedBtns.length, 10, "collapsed settings rail keeps Back + all 9 category buttons visible");
+  assert.equal(collapsedBtns.length, 11, "collapsed settings rail keeps Back + all 10 category buttons visible");
   for (const btn of collapsedBtns) {
     const svg = btn.querySelector("svg");
     assert.ok(svg, "every collapsed settings button must render an icon");

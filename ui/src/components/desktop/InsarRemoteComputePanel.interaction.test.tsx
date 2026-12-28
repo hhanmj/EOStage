@@ -10,6 +10,7 @@ import {
   REMOTE_JOB_SPECS_STORAGE_KEY,
 } from "@/components/desktop/InsarRemoteComputePanel";
 import {
+  deriveFreshRemoteRunDir,
   registerRemotePullbackLayer,
   setRemoteComputeTestAdapterForTests,
   type InsarStackJobSpec,
@@ -531,12 +532,270 @@ test("InsarRemoteComputePanel hydrates engine_kind slug and remote_work_root fro
 
   await waitFor(() => {
     const zoneWInput = view.getByTestId("remote-panel-zone-w-run") as HTMLInputElement;
-    assert.equal(zoneWInput.value, "/scratch/agent/run_42");
+    // Hydrated binding must derive a fresh per-run directory distinct from the previous run
+    assert.notEqual(zoneWInput.value, "/scratch/agent/run_42");
+    assert.match(zoneWInput.value, /^\/scratch\/agent\/remote-\d{14}-[a-z0-9]{4}$/);
   });
 
   fireEvent.click(await waitFor(() => view.getByTestId("remote-pullback-load-btn")));
   await waitFor(() => assert.ok(capturedReq));
   assert.equal(capturedReq!.spec.engine, "opera_dolphin");
   assert.equal(capturedReq!.handle.engine, "opera_dolphin");
+  // Pullback still reads the selected job exact previous run directory
   assert.equal(capturedReq!.spec.zone_w_run_dir, "/scratch/agent/run_42");
+  // OPERA-compatible engine_params preserved on pullback (not empty {})
+  assert.deepEqual(capturedReq!.spec.engine_params, {
+    bandwidth_mode: "opera_s1_cslc",
+    polarization: "VV",
+  });
+});
+
+test("deriveFreshRemoteRunDir strips previous run segments and keeps clean parent roots intact", () => {
+  assert.equal(
+    deriveFreshRemoteRunDir("/scratch/agent/run_42", "remote-20261228-aa11", "remote-agent-42"),
+    "/scratch/agent/remote-20261228-aa11",
+  );
+  assert.equal(
+    deriveFreshRemoteRunDir("/scratch/proj/remote-20261227-1111/", "remote-20261228-aa11", "remote-20261227-1111"),
+    "/scratch/proj/remote-20261228-aa11",
+  );
+  assert.equal(
+    deriveFreshRemoteRunDir("/scratch/proj/custom-dir", "remote-20261228-aa11", "custom-dir"),
+    "/scratch/proj/remote-20261228-aa11",
+  );
+  assert.equal(
+    deriveFreshRemoteRunDir("/scratch/insar_runs", "remote-20261228-aa11"),
+    "/scratch/insar_runs/remote-20261228-aa11",
+  );
+  assert.equal(deriveFreshRemoteRunDir("", "remote-20261228-aa11"), "");
+});
+
+test("InsarRemoteComputePanel supplies and preserves OPERA-compatible engine_params for opera_dolphin", async () => {
+  const preflightSpecs: InsarStackJobSpec[] = [];
+  const submittedSpecs: InsarStackJobSpec[] = [];
+  const pullbackReqs: RemotePullbackRequest[] = [];
+
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+    preflight: async (spec) => {
+      preflightSpecs.push(spec);
+      return {
+        ...SAMPLE_PREFLIGHT,
+        preflight: { ...SAMPLE_PREFLIGHT.preflight, engine: spec.engine },
+        plan: { ...SAMPLE_PREFLIGHT.plan, engine: spec.engine },
+      };
+    },
+    submit: async ({ spec }) => {
+      submittedSpecs.push(spec);
+      return {
+        engine: spec.engine,
+        project_id: spec.project_id,
+        run_id: spec.run_id,
+        plan_digest_sha256: "d01f0101",
+        client_submission_token: "tok-dolphin-opera",
+        slurm_job_id: "551100",
+        slurm_job_name: "eostage-dolphin-opera",
+        dependent_job_ids: [],
+        zone_w_run_dir: spec.zone_w_run_dir,
+        reused_existing_job: false,
+      };
+    },
+    poll: async (_profileId, token) => ({
+      client_submission_token: token,
+      slurm_job_id: "551100",
+      state: "succeeded",
+      reconnected: false,
+      source: "sacct",
+    }),
+    pullback: async (req) => {
+      pullbackReqs.push(req);
+      return {
+        stack_id: "remote_hpc:dolphin:run-dolphin",
+        stack_dir: "/tmp/proj-d/03_Ifg_Stacks/dolphin",
+        handoff_dir: "/tmp/proj-d/04_Inversion_Runs/dolphin",
+        qc_summary_path: "/tmp/proj-d/qc_summary.json",
+        pullback_manifest_path: "/tmp/proj-d/pullback_manifest.json",
+        quicklook_png_paths: [],
+        verified_files: ["qc_summary.json"],
+        total_bytes: 512,
+        manifest_registered: true,
+        project_updated: true,
+        project_id: "proj-d",
+      };
+    },
+  });
+
+  const view = render(
+    <InsarRemoteComputePanel
+      projectId="proj-d"
+      projectRoot="/tmp/proj-d"
+      projectAoiBbox={[-118.4, 34.1, -117.6, 34.9]}
+    />,
+  );
+
+  await waitFor(() => view.getByTestId("remote-panel-engine-select"));
+  fireEvent.click(view.getByTestId("remote-panel-engine-select"));
+  fireEvent.click(view.getByRole("option", { name: /OPERA Dolphin/i }));
+
+  // Default mode is opera_s1_cslc / VV
+  await waitFor(() => view.getByTestId("remote-panel-dolphin-mode-select"));
+  fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+  await waitFor(() => assert.equal(preflightSpecs.length, 1));
+  assert.equal(preflightSpecs[0].sensor, "opera-cslc");
+  assert.deepEqual(preflightSpecs[0].engine_params, {
+    bandwidth_mode: "opera_s1_cslc",
+    polarization: "VV",
+  });
+
+  // Switch to NISAR 40 MHz (defaults polarization to HH) and submit
+  fireEvent.click(view.getByTestId("remote-panel-dolphin-mode-select"));
+  fireEvent.click(view.getByRole("option", { name: /NISAR 40 MHz/i }));
+  fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+  await waitFor(() => view.getByTestId("remote-submit-confirm-btn"));
+  assert.equal(preflightSpecs[1].sensor, "NISAR");
+  assert.deepEqual(preflightSpecs[1].engine_params, {
+    bandwidth_mode: "nisar40_mhz",
+    polarization: "HH",
+  });
+
+  fireEvent.click(view.getByTestId("remote-submit-confirm-btn"));
+  await waitFor(() => assert.equal(submittedSpecs.length, 1));
+  assert.equal(submittedSpecs[0].sensor, "NISAR");
+  assert.deepEqual(submittedSpecs[0].engine_params, {
+    bandwidth_mode: "nisar40_mhz",
+    polarization: "HH",
+  });
+
+  // Change form back to OPERA S1 CSLC, poll to succeeded, and verify pullback preserves submitted NISAR HH params
+  fireEvent.click(view.getByTestId("remote-panel-dolphin-mode-select"));
+  fireEvent.click(view.getByRole("option", { name: /OPERA S1 CSLC/i }));
+  fireEvent.click(view.getByTestId("remote-job-refresh-btn"));
+  await waitFor(() => view.getByTestId("remote-pullback-load-btn"));
+  fireEvent.click(view.getByTestId("remote-pullback-load-btn"));
+  await waitFor(() => assert.equal(pullbackReqs.length, 1));
+  assert.equal(pullbackReqs[0].spec.sensor, "NISAR");
+  assert.deepEqual(pullbackReqs[0].spec.engine_params, {
+    bandwidth_mode: "nisar40_mhz",
+    polarization: "HH",
+  });
+});
+
+test("InsarRemoteComputePanel lets user switch between multiple reconciled jobs for refresh, cancel, and pullback", async () => {
+  const now = Date.now();
+  const jobNewest: RemoteJobRecord = {
+    client_submission_token: "tok-job-newest",
+    project_id: "proj-multi",
+    run_id: "remote-run-new",
+    profile_id: "hpc-01",
+    plan_digest_sha256: "aaaa0001",
+    slurm_job_name: "eostage-new",
+    slurm_job_id: "2002",
+    dependent_job_ids: [],
+    zone_w_run_dir: "/scratch/insar/proj-multi/remote-run-new",
+    state: "running",
+    created_at_epoch_ms: now - 1000,
+    updated_at_epoch_ms: now,
+    reconnect_history: [],
+  };
+  const jobOlder: RemoteJobRecord = {
+    client_submission_token: "tok-job-older",
+    project_id: "proj-multi",
+    run_id: "remote-run-old",
+    profile_id: "hpc-01",
+    plan_digest_sha256: "bbbb0002",
+    slurm_job_name: "eostage-old",
+    slurm_job_id: "1001",
+    dependent_job_ids: [],
+    zone_w_run_dir: "/scratch/insar/proj-multi/remote-run-old",
+    state: "succeeded",
+    created_at_epoch_ms: now - 5000,
+    updated_at_epoch_ms: now - 2000,
+    reconnect_history: [],
+  };
+
+  const polledTokens: string[] = [];
+  const cancelledTokens: string[] = [];
+  const pullbackTargets: Array<{ token: string; zoneW: string }> = [];
+
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [jobOlder, jobNewest], reconcile_warnings: [] }),
+    poll: async (_profileId, token) => {
+      polledTokens.push(token);
+      return {
+        client_submission_token: token,
+        slurm_job_id: token === "tok-job-newest" ? "2002" : "1001",
+        state: token === "tok-job-newest" ? "running" : "succeeded",
+        reconnected: false,
+        source: "squeue",
+      };
+    },
+    cancel: async (_profileId, token) => {
+      cancelledTokens.push(token);
+      return {
+        client_submission_token: token,
+        cancelled_job_ids: ["2002"],
+        already_terminal: false,
+      };
+    },
+    pullback: async (req) => {
+      pullbackTargets.push({
+        token: req.handle.client_submission_token,
+        zoneW: req.spec.zone_w_run_dir,
+      });
+      return {
+        stack_id: "remote_hpc:isce2:remote-run-old",
+        stack_dir: "/tmp/proj-multi/03_Ifg_Stacks/old",
+        handoff_dir: "/tmp/proj-multi/04_Inversion_Runs/old",
+        qc_summary_path: "/tmp/proj-multi/qc_summary.json",
+        pullback_manifest_path: "/tmp/proj-multi/pullback_manifest.json",
+        quicklook_png_paths: [],
+        verified_files: ["qc_summary.json"],
+        total_bytes: 256,
+        manifest_registered: true,
+        project_updated: true,
+        project_id: "proj-multi",
+      };
+    },
+  });
+
+  const view = render(
+    <InsarRemoteComputePanel
+      projectId="proj-multi"
+      projectRoot="/tmp/proj-multi"
+      projectAoiBbox={[-118.4, 34.1, -117.6, 34.9]}
+    />,
+  );
+
+  // Starts on newest running job (#2002)
+  const jobSelect = await waitFor(() => view.getByTestId("remote-job-select"));
+  assert.match(view.getByTestId("remote-job-supervisor-card").textContent || "", /2002/);
+  assert.ok(view.getByTestId("remote-job-cancel-btn"));
+
+  // Switch to older succeeded job (#1001) and verify pullback targets exact job & zone_w_run_dir
+  fireEvent.click(jobSelect);
+  fireEvent.click(view.getByRole("option", { name: /remote-run-old/i }));
+  await waitFor(() => {
+    assert.match(view.getByTestId("remote-job-supervisor-card").textContent || "", /1001/);
+  });
+  fireEvent.click(view.getByTestId("remote-job-refresh-btn"));
+  await waitFor(() => assert.deepEqual(polledTokens, ["tok-job-older"]));
+
+  fireEvent.click(view.getByTestId("remote-pullback-load-btn"));
+  await waitFor(() =>
+    assert.deepEqual(pullbackTargets, [
+      { token: "tok-job-older", zoneW: "/scratch/insar/proj-multi/remote-run-old" },
+    ]),
+  );
+
+  // Switch back to newest running job (#2002) and verify cancel targets tok-job-newest
+  fireEvent.click(view.getByTestId("remote-job-select"));
+  fireEvent.click(view.getByRole("option", { name: /remote-run-new/i }));
+  await waitFor(() => {
+    assert.match(view.getByTestId("remote-job-supervisor-card").textContent || "", /2002/);
+  });
+  fireEvent.click(view.getByTestId("remote-job-cancel-btn"));
+  fireEvent.click(view.getByTestId("remote-job-cancel-btn"));
+  await waitFor(() => assert.deepEqual(cancelledTokens, ["tok-job-newest"]));
 });
