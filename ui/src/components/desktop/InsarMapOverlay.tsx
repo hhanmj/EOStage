@@ -905,13 +905,25 @@ export function InsarMapHudAndInspector({
                       unit: layer.unit || "mm/yr",
                     })}
                   </div>
-                  <div
-                    data-testid="insar-map-qgis-export-path"
-                    className="font-mono text-xs text-sp-text-muted break-all"
-                  >
-                    {qgisResult.qgz_path}
-                    {qgisResult.deformation_qml_rel ? ` · ${qgisResult.deformation_qml_rel}` : ""}
-                  </div>
+                  {(() => {
+                    const qgzName = qgisResult.qgz_path.split(/[\\/]/).pop() || qgisResult.qgz_path;
+                    const qmlName = qgisResult.deformation_qml_rel
+                      ? qgisResult.deformation_qml_rel.split(/[\\/]/).pop() || qgisResult.deformation_qml_rel
+                      : "";
+                    const fullPathTitle = qgisResult.deformation_qml_rel
+                      ? `${qgisResult.qgz_path} · ${qgisResult.deformation_qml_rel}`
+                      : qgisResult.qgz_path;
+                    return (
+                      <div
+                        data-testid="insar-map-qgis-export-path"
+                        title={fullPathTitle}
+                        className="font-mono text-xs text-sp-text-muted truncate"
+                      >
+                        {qgzName}
+                        {qmlName ? ` · ${qmlName}` : ""}
+                      </div>
+                    );
+                  })()}
                   <div className="pt-0.5">
                     <button
                       type="button"

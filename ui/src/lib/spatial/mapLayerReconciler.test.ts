@@ -857,4 +857,186 @@ describe("pixel-level Multiply compositing over hillshade_mdow (Codex P2)", () =
       "/mock/vel-headless.png",
     );
   });
+
+  it("[E2E-P0] never passes data: URLs to addSource or updateImage when imageLoader is active and uploads in-memory canvas directly for Multiply", async () => {
+    const map = new FakeMapLibreMap();
+    const addSourceCalls: Array<{ id: string; source: Record<string, unknown> }> = [];
+    const updateCalls: Array<{ sourceId: string; opts: Record<string, unknown> }> = [];
+    const origAddSource = map.addSource.bind(map);
+    map.addSource = (id: string, source: Record<string, unknown>) => {
+      addSourceCalls.push({ id, source: { ...source } });
+      origAddSource(id, source);
+      const stored = map.sources.get(id)!;
+      stored.updateImage = (opts: Record<string, unknown>) => {
+        if ("url" in opts) stored.url = opts.url;
+        if ("image" in opts) stored.image = opts.image;
+        updateCalls.push({ sourceId: id, opts: { ...opts } });
+      };
+    };
+
+    const fgImage = { tag: "fg-img", naturalWidth: 1, naturalHeight: 1, rgba: new Uint8ClampedArray([200, 100, 50, 220]) };
+    const hsImage = { tag: "hs-img", naturalWidth: 1, naturalHeight: 1, rgba: new Uint8ClampedArray([128, 128, 128, 255]) };
+    let lastDrawn: typeof fgImage | null = null;
+    let putPixels: Uint8ClampedArray | null = null;
+    const createdCanvases: unknown[] = [];
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => {
+        assert.equal(tag, "canvas");
+        const fakeCanvas = {
+          width: 0,
+          height: 0,
+          toDataURL: () => {
+            throw new Error("toDataURL must NOT be called for Multiply GPU upload");
+          },
+          getContext: (kind: string) => {
+            assert.equal(kind, "2d");
+            return {
+              clearRect: () => {},
+              drawImage: (img: typeof fgImage) => {
+                lastDrawn = img;
+              },
+              getImageData: () => ({
+                data: lastDrawn?.rgba ?? new Uint8ClampedArray(4),
+                width: 1,
+                height: 1,
+              }),
+              createImageData: (w: number, h: number) => ({
+                data: new Uint8ClampedArray(w * h * 4),
+                width: w,
+                height: h,
+              }),
+              putImageData: (imgData: { data: Uint8ClampedArray }) => {
+                putPixels = new Uint8ClampedArray(imgData.data);
+              },
+            };
+          },
+        };
+        createdCanvases.push(fakeCanvas);
+        return fakeCanvas;
+      },
+    };
+
+    try {
+      const reconciler = new MapLayerReconciler({
+        loadImage: async (url: string) => {
+          if (url.includes("mdow")) return hsImage;
+          return fgImage;
+        },
+      });
+
+      const mdowDataUrl = "data:image/png;base64,mdow_hillshade_bytes";
+      const fgDataUrl = "data:image/png;base64,insar_los_bytes";
+      const mdow = makeMdowRecord("mdow-csp", mdowDataUrl, true);
+      const fgMultiply = makeRasterImageRecord("insar-los-csp", 1, fgDataUrl, "multiply");
+      const fgNormal = makeRasterImageRecord("insar-los-csp", 1, fgDataUrl, "normal");
+      const fgSrcId = makeReconcilerSourceId("insar-los-csp");
+
+      // 1. Initial mount with shouldMultiply === true
+      reconciler.reconcile(map, [mdow, fgMultiply]);
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Zero data: URLs passed to addSource or updateImage
+      for (const call of addSourceCalls) {
+        assert.equal(
+          typeof call.source.url === "string" && call.source.url.startsWith("data:"),
+          false,
+          `addSource(${call.id}) must never pass data: url when imageLoader is set`,
+        );
+        assert.equal("url" in call.source, false, `addSource(${call.id}) must omit url`);
+      }
+      for (const call of updateCalls) {
+        assert.equal("url" in call.opts, false, `updateImage(${call.sourceId}) must not pass url`);
+      }
+
+      const fgUpdates1 = updateCalls.filter((c) => c.sourceId === fgSrcId);
+      assert.equal(fgUpdates1.length, 1);
+      assert.equal(fgUpdates1[0]!.opts.image, createdCanvases[0], "Multiply must upload in-memory canvas directly");
+      assert.deepEqual(Array.from(putPixels ?? []), [
+        Math.round((200 * 128) / 255),
+        Math.round((100 * 128) / 255),
+        Math.round((50 * 128) / 255),
+        220,
+      ]);
+
+      // 2. Toggle Multiply OFF -> restores original fgImage via imageLoader (no data: url)
+      reconciler.reconcile(map, [mdow, fgNormal]);
+      await new Promise((r) => setTimeout(r, 0));
+      const fgUpdates2 = updateCalls.filter((c) => c.sourceId === fgSrcId);
+      assert.equal(fgUpdates2[fgUpdates2.length - 1]!.opts.image, fgImage);
+      assert.equal("url" in fgUpdates2[fgUpdates2.length - 1]!.opts, false);
+
+      // 3. Toggle Multiply back ON -> re-uploads fresh composited canvas (no data: url)
+      reconciler.reconcile(map, [mdow, fgMultiply]);
+      await new Promise((r) => setTimeout(r, 0));
+      const fgUpdates3 = updateCalls.filter((c) => c.sourceId === fgSrcId);
+      assert.equal(fgUpdates3[fgUpdates3.length - 1]!.opts.image, createdCanvases[1]);
+      assert.equal("url" in fgUpdates3[fgUpdates3.length - 1]!.opts, false);
+    } finally {
+      if (prevDocument === undefined) {
+        delete (globalThis as Record<string, unknown>).document;
+      } else {
+        (globalThis as Record<string, unknown>).document = prevDocument;
+      }
+    }
+  });
+
+  it("[E2E-P0] decodes custom compositor data: URLs via imageLoader and cancels stale async uploads on toggle-off", async () => {
+    const map = new FakeMapLibreMap();
+    const updateCalls: Array<{ sourceId: string; opts: Record<string, unknown> }> = [];
+    const origAddSource = map.addSource.bind(map);
+    map.addSource = (id: string, source: Record<string, unknown>) => {
+      origAddSource(id, source);
+      const stored = map.sources.get(id)!;
+      stored.updateImage = (opts: Record<string, unknown>) => {
+        if ("url" in opts) stored.url = opts.url;
+        if ("image" in opts) stored.image = opts.image;
+        updateCalls.push({ sourceId: id, opts: { ...opts } });
+      };
+    };
+
+    let resolveSlowComposite!: (v: { url: string }) => void;
+    let callCount = 0;
+    const decodedComposite = { tag: "decoded-composite" };
+    const decodedOriginal = { tag: "decoded-original" };
+
+    const reconciler = new MapLayerReconciler({
+      loadImage: async (url: string) =>
+        url.includes("composited") ? decodedComposite : decodedOriginal,
+      compositeMultiplyImage: async () => {
+        callCount += 1;
+        if (callCount === 1) return { url: "data:image/png;base64,composited_v1" };
+        return new Promise<{ url: string }>((resolve) => {
+          resolveSlowComposite = resolve;
+        });
+      },
+    });
+
+    const mdow = makeMdowRecord("mdow-race", "data:image/png;base64,mdow", true);
+    const fgMultiply = makeRasterImageRecord("los-race", 1, "data:image/png;base64,orig", "multiply");
+    const fgNormal = makeRasterImageRecord("los-race", 1, "data:image/png;base64,orig", "normal");
+    const fgSrcId = makeReconcilerSourceId("los-race");
+
+    // 1. Custom compositor returns data: URL -> decoded via imageLoader, never passed as updateImage({ url })
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    await new Promise((r) => setTimeout(r, 10));
+    const afterMount = updateCalls.filter((c) => c.sourceId === fgSrcId);
+    assert.equal(afterMount[afterMount.length - 1]!.opts.image, decodedComposite);
+    assert.equal("url" in afterMount[afterMount.length - 1]!.opts, false);
+
+    // 2. Toggle OFF -> ON (slow) -> OFF before slow composite resolves -> stale composite dropped
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    await new Promise((r) => setTimeout(r, 0));
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    resolveSlowComposite({ url: "data:image/png;base64,composited_stale" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const finalUpdates = updateCalls.filter((c) => c.sourceId === fgSrcId);
+    assert.equal(finalUpdates[finalUpdates.length - 1]!.opts.image, decodedOriginal);
+    for (const c of updateCalls) {
+      assert.equal("url" in c.opts, false, "updateImage must never receive data: url when imageLoader is active");
+    }
+  });
 });

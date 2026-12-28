@@ -878,9 +878,16 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
     assert.equal(req.deformation_v_max, 28.0);
     assert.equal(req.mdow_hillshade_tif, "/tmp/mintpy_hefei/exports/mdow_hillshade.tif");
 
-    const pathText = view.getByTestId("insar-map-qgis-export-path").textContent ?? "";
+    const pathEl = view.getByTestId("insar-map-qgis-export-path");
+    const pathText = pathEl.textContent ?? "";
+    const pathTitle = pathEl.getAttribute("title") ?? "";
+    assert.ok(pathEl.className.includes("truncate"));
+    assert.equal(pathEl.className.includes("break-all"), false);
     assert.ok(pathText.includes("eostage-sbas-hefei.qgz"));
-    assert.ok(pathText.includes("styles/velocity.qml"));
+    assert.ok(pathText.includes("velocity.qml"));
+    assert.equal(pathText.includes("/tmp/mintpy_hefei/exports/"), false);
+    assert.ok(pathTitle.includes("/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"));
+    assert.ok(pathTitle.includes("styles/velocity.qml"));
 
     fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
     await waitFor(() => {

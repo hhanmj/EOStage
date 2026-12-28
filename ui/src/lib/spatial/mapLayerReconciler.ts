@@ -530,28 +530,30 @@ export class MapLayerReconciler {
         activeHillshadeUrl !== null;
       const blendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
       if (!map.getSource(sourceId)) {
-        if (this.imageLoader && !shouldMultiply) {
+        if (this.imageLoader) {
           map.addSource(sourceId, {
             type: "image",
             coordinates,
           });
-          const epoch = this.styleEpoch;
-          this.nextImageToken += 1;
-          const token = this.nextImageToken;
-          this.imageLoadTokens.set(record.id, token);
-          void this.imageLoader(imageUrl)
-            .then((loaded) => {
-              if (epoch !== this.styleEpoch || this.imageLoadTokens.get(record.id) !== token) {
-                return;
-              }
-              const liveSource = map.getSource(sourceId) as
-                | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
-                | undefined;
-              liveSource?.updateImage?.({ image: loaded, coordinates });
-            })
-            .catch(() => {
-              // Ignore failed image decodes; layer remains safely non-fatal.
-            });
+          if (!shouldMultiply) {
+            const epoch = this.styleEpoch;
+            this.nextImageToken += 1;
+            const token = this.nextImageToken;
+            this.imageLoadTokens.set(record.id, token);
+            void this.imageLoader(imageUrl)
+              .then((loaded) => {
+                if (epoch !== this.styleEpoch || this.imageLoadTokens.get(record.id) !== token) {
+                  return;
+                }
+                const liveSource = map.getSource(sourceId) as
+                  | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
+                  | undefined;
+                liveSource?.updateImage?.({ image: loaded, coordinates });
+              })
+              .catch(() => {
+                // Ignore failed image decodes; layer remains safely non-fatal.
+              });
+          }
         } else {
           map.addSource(sourceId, {
             type: "image",
@@ -746,11 +748,19 @@ export class MapLayerReconciler {
       | { updateImage?: (opts: { url?: string; image?: unknown; coordinates?: unknown }) => void }
       | undefined;
     if (liveSource?.updateImage) {
-      liveSource.updateImage({
-        ...(update.url !== undefined ? { url: update.url } : {}),
-        ...(update.image !== undefined ? { image: update.image } : {}),
-        coordinates,
-      });
+      if (update.image !== undefined) {
+        liveSource.updateImage({
+          image: update.image,
+          coordinates,
+        });
+        return;
+      }
+      if (update.url !== undefined) {
+        liveSource.updateImage({
+          url: update.url,
+          coordinates,
+        });
+      }
       return;
     }
     if (update.url === undefined) return;
@@ -840,17 +850,57 @@ export class MapLayerReconciler {
     void compositor({ foregroundUrl, hillshadeUrl })
       .then((result) => {
         if (
-          !result ||
           epoch !== this.styleEpoch ||
           this.imageLoadTokens.get(record.id) !== token ||
           !this.owned.has(record.id)
         ) {
           return;
         }
+        if (!result) {
+          if (this.imageLoader) {
+            this.restoreOriginalRasterImage(map, entry, record, coordinates);
+          }
+          return;
+        }
+        if (result.image !== undefined) {
+          this.applyImageSourceUpdate(map, entry, record, coordinates, { image: result.image });
+          return;
+        }
+        if (result.url !== undefined && this.imageLoader && /^data:/i.test(result.url)) {
+          void this.imageLoader(result.url)
+            .then((loaded) => {
+              if (
+                epoch !== this.styleEpoch ||
+                this.imageLoadTokens.get(record.id) !== token ||
+                !this.owned.has(record.id)
+              ) {
+                return;
+              }
+              this.applyImageSourceUpdate(map, entry, record, coordinates, { image: loaded });
+            })
+            .catch(() => {
+              if (
+                epoch === this.styleEpoch &&
+                this.imageLoadTokens.get(record.id) === token &&
+                this.owned.has(record.id)
+              ) {
+                this.restoreOriginalRasterImage(map, entry, record, coordinates);
+              }
+            });
+          return;
+        }
         this.applyImageSourceUpdate(map, entry, record, coordinates, result);
       })
       .catch(() => {
-        // Safe fallback: leave original image source intact.
+        // Safe fallback: restore original raster when imageLoader is active.
+        if (
+          this.imageLoader &&
+          epoch === this.styleEpoch &&
+          this.imageLoadTokens.get(record.id) === token &&
+          this.owned.has(record.id)
+        ) {
+          this.restoreOriginalRasterImage(map, entry, record, coordinates);
+        }
       });
   }
 
@@ -906,8 +956,8 @@ export class MapLayerReconciler {
       }
       ctx.putImageData(outImageData, 0, 0);
 
-      if (isHtmlCanvas && typeof canvas.toDataURL === "function") {
-        return { url: canvas.toDataURL("image/png") };
+      if (isHtmlCanvas) {
+        return { image: canvas };
       }
       if (typeof canvas.transferToImageBitmap === "function") {
         return { image: canvas.transferToImageBitmap() };
