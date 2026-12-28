@@ -3658,6 +3658,12 @@ export function InsarInversionTab({
                 onResetReferencePixel={() => setDrawerReferencePixel(null)}
               />
               <InsarMintpyResultPanel
+              hideInlinePixelTimeSeries={Boolean(
+                pixelData?.status === "ok" &&
+                  Array.isArray(pixelData.dates) &&
+                  Array.isArray(pixelData.corrected_mm) &&
+                  pixelData.dates.length > 0,
+              )}
               workspaceDir={activePipelineWs}
               overview={overviewData}
               pixelData={effectiveStep05PixelData}

@@ -180,6 +180,8 @@ export interface InsarMintpyResultPanelProps {
   onInterpretResults?: () => void;
   /** Whether Step 05 is currently visible (unmounts embedded MapLibre when inactive). */
   mapActive?: boolean;
+  /** Hide the inline single-pixel time-series card when an external drawer renders it. */
+  hideInlinePixelTimeSeries?: boolean;
 }
 
 export function InsarMintpyResultPanel({
@@ -219,6 +221,7 @@ export function InsarMintpyResultPanel({
   onReturnToStep04,
   onInterpretResults,
   mapActive = true,
+  hideInlinePixelTimeSeries = false,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -591,7 +594,7 @@ export function InsarMintpyResultPanel({
       />
 
       {/* Main Split Analytical Surface */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]">
+      <div className={cn("grid grid-cols-1 gap-4", !hideInlinePixelTimeSeries && "xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]")}>
         {/* Left: Spatial Velocity Field + Zoom/Pan + Coord Jump */}
         <div className="space-y-3 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -867,6 +870,7 @@ export function InsarMintpyResultPanel({
         </div>
 
         {/* Right: Single-Pixel & Multi-Point Time-Series Inspector */}
+        {!hideInlinePixelTimeSeries && (
         <div
           data-testid="insar-pixel-timeseries-card"
           className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-3 min-w-0"
@@ -1334,6 +1338,7 @@ export function InsarMintpyResultPanel({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Reversible Post-Processing Bar + Transit Weather */}
