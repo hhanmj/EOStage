@@ -2796,16 +2796,25 @@ fn aggregate_stage_qc_reports(
         .as_ref()
         .and_then(|(_, md)| read_mode_quality_lite(md));
     let mut cfg_params = params_from_effective_map(effective_params);
-    let cfg_is_nisar = ws_pair.as_ref().is_some_and(|(_, md)| {
-        fs::read_to_string(md.join("smallbaselineApp.cfg"))
-            .ok()
-            .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gunw"))
-    });
-    let is_nisar_workspace = linked_stack
-        .is_some_and(|s| s.source_kind == crate::ifg_manifest::IfgSourceKind::NisarGunw)
-        || manifest.active_l2_engine == InsarL2EngineKind::NisarL2Local
-        || cfg_is_nisar;
-    if is_nisar_workspace {
+    let cfg_text = ws_pair
+        .as_ref()
+        .and_then(|(_, md)| fs::read_to_string(md.join("smallbaselineApp.cfg")).ok());
+    let cfg_is_nisar_gslc = cfg_text
+        .as_deref()
+        .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gslc"));
+    let cfg_is_nisar_gunw = cfg_text
+        .as_deref()
+        .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gunw"));
+    let ws_is_nisar_gslc = ws_pair
+        .as_ref()
+        .is_some_and(|(ws, _)| crate::insar_mintpy::is_nisar_gslc_mintpy_dir(ws));
+    let is_nisar_gslc_workspace = cfg_is_nisar_gslc || ws_is_nisar_gslc;
+    let is_nisar_gunw_workspace = !is_nisar_gslc_workspace
+        && (linked_stack
+            .is_some_and(|s| s.source_kind == crate::ifg_manifest::IfgSourceKind::NisarGunw)
+            || manifest.active_l2_engine == InsarL2EngineKind::NisarL2Local
+            || cfg_is_nisar_gunw);
+    if is_nisar_gunw_workspace {
         if cfg_params.nisar_apply_ionosphere_correction.is_none() {
             cfg_params.nisar_apply_ionosphere_correction = Some(true);
         }
@@ -10666,5 +10675,167 @@ mod tests {
         assert_eq!(count_interferogram_pairs(&mp_dir), Some(2));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nisar_gslc_completed_mintpy_l3_has_zero_stale_even_under_nisar_l2_local_engine() {
+        let (_tmp, _app_data, proj_root) = make_temp_pair();
+        fs::create_dir_all(&proj_root).unwrap();
+        let ws = _tmp.path().join("ws_gslc_l3");
+        let pair_dir = ws.join("interferograms").join("NISAR_20260101_20260113");
+        let mintpy_dir = ws.join("mintpy");
+        let stages_dir = mintpy_dir.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::create_dir_all(mintpy_dir.join("inputs")).unwrap();
+
+        fs::write(
+            pair_dir.join("NISAR_20260101_20260113_unw_phase.tif"),
+            b"unw",
+        )
+        .unwrap();
+        fs::write(pair_dir.join("NISAR_20260101_20260113_corr.tif"), b"cor").unwrap();
+        fs::write(
+            pair_dir.join("NISAR_20260101_20260113_nisar_mintpy_meta.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let cfg = crate::nisar_l2_adapter::generate_nisar_mintpy_cfg(
+            &crate::nisar_l2_adapter::NisarMintpyCfgOptions {
+                rel_root: "../interferograms",
+                manifest: None,
+                has_conncomp_any: false,
+                has_lv_phi: false,
+                coh_based: true,
+                min_coh: 0.45,
+                keep_mst: true,
+                ref_lalo: "auto",
+                unwrap_method: "no",
+                unwrap_conn_comp_min_area: None,
+                weight_func: "var",
+                mask_dataset: "coherence",
+                mask_thresh: 0.4,
+                tropo_method: "no",
+                is_gslc: true,
+            },
+        );
+        assert!(cfg.contains("# EOStage-Source: nisar_l2_gslc"));
+        fs::write(mintpy_dir.join("smallbaselineApp.cfg"), cfg).unwrap();
+
+        // Seed stage markers using GSLC cfg_params (no GUNW ionosphere/frequency defaults).
+        let recipe = find_recipe(InsarSopRecipeId::Sop04ExternalTimeseries);
+        let effective_params = recipe_default_params(&recipe);
+        let gslc_cfg_params = params_from_effective_map(&effective_params);
+        assert_eq!(gslc_cfg_params.nisar_apply_ionosphere_correction, None);
+        assert_eq!(gslc_cfg_params.nisar_frequency, None);
+
+        let eff_root = locate_effective_input_root(&ws, &ws);
+        let pair_sigs = collect_relative_pair_signature(&eff_root);
+        assert!(!pair_sigs.is_empty());
+
+        let mut prev_fp = "root".to_owned();
+        for step in MINTPY_STAGE_ORDER {
+            let fp = if *step == "load_data" {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    "root",
+                    &pair_sigs,
+                    &[],
+                    &gslc_cfg_params,
+                    None,
+                    None,
+                )
+            } else {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    &prev_fp,
+                    &[],
+                    &[],
+                    &gslc_cfg_params,
+                    None,
+                    None,
+                )
+            };
+            fs::write(
+                stages_dir.join(format!("{step}.done.json")),
+                serde_json::json!({
+                    "schema_version": 2,
+                    "step": step,
+                    "fingerprint": fp,
+                    "prev_fingerprint": prev_fp,
+                    "duration_ms": 40,
+                    "completed_at": "2026-12-27T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            prev_fp = fp;
+        }
+        fs::write(mintpy_dir.join("inputs").join("ifgramStack.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("timeseries.h5"), b"ts").unwrap();
+        fs::write(
+            mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join("no_timeseries_source.h5"),
+            b"no",
+        )
+        .unwrap();
+        fs::write(mintpy_dir.join("timeseries_base.h5"), b"base").unwrap();
+        fs::write(mintpy_dir.join(".eostage_pipeline_tropo"), b"no").unwrap();
+        fs::write(
+            mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join(MODE_QUALITY_FILENAME),
+            serde_json::json!({
+                "contract_version": 2,
+                "status": "PASS",
+                "verdict_id": "vq_gslc_ok",
+                "base_mode": "no",
+                "corrected_mode": "no",
+                "reasons": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manifest = InsarProjectManifest {
+            schema_version: INSAR_PROJECT_SCHEMA_VERSION,
+            project_id: "nisar-gslc-l3-test".to_owned(),
+            name: "NISAR GSLC L3".to_owned(),
+            root_dir: proj_root.to_string_lossy().into_owned(),
+            created_at: "2026-12-27T00:00:00Z".to_owned(),
+            updated_at: "2026-12-27T00:00:00Z".to_owned(),
+            active_recipe_id: InsarSopRecipeId::Sop04ExternalTimeseries,
+            active_l2_engine: InsarL2EngineKind::NisarL2Local,
+            linked_manifest_id: None,
+            linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+            local_burst_inputs: None,
+            local_sbas_inputs: None,
+            aoi_summary: None,
+            param_overrides: BTreeMap::new(),
+            runs: Vec::new(),
+        };
+
+        let reports = aggregate_stage_qc_reports(&manifest, &recipe, &effective_params, None);
+        let qc: BTreeMap<_, _> = reports.iter().map(|r| (r.node_id.as_str(), r)).collect();
+        for step in [
+            "load_data",
+            "modify_network",
+            "reference_point",
+            "correct_unwrap_error",
+            "invert_network",
+            "correct_troposphere",
+            "post_process",
+        ] {
+            assert!(
+                !qc[step].stale_due_to_override,
+                "GSLC MintPy L3 stage `{step}` must not be marked stale"
+            );
+        }
+        assert_eq!(qc["load_data"].status, StageQcStatus::Cached);
+        assert_eq!(qc["invert_network"].status, StageQcStatus::Cached);
+        assert_eq!(qc["correct_troposphere"].status, StageQcStatus::Skipped);
+        assert_eq!(qc["post_process"].status, StageQcStatus::Pass);
     }
 }
