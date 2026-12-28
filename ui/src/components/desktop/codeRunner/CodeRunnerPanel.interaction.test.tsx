@@ -400,3 +400,36 @@ test("rolling back restores cli_arg parameter values from backend rollback respo
     assert.equal((view.getByTestId("code-runner-param-CLOUD_MAX") as HTMLInputElement).value, "10");
   });
 });
+
+test("single-line non-traceback error deduplicates stderr pre block and strips raw code prefix", async () => {
+  const rawError =
+    "GEE_ACCOUNT_NOT_CONFIGURED: 尚未配置 Google Earth Engine 账号，请在「偏好设置 → 数据服务账号 → Google Earth Engine」中填入 Service Account JSON 密钥";
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    if (cmd === "code_runner_inspect_script") {
+      return {
+        script_id: "scr_1",
+        target_kind: "cloud_gee",
+        allowed: true,
+        requires_approval: false,
+        approval_token: "tok_gee",
+        findings: [],
+        blocked_reasons: [],
+      } as T;
+    }
+    if (cmd === "code_runner_execute") {
+      throw new Error(rawError);
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  const view = render(<CodeRunnerPanel workspaceId="ws_1" artifact={makeArtifact()} initialCode={INITIAL_CODE} revisions={REVISIONS} />);
+  fireEvent.click(view.getByTestId("code-runner-run-btn"));
+
+  await waitFor(() => {
+    const summary = view.getByTestId("code-runner-error-summary");
+    assert.equal(summary.getAttribute("title"), rawError);
+    assert.ok(summary.textContent?.includes("偏好设置 → 数据服务账号 → Google Earth Engine"));
+    assert.ok(summary.textContent?.includes("(GEE_ACCOUNT_NOT_CONFIGURED)"));
+    assert.equal(view.queryByTestId("code-runner-stderr-pre"), null);
+  });
+});

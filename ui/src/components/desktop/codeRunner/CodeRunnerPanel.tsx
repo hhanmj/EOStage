@@ -86,6 +86,13 @@ function formatElapsed(ms: number): string {
   return ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatErrorSummaryDisplay(raw: string): { code: string | null; message: string } {
+  const trimmed = raw.trim();
+  const match = /^([A-Z][A-Z0-9_]{2,63}):\s+(.+)$/s.exec(trimmed);
+  if (!match) return { code: null, message: trimmed };
+  return { code: match[1], message: match[2].trim() };
+}
+
 function formatParamInputValue(param: ScriptParameterBinding): string {
   if (param.value_type === "bbox" || param.value_type === "date_range") {
     return Array.isArray(param.value) ? JSON.stringify(param.value) : String(param.value ?? "");
@@ -644,7 +651,7 @@ export function CodeRunnerPanel({
       <div className="flex h-10 shrink-0 flex-nowrap items-center gap-1.5 border-b border-sp-line bg-sp-surface-muted px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <span title={artifact.script_rel_path} className="truncate font-mono text-xs font-medium text-sp-text" data-testid="code-runner-filename">
-            {middleTruncatePath(artifact.script_rel_path, 26)}
+            {middleTruncatePath(artifact.script_rel_path, 48)}
           </span>
           {isDirty && <span className="h-2 w-2 shrink-0 rounded-full bg-sp-warning-text" title={t("agent.codeRunner.unsavedIndicator")} data-testid="code-runner-dirty-dot" />}
           <span className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary" data-testid="code-runner-target-badge">
@@ -852,26 +859,45 @@ export function CodeRunnerPanel({
           </div>
         </div>
 
-        {logsOpen && (
-          <div role={hasErrorState ? "alert" : undefined} data-testid="code-runner-log-body" className="max-h-44 overflow-auto border-t border-sp-divider bg-sp-surface px-3 py-2 font-mono text-xs leading-[18px]">
-            {hasErrorState && (detectedErrorLine || errorSummary) && (
-              <div data-testid="code-runner-error-summary" className="mb-1.5 flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg/60 px-2 py-1 text-xs text-sp-danger-text">
-                {detectedErrorLine ? (
-                  <button type="button" onClick={() => editorRef.current?.focusLine(detectedErrorLine)} data-testid="code-runner-jump-line-btn" className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-danger-bg px-2 py-0.5 text-xs font-semibold text-sp-danger-text hover:opacity-90">
-                    {t("agent.codeRunner.jumpToLine", { line: detectedErrorLine })}
-                  </button>
-                ) : (
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-danger-text" aria-hidden="true" />
-                )}
-                {errorSummary && <span className="min-w-0 flex-1 break-words text-xs font-medium text-sp-danger-text">{errorSummary}</span>}
-              </div>
-            )}
-            {stdoutText && <pre className="m-0 whitespace-pre-wrap text-sp-text-secondary">{stdoutText}</pre>}
-            {stderrText && <pre className="m-0 whitespace-pre-wrap text-sp-danger-text">{stderrText}</pre>}
-            {!stdoutText && !stderrText && !(hasErrorState && errorSummary) && <span className="text-xs text-sp-text-muted">{t("agent.codeRunner.logsEmpty")}</span>}
-            {logsTruncated && <div className="mt-1 text-xs text-sp-warning-text">{t("agent.codeRunner.logsTruncated")}</div>}
-          </div>
-        )}
+        {logsOpen && (() => {
+          const formattedError = errorSummary ? formatErrorSummaryDisplay(errorSummary) : null;
+          const showStderrBlock =
+            Boolean(stderrText) &&
+            !(hasErrorState && errorSummary && stderrText.trim() === errorSummary.trim());
+          return (
+            <div role={hasErrorState ? "alert" : undefined} data-testid="code-runner-log-body" className="max-h-44 overflow-auto border-t border-sp-divider bg-sp-surface px-3 py-2 font-mono text-xs leading-[18px]">
+              {hasErrorState && (detectedErrorLine || formattedError) && (
+                <div
+                  data-testid="code-runner-error-summary"
+                  title={errorSummary ?? undefined}
+                  className="mb-1.5 flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg/60 px-2 py-1 text-xs text-sp-danger-text"
+                >
+                  {detectedErrorLine ? (
+                    <button type="button" onClick={() => editorRef.current?.focusLine(detectedErrorLine)} data-testid="code-runner-jump-line-btn" className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-danger-bg px-2 py-0.5 text-xs font-semibold text-sp-danger-text hover:opacity-90">
+                      {t("agent.codeRunner.jumpToLine", { line: detectedErrorLine })}
+                    </button>
+                  ) : (
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-danger-text" aria-hidden="true" />
+                  )}
+                  {formattedError && (
+                    <div className="min-w-0 flex-1 break-words text-xs font-medium text-sp-danger-text">
+                      <span>{formattedError.message}</span>
+                      {formattedError.code && (
+                        <span className="ml-1.5 inline-block font-mono text-xs font-normal opacity-75">
+                          ({formattedError.code})
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {stdoutText && <pre className="m-0 whitespace-pre-wrap text-sp-text-secondary">{stdoutText}</pre>}
+              {showStderrBlock && <pre data-testid="code-runner-stderr-pre" className="m-0 whitespace-pre-wrap text-sp-danger-text">{stderrText}</pre>}
+              {!stdoutText && !stderrText && !(hasErrorState && errorSummary) && <span className="text-xs text-sp-text-muted">{t("agent.codeRunner.logsEmpty")}</span>}
+              {logsTruncated && <div className="mt-1 text-xs text-sp-warning-text">{t("agent.codeRunner.logsTruncated")}</div>}
+            </div>
+          );
+        })()}
       </div>
 
       {runPhase === "succeeded" && lastArtifactEvent && (
