@@ -1,12 +1,14 @@
 //! On-demand ASF Sentinel-1 Burst adjacent-neighbor lookup for TOPS ESD
 //! fine coregistration.
 //!
-//! Queries the official ASF Search API (`processingLevel=BURST`,
+//! Queries the official ASF Search API (`dataset=SENTINEL-1`,
+//! `processingLevel=BURST`, `relativeBurstID`, `relativeOrbit`, `maxResults`,
 //! `output=geojson`) beyond the current AOI search results, validates returned
-//! `.tiff` + `.xml` assets against the authoritative ASF burst host, and
+//! `.tiff` + `.xml` assets against the authoritative ASF burst host, carries
+//! validated parent SLC granule IDs for companion POEORB orbit resolution, and
 //! enforces **stack-wide uniform direction selection** (`+1` or `-1` across an
-//! entire `(track, pass_direction, subswath, polarization)` stack) so SBAS
-//! common burst stacks are never fractured by mixed directions.
+//! entire `(track, pass_direction, subswath, polarization)` stack) with
+//! timestamp-proximity matching across UTC midnight boundaries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +24,12 @@ use crate::error::ShellError;
 
 const ASF_BURST_ASSET_HOST: &str = "sentinel1-burst.asf.alaska.edu";
 const MAX_ANCHORS_PER_LOOKUP: usize = 2_000;
-const FULL_BURST_ID_CHUNK_SIZE: usize = 80;
+const RELATIVE_BURST_ID_CHUNK_SIZE: usize = 80;
+const ASF_ESD_MAX_RESULTS: usize = 2_000;
+/// Adjacent bursts within a Sentinel-1 swath pass are ~2.75 s apart; a ±120 s
+/// window cleanly covers swath/slice boundaries and UTC midnight rollovers
+/// (`23:59:58Z -> 00:00:01Z`) without ever matching a 6- or 12-day repeat pass.
+const MAX_ADJACENT_BURST_TIME_DELTA_SECS: i64 = 120;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +42,8 @@ pub struct S1BurstEsdAnchorInput {
     pub polarization: String,
     pub relative_burst_id: u32,
     pub acquisition_date: String,
+    #[serde(default)]
+    pub acquisition_datetime: Option<String>,
     #[serde(default)]
     pub platform: Option<String>,
 }
@@ -64,6 +73,8 @@ pub struct S1BurstEsdStackSummary {
 pub struct S1BurstEsdNeighborItem {
     pub product_id: String,
     pub anchor_source_item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_scene_id: Option<String>,
     pub direction: String,
     pub platform: Option<String>,
     pub acquisition_datetime: Option<String>,
@@ -84,6 +95,8 @@ pub struct S1BurstEsdNeighborItem {
     pub xml_size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footprint_geojson: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +120,7 @@ pub(crate) struct StackKey {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParsedAsfBurstFeature {
     pub product_id: String,
+    pub parent_scene_id: Option<String>,
     pub platform: Option<String>,
     pub acquisition_datetime: Option<String>,
     pub acquisition_date: String,
@@ -125,6 +139,7 @@ pub(crate) struct ParsedAsfBurstFeature {
     pub xml_file_name: String,
     pub xml_size_bytes: Option<u64>,
     pub footprint_geojson: Option<Map<String, Value>>,
+    pub bbox: Option<[f64; 4]>,
 }
 
 pub(crate) fn normalize_pass_direction(raw: &str) -> String {
@@ -139,15 +154,133 @@ pub(crate) fn normalize_pass_direction(raw: &str) -> String {
     }
 }
 
-pub(crate) fn format_full_burst_id(track: u32, relative_burst_id: u32, subswath: &str) -> String {
-    format!(
-        "{track:03}_{relative_burst_id:06}_{}",
-        subswath.trim().to_ascii_uppercase()
-    )
+/// Converts a proleptic Gregorian civil date to days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// Converts days since 1970-01-01 back to `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Shifts a `YYYY-MM-DD` date string by `delta_days` (e.g. `-1` or `+1`).
+pub(crate) fn shift_iso_date_days(iso_date: &str, delta_days: i64) -> Option<String> {
+    let trimmed = iso_date.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year = trimmed[0..4].parse::<i64>().ok()?;
+    let month = trimmed[5..7].parse::<u32>().ok()?;
+    let day = trimmed[8..10].parse::<u32>().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    let (ny, nm, nd) = civil_from_days(days + delta_days);
+    Some(format!("{ny:04}-{nm:02}-{nd:02}"))
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS...`) or compact
+/// Sentinel-1 timestamp (`YYYYMMDDTHHMMSS`) into Unix epoch seconds.
+pub(crate) fn parse_utc_epoch_seconds(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 19
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ')
+        && trimmed.as_bytes()[13] == b':'
+        && trimmed.as_bytes()[16] == b':'
+    {
+        let year = trimmed[0..4].parse::<i64>().ok()?;
+        let month = trimmed[5..7].parse::<u32>().ok()?;
+        let day = trimmed[8..10].parse::<u32>().ok()?;
+        let hour = trimmed[11..13].parse::<i64>().ok()?;
+        let minute = trimmed[14..16].parse::<i64>().ok()?;
+        let second = trimmed[17..19].parse::<i64>().ok()?;
+        if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+            return None;
+        }
+        let days = days_from_civil(year, month, day)?;
+        return Some(days * 86_400 + hour * 3_600 + minute * 60 + second);
+    }
+    if trimmed.len() >= 15 && trimmed.as_bytes()[8] == b'T' {
+        let year = trimmed[0..4].parse::<i64>().ok()?;
+        let month = trimmed[4..6].parse::<u32>().ok()?;
+        let day = trimmed[6..8].parse::<u32>().ok()?;
+        let hour = trimmed[9..11].parse::<i64>().ok()?;
+        let minute = trimmed[11..13].parse::<i64>().ok()?;
+        let second = trimmed[13..15].parse::<i64>().ok()?;
+        if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+            return None;
+        }
+        let days = days_from_civil(year, month, day)?;
+        return Some(days * 86_400 + hour * 3_600 + minute * 60 + second);
+    }
+    None
+}
+
+fn extract_epoch_seconds_from_burst_product_id(product_id: &str) -> Option<i64> {
+    for part in product_id.split('_') {
+        if part.len() == 15
+            && part.as_bytes()[8] == b'T'
+            && part[0..8].bytes().all(|b| b.is_ascii_digit())
+            && part[9..15].bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Some(ts) = parse_utc_epoch_seconds(part) {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+fn anchor_epoch_seconds(anchor: &S1BurstEsdAnchorInput) -> Option<i64> {
+    anchor
+        .acquisition_datetime
+        .as_deref()
+        .and_then(parse_utc_epoch_seconds)
+        .or_else(|| extract_epoch_seconds_from_burst_product_id(&anchor.product_id))
+}
+
+fn candidate_epoch_seconds(candidate: &ParsedAsfBurstFeature) -> Option<i64> {
+    candidate
+        .acquisition_datetime
+        .as_deref()
+        .and_then(parse_utc_epoch_seconds)
+        .or_else(|| extract_epoch_seconds_from_burst_product_id(&candidate.product_id))
 }
 
 /// Builds one or more ASF Search API parameter maps for a single stack's
-/// `relative_burst_id ± 1` lookup across the stack's date span.
+/// `relative_burst_id ± 1` lookup across the stack's date span (±1 day buffer
+/// to cover UTC midnight crossings).
+///
+/// Uses ASF native `relativeBurstID` + `relativeOrbit` + `dataset=SENTINEL-1`
+/// + `maxResults` rather than synthesizing `fullBurstID` from `relativeOrbit`,
+///   because near Sentinel-1 orbit-cycle boundaries `fullBurstID`'s leading track
+///   prefix can differ from `pathNumber`/`relativeOrbit` (e.g. `PATH_NUMBER=139`
+///   with `BURST_ID_FULL=141_301495_IW3`).
 pub(crate) fn build_asf_esd_query_params(
     stack: &StackKey,
     anchors: &[&S1BurstEsdAnchorInput],
@@ -155,7 +288,7 @@ pub(crate) fn build_asf_esd_query_params(
     if stack.track_number == 0 || anchors.is_empty() {
         return Vec::new();
     }
-    let mut candidate_full_ids = BTreeSet::new();
+    let mut candidate_rel_ids = BTreeSet::new();
     let mut min_date: Option<&str> = None;
     let mut max_date: Option<&str> = None;
     for anchor in anchors {
@@ -175,35 +308,34 @@ pub(crate) fn build_asf_esd_query_params(
             });
         }
         if let Some(plus) = anchor.relative_burst_id.checked_add(1) {
-            candidate_full_ids.insert(format_full_burst_id(
-                stack.track_number,
-                plus,
-                &stack.subswath,
-            ));
+            candidate_rel_ids.insert(plus);
         }
         if anchor.relative_burst_id > 1 {
-            candidate_full_ids.insert(format_full_burst_id(
-                stack.track_number,
-                anchor.relative_burst_id - 1,
-                &stack.subswath,
-            ));
+            candidate_rel_ids.insert(anchor.relative_burst_id - 1);
         }
     }
     let (Some(start_date), Some(end_date)) = (min_date, max_date) else {
         return Vec::new();
     };
-    if candidate_full_ids.is_empty() {
+    if candidate_rel_ids.is_empty() {
         return Vec::new();
     }
+    let buffered_start =
+        shift_iso_date_days(start_date, -1).unwrap_or_else(|| start_date.to_owned());
+    let buffered_end = shift_iso_date_days(end_date, 1).unwrap_or_else(|| end_date.to_owned());
     let beam_mode = if stack.subswath.to_ascii_uppercase().starts_with("EW") {
         "EW"
     } else {
         "IW"
     };
-    let all_ids: Vec<String> = candidate_full_ids.into_iter().collect();
+    let all_ids: Vec<String> = candidate_rel_ids
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
     let mut queries = Vec::new();
-    for chunk in all_ids.chunks(FULL_BURST_ID_CHUNK_SIZE) {
+    for chunk in all_ids.chunks(RELATIVE_BURST_ID_CHUNK_SIZE) {
         let mut params = BTreeMap::new();
+        params.insert("dataset".to_owned(), "SENTINEL-1".to_owned());
         params.insert("processingLevel".to_owned(), "BURST".to_owned());
         params.insert("beamMode".to_owned(), beam_mode.to_owned());
         params.insert("relativeOrbit".to_owned(), stack.track_number.to_string());
@@ -211,9 +343,10 @@ pub(crate) fn build_asf_esd_query_params(
             "polarization".to_owned(),
             stack.polarization.to_ascii_uppercase(),
         );
-        params.insert("fullBurstID".to_owned(), chunk.join(","));
-        params.insert("start".to_owned(), format!("{start_date}T00:00:00Z"));
-        params.insert("end".to_owned(), format!("{end_date}T23:59:59Z"));
+        params.insert("relativeBurstID".to_owned(), chunk.join(","));
+        params.insert("maxResults".to_owned(), ASF_ESD_MAX_RESULTS.to_string());
+        params.insert("start".to_owned(), format!("{buffered_start}T00:00:00Z"));
+        params.insert("end".to_owned(), format!("{buffered_end}T23:59:59Z"));
         if stack.pass_direction == "ASCENDING" || stack.pass_direction == "DESCENDING" {
             params.insert("flightDirection".to_owned(), stack.pass_direction.clone());
         }
@@ -252,6 +385,51 @@ fn validate_asf_burst_asset_url(raw: &str, expected_ext: &str) -> Option<(String
         return None;
     }
     Some((trimmed.to_owned(), file_name.to_owned()))
+}
+
+fn parse_validated_parent_slc_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stem = trimmed.strip_suffix("-SLC").unwrap_or(trimmed);
+    insar_core::parse_sentinel1_identifier(stem)
+        .ok()
+        .filter(|scene| scene.product_type == "SLC")
+        .map(|scene| scene.scene_id)
+}
+
+fn extract_parent_slc_scene_id(
+    props: &Map<String, Value>,
+    burst_obj: Option<&Map<String, Value>>,
+    tiff_url: &str,
+) -> Option<String> {
+    let from_props = burst_obj
+        .and_then(|b| b.get("parentID").or_else(|| b.get("parentId")))
+        .or_else(|| props.get("parentID").or_else(|| props.get("parentId")))
+        .and_then(Value::as_str)
+        .and_then(parse_validated_parent_slc_id)
+        .or_else(|| {
+            props
+                .get("inputGranules")
+                .or_else(|| props.get("InputGranules"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .find_map(parse_validated_parent_slc_id)
+                })
+        });
+    let from_url = Url::parse(tiff_url).ok().and_then(|parsed| {
+        parsed
+            .path_segments()
+            .and_then(|mut segments| segments.next())
+            .and_then(parse_validated_parent_slc_id)
+    });
+    match (from_props, from_url) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(_), Some(_)) => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn parse_burst_id_parts(
@@ -352,6 +530,7 @@ pub(crate) fn parse_asf_esd_geojson_features(geojson: &Value) -> Vec<ParsedAsfBu
 
         let burst_obj = props.get("burst").and_then(Value::as_object);
         let (id_track, id_rel, id_sw, id_pol) = parse_burst_id_parts(product_id);
+        let parent_scene_id = extract_parent_slc_scene_id(props, burst_obj, &tiff_url);
 
         let relative_orbit = props
             .get("pathNumber")
@@ -452,9 +631,12 @@ pub(crate) fn parse_asf_esd_geojson_features(geojson: &Value) -> Vec<ParsedAsfBu
             .and_then(parse_u64_field);
 
         let footprint_geojson = feature.get("geometry").and_then(Value::as_object).cloned();
+        let bbox = parse_bbox_array(feature.get("bbox"))
+            .or_else(|| footprint_geojson.as_ref().and_then(extract_geojson_bbox));
 
         parsed.push(ParsedAsfBurstFeature {
             product_id: product_id.to_owned(),
+            parent_scene_id,
             platform,
             acquisition_datetime,
             acquisition_date,
@@ -473,15 +655,119 @@ pub(crate) fn parse_asf_esd_geojson_features(geojson: &Value) -> Vec<ParsedAsfBu
             xml_file_name,
             xml_size_bytes: None,
             footprint_geojson,
+            bbox,
         });
     }
     parsed
+}
+
+fn parse_bbox_array(value: Option<&Value>) -> Option<[f64; 4]> {
+    let arr = value?.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let w = arr[0].as_f64()?;
+    let s = arr[1].as_f64()?;
+    let e = arr[2].as_f64()?;
+    let n = arr[3].as_f64()?;
+    if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() && w < e && s < n {
+        Some([w, s, e, n])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_geojson_bbox(geometry: &Map<String, Value>) -> Option<[f64; 4]> {
+    fn visit_coords(value: &Value, bounds: &mut (f64, f64, f64, f64, usize)) {
+        let Some(arr) = value.as_array() else {
+            return;
+        };
+        if arr.len() >= 2 {
+            if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                if lon.is_finite() && lat.is_finite() {
+                    bounds.0 = bounds.0.min(lon);
+                    bounds.1 = bounds.1.min(lat);
+                    bounds.2 = bounds.2.max(lon);
+                    bounds.3 = bounds.3.max(lat);
+                    bounds.4 += 1;
+                    return;
+                }
+            }
+        }
+        for item in arr {
+            visit_coords(item, bounds);
+        }
+    }
+    let mut bounds = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        0usize,
+    );
+    if let Some(coords) = geometry.get("coordinates") {
+        visit_coords(coords, &mut bounds);
+    }
+    if let Some(geometries) = geometry.get("geometries").and_then(Value::as_array) {
+        for sub in geometries {
+            if let Some(sub_obj) = sub.as_object() {
+                if let Some([w, s, e, n]) = extract_geojson_bbox(sub_obj) {
+                    bounds.0 = bounds.0.min(w);
+                    bounds.1 = bounds.1.min(s);
+                    bounds.2 = bounds.2.max(e);
+                    bounds.3 = bounds.3.max(n);
+                    bounds.4 += 1;
+                }
+            }
+        }
+    }
+    if bounds.4 > 0 && bounds.0 < bounds.2 && bounds.1 < bounds.3 {
+        Some([bounds.0, bounds.1, bounds.2, bounds.3])
+    } else {
+        None
+    }
+}
+
+fn find_matching_anchor<'a>(
+    candidate: &ParsedAsfBurstFeature,
+    candidate_ts: Option<i64>,
+    stack_anchors: &'a [(String, &'a S1BurstEsdAnchorInput, Option<i64>)],
+) -> Option<(&'a str, &'a S1BurstEsdAnchorInput)> {
+    // Prefer exact timestamp proximity (<= 120s) so UTC midnight crossings
+    // (`23:59:58Z -> 00:00:01Z`) pair cleanly on the same orbital pass.
+    if let Some(cand_ts) = candidate_ts {
+        let mut best: Option<(i64, &str, &S1BurstEsdAnchorInput)> = None;
+        for (anchor_date, anchor, anchor_ts) in stack_anchors {
+            if let Some(a_ts) = anchor_ts {
+                let delta = (cand_ts - *a_ts).abs();
+                if delta <= MAX_ADJACENT_BURST_TIME_DELTA_SECS
+                    && best.is_none_or(|(best_delta, _, _)| delta < best_delta)
+                {
+                    best = Some((delta, anchor_date.as_str(), *anchor));
+                }
+            }
+        }
+        if let Some((_, anchor_date, anchor)) = best {
+            return Some((anchor_date, anchor));
+        }
+    }
+    // Fallback when either side lacks time-of-day precision: match by date string.
+    for (anchor_date, anchor, anchor_ts) in stack_anchors {
+        if (candidate_ts.is_none() || anchor_ts.is_none())
+            && anchor_date == &candidate.acquisition_date
+        {
+            return Some((anchor_date.as_str(), *anchor));
+        }
+    }
+    None
 }
 
 /// Core stack-wide uniform direction selection algorithm.
 ///
 /// For each `(track_number, pass_direction, subswath, polarization)` stack:
 /// - Evaluates full-date coverage of `+1` vs `-1` candidates independently.
+/// - Matches candidates to anchors by close acquisition timestamp (`|Δt| <= 120s`)
+///   so passes crossing UTC midnight (`23:59:58Z -> 00:00:01Z`) pair accurately.
 /// - Forces the **entire stack** to pick a single direction (`+1` if
 ///   `plus_covered >= minus_covered` and `plus_covered > 0`, else `-1` if
 ///   `minus_covered > 0`, else `"none"`).
@@ -526,6 +812,11 @@ pub(crate) fn select_uniform_direction_neighbors(
         let total_dates = dates_map.len();
         total_single_burst_dates = total_single_burst_dates.saturating_add(total_dates);
 
+        let stack_anchors: Vec<(String, &S1BurstEsdAnchorInput, Option<i64>)> = dates_map
+            .iter()
+            .map(|(date, anchor)| (date.clone(), *anchor, anchor_epoch_seconds(anchor)))
+            .collect();
+
         let mut plus_by_date: BTreeMap<String, (&S1BurstEsdAnchorInput, &ParsedAsfBurstFeature)> =
             BTreeMap::new();
         let mut minus_by_date: BTreeMap<String, (&S1BurstEsdAnchorInput, &ParsedAsfBurstFeature)> =
@@ -544,7 +835,10 @@ pub(crate) fn select_uniform_direction_neighbors(
             {
                 continue;
             }
-            let Some(&anchor) = dates_map.get(&candidate.acquisition_date) else {
+            let cand_ts = candidate_epoch_seconds(candidate);
+            let Some((anchor_date, anchor)) =
+                find_matching_anchor(candidate, cand_ts, &stack_anchors)
+            else {
                 continue;
             };
             if candidate.product_id == anchor.product_id {
@@ -552,13 +846,13 @@ pub(crate) fn select_uniform_direction_neighbors(
             }
             if candidate.relative_burst_id == anchor.relative_burst_id.saturating_add(1) {
                 plus_by_date
-                    .entry(candidate.acquisition_date.clone())
+                    .entry(anchor_date.to_owned())
                     .or_insert((anchor, candidate));
             } else if anchor.relative_burst_id > 1
                 && candidate.relative_burst_id == anchor.relative_burst_id - 1
             {
                 minus_by_date
-                    .entry(candidate.acquisition_date.clone())
+                    .entry(anchor_date.to_owned())
                     .or_insert((anchor, candidate));
             }
         }
@@ -585,6 +879,7 @@ pub(crate) fn select_uniform_direction_neighbors(
                     neighbors.push(S1BurstEsdNeighborItem {
                         product_id: feat.product_id.clone(),
                         anchor_source_item_id: anchor.source_item_id.clone(),
+                        parent_scene_id: feat.parent_scene_id.clone(),
                         direction: chosen_direction.to_owned(),
                         platform: feat.platform.clone(),
                         acquisition_datetime: feat.acquisition_datetime.clone(),
@@ -604,6 +899,7 @@ pub(crate) fn select_uniform_direction_neighbors(
                         xml_file_name: feat.xml_file_name.clone(),
                         xml_size_bytes: feat.xml_size_bytes,
                         footprint_geojson: feat.footprint_geojson.clone(),
+                        bbox: feat.bbox,
                     });
                 }
             } else {
@@ -751,8 +1047,59 @@ mod tests {
             polarization: pol.to_owned(),
             relative_burst_id: rel_id,
             acquisition_date: date.to_owned(),
+            acquisition_datetime: Some(format!("{date}T10:12:34Z")),
             platform: Some("Sentinel-1A".to_owned()),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_feature_json_with_time(
+        track: u32,
+        full_prefix_track: u32,
+        pass: &str,
+        sw: &str,
+        pol: &str,
+        rel_id: u32,
+        start_time: &str,
+        bytes: u64,
+        host: &str,
+    ) -> Value {
+        let date = &start_time[..10];
+        let hhmmss = start_time[11..19].replace(':', "");
+        let dt_compact = format!("{}T{hhmmss}", date.replace('-', ""));
+        let product_id = format!("S1A_{rel_id:06}_{sw}_{dt_compact}_{pol}_99CD-BURST");
+        let full_id = format!("{full_prefix_track:03}_{rel_id:06}_{sw}");
+        let parent_slc = format!("S1A_IW_SLC__1SDV_{dt_compact}_{dt_compact}_002661_002F66_99CD");
+        json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]
+            },
+            "properties": {
+                "fileID": product_id,
+                "sceneName": product_id,
+                "url": format!("https://{host}/{parent_slc}/{sw}/{pol}/2.tiff"),
+                "additionalUrls": [
+                    format!("https://{host}/{parent_slc}/{sw}/{pol}/2.xml")
+                ],
+                "bytes": bytes,
+                "pathNumber": track,
+                "flightDirection": pass,
+                "polarization": pol,
+                "beamModeType": "IW",
+                "platform": "Sentinel-1A",
+                "startTime": start_time,
+                "burst": {
+                    "fullBurstID": full_id,
+                    "relativeBurstID": rel_id,
+                    "absoluteBurstID": u64::from(rel_id) + 1_000_000,
+                    "subswath": sw,
+                    "burstIndex": 2,
+                    "parentID": format!("{parent_slc}-SLC")
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,101 +1113,138 @@ mod tests {
         bytes: u64,
         host: &str,
     ) -> Value {
-        let dt_compact = date.replace('-', "");
-        let product_id =
-            format!("S1A_{track:03}_{rel_id:06}_{sw}_{dt_compact}T101237_{pol}_99CD-BURST");
-        let full_id = format!("{track:03}_{rel_id:06}_{sw}");
-        json!({
-            "type": "Feature",
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]
-            },
-            "properties": {
-                "fileID": product_id,
-                "sceneName": product_id,
-                "url": format!("https://{host}/S1A_IW_SLC__1SDV_{dt_compact}T101237/{sw}/{pol}/2.tiff"),
-                "additionalUrls": [
-                    format!("https://{host}/S1A_IW_SLC__1SDV_{dt_compact}T101237/{sw}/{pol}/2.xml")
-                ],
-                "bytes": bytes,
-                "pathNumber": track,
-                "flightDirection": pass,
-                "polarization": pol,
-                "beamModeType": "IW",
-                "platform": "Sentinel-1A",
-                "startTime": format!("{date}T10:12:37Z"),
-                "burst": {
-                    "fullBurstID": full_id,
-                    "relativeBurstID": rel_id,
-                    "absoluteBurstID": u64::from(rel_id) + 1_000_000,
-                    "subswath": sw,
-                    "burstIndex": 2
-                }
-            }
-        })
+        make_feature_json_with_time(
+            track,
+            track,
+            pass,
+            sw,
+            pol,
+            rel_id,
+            &format!("{date}T10:12:37Z"),
+            bytes,
+            host,
+        )
     }
 
     #[test]
-    fn builds_official_asf_burst_query_params() {
-        let a1 = make_anchor(84, "ASCENDING", "IW1", "VV", 21658, "2026-09-16");
-        let a2 = make_anchor(84, "ASCENDING", "IW1", "VV", 21658, "2026-09-28");
+    fn builds_official_asf_burst_query_params_with_relative_burst_id_and_buffered_window() {
+        let a1 = make_anchor(139, "DESCENDING", "IW3", "VV", 301495, "2026-09-16");
+        let a2 = make_anchor(139, "DESCENDING", "IW3", "VV", 301495, "2026-09-28");
         let stack = StackKey {
-            track_number: 84,
-            pass_direction: "ASCENDING".to_owned(),
-            subswath: "IW1".to_owned(),
+            track_number: 139,
+            pass_direction: "DESCENDING".to_owned(),
+            subswath: "IW3".to_owned(),
             polarization: "VV".to_owned(),
         };
         let queries = build_asf_esd_query_params(&stack, &[&a1, &a2]);
         assert_eq!(queries.len(), 1);
         let q = &queries[0];
+        assert_eq!(q.get("dataset").map(String::as_str), Some("SENTINEL-1"));
         assert_eq!(q.get("processingLevel").map(String::as_str), Some("BURST"));
         assert_eq!(q.get("beamMode").map(String::as_str), Some("IW"));
-        assert_eq!(q.get("relativeOrbit").map(String::as_str), Some("84"));
+        assert_eq!(q.get("relativeOrbit").map(String::as_str), Some("139"));
         assert_eq!(q.get("polarization").map(String::as_str), Some("VV"));
         assert_eq!(
             q.get("flightDirection").map(String::as_str),
-            Some("ASCENDING")
+            Some("DESCENDING")
         );
+        // Must use native relativeBurstID, never hard-prepending relativeOrbit into fullBurstID.
+        assert_eq!(q.get("fullBurstID"), None);
         assert_eq!(
-            q.get("fullBurstID").map(String::as_str),
-            Some("084_021657_IW1,084_021659_IW1")
+            q.get("relativeBurstID").map(String::as_str),
+            Some("301494,301496")
         );
+        assert_eq!(q.get("maxResults").map(String::as_str), Some("2000"));
         assert_eq!(
             q.get("start").map(String::as_str),
-            Some("2026-09-16T00:00:00Z")
+            Some("2026-09-15T00:00:00Z")
         );
         assert_eq!(
             q.get("end").map(String::as_str),
-            Some("2026-09-28T23:59:59Z")
+            Some("2026-09-29T23:59:59Z")
         );
         assert_eq!(q.get("output").map(String::as_str), Some("geojson"));
     }
 
     #[test]
-    fn parses_valid_geojson_and_rejects_untrusted_host_or_zero_size() {
+    fn parses_valid_geojson_parent_slc_and_rejects_untrusted_host_or_zero_size() {
         let payload = json!({
             "type": "FeatureCollection",
             "features": [
-                make_feature_json(84, "ASCENDING", "IW1", "VV", 21659, "2026-09-16", 42_000_000, ASF_BURST_ASSET_HOST),
+                make_feature_json_with_time(
+                    139,
+                    141, // orbit-boundary mismatch: pathNumber=139, fullBurstID=141_301496_IW3
+                    "DESCENDING",
+                    "IW3",
+                    "VV",
+                    301496,
+                    "2014-10-03T05:42:37Z",
+                    42_000_000,
+                    ASF_BURST_ASSET_HOST
+                ),
                 make_feature_json(84, "ASCENDING", "IW1", "VV", 21657, "2026-09-16", 42_000_000, "evil.example.com"),
                 make_feature_json(84, "ASCENDING", "IW1", "VV", 21659, "2026-09-28", 0, ASF_BURST_ASSET_HOST),
             ]
         });
         let parsed = parse_asf_esd_geojson_features(&payload);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].relative_burst_id, 21659);
+        assert_eq!(parsed[0].relative_orbit, 139);
+        assert_eq!(parsed[0].full_burst_id.as_deref(), Some("141_301496_IW3"));
+        assert_eq!(parsed[0].relative_burst_id, 301496);
+        assert_eq!(
+            parsed[0].parent_scene_id.as_deref(),
+            Some("S1A_IW_SLC__1SDV_20141003T054237_20141003T054237_002661_002F66_99CD")
+        );
         assert_eq!(parsed[0].tiff_file_name, "2.tiff");
         assert_eq!(parsed[0].xml_file_name, "2.xml");
         assert_eq!(parsed[0].tiff_size_bytes, 42_000_000);
     }
 
     #[test]
+    fn pairs_adjacent_bursts_across_utc_midnight_boundary() {
+        let anchor = S1BurstEsdAnchorInput {
+            source_item_id: "ASF::SLC-BURST::S1A_301495_IW3_20260916T235958_VV_12AB-BURST"
+                .to_owned(),
+            product_id: "S1A_301495_IW3_20260916T235958_VV_12AB-BURST".to_owned(),
+            track_number: 139,
+            pass_direction: "DESCENDING".to_owned(),
+            subswath: "IW3".to_owned(),
+            polarization: "VV".to_owned(),
+            relative_burst_id: 301495,
+            acquisition_date: "2026-09-16".to_owned(),
+            acquisition_datetime: Some("2026-09-16T23:59:58Z".to_owned()),
+            platform: Some("Sentinel-1A".to_owned()),
+        };
+        let payload = json!({
+            "type": "FeatureCollection",
+            "features": [
+                make_feature_json_with_time(
+                    139,
+                    141,
+                    "DESCENDING",
+                    "IW3",
+                    "VV",
+                    301496,
+                    "2026-09-17T00:00:01Z",
+                    38_000_000,
+                    ASF_BURST_ASSET_HOST
+                ),
+            ]
+        });
+        let parsed = parse_asf_esd_geojson_features(&payload);
+        let resp = select_uniform_direction_neighbors(&[anchor], &parsed);
+        assert_eq!(resp.stacks.len(), 1);
+        assert_eq!(resp.stacks[0].chosen_direction, "+1");
+        assert_eq!(resp.stacks[0].covered_dates, 1);
+        assert!(resp.stacks[0].missing_boundary_dates.is_empty());
+        assert_eq!(resp.neighbors.len(), 1);
+        assert_eq!(resp.neighbors[0].relative_burst_id, 301496);
+        assert_eq!(resp.neighbors[0].acquisition_date, "2026-09-17");
+        assert!(resp.neighbors[0].parent_scene_id.is_some());
+    }
+
+    #[test]
     fn enforces_uniform_stack_direction_preferring_higher_coverage_and_never_mixing() {
-        // 3 dates on Track 84 ASC IW1 VV anchor=21658:
-        // +1 (21659) only exists on date 1; -1 (21657) exists on dates 2 and 3.
-        // Algorithm MUST pick -1 uniformly for the whole stack (2/3 covered, date 1 boundary-missing),
-        // NEVER picking +1 for date 1 and -1 for dates 2 & 3!
         let anchors = vec![
             make_anchor(84, "ASCENDING", "IW1", "VV", 21658, "2026-09-04"),
             make_anchor(84, "ASCENDING", "IW1", "VV", 21658, "2026-09-16"),
@@ -899,8 +1283,6 @@ mod tests {
             make_anchor(11, "DESCENDING", "IW2", "VV", 90010, "2026-09-17"),
             make_anchor(11, "DESCENDING", "IW2", "VV", 90010, "2026-09-29"),
         ];
-        // Track 84 ASC: tie (both +1 and -1 cover 2/2) -> must choose +1.
-        // Track 11 DESC: only -1 covers 2/2 (+1 covers 0/2) -> must choose -1.
         let payload = json!({
             "type": "FeatureCollection",
             "features": [
@@ -923,5 +1305,39 @@ mod tests {
         assert_eq!(t11.chosen_neighbor_burst_ids, vec![90009]);
         assert_eq!(resp.covered_dates, 4);
         assert_eq!(resp.missing_boundary_dates, 0);
+    }
+
+    #[test]
+    fn parses_neighbor_geometry_footprint_and_bbox_for_companion_envelope() {
+        let anchors = vec![make_anchor(
+            84,
+            "ASCENDING",
+            "IW1",
+            "VV",
+            21658,
+            "2026-09-16",
+        )];
+        let mut feat = make_feature_json(
+            84,
+            "ASCENDING",
+            "IW1",
+            "VV",
+            21659,
+            "2026-09-16",
+            20_000_000,
+            ASF_BURST_ASSET_HOST,
+        );
+        feat["geometry"] = json!({
+            "type": "Polygon",
+            "coordinates": [[[110.0, 29.3], [110.5, 29.3], [110.5, 29.6], [110.0, 29.6], [110.0, 29.3]]]
+        });
+        let payload = json!({ "type": "FeatureCollection", "features": [feat] });
+        let parsed = parse_asf_esd_geojson_features(&payload);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].bbox, Some([110.0, 29.3, 110.5, 29.6]));
+        let resp = select_uniform_direction_neighbors(&anchors, &parsed);
+        assert_eq!(resp.neighbors.len(), 1);
+        assert_eq!(resp.neighbors[0].bbox, Some([110.0, 29.3, 110.5, 29.6]));
+        assert!(resp.neighbors[0].footprint_geojson.is_some());
     }
 }

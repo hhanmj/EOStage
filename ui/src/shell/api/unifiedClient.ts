@@ -192,8 +192,11 @@ function defaultInvoke(): InvokeFn {
         if (args?.groupByTrackSubdir === true) {
           options.groupByTrackSubdir = true;
         }
+        if (args?.predicate && typeof args.predicate === "object") {
+          options.predicate = args.predicate as ExistingDownloadPrecheckOptions["predicate"];
+        }
         const hasOptions = Boolean(
-          options.searchBatchId || options.selectedIds || options.allMatching || options.groupByTrackSubdir
+          options.searchBatchId || options.selectedIds || options.allMatching || options.groupByTrackSubdir || options.predicate
         );
         return hasOptions
           ? unified.checkExistingDownloadedScenes(
@@ -412,6 +415,9 @@ export class UnifiedClient {
     }
     if (options?.groupByTrackSubdir) {
       payload.groupByTrackSubdir = true;
+    }
+    if (options?.predicate) {
+      payload.predicate = options.predicate;
     }
     const raw = await this.invoke("check_existing_downloaded_scenes", payload);
     return normalizeExistingDownloadPrecheckResult(raw);

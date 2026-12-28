@@ -21,6 +21,7 @@ export interface ExecuteCompanionGacosParams {
   itemIds: string[];
   scenes: SceneRow[];
   extentMode: AuxiliaryExtentMode;
+  envelopeScenes?: boolean;
   studyAreaName?: string | null;
   studyAreaGeometry?: Record<string, unknown> | null;
   studyAreaBbox?: Bbox | number[] | null;
@@ -125,7 +126,8 @@ export async function executeCompanionGacosRequest(
     params.extentMode,
     params.studyAreaGeometry,
     params.studyAreaBbox,
-    matchedScenes
+    matchedScenes,
+    { envelopeScenes: params.envelopeScenes }
   );
   const safeAoiName = (params.studyAreaName || "").trim() || "GACOS_StudyArea";
 

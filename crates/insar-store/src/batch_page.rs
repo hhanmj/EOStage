@@ -5,7 +5,6 @@ use insar_core::{
     StoreBatchPage, StoreBatchPageRequest, TaskLifecycleStatus,
 };
 use rusqlite::{params, OptionalExtension};
-use serde_json::Value;
 
 use crate::batch_candidates::{
     candidate_rows_kind_connection, StoreBatchSelection, StoreCandidateKind,
@@ -42,7 +41,7 @@ fn check_task_coverage(
         .clone()
         .filter_map(|item| {
             if use_backlink {
-                item.metadata.get("source_item_id").and_then(Value::as_str)
+                crate::repository::batch_bound_source_item_id(item)
             } else {
                 Some(item.item_id.as_str())
             }
@@ -53,9 +52,7 @@ fn check_task_coverage(
     }
     let assets = items
         .filter_map(|item| {
-            item.metadata
-                .get("source_item_id")
-                .and_then(Value::as_str)
+            crate::repository::batch_bound_source_item_id(item)
                 .map(|source| (source, item.item_id.as_str()))
         })
         .collect::<HashSet<_>>();
@@ -90,10 +87,7 @@ impl TaskStore {
         let selected = item_ids.iter().map(String::as_str).collect::<HashSet<_>>();
         let mut expected = HashSet::new();
         for item in expected_items {
-            let source = item
-                .metadata
-                .get("source_item_id")
-                .and_then(Value::as_str)
+            let source = crate::repository::batch_bound_source_item_id(item)
                 .filter(|source| selected.contains(source))
                 .ok_or_else(|| StoreError::invalid("expected asset lacks its selected source"))?;
             if !expected.insert((source, item.item_id.as_str())) {
@@ -230,7 +224,7 @@ impl TaskStore {
                 .filter(|item| task.runtime.selected_item_ids.contains(&item.item_id))
             {
                 let source_id = if explicit {
-                    item.metadata.get("source_item_id").and_then(Value::as_str)
+                    crate::repository::batch_bound_source_item_id(item)
                 } else {
                     Some(item.item_id.as_str())
                 };
@@ -267,8 +261,7 @@ impl TaskStore {
                 .iter()
                 .filter(|item| task.runtime.selected_item_ids.contains(&item.item_id))
             {
-                if let Some(source_id) = item.metadata.get("source_item_id").and_then(Value::as_str)
-                {
+                if let Some(source_id) = crate::repository::batch_bound_source_item_id(item) {
                     covered.insert(source_id.to_owned());
                 }
             }

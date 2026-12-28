@@ -5510,6 +5510,16 @@ export function createTauriDesktopShellBridge(
           })) as Record<string, unknown>;
           const matchedCount = typeof raw.matched_count === "number" ? raw.matched_count : 0;
           const excludedCount = excluded.length;
+          const trackSummaries = Array.isArray(raw.track_summaries)
+            ? raw.track_summaries
+                .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+                .map((entry) => ({
+                  relative_orbit: typeof entry.relative_orbit === "number" ? entry.relative_orbit : 0,
+                  pass_direction: typeof entry.pass_direction === "string" ? entry.pass_direction : null,
+                  count: typeof entry.count === "number" ? entry.count : 0,
+                  admissible_count: typeof entry.admissible_count === "number" ? entry.admissible_count : 0,
+                }))
+            : undefined;
           return {
             batch_id: typeof raw.batch_id === "string" ? raw.batch_id : request.batch_id,
             revision: typeof raw.revision === "number" ? raw.revision : request.expected_revision,
@@ -5526,6 +5536,7 @@ export function createTauriDesktopShellBridge(
               : typeof raw.membership_digest === "string"
               ? raw.membership_digest
               : "",
+            ...(trackSummaries ? { track_summaries: trackSummaries } : {}),
           };
         },
         createAllMatchTask: async (request) => {
@@ -5616,8 +5627,16 @@ export function createTauriDesktopShellBridge(
           items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
           targetDir: string | null = null,
           options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
-        ) =>
-          dependencies.invoke("check_existing_downloaded_scenes", {
+        ) => {
+          const rustPredicate: Record<string, unknown> = {};
+          if (options?.predicate?.orbit_direction) {
+            rustPredicate.orbit_direction = options.predicate.orbit_direction;
+          }
+          if (typeof options?.predicate?.relative_orbit === "number") {
+            rustPredicate.relative_orbit = options.predicate.relative_orbit;
+          }
+          const hasPredicate = Object.keys(rustPredicate).length > 0;
+          return dependencies.invoke("check_existing_downloaded_scenes", {
             items,
             targetDir,
             ...(options?.searchBatchId ? { searchBatchId: options.searchBatchId } : {}),
@@ -5626,7 +5645,9 @@ export function createTauriDesktopShellBridge(
               : {}),
             ...(options?.allMatching ? { allMatching: true } : {}),
             ...(options?.groupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
-          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
+            ...(hasPredicate ? { predicate: rustPredicate } : {}),
+          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>;
+        },
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");
           return parseTaskOverview(raw);

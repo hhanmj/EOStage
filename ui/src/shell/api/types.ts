@@ -298,6 +298,7 @@ export interface SearchStartParams {
 export interface ExtraS1EsdBurstInput {
   product_id: string;
   anchor_source_item_id: string;
+  parent_scene_id?: string | null;
   platform?: string | null;
   acquisition_datetime?: string | null;
   relative_orbit?: number | null;
@@ -315,6 +316,7 @@ export interface ExtraS1EsdBurstInput {
   xml_file_name: string;
   xml_size_bytes?: number | null;
   footprint_geojson?: Record<string, unknown> | null;
+  bbox?: [number, number, number, number] | null;
 }
 
 export interface CreateTaskOptions {
@@ -360,6 +362,13 @@ export interface BatchAllMatchPreviewRequest {
   excluded_item_ids?: string[];
 }
 
+export interface BatchAllMatchTrackSummary {
+  relative_orbit: number;
+  pass_direction?: string | null;
+  count: number;
+  admissible_count: number;
+}
+
 export interface BatchAllMatchPreview {
   batch_id: string;
   revision: number;
@@ -372,6 +381,7 @@ export interface BatchAllMatchPreview {
   known_bytes: number;
   unknown_size_count: number;
   selection_digest: string;
+  track_summaries?: BatchAllMatchTrackSummary[];
 }
 
 export interface BatchAllMatchCreateTaskRequest {
@@ -557,6 +567,7 @@ export interface ExistingDownloadPrecheckOptions {
   selectedIds?: string[];
   allMatching?: boolean;
   groupByTrackSubdir?: boolean;
+  predicate?: BatchSelectionPredicate | null;
 }
 
 export interface ExistingDownloadPrecheckResult {

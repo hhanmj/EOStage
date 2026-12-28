@@ -233,6 +233,7 @@ import {
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
+import { resolveFinalCompanionBurstScenes } from "@/lib/s1BurstSafePlanFallback";
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft, type DownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { DesktopBhoonidhiAccountPanel, DesktopCdseAccountPanel, DesktopEarthdataAccountPanel, DesktopUsgsAccountPanel } from "./DesktopAccountPanels";
@@ -8589,6 +8590,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaGeometry,
     gacosStudyAreaBbox,
     scope,
+    allMatchPredicate,
     excludedItemIds,
     selectionDigest,
     admissibleCount,
@@ -8621,6 +8623,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaGeometry?: Record<string, unknown> | null;
     gacosStudyAreaBbox?: Bbox | null;
     scope: "row" | "checked" | "all_matching";
+    allMatchPredicate?: import("@/shell/api/types").BatchSelectionPredicate | null;
     excludedItemIds?: string[];
     selectionDigest?: string;
     admissibleCount?: number;
@@ -9020,7 +9023,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? await createAllMatchTask({
               batch_id: batchId,
               expected_revision: revision,
-              predicate: { version: 1 },
+              predicate: allMatchPredicate ?? { version: 1 },
               excluded_item_ids: excludedItemIds ?? [],
               expected_selection_digest: selectionDigest ?? "",
               expected_admissible_count: admissibleCount ?? 0,
@@ -9076,17 +9079,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (includeGacos === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
+        const extraEsdIds = (extraS1EsdBursts ?? [])
+          .map((b) => b.product_id.trim())
+          .filter(Boolean);
         const gacosItemIds = scope === "all_matching"
           ? effectiveGacosScenes
               .filter((s) => !excludedSet.has(s.scene_id))
               .map((s) => s.scene_id)
-          : itemIds;
+          : Array.from(new Set([...itemIds, ...extraEsdIds]));
         const gacosOutcome = await executeCompanionGacosRequest({
           outputRoot,
           batchId,
           itemIds: gacosItemIds,
           scenes: effectiveGacosScenes,
           extentMode: effectiveGacosExtentMode,
+          envelopeScenes: reconstructSafe === true,
           studyAreaName: effectiveGacosStudyAreaName,
           studyAreaGeometry: effectiveGacosStudyAreaGeometry,
           studyAreaBbox: effectiveGacosStudyAreaBbox,
@@ -9127,14 +9134,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (includeDem === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
-        const targetIdSet = new Set(itemIds);
+        const extraEsdIds = (extraS1EsdBursts ?? [])
+          .map((b) => b.product_id.trim())
+          .filter(Boolean);
+        const targetIdSet = new Set([...itemIds, ...extraEsdIds]);
         const demScenes = scope === "all_matching"
           ? effectiveDemScenes.filter((s) => !excludedSet.has(s.scene_id))
-          : effectiveDemScenes.filter((s) => targetIdSet.has(s.scene_id));
+          : effectiveDemScenes.filter(
+              (s) => targetIdSet.has(s.scene_id) || (s.product_key ? targetIdSet.has(s.product_key) : false),
+            );
         const demBbox = resolveAuxiliaryExtent(
           effectiveDemExtentMode,
           effectiveDemTargetAoi,
-          demScenes
+          demScenes,
+          undefined,
+          { envelopeScenes: reconstructSafe === true }
         );
         if (demBbox) {
           const demRes = await runCompanionCop30DemWithPrompt(
@@ -14243,6 +14257,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     targetOutputDir: downloadTargetOutputDir,
     setTargetOutputDir: setDownloadTargetOutputDir,
     setGroupByTrackSubdir: setDownloadGroupByTrackSubdir,
+    setSelectedIdsOverride: setDownloadPrecheckSelectedIdsOverride,
+    setPredicateOverride: setDownloadPrecheckPredicateOverride,
     getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   } = useDownloadPrecheck({
@@ -15659,6 +15675,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
           onGroupByTrackSubdirChange={setDownloadGroupByTrackSubdir}
+          onPrecheckFilterChange={({ selectedIds, predicate }) => {
+            setDownloadPrecheckSelectedIdsOverride(selectedIds);
+            setDownloadPrecheckPredicateOverride(predicate);
+          }}
+          onAllMatchPredicateChange={(predicate) => {
+            if (!downloadConfirmationDraft || downloadConfirmationDraft.selectionScope !== "all_matching") return;
+            const previewSeq = ++allMatchPreviewSeqRef.current;
+            const targetBatchId = downloadConfirmationDraft.sourceBatchId;
+            const targetRevision = downloadConfirmationDraft.sourceBatchRevision;
+            const excludedIds = downloadConfirmationDraft.excludedProductIds
+              ? [...downloadConfirmationDraft.excludedProductIds]
+              : [];
+            setDownloadConfirmationDraft((prev) =>
+              prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                ? { ...prev, allMatchPredicate: predicate, allMatchPreviewLoading: true }
+                : prev,
+            );
+            void previewAllMatchTask({
+              batch_id: targetBatchId,
+              expected_revision: targetRevision,
+              predicate: predicate ?? { version: 1 },
+              excluded_item_ids: excludedIds,
+            })
+              .then((resolved) => {
+                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                setDownloadConfirmationDraft((prev) =>
+                  prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                    ? {
+                        ...prev,
+                        allMatchPreview: resolved,
+                        allMatchPredicate: predicate,
+                        allMatchPreviewLoading: false,
+                        selectedProductCount: resolved.admissible_count,
+                      }
+                    : prev,
+                );
+              })
+              .catch(() => {
+                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                setDownloadConfirmationDraft((prev) =>
+                  prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                    ? { ...prev, allMatchPreviewLoading: false }
+                    : prev,
+                );
+              });
+          }}
           onCancel={() => {
             opticalDraftRequestSeqRef.current += 1;
             allMatchPreviewSeqRef.current += 1;
@@ -16298,22 +16360,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ...scenesRef.current,
                   ...Array.from(checkedScenesRef.current.values()),
                 ];
-            const frozenScenesSnapshot = confirmed.autoCompletedScenes?.length
-              ? (() => {
-                  const seen = new Set(
-                    baseFrozenScenesSnapshot.map((s) => s.product_key?.trim() || s.scene_id.trim()),
-                  );
-                  const merged = [...baseFrozenScenesSnapshot];
-                  for (const extra of confirmed.autoCompletedScenes) {
-                    const key = extra.product_key?.trim() || extra.scene_id.trim();
-                    if (key && !seen.has(key)) {
-                      seen.add(key);
-                      merged.push(extra);
-                    }
-                  }
-                  return merged;
-                })()
-              : baseFrozenScenesSnapshot;
+            const frozenScenesSnapshot = confirmed.finalCompanionScenes?.length
+              ? [...confirmed.finalCompanionScenes]
+              : resolveFinalCompanionBurstScenes({
+                  baseScenes: baseFrozenScenesSnapshot,
+                  reconstructSafe: confirmed.reconstructSafe === true,
+                  selectedProductIds: confirmed.selectedProductIds,
+                  selectionScope: confirmed.selectionScope,
+                  allMatchPredicate: confirmed.allMatchPredicate ?? null,
+                  autoCompletedScenes: confirmed.autoCompletedScenes,
+                  extraS1EsdBursts: confirmed.extraS1EsdBursts,
+                });
             const includePreciseOrbit = confirmed.includePreciseOrbit
               ?? (typeof confirmed.acquisition.frozenParameters?.download_orbit === "boolean"
                 ? confirmed.acquisition.frozenParameters.download_orbit
@@ -16463,7 +16520,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const duplicateResolution = await resolveDownloadIdsAfterDuplicatePolicy(
                   candidateProductIds,
                   confirmed.outputRoot,
-                  precheckSnapshot,
+                  {
+                    ...precheckSnapshot,
+                    predicate: confirmed.allMatchPredicate ?? null,
+                  },
                 );
                 // When Sentinel-1 .SAFE reconstruction is enabled with duplicatePolicy === "skip",
                 // keep ALL selected bursts in itemIds (with reacquireRequested: false) so scheduler
@@ -16539,6 +16599,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : confirmed.selectionScope === "checked"
                     ? "checked"
                     : "row",
+                  allMatchPredicate: confirmed.allMatchPredicate ?? null,
                   excludedItemIds: mergedExcludedIds.length > 0 ? mergedExcludedIds : undefined,
                   selectionDigest: confirmed.allMatchPreview?.selection_digest,
                   admissibleCount: confirmed.allMatchPreview?.admissible_count,

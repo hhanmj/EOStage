@@ -23,6 +23,34 @@ use crate::{
 
 pub const DEFAULT_WORKSPACE_ID: &str = "workspace-default";
 
+/// Returns the frozen source-batch product ID that owns this task item.
+///
+/// For ASF-fetched Sentinel-1 ESD neighbor bursts (`s1_esd_asf_neighbor == true`),
+/// the neighbor's own `metadata["source_item_id"]` must stay untouched so
+/// `.SAFE` synthesis (`collect_burst_pairs`) pairs each burst's `.tiff + .xml`
+/// 1:1 without overwriting the anchor; batch-membership validation and active
+/// coverage instead bind the neighbor to `s1_esd_anchor_source_item_id`.
+pub(crate) fn batch_bound_source_item_id(item: &SnapshotItem) -> Option<&str> {
+    if item
+        .metadata
+        .get(insar_core::S1_ESD_ASF_NEIGHBOR_KEY)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return item
+            .metadata
+            .get(insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+    }
+    item.metadata
+        .get("source_item_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// #22 B slice 3(b): how many staged candidate rows the streaming seal reads
 /// per batch. One batch of JSON text plus its decoded items is the only
 /// in-memory candidate buffer the seal owns.

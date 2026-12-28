@@ -69,8 +69,8 @@ pub struct S1BurstSafeSbasIncompleteDate {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct S1BurstSafeSbasTrackSummary {
     pub track_number: u32,
-    #[serde(default)]
-    pub pass_direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_direction: Option<String>,
     pub subswath: String,
     pub polarization: String,
     pub recommended_common_burst_ids: Vec<u32>,
@@ -100,7 +100,7 @@ struct NormalizedBurst {
     relative_burst_id: u32,
     subswath: Subswath,
     polarization: Polarization,
-    pass_direction: PassDirection,
+    pass_direction: Option<PassDirection>,
     acquisition_date: String,
     azimuth_time: UtcTimestamp,
     group_key: String,
@@ -148,8 +148,7 @@ fn normalize_burst(input: &S1BurstSafePlanBurstInput) -> Option<NormalizedBurst>
         let pass_direction = input
             .pass_direction
             .as_deref()
-            .and_then(|s| PassDirection::parse(s).ok())
-            .unwrap_or(PassDirection::Descending);
+            .and_then(|s| PassDirection::parse(s).ok());
         let group_key = match input.mission_data_take_id {
             Some(mdt) => format!("{}:{mdt:06}", platform.as_str()),
             None => format!(
@@ -188,8 +187,7 @@ fn normalize_burst(input: &S1BurstSafePlanBurstInput) -> Option<NormalizedBurst>
     let pass_direction = input
         .pass_direction
         .as_deref()
-        .and_then(|s| PassDirection::parse(s).ok())
-        .unwrap_or(PassDirection::Descending);
+        .and_then(|s| PassDirection::parse(s).ok());
     let azimuth_time = UtcTimestamp::parse(&format!("{acquisition_date}T00:00:00.000000"))
         .unwrap_or_else(|_| UtcTimestamp::from_epoch_micros(0));
     let group_key = match input.mission_data_take_id {
@@ -308,21 +306,30 @@ pub fn plan_s1_burst_safe(request: &S1BurstSafePlanRequest) -> S1BurstSafePlanRe
         .collect();
     let mut sbas_tracks = Vec::new();
     if distinct_dates.len() >= 2 {
+        let mut known_pass_by_key: BTreeMap<SbasTrackKey, bool> = BTreeMap::new();
         let observations: Vec<SbasBurstObservation> = selected
             .iter()
-            .map(|b| SbasBurstObservation {
-                acquisition_date: b.acquisition_date.clone(),
-                track: SbasTrackKey {
+            .map(|b| {
+                let key_pass = b.pass_direction.unwrap_or(PassDirection::Descending);
+                let track_key = SbasTrackKey {
                     relative_orbit: b.relative_orbit,
-                    pass_direction: b.pass_direction,
+                    pass_direction: key_pass,
                     subswath: b.subswath,
                     polarization: b.polarization,
-                },
-                relative_burst_id: b.relative_burst_id,
-                azimuth_time: b.azimuth_time,
-                center_lon: None,
-                center_lat: None,
-                burst_id: Some(b.burst_id.clone()),
+                };
+                let entry = known_pass_by_key.entry(track_key).or_insert(false);
+                if b.pass_direction.is_some() {
+                    *entry = true;
+                }
+                SbasBurstObservation {
+                    acquisition_date: b.acquisition_date.clone(),
+                    track: track_key,
+                    relative_burst_id: b.relative_burst_id,
+                    azimuth_time: b.azimuth_time,
+                    center_lon: None,
+                    center_lat: None,
+                    burst_id: Some(b.burst_id.clone()),
+                }
             })
             .collect();
         if let Ok(report) = align_sbas_stacks(&observations, &SbasAlignmentOptions::default()) {
@@ -331,9 +338,18 @@ pub fn plan_s1_burst_safe(request: &S1BurstSafePlanRequest) -> S1BurstSafePlanRe
                 if total_dates < 2 {
                     continue;
                 }
+                let pass_direction = if known_pass_by_key
+                    .get(&track.track)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    Some(track.track.pass_direction.as_str().to_ascii_uppercase())
+                } else {
+                    None
+                };
                 sbas_tracks.push(S1BurstSafeSbasTrackSummary {
                     track_number: track.track.relative_orbit,
-                    pass_direction: track.track.pass_direction.as_str().to_owned(),
+                    pass_direction,
                     subswath: track.track.subswath.as_str().to_owned(),
                     polarization: track.track.polarization.as_str().to_owned(),
                     recommended_common_burst_ids: track.recommended_contiguous_burst_ids,
@@ -463,5 +479,37 @@ mod tests {
         );
         assert_eq!(report.sbas_tracks[0].total_dates, 3);
         assert_eq!(report.sbas_tracks[0].complete_date_count, 3);
+        assert_eq!(
+            report.sbas_tracks[0].pass_direction, None,
+            "missing pass_direction must remain None instead of fabricating Descending"
+        );
+    }
+
+    #[test]
+    fn preserves_explicit_pass_direction_in_sbas_track_summary() {
+        let mut b1 = burst("S1A_135522_IW1_20230502T100928_VV_E764-BURST");
+        b1.relative_orbit = Some(84);
+        b1.pass_direction = Some("ASCENDING".to_owned());
+        let mut b2 = burst("S1A_135523_IW1_20230502T100931_VV_E764-BURST");
+        b2.relative_orbit = Some(84);
+        b2.pass_direction = Some("ASCENDING".to_owned());
+        let mut b3 = burst("S1A_135522_IW1_20230514T100928_VV_A111-BURST");
+        b3.relative_orbit = Some(84);
+        b3.pass_direction = Some("ASCENDING".to_owned());
+        let mut b4 = burst("S1A_135523_IW1_20230514T100931_VV_A111-BURST");
+        b4.relative_orbit = Some(84);
+        b4.pass_direction = Some("ASCENDING".to_owned());
+        let report = plan_s1_burst_safe(&S1BurstSafePlanRequest {
+            selected_bursts: vec![b1, b2, b3, b4],
+            candidate_batch_bursts: Vec::new(),
+            source_batch_id: None,
+            enforce_esd_min_bursts: false,
+        });
+        assert_eq!(report.sbas_tracks.len(), 1);
+        assert_eq!(report.sbas_tracks[0].track_number, 84);
+        assert_eq!(
+            report.sbas_tracks[0].pass_direction.as_deref(),
+            Some("ASCENDING")
+        );
     }
 }

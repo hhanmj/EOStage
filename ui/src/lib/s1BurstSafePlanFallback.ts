@@ -483,7 +483,7 @@ export function computeLocalS1BurstSafePlan(
       const sample = trackBursts[0];
       sbas_tracks.push({
         track_number: sample.relative_orbit,
-        pass_direction: sample.pass_direction,
+        pass_direction: sample.pass_direction || null,
         subswath: sample.subswath,
         polarization: sample.polarization,
         recommended_common_burst_ids: recommended,
@@ -687,15 +687,65 @@ export function buildS1BurstEsdAnchorsFromGroups(
       polarization: parsed.polarization,
       relative_burst_id: parsed.relative_burst_id,
       acquisition_date: parsed.acquisition_date,
+      acquisition_datetime: scene.acquisition_datetime?.trim() || null,
       platform: parsed.platform || null,
     });
   }
   return anchors;
 }
 
+function bboxFromNeighborItem(item: DesktopS1BurstEsdNeighborItem): import("./bridge").Bbox | null {
+  if (
+    Array.isArray(item.bbox) &&
+    item.bbox.length >= 4 &&
+    item.bbox.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+    item.bbox[0] < item.bbox[2] &&
+    item.bbox[1] < item.bbox[3]
+  ) {
+    return {
+      west: item.bbox[0],
+      south: item.bbox[1],
+      east: item.bbox[2],
+      north: item.bbox[3],
+      crs: "EPSG:4326",
+    };
+  }
+  const geom = item.footprint_geojson;
+  if (!geom || typeof geom !== "object") return null;
+  let minLon = Infinity;
+  let minLat = Infinity;
+  let maxLon = -Infinity;
+  let maxLat = -Infinity;
+  let count = 0;
+  const visit = (node: unknown): void => {
+    if (!Array.isArray(node)) return;
+    if (
+      node.length >= 2 &&
+      typeof node[0] === "number" &&
+      typeof node[1] === "number" &&
+      Number.isFinite(node[0]) &&
+      Number.isFinite(node[1])
+    ) {
+      minLon = Math.min(minLon, node[0]);
+      maxLon = Math.max(maxLon, node[0]);
+      minLat = Math.min(minLat, node[1]);
+      maxLat = Math.max(maxLat, node[1]);
+      count += 1;
+      return;
+    }
+    for (const child of node) visit(child);
+  };
+  visit((geom as Record<string, unknown>).coordinates);
+  if (count > 0 && minLon < maxLon && minLat < maxLat) {
+    return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };
+  }
+  return null;
+}
+
 export function s1BurstEsdNeighborToSceneRow(
   item: DesktopS1BurstEsdNeighborItem,
 ): SceneRow {
+  const footprintBbox = bboxFromNeighborItem(item);
   return {
     scene_id: item.product_id,
     product_key: item.product_id,
@@ -720,5 +770,90 @@ export function s1BurstEsdNeighborToSceneRow(
       typeof item.tiff_size_bytes === "number"
         ? item.tiff_size_bytes + (item.xml_size_bytes ?? 0)
         : undefined,
+    footprint_geojson: item.footprint_geojson ?? null,
+    footprint_bbox: footprintBbox,
+    ...(item.parent_scene_id
+      ? {
+          native_metadata: {
+            raw_authority: {
+              umm: {
+                InputGranules: [item.parent_scene_id],
+              },
+            },
+          },
+        }
+      : {}),
   };
+}
+
+/**
+ * Resolves the canonical final set of participating Sentinel-1 burst scenes for
+ * companion Orbit / GACOS / DEM spatial & temporal synchronization:
+ * - starts from the active base scenes (already narrowed to the selected track if
+ *   a single-track quick filter or `allMatchPredicate` is active),
+ * - when `reconstructSafe` is true, appends both local `autoCompletedScenes` and
+ *   on-demand ASF `extraS1EsdBursts` (preserving their footprint_geojson & footprint_bbox).
+ */
+export function resolveFinalCompanionBurstScenes(params: {
+  baseScenes: readonly SceneRow[];
+  reconstructSafe?: boolean;
+  selectedProductIds?: readonly string[];
+  selectionScope?: "checked" | "exact_item" | "all_matching";
+  allMatchPredicate?: {
+    relative_orbit?: number | null;
+    orbit_direction?: "ascending" | "descending" | null;
+  } | null;
+  autoCompletedScenes?: readonly SceneRow[];
+  extraS1EsdBursts?: readonly DesktopS1BurstEsdNeighborItem[];
+}): SceneRow[] {
+  let filteredBase = [...params.baseScenes];
+  if (params.selectionScope === "all_matching" && params.allMatchPredicate) {
+    const targetOrbit = params.allMatchPredicate.relative_orbit;
+    const targetDir = normalizeS1PassDirection(params.allMatchPredicate.orbit_direction);
+    filteredBase = filteredBase.filter((scene) => {
+      if (typeof targetOrbit === "number" && targetOrbit > 0) {
+        const sceneOrbit =
+          typeof scene.relative_orbit === "number" && scene.relative_orbit > 0
+            ? Math.trunc(scene.relative_orbit)
+            : 0;
+        if (sceneOrbit > 0 && sceneOrbit !== targetOrbit) return false;
+      }
+      if (targetDir) {
+        const sceneDir = normalizeS1PassDirection(scene.orbit_direction);
+        if (sceneDir && sceneDir !== targetDir) return false;
+      }
+      return true;
+    });
+  } else if (
+    params.selectionScope !== "all_matching" &&
+    params.selectedProductIds &&
+    params.selectedProductIds.length > 0
+  ) {
+    const allowed = new Set(params.selectedProductIds.map((id) => id.trim()).filter(Boolean));
+    const narrowed = filteredBase.filter((scene) => {
+      const pid = sceneRowProductId(scene);
+      return allowed.has(pid) || allowed.has(scene.scene_id.trim());
+    });
+    if (narrowed.length > 0) {
+      filteredBase = narrowed;
+    }
+  }
+
+  const seen = new Set<string>();
+  const result: SceneRow[] = [];
+  const pushUnique = (scene: SceneRow) => {
+    const key = sceneRowProductId(scene) || scene.scene_id.trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push(scene);
+  };
+
+  for (const s of filteredBase) pushUnique(s);
+  if (params.reconstructSafe) {
+    for (const s of params.autoCompletedScenes ?? []) pushUnique(s);
+    for (const extra of params.extraS1EsdBursts ?? []) {
+      pushUnique(s1BurstEsdNeighborToSceneRow(extra));
+    }
+  }
+  return result;
 }

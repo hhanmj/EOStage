@@ -70,6 +70,16 @@ pub struct BatchAllMatchPreviewRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BatchAllMatchTrackSummary {
+    pub relative_orbit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_direction: Option<String>,
+    pub count: usize,
+    pub admissible_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchAllMatchPreview {
     pub batch_id: String,
     pub revision: u64,
@@ -82,6 +92,8 @@ pub struct BatchAllMatchPreview {
     pub unknown_size_count: usize,
     pub membership_digest: String,
     pub orbit_directions: Vec<String>,
+    #[serde(default)]
+    pub track_summaries: Vec<BatchAllMatchTrackSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +132,8 @@ pub struct ExtraS1EsdBurstInput {
     pub product_id: String,
     pub anchor_source_item_id: String,
     #[serde(default)]
+    pub parent_scene_id: Option<String>,
+    #[serde(default)]
     pub platform: Option<String>,
     #[serde(default)]
     pub acquisition_datetime: Option<String>,
@@ -148,6 +162,8 @@ pub struct ExtraS1EsdBurstInput {
     pub xml_size_bytes: Option<u64>,
     #[serde(default)]
     pub footprint_geojson: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -206,6 +222,71 @@ fn stamp_s1_track_subdir_metadata(items: &mut [SnapshotItem]) {
             serde_json::Value::String(subdir),
         );
     }
+}
+
+fn parse_validated_parent_slc_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stem = trimmed.strip_suffix("-SLC").unwrap_or(trimmed);
+    insar_core::parse_sentinel1_identifier(stem)
+        .ok()
+        .filter(|scene| scene.product_type == "SLC")
+        .map(|scene| scene.scene_id)
+}
+
+fn resolve_extra_burst_parent_slc_id(
+    explicit_parent: Option<&str>,
+    tiff_url: &str,
+) -> Option<String> {
+    let from_explicit = explicit_parent.and_then(parse_validated_parent_slc_id);
+    let from_url = url::Url::parse(tiff_url.trim())
+        .ok()
+        .filter(|parsed| {
+            parsed.scheme() == "https"
+                && parsed.host_str() == Some("sentinel1-burst.asf.alaska.edu")
+                && parsed.port_or_known_default() == Some(443)
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        })
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next())
+                .and_then(parse_validated_parent_slc_id)
+        });
+    match (from_explicit, from_url) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(_), Some(_)) => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn combine_burst_sources_with_esd_neighbors(
+    base_items: &[SnapshotItem],
+    extra_bursts: &[ExtraS1EsdBurstInput],
+    valid_anchor_ids: &HashSet<&str>,
+    active_anchor_ids: &HashSet<&str>,
+) -> Result<Vec<SnapshotItem>, TypedError> {
+    let mut combined: Vec<SnapshotItem> = base_items.to_vec();
+    if extra_bursts.is_empty() {
+        return Ok(combined);
+    }
+    let mut seen_ids: HashSet<String> = combined.iter().map(|item| item.item_id.clone()).collect();
+    for extra in extra_bursts {
+        let anchor_id = extra.anchor_source_item_id.trim();
+        if !valid_anchor_ids.contains(anchor_id) {
+            return Err(invalid("ASF ESD 补齐 Burst 的锚点不在本次已选清单中"));
+        }
+        if !active_anchor_ids.contains(anchor_id) {
+            continue;
+        }
+        let candidate = build_extra_s1_esd_burst_snapshot_item(extra)?;
+        if seen_ids.insert(candidate.item_id.clone()) {
+            combined.push(candidate);
+        }
+    }
+    Ok(combined)
 }
 
 fn build_extra_s1_esd_burst_snapshot_item(
@@ -285,6 +366,20 @@ fn build_extra_s1_esd_burst_snapshot_item(
         insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY.to_owned(),
         serde_json::Value::String(anchor_id.to_owned()),
     );
+    if let Some(parent_slc_id) =
+        resolve_extra_burst_parent_slc_id(input.parent_scene_id.as_deref(), &input.tiff_url)
+    {
+        metadata.insert(
+            "native_metadata".to_owned(),
+            serde_json::json!({
+                "raw_authority": {
+                    "umm": {
+                        "InputGranules": [parent_slc_id]
+                    }
+                }
+            }),
+        );
+    }
     if let Some(platform) = input
         .platform
         .as_deref()
@@ -356,6 +451,18 @@ fn build_extra_s1_esd_burst_snapshot_item(
     if let Some(idx) = input.burst_index {
         metadata.insert("burst_index".to_owned(), serde_json::Value::from(idx));
     }
+    let resolved_bbox = input
+        .bbox
+        .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3])
+        .or_else(|| {
+            input
+                .footprint_geojson
+                .as_ref()
+                .and_then(extract_geojson_bbox)
+        });
+    if let Some([w, s, e, n]) = resolved_bbox {
+        metadata.insert("bbox".to_owned(), serde_json::json!([w, s, e, n]));
+    }
     metadata.insert(
         "assets".to_owned(),
         serde_json::to_value(assets).map_err(|_| invalid("无法序列化 ESD 补齐 Burst 资产"))?,
@@ -371,6 +478,122 @@ fn build_extra_s1_esd_burst_snapshot_item(
         asset_access: None,
         execution_policy: None,
     })
+}
+
+fn extract_geojson_bbox(geometry: &serde_json::Map<String, serde_json::Value>) -> Option<[f64; 4]> {
+    fn visit_coords(value: &serde_json::Value, bounds: &mut (f64, f64, f64, f64, usize)) {
+        let Some(arr) = value.as_array() else {
+            return;
+        };
+        if arr.len() >= 2 {
+            if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                if lon.is_finite() && lat.is_finite() {
+                    bounds.0 = bounds.0.min(lon);
+                    bounds.1 = bounds.1.min(lat);
+                    bounds.2 = bounds.2.max(lon);
+                    bounds.3 = bounds.3.max(lat);
+                    bounds.4 += 1;
+                    return;
+                }
+            }
+        }
+        for item in arr {
+            visit_coords(item, bounds);
+        }
+    }
+    let mut bounds = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        0usize,
+    );
+    if let Some(coords) = geometry.get("coordinates") {
+        visit_coords(coords, &mut bounds);
+    }
+    if let Some(geometries) = geometry
+        .get("geometries")
+        .and_then(serde_json::Value::as_array)
+    {
+        for sub in geometries {
+            if let Some(sub_obj) = sub.as_object() {
+                if let Some([w, s, e, n]) = extract_geojson_bbox(sub_obj) {
+                    bounds.0 = bounds.0.min(w);
+                    bounds.1 = bounds.1.min(s);
+                    bounds.2 = bounds.2.max(e);
+                    bounds.3 = bounds.3.max(n);
+                    bounds.4 += 1;
+                }
+            }
+        }
+    }
+    if bounds.4 > 0 && bounds.0 < bounds.2 && bounds.1 < bounds.3 {
+        Some([bounds.0, bounds.1, bounds.2, bounds.3])
+    } else {
+        None
+    }
+}
+
+fn snapshot_item_bbox(item: &SnapshotItem) -> Option<[f64; 4]> {
+    if let Some(arr) = item
+        .metadata
+        .get("bbox")
+        .and_then(serde_json::Value::as_array)
+    {
+        if arr.len() >= 4 {
+            if let (Some(w), Some(s), Some(e), Some(n)) = (
+                arr[0].as_f64(),
+                arr[1].as_f64(),
+                arr[2].as_f64(),
+                arr[3].as_f64(),
+            ) {
+                if w.is_finite()
+                    && s.is_finite()
+                    && e.is_finite()
+                    && n.is_finite()
+                    && w < e
+                    && s < n
+                {
+                    return Some([w, s, e, n]);
+                }
+            }
+        }
+    }
+    item.footprint_geojson
+        .as_ref()
+        .and_then(extract_geojson_bbox)
+}
+
+/// Computes the spatial union bounding box `[west, south, east, north]` that strictly
+/// envelopes all participating Sentinel-1 `.SAFE` burst items (anchors + local/ASF
+/// ESD neighbors) together with an optional study-area bbox.
+pub fn compute_s1_burst_safe_companion_bbox(
+    items: &[SnapshotItem],
+    study_area_bbox: Option<[f64; 4]>,
+) -> Option<[f64; 4]> {
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut any = false;
+    let mut include = |[w, s, e, n]: [f64; 4]| {
+        if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() && w < e && s < n {
+            west = west.min(w);
+            south = south.min(s);
+            east = east.max(e);
+            north = north.max(n);
+            any = true;
+        }
+    };
+    if let Some(aoi) = study_area_bbox {
+        include(aoi);
+    }
+    for item in items {
+        if let Some(b) = snapshot_item_bbox(item) {
+            include(b);
+        }
+    }
+    any.then_some([west, south, east, north])
 }
 
 /// The seam W1 fills: `create_task` installs
@@ -871,6 +1094,8 @@ pub struct ExistingDownloadPrecheckRequest {
     pub all_matching: bool,
     #[serde(default)]
     pub group_by_track_subdir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<BatchSelectionPredicate>,
 }
 
 /// One resolved precheck entry: the canonical identity of one scene.
@@ -885,6 +1110,11 @@ struct PrecheckEntry {
     dataset: Option<String>,
     processing_level: Option<String>,
     subdir: Option<PathBuf>,
+    /// When true (e.g. Sentinel-1 `SLC-BURST` assets whose filenames are bare
+    /// indices like `0.tiff` / `0.xml`), only the authoritative product subdir
+    /// (`[Txxx_DIR/]<product_id>-BURST/<n>.tiff`) may match — never a flat root
+    /// `<root>/0.tiff`.
+    strict_subdir: bool,
 }
 
 /// The per-scene accumulation of a (possibly multi-asset) precheck scan.
@@ -977,6 +1207,7 @@ fn snapshot_assets(item: &SnapshotItem) -> Vec<SnapshotAsset> {
     let is_burst = item
         .metadata
         .get("dataset")
+        .or_else(|| item.metadata.get("product_type"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
     let supported_bands: &[&str] = match logical_dataset {
@@ -1065,6 +1296,7 @@ fn snapshot_expected_bytes(item: &SnapshotItem) -> Option<u64> {
     let is_burst = item
         .metadata
         .get("dataset")
+        .or_else(|| item.metadata.get("product_type"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
     if !is_burst {
@@ -1092,6 +1324,7 @@ fn snapshot_layout_hints(
     let dataset = item
         .metadata
         .get("dataset")
+        .or_else(|| item.metadata.get("product_type"))
         .and_then(serde_json::Value::as_str)
         .map(|name| name.to_owned());
     let processing_level = item
@@ -1100,10 +1333,21 @@ fn snapshot_layout_hints(
         .or_else(|| item.payload.get("processing_level"))
         .and_then(serde_json::Value::as_str)
         .map(|name| name.to_owned());
-    let burst_dir = item
+    let burst_product_id = item
         .metadata
         .get("product_id")
         .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            let trimmed = item.item_id.trim();
+            let prefix = "ASF::SLC-BURST::";
+            if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                Some(&trimmed[prefix.len()..])
+            } else {
+                Some(trimmed)
+            }
+        });
+    let burst_dir = burst_product_id
         .filter(|value| {
             value.len() <= 128
                 && value.ends_with("-BURST")
@@ -2062,6 +2306,7 @@ impl ApplicationService {
                 selected_ids: Vec::new(),
                 all_matching: false,
                 group_by_track_subdir: false,
+                predicate: None,
             })?;
         Ok(result.existing_scenes)
     }
@@ -2299,6 +2544,7 @@ impl ApplicationService {
                 dataset: None,
                 processing_level: None,
                 subdir: None,
+                strict_subdir: false,
             });
         }
         let explicit_scenes = entries.len();
@@ -2320,6 +2566,7 @@ impl ApplicationService {
                 &request.selected_ids,
                 request.all_matching,
                 request.group_by_track_subdir,
+                request.predicate.as_ref(),
             )?;
         }
         if let BatchPrecheckResolution::UnknownBatch = batch_resolution {
@@ -2378,6 +2625,7 @@ impl ApplicationService {
         selected_ids: &[String],
         all_matching: bool,
         group_by_track_subdir: bool,
+        predicate: Option<&BatchSelectionPredicate>,
     ) -> Result<BatchPrecheckResolution, ApplicationServiceError> {
         let items = {
             let store_handle = self
@@ -2448,8 +2696,23 @@ impl ApplicationService {
                 }
             }
         };
+        let canonical_predicate = if all_matching {
+            predicate
+                .map(normalize_selection_predicate)
+                .transpose()
+                .map_err(|err| ApplicationServiceError::InvalidRequest {
+                    reason: err.message_zh,
+                })?
+        } else {
+            None
+        };
         let mut entries = Vec::new();
         for item in items {
+            if let Some(ref pred) = canonical_predicate {
+                if !matches_selection_predicate(&item, pred) {
+                    continue;
+                }
+            }
             let scene_id = item.item_id.trim().to_owned();
             if scene_id.is_empty() {
                 continue;
@@ -2465,6 +2728,10 @@ impl ApplicationService {
                 }
                 let (dataset, processing_level, subdir) =
                     snapshot_layout_hints(&item, group_by_track_subdir);
+                let strict_subdir = dataset
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("SLC-BURST"))
+                    && subdir.is_some();
                 entries.push(PrecheckEntry {
                     scene_id: scene_id.clone(),
                     file_name,
@@ -2473,6 +2740,7 @@ impl ApplicationService {
                     dataset,
                     processing_level,
                     subdir,
+                    strict_subdir,
                 });
             }
         }
@@ -2504,44 +2772,48 @@ impl ApplicationService {
             if let Some(subdir) = entry.subdir.as_ref() {
                 candidates.push(root.join(subdir).join(file_name));
             }
-            if let Ok(direct) =
-                insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
-            {
-                candidates.push(direct);
-            } else {
-                candidates.push(root.join(file_name));
-            }
-            if let Ok(subdir) =
-                insar_download::plan_download_target(root, &DownloadLayout::Sentinel1Slc, file_name)
-            {
-                candidates.push(subdir);
-            }
-            if let Ok(orbit) = insar_download::plan_download_target(
-                root,
-                &DownloadLayout::SentinelOrbitAuxPoeorb,
-                file_name,
-            ) {
-                candidates.push(orbit);
-            }
-            // Structured "organize by product type" layout: the frozen
-            // dataset / processing level decide the subdirectory.
-            if let (Some(dataset), Some(level)) =
-                (entry.dataset.as_deref(), entry.processing_level.as_deref())
-            {
-                if let Ok(sar) =
-                    insar_download::plan_sar_catalog_target(root, dataset, level, file_name)
+            if !entry.strict_subdir {
+                if let Ok(direct) =
+                    insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
                 {
-                    candidates.push(sar);
+                    candidates.push(direct);
+                } else {
+                    candidates.push(root.join(file_name));
                 }
-            }
-            // Robust fallback for callers that pass a bare scene_id
-            // without extension: match the canonical archive name — exact
-            // names only, so no cross-asset collisions.
-            if !has_probe_extension(file_name) {
-                for extension in [".zip", ".tif", ".h5", ".nc", ".eof", ".tar"] {
-                    let canonical = format!("{scene_id}{extension}");
-                    if canonical != file_name {
-                        candidates.push(root.join(canonical));
+                if let Ok(subdir) = insar_download::plan_download_target(
+                    root,
+                    &DownloadLayout::Sentinel1Slc,
+                    file_name,
+                ) {
+                    candidates.push(subdir);
+                }
+                if let Ok(orbit) = insar_download::plan_download_target(
+                    root,
+                    &DownloadLayout::SentinelOrbitAuxPoeorb,
+                    file_name,
+                ) {
+                    candidates.push(orbit);
+                }
+                // Structured "organize by product type" layout: the frozen
+                // dataset / processing level decide the subdirectory.
+                if let (Some(dataset), Some(level)) =
+                    (entry.dataset.as_deref(), entry.processing_level.as_deref())
+                {
+                    if let Ok(sar) =
+                        insar_download::plan_sar_catalog_target(root, dataset, level, file_name)
+                    {
+                        candidates.push(sar);
+                    }
+                }
+                // Robust fallback for callers that pass a bare scene_id
+                // without extension: match the canonical archive name — exact
+                // names only, so no cross-asset collisions.
+                if !has_probe_extension(file_name) {
+                    for extension in [".zip", ".tif", ".h5", ".nc", ".eof", ".tar"] {
+                        let canonical = format!("{scene_id}{extension}");
+                        if canonical != file_name {
+                            candidates.push(root.join(canonical));
+                        }
                     }
                 }
             }
@@ -2563,16 +2835,33 @@ impl ApplicationService {
         // (e.g. saved in another folder) — only when no explicit
         // target_dir narrowed the scan. A probe-extension name must match
         // the exact file name: a scene id must never satisfy a different
-        // asset of the same scene.
+        // asset of the same scene. For strict_subdir entries (e.g. Burst
+        // `0.tiff`), also require the parent folder suffix to match.
         for rec in completed_records {
             let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
-            let id_match = if has_probe_extension(file_name) {
-                rec_name == Some(file_name)
+            if entry.strict_subdir {
+                if rec_name != Some(file_name) {
+                    continue;
+                }
+                let Some(expected_subdir) = entry.subdir.as_ref() else {
+                    continue;
+                };
+                let parent_matches = rec
+                    .destination
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(expected_subdir));
+                if !parent_matches {
+                    continue;
+                }
             } else {
-                rec.item_id == entry.scene_id || rec_name == Some(file_name)
-            };
-            if !id_match {
-                continue;
+                let id_match = if has_probe_extension(file_name) {
+                    rec_name == Some(file_name)
+                } else {
+                    rec.item_id == entry.scene_id || rec_name == Some(file_name)
+                };
+                if !id_match {
+                    continue;
+                }
             }
             if let Ok(meta) = fs::metadata(&rec.destination) {
                 if meta.is_file() {
@@ -2599,35 +2888,40 @@ impl ApplicationService {
             if let Some(subdir) = entry.subdir.as_ref() {
                 destinations.push(root.join(subdir).join(&entry.file_name));
             }
-            destinations.push(
-                insar_download::plan_download_target(
+            if !entry.strict_subdir {
+                destinations.push(
+                    insar_download::plan_download_target(
+                        root,
+                        &DownloadLayout::Direct,
+                        &entry.file_name,
+                    )
+                    .unwrap_or_else(|_| root.join(&entry.file_name)),
+                );
+                if let Ok(slc) = insar_download::plan_download_target(
                     root,
-                    &DownloadLayout::Direct,
+                    &DownloadLayout::Sentinel1Slc,
                     &entry.file_name,
-                )
-                .unwrap_or_else(|_| root.join(&entry.file_name)),
-            );
-            if let Ok(slc) = insar_download::plan_download_target(
-                root,
-                &DownloadLayout::Sentinel1Slc,
-                &entry.file_name,
-            ) {
-                destinations.push(slc);
-            }
-            if let Ok(orbit) = insar_download::plan_download_target(
-                root,
-                &DownloadLayout::SentinelOrbitAuxPoeorb,
-                &entry.file_name,
-            ) {
-                destinations.push(orbit);
-            }
-            if let (Some(dataset), Some(level)) =
-                (entry.dataset.as_deref(), entry.processing_level.as_deref())
-            {
-                if let Ok(sar) =
-                    insar_download::plan_sar_catalog_target(root, dataset, level, &entry.file_name)
+                ) {
+                    destinations.push(slc);
+                }
+                if let Ok(orbit) = insar_download::plan_download_target(
+                    root,
+                    &DownloadLayout::SentinelOrbitAuxPoeorb,
+                    &entry.file_name,
+                ) {
+                    destinations.push(orbit);
+                }
+                if let (Some(dataset), Some(level)) =
+                    (entry.dataset.as_deref(), entry.processing_level.as_deref())
                 {
-                    destinations.push(sar);
+                    if let Ok(sar) = insar_download::plan_sar_catalog_target(
+                        root,
+                        dataset,
+                        level,
+                        &entry.file_name,
+                    ) {
+                        destinations.push(sar);
+                    }
                 }
             }
             for destination in destinations {
@@ -2855,22 +3149,12 @@ impl ApplicationService {
         // scene/burst product; the verified workers download per-asset items,
         // so expand the selection through their reviewed asset authorities
         // before creating the task.
-        let mut combined_burst_sources: Vec<SnapshotItem> = selected_products.clone();
-        if !options.extra_s1_esd_bursts.is_empty() {
-            let mut seen_ids: HashSet<String> = combined_burst_sources
-                .iter()
-                .map(|item| item.item_id.clone())
-                .collect();
-            for extra in &options.extra_s1_esd_bursts {
-                if !selected.contains(extra.anchor_source_item_id.trim()) {
-                    return Err(invalid("ASF ESD 补齐 Burst 的锚点不在本次已选清单中"));
-                }
-                let candidate = build_extra_s1_esd_burst_snapshot_item(extra)?;
-                if seen_ids.insert(candidate.item_id.clone()) {
-                    combined_burst_sources.push(candidate);
-                }
-            }
-        }
+        let combined_burst_sources = combine_burst_sources_with_esd_neighbors(
+            &selected_products,
+            &options.extra_s1_esd_bursts,
+            &selected,
+            &selected,
+        )?;
         let mut burst_items = crate::expand_unified_burst_selection(
             &combined_burst_sources.iter().collect::<Vec<_>>(),
         )
@@ -3231,17 +3515,34 @@ impl ApplicationService {
 
         // Case 1: Every downloadable matched item is already covered by at least
         // one active task (`admissible_count == 0` and `skipped_active_count > 0`).
+        let all_matched_anchor_ids: HashSet<&str> = evaluation
+            .admissible_items
+            .iter()
+            .chain(evaluation.skipped_active_items.iter())
+            .map(|item| item.item_id.as_str())
+            .collect();
+
         if evaluation.admissible_items.is_empty() {
             let skipped_ids: Vec<String> = evaluation
                 .skipped_active_items
                 .iter()
                 .map(|item| item.item_id.clone())
                 .collect();
+            let skipped_id_set: HashSet<&str> = skipped_ids.iter().map(String::as_str).collect();
+            let combined_burst_sources = combine_burst_sources_with_esd_neighbors(
+                &evaluation.skipped_active_items,
+                &options.extra_s1_esd_bursts,
+                &all_matched_anchor_ids,
+                &skipped_id_set,
+            )?;
             let mut burst_items = crate::expand_unified_burst_selection(
-                &evaluation.skipped_active_items.iter().collect::<Vec<_>>(),
+                &combined_burst_sources.iter().collect::<Vec<_>>(),
             )
             .map_err(task_error)?;
             let contains_burst = burst_items.is_some();
+            if !options.extra_s1_esd_bursts.is_empty() && !contains_burst {
+                return Err(invalid("ASF ESD 补齐仅适用于 Sentinel-1 SLC-BURST 产品"));
+            }
             if options.reconstruct_safe {
                 if !contains_burst {
                     return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
@@ -3347,11 +3648,21 @@ impl ApplicationService {
             .iter()
             .map(|item| item.item_id.clone())
             .collect();
+        let admissible_id_set: HashSet<&str> = admissible_ids.iter().map(String::as_str).collect();
+        let combined_burst_sources = combine_burst_sources_with_esd_neighbors(
+            &evaluation.admissible_items,
+            &options.extra_s1_esd_bursts,
+            &all_matched_anchor_ids,
+            &admissible_id_set,
+        )?;
         let mut burst_items = crate::expand_unified_burst_selection(
-            &evaluation.admissible_items.iter().collect::<Vec<_>>(),
+            &combined_burst_sources.iter().collect::<Vec<_>>(),
         )
         .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
+        if !options.extra_s1_esd_bursts.is_empty() && !contains_burst {
+            return Err(invalid("ASF ESD 补齐仅适用于 Sentinel-1 SLC-BURST 产品"));
+        }
         if options.reconstruct_safe {
             if !contains_burst {
                 return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
@@ -3752,6 +4063,52 @@ impl ApplicationService {
             Sha256::digest(serde_json::to_vec(&digest_payload).expect("canonical JSON serializes"));
         let membership_digest = format!("{digest_bytes:x}");
 
+        let mut track_counts: BTreeMap<(u32, Option<String>), (usize, usize)> = BTreeMap::new();
+        for item in &admissible_items {
+            if let Some(relative_orbit) =
+                extract_u32_field(item, &["relative_orbit", "track"]).filter(|&orbit| orbit > 0)
+            {
+                let pass_direction =
+                    extract_item_orbit_direction(item).map(|dir| dir.to_ascii_uppercase());
+                let entry = track_counts
+                    .entry((relative_orbit, pass_direction))
+                    .or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += 1;
+            }
+        }
+        for item in &skipped_active_items {
+            if let Some(relative_orbit) =
+                extract_u32_field(item, &["relative_orbit", "track"]).filter(|&orbit| orbit > 0)
+            {
+                let pass_direction =
+                    extract_item_orbit_direction(item).map(|dir| dir.to_ascii_uppercase());
+                let entry = track_counts
+                    .entry((relative_orbit, pass_direction))
+                    .or_insert((0, 0));
+                entry.0 += 1;
+            }
+        }
+        let mut track_summaries: Vec<BatchAllMatchTrackSummary> = track_counts
+            .into_iter()
+            .map(
+                |((relative_orbit, pass_direction), (count, admissible_count))| {
+                    BatchAllMatchTrackSummary {
+                        relative_orbit,
+                        pass_direction,
+                        count,
+                        admissible_count,
+                    }
+                },
+            )
+            .collect();
+        track_summaries.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.relative_orbit.cmp(&b.relative_orbit))
+                .then_with(|| a.pass_direction.cmp(&b.pass_direction))
+        });
+
         let preview = BatchAllMatchPreview {
             batch_id: batch_id.to_owned(),
             revision,
@@ -3764,6 +4121,7 @@ impl ApplicationService {
             unknown_size_count,
             membership_digest,
             orbit_directions: orbit_directions.into_iter().collect(),
+            track_summaries,
         };
 
         Ok(AllMatchEvaluation {
@@ -5149,6 +5507,7 @@ mod all_match_tests {
                 selected_ids: item_ids,
                 all_matching: false,
                 group_by_track_subdir: false,
+                predicate: None,
             })
             .expect("precheck must accept 552 explicit scenes");
         assert!(precheck.existing_scenes.is_empty());
@@ -5336,6 +5695,7 @@ mod all_match_tests {
                 selected_ids: over_cap_dupes,
                 all_matching: false,
                 group_by_track_subdir: false,
+                predicate: None,
             })
             .unwrap_err();
         assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
@@ -5377,7 +5737,13 @@ mod all_match_tests {
         assert_eq!(exact_cap_dupes.len(), MAX_EXPLICIT_TASK_ITEMS);
 
         let entries = app
-            .resolve_batch_precheck_entries("batch-precheck-dedupe", &exact_cap_dupes, false, false)
+            .resolve_batch_precheck_entries(
+                "batch-precheck-dedupe",
+                &exact_cap_dupes,
+                false,
+                false,
+                None,
+            )
             .unwrap()
             .into_resolved();
         let unique_scene_ids: BTreeSet<&str> = entries
@@ -6086,5 +6452,740 @@ mod all_match_tests {
         fs::remove_dir_all(&root)
             .expect("tempdir removal must succeed after shutdown releases all WAL handles");
         assert!(!root.exists());
+    }
+
+    const TEST_ASF_BURST_HOST: &str = "sentinel1-burst.asf.alaska.edu";
+
+    fn s1_burst_candidate_item(
+        product_id: &str,
+        relative_orbit: u32,
+        orbit_dir: &str,
+        acq_dt: &str,
+        parent_slc: &str,
+    ) -> SnapshotItem {
+        let host = TEST_ASF_BURST_HOST;
+        let tiff_name = format!("{product_id}.tiff");
+        let xml_name = format!("{product_id}.xml");
+        let assets = vec![
+            insar_core::ProviderAsset {
+                stable_asset_key: Some(
+                    insar_core::stable_asset_key(product_id, "burst_geotiff").unwrap(),
+                ),
+                asset_key: Some("burst_geotiff".to_owned()),
+                access_descriptor: None,
+                role: insar_core::AssetRole::Primary,
+                native_roles: vec!["USE SERVICE API".to_owned()],
+                url: Some(format!("https://{host}/{parent_slc}/{tiff_name}")),
+                file_name: Some(tiff_name.clone()),
+                media_type: Some("image/tiff".to_owned()),
+                size_bytes: Some(1_024),
+            },
+            insar_core::ProviderAsset {
+                stable_asset_key: Some(
+                    insar_core::stable_asset_key(product_id, "burst_metadata_xml").unwrap(),
+                ),
+                asset_key: Some("burst_metadata_xml".to_owned()),
+                access_descriptor: None,
+                role: insar_core::AssetRole::Metadata,
+                native_roles: vec!["USE SERVICE API".to_owned()],
+                url: Some(format!("https://{host}/{parent_slc}/{xml_name}")),
+                file_name: Some(xml_name.clone()),
+                media_type: Some("application/xml".to_owned()),
+                size_bytes: Some(512),
+            },
+        ];
+        let metadata = Map::from_iter([
+            (
+                "provider".to_owned(),
+                Value::String("asf.catalog".to_owned()),
+            ),
+            ("dataset".to_owned(), Value::String("SLC-BURST".to_owned())),
+            (
+                "product_family".to_owned(),
+                Value::String("BURST".to_owned()),
+            ),
+            (
+                "product_id".to_owned(),
+                Value::String(product_id.to_owned()),
+            ),
+            (
+                "flight_direction".to_owned(),
+                Value::String(orbit_dir.to_owned()),
+            ),
+            (
+                "platform".to_owned(),
+                Value::String("Sentinel-1A".to_owned()),
+            ),
+            (
+                "product_type".to_owned(),
+                Value::String("SLC-BURST".to_owned()),
+            ),
+            ("beam_mode".to_owned(), Value::String("IW".to_owned())),
+            ("polarization".to_owned(), Value::String("VV".to_owned())),
+            ("relative_orbit".to_owned(), json!(relative_orbit)),
+            ("assets".to_owned(), serde_json::to_value(&assets).unwrap()),
+            (
+                "native_metadata".to_owned(),
+                json!({
+                    "raw_authority": {
+                        "umm": {
+                            "InputGranules": [parent_slc]
+                        }
+                    }
+                }),
+            ),
+        ]);
+        let payload = Map::from_iter([
+            (
+                "url".to_owned(),
+                Value::String(format!("https://{host}/{parent_slc}/{tiff_name}")),
+            ),
+            ("file_name".to_owned(), Value::String(tiff_name)),
+            ("file_size_remote".to_owned(), json!(1024)),
+            (
+                "additional_urls".to_owned(),
+                json!([format!("https://{host}/{parent_slc}/{xml_name}")]),
+            ),
+        ]);
+        SnapshotItem {
+            item_id: product_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: product_id.to_owned(),
+            acquisition_datetime: Some(acq_dt.to_owned()),
+            footprint_geojson: None,
+            metadata,
+            payload,
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    fn sample_extra_esd_burst(
+        neighbor_product_id: &str,
+        anchor_source_item_id: &str,
+        relative_orbit: u32,
+        pass_direction: &str,
+        parent_scene_id: Option<&str>,
+    ) -> ExtraS1EsdBurstInput {
+        let host = TEST_ASF_BURST_HOST;
+        let slc_segment = parent_scene_id
+            .unwrap_or("S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_1111");
+        ExtraS1EsdBurstInput {
+            product_id: neighbor_product_id.to_owned(),
+            anchor_source_item_id: anchor_source_item_id.to_owned(),
+            parent_scene_id: parent_scene_id.map(str::to_owned),
+            platform: Some("S1A".to_owned()),
+            acquisition_datetime: Some("2024-01-15T01:23:48Z".to_owned()),
+            relative_orbit: Some(relative_orbit),
+            pass_direction: Some(pass_direction.to_owned()),
+            subswath: Some("IW2".to_owned()),
+            polarization: Some("VV".to_owned()),
+            relative_burst_id: Some(52652),
+            absolute_burst_id: Some(999_002),
+            full_burst_id: Some(format!("{relative_orbit:03}_052652_IW2")),
+            burst_index: Some(1),
+            tiff_url: format!("https://{host}/{slc_segment}/{neighbor_product_id}.tiff"),
+            tiff_file_name: format!("{neighbor_product_id}.tiff"),
+            tiff_size_bytes: 2048,
+            xml_url: format!("https://{host}/{slc_segment}/{neighbor_product_id}.xml"),
+            xml_file_name: format!("{neighbor_product_id}.xml"),
+            xml_size_bytes: Some(512),
+            footprint_geojson: None,
+            bbox: None,
+        }
+    }
+
+    #[test]
+    fn create_task_with_extra_s1_esd_bursts_succeeds_and_preserves_distinct_source_item_ids() {
+        let root = std::env::temp_dir().join(format!("p0-1-extra-esd-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let anchor_id = "S1A_052651_IW2_20240115T012345_VV_ABCD-BURST";
+        let neighbor_id = "S1A_052652_IW2_20240115T012348_VV_ABCD-BURST";
+        let anchor_parent_slc =
+            "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_1111";
+        let neighbor_parent_slc =
+            "S1A_IW_SLC__1SDV_20240115T012355_20240115T012422_052110_064C6D_2222";
+
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-esd-p01".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-11-05T00:00:00Z".to_owned(),
+                    aoi_name: "ESD AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![s1_burst_candidate_item(
+                        anchor_id,
+                        84,
+                        "ASCENDING",
+                        "2024-01-15T01:23:45Z",
+                        anchor_parent_slc,
+                    )],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-esd-p01".to_owned(),
+                    checked_item_ids: vec![anchor_id.to_owned()],
+                    page_index: 0,
+                    page_size: 50,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let extra = sample_extra_esd_burst(
+            neighbor_id,
+            anchor_id,
+            84,
+            "ASCENDING",
+            Some(neighbor_parent_slc),
+        );
+        let options = UnifiedCreateTaskOptions {
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            include_precise_orbit: Some(false),
+            reacquire_requested: false,
+            reconstruct_safe: true,
+            enforce_esd_min_bursts: false,
+            group_by_track_subdir: true,
+            extra_s1_esd_bursts: vec![extra],
+        };
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-esd-p01".to_owned(),
+                0,
+                vec![anchor_id.to_owned()],
+                options,
+                &AllowPreflight,
+            )
+            .expect("create_task_with_preflight with non-empty extra_s1_esd_bursts must succeed");
+
+        app.mutate_business_store(|store| {
+            let task = store
+                .load_task(&task_ref.task_id)?
+                .expect("created task exists in store");
+            assert_eq!(
+                task.snapshot.candidates.len(),
+                4,
+                "anchor (2) + neighbor (2) = 4 assets"
+            );
+
+            let neighbor_items: Vec<_> = task
+                .snapshot
+                .candidates
+                .iter()
+                .filter(|item| {
+                    item.metadata
+                        .get("s1_esd_asf_neighbor")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+                .collect();
+            assert_eq!(neighbor_items.len(), 2, "neighbor must have tiff + xml");
+            for n in &neighbor_items {
+                assert_ne!(
+                    n.metadata.get("source_item_id").and_then(Value::as_str),
+                    Some(anchor_id),
+                    "neighbor must preserve its own distinct source_item_id for .SAFE pairing"
+                );
+                assert_eq!(
+                    n.metadata
+                        .get("s1_esd_anchor_source_item_id")
+                        .and_then(Value::as_str),
+                    Some(anchor_id),
+                    "neighbor must point s1_esd_anchor_source_item_id to anchor"
+                );
+                let meta_val = Value::Object(n.metadata.clone());
+                let granules = meta_val
+                    .pointer("/native_metadata/raw_authority/umm/InputGranules")
+                    .and_then(Value::as_array)
+                    .expect("neighbor carries InputGranules");
+                assert_eq!(
+                    granules.first().and_then(Value::as_str),
+                    Some(neighbor_parent_slc)
+                );
+            }
+
+            let covered = store.active_covered_items_for_batch("batch-esd-p01")?;
+            assert!(
+                covered.contains(anchor_id),
+                "anchor must be reported in active_covered_items_for_batch"
+            );
+
+            let page = store.load_task_source_batch_page(
+                &insar_core::StoreTaskSourceBatchPageRequest {
+                    task_id: task_ref.task_id.clone(),
+                    page_index: 0,
+                    page_size: 50,
+                },
+            )?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].item.item_id, anchor_id);
+            Ok(())
+        })
+        .unwrap();
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_all_match_task_with_preflight_admits_extra_s1_esd_bursts_with_track_subdir() {
+        let root = std::env::temp_dir().join(format!("p0-2-all-match-esd-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let anchor_id = "S1A_052651_IW2_20240115T012345_VV_ABCD-BURST";
+        let neighbor_id = "S1A_052652_IW2_20240115T012348_VV_ABCD-BURST";
+        let parent_slc = "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_1111";
+
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-esd-p02".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-11-05T00:00:00Z".to_owned(),
+                    aoi_name: "ESD AllMatch AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![s1_burst_candidate_item(
+                        anchor_id,
+                        84,
+                        "ASCENDING",
+                        "2024-01-15T01:23:45Z",
+                        parent_slc,
+                    )],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-esd-p02".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 50,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let preview = app
+            .preview_all_match_task(BatchAllMatchPreviewRequest {
+                batch_id: "batch-esd-p02".to_owned(),
+                revision: 0,
+                predicate_version: ALL_MATCH_PREDICATE_VERSION_V1,
+                predicate: BatchSelectionPredicate::default(),
+                exclusions: Vec::new(),
+            })
+            .expect("preview succeeds");
+
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let outcome = app
+            .create_all_match_task_with_preflight(
+                BatchAllMatchCreateTaskRequest {
+                    batch_id: "batch-esd-p02".to_owned(),
+                    revision: 0,
+                    predicate_version: ALL_MATCH_PREDICATE_VERSION_V1,
+                    predicate: BatchSelectionPredicate::default(),
+                    exclusions: Vec::new(),
+                    expected_membership_digest: preview.membership_digest,
+                    options: UnifiedCreateTaskOptions {
+                        output_root: output_root.clone(),
+                        layout: DownloadLayout::Direct,
+                        concurrency: 1,
+                        include_precise_orbit: Some(false),
+                        reacquire_requested: false,
+                        reconstruct_safe: true,
+                        enforce_esd_min_bursts: false,
+                        group_by_track_subdir: true,
+                        extra_s1_esd_bursts: vec![sample_extra_esd_burst(
+                            neighbor_id,
+                            anchor_id,
+                            84,
+                            "ASCENDING",
+                            Some(parent_slc),
+                        )],
+                    },
+                },
+                &AllowPreflight,
+            )
+            .expect("create_all_match_task_with_preflight with extra_s1_esd_bursts must succeed");
+
+        app.mutate_business_store(|store| {
+            let task = store
+                .load_task(&outcome.task.task_id)?
+                .expect("all-match task exists");
+            assert_eq!(
+                task.snapshot.candidates.len(),
+                4,
+                "all-match task must include both anchor (2) and extra ESD neighbor (2) assets"
+            );
+            for item in &task.snapshot.candidates {
+                let subdir = item
+                    .metadata
+                    .get("s1_track_subdir")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                assert_eq!(
+                    subdir, "T084_ASC",
+                    "all burst assets must carry T084_ASC track subdir, got: {subdir}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_match_preview_returns_full_batch_track_summaries_across_multiple_pages() {
+        let root = std::env::temp_dir().join(format!("p1-1-track-summaries-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        app.mutate_business_store(|store| {
+            let mut candidates = Vec::new();
+            for i in 0..40usize {
+                candidates.push(s1_burst_candidate_item(
+                    &format!("S1A_{:06}_IW2_20240115T012345_VV_A{i:03}-BURST", 52600 + i),
+                    84,
+                    "ASCENDING",
+                    "2024-01-15T01:23:45Z",
+                    "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_1111",
+                ));
+            }
+            for i in 0..25usize {
+                candidates.push(s1_burst_candidate_item(
+                    &format!("S1A_{:06}_IW2_20240116T101112_VV_D{i:03}-BURST", 61200 + i),
+                    157,
+                    "DESCENDING",
+                    "2024-01-16T10:11:12Z",
+                    "S1A_IW_SLC__1SDV_20240116T101100_20240116T101128_052125_064D01_2222",
+                ));
+            }
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-multipage-tracks".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-11-05T00:00:00Z".to_owned(),
+                    aoi_name: "MultiPage AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-multipage-tracks".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 20,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let full_preview = app
+            .preview_all_match_task(BatchAllMatchPreviewRequest {
+                batch_id: "batch-multipage-tracks".to_owned(),
+                revision: 0,
+                predicate_version: ALL_MATCH_PREDICATE_VERSION_V1,
+                predicate: BatchSelectionPredicate::default(),
+                exclusions: Vec::new(),
+            })
+            .expect("full preview succeeds");
+        assert_eq!(full_preview.matched_count, 65);
+        assert_eq!(full_preview.track_summaries.len(), 2);
+        assert_eq!(full_preview.track_summaries[0].relative_orbit, 84);
+        assert_eq!(
+            full_preview.track_summaries[0].pass_direction.as_deref(),
+            Some("ASCENDING")
+        );
+        assert_eq!(full_preview.track_summaries[0].count, 40);
+        assert_eq!(full_preview.track_summaries[1].relative_orbit, 157);
+        assert_eq!(
+            full_preview.track_summaries[1].pass_direction.as_deref(),
+            Some("DESCENDING")
+        );
+        assert_eq!(full_preview.track_summaries[1].count, 25);
+
+        let filtered_preview = app
+            .preview_all_match_task(BatchAllMatchPreviewRequest {
+                batch_id: "batch-multipage-tracks".to_owned(),
+                revision: 0,
+                predicate_version: ALL_MATCH_PREDICATE_VERSION_V1,
+                predicate: BatchSelectionPredicate {
+                    relative_orbit: Some(157),
+                    orbit_direction: Some("descending".to_owned()),
+                    ..BatchSelectionPredicate::default()
+                },
+                exclusions: Vec::new(),
+            })
+            .expect("filtered preview succeeds");
+        assert_eq!(filtered_preview.matched_count, 25);
+        assert_eq!(filtered_preview.admissible_count, 25);
+        assert_eq!(filtered_preview.track_summaries.len(), 1);
+        assert_eq!(filtered_preview.track_summaries[0].relative_orbit, 157);
+        assert_eq!(filtered_preview.track_summaries[0].count, 25);
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn burst_duplicate_precheck_ignores_flat_root_and_honors_all_matching_predicate() {
+        let root = std::env::temp_dir().join(format!("p1-4-burst-precheck-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let t84_id = "S1A_052651_IW2_20240115T012345_VV_ABCD-BURST";
+        let t157_id = "S1A_061201_IW2_20240116T101112_VV_EFGH-BURST";
+
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-precheck-p14".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-11-05T00:00:00Z".to_owned(),
+                    aoi_name: "Precheck AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![
+                        s1_burst_candidate_item(
+                            t84_id,
+                            84,
+                            "ASCENDING",
+                            "2024-01-15T01:23:45Z",
+                            "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_1111",
+                        ),
+                        s1_burst_candidate_item(
+                            t157_id,
+                            157,
+                            "DESCENDING",
+                            "2024-01-16T10:11:12Z",
+                            "S1A_IW_SLC__1SDV_20240116T101100_20240116T101128_052125_064D01_2222",
+                        ),
+                    ],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-precheck-p14".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 50,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut valid_tiff = Vec::new();
+        valid_tiff.extend_from_slice(b"II");
+        valid_tiff.extend_from_slice(&42u16.to_le_bytes());
+        valid_tiff.extend_from_slice(&8u32.to_le_bytes());
+        valid_tiff.extend_from_slice(&4u16.to_le_bytes());
+        for (tag, val) in [(256u16, 1u32), (257, 1), (273, 62), (279, 4)] {
+            valid_tiff.extend_from_slice(&tag.to_le_bytes());
+            valid_tiff.extend_from_slice(&4u16.to_le_bytes());
+            valid_tiff.extend_from_slice(&1u32.to_le_bytes());
+            valid_tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        valid_tiff.extend_from_slice(&0u32.to_le_bytes());
+        valid_tiff.extend_from_slice(&[0u8; 4]);
+
+        let out_dir = root.join("downloads");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join(format!("{t84_id}.tiff")), &valid_tiff).unwrap();
+        fs::write(out_dir.join(format!("{t84_id}.tiff.part")), vec![0u8; 512]).unwrap();
+
+        let flat_check = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: Vec::new(),
+                target_dir: Some(out_dir.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-precheck-p14".to_owned()),
+                selected_ids: vec![t84_id.to_owned()],
+                all_matching: false,
+                group_by_track_subdir: false,
+                predicate: None,
+            })
+            .expect("flat check succeeds");
+        assert!(
+            flat_check.existing_scenes.is_empty(),
+            "flat root .tiff must not be misidentified as an existing Burst"
+        );
+        assert!(
+            flat_check.corrupted_or_incomplete.is_empty(),
+            "flat root .tiff.part must not be misidentified as a corrupted Burst"
+        );
+
+        let real_subdir = out_dir.join("T084_ASC").join(t84_id);
+        fs::create_dir_all(&real_subdir).unwrap();
+        fs::write(real_subdir.join(format!("{t84_id}.tiff")), &valid_tiff).unwrap();
+        fs::write(
+            real_subdir.join(format!("{t84_id}.xml")),
+            b"<?xml version=\"1.0\"?><product/>",
+        )
+        .unwrap();
+
+        let track84_check = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: Vec::new(),
+                target_dir: Some(out_dir.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-precheck-p14".to_owned()),
+                selected_ids: Vec::new(),
+                all_matching: true,
+                group_by_track_subdir: true,
+                predicate: Some(BatchSelectionPredicate {
+                    relative_orbit: Some(84),
+                    orbit_direction: Some("ascending".to_owned()),
+                    ..BatchSelectionPredicate::default()
+                }),
+            })
+            .expect("track 84 precheck succeeds");
+        assert_eq!(track84_check.existing_scenes.len(), 1);
+        assert_eq!(track84_check.existing_scenes[0].scene_id, t84_id);
+
+        let track157_check = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: Vec::new(),
+                target_dir: Some(out_dir.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-precheck-p14".to_owned()),
+                selected_ids: Vec::new(),
+                all_matching: true,
+                group_by_track_subdir: true,
+                predicate: Some(BatchSelectionPredicate {
+                    relative_orbit: Some(157),
+                    orbit_direction: Some("descending".to_owned()),
+                    ..BatchSelectionPredicate::default()
+                }),
+            })
+            .expect("track 157 precheck succeeds");
+        assert!(
+            track157_check.existing_scenes.is_empty(),
+            "all_matching precheck with track 157 predicate must not return track 84 matches"
+        );
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s1_burst_safe_companion_envelope_covers_anchor_and_northward_esd_neighbor_bbox_dates_and_parent_slcs(
+    ) {
+        let anchor_id = "S1A_052651_IW2_20240115T235958_VV_ABCD-BURST";
+        let neighbor_id = "S1A_052652_IW2_20240116T000001_VV_ABCD-BURST";
+        let anchor_parent_slc =
+            "S1A_IW_SLC__1SDV_20240115T235935_20240116T000002_052110_064C6D_1111";
+        let neighbor_parent_slc =
+            "S1A_IW_SLC__1SDV_20240115T235959_20240116T000026_052110_064C6D_2222";
+
+        let mut anchor = s1_burst_candidate_item(
+            anchor_id,
+            84,
+            "ASCENDING",
+            "2024-01-15T23:59:58Z",
+            anchor_parent_slc,
+        );
+        anchor.footprint_geojson = Some(
+            json!({
+                "type": "Polygon",
+                "coordinates": [[[110.0, 29.0], [110.5, 29.0], [110.5, 29.3], [110.0, 29.3], [110.0, 29.0]]]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+
+        let mut extra = sample_extra_esd_burst(
+            neighbor_id,
+            anchor_id,
+            84,
+            "ASCENDING",
+            Some(neighbor_parent_slc),
+        );
+        extra.acquisition_datetime = Some("2024-01-16T00:00:01Z".to_owned());
+        extra.footprint_geojson = Some(
+            json!({
+                "type": "Polygon",
+                "coordinates": [[[110.0, 29.3], [110.5, 29.3], [110.5, 29.6], [110.0, 29.6], [110.0, 29.3]]]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        extra.bbox = Some([110.0, 29.3, 110.5, 29.6]);
+
+        let valid_anchors = HashSet::from([anchor_id]);
+        let active_anchors = HashSet::from([anchor_id]);
+        let combined = combine_burst_sources_with_esd_neighbors(
+            &[anchor],
+            &[extra],
+            &valid_anchors,
+            &active_anchors,
+        )
+        .expect("combined burst sources succeed");
+        assert_eq!(combined.len(), 2);
+
+        assert!(combined[1].footprint_geojson.is_some());
+        assert_eq!(
+            combined[1].metadata.get("bbox"),
+            Some(&json!([110.0, 29.3, 110.5, 29.6]))
+        );
+
+        let union =
+            compute_s1_burst_safe_companion_bbox(&combined, Some([110.1, 29.1, 110.4, 29.2]));
+        assert_eq!(union, Some([110.0, 29.0, 110.5, 29.6]));
+
+        let dates: std::collections::BTreeSet<&str> = combined
+            .iter()
+            .filter_map(|item| item.acquisition_datetime.as_deref().map(|dt| &dt[..10]))
+            .collect();
+        assert_eq!(
+            dates,
+            std::collections::BTreeSet::from(["2024-01-15", "2024-01-16"])
+        );
+
+        let parent_slcs: std::collections::BTreeSet<String> = combined
+            .iter()
+            .filter_map(|item| {
+                Value::Object(item.metadata.clone())
+                    .pointer("/native_metadata/raw_authority/umm/InputGranules/0")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            parent_slcs,
+            std::collections::BTreeSet::from([
+                anchor_parent_slc.to_owned(),
+                neighbor_parent_slc.to_owned()
+            ])
+        );
     }
 }

@@ -414,7 +414,7 @@ export type DesktopS1BurstSafeSbasIncompleteDate = {
 
 export type DesktopS1BurstSafeSbasTrackSummary = {
   track_number: number;
-  pass_direction?: string;
+  pass_direction?: string | null;
   subswath: string;
   polarization: string;
   recommended_common_burst_ids: number[];
@@ -444,6 +444,7 @@ export type DesktopS1BurstEsdAnchorInput = {
   polarization: string;
   relative_burst_id: number;
   acquisition_date: string;
+  acquisition_datetime?: string | null;
   platform?: string | null;
 };
 
@@ -467,6 +468,7 @@ export type DesktopS1BurstEsdStackSummary = {
 export type DesktopS1BurstEsdNeighborItem = {
   product_id: string;
   anchor_source_item_id: string;
+  parent_scene_id?: string | null;
   direction: string;
   platform?: string | null;
   acquisition_datetime?: string | null;
@@ -486,6 +488,7 @@ export type DesktopS1BurstEsdNeighborItem = {
   xml_file_name: string;
   xml_size_bytes?: number | null;
   footprint_geojson?: Record<string, unknown> | null;
+  bbox?: [number, number, number, number] | null;
 };
 
 export type DesktopS1BurstEsdNeighborLookupResponse = {

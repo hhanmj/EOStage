@@ -27,6 +27,7 @@ import {
 import { landsatAssetDisplayName, landsatAssetRoleLabel } from "@/lib/landsatAssetDetails";
 import type {
   AccountId,
+  BatchSelectionPredicate,
   ExistingDownloadFileProblem,
   ExistingDownloadFileState,
   ExistingDownloadPrecheckResult,
@@ -54,6 +55,7 @@ import {
   isSentinel1CompanionEligible,
   type ConfirmedDownloadTaskDraft,
   type DownloadAcquisitionDraft,
+  type DownloadAllMatchTrackSummary,
 } from "@/lib/downloadDestinationConfirmation";
 import {
   estimateNisarSubsetBatch,
@@ -62,7 +64,10 @@ import {
 import {
   autoCompleteS1BurstSafeEsdNeighbors,
   buildS1BurstEsdAnchorsFromGroups,
+  formatS1TrackSubdir,
   joinPreviewSubdirPath,
+  resolveFinalCompanionBurstScenes,
+  type S1BurstTrackGroupSummary,
   normalizeS1PassDirection,
   s1BurstEsdNeighborToSceneRow,
   summarizeS1BurstTracks,
@@ -274,6 +279,8 @@ export interface DownloadDestinationConfirmationProps {
     demConvertToWgs84Ellipsoid?: boolean;
     demExportSarscape?: boolean;
     outputDir: string;
+    scenes?: readonly SceneRow[];
+    envelopeScenes?: boolean;
   }) => Promise<void>;
   /** When true, the regular `onConfirm` branch owns deferred companion execution (non-blocking handoff). */
   deferCompanionsToOnConfirm?: boolean;
@@ -284,6 +291,11 @@ export interface DownloadDestinationConfirmationProps {
   onDuplicatePolicyChange?: (p: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
   onGroupByTrackSubdirChange?: (enabled: boolean) => void;
+  onPrecheckFilterChange?: (filter: {
+    selectedIds: readonly string[] | null;
+    predicate: BatchSelectionPredicate | null;
+  }) => void;
+  onAllMatchPredicateChange?: (predicate: BatchSelectionPredicate | null) => void;
   lookupS1BurstEsdNeighbors?: (
     request: DesktopS1BurstEsdNeighborLookupRequest,
   ) => Promise<DesktopS1BurstEsdNeighborLookupResponse | DesktopApplicationError>;
@@ -318,6 +330,8 @@ export function DownloadDestinationConfirmation({
   onDuplicatePolicyChange,
   onOutputRootChange,
   onGroupByTrackSubdirChange,
+  onPrecheckFilterChange,
+  onAllMatchPredicateChange,
   lookupS1BurstEsdNeighbors,
   onOpenAccountSettings,
 }: DownloadDestinationConfirmationProps) {
@@ -374,11 +388,17 @@ export function DownloadDestinationConfirmation({
       draft.allMatchPreview &&
       state.status !== "idle" &&
       state.status !== "submitting" &&
-      (state.draft.allMatchPreviewLoading || state.draft.allMatchPreview !== draft.allMatchPreview)
+      (state.draft.allMatchPreviewLoading ||
+        state.draft.allMatchPreview !== draft.allMatchPreview ||
+        state.draft.allMatchPredicate !== draft.allMatchPredicate)
     ) {
-      dispatch({ type: "all_match_preview_resolved", preview: draft.allMatchPreview });
+      dispatch({
+        type: "all_match_preview_resolved",
+        preview: draft.allMatchPreview,
+        predicate: draft.allMatchPredicate ?? null,
+      });
     }
-  }, [draft.selectionScope, draft.allMatchPreview, state]);
+  }, [draft.selectionScope, draft.allMatchPreview, draft.allMatchPredicate, state]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -392,6 +412,26 @@ export function DownloadDestinationConfirmation({
   const [asfEsdLookupLoading, setAsfEsdLookupLoading] = useState<boolean>(false);
   const [asfEsdLookupError, setAsfEsdLookupError] = useState<string | null>(null);
   const [asfEsdLookupResult, setAsfEsdLookupResult] = useState<DesktopS1BurstEsdNeighborLookupResponse | null>(null);
+  const [unfilteredAllMatchTracks, setUnfilteredAllMatchTracks] = useState<
+    readonly DownloadAllMatchTrackSummary[]
+  >(() =>
+    draft.selectionScope === "all_matching" && draft.allMatchPreview?.track_summaries?.length
+      ? draft.allMatchPreview.track_summaries
+      : [],
+  );
+  const isAllMatchingScope =
+    (state.status !== "idle" ? state.draft.selectionScope : draft.selectionScope) === "all_matching";
+  const incomingAllMatchTracks = draft.allMatchPreview?.track_summaries;
+  useEffect(() => {
+    if (
+      isAllMatchingScope &&
+      selectedTrackKey === null &&
+      Array.isArray(incomingAllMatchTracks) &&
+      incomingAllMatchTracks.length > 0
+    ) {
+      setUnfilteredAllMatchTracks(incomingAllMatchTracks);
+    }
+  }, [isAllMatchingScope, selectedTrackKey, incomingAllMatchTracks]);
   const isBurstAcquisition = state.status !== "idle" && state.draft.acquisition.kind === "burst";
   const isHistoricalSuccessorDraft =
     state.status !== "idle" &&
@@ -402,15 +442,52 @@ export function DownloadDestinationConfirmation({
     showS1SafeReconstructToggle &&
     state.draft.acquisition.frozenParameters.reconstruct_safe === true;
 
-  const s1TrackGroups = useMemo(
-    () => (showS1SafeReconstructToggle ? summarizeS1BurstTracks(effSelectedScenes ?? []) : []),
-    [showS1SafeReconstructToggle, effSelectedScenes],
-  );
+  const s1TrackGroups = useMemo<S1BurstTrackGroupSummary[]>(() => {
+    if (!showS1SafeReconstructToggle) return [];
+    const localGroups = summarizeS1BurstTracks(effSelectedScenes ?? []);
+    if (isAllMatchingScope && unfilteredAllMatchTracks.length > 0) {
+      const localByKey = new Map(localGroups.map((g) => [g.trackKey, g]));
+      return unfilteredAllMatchTracks
+        .map((entry): S1BurstTrackGroupSummary => {
+          const passDirection = normalizeS1PassDirection(entry.pass_direction);
+          const trackKey = `${entry.relative_orbit}|${passDirection}`;
+          const local = localByKey.get(trackKey);
+          return {
+            trackKey,
+            trackNumber: entry.relative_orbit,
+            passDirection,
+            subdirName: formatS1TrackSubdir(entry.relative_orbit, passDirection),
+            burstCount: entry.count,
+            predictedSafeCount: local?.predictedSafeCount ?? 0,
+            productIds: local?.productIds ?? [],
+            scenes: local?.scenes ?? [],
+          };
+        })
+        .sort((a, b) => {
+          if (b.burstCount !== a.burstCount) return b.burstCount - a.burstCount;
+          if (a.trackNumber !== b.trackNumber) return a.trackNumber - b.trackNumber;
+          return a.passDirection.localeCompare(b.passDirection);
+        });
+    }
+    return localGroups;
+  }, [showS1SafeReconstructToggle, isAllMatchingScope, unfilteredAllMatchTracks, effSelectedScenes]);
   const hasMixedTracks = showS1SafeReconstructToggle && s1TrackGroups.length >= 2;
   const activeTrackGroup = useMemo(
     () => (selectedTrackKey ? s1TrackGroups.find((g) => g.trackKey === selectedTrackKey) ?? null : null),
     [selectedTrackKey, s1TrackGroups],
   );
+  const activeAllMatchPredicate = useMemo<BatchSelectionPredicate | null>(() => {
+    if (!isAllMatchingScope || !activeTrackGroup || activeTrackGroup.trackNumber <= 0) return null;
+    return {
+      version: 1,
+      relative_orbit: activeTrackGroup.trackNumber,
+      ...(activeTrackGroup.passDirection === "ASCENDING"
+        ? { orbit_direction: "ascending" as const }
+        : activeTrackGroup.passDirection === "DESCENDING"
+          ? { orbit_direction: "descending" as const }
+          : {}),
+    };
+  }, [isAllMatchingScope, activeTrackGroup]);
   const activeSelectedScenes = useMemo(
     () => (activeTrackGroup ? activeTrackGroup.scenes : effSelectedScenes),
     [activeTrackGroup, effSelectedScenes],
@@ -428,6 +505,27 @@ export function DownloadDestinationConfirmation({
   useEffect(() => {
     onGroupByTrackSubdirChange?.(effectiveGroupByTrackSubdir);
   }, [effectiveGroupByTrackSubdir, onGroupByTrackSubdirChange]);
+
+  const didMountTrackFilterRef = useRef(false);
+  useEffect(() => {
+    if (!didMountTrackFilterRef.current) {
+      didMountTrackFilterRef.current = true;
+      return;
+    }
+    if (isAllMatchingScope) {
+      onAllMatchPredicateChange?.(activeAllMatchPredicate);
+    }
+    onPrecheckFilterChange?.({
+      selectedIds: !isAllMatchingScope && activeTrackGroup ? activeTrackGroup.productIds : null,
+      predicate: activeAllMatchPredicate,
+    });
+  }, [
+    isAllMatchingScope,
+    activeTrackGroup,
+    activeAllMatchPredicate,
+    onAllMatchPredicateChange,
+    onPrecheckFilterChange,
+  ]);
 
   const s1EsdAutoCompletion = useMemo(
     () =>
@@ -878,6 +976,7 @@ export function DownloadDestinationConfirmation({
   const confirmDisabled =
     busy ||
     allMatchPreviewLoading ||
+    (reconstructSafe && asfEsdLookupEnabled && asfEsdLookupLoading) ||
     !state.outputRoot.trim() ||
     landsatDeliveryUnavailable ||
     sentinel2DeliveryUnavailable ||
@@ -888,18 +987,38 @@ export function DownloadDestinationConfirmation({
     if (submittingRef.current || state.status !== "reviewing" || confirmDisabled) return;
     submittingRef.current = true;
     setCancelError(null); setCancelPending(false);
+    const activeExtraEsdBursts =
+      reconstructSafe && asfEsdLookupEnabled && asfEsdLookupResult?.neighbors.length
+        ? asfEsdLookupResult.neighbors
+        : [];
+    const finalCompanionScenes = isBurstAcquisition
+      ? resolveFinalCompanionBurstScenes({
+          baseScenes: activeSelectedScenes ?? [],
+          reconstructSafe,
+          selectedProductIds: isAllMatchingScope
+            ? undefined
+            : (activeTrackGroup ? activeTrackGroup.productIds : activeSelectedProductIds),
+          selectionScope: isAllMatchingScope ? "all_matching" : state.draft.selectionScope,
+          allMatchPredicate: isAllMatchingScope ? activeAllMatchPredicate : null,
+          autoCompletedScenes: reconstructSafe ? s1EsdAutoCompletion.autoCompletedScenes : [],
+          extraS1EsdBursts: activeExtraEsdBursts,
+        })
+      : undefined;
     const confirmEvent = {
       type: "confirm" as const,
-      ...(activeTrackGroup ? { filteredProductIds: activeTrackGroup.productIds } : {}),
+      ...(isAllMatchingScope
+        ? (activeAllMatchPredicate ? { allMatchPredicate: activeAllMatchPredicate } : {})
+        : (activeTrackGroup ? { filteredProductIds: activeTrackGroup.productIds } : {})),
       ...(effectiveGroupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
-      ...(reconstructSafe && asfEsdLookupEnabled && asfEsdLookupResult?.neighbors.length
-        ? { extraS1EsdBursts: asfEsdLookupResult.neighbors }
-        : {}),
+      ...(activeExtraEsdBursts.length > 0 ? { extraS1EsdBursts: activeExtraEsdBursts } : {}),
       ...(reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
         ? {
             autoCompletedProductIds: s1EsdAutoCompletion.autoCompletedProductIds,
             autoCompletedScenes: s1EsdAutoCompletion.autoCompletedScenes,
           }
+        : {}),
+      ...(finalCompanionScenes && finalCompanionScenes.length > 0
+        ? { finalCompanionScenes }
         : {}),
     };
     const submitting = downloadDestinationConfirmationReducer(state, confirmEvent);
@@ -948,6 +1067,10 @@ export function DownloadDestinationConfirmation({
             demConvertToWgs84Ellipsoid: demConvertToWgs84,
             demExportSarscape,
             outputDir: submitting.confirmedDraft.outputRoot,
+            ...(finalCompanionScenes && finalCompanionScenes.length > 0
+              ? { scenes: finalCompanionScenes }
+              : {}),
+            ...(reconstructSafe ? { envelopeScenes: true } : {}),
           });
         }
       }

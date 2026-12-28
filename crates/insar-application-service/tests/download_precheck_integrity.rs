@@ -129,6 +129,7 @@ fn a_frozen_batch_precheck_reports_every_landed_scene_across_pages() {
             selected_ids: landed.iter().take(6).map(|(id, _, _)| id.clone()).collect(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(
@@ -149,6 +150,7 @@ fn a_frozen_batch_precheck_reports_every_landed_scene_across_pages() {
             selected_ids,
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(
@@ -172,6 +174,7 @@ fn a_frozen_batch_precheck_reports_every_landed_scene_across_pages() {
             selected_ids: Vec::new(),
             all_matching: true,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(all.existing_count, count);
@@ -209,6 +212,7 @@ fn bare_scene_ids_still_match_their_canonical_archive_names() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, count);
@@ -238,6 +242,7 @@ fn canonical_fallback_never_crosses_assets() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, 0);
@@ -298,6 +303,7 @@ fn corrupted_files_are_never_reported_as_complete() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
 
@@ -404,6 +410,7 @@ fn intact_files_are_complete_and_a_wrong_size_is_not() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
 
@@ -440,6 +447,7 @@ fn precheck_on_a_missing_output_dir_creates_nothing() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(warm.existing_count, 0);
@@ -458,6 +466,7 @@ fn precheck_on_a_missing_output_dir_creates_nothing() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, 0);
@@ -654,6 +663,7 @@ fn an_explicit_empty_target_dir_never_matches_other_folders() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(
@@ -748,6 +758,7 @@ fn batch_candidate_names_come_from_asset_access_and_assets() {
             ],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, 2, "asset_access names must resolve");
@@ -788,6 +799,7 @@ fn a_synthetic_batch_id_falls_back_to_scenes() {
             selected_ids: vec!["orbit-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, 1, "synthetic batch must fall back");
@@ -802,6 +814,7 @@ fn a_synthetic_batch_id_falls_back_to_scenes() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .expect_err("unknown batch without scenes must fail closed");
     assert!(err.code().contains("INVALID"));
@@ -1040,6 +1053,7 @@ fn structured_layouts_are_scanned_for_files_and_parts() {
             selected_ids: vec!["scene-a".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(intact.existing_count, 1, "structured layout must match");
@@ -1061,6 +1075,7 @@ fn structured_layouts_are_scanned_for_files_and_parts() {
             selected_ids: Vec::new(),
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(partial.corrupted_or_incomplete.len(), 1);
@@ -1113,6 +1128,7 @@ fn a_multi_asset_scene_is_complete_only_when_every_asset_is_intact() {
             selected_ids: vec!["hls-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(
@@ -1133,6 +1149,7 @@ fn a_multi_asset_scene_is_complete_only_when_every_asset_is_intact() {
             selected_ids: vec!["hls-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(complete.existing_count, 1);
@@ -1180,6 +1197,7 @@ fn a_corrupt_asset_never_marks_the_scene_complete() {
             selected_ids: vec!["hls-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(result.existing_count, 0);
@@ -1240,6 +1258,7 @@ fn an_asf_sentinel1_scene_uses_its_payload_zip_not_the_browse_jpg() {
             selected_ids: vec!["S1A_IW_SLC__1SDV".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(
@@ -1298,6 +1317,7 @@ fn a_real_hls_scene_checks_supported_bands_under_its_folder() {
             selected_ids: vec!["hls-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     eprintln!(
@@ -1354,6 +1374,7 @@ fn a_real_burst_scene_is_found_under_its_product_folder() {
             selected_ids: vec!["burst-scene".to_owned()],
             all_matching: false,
             group_by_track_subdir: false,
+            predicate: None,
         })
         .unwrap();
     assert_eq!(

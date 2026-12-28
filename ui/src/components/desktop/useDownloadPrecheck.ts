@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BatchSelectionPredicate,
   ExistingDownloadCheckItem,
   ExistingDownloadMatch,
   ExistingDownloadPrecheckOptions,
@@ -40,6 +41,9 @@ export function useDownloadPrecheck({
     activeConfirmIds ? activeConfirmPrefill || "" : "",
   );
   const [groupByTrackSubdir, setGroupByTrackSubdir] = useState<boolean>(false);
+  const [selectedIdsOverride, setSelectedIdsOverride] = useState<readonly string[] | null>(null);
+  const [predicateOverride, setPredicateOverride] = useState<BatchSelectionPredicate | null>(null);
+  const effectiveConfirmIds = selectedIdsOverride ?? activeConfirmIds;
 
   const genRef = useRef(0);
   const lastCheckedTargetDirRef = useRef<string>("");
@@ -61,17 +65,21 @@ export function useDownloadPrecheck({
       setDuplicatePolicy("skip");
       setTargetOutputDir("");
       setGroupByTrackSubdir(false);
+      setSelectedIdsOverride(null);
+      setPredicateOverride(null);
       return;
     }
     setDuplicatePolicy("skip");
     setTargetOutputDir(activeConfirmPrefill || "");
     setGroupByTrackSubdir(false);
+    setSelectedIdsOverride(null);
+    setPredicateOverride(null);
   }, [activeConfirmTrigger, activeConfirmPrefill]);
 
   useEffect(() => {
     const triggerChanged = lastTriggerRef.current !== activeConfirmTrigger;
     lastTriggerRef.current = activeConfirmTrigger;
-    if (!activeConfirmIds || isFixtureMode) return;
+    if (!effectiveConfirmIds || isFixtureMode) return;
     let cancelled = false;
     const gen = ++genRef.current;
     // Do NOT fall back to activeConfirmPrefill when the user clears targetOutputDir.
@@ -86,7 +94,7 @@ export function useDownloadPrecheck({
     setPrecheckLoading(true);
     const runScan = () => {
       if (cancelled || gen !== genRef.current) return;
-      const checkItems = buildCheckItems(activeConfirmIds);
+      const checkItems = buildCheckItems(effectiveConfirmIds);
       if (!activeConfirmBatchId && !activeConfirmAllMatching && checkItems.length === 0) {
         lastCheckedTargetDirRef.current = effectiveDir;
         setPrecheckResult(null);
@@ -96,9 +104,10 @@ export function useDownloadPrecheck({
       lastCheckedTargetDirRef.current = effectiveDir;
       checkExisting(checkItems, effectiveDir, {
         searchBatchId: activeConfirmBatchId,
-        selectedIds: [...activeConfirmIds],
+        selectedIds: [...effectiveConfirmIds],
         allMatching: activeConfirmAllMatching,
         ...(groupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
+        ...(predicateOverride ? { predicate: predicateOverride } : {}),
       })
         .then((result) => {
           if (!cancelled && gen === genRef.current) {
@@ -118,7 +127,7 @@ export function useDownloadPrecheck({
       // For large 100+ scene batches, yield one task turn so the confirmation
       // dialog paints immediately with its lightweight precheck spinner before
       // constructing and serializing hundreds of precheck items.
-      if (activeConfirmIds.length >= 100 || activeConfirmAllMatching) {
+      if (effectiveConfirmIds.length >= 100 || activeConfirmAllMatching) {
         const yieldTimer = setTimeout(runScan, 0);
         return () => {
           cancelled = true;
@@ -137,12 +146,13 @@ export function useDownloadPrecheck({
     };
   }, [
     activeConfirmTrigger,
-    activeConfirmIds,
+    effectiveConfirmIds,
     activeConfirmPrefill,
     activeConfirmBatchId,
     activeConfirmAllMatching,
     targetOutputDir,
     groupByTrackSubdir,
+    predicateOverride,
     isFixtureMode,
     buildCheckItems,
     checkExisting,
@@ -159,6 +169,7 @@ export function useDownloadPrecheck({
         batchId?: string | null;
         allMatching?: boolean;
         groupByTrackSubdir?: boolean;
+        predicate?: BatchSelectionPredicate | null;
       },
     ): Promise<{ itemIds: string[]; skipIds: string[] }> => {
       const effectivePolicy = snapshot?.duplicatePolicy ?? duplicatePolicy;
@@ -172,6 +183,7 @@ export function useDownloadPrecheck({
         snapshot && "batchId" in snapshot ? snapshot.batchId ?? null : activeConfirmBatchId;
       const effectiveAllMatching = snapshot?.allMatching ?? activeConfirmAllMatching;
       const effectiveGroupByTrack = snapshot?.groupByTrackSubdir ?? groupByTrackSubdir;
+      const effectivePredicate = snapshot && "predicate" in snapshot ? snapshot.predicate ?? null : predicateOverride;
       const trimmedTarget = targetDir.trim();
       const needsFreshScan =
         Boolean(trimmedTarget) &&
@@ -195,6 +207,7 @@ export function useDownloadPrecheck({
             selectedIds: candidateIds,
             allMatching: effectiveAllMatching,
             ...(effectiveGroupByTrack ? { groupByTrackSubdir: true } : {}),
+            ...(effectivePredicate ? { predicate: effectivePredicate } : {}),
           });
           matchedIds = new Set(
             (fresh.complete_existing.length > 0 ? fresh.complete_existing : fresh.existing_scenes).map(
@@ -221,6 +234,7 @@ export function useDownloadPrecheck({
       activeConfirmBatchId,
       activeConfirmAllMatching,
       groupByTrackSubdir,
+      predicateOverride,
       isFixtureMode,
       buildCheckItems,
       checkExisting,
@@ -239,6 +253,8 @@ export function useDownloadPrecheck({
     setTargetOutputDir,
     groupByTrackSubdir,
     setGroupByTrackSubdir,
+    setSelectedIdsOverride,
+    setPredicateOverride,
     getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   };

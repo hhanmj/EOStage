@@ -5,6 +5,9 @@ import { JSDOM } from "jsdom";
 import React from "react";
 
 import { setCurrentLocale } from "../i18n";
+import type { SceneRow } from "../lib/bridge";
+import { resolveAuxiliaryExtent, resolveAuxiliaryExtentGeojson } from "../lib/companionDownloadLogic";
+import type { DesktopS1BurstEsdNeighborLookupResponse } from "../lib/desktopShellBridge";
 import { createDownloadAcquisitionDraft, type ConfirmedDownloadTaskDraft } from "../lib/downloadDestinationConfirmation";
 import { DownloadDestinationConfirmation } from "./DownloadDestinationConfirmation";
 import { DownloadTaskRow } from "./desktop/DownloadTaskRow";
@@ -1093,5 +1096,430 @@ test("Requirement 2: collapsed single-burst summary, expandable details, opt-in 
   assert.equal(confirmedWithAsf!.extraS1EsdBursts?.length, 2);
   assert.equal(confirmedWithAsf!.extraS1EsdBursts?.[0]?.product_id, n1);
   assert.equal(confirmedWithAsf!.extraS1EsdBursts?.[1]?.product_id, n2);
+  view.unmount();
+});
+
+function makeBurstScene(
+  id: string,
+  acquisition_datetime: string,
+  relative_orbit: number,
+  orbit_direction: string,
+): SceneRow {
+  return {
+    scene_id: id,
+    product_key: id,
+    provider: "asf.catalog",
+    dataset: "SLC-BURST",
+    acquisition_datetime,
+    platform: "S1A",
+    orbit_direction,
+    relative_orbit,
+    polarization: "VV",
+  } as SceneRow;
+}
+
+test("multi-page all_matching uses backend track_summaries and keeps all_matching scope + predicate on single-track pill click", async () => {
+  const page1OnlyBurst = "S1A_052600_IW2_20240115T012345_VV_A000-BURST";
+  const page1Scenes: SceneRow[] = [
+    makeBurstScene(page1OnlyBurst, "2024-01-15T01:23:45Z", 84, "ASCENDING"),
+  ];
+  const predicateCalls: Array<Record<string, unknown> | null> = [];
+  const precheckFilterCalls: Array<{
+    selectedIds: readonly string[] | null;
+    predicate: Record<string, unknown> | null;
+  }> = [];
+  let confirmed: ConfirmedDownloadTaskDraft | null = null;
+
+  const allMatchDraft = createDownloadAcquisitionDraft({
+    sourceBatchId: "batch-multipage-tracks",
+    sourceBatchRevision: 0,
+    selectionScope: "all_matching",
+    selectedProductIds: [page1OnlyBurst],
+    selectedProductCount: 65,
+    allMatchPreview: {
+      batch_id: "batch-multipage-tracks",
+      revision: 0,
+      batch_total_count: 65,
+      matched_count: 65,
+      excluded_count: 0,
+      skipped_active_count: 0,
+      rejected_count: 0,
+      admissible_count: 65,
+      known_bytes: 65_000_000,
+      unknown_size_count: 0,
+      selection_digest: "digest-all-65",
+      track_summaries: [
+        { relative_orbit: 84, pass_direction: "ASCENDING", count: 40, admissible_count: 40 },
+        { relative_orbit: 157, pass_direction: "DESCENDING", count: 25, admissible_count: 25 },
+      ],
+    },
+    acquisition: {
+      kind: "burst",
+      frozenParameters: { reconstruct_safe: false },
+    },
+    destinationPrefill: "/data/multipage",
+    layout: "direct",
+    taskPolicy: "manual",
+    concurrency: 2,
+  });
+
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: allMatchDraft,
+      selectedScenes: page1Scenes,
+      onAllMatchPredicateChange: (p) => {
+        predicateCalls.push((p as Record<string, unknown> | null) ?? null);
+      },
+      onPrecheckFilterChange: (f) => {
+        precheckFilterCalls.push({
+          selectedIds: f.selectedIds,
+          predicate: (f.predicate as Record<string, unknown> | null) ?? null,
+        });
+      },
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmed = c;
+      },
+    }),
+  );
+
+  // Mixed-track warning must appear even though page-1 scenes only contain T084!
+  assert.ok(screen.getByTestId("confirm-s1-mixed-track-warning"));
+  const track157Btn = screen.getByTestId("confirm-s1-track-filter-T157_DESC");
+  assert.ok((track157Btn.textContent ?? "").includes("25"));
+
+  await act(async () => {
+    fireEvent.click(track157Btn);
+  });
+
+  assert.equal(predicateCalls.length, 1);
+  assert.deepEqual(predicateCalls[0], {
+    version: 1,
+    relative_orbit: 157,
+    orbit_direction: "descending",
+  });
+  assert.equal(precheckFilterCalls.length, 1);
+  assert.equal(precheckFilterCalls[0].selectedIds, null);
+  assert.deepEqual(precheckFilterCalls[0].predicate, {
+    version: 1,
+    relative_orbit: 157,
+    orbit_direction: "descending",
+  });
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmed !== null);
+  });
+  assert.equal(confirmed!.selectionScope, "all_matching");
+  assert.deepEqual(confirmed!.allMatchPredicate, {
+    version: 1,
+    relative_orbit: 157,
+    orbit_direction: "descending",
+  });
+  view.unmount();
+});
+
+test("checked mode single-track pill click syncs narrowed selectedIds into onPrecheckFilterChange", async () => {
+  const b84 = "S1A_052600_IW2_20240115T012345_VV_A000-BURST";
+  const b157 = "S1A_061200_IW2_20240116T101112_VV_D000-BURST";
+  const selectedScenes: SceneRow[] = [
+    makeBurstScene(b84, "2024-01-15T01:23:45Z", 84, "ASCENDING"),
+    makeBurstScene(b157, "2024-01-16T10:11:12Z", 157, "DESCENDING"),
+  ];
+  const precheckFilterCalls: Array<{
+    selectedIds: readonly string[] | null;
+    predicate: Record<string, unknown> | null;
+  }> = [];
+
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([b84, b157]),
+      selectedScenes,
+      onPrecheckFilterChange: (f) => {
+        precheckFilterCalls.push({
+          selectedIds: f.selectedIds,
+          predicate: (f.predicate as Record<string, unknown> | null) ?? null,
+        });
+      },
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async () => {},
+    }),
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
+  });
+  assert.equal(precheckFilterCalls.length, 1);
+  assert.deepEqual(precheckFilterCalls[0].selectedIds, [b84]);
+  assert.equal(precheckFilterCalls[0].predicate, null);
+  view.unmount();
+});
+
+test("SBAS track summary omits pass direction suffix when pass_direction is unknown", async () => {
+  const b1 = "S1A_021658_IW1_20260904T001234_VV_ABCD-BURST";
+  const b2 = "S1A_021659_IW1_20260904T001237_VV_ABCD-BURST";
+  const b3 = "S1A_021658_IW1_20260916T001234_VV_EFGH-BURST";
+  const b4 = "S1A_021659_IW1_20260916T001237_VV_EFGH-BURST";
+  const selectedScenes: SceneRow[] = [
+    makeBurstScene(b1, "2026-09-04T00:12:34Z", 84, ""),
+    makeBurstScene(b2, "2026-09-04T00:12:37Z", 84, ""),
+    makeBurstScene(b3, "2026-09-16T00:12:34Z", 84, ""),
+    makeBurstScene(b4, "2026-09-16T00:12:37Z", 84, ""),
+  ];
+
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([b1, b2, b3, b4]),
+      selectedScenes,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async () => {},
+    }),
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
+  });
+  const sbasText = screen.getByTestId("confirm-s1-safe-sbas-summary").textContent ?? "";
+  assert.ok(sbasText.includes("84"), `expected Track 84 in SBAS summary, got: ${sbasText}`);
+  assert.equal(
+    sbasText.includes("降轨"),
+    false,
+    `unknown pass direction must not fabricate 降轨, got: ${sbasText}`,
+  );
+  assert.equal(
+    sbasText.includes("升轨"),
+    false,
+    `unknown pass direction must not fabricate 升轨, got: ${sbasText}`,
+  );
+  view.unmount();
+});
+
+test("submit button is disabled while ASF ESD neighbor lookup is loading and re-enabled on resolve", async () => {
+  const d1 = "S1A_021658_IW1_20260904T001234_VV_1111-BURST";
+  const selectedScenes: SceneRow[] = [
+    makeBurstScene(d1, "2026-09-04T00:12:34Z", 84, "ASCENDING"),
+  ];
+
+  let resolveLookup!: (res: DesktopS1BurstEsdNeighborLookupResponse) => void;
+  const mockLookup = async () =>
+    new Promise<DesktopS1BurstEsdNeighborLookupResponse>((resolve) => {
+      resolveLookup = resolve;
+    });
+
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([d1]),
+      selectedScenes,
+      lookupS1BurstEsdNeighbors: mockLookup,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async () => {},
+    }),
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup"));
+  });
+
+  const submitBtn = screen.getByRole("button", { name: /创建下载任务/ }) as HTMLButtonElement;
+  assert.equal(submitBtn.disabled, false);
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup"));
+  });
+
+  // While ASF lookup is in flight, submit button must be disabled.
+  await waitFor(() => {
+    assert.equal(submitBtn.disabled, true);
+  });
+
+  await act(async () => {
+    resolveLookup({
+      stacks: [],
+      neighbors: [],
+      total_single_burst_dates: 1,
+      covered_dates: 0,
+      missing_boundary_dates: 1,
+      estimated_added_bytes: 0,
+    });
+  });
+
+  // Once ASF lookup completes, submit button is re-enabled.
+  await waitFor(() => {
+    assert.equal(submitBtn.disabled, false);
+  });
+  view.unmount();
+});
+
+test("companion DEM/GACOS/Orbit envelope expands to cover ASF ESD neighbor footprint & cross-midnight date and narrows on single-track quick filter", async () => {
+  setCurrentLocale("zh-CN");
+  const anchorT84 = "S1A_021658_IW1_20240115T235958_VV_A001-BURST";
+  const neighborT84 = "S1A_021659_IW1_20240116T000001_VV_N001-BURST";
+  const otherTrackT157 = "S1A_061200_IW2_20240120T101500_VV_D001-BURST";
+
+  const polygonFor = (w: number, s: number, e: number, n: number) => ({
+    type: "Polygon",
+    coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+  });
+
+  const anchorScene: SceneRow = {
+    ...makeBurstScene(anchorT84, "2024-01-15T23:59:58Z", 84, "ASCENDING"),
+    footprint_bbox: { west: 110.0, south: 29.0, east: 110.5, north: 29.3 },
+    footprint_geojson: polygonFor(110.0, 29.0, 110.5, 29.3),
+  };
+  const otherTrackScene: SceneRow = {
+    ...makeBurstScene(otherTrackT157, "2024-01-20T10:15:00Z", 157, "DESCENDING"),
+    footprint_bbox: { west: 115.0, south: 34.0, east: 115.5, north: 34.5 },
+    footprint_geojson: polygonFor(115.0, 34.0, 115.5, 34.5),
+  };
+
+  const mockLookup = async (): Promise<DesktopS1BurstEsdNeighborLookupResponse> => ({
+    neighbors: [
+      {
+        product_id: neighborT84,
+        anchor_source_item_id: anchorT84,
+        parent_scene_id: "S1A_IW_SLC__1SDV_20240116T000000_20240116T000027_052123_064CE1_BBBB",
+        direction: "+1",
+        platform: "S1A",
+        acquisition_datetime: "2024-01-16T00:00:01Z",
+        acquisition_date: "2024-01-16",
+        relative_orbit: 84,
+        pass_direction: "ASCENDING",
+        subswath: "IW1",
+        polarization: "VV",
+        relative_burst_id: 21659,
+        full_burst_id: "084_021659_IW1",
+        tiff_url: "mock://burst/n1.tiff",
+        tiff_file_name: `${neighborT84}.tiff`,
+        tiff_size_bytes: 32_000_000,
+        xml_url: "mock://burst/n1.xml",
+        xml_file_name: `${neighborT84}.xml`,
+        xml_size_bytes: 512_000,
+        footprint_geojson: polygonFor(110.0, 29.3, 110.5, 29.6),
+        bbox: [110.0, 29.3, 110.5, 29.6],
+      },
+    ],
+    stacks: [
+      {
+        track_number: 84,
+        pass_direction: "ASCENDING",
+        subswath: "IW1",
+        polarization: "VV",
+        chosen_direction: "+1",
+        chosen_neighbor_burst_ids: [21659],
+        total_dates: 1,
+        covered_dates: 1,
+        missing_boundary_dates: [],
+        estimated_added_bytes: 32_512_000,
+      },
+    ],
+    total_single_burst_dates: 1,
+    covered_dates: 1,
+    missing_boundary_dates: 0,
+    estimated_added_bytes: 32_512_000,
+  });
+
+  let confirmed: ConfirmedDownloadTaskDraft | null = null;
+  let companionRequest: {
+    includeOrbit: boolean;
+    includeGacos: boolean;
+    includeDem: boolean;
+    scenes?: readonly SceneRow[];
+    envelopeScenes?: boolean;
+  } | null = null;
+
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([anchorT84, otherTrackT157], {
+        allow_companion_orbit: true,
+        allow_companion_gacos: true,
+      }),
+      selectedScenes: [anchorScene, otherTrackScene],
+      lookupS1BurstEsdNeighbors: mockLookup,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmed = c;
+      },
+      onConfirmSarCompanions: async (req) => {
+        companionRequest = req;
+      },
+    }),
+  );
+
+  // 1. Narrow to Track 84 via single-track quick filter (excludes Track 157 at [115, 34, 115.5, 34.5] & 2024-01-20).
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
+  });
+
+  // 2. Enable .SAFE reconstruction, ASF ESD neighbor lookup, companion GACOS and companion DEM.
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup"));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup"));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-asf-summary"));
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-checkbox-gacos"));
+    fireEvent.click(screen.getByTestId("confirm-checkbox-dem"));
+  });
+
+  // 3. Submit and verify finalCompanionScenes + companion DEM/GACOS bbox expansion & Track 157 exclusion.
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmed !== null);
+    assert.ok(companionRequest !== null);
+  });
+
+  const finalScenes = confirmed!.finalCompanionScenes ?? [];
+  const finalIds = finalScenes.map((s) => s.scene_id);
+  assert.deepEqual(finalIds, [anchorT84, neighborT84]);
+  assert.equal(finalIds.includes(otherTrackT157), false, "Track 157 must be excluded after single-track quick filter");
+  assert.deepEqual(
+    finalScenes.map((s) => (s.acquisition_datetime ?? "").slice(0, 10)),
+    ["2024-01-15", "2024-01-16"],
+  );
+  assert.equal(companionRequest!.includeDem, true);
+  assert.equal(companionRequest!.includeGacos, true);
+  assert.equal(companionRequest!.envelopeScenes, true);
+  assert.deepEqual(
+    (companionRequest!.scenes ?? []).map((s) => s.scene_id),
+    [anchorT84, neighborT84],
+  );
+
+  // Companion DEM bbox must strictly expand from a small user AOI [110.1, 29.1, 110.4, 29.2] to [110.0, 29.0, 110.5, 29.6].
+  const smallAoi = { west: 110.1, south: 29.1, east: 110.4, north: 29.2 };
+  const demExtent = resolveAuxiliaryExtent("study_area", smallAoi, finalScenes, undefined, { envelopeScenes: true });
+  assert.deepEqual(demExtent, { west: 110.0, south: 29.0, east: 110.5, north: 29.6, crs: "EPSG:4326" });
+
+  // Companion GACOS extent GeoJSON must likewise envelope [110.0, 29.0, 110.5, 29.6].
+  const gacosGeojson = resolveAuxiliaryExtentGeojson("study_area", smallAoi, null, finalScenes, { envelopeScenes: true });
+  assert.ok(gacosGeojson !== null);
+  const ring = (gacosGeojson as { coordinates: number[][][] }).coordinates[0];
+  const lons = ring.map((pt) => pt[0]);
+  const lats = ring.map((pt) => pt[1]);
+  assert.equal(Math.min(...lons), 110.0);
+  assert.equal(Math.max(...lons), 110.5);
+  assert.equal(Math.min(...lats), 29.0);
+  assert.equal(Math.max(...lats), 29.6);
   view.unmount();
 });

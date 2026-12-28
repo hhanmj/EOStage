@@ -75,14 +75,14 @@ mod unified_tasks;
 pub use insar_core::UnifiedSearchRequest;
 pub use retry_fallback::TaskRetryFallbackOutcome;
 pub use unified_tasks::{
-    compare_retry_fallback, BatchAllMatchCreateTaskRequest, BatchAllMatchPreview,
-    BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome, BatchSelectionPredicate,
-    ExistingDownloadCheckItem, ExistingDownloadFileProblem, ExistingDownloadFileState,
-    ExistingDownloadMatch, ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult,
-    ExistingDownloadProblemCode, ExtraS1EsdBurstInput, RetryFallbackComparison,
-    TaskAdmissionPreflight, TaskOverview, UnifiedCreateTaskOptions, UnifiedTaskAction,
-    UnifiedTaskItemAction, ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES,
-    MAX_ALL_MATCH_EXCLUSIONS,
+    compare_retry_fallback, compute_s1_burst_safe_companion_bbox, BatchAllMatchCreateTaskRequest,
+    BatchAllMatchPreview, BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome,
+    BatchAllMatchTrackSummary, BatchSelectionPredicate, ExistingDownloadCheckItem,
+    ExistingDownloadFileProblem, ExistingDownloadFileState, ExistingDownloadMatch,
+    ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult, ExistingDownloadProblemCode,
+    ExtraS1EsdBurstInput, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
+    UnifiedCreateTaskOptions, UnifiedTaskAction, UnifiedTaskItemAction,
+    ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES, MAX_ALL_MATCH_EXCLUSIONS,
 };
 
 pub use account_sessions::{AccountSessionStatus, AccountState};

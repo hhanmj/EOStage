@@ -26,6 +26,20 @@ import {
 } from "./sentinel2BandSelection.ts";
 
 export type DownloadSelectionScope = "checked" | "exact_item" | "all_matching";
+export type DownloadAllMatchTrackSummary = Readonly<{
+  relative_orbit: number;
+  pass_direction?: string | null;
+  count: number;
+  admissible_count: number;
+}>;
+export type DownloadAllMatchPredicate = Readonly<{
+  version: number;
+  orbit_direction?: "ascending" | "descending" | null;
+  relative_orbit?: number | null;
+  min_acquisition_datetime?: string | null;
+  max_acquisition_datetime?: string | null;
+  max_cloud_cover?: number | null;
+}>;
 export type DownloadAllMatchPreview = Readonly<{
   batch_id: string;
   revision: number;
@@ -38,6 +52,7 @@ export type DownloadAllMatchPreview = Readonly<{
   known_bytes: number;
   unknown_size_count: number;
   selection_digest: string;
+  track_summaries?: readonly DownloadAllMatchTrackSummary[];
 }>;
 export type LandsatDeliveryForm = "official_archive" | "complete_asset_set";
 export type DownloadAcquisitionKind =
@@ -67,6 +82,7 @@ export type DownloadAcquisitionDraft = Readonly<{
   excludedProductIds?: readonly string[];
   allMatchPreview?: DownloadAllMatchPreview | null;
   allMatchPreviewLoading?: boolean;
+  allMatchPredicate?: DownloadAllMatchPredicate | null;
   acquisition: DownloadAcquisition;
   destinationPrefill: string;
   layout: DownloadLayout;
@@ -86,6 +102,7 @@ export type ConfirmedDownloadTaskDraft = Readonly<{
   selectedProductCount: number;
   excludedProductIds?: readonly string[];
   allMatchPreview?: DownloadAllMatchPreview | null;
+  allMatchPredicate?: DownloadAllMatchPredicate | null;
   acquisition: DownloadAcquisition;
   outputRoot: string;
   layout: DownloadLayout;
@@ -98,6 +115,7 @@ export type ConfirmedDownloadTaskDraft = Readonly<{
   extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
   autoCompletedProductIds?: readonly string[];
   autoCompletedScenes?: readonly SceneRow[];
+  finalCompanionScenes?: readonly SceneRow[];
 }>;
 
 export type DownloadAcquisitionDraftInput = {
@@ -109,6 +127,7 @@ export type DownloadAcquisitionDraftInput = {
   excludedProductIds?: readonly string[];
   allMatchPreview?: DownloadAllMatchPreview | null;
   allMatchPreviewLoading?: boolean;
+  allMatchPredicate?: DownloadAllMatchPredicate | null;
   acquisition: {
     kind: DownloadAcquisitionKind;
     frozenParameters: Readonly<Record<string, unknown>>;
@@ -155,14 +174,16 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "sentinel2_band_toggled"; bandKey: string }>
   | Readonly<{ type: "hls_band_preset_changed"; preset: HlsBandPreset }>
   | Readonly<{ type: "hls_band_toggled"; bandKey: string }>
-  | Readonly<{ type: "all_match_preview_resolved"; preview: DownloadAllMatchPreview }>
+  | Readonly<{ type: "all_match_preview_resolved"; preview: DownloadAllMatchPreview; predicate?: DownloadAllMatchPredicate | null }>
   | Readonly<{
       type: "confirm";
       filteredProductIds?: readonly string[];
+      allMatchPredicate?: DownloadAllMatchPredicate | null;
       groupByTrackSubdir?: boolean;
       extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
       autoCompletedProductIds?: readonly string[];
       autoCompletedScenes?: readonly SceneRow[];
+      finalCompanionScenes?: readonly SceneRow[];
     }>
   | Readonly<{ type: "submission_failed"; message: string }>
   | Readonly<{ type: "submission_succeeded" }>;
@@ -375,10 +396,12 @@ function confirmedDraft(
   outputRoot: string,
   extra?: {
     filteredProductIds?: readonly string[];
+    allMatchPredicate?: DownloadAllMatchPredicate | null;
     groupByTrackSubdir?: boolean;
     extraS1EsdBursts?: readonly import("./desktopShellBridge").DesktopS1BurstEsdNeighborItem[];
     autoCompletedProductIds?: readonly string[];
     autoCompletedScenes?: readonly SceneRow[];
+    finalCompanionScenes?: readonly SceneRow[];
   },
 ): ConfirmedDownloadTaskDraft {
   const downloadOrbit = typeof draft.acquisition.frozenParameters?.download_orbit === "boolean"
@@ -393,14 +416,19 @@ function confirmedDraft(
     && draft.acquisition.frozenParameters?.reconstruct_safe === true
     ? true
     : undefined;
-  const normalizedFilteredIds = Array.isArray(extra?.filteredProductIds) && extra.filteredProductIds.length > 0
+  const effectiveAllMatchPredicate = draft.selectionScope === "all_matching"
+    ? (extra?.allMatchPredicate !== undefined ? extra.allMatchPredicate : (draft.allMatchPredicate ?? null))
+    : null;
+  const normalizedFilteredIds = draft.selectionScope !== "all_matching"
+    && Array.isArray(extra?.filteredProductIds)
+    && extra.filteredProductIds.length > 0
     ? Array.from(new Set(extra.filteredProductIds.map((id) => id.trim()).filter(Boolean)))
     : null;
   const baseProductIds = normalizedFilteredIds ?? draft.selectedProductIds;
-  const baseProductCount = normalizedFilteredIds ? normalizedFilteredIds.length : draft.selectedProductCount;
-  const effectiveSelectionScope = normalizedFilteredIds && draft.selectionScope === "all_matching"
-    ? ("checked" as const)
-    : draft.selectionScope;
+  const baseProductCount = draft.selectionScope === "all_matching"
+    ? (draft.allMatchPreview?.admissible_count ?? draft.selectedProductCount)
+    : (normalizedFilteredIds ? normalizedFilteredIds.length : draft.selectedProductCount);
+  const effectiveSelectionScope = draft.selectionScope;
   const existingIds = new Set(baseProductIds);
   const uniqueAutoIds = reconstructSafe === true
     ? Array.from(
@@ -437,6 +465,7 @@ function confirmedDraft(
     selectedProductCount: mergedSelectedProductCount,
     ...(draft.excludedProductIds ? { excludedProductIds: draft.excludedProductIds } : {}),
     ...(draft.allMatchPreview ? { allMatchPreview: draft.allMatchPreview } : {}),
+    ...(effectiveAllMatchPredicate ? { allMatchPredicate: effectiveAllMatchPredicate } : {}),
     acquisition: draft.acquisition,
     outputRoot,
     layout: draft.layout,
@@ -449,6 +478,7 @@ function confirmedDraft(
     ...(extraS1EsdBursts ? { extraS1EsdBursts } : {}),
     ...(uniqueAutoIds.length > 0 ? { autoCompletedProductIds: uniqueAutoIds } : {}),
     ...(uniqueAutoScenes.length > 0 ? { autoCompletedScenes: uniqueAutoScenes } : {}),
+    ...(extra?.finalCompanionScenes && extra.finalCompanionScenes.length > 0 ? { finalCompanionScenes: extra.finalCompanionScenes } : {}),
   });
 }
 
@@ -569,6 +599,7 @@ export function downloadDestinationConfirmationReducer(
         allMatchPreview: event.preview,
         allMatchPreviewLoading: false,
         selectedProductCount: event.preview.admissible_count,
+        ...(event.predicate !== undefined ? { allMatchPredicate: event.predicate } : {}),
       },
       confirmedDraft: null,
     });
@@ -902,10 +933,12 @@ export function downloadDestinationConfirmationReducer(
       error: null,
       confirmedDraft: confirmedDraft(state.draft, outputRoot, {
         filteredProductIds: event.filteredProductIds,
+        allMatchPredicate: event.allMatchPredicate,
         groupByTrackSubdir: event.groupByTrackSubdir,
         extraS1EsdBursts: event.extraS1EsdBursts,
         autoCompletedProductIds: event.autoCompletedProductIds,
         autoCompletedScenes: event.autoCompletedScenes,
+        finalCompanionScenes: event.finalCompanionScenes,
       }),
     });
   }
