@@ -46,6 +46,7 @@ mod macos_cdp_bridge;
 pub mod macos_self_update;
 pub mod mcp_apps;
 pub mod mcp_client;
+mod nisar_gslc_cmd;
 mod nisar_l2_adapter;
 mod oauth_login;
 pub mod open_science_commands;
@@ -2512,6 +2513,7 @@ fn run_desktop_with_application_service(
                         .try_state::<code_runner_commands::ActiveCodeRunRegistry>()
                     {
                         cr_state.cancel_all();
+                        nisar_gslc_cmd::cancel_all_jobs();
                     }
                     let app_handle = window.app_handle().clone();
                     let spawn_result = std::thread::Builder::new()
@@ -3022,6 +3024,10 @@ fn run_desktop_with_application_service(
             commands::insar_preflight_local_sbas_stack,
             commands::insar_run_local_sbas_stack,
             commands::insar_cancel_local_sbas_stack,
+            nisar_gslc_cmd::preflight_nisar_gslc_pair,
+            nisar_gslc_cmd::run_nisar_gslc_pair,
+            nisar_gslc_cmd::run_nisar_gslc_sbas,
+            nisar_gslc_cmd::cancel_nisar_gslc_job,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

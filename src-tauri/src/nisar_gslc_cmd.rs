@@ -1,0 +1,1189 @@
+//! Tauri IPC command orchestration for local NISAR L2 GSLC interferometry.
+//!
+//! Coordinates read-only HDF5 inspection and AOI-bounded complex64 hyperslab
+//! extraction (`nisar_gslc_extract.py` under managed Conda/MintPy Python) with
+//! pure-Rust `insar_burst_l2::nisar_gslc` interferometry, Goldstein filtering,
+//! MCF/QGFF unwrapping, UTM GeoTIFF export, and MintPy SBAS packaging.
+
+use std::collections::{hash_map::Entry, HashMap};
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use insar_burst_l2::goldstein::GoldsteinConfig;
+use insar_burst_l2::nisar_gslc::{
+    run_nisar_gslc_pair as engine_run_pair, run_nisar_gslc_sbas as engine_run_sbas,
+    validate_gslc_grid_pair, GslcGridMeta, NisarGslcEpochInput, NisarGslcIfgRequest,
+    NisarGslcPairResult, NisarGslcQcReport as EngineQcReport,
+    NisarGslcSbasRequest as EngineSbasRequest, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+};
+use insar_burst_l2::types::{ArtifactEntry as EngineArtifactEntry, StageProgress};
+use insar_burst_l2::unwrap::{UnwrapConfig, UnwrapMethod};
+use insar_gis::process_tree::{run_command_in_process_tree, ProcessTreeController};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::application::{resolve_app_data_dir, ApplicationServiceState};
+use crate::commands::validate_application_window;
+use crate::error::ShellError;
+use crate::external_gis_bridge::{
+    apply_sanitized_subprocess_env, discover_conda_environments, load_external_gis_prefs,
+    prepend_conda_env_path, resolve_conda_env_python,
+};
+use crate::ifg_manifest::{IfgImportLocalDirRequest, IfgManifestRuntimeState};
+use crate::insar_burst_l2_cmd::{resolve_contained_output_dir, validate_input_file_path};
+use crate::insar_mintpy::encode_safe_png_data_url;
+use crate::insar_project::{
+    resolve_canonical_project_root, update_project_recipe, InsarProjectRuntimeState,
+    InsarProjectUpdateRecipeRequest,
+};
+
+pub const NISAR_GSLC_PROGRESS_EVENT: &str = "insar:nisar-gslc-progress";
+
+const EXTRACT_PY_SRC: &str = include_str!("../resources/python/nisar_gslc_extract.py");
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_SBAS_EPOCHS: usize = 256;
+
+static SCRATCH_NONCE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_JOBS: OnceLock<Mutex<HashMap<String, ActiveNisarJob>>> = OnceLock::new();
+
+fn err(code: impl Into<String>, msg: impl Into<String>) -> ShellError {
+    let mut e = ShellError::with_code(code, "application_service.invalid_request");
+    e.context = Some(msg.into());
+    e
+}
+
+fn io_err(e: impl std::fmt::Display) -> ShellError {
+    err("NISAR_GSLC_IO_ERROR", e.to_string())
+}
+
+async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ShellError> + Send + 'static,
+) -> Result<T, ShellError> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| err("NISAR_GSLC_WORKER_PANIC", e.to_string()))?
+}
+
+#[derive(Clone)]
+struct ActiveNisarJob {
+    cancel_flag: Arc<AtomicBool>,
+    process_ctrl: ProcessTreeController,
+}
+
+impl ActiveNisarJob {
+    fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.process_ctrl.terminate_now();
+    }
+}
+
+fn active_jobs() -> &'static Mutex<HashMap<String, ActiveNisarJob>> {
+    ACTIVE_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct JobGuard(String, Arc<AtomicBool>);
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut m) = active_jobs().lock() {
+            if m.get(&self.0)
+                .is_some_and(|j| Arc::ptr_eq(&j.cancel_flag, &self.1))
+            {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn try_claim_job(key: &str) -> Result<(ActiveNisarJob, JobGuard), ShellError> {
+    let mut m = active_jobs()
+        .lock()
+        .map_err(|_| err("NISAR_GSLC_LOCK_ERROR", "Lock error."))?;
+    match m.entry(key.to_owned()) {
+        Entry::Occupied(_) => Err(err("NISAR_GSLC_BUSY", "Job already running.")),
+        Entry::Vacant(slot) => {
+            let flag = Arc::new(AtomicBool::new(false));
+            let job = ActiveNisarJob {
+                cancel_flag: Arc::clone(&flag),
+                process_ctrl: ProcessTreeController::new(),
+            };
+            slot.insert(job.clone());
+            Ok((job, JobGuard(key.to_owned(), flag)))
+        }
+    }
+}
+
+fn cancel_job_by_key(key: &str) -> bool {
+    active_jobs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).map(ActiveNisarJob::cancel))
+        .is_some()
+}
+
+pub(crate) fn cancel_all_jobs() {
+    if let Ok(m) = active_jobs().lock() {
+        m.values().for_each(ActiveNisarJob::cancel);
+    }
+}
+
+struct ScratchDirGuard(PathBuf);
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// --- Wire Contract Structs (1:1 parity with ui/src/lib/nisarGslcClient.ts) ---
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcCommonOpts {
+    pub project_id: Option<String>,
+    pub root_dir: Option<String>,
+    pub frequency: String,
+    pub polarization: String,
+    pub aoi_wgs84_bbox: Option<[f64; 4]>,
+    pub conda_env_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcProcessingOpts {
+    pub multilook_x: Option<usize>,
+    pub multilook_y: Option<usize>,
+    pub goldstein_enabled: Option<bool>,
+    pub unwrap_method: Option<String>,
+    pub coherence_threshold: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcPreflightRequest {
+    #[serde(flatten)]
+    pub common: NisarGslcCommonOpts,
+    pub master_h5: String,
+    pub secondary_h5: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NisarGslcPreflightResponse {
+    pub ok: bool,
+    pub epsg: u32,
+    pub dx_m: f64,
+    pub dy_m: f64,
+    pub wavelength_m: f64,
+    pub overlap_width: usize,
+    pub overlap_height: usize,
+    pub overlap_ratio: f64,
+    pub temporal_baseline_days: f64,
+    pub pass_direction: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcPairRequest {
+    #[serde(flatten)]
+    pub common: NisarGslcCommonOpts,
+    #[serde(flatten)]
+    pub proc: NisarGslcProcessingOpts,
+    pub master_h5: String,
+    pub secondary_h5: String,
+    pub export_mintpy_compat: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NisarGslcArtifactEntry {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NisarGslcQcReport(pub EngineQcReport);
+
+impl Serialize for NisarGslcQcReport {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut val = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        let arts: Vec<_> = self
+            .0
+            .artifacts
+            .iter()
+            .cloned()
+            .map(map_artifact_entry)
+            .collect();
+        let arts = serde_json::to_value(arts).map_err(serde::ser::Error::custom)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("artifacts".into(), arts);
+        }
+        val.serialize(s)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NisarGslcPairResponse {
+    pub output_dir: String,
+    pub mintpy_pair_dir: Option<String>,
+    pub qc_report: NisarGslcQcReport,
+    pub map_overlay_los_3857_data_url: Option<String>,
+    pub map_overlay_phase_3857_data_url: Option<String>,
+    pub map_overlay_coh_3857_data_url: Option<String>,
+    pub wgs84_bbox: [f64; 4],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcSbasRequest {
+    #[serde(flatten)]
+    pub common: NisarGslcCommonOpts,
+    #[serde(flatten)]
+    pub proc: NisarGslcProcessingOpts,
+    pub epoch_h5_paths: Vec<String>,
+    pub max_temporal_baseline_days: Option<f64>,
+    pub k_nearest: Option<usize>,
+    pub resume_skip_valid: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NisarGslcSbasResponse {
+    pub output_dir: String,
+    pub pair_count: usize,
+    pub completed_pairs: usize,
+    pub resumed_pairs: usize,
+    pub mintpy_ready_dir: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NisarGslcCancelRequest {
+    pub project_id: Option<String>,
+    pub root_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NisarGslcCancelResponse {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NisarGslcProgressEvent {
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_stem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_pairs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pairs: Option<usize>,
+}
+
+fn map_artifact_entry(e: EngineArtifactEntry) -> NisarGslcArtifactEntry {
+    NisarGslcArtifactEntry {
+        relative_path: e.rel_path,
+        size_bytes: e.bytes,
+        sha256: e.sha256,
+    }
+}
+
+fn build_pair_response(res: NisarGslcPairResult, root: &Path) -> NisarGslcPairResponse {
+    let wgs84_bbox = res.qc_report.wgs84_bbox;
+    let out = &res.output_dir;
+    let png = |n: &str| encode_safe_png_data_url(&out.join(n), Some(root));
+    NisarGslcPairResponse {
+        output_dir: out.to_string_lossy().into_owned(),
+        mintpy_pair_dir: res
+            .mintpy_pair_dir
+            .map(|p| p.to_string_lossy().into_owned()),
+        map_overlay_los_3857_data_url: png("los_displacement_map_3857.png"),
+        map_overlay_phase_3857_data_url: png("wrapped_phase_map_3857.png"),
+        map_overlay_coh_3857_data_url: png("coherence_map_3857.png"),
+        qc_report: NisarGslcQcReport(res.qc_report),
+        wgs84_bbox,
+    }
+}
+
+// --- Validation, Python Resolution & Subprocess Execution ---
+
+struct ValidatedRunParams {
+    freq: &'static str,
+    pol: &'static str,
+    aoi_bbox: Option<[f64; 4]>,
+    ml_x: usize,
+    ml_y: usize,
+    goldstein: GoldsteinConfig,
+    unwrap: UnwrapConfig,
+}
+
+fn validate_frequency(raw: &str) -> Result<&'static str, ShellError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "A" | "FREQUENCYA" | "FREQ_A" => Ok("A"),
+        "B" | "FREQUENCYB" | "FREQ_B" => Ok("B"),
+        _ => Err(err(
+            "NISAR_GSLC_INVALID_INPUT",
+            format!("Bad freq '{raw}'."),
+        )),
+    }
+}
+
+fn validate_polarization(raw: &str) -> Result<&'static str, ShellError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "HH" => Ok("HH"),
+        "VV" => Ok("VV"),
+        _ => Err(err(
+            "NISAR_GSLC_POL_UNSUPPORTED",
+            format!("Bad pol '{raw}'."),
+        )),
+    }
+}
+
+fn validate_aoi_bbox(bbox: Option<[f64; 4]>) -> Result<Option<[f64; 4]>, ShellError> {
+    let Some([w, s, e, n]) = bbox else {
+        return Ok(None);
+    };
+    let ok = [w, s, e, n].iter().all(|v| v.is_finite())
+        && (-180.0..=180.0).contains(&w)
+        && (-180.0..=180.0).contains(&e)
+        && (-90.0..=90.0).contains(&s)
+        && (-90.0..=90.0).contains(&n)
+        && w < e
+        && s < n;
+    ok.then_some(Some([w, s, e, n]))
+        .ok_or_else(|| err("NISAR_GSLC_INVALID_AOI", "Invalid AOI."))
+}
+
+fn validate_run_params(
+    c: &NisarGslcCommonOpts,
+    p: &NisarGslcProcessingOpts,
+) -> Result<ValidatedRunParams, ShellError> {
+    let (ml_x, ml_y) = (p.multilook_x.unwrap_or(2), p.multilook_y.unwrap_or(2));
+    if !(1..=64).contains(&ml_x) || !(1..=64).contains(&ml_y) {
+        return Err(err("NISAR_GSLC_INVALID_INPUT", "multilook 1..=64."));
+    }
+    let coh = p.coherence_threshold.unwrap_or(0.25);
+    if !coh.is_finite() || !(0.0..=1.0).contains(&coh) {
+        return Err(err("NISAR_GSLC_INVALID_INPUT", "coherence [0,1]."));
+    }
+    let method = UnwrapMethod::parse(p.unwrap_method.as_deref().unwrap_or("mcf").trim())
+        .map_err(|e| err("NISAR_GSLC_INVALID_INPUT", e.to_string()))?;
+    Ok(ValidatedRunParams {
+        freq: validate_frequency(&c.frequency)?,
+        pol: validate_polarization(&c.polarization)?,
+        aoi_bbox: validate_aoi_bbox(c.aoi_wgs84_bbox)?,
+        ml_x,
+        ml_y,
+        goldstein: GoldsteinConfig {
+            enabled: p.goldstein_enabled.unwrap_or(true),
+            ..Default::default()
+        },
+        unwrap: UnwrapConfig {
+            method,
+            coherence_threshold: coh,
+            ..Default::default()
+        },
+    })
+}
+
+fn validate_conda_env_path(raw: &str) -> Result<PathBuf, ShellError> {
+    let (t, p) = (raw.trim(), PathBuf::from(raw.trim()));
+    let bad = raw.chars().any(char::is_control)
+        || t.is_empty()
+        || t.starts_with("\\\\")
+        || t.starts_with("//")
+        || !p.is_absolute()
+        || p.components().any(|c| matches!(c, Component::ParentDir));
+    if bad {
+        return Err(err("NISAR_GSLC_UNSAFE_PATH", "Bad conda_env_path."));
+    }
+    Ok(p)
+}
+
+fn parse_iso8601_epoch_secs(raw: &str) -> Result<i64, ShellError> {
+    let s = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.timestamp());
+    }
+    let fmts = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ];
+    fmts.into_iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), f).ok())
+        .map(|ndt| ndt.and_utc().timestamp())
+        .ok_or_else(|| err("NISAR_GSLC_INVALID_META", format!("Bad time '{raw}'.")))
+}
+
+fn resolve_python_for_nisar(
+    data_dir: &Path,
+    explicit: Option<&str>,
+) -> Result<(PathBuf, PathBuf), ShellError> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_conda_env_python(&validate_conda_env_path(raw)?)
+            .map_err(|e| err("NISAR_GSLC_PYTHON_NOT_FOUND", e));
+    }
+    let prefs = load_external_gis_prefs(data_dir).unwrap_or_default();
+    let envs = discover_conda_environments(&prefs, data_dir, false);
+    let has = |pkgs: &[String], k: &str| pkgs.iter().any(|p| p == k);
+    let pref = prefs.preferred_conda_env.as_deref();
+    let found = [
+        pref.and_then(|id| envs.iter().find(|e| e.id == id || e.name == id)),
+        envs.iter()
+            .find(|e| has(&e.geo_packages, "h5py") && has(&e.geo_packages, "mintpy")),
+        envs.iter().find(|e| has(&e.geo_packages, "h5py")),
+        envs.iter().find(|e| has(&e.geo_packages, "mintpy")),
+        envs.first(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|e| resolve_conda_env_python(Path::new(&e.env_prefix)).ok());
+    found.ok_or_else(|| err("NISAR_GSLC_PYTHON_NOT_FOUND", "No h5py Python."))
+}
+
+fn materialize_extractor_script(data_dir: &Path) -> Result<PathBuf, ShellError> {
+    let dir = data_dir.join("nisar_gslc");
+    if let Ok(m) = fs::symlink_metadata(&dir) {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(err("NISAR_GSLC_UNSAFE_PATH", "Symlink dir."));
+        }
+    } else {
+        fs::create_dir_all(&dir).map_err(io_err)?;
+    }
+    let digest = Sha256::digest(EXTRACT_PY_SRC.as_bytes());
+    let tag: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let target = dir.join(format!("nisar_gslc_extract.{tag}.py"));
+    if let Ok(m) = fs::symlink_metadata(&target) {
+        return if !m.file_type().is_symlink() && m.is_file() {
+            Ok(target)
+        } else {
+            Err(err("NISAR_GSLC_UNSAFE_PATH", "Symlink."))
+        };
+    }
+    let n = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp_ext_{}_{n}.py", std::process::id()));
+    let res = fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(EXTRACT_PY_SRC.as_bytes())
+                .and_then(|_| f.sync_all())
+        })
+        .and_then(|_| fs::rename(&tmp, &target));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(e));
+    }
+    Ok(target)
+}
+
+fn parse_extractor_json_line(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('{') && l.ends_with('}'))
+}
+
+struct ExtractorCtx<'a> {
+    env_prefix: &'a Path,
+    python_exe: &'a Path,
+    script: &'a Path,
+    freq: &'static str,
+    pol: &'static str,
+    aoi_bbox: Option<[f64; 4]>,
+    ctrl: &'a ProcessTreeController,
+}
+
+impl ExtractorCtx<'_> {
+    fn run(
+        &self,
+        mode: &str,
+        h5: &Path,
+        out: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<GslcGridMeta, ShellError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        let mut cmd = Command::new(self.python_exe);
+        cmd.arg("-s").arg(self.script).args([
+            "--mode",
+            mode,
+            "--frequency",
+            self.freq,
+            "--polarization",
+            self.pol,
+        ]);
+        cmd.arg("--input").arg(h5);
+        if let Some(d) = out {
+            cmd.arg("--output-dir").arg(d);
+        }
+        if let Some([w, s, e, n]) = self.aoi_bbox {
+            cmd.arg(format!("--aoi-wgs84={w},{s},{e},{n}"));
+        }
+        apply_sanitized_subprocess_env(&mut cmd, Some(self.python_exe));
+        prepend_conda_env_path(&mut cmd, self.env_prefix);
+        for v in [
+            "HDF5_PLUGIN_PATH",
+            "HDF5_VOL_CONNECTOR",
+            "HDF5_DRIVER",
+            "HDF5_DRIVER_CONFIG",
+            "HDF5_PLUGIN_PRELOAD",
+        ] {
+            cmd.env_remove(v);
+        }
+        cmd.envs([
+            ("PYTHONNOUSERSITE", "1"),
+            ("PYTHONUNBUFFERED", "1"),
+            ("HDF5_USE_FILE_LOCKING", "FALSE"),
+        ]);
+        let sub = |a, b| {
+            [a, b]
+                .into_iter()
+                .map(|r| self.env_prefix.join(r))
+                .find(|d| d.is_dir())
+        };
+        if let Some(d) = sub("share/proj", "Library/share/proj") {
+            cmd.env("PROJ_DATA", &d).env("PROJ_LIB", &d);
+        }
+        if let Some(d) = sub("share/gdal", "Library/share/gdal") {
+            cmd.env("GDAL_DATA", &d);
+        }
+        let o = run_command_in_process_tree(&mut cmd, self.ctrl, timeout, None)
+            .map_err(|e| err("NISAR_GSLC_EXTRACT_SPAWN_FAILED", e))?;
+        if o.cancelled || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        if o.timed_out {
+            return Err(err("NISAR_GSLC_TIMEOUT", format!("{mode} timeout.")));
+        }
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let line = parse_extractor_json_line(&stdout);
+        if let Some(v) = line.and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            if v["ok"] == false {
+                let c = v["error_code"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("NISAR_GSLC_EXTRACT_FAILED");
+                let m = v["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Extract failed.");
+                return Err(err(c, m));
+            }
+        }
+        if o.status_code != Some(0) {
+            let s = String::from_utf8_lossy(&o.stderr);
+            let tail: String = s
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("unknown")
+                .chars()
+                .take(300)
+                .collect();
+            return Err(err(
+                "NISAR_GSLC_EXTRACT_FAILED",
+                format!("{mode} ({:?}): {tail}", o.status_code),
+            ));
+        }
+        serde_json::from_str(line.ok_or_else(|| err("NISAR_GSLC_EXTRACT_FAILED", "No JSON."))?)
+            .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))
+    }
+}
+
+struct JobRuntime {
+    project_id: String,
+    canon_root: PathBuf,
+    job: ActiveNisarJob,
+    _guard: JobGuard,
+    env_prefix: PathBuf,
+    python_exe: PathBuf,
+    script: PathBuf,
+    scratch: ScratchDirGuard,
+}
+
+impl JobRuntime {
+    fn open(
+        proj: &InsarProjectRuntimeState,
+        data_dir: &Path,
+        c: &NisarGslcCommonOpts,
+        tag: &str,
+    ) -> Result<Self, ShellError> {
+        let (pid, rdir) = (c.project_id.as_deref(), c.root_dir.as_deref());
+        let (project_id, canon_root) = resolve_canonical_project_root(proj, data_dir, pid, rdir)?;
+        let (job, _guard) = try_claim_job(&project_id)?;
+        let (env_prefix, python_exe) =
+            resolve_python_for_nisar(data_dir, c.conda_env_path.as_deref())?;
+        let script = materialize_extractor_script(data_dir)?;
+        let n = SCRATCH_NONCE.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            % 1_000_000;
+        let slug = format!(".nisar_gslc_scratch_{tag}_{}_{n}_{ts}", std::process::id());
+        let dir = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &slug, true)?;
+        fs::create_dir_all(&dir).map_err(io_err)?;
+        Ok(Self {
+            project_id,
+            canon_root,
+            job,
+            _guard,
+            env_prefix,
+            python_exe,
+            script,
+            scratch: ScratchDirGuard(dir),
+        })
+    }
+    fn ctx(&self, p: &ValidatedRunParams) -> ExtractorCtx<'_> {
+        ExtractorCtx {
+            env_prefix: &self.env_prefix,
+            python_exe: &self.python_exe,
+            script: &self.script,
+            freq: p.freq,
+            pol: p.pol,
+            aoi_bbox: p.aoi_bbox,
+            ctrl: &self.job.process_ctrl,
+        }
+    }
+    fn extract(
+        &self,
+        ctx: &ExtractorCtx<'_>,
+        h5: &Path,
+        out: &Path,
+    ) -> Result<GslcGridMeta, ShellError> {
+        ctx.run(
+            "extract",
+            h5,
+            Some(out),
+            EXTRACT_TIMEOUT,
+            Some(&self.job.cancel_flag),
+        )
+    }
+    fn out_dir(&self, slug: &str) -> Result<PathBuf, ShellError> {
+        resolve_contained_output_dir(&self.canon_root, "03_Ifg_Stacks", slug, true)
+    }
+    fn register(
+        &self,
+        proj: &InsarProjectRuntimeState,
+        ifg: &IfgManifestRuntimeState,
+        data_dir: &Path,
+        dir: &Path,
+        name: &str,
+        env: Option<String>,
+    ) {
+        if !dir.is_dir() {
+            return;
+        }
+        let s = dir.to_string_lossy().into_owned();
+        let imp = IfgImportLocalDirRequest {
+            dir_path: s.clone(),
+            stack_name: Some(name.into()),
+            conda_env_path: env,
+        };
+        let linked_manifest_id = ifg
+            .import_local_dir(data_dir, &imp)
+            .ok()
+            .map(|x| Some(x.stack_id));
+        let req = InsarProjectUpdateRecipeRequest {
+            project_id: Some(self.project_id.clone()),
+            linked_manifest_id,
+            linked_mintpy_workspace_dir: Some(Some(s)),
+            ..Default::default()
+        };
+        let _ = update_project_recipe(proj, ifg, data_dir, &req);
+    }
+}
+
+fn emit_evt(app: &tauri::AppHandle, evt: NisarGslcProgressEvent) {
+    if let Ok(v) = serde_json::to_value(evt) {
+        crate::emit_host_event(app, NISAR_GSLC_PROGRESS_EVENT, v);
+    }
+}
+
+fn emit_progress(app: &tauri::AppHandle, stage: &str, p: f64, msg: impl Into<String>) {
+    emit_evt(
+        app,
+        NisarGslcProgressEvent {
+            stage: stage.into(),
+            progress: Some(p),
+            message: Some(msg.into()),
+            pair_stem: None,
+            completed_pairs: None,
+            total_pairs: None,
+        },
+    );
+}
+
+// --- Tauri Command Entrypoints ---
+
+#[tauri::command]
+pub async fn preflight_nisar_gslc_pair(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    request: NisarGslcPreflightRequest,
+) -> Result<NisarGslcPreflightResponse, ShellError> {
+    validate_application_window(&window)?;
+    let data_dir = resolve_app_data_dir(&state);
+    run_blocking(move || {
+        let m_h5 = validate_input_file_path("master_h5", &request.master_h5)?;
+        let s_h5 = validate_input_file_path("secondary_h5", &request.secondary_h5)?;
+        let (env_prefix, python_exe) =
+            resolve_python_for_nisar(&data_dir, request.common.conda_env_path.as_deref())?;
+        let script = materialize_extractor_script(&data_dir)?;
+        let ctrl = ProcessTreeController::new();
+        let ctx = ExtractorCtx {
+            env_prefix: &env_prefix,
+            python_exe: &python_exe,
+            script: &script,
+            freq: validate_frequency(&request.common.frequency)?,
+            pol: validate_polarization(&request.common.polarization)?,
+            aoi_bbox: validate_aoi_bbox(request.common.aoi_wgs84_bbox)?,
+            ctrl: &ctrl,
+        };
+        let m = ctx.run("inspect", &m_h5, None, INSPECT_TIMEOUT, None)?;
+        let s = ctx.run("inspect", &s_h5, None, INSPECT_TIMEOUT, None)?;
+        let ov = validate_gslc_grid_pair(&m, &s).map_err(|e| err(e.code.as_str(), e.message))?;
+        let dt = (parse_iso8601_epoch_secs(&s.acq_time_utc)?
+            - parse_iso8601_epoch_secs(&m.acq_time_utc)?) as f64
+            / 86_400.0;
+        if dt == 0.0 {
+            return Err(err("NISAR_GSLC_ZERO_BASELINE", "Identical timestamps."));
+        }
+        let w = [m.wavelength_m, s.wavelength_m]
+            .into_iter()
+            .find(|v| *v > 0.0 && v.is_finite());
+        let wavelength_m = w.unwrap_or(NISAR_L_BAND_DEFAULT_WAVELENGTH_M);
+        let warn = (ov.overlap_ratio < 0.80)
+            .then(|| format!("PARTIAL_GSLC_OVERLAP ({:.1}%)", ov.overlap_ratio * 100.0));
+        let warnings = warn.into_iter().collect();
+        Ok(NisarGslcPreflightResponse {
+            ok: true,
+            epsg: ov.epsg,
+            dx_m: ov.dx,
+            dy_m: ov.dy_abs,
+            wavelength_m,
+            overlap_width: ov.width,
+            overlap_height: ov.height,
+            overlap_ratio: ov.overlap_ratio,
+            temporal_baseline_days: dt,
+            pass_direction: m.pass_direction,
+            warnings,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn run_nisar_gslc_pair(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ApplicationServiceState>,
+    project_state: tauri::State<'_, InsarProjectRuntimeState>,
+    ifg_state: tauri::State<'_, IfgManifestRuntimeState>,
+    request: NisarGslcPairRequest,
+) -> Result<NisarGslcPairResponse, ShellError> {
+    validate_application_window(&window)?;
+    let data_dir = resolve_app_data_dir(&state);
+    let (proj, ifg) = (project_state.inner().clone(), ifg_state.inner().clone());
+    run_blocking(move || {
+        let m_h5 = validate_input_file_path("master_h5", &request.master_h5)?;
+        let s_h5 = validate_input_file_path("secondary_h5", &request.secondary_h5)?;
+        let p = validate_run_params(&request.common, &request.proc)?;
+        let export_mintpy = request.export_mintpy_compat.unwrap_or(true);
+        let rt = JobRuntime::open(&proj, &data_dir, &request.common, "pair")?;
+        let (m_dir, s_dir, ctx) = (
+            rt.scratch.0.join("master"),
+            rt.scratch.0.join("secondary"),
+            rt.ctx(&p),
+        );
+        emit_progress(&app, "extract_h5", 0.05, "Extracting master GSLC...");
+        let m = rt.extract(&ctx, &m_h5, &m_dir)?;
+        emit_progress(&app, "extract_h5", 0.20, "Extracting secondary GSLC...");
+        let s = rt.extract(&ctx, &s_h5, &s_dir)?;
+        emit_progress(&app, "validate_grid", 0.30, "Validating UTM grid...");
+        let _ = validate_gslc_grid_pair(&m, &s).map_err(|e| err(e.code.as_str(), e.message))?;
+        let d = |g: &GslcGridMeta| {
+            g.compact_date()
+                .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))
+        };
+        let slug = format!("nisar_gslc_{}_{}_{}_{}", d(&m)?, d(&s)?, p.freq, p.pol);
+        let engine_req = NisarGslcIfgRequest {
+            master_meta_json: m_dir.join("meta.json"),
+            master_complex_bin: m_dir.join("complex_f32.bin"),
+            secondary_meta_json: s_dir.join("meta.json"),
+            secondary_complex_bin: s_dir.join("complex_f32.bin"),
+            output_dir: rt.out_dir(&slug)?,
+            multilook_x: p.ml_x,
+            multilook_y: p.ml_y,
+            coherence_window: [5, 5],
+            goldstein: p.goldstein,
+            unwrap: p.unwrap,
+            export_mintpy_compat: export_mintpy,
+            overwrite: true,
+            target_window: None,
+        };
+        let app_cb = app.clone();
+        let cb = move |st: StageProgress| {
+            let pct = (0.30 + st.fraction.clamp(0.0, 1.0) * 0.70).clamp(0.0, 1.0);
+            emit_progress(&app_cb, &st.stage, pct, st.message);
+        };
+        let res = engine_run_pair(&engine_req, Some(&cb))
+            .map_err(|e| err("NISAR_GSLC_RUN_FAILED", e.to_string()))?;
+        if export_mintpy {
+            rt.register(
+                &proj,
+                &ifg,
+                &data_dir,
+                &res.output_dir.join("mintpy_compat"),
+                &slug,
+                request.common.conda_env_path,
+            );
+        }
+        Ok(build_pair_response(res, &rt.canon_root))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn run_nisar_gslc_sbas(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ApplicationServiceState>,
+    project_state: tauri::State<'_, InsarProjectRuntimeState>,
+    ifg_state: tauri::State<'_, IfgManifestRuntimeState>,
+    request: NisarGslcSbasRequest,
+) -> Result<NisarGslcSbasResponse, ShellError> {
+    validate_application_window(&window)?;
+    let data_dir = resolve_app_data_dir(&state);
+    let (proj, ifg) = (project_state.inner().clone(), ifg_state.inner().clone());
+    run_blocking(move || {
+        if !(2..=MAX_SBAS_EPOCHS).contains(&request.epoch_h5_paths.len()) {
+            return Err(err(
+                "NISAR_GSLC_INVALID_INPUT",
+                format!("Need 2..={MAX_SBAS_EPOCHS} epochs."),
+            ));
+        }
+        let h5s: Vec<PathBuf> = request
+            .epoch_h5_paths
+            .iter()
+            .enumerate()
+            .map(|(i, r)| validate_input_file_path(&format!("epoch_h5_paths[{i}]"), r))
+            .collect::<Result<_, _>>()?;
+        let p = validate_run_params(&request.common, &request.proc)?;
+        let max_dt = request.max_temporal_baseline_days.unwrap_or(60.0);
+        let k_nearest = request.k_nearest.unwrap_or(3);
+        if !max_dt.is_finite() || max_dt <= 0.0 || k_nearest == 0 {
+            return Err(err(
+                "NISAR_GSLC_INVALID_INPUT",
+                "Invalid baseline/k_nearest.",
+            ));
+        }
+        let resume = request.resume_skip_valid.unwrap_or(true);
+        let rt = JobRuntime::open(&proj, &data_dir, &request.common, "sbas")?;
+        let ctx = rt.ctx(&p);
+        let mut epochs = Vec::with_capacity(h5s.len());
+        for (i, h5) in h5s.iter().enumerate() {
+            let pct = (i as f64 / h5s.len() as f64) * 0.40;
+            emit_progress(
+                &app,
+                "extract_h5",
+                pct,
+                format!("Epoch {}/{}...", i + 1, h5s.len()),
+            );
+            let ep = rt.scratch.0.join(format!("epoch_{i:03}"));
+            let _ = rt.extract(&ctx, h5, &ep)?;
+            epochs.push(NisarGslcEpochInput {
+                meta_json: ep.join("meta.json"),
+                complex_bin: ep.join("complex_f32.bin"),
+            });
+        }
+        let slug = format!("nisar_gslc_sbas_{}_{}", p.freq, p.pol);
+        let engine_req = EngineSbasRequest {
+            epochs,
+            output_dir: rt.out_dir(&slug)?,
+            max_temporal_baseline_days: max_dt,
+            k_nearest,
+            multilook_x: p.ml_x,
+            multilook_y: p.ml_y,
+            coherence_window: [5, 5],
+            goldstein: p.goldstein,
+            unwrap: p.unwrap,
+            export_mintpy_compat: true,
+            resume_skip_valid: resume,
+            overwrite: !resume,
+        };
+        let app_cb = app.clone();
+        let cb = move |st: StageProgress| {
+            let s = match st.stage.as_str() {
+                "sbas_pair_done" | "sbas_resume_skip" => "export_geotiff",
+                x => x,
+            };
+            let pct = (0.40 + st.fraction.clamp(0.0, 1.0) * 0.60).clamp(0.0, 1.0);
+            emit_progress(&app_cb, s, pct, st.message);
+        };
+        let rep = engine_run_sbas(&engine_req, Some(&cb))
+            .map_err(|e| err("NISAR_GSLC_RUN_FAILED", e.to_string()))?;
+        emit_evt(
+            &app,
+            NisarGslcProgressEvent {
+                stage: "done".into(),
+                progress: Some(1.0),
+                message: Some("SBAS complete.".into()),
+                pair_stem: None,
+                completed_pairs: Some(rep.completed_pairs + rep.resumed_pairs),
+                total_pairs: Some(rep.pair_count),
+            },
+        );
+        rt.register(
+            &proj,
+            &ifg,
+            &data_dir,
+            Path::new(&rep.mintpy_ready_dir),
+            &slug,
+            request.common.conda_env_path,
+        );
+        Ok(NisarGslcSbasResponse {
+            output_dir: rep.output_dir,
+            pair_count: rep.pair_count,
+            completed_pairs: rep.completed_pairs,
+            resumed_pairs: rep.resumed_pairs,
+            mintpy_ready_dir: rep.mintpy_ready_dir,
+            warnings: rep.warnings,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_nisar_gslc_job(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    project_state: tauri::State<'_, InsarProjectRuntimeState>,
+    request: NisarGslcCancelRequest,
+) -> Result<NisarGslcCancelResponse, ShellError> {
+    validate_application_window(&window)?;
+    let data_dir = resolve_app_data_dir(&state);
+    let (project_id, _) = resolve_canonical_project_root(
+        &project_state,
+        &data_dir,
+        request.project_id.as_deref(),
+        request.root_dir.as_deref(),
+    )?;
+    Ok(NisarGslcCancelResponse {
+        cancelled: cancel_job_by_key(&project_id),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("t")
+            .as_nanos();
+        let d =
+            std::env::temp_dir().join(format!("eostage_nisar_{tag}_{}_{n}", std::process::id()));
+        fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    #[test]
+    fn wire_json_serde_parity_matches_nisar_gslc_client_ts() {
+        let pre: NisarGslcPreflightRequest = serde_json::from_str(
+            r#"{"project_id":"p","root_dir":"/tmp/p","master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"HH","aoi_wgs84_bbox":[90,29,91,30],"conda_env_path":"/opt/env"}"#,
+        ).expect("pre");
+        assert_eq!(pre.common.frequency, "A");
+        let pv = serde_json::to_value(NisarGslcPreflightResponse {
+            ok: true,
+            epsg: 32645,
+            dx_m: 20.0,
+            dy_m: 20.0,
+            wavelength_m: NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+            overlap_width: 512,
+            overlap_height: 512,
+            overlap_ratio: 1.0,
+            temporal_baseline_days: 12.0,
+            pass_direction: "ASCENDING".into(),
+            warnings: vec![],
+        })
+        .expect("pv");
+        for k in "ok epsg dx_m dy_m wavelength_m overlap_width overlap_height overlap_ratio temporal_baseline_days pass_direction warnings".split(' ') {
+            assert!(pv.get(k).is_some(), "missing {k}");
+        }
+        let pair: NisarGslcPairRequest = serde_json::from_str(
+            r#"{"master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"VV","multilook_x":4,"multilook_y":4,"goldstein_enabled":true,"unwrap_method":"mcf","coherence_threshold":0.3,"export_mintpy_compat":true}"#,
+        ).expect("pair");
+        let sbas: NisarGslcSbasRequest = serde_json::from_str(
+            r#"{"epoch_h5_paths":["/tmp/e1.h5","/tmp/e2.h5"],"frequency":"B","polarization":"HH","max_temporal_baseline_days":48,"k_nearest":2,"resume_skip_valid":true}"#,
+        ).expect("sbas");
+        let evt = serde_json::to_value(NisarGslcProgressEvent {
+            stage: "unwrap".into(),
+            progress: Some(0.75),
+            message: Some("MCF".into()),
+            pair_stem: Some("NISAR_20260112_20260124".into()),
+            completed_pairs: Some(1),
+            total_pairs: Some(3),
+        })
+        .expect("evt");
+        assert_eq!(
+            (pair.proc.multilook_x, sbas.epoch_h5_paths.len()),
+            (Some(4), 2)
+        );
+        assert_eq!(evt["stage"], "unwrap");
+        assert_eq!(evt["completed_pairs"], 1);
+    }
+
+    #[test]
+    fn artifact_entry_maps_engine_fields_to_frontend_wire_fields() {
+        let e = EngineArtifactEntry {
+            rel_path: "unwrapped_phase_utm.tif".into(),
+            bytes: 16_384,
+            sha256: "deadbeef".into(),
+        };
+        let v = serde_json::to_value(map_artifact_entry(e)).expect("ser");
+        assert_eq!(v["relative_path"], "unwrapped_phase_utm.tif");
+        assert_eq!(v["size_bytes"], 16_384);
+        assert_eq!(v["sha256"], "deadbeef");
+        assert!(v.get("rel_path").is_none() && v.get("bytes").is_none());
+    }
+
+    #[test]
+    fn input_validators_reject_invalid_freq_pol_aoi_and_unsafe_paths() {
+        assert_eq!(validate_frequency("a").expect("A"), "A");
+        assert_eq!(validate_polarization("hh").expect("HH"), "HH");
+        assert!(validate_frequency("C").is_err() && validate_polarization("HV").is_err());
+        assert!(validate_aoi_bbox(Some([90.0, 29.0, 91.0, 30.0])).is_ok());
+        assert!(validate_aoi_bbox(Some([f64::NAN, 29.0, 91.0, 30.0])).is_err());
+        assert!(validate_aoi_bbox(Some([91.0, 29.0, 90.0, 30.0])).is_err());
+        for bad in [
+            "relative/env",
+            "/opt/../etc",
+            "\\\\server\\share\\env",
+            "/opt/conda\n/env",
+        ] {
+            assert!(validate_conda_env_path(bad).is_err());
+        }
+        for bad in [
+            "/tmp/../etc/passwd",
+            "relative.h5",
+            "\\\\host\\share\\a.h5",
+            "/tmp/bad\x00.h5",
+        ] {
+            assert!(validate_input_file_path("master_h5", bad).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_extractor_script_rejects_symlink_escape() {
+        let (base, outside) = (temp_test_dir("sym_base"), temp_test_dir("sym_out"));
+        std::os::unix::fs::symlink(&outside, base.join("nisar_gslc")).expect("symlink");
+        let e = materialize_extractor_script(&base).expect_err("reject");
+        assert_eq!(e.code, "NISAR_GSLC_UNSAFE_PATH");
+        let _ = (fs::remove_dir_all(&base), fs::remove_dir_all(&outside));
+    }
+
+    #[test]
+    fn active_job_guard_rejects_concurrent_duplicate_and_supports_cancellation() {
+        let key = format!("test_nisar_job_{}", std::process::id());
+        let (job, guard) = try_claim_job(&key).expect("claim");
+        assert_eq!(
+            try_claim_job(&key).err().expect("dup").code,
+            "NISAR_GSLC_BUSY"
+        );
+        assert!(
+            cancel_job_by_key(&key)
+                && job.cancel_flag.load(Ordering::SeqCst)
+                && job.process_ctrl.is_cancelled()
+        );
+        drop(JobGuard(key.clone(), Arc::new(AtomicBool::new(false))));
+        assert!(try_claim_job(&key).is_err());
+        drop(guard);
+        assert!(!cancel_job_by_key(&key) && try_claim_job(&key).is_ok());
+    }
+
+    #[test]
+    fn synthetic_gslc_pair_executes_and_maps_wire_response_with_overlays() {
+        let base = temp_test_dir("synth_pair");
+        let canon = fs::canonicalize(&base).expect("canon");
+        let stage = |name: &str, acq: &str, slope: f64| -> (PathBuf, PathBuf) {
+            let meta = format!(
+                r#"{{"epsg":32645,"origin_x":500000,"origin_y":3400000,"dx":20,"dy":-20,"width":32,"height":32,"wavelength_m":{NISAR_L_BAND_DEFAULT_WAVELENGTH_M},"pass_direction":"ASCENDING","track":128,"frame":42,"frequency":"A","polarization":"HH","acq_time_utc":"{acq}","incidence_deg":38,"heading_deg":-12}}"#
+            );
+            let (mp, bp) = (
+                canon.join(format!("{name}.json")),
+                canon.join(format!("{name}.bin")),
+            );
+            fs::write(&mp, meta).expect("write");
+            let mut raw = Vec::with_capacity(32 * 32 * 8);
+            for i in 0..(32 * 32) {
+                let phi = slope * ((i / 32) + (i % 32)) as f64;
+                raw.extend_from_slice(&(phi.cos() as f32).to_le_bytes());
+                raw.extend_from_slice(&(phi.sin() as f32).to_le_bytes());
+            }
+            fs::write(&bp, raw).expect("write bin");
+            (mp, bp)
+        };
+        let (m_meta, m_bin) = stage("master", "2026-01-12T01:00:00Z", 0.0);
+        let (s_meta, s_bin) = stage("secondary", "2026-01-24T01:00:00Z", -0.04);
+        let req = NisarGslcIfgRequest {
+            master_meta_json: m_meta,
+            master_complex_bin: m_bin,
+            secondary_meta_json: s_meta,
+            secondary_complex_bin: s_bin,
+            output_dir: canon.join("out_pair"),
+            multilook_x: 1,
+            multilook_y: 1,
+            coherence_window: [3, 3],
+            goldstein: GoldsteinConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            unwrap: UnwrapConfig {
+                method: UnwrapMethod::Mcf,
+                coherence_threshold: 0.25,
+                min_component_pixels: 16,
+                ..Default::default()
+            },
+            export_mintpy_compat: true,
+            overwrite: true,
+            target_window: None,
+        };
+        let resp = build_pair_response(engine_run_pair(&req, None).expect("pair"), &canon);
+        assert!(resp.mintpy_pair_dir.is_some() && resp.qc_report.0.epsg == 32645);
+        assert_eq!(resp.qc_report.0.unwrap_qc.unwrap_method, UnwrapMethod::Mcf);
+        let urls = [
+            &resp.map_overlay_los_3857_data_url,
+            &resp.map_overlay_phase_3857_data_url,
+            &resp.map_overlay_coh_3857_data_url,
+        ];
+        assert!(urls.iter().all(|u| u
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))));
+        let wire = serde_json::to_value(&resp).expect("ser");
+        let art = &wire["qc_report"]["artifacts"][0];
+        assert_eq!(wire["qc_report"]["unwrap_qc"]["unwrap_method"], "mcf");
+        assert!(
+            art["relative_path"].is_string()
+                && art["size_bytes"].is_u64()
+                && art["sha256"].is_string()
+        );
+        assert!(art.get("rel_path").is_none() && art.get("bytes").is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_extractor_json_line_skips_leading_warning_noise() {
+        let noisy = "UserWarning: HDF5\n{\"ok\":false,\"error_code\":\"NISAR_GSLC_OOM_GUARD\",\"message\":\"big\"}\n";
+        let v: serde_json::Value =
+            serde_json::from_str(parse_extractor_json_line(noisy).expect("line")).expect("json");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error_code"], "NISAR_GSLC_OOM_GUARD");
+    }
+}
