@@ -36,6 +36,9 @@ export type GlobeExtraVectorLayer = {
   fillOpacity: number;
   lineWidth?: number;
   dashArray?: number[];
+  casingColor?: string;
+  casingWidth?: number;
+  casingOpacity?: number;
   opacity?: number;
 };
 

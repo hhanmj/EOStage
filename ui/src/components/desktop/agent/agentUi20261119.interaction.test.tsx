@@ -315,7 +315,7 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
   );
 
   await suite.test(
-    "Item 7d: EOStage 左右分栏渠道+模型选择器、模型实时搜索、底部思考强度滑块与 Ctrl+T 循环切换",
+    "Item 7d: EOStage 纯点击渠道切换模型选择器、单渠道实时搜索、底部思考强度滑块与 Ctrl+T 循环切换",
     async () => {
       const changes: Array<AgentModelSelection | null> = [];
       let settingsOpened = 0;
@@ -338,32 +338,20 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
 
       fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
       assert.ok(view.getByTestId("model-picker-models-pane"));
-      assert.ok(view.getByTestId("model-picker-channels-pane"));
+      assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
 
-      // 左侧展示 API 与 订阅 胶囊及底部「管理模型」
-      const agyBtn = view.getByTestId("model-picker-channel-AGY");
-      const oauthBtn = view.getByTestId("model-picker-channel-openai-codex-oauth");
-      assert.ok(agyBtn.textContent?.includes("API"));
-      assert.ok(oauthBtn.textContent?.includes("订阅"));
-      assert.equal(oauthBtn.textContent?.includes("OAuth"), false);
-      assert.ok(view.getByTestId("model-picker-manage-btn").textContent?.includes("管理模型"));
+      const channelHeader = view.getByTestId("model-picker-active-channel-header");
+      assert.ok(channelHeader.textContent?.includes("AGY"));
+      assert.ok(channelHeader.textContent?.includes("API"));
 
-      // 右侧搜索框实时过滤模型
+      // 模型搜索框在当前渠道内实时过滤模型
       const searchInput = view.getByTestId("model-picker-search-input");
       fireEvent.change(searchInput, { target: { value: "argon" } });
       assert.ok(view.getByTestId("model-picker-model-gemini-4-argon"));
       assert.equal(view.queryByTestId("model-picker-model-claude-sonnet-4-6"), null);
       fireEvent.change(searchInput, { target: { value: "" } });
 
-      // 切换左侧渠道到 OAuth -> 右侧头部与模型列表即时切换
-      fireEvent.click(oauthBtn);
-      assert.ok(
-        view.getByTestId("model-picker-active-channel-header").textContent?.includes("openai-codex-oauth")
-      );
-      assert.ok(view.getByTestId("model-picker-model-gpt-5.4"));
-
-      // 切回 AGY 并测试底部思考强度滑块点击 + Ctrl+T
-      fireEvent.click(agyBtn);
+      // 底部思考强度滑块点击 + Ctrl+T（始终作用于当前选中模型 gemini-4-carbon）
       const slider = view.getByTestId("reasoning-intensity-slider");
       assert.equal(slider.getAttribute("data-disabled"), "false");
 
@@ -418,12 +406,22 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
         reasoning_level: "high",
       });
 
-      // 点击右侧头部收起/展开渠道列表，点击「管理模型」打开模型设置
-      const channelHeader = view.getByTestId("model-picker-active-channel-header");
-      assert.equal(channelHeader.getAttribute("aria-expanded"), "true");
+      // 点击顶部渠道按钮展开渠道切换卡片：校验 AGY (API) 与 openai-codex-oauth (订阅，无 OAuth)
       fireEvent.click(channelHeader);
-      assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-      fireEvent.click(channelHeader);
+      assert.ok(view.getByTestId("model-picker-channels-pane"));
+      const agyRow = view.getByTestId("model-picker-channel-AGY");
+      const oauthRow = view.getByTestId("model-picker-channel-openai-codex-oauth");
+      assert.ok(agyRow.textContent?.includes("API"));
+      assert.ok(oauthRow.textContent?.includes("订阅"));
+      assert.equal(oauthRow.textContent?.includes("OAuth"), false);
+      fireEvent.click(oauthRow);
+      assert.ok(view.getByTestId("model-picker-model-gpt-5.4"));
+
+      // 点击渠道卡底部「管理模型」打开模型设置
+      if (!view.queryByTestId("model-picker-manage-btn")) {
+        fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+      }
+      assert.ok(view.getByTestId("model-picker-manage-btn").textContent?.includes("管理模型"));
       fireEvent.click(view.getByTestId("model-picker-manage-btn"));
       assert.equal(settingsOpened, 1);
       cleanup();
@@ -462,26 +460,30 @@ test("Agent UI 2026-11-19 全量 10 项修复与交互回归套件 (Items 7/9/11
         const trigger = splitView.getByTestId("agent-model-picker-trigger");
         trigger.getBoundingClientRect = () =>
           ({
-            left: 500,
-            right: 574,
+            left: 426,
+            right: 500,
             width: 74,
             top: 424,
             bottom: 450,
             height: 26,
-            x: 500,
+            x: 426,
             y: 424,
             toJSON: () => ({}),
           }) as DOMRect;
         fireEvent.click(trigger);
         const popover = await waitFor(() => splitView.getByTestId("agent-model-picker-popover"));
-        // The provider list opens with the picker, so the wide layout is
-        // clamped right away in the narrow split pane.
-        await waitFor(() => assert.ok(splitView.getByTestId("model-picker-channels-pane")));
+        await waitFor(() => assert.ok(splitView.getByTestId("model-picker-models-pane")));
+        assert.equal(splitView.queryByTestId("model-picker-channels-pane"), null);
         const clampedShift = Number(popover.getAttribute("data-clamped-shift") || "0");
         assert.ok(clampedShift > 0, `expected positive right shift in narrow left split pane, got ${clampedShift}`);
         assert.equal(popover.style.position, "fixed");
         assert.ok(parseInt(popover.style.left, 10) >= 248, `popover left must stay clear of sidebar/chat left edge, got ${popover.style.left}`);
         assert.equal(popover.getAttribute("data-placement"), "down", "centered welcome composer must flip downward instead of clipping past title bar");
+
+        // 窄分屏点击渠道头回退为就地切换模式，不越界
+        fireEvent.click(splitView.getByTestId("model-picker-active-channel-header"));
+        await waitFor(() => assert.ok(splitView.getByTestId("model-picker-back-to-models-btn")));
+        assert.equal(popover.getAttribute("data-channels-mode"), "in-place");
       } finally {
         Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
         Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });

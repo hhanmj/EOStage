@@ -433,7 +433,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     assert.ok(match2 !== null && Number.parseFloat(match2[1]) >= 8.0, `Expected >=8.0s after remount, got ${secondLabel}`);
   });
 
-  await suite.test("#10 AgentModelPicker 渠道子列表按内容高度顶部对齐（items-start）", () => {
+  await suite.test("#10 AgentModelPicker 默认单卡片按内容贴合 max-h-[216px] 滚动，点击渠道头展开独立渠道切换卡片", () => {
     const view = render(
       <I18nProvider>
         <AgentModelPicker
@@ -465,17 +465,26 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    const popover = view.getByTestId("agent-model-picker-popover");
-    // Panes keep their own content height while sharing the same top edge;
-    // neither column may stretch into a fixed-height empty void.
-    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must top-align content-sized panes");
-    assert.equal(popover.className.includes("items-stretch"), false);
-    const channelsPane = view.getByTestId("model-picker-channels-pane");
-    const modelsPane = view.getByTestId("model-picker-models-pane");
-    assert.equal(channelsPane.style.height, "");
-    assert.equal(modelsPane.style.height, "");
-    assert.ok(channelsPane.className.includes("h-auto"));
-    assert.ok(modelsPane.className.includes("h-auto"));
+    assert.ok(view.getByTestId("agent-model-picker-popover"));
+    assert.ok(view.getByTestId("model-picker-card"));
+    assert.ok(view.getByTestId("model-picker-models-pane"));
+    assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+    assert.ok(view.getByTestId("model-picker-active-channel-header"));
+    const list = view.getByTestId("model-picker-models-list");
+    assert.ok(list.className.includes("max-h-[216px]"));
+    assert.ok(list.className.includes("overflow-y-auto"));
+    assert.ok(list.className.includes("eo-visible-scrollbar"));
+    assert.equal(list.className.includes("h-[240px]"), false);
+    assert.equal(list.className.includes("h-[276px]"), false);
+
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    assert.ok(view.getByTestId("model-picker-channels-pane"));
+    const channelsList = view.getByTestId("model-picker-channels-list");
+    assert.ok(channelsList.className.includes("max-h-[216px]"));
+    assert.ok(channelsList.className.includes("overflow-y-auto"));
+    assert.ok(channelsList.className.includes("eo-visible-scrollbar"));
+    assert.ok(view.getByTestId("model-picker-channel-official"));
+    assert.ok(view.getByTestId("model-picker-channel-openai-codex"));
   });
 
   await suite.test("#11 剪贴板防重（items/files 与内容去重）及图片大图预览灯箱（缩放/重置/切图/关闭）", async () => {

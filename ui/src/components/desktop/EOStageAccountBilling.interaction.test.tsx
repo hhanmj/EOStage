@@ -409,18 +409,25 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  const pane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  await waitFor(() => view.getByTestId("model-picker-models-list"));
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
   assert.equal(view.queryByTestId("model-picker-default-option"), null);
 
-  const channelButtons = Array.from(
-    pane.querySelectorAll("button[data-testid^='model-picker-channel-']")
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const channelsList = await waitFor(() => view.getByTestId("model-picker-channels-list"));
+  const channelIds = Array.from(
+    channelsList.querySelectorAll("[data-testid^='model-picker-channel-']")
   ).map((el) => el.getAttribute("data-testid"));
-  assert.deepEqual(channelButtons, [
+  assert.deepEqual(channelIds, [
     "model-picker-channel-eostage-official",
     "model-picker-channel-custom-openai",
   ]);
-  assert.ok(pane.textContent?.includes("EOStage 官方"));
-  assert.ok(pane.textContent?.includes("官方"));
+  const officialRow = view.getByTestId("model-picker-channel-eostage-official");
+  assert.ok(officialRow.textContent?.includes("EOStage 官方"));
+  const duplicateBadgeSpans = Array.from(officialRow.querySelectorAll("span")).filter(
+    (el) => el.textContent?.trim() === "官方"
+  );
+  assert.equal(duplicateBadgeSpans.length, 0);
 });
 
 test("5. Monochrome FieldValidationPopover anchors on invalid submit, syncs ARIA, and dismisses on Escape/input", async () => {
@@ -562,7 +569,7 @@ test("7. Collapsed sidebar opens unified spring Credits popover and BillingModal
   assert.ok(validity.textContent?.includes("剩余"));
 });
 
-test("8. AgentModelPicker shows sync button only for official channel, syncs models inline without closing, clears on switch/close, and propagates 401 expiry", async () => {
+test("8. AgentModelPicker shows sync button only for official channel, syncs models inline without closing, clears on close, and propagates 401 expiry", async () => {
   let syncCalls = 0;
   let shouldExpire = false;
   __setEOStageAccountTestAdapter({
@@ -585,6 +592,20 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
   });
 
   try {
+    // Custom-only catalog -> sync button must NOT render
+    const customOnlyView = render(
+      <AgentModelPicker
+        channels={[CUSTOM_DEFAULT_CHANNEL]}
+        sessionId="sess-sync-custom-only"
+        ready={true}
+      />
+    );
+    fireEvent.click(customOnlyView.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => customOnlyView.getByTestId("model-picker-models-pane"));
+    assert.equal(customOnlyView.queryByTestId("model-picker-sync-official-btn"), null);
+    cleanup();
+
+    // Mixed catalog -> sync button renders ONLY when viewing the official channel
     const view = render(
       <AgentModelPicker
         channels={[CUSTOM_DEFAULT_CHANNEL, OFFICIAL_CHANNEL]}
@@ -594,16 +615,15 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => view.getByTestId("model-picker-channels-pane"));
-
-    // Custom channel is initially selected -> sync button must NOT render
+    await waitFor(() => view.getByTestId("model-picker-models-pane"));
     assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
 
-    // Switch right pane to EOStage 官方 -> sync button appears
-    fireEvent.click(view.getByTestId("model-picker-channel-eostage-official"));
-    const syncBtn = await waitFor(() =>
+    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-channel-eostage-official")));
+    const syncBtn = (await waitFor(() =>
       view.getByTestId("model-picker-sync-official-btn")
-    );
+    )) as HTMLButtonElement;
+    assert.ok(syncBtn);
     assert.equal(syncBtn.getAttribute("role"), null);
 
     fireEvent.click(syncBtn);
@@ -615,18 +635,9 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     assert.ok(statusOk.textContent?.includes("已同步最新官方模型"));
     assert.ok(view.queryByTestId("agent-model-picker-popover"));
 
-    // Switching back to custom channel clears sync status & hides sync button
-    fireEvent.click(view.getByTestId("model-picker-channel-custom-openai"));
-    assert.equal(view.queryByTestId("model-picker-sync-official-btn"), null);
-    assert.equal(view.queryByTestId("model-picker-sync-status"), null);
-
-    // Switch back to official and simulate 401 expiry error -> emits account & channel changed events
-    fireEvent.click(view.getByTestId("model-picker-channel-eostage-official"));
+    // Simulate 401 expiry error -> emits account & channel changed events
     shouldExpire = true;
-    const syncBtn2 = await waitFor(() =>
-      view.getByTestId("model-picker-sync-official-btn")
-    );
-    fireEvent.click(syncBtn2);
+    fireEvent.click(syncBtn);
     await waitFor(() => assert.equal(syncCalls, 2));
     await waitFor(() => assert.equal(accountEvents, 1));
     await waitFor(() => assert.equal(channelEvents, 2));
@@ -636,10 +647,13 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     assert.ok(statusErr.textContent?.includes("失效"));
 
     // Closing popover clears sync status
-    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
     await waitFor(() =>
       assert.equal(view.queryByTestId("agent-model-picker-popover"), null)
     );
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => view.getByTestId("model-picker-models-pane"));
+    assert.equal(view.queryByTestId("model-picker-sync-status"), null);
   } finally {
     unsubCh();
     unsubAc();

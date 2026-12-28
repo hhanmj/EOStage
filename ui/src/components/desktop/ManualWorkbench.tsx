@@ -344,6 +344,7 @@ export interface ManualWorkbenchProps {
   tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
+  xyzTileCoverageBbox?: Bbox | null;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
   localPmTiles?: LocalPmTilesInfo | null;
   onLocalPmTilesChange?: (info: LocalPmTilesInfo | null) => void;
@@ -523,6 +524,7 @@ export function ManualWorkbench({
   tiandituToken = "",
   onOpenTileDownloadWorkbench,
   geodataRasterOverlay = null,
+  xyzTileCoverageBbox = null,
   onPreviewWaybackOverlay,
   localPmTiles = null,
   onLocalPmTilesChange,
@@ -1637,6 +1639,7 @@ export function ManualWorkbench({
       focusBoundsRequest={sceneFocusBoundsRequest}
       adminPreviewGeometry={adminPreviewGeometry}
       geodataRasterOverlay={geodataRasterOverlay}
+      xyzTileCoverageBbox={xyzTileCoverageBbox}
       swipeLeftLayer={swipeLeftLayer}
       swipeRightLayer={swipeRightLayer}
       swipePosition={swipePosition}
