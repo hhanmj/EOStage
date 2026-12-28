@@ -1855,7 +1855,9 @@ select optgroup {
 }
 
 .sp-dock-legend.is-open {
-  width: var(--sp-dock-open-w, auto);
+  width: max-content;
+  min-width: var(--sp-dock-open-w, auto);
+  max-width: min(448px, 100%);
   height: var(--sp-dock-open-h, auto);
   border-radius: 10px;
   background: var(--sp-surface);

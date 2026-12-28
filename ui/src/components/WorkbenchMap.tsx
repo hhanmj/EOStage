@@ -3881,7 +3881,7 @@ function WorkbenchMapComponent({
       const measuredGridH = gridEl
         ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
         : 0;
-      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 176;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 12 : 196;
       const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
@@ -3896,10 +3896,16 @@ function WorkbenchMapComponent({
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       rafId = window.requestAnimationFrame(measureDock);
     }
+    let gridObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && legendGridContentRef.current) {
+      gridObserver = new ResizeObserver(measureDock);
+      gridObserver.observe(legendGridContentRef.current);
+    }
     return () => {
       if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
       }
+      gridObserver?.disconnect();
     };
   }, [
     declutterLegendItems,
@@ -5452,7 +5458,7 @@ function WorkbenchMapComponent({
                           title={item.label}
                         >
                           <span className="sp-dock-item-bg" />
-                          <span className="relative z-10 flex items-center gap-2 min-w-0">
+                          <span className="relative z-10 flex items-center gap-2 shrink-0">
                             {item.dot}
                             <span className="whitespace-nowrap text-sp-text">{item.label}</span>
                           </span>
