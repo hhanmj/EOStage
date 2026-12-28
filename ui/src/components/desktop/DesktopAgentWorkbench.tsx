@@ -47,6 +47,7 @@ import type {
 } from "@/shell/api/codeRunnerTypes";
 import {
   formatCodeRunnerFixPrompt,
+  resolveWorkspaceRootDir,
   upsertCodeRunnerArtifactsToMapLayerRegistry,
 } from "./codeRunner/codeRunnerMapBridge";
 import {
@@ -2879,33 +2880,36 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }) => {
       openSplitPanel("map");
       if (opts?.preferGeeLayerZoom) {
+        if (opts.bbox) {
+          triggerFocusBounds(opts.bbox);
+          return;
+        }
         const registryBucket = selectWorkspaceBucket(
           getMapLayerRegistrySnapshot(),
           agentMapWorkspaceId
         );
         let registryBbox: [number, number, number, number] | null = null;
-        if (registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
-          registryBbox = registryBucket.zoomCommand.bbox;
-        } else {
-          for (const layerId of registryBucket.order) {
-            const layer = registryBucket.layersById[layerId];
-            if (
-              !layer ||
-              (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
-            ) {
-              continue;
-            }
-            const candidate =
-              layer.bbox ??
-              (layer.renderSpec.renderKind === "raster_image" ||
-              layer.renderSpec.renderKind === "raster_tiles"
-                ? layer.renderSpec.bounds
-                : null);
-            if (candidate && candidate.every(Number.isFinite)) {
-              registryBbox = candidate;
-              break;
-            }
+        for (const layerId of registryBucket.order) {
+          const layer = registryBucket.layersById[layerId];
+          if (
+            !layer ||
+            (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
+          ) {
+            continue;
           }
+          const candidate =
+            layer.bbox ??
+            (layer.renderSpec.renderKind === "raster_image" ||
+            layer.renderSpec.renderKind === "raster_tiles"
+              ? layer.renderSpec.bounds
+              : null);
+          if (candidate && candidate.every(Number.isFinite)) {
+            registryBbox = candidate;
+            break;
+          }
+        }
+        if (!registryBbox && registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
+          registryBbox = registryBucket.zoomCommand.bbox;
         }
         const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
         const targetBbox =
@@ -2918,10 +2922,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
             north: targetBbox[3],
             crs: "EPSG:4326",
           });
-          return;
-        }
-        if (opts.bbox) {
-          triggerFocusBounds(opts.bbox);
           return;
         }
         if (workbenchAoi) {
@@ -3787,8 +3787,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
-  const activeWorkspaceRootDir =
-    activeWorkspaceV2?.workspace.root_dir ?? activeWorkspaceV2?.workspace.scratch_root ?? null;
+  const activeWorkspaceRootDir = resolveWorkspaceRootDir(
+    activeWorkspaceV2?.workspace.root_dir,
+    activeWorkspaceV2?.workspace.scratch_root
+  );
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
@@ -8356,7 +8358,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   selectedScriptId={filesPanelSelectedScriptId}
                   onSelectScriptId={setFilesPanelSelectedScriptId}
                   inlineScriptOverride={inlineCodeRunnerScript}
-                  onNavigateToMap={() => void handleFocusScenesOnMap({ preferGeeLayerZoom: true })}
+                  onNavigateToMap={(bounds) =>
+                    void handleFocusScenesOnMap({
+                      preferGeeLayerZoom: true,
+                      bbox: bounds
+                        ? {
+                            west: bounds[0],
+                            south: bounds[1],
+                            east: bounds[2],
+                            north: bounds[3],
+                            crs: "EPSG:4326",
+                          }
+                        : undefined,
+                    })
+                  }
                   onArtifactUpdated={(art, ev) =>
                     handleCodeRunnerArtifactUpdated(art, ev, activeWorkspaceV2Id ?? "__inline__", activeWorkspaceRootDir)
                   }

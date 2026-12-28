@@ -80,7 +80,7 @@ export interface ArtifactFilesPanelProps {
     revisions: ScriptRevisionSnapshot[];
   }>;
   onSendErrorToAgent?: (context: CodeRunnerFixContext) => void;
-  onNavigateToMap?: () => void;
+  onNavigateToMap?: (bounds?: [number, number, number, number] | null) => void;
   onArtifactUpdated?: (
     artifact: ExecutableScriptArtifact,
     event: CodeRunnerArtifactUpdatedEvent,
@@ -186,7 +186,8 @@ export function ArtifactFilesPanel({
   onLoadThumbnail = generateFileThumbnail,
 }: ArtifactFilesPanelProps) {
   const { t } = useI18n();
-  const runningScriptIds = useActiveRunningScriptIds(workspaceId);
+  const effectiveWorkspaceId = workspaceId || "__inline__";
+  const runningScriptIds = useActiveRunningScriptIds(effectiveWorkspaceId);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<ArtifactFilterCategory>("all");
   const [metaMap, setMetaMap] = useState<Record<string, FileArtifactMeta>>({});
@@ -338,8 +339,6 @@ export function ArtifactFilesPanel({
     : activeRegisteredScript && Boolean(workspaceId)
       ? "backend_registered"
       : "readonly_unregistered";
-
-  const effectiveWorkspaceId = workspaceId || "__inline__";
 
   // Load registered script content via codeRunnerGetScript (or inline override)
   useEffect(() => {

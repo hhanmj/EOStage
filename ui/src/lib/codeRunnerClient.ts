@@ -48,6 +48,9 @@ export const codeRunnerGetScript = (workspaceId: string, scriptId: string, versi
 export const codeRunnerInspectScript = (workspaceId: string, scriptId: string, code: string) =>
   invokeCodeRunner<CodeRunnerInspectResponse>("code_runner_inspect_script", { workspaceId, scriptId, code });
 
+export const codeRunnerInspectInlineGee = (code: string) =>
+  invokeCodeRunner<CodeRunnerInspectResponse>("code_runner_inspect_inline_gee", { code });
+
 export const codeRunnerExecute = (
   workspaceId: string,
   scriptId: string,

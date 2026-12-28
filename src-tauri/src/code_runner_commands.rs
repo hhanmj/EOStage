@@ -32,6 +32,7 @@ use crate::{
 };
 
 const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_CLOUD_GEE_SCRIPT_BYTES: usize = 64 * 1024;
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn err(code: &str, msg: impl Display) -> ShellError {
@@ -712,6 +713,48 @@ pub fn code_runner_inspect_script(
             "cloud_openeo reserved",
         )),
     }
+}
+
+pub(crate) fn inspect_inline_gee_python_script(app_data_dir: &Path, code: &str) -> Value {
+    if code.trim().is_empty() {
+        let msg = "GEE Python script cannot be empty";
+        return json!({
+            "findings": [{"severity": "ERROR", "code": "gee-script-empty", "line": 1, "message": msg}],
+            "blocked_reasons": [msg],
+            "approval_id": Value::Null,
+        });
+    }
+    if code.len() > MAX_CLOUD_GEE_SCRIPT_BYTES {
+        let msg = format!(
+            "GEE Python script exceeds {} byte limit",
+            MAX_CLOUD_GEE_SCRIPT_BYTES
+        );
+        return json!({
+            "findings": [{"severity": "ERROR", "code": "gee-script-too-large", "line": 1, "message": msg}],
+            "blocked_reasons": [msg],
+            "approval_id": Value::Null,
+        });
+    }
+    let r = gee_sr::inspect_gee_python_script(app_data_dir, code);
+    json!({
+        "findings": r.findings,
+        "blocked_reasons": r.blocked_reasons,
+        "approval_id": r.approval_id,
+    })
+}
+
+#[tauri::command]
+pub async fn code_runner_inspect_inline_gee(
+    w: WebviewWindow,
+    app: AppHandle,
+    code: String,
+) -> Result<Value, ShellError> {
+    validate_application_window(&w)?;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(me("CODE_RUNNER_APP_DATA"))?;
+    Ok(inspect_inline_gee_python_script(&app_data_dir, &code))
 }
 
 #[tauri::command]
@@ -1706,6 +1749,36 @@ mod tests {
                 Some("hello")
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_inline_gee_python_script_validates_bounds_and_safety() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage_inline_gee_inspect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let safe = "import ee\nimg = ee.Image('USGS/SRTMGL1_003')\nresult = img\n";
+        let ok_res = inspect_inline_gee_python_script(&tmp, safe);
+        assert!(ok_res["blocked_reasons"].as_array().unwrap().is_empty());
+        let apr = ok_res["approval_id"].as_str().unwrap_or("");
+        assert!(!apr.is_empty(), "expected approval_id for safe GEE script");
+
+        let unsafe_code = "import os\nos.system('echo pwned')\n";
+        let bad_res = inspect_inline_gee_python_script(&tmp, unsafe_code);
+        assert!(!bad_res["blocked_reasons"].as_array().unwrap().is_empty());
+        assert!(bad_res["approval_id"].is_null());
+
+        let empty_res = inspect_inline_gee_python_script(&tmp, "   \n");
+        assert!(!empty_res["blocked_reasons"].as_array().unwrap().is_empty());
+        assert!(empty_res["approval_id"].is_null());
+
+        let oversized = "a".repeat(MAX_CLOUD_GEE_SCRIPT_BYTES + 1);
+        let big_res = inspect_inline_gee_python_script(&tmp, &oversized);
+        assert!(!big_res["blocked_reasons"].as_array().unwrap().is_empty());
+        assert!(big_res["approval_id"].is_null());
 
         let _ = fs::remove_dir_all(&tmp);
     }

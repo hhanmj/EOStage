@@ -88,6 +88,26 @@ function isAbsoluteFilePath(filePath: string): boolean {
   );
 }
 
+/**
+ * Matches backend `load_ws` workspace root resolution:
+ * - When `root_dir` is non-empty, use it directly.
+ * - Otherwise (default/migrated workspaces where `root_dir === null`), use the
+ *   parent directory of `scratch_root` (`<ws_root>/scratch` -> `<ws_root>`).
+ */
+export function resolveWorkspaceRootDir(
+  rootDir?: string | null,
+  scratchRoot?: string | null,
+): string | null {
+  const explicit = typeof rootDir === "string" ? rootDir.trim() : "";
+  if (explicit) return explicit;
+  const scratch = typeof scratchRoot === "string" ? scratchRoot.trim() : "";
+  if (!scratch) return null;
+  const trimmed = scratch.replace(/[\\/]+$/, "");
+  if (!trimmed) return scratch;
+  const parent = trimmed.replace(/[\\/][^\\/]+$/, "");
+  return parent || trimmed;
+}
+
 function resolveSpatialFilePath(relPath: string, workspaceRootDir?: string | null): string {
   const trimmed = relPath.trim();
   if (!trimmed || isAbsoluteFilePath(trimmed)) return trimmed;

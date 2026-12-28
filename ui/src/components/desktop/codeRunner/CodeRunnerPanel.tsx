@@ -8,9 +8,9 @@ import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { middleTruncatePath } from "../../../lib/workspaceComputeBridge.ts";
 import {
   codeRunnerCancel, codeRunnerExecute, codeRunnerGetVersionDiff,
-  codeRunnerInspectScript, codeRunnerRollback,
+  codeRunnerInspectInlineGee, codeRunnerInspectScript, codeRunnerRollback,
 } from "../../../lib/codeRunnerClient.ts";
-import { geeScriptExecute, invokeGeeQuery } from "../../../lib/geeCloudSuiteClient.ts";
+import { geeScriptExecute } from "../../../lib/geeCloudSuiteClient.ts";
 import {
   buildCompactUnifiedDiff, reconcileInlineParamsFromCode,
   redactCodeRunnerDiagnosticText, syncInlineParamInCode,
@@ -43,7 +43,7 @@ export interface CodeRunnerPanelProps {
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   onSendErrorToAgent?: (context: CodeRunnerFixContext) => void;
-  onNavigateToMap?: () => void;
+  onNavigateToMap?: (bounds?: [number, number, number, number] | null) => void;
   onArtifactUpdated?: (event: CodeRunnerArtifactUpdatedEvent) => void;
   onVersionChanged?: (version: number, code: string) => void;
 }
@@ -142,7 +142,7 @@ export function CodeRunnerPanel({
     code, savedCode, lastSucceededCode, lastSucceededVersion, parameters, currentVersion,
     runPhase, activeRunId, runStartedAt, elapsedMs, exitCode, errorSummary, errorLine,
     findings, stdoutText, stderrText, logsTruncated, logsOpen, lastArtifactEvent,
-    registeredLayerCount,
+    registeredLayerCount, registeredLayerBounds,
   } = session;
 
   const [paramDrafts, setParamDrafts] = useState<Record<string, string>>({});
@@ -273,27 +273,15 @@ export function CodeRunnerPanel({
 
     const codeToRun = cur.code;
 
-    // Ephemeral inline CloudGee execution path via geeCloudSuiteClient
+    // Ephemeral inline CloudGee execution path via dedicated Tauri inspect command + geeCloudSuiteClient execute
     if (isInlineGee) {
       const startedAt = Date.now();
       const geeTarget = artifact.target.kind === "cloud_gee" ? artifact.target : null;
       const bbox = geeTarget?.bbox;
-      const scaleM = geeTarget?.scale_m ?? undefined;
-      const projectId = geeTarget?.project_id ?? undefined;
       const effectiveSessionId = sessionId ?? (artifact.session_id || null);
 
       try {
-        const inspectRes = await invokeGeeQuery<Record<string, any>>(
-          "gee_script_inspect",
-          {
-            script: codeToRun,
-            bbox,
-            ...(typeof scaleM === "number" ? { scale_m: scaleM } : {}),
-            ...(projectId ? { project_id: projectId } : {}),
-          },
-          {},
-          { sessionId: effectiveSessionId },
-        );
+        const inspectRes = await codeRunnerInspectInlineGee(codeToRun);
         const afterInspect = getScriptSession(targetWs, targetScriptId);
         if (!afterInspect || afterInspect.attemptSeq !== attemptSeq) return;
 
@@ -892,7 +880,7 @@ export function CodeRunnerPanel({
             </span>
           </div>
           {onNavigateToMap && (
-            <button type="button" onClick={onNavigateToMap} data-testid="code-runner-goto-map-btn" className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-success-text/30 bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-success-text hover:bg-sp-hover">
+            <button type="button" onClick={() => onNavigateToMap(registeredLayerBounds ?? null)} data-testid="code-runner-goto-map-btn" className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-success-text/30 bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-success-text hover:bg-sp-hover">
               <span>{t("agent.codeRunner.layerRefreshedGoMap")}</span>
               <ArrowRight className="h-3 w-3 shrink-0" />
             </button>

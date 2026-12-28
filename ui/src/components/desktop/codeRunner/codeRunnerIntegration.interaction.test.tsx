@@ -10,6 +10,7 @@ import { emitLocalCodeRunnerEvent, setCodeRunnerInvokerForTest } from "@/lib/cod
 import { setGeeQueryInvokerForTest } from "@/lib/geeCloudSuiteClient";
 import {
   getMapLayerRegistrySnapshot,
+  registerLayer,
   resetWorkspace,
   selectWorkspaceBucket,
   updateLayer,
@@ -18,7 +19,11 @@ import type { CodeRunnerFixContext, ExecutableScriptArtifact, ScriptRevisionSnap
 import { ArtifactFilesPanel } from "../artifacts/ArtifactFilesPanel";
 import { GeeScriptConfirmCard, type GeeOpenInCodeRunnerPayload } from "../GeeScriptConfirmCard";
 import { CodeRunnerPanel } from "./CodeRunnerPanel";
-import { formatCodeRunnerFixPrompt, upsertCodeRunnerArtifactsToMapLayerRegistry } from "./codeRunnerMapBridge";
+import {
+  formatCodeRunnerFixPrompt,
+  resolveWorkspaceRootDir,
+  upsertCodeRunnerArtifactsToMapLayerRegistry,
+} from "./codeRunnerMapBridge";
 import {
   MAX_LOG_CHARS,
   MAX_RUN_ID_HISTORY,
@@ -300,18 +305,23 @@ test("successful run inspects all genuine spatial outputs, skips non-spatial PNG
   assert.equal(geeLayer.renderKind, "raster_tiles");
 });
 
-test("GeeScriptConfirmCard bridges inline CloudGee script and runs via geeCloudSuiteClient without backend CodeRunnerStore", async () => {
+test("GeeScriptConfirmCard bridges inline CloudGee script via code_runner_inspect_inline_gee and never calls gee_script_inspect query", async () => {
+  const codeRunnerCalls: string[] = [];
   const geeCalls: string[] = [];
-  setCodeRunnerInvokerForTest(async (cmd: string) => {
-    throw new Error(`Backend code_runner command should not be called for inline GEE: ${cmd}`);
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string) => {
+    codeRunnerCalls.push(cmd);
+    if (cmd === "code_runner_inspect_inline_gee") {
+      return { approval_id: "apr_inline_99", blocked_reasons: [], findings: [] } as T;
+    }
+    throw new Error(`Unexpected backend code_runner command for inline GEE: ${cmd}`);
   });
   setGeeQueryInvokerForTest(async (req: Record<string, any>) => {
     geeCalls.push(String(req.dataset));
+    if (req.dataset === "gee_script_inspect") {
+      throw new Error("Forbidden gee_script_inspect query must never be called from UI");
+    }
     if (req.dataset === "gee_script_preview") {
       return { script: "import ee\nprint('hello gee')" };
-    }
-    if (req.dataset === "gee_script_inspect") {
-      return { approval_id: "apr_inline_99", blocked_reasons: [], findings: [] };
     }
     if (req.dataset === "gee_script_execute") {
       return {
@@ -391,9 +401,11 @@ test("GeeScriptConfirmCard bridges inline CloudGee script and runs via geeCloudS
       assert.equal(view.getByTestId("code-runner-panel").getAttribute("data-run-phase"), "succeeded");
     });
 
+    assert.deepEqual(codeRunnerCalls, ["code_runner_inspect_inline_gee"]);
+    assert.equal(geeCalls.includes("gee_script_inspect"), false);
     assert.deepEqual(
       geeCalls.filter((c) => c !== "gee_script_preview"),
-      ["gee_script_inspect", "gee_script_execute"],
+      ["gee_script_execute"],
     );
     assert.equal(receivedEvents.length, 1);
     assert.equal(receivedEvents[0].wsId, "__inline__");
@@ -589,4 +601,114 @@ test("GeeScriptConfirmCard done state shows Open in Code Runner button using hyd
   fireEvent.click(view.getByTestId("gee-artifact-open-in-code-runner-btn"));
   assert.ok(openedPayload);
   assert.equal((openedPayload as GeeOpenInCodeRunnerPayload).code, "import ee\nprint('hydrated script')");
+});
+
+test("resolveWorkspaceRootDir resolves parent directory of scratch_root when root_dir is null and bridges scratch-relative outputs", async () => {
+  assert.equal(
+    resolveWorkspaceRootDir(null, "/app/workspaces/ws_default/scratch"),
+    "/app/workspaces/ws_default",
+  );
+  assert.equal(
+    resolveWorkspaceRootDir("  ", "/app/workspaces/ws_default/scratch/"),
+    "/app/workspaces/ws_default",
+  );
+  assert.equal(
+    resolveWorkspaceRootDir("/custom/root", "/app/workspaces/ws_default/scratch"),
+    "/custom/root",
+  );
+
+  const resolvedRoot = resolveWorkspaceRootDir(null, "/app/workspaces/ws_default/scratch");
+  const inspectedPaths: string[] = [];
+  const res = await upsertCodeRunnerArtifactsToMapLayerRegistry(
+    "agent:int-test",
+    LOCAL_SCRIPT,
+    {
+      run_id: "run_scratch_parent",
+      script_id: LOCAL_SCRIPT.script_id,
+      source_kind: "geo_compute",
+      files: [{ rel_path: "scratch/outputs/ndvi.tif", kind: "geotiff" }],
+      layer_records: [],
+      lineage_entry_id: "lin_scratch_1",
+    },
+    {
+      workspaceRootDir: resolvedRoot,
+      inspectLocalFile: (async (absPath: string) => {
+        inspectedPaths.push(absPath);
+        return {
+          ok: true as const,
+          kind: "raster" as const,
+          path: absPath,
+          file_name: "ndvi.tif",
+          extension: ".tif",
+          size_bytes: 2048,
+          crs: "EPSG:4326",
+          wgs84_bbox: [120.0, 30.0, 121.0, 31.0] as [number, number, number, number],
+          can_map_preview: true,
+          preview_data_url: "data:image/png;base64,iVBORw0KGgo=",
+          metadata: { width: 128, height: 128, band_count: 1 },
+        };
+      }) as any,
+    },
+  );
+  assert.equal(res.count, 1);
+  assert.deepEqual(inspectedPaths, ["/app/workspaces/ws_default/scratch/outputs/ndvi.tif"]);
+});
+
+test("goto-map button forwards current script registeredLayerBounds so stale zoomCommand from region A never hijacks region B", async () => {
+  const wsId = "agent:int-test";
+  // Register region A with autoZoom=true so registryBucket.zoomCommand points to region A
+  registerLayer(
+    wsId,
+    {
+      id: "gee-cloud:region-a:layer",
+      title: "Region A",
+      sourceKind: "gee_cloud",
+      renderKind: "raster_tiles",
+      bbox: [10.0, 10.0, 11.0, 11.0],
+      renderSpec: {
+        renderKind: "raster_tiles",
+        tileUrlTemplate: "https://tiles.example.test/region-a/{z}/{x}/{y}",
+        bounds: [10.0, 10.0, 11.0, 11.0],
+      },
+      visible: true,
+      opacity: 0.9,
+    },
+    { autoZoom: true },
+  );
+  assert.deepEqual(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).zoomCommand?.bbox,
+    [10.0, 10.0, 11.0, 11.0],
+  );
+
+  let navigatedBounds: [number, number, number, number] | null | undefined;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <CodeRunnerPanel
+        workspaceId="ws_int"
+        artifact={LOCAL_SCRIPT}
+        initialCode={"print('region B')"}
+        onNavigateToMap={(bounds) => { navigatedBounds = bounds; }}
+      />
+    </I18nProvider>,
+  );
+
+  // Simulate region B artifact registered silently (autoZoom=false) with bounds [120.5, 30.8, 121.8, 31.6]
+  act(() => {
+    updateScriptSession("ws_int", LOCAL_SCRIPT.script_id, (prev) => ({
+      ...prev,
+      runPhase: "succeeded",
+      lastArtifactEvent: {
+        run_id: "run_region_b",
+        script_id: LOCAL_SCRIPT.script_id,
+        source_kind: "geo_compute",
+        files: [{ rel_path: "outputs/region_b.tif", kind: "geotiff" }],
+        layer_records: [],
+      },
+    }));
+    setScriptRegisteredLayers("ws_int", LOCAL_SCRIPT.script_id, 1, [120.5, 30.8, 121.8, 31.6]);
+  });
+
+  await waitFor(() => { assert.ok(view.getByTestId("code-runner-goto-map-btn")); });
+  fireEvent.click(view.getByTestId("code-runner-goto-map-btn"));
+  assert.deepEqual(navigatedBounds, [120.5, 30.8, 121.8, 31.6]);
 });
