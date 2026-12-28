@@ -2226,7 +2226,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           : "max-h-[min(58vh,calc(100%-12.5rem))]",
       )}
       style={props.floatingStyle}
-      expandedClassName="w-full min-h-0 flex-1"
+      expandedClassName="w-full min-h-0 flex-1 max-h-full"
       headerLeading={
         <div className="flex shrink-0 items-center gap-1.5">
           <Layers3 className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
