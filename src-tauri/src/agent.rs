@@ -9709,7 +9709,7 @@ mod tests {
             "mem_gb": 32,
             "gpus": 1,
             "walltime_hours": 4,
-            "expected_plan_digest_sha256": "deadbeef"
+            "expected_plan_digest_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
         });
         // 1. Direct call without approval / frozen plan digest is rejected immediately.
         let unapproved = svc
@@ -9728,7 +9728,10 @@ mod tests {
         assert_eq!(ann["raw_slc_pullback_forbidden"], json!(true));
         assert_eq!(ann["estimated_core_hours"], json!(32.0));
         assert_eq!(ann["estimated_gpu_hours"], json!(4.0));
-        assert_eq!(ann["expected_plan_digest_sha256"], json!("deadbeef"));
+        assert_eq!(
+            ann["expected_plan_digest_sha256"],
+            json!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+        );
         let mut annotated = raw_submit.clone();
         for (k, v) in ann {
             annotated.as_object_mut().unwrap().insert(k, v);

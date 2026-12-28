@@ -1,19 +1,18 @@
-import { describe, expect, it } from "vitest";
+import test from "node:test";
+import assert from "node:assert/strict";
 import { resolveInsarMapSourceKindOverride } from "./InsarProcessingPage";
 
-describe("resolveInsarMapSourceKindOverride", () => {
-  it("maps remote_ssh_slurm to remote_hpc", () => {
-    expect(resolveInsarMapSourceKindOverride("remote_ssh_slurm")).toBe("remote_hpc");
-  });
+test("resolveInsarMapSourceKindOverride maps remote_ssh_slurm to remote_hpc", () => {
+  assert.equal(resolveInsarMapSourceKindOverride("remote_ssh_slurm"), "remote_hpc");
+});
 
-  it("maps rust_local to local_rust_sbas", () => {
-    expect(resolveInsarMapSourceKindOverride("rust_local")).toBe("local_rust_sbas");
-  });
+test("resolveInsarMapSourceKindOverride maps rust_local to local_rust_sbas", () => {
+  assert.equal(resolveInsarMapSourceKindOverride("rust_local"), "local_rust_sbas");
+});
 
-  it("returns null for other or unset engines", () => {
-    expect(resolveInsarMapSourceKindOverride("hyp3_cloud")).toBeNull();
-    expect(resolveInsarMapSourceKindOverride("local_mintpy")).toBeNull();
-    expect(resolveInsarMapSourceKindOverride(null)).toBeNull();
-    expect(resolveInsarMapSourceKindOverride(undefined)).toBeNull();
-  });
+test("resolveInsarMapSourceKindOverride returns null for other or unset engines", () => {
+  assert.equal(resolveInsarMapSourceKindOverride("hyp3_cloud"), null);
+  assert.equal(resolveInsarMapSourceKindOverride("local_mintpy"), null);
+  assert.equal(resolveInsarMapSourceKindOverride(null), null);
+  assert.equal(resolveInsarMapSourceKindOverride(undefined), null);
 });

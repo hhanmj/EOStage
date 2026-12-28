@@ -603,6 +603,7 @@ fn pullback_with_transport_inner(
     Ok(res)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pullback_with_transport(
     rc: &RcS,
@@ -1130,7 +1131,6 @@ mod tests {
 
     #[test]
     fn pullback_with_transport_lands_manifest_and_cleans_staging_dir() {
-        use insar_agent::pullback_validator::PULLBACK_MANIFEST_REL_PATH;
         use sha2::{Digest, Sha256};
 
         let sha256_hex = |bytes: &[u8]| -> String {
@@ -1208,7 +1208,7 @@ mod tests {
 
         let mock = Arc::new(MockSshTransport::new("hpc1", ComputeTargetKind::SlurmHpc));
         mock.seed_remote_file(
-            format!("{zone_w}/qc/{PULLBACK_MANIFEST_REL_PATH}"),
+            format!("{zone_w}/qc/pullback_manifest.v1.json"),
             serde_json::to_vec(&manifest_json).unwrap(),
         );
         mock.seed_remote_file(
@@ -1233,18 +1233,21 @@ mod tests {
             "mem_gb": 32,
             "gpus": 0,
             "walltime_hours": 4,
-            "max_pullback_bytes": 524288000,
+            "max_pullback_bytes": 268435456,
             "engine_params": {}
         }))
         .unwrap();
         let handle = SubmittedJobHandle {
+            engine: spec.engine,
+            project_id: spec.project_id.clone(),
+            run_id: spec.run_id.clone(),
             client_submission_token: tok,
             slurm_job_id: "777001".to_owned(),
             slurm_job_name: "eostage_pb".to_owned(),
             dependent_job_ids: vec![],
             plan_digest_sha256: "deadbeef".to_owned(),
             zone_w_run_dir: zone_w.to_owned(),
-            was_reused_existing_job: false,
+            reused_existing_job: false,
         };
         let req = RemotePullbackIpcRequest {
             spec,

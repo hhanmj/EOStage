@@ -797,7 +797,7 @@ mod tests {
             .into_iter()
             .find(|t| t.name == "remote_compute_submit_slurm")
             .expect("remote_compute_submit_slurm must be registered");
-        let required = submit_tool.input_schema["required"]
+        let required = submit_tool.parameters["required"]
             .as_array()
             .expect("required array");
         assert!(
