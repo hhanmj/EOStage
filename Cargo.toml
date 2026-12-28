@@ -13,6 +13,7 @@ members = [
     "crates/insar-subset-lab",
     "crates/insar-agent-model",
     "crates/insar-agent-mcp",
+    "crates/insar-acp",
     "src-tauri",
 ]
 resolver = "2"
