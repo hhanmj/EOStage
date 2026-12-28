@@ -151,6 +151,17 @@ test("InsarNodeInspector mounts InsarRemoteComputePanel when L2 engine is remote
 
   const panel = await waitFor(() => view.getByTestId("insar-remote-compute-panel"));
   assert.ok(panel);
+
+  // Contradictory empty-params fallback must NOT appear when InsarRemoteComputePanel is mounted
+  const text = view.container.textContent || "";
+  assert.equal(text.includes("该节点无直接可调参数"), false);
+  assert.equal(text.includes("no directly editable parameters"), false);
+
+  // SNWE readout shows all 4 coordinates without truncation class
+  const snweEl = await waitFor(() => view.getByTestId("remote-panel-aoi-snwe"));
+  assert.equal(snweEl.className.includes("truncate"), false);
+  assert.equal(snweEl.textContent, "34.10, 34.90, -118.40, -117.60");
+  assert.match(snweEl.parentElement?.getAttribute("title") || "", /34\.10, 34\.90, -118\.40, -117\.60/);
 });
 
 test("InsarRemoteComputePanel: preflight -> inline submit confirm -> cancel -> retry generates a fresh run_id", async () => {
@@ -404,11 +415,13 @@ test("InsarRemoteComputePanel: disables pullback when projectRoot is missing (ne
   fireEvent.click(pullbackBtn);
   assert.equal(pullbackCalled, false);
 
-  // Trigger preflight ShellError and verify human-readable text (never "[object Object]")
+  // Trigger preflight ShellError and verify human-readable localized text + code badge (never "[object Object]")
   fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
   const errEl = await waitFor(() => view.getByTestId("remote-panel-error"));
+  const errCodeEl = view.getByTestId("remote-panel-error-code");
   assert.equal((errEl.textContent || "").includes("[object Object]"), false);
-  assert.match(errEl.textContent || "", /ERR_SSH_CONNECT_TIMEOUT/);
+  assert.equal(errCodeEl.textContent, "ERR_SSH_CONNECT_TIMEOUT");
+  assert.match(errEl.textContent || "", /SSH 连接超时|SSH connection timed out/);
 });
 
 test("registerRemotePullbackLayer converges event + receipt registrations idempotently to 1 layer with full metadata and preserved style", () => {

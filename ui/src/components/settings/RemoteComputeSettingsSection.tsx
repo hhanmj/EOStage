@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronDown,
   FolderOpen,
   Plus,
   Server,
@@ -15,6 +17,7 @@ import {
   deleteRemoteProfile,
   deriveIsce2TopsAuxOrbitDirs,
   extractRemoteComputeError,
+  formatRemoteComputeError,
   listRemoteProfiles,
   MAX_CONNECT_TIMEOUT_SECS,
   pickSshIdentityFilePath,
@@ -149,7 +152,18 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   const [probeEngine, setProbeEngine] = useState<RemoteInsarEngineKind>("isce2_tops_stack");
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<RemotePreflightResponse | null>(null);
-  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeErrorRaw, setProbeErrorRaw] = useState<unknown>(null);
+
+  const probeError = useMemo(
+    () =>
+      probeErrorRaw !== null
+        ? formatRemoteComputeError(
+            probeErrorRaw,
+            t as (key: string, params?: Record<string, string | number>) => string,
+          )
+        : null,
+    [probeErrorRaw, t],
+  );
 
   const loadProfiles = useCallback(
     async (preferId?: string | null) => {
@@ -167,10 +181,16 @@ export const RemoteComputeSettingsSection: React.FC = () => {
           setDraft(createBlankDraft());
         }
       } catch (err) {
+        const formatted = formatRemoteComputeError(
+          err,
+          t as (key: string, params?: Record<string, string | number>) => string,
+        );
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.loadFailed", {
-            error: extractRemoteComputeError(err).message,
+            error: formatted.code
+              ? `${formatted.summary} (${formatted.code})`
+              : formatted.summary,
           }),
         });
       } finally {
@@ -189,7 +209,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     setDraft(recordToDraft(record));
     setForceDeleteId(null);
     setProbeResult(null);
-    setProbeError(null);
+    setProbeErrorRaw(null);
     setNotice(null);
   };
 
@@ -198,7 +218,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     setDraft(createBlankDraft());
     setForceDeleteId(null);
     setProbeResult(null);
-    setProbeError(null);
+    setProbeErrorRaw(null);
     setNotice(null);
   };
 
@@ -272,10 +292,16 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         text: t("settings.remoteCompute.savedNotice", { name: saved.display_name }),
       });
     } catch (err) {
+      const formatted = formatRemoteComputeError(
+        err,
+        t as (key: string, params?: Record<string, string | number>) => string,
+      );
       setNotice({
         kind: "error",
         text: t("settings.remoteCompute.saveFailed", {
-          error: extractRemoteComputeError(err).message,
+          error: formatted.code
+            ? `${formatted.summary} (${formatted.code})`
+            : formatted.summary,
         }),
       });
     } finally {
@@ -291,7 +317,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       await deleteRemoteProfile(selectedId, force);
       setForceDeleteId(null);
       setProbeResult(null);
-      setProbeError(null);
+      setProbeErrorRaw(null);
       await loadProfiles();
       setNotice({ kind: "ok", text: t("settings.remoteCompute.deletedNotice") });
     } catch (err) {
@@ -303,9 +329,17 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       ) {
         setForceDeleteId(selectedId);
       } else {
+        const formatted = formatRemoteComputeError(
+          err,
+          t as (key: string, params?: Record<string, string | number>) => string,
+        );
         setNotice({
           kind: "error",
-          text: t("settings.remoteCompute.deleteFailed", { error: parsed.message }),
+          text: t("settings.remoteCompute.deleteFailed", {
+            error: formatted.code
+              ? `${formatted.summary} (${formatted.code})`
+              : formatted.summary,
+          }),
         });
       }
     } finally {
@@ -317,7 +351,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     const activeProfileId = selectedId;
     if (!activeProfileId) return;
     setProbing(true);
-    setProbeError(null);
+    setProbeErrorRaw(null);
     setProbeResult(null);
 
     const engineMeta =
@@ -358,7 +392,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       const res = await preflightRemoteCompute(spec);
       setProbeResult(res);
     } catch (err) {
-      setProbeError(extractRemoteComputeError(err).message);
+      setProbeErrorRaw(err);
     } finally {
       setProbing(false);
     }
@@ -487,9 +521,9 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                       type="button"
                       data-testid={`remote-profile-item-${profile.profile_id}`}
                       onClick={() => handleSelectProfile(profile)}
-                      className={`w-full text-left rounded-lg border px-2.5 py-2 transition-colors ${
+                      className={`w-full text-left rounded-lg border px-2.5 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/50 ${
                         active
-                          ? "border-sp-accent bg-sp-surface text-sp-text"
+                          ? "border-black/15 dark:border-white/20 bg-sp-selected text-sp-text"
                           : "border-transparent hover:border-sp-line hover:bg-sp-hover text-sp-text-secondary"
                       }`}
                     >
@@ -640,23 +674,67 @@ export const RemoteComputeSettingsSection: React.FC = () => {
 
             <div className="space-y-2">
               <span className={labelClass}>{t("settings.remoteCompute.authModeLabel")}</span>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <label className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-card px-3 py-2 text-xs cursor-pointer">
+              <div
+                role="radiogroup"
+                aria-label={t("settings.remoteCompute.authModeLabel")}
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              >
+                <label
+                  data-selected={draft.authMode === "ssh_agent" ? "true" : "false"}
+                  className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-xs cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-sp-accent/40 ${
+                    draft.authMode === "ssh_agent"
+                      ? "border-[#0D0D0D]/25 dark:border-white/30 bg-sp-selected text-sp-text font-medium"
+                      : "border-sp-line bg-sp-card text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="rc-auth-mode"
+                    className="sr-only"
                     checked={draft.authMode === "ssh_agent"}
                     onChange={() => setDraft({ ...draft, authMode: "ssh_agent" })}
                   />
+                  <span
+                    aria-hidden="true"
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                      draft.authMode === "ssh_agent"
+                        ? "border-[#0D0D0D] bg-[#0D0D0D] dark:border-[#F4F4F5] dark:bg-[#F4F4F5]"
+                        : "border-black/25 dark:border-white/30 bg-transparent"
+                    }`}
+                  >
+                    {draft.authMode === "ssh_agent" && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-white dark:bg-[#09090B]" />
+                    )}
+                  </span>
                   <span>{t("settings.remoteCompute.authSshAgent")}</span>
                 </label>
-                <label className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-card px-3 py-2 text-xs cursor-pointer">
+                <label
+                  data-selected={draft.authMode === "identity_file" ? "true" : "false"}
+                  className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-xs cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-sp-accent/40 ${
+                    draft.authMode === "identity_file"
+                      ? "border-[#0D0D0D]/25 dark:border-white/30 bg-sp-selected text-sp-text font-medium"
+                      : "border-sp-line bg-sp-card text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="rc-auth-mode"
+                    className="sr-only"
                     checked={draft.authMode === "identity_file"}
                     onChange={() => setDraft({ ...draft, authMode: "identity_file" })}
                   />
+                  <span
+                    aria-hidden="true"
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                      draft.authMode === "identity_file"
+                        ? "border-[#0D0D0D] bg-[#0D0D0D] dark:border-[#F4F4F5] dark:bg-[#F4F4F5]"
+                        : "border-black/25 dark:border-white/30 bg-transparent"
+                    }`}
+                  >
+                    {draft.authMode === "identity_file" && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-white dark:bg-[#09090B]" />
+                    )}
+                  </span>
                   <span>{t("settings.remoteCompute.authIdentityFile")}</span>
                 </label>
               </div>
@@ -684,12 +762,23 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                       <span>{t("settings.remoteCompute.browseIdentityFile")}</span>
                     </button>
                   </div>
-                  <label className="inline-flex items-center gap-2 text-xs text-sp-text-secondary">
+                  <label className="inline-flex items-center gap-2 text-xs text-sp-text-secondary cursor-pointer select-none">
                     <input
                       type="checkbox"
+                      className="sr-only peer"
                       checked={draft.identities_only}
                       onChange={(e) => setDraft({ ...draft, identities_only: e.target.checked })}
                     />
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-sp-accent/50 ${
+                        draft.identities_only
+                          ? "border-[#0D0D0D] bg-[#0D0D0D] text-white dark:border-[#F4F4F5] dark:bg-[#F4F4F5] dark:text-[#09090B]"
+                          : "border-black/25 dark:border-white/30 bg-transparent"
+                      }`}
+                    >
+                      {draft.identities_only && <Check className="h-3 w-3" strokeWidth={2.5} />}
+                    </span>
                     <span>{t("settings.remoteCompute.identitiesOnlyLabel")}</span>
                   </label>
                 </div>
@@ -701,17 +790,23 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 <label className={labelClass} htmlFor="rc-host-key-policy">
                   {t("settings.remoteCompute.hostKeyPolicyLabel")}
                 </label>
-                <select
-                  id="rc-host-key-policy"
-                  value={draft.host_key_policy}
-                  onChange={(e) =>
-                    setDraft({ ...draft, host_key_policy: e.target.value as HostKeyPolicy })
-                  }
-                  className={inputClass}
-                >
-                  <option value="strict_yes">{t("settings.remoteCompute.hostKeyStrict")}</option>
-                  <option value="accept_new">{t("settings.remoteCompute.hostKeyAcceptNew")}</option>
-                </select>
+                <div className="relative">
+                  <select
+                    id="rc-host-key-policy"
+                    value={draft.host_key_policy}
+                    onChange={(e) =>
+                      setDraft({ ...draft, host_key_policy: e.target.value as HostKeyPolicy })
+                    }
+                    className={`${inputClass} appearance-none pr-7`}
+                  >
+                    <option value="strict_yes">{t("settings.remoteCompute.hostKeyStrict")}</option>
+                    <option value="accept_new">{t("settings.remoteCompute.hostKeyAcceptNew")}</option>
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted"
+                    aria-hidden="true"
+                  />
+                </div>
               </div>
 
               <div>
@@ -826,19 +921,25 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <select
-                    aria-label={t("settings.remoteCompute.probeEngineLabel")}
-                    data-testid="remote-probe-engine-select"
-                    value={probeEngine}
-                    onChange={(e) => setProbeEngine(e.target.value as RemoteInsarEngineKind)}
-                    className="eo-settings-input px-2.5 py-1 text-xs"
-                  >
-                    {REMOTE_ENGINE_OPTIONS.map((opt) => (
-                      <option key={opt.engine} value={opt.engine}>
-                        {t(`panels.insarRemote.engines.${opt.engine}` as MessageKey)}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative">
+                    <select
+                      aria-label={t("settings.remoteCompute.probeEngineLabel")}
+                      data-testid="remote-probe-engine-select"
+                      value={probeEngine}
+                      onChange={(e) => setProbeEngine(e.target.value as RemoteInsarEngineKind)}
+                      className="eo-settings-input appearance-none px-2.5 pr-7 py-1 text-xs"
+                    >
+                      {REMOTE_ENGINE_OPTIONS.map((opt) => (
+                        <option key={opt.engine} value={opt.engine}>
+                          {t(`panels.insarRemote.engines.${opt.engine}` as MessageKey)}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted"
+                      aria-hidden="true"
+                    />
+                  </div>
                   <button
                     type="button"
                     data-testid="remote-preflight-test-btn"
@@ -895,8 +996,23 @@ export const RemoteComputeSettingsSection: React.FC = () => {
               </div>
 
               {probeError && (
-                <div className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">
-                  {t("settings.remoteCompute.probeFailed", { error: probeError })}
+                <div
+                  role="alert"
+                  data-testid="remote-probe-error"
+                  title={probeError.detail ?? undefined}
+                  className="flex flex-wrap items-center gap-2 rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+                >
+                  <span className="break-words">
+                    {t("settings.remoteCompute.probeFailed", { error: probeError.summary })}
+                  </span>
+                  {probeError.code && (
+                    <code
+                      data-testid="remote-probe-error-code"
+                      className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
+                    >
+                      {probeError.code}
+                    </code>
+                  )}
                 </div>
               )}
 

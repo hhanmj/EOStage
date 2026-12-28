@@ -1421,8 +1421,11 @@ export function InsarNodeInspector({
     new Set([...node.locked_params, ...Object.keys(node.default_params), ...node.affected_param_keys]),
   ).filter((k) => !(isPlanned && k === "engine_support_state"));
 
+  const isRemoteComputeMounted =
+    activeL2Engine === "remote_ssh_slurm" && node.layer === "L2";
+
   const renderNodeActionCta = () => {
-    if (activeL2Engine === "remote_ssh_slurm" && node.layer === "L2") {
+    if (isRemoteComputeMounted) {
       return (
         <InsarRemoteComputePanel
           key={projectId ?? "no-project"}
@@ -2836,11 +2839,11 @@ export function InsarNodeInspector({
 
             {nodeParamKeys.length > 0 ? (
               <div>{nodeParamKeys.map((k) => renderParamControl(k))}</div>
-            ) : (
+            ) : !isRemoteComputeMounted ? (
               <p className="text-xs text-sp-text-muted leading-relaxed">
                 {t("panels.insarWorkbench.noEditableParamsHint")}
               </p>
-            )}
+            ) : null}
 
             {nodeOverridesCount > 0 && !isPlanned && (
               <button

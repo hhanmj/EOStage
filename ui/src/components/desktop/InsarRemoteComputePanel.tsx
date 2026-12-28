@@ -23,8 +23,8 @@ import {
   cancelRemoteComputeJob,
   deriveIsce2TopsAuxOrbitDirs,
   estimateRemoteResources,
-  extractRemoteComputeError,
   formatBytesCompact,
+  formatRemoteComputeError,
   isTerminalJobState,
   listRemoteComputeJobs,
   listRemoteProfiles,
@@ -148,6 +148,10 @@ export function InsarRemoteComputePanel({
   const hasProjectRoot = trimmedProjectRoot.length > 0;
   const aoiSnwe = useMemo(() => bboxWgs84ToSnwe(projectAoiBbox), [projectAoiBbox]);
   const aoiBboxWgs84 = useMemo(() => snweToBboxWgs84(aoiSnwe), [aoiSnwe]);
+  const formattedSnwe = useMemo(
+    () => aoiSnwe.map((n) => n.toFixed(2)).join(", "),
+    [aoiSnwe],
+  );
 
   const [profiles, setProfiles] = useState<RemoteSshProfileRecord[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
@@ -195,7 +199,27 @@ export function InsarRemoteComputePanel({
   const [cancelBusy, setCancelBusy] = useState(false);
   const [pullbackBusy, setPullbackBusy] = useState(false);
   const [pullbackReceipt, setPullbackReceipt] = useState<RemotePullbackLandReceipt | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<
+    | { kind: "raw"; err: unknown }
+    | { kind: "validation"; text: string }
+    | null
+  >(null);
+
+  const resolvedError = useMemo(() => {
+    if (!errorState) return null;
+    if (errorState.kind === "validation") {
+      return { text: errorState.text, code: null as string | null, detail: null as string | null };
+    }
+    const formatted = formatRemoteComputeError(
+      errorState.err,
+      t as (key: string, params?: Record<string, string | number>) => string,
+    );
+    return {
+      text: t("panels.insarRemote.errorPrefix", { error: formatted.summary }),
+      code: formatted.code,
+      detail: formatted.detail,
+    };
+  }, [errorState, t]);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -284,11 +308,7 @@ export function InsarRemoteComputePanel({
         }
       } catch (err) {
         if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
-        setErrorMessage(
-          t("panels.insarRemote.errorPrefix", {
-            error: extractRemoteComputeError(err).message,
-          }),
-        );
+        setErrorState({ kind: "raw", err });
       } finally {
         if (mountedRef.current && reqSeq === requestSeqRef.current) {
           setLoadingProfiles(false);
@@ -444,7 +464,7 @@ export function InsarRemoteComputePanel({
   };
 
   const handlePreflight = async () => {
-    setErrorMessage(null);
+    setErrorState(null);
     if (
       !selectedProfileId ||
       !zoneRSlcDir.trim() ||
@@ -452,7 +472,7 @@ export function InsarRemoteComputePanel({
       !zoneWRunDir.trim() ||
       !slurmPartition.trim()
     ) {
-      setErrorMessage(t("panels.insarRemote.validationPathsRequired"));
+      setErrorState({ kind: "validation", text: t("panels.insarRemote.validationPathsRequired") });
       return;
     }
     setPreflightBusy(true);
@@ -462,11 +482,7 @@ export function InsarRemoteComputePanel({
       setPreflightResult(resp);
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
-        t("panels.insarRemote.errorPrefix", {
-          error: extractRemoteComputeError(err).message,
-        }),
-      );
+      setErrorState({ kind: "raw", err });
     } finally {
       if (mountedRef.current) setPreflightBusy(false);
     }
@@ -474,7 +490,7 @@ export function InsarRemoteComputePanel({
 
   const handleConfirmSubmit = async () => {
     if (!preflightResult || !preflightResult.preflight.passed) return;
-    setErrorMessage(null);
+    setErrorState(null);
     setSubmitBusy(true);
     try {
       const spec = buildSpec();
@@ -540,11 +556,7 @@ export function InsarRemoteComputePanel({
       });
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
-        t("panels.insarRemote.errorPrefix", {
-          error: extractRemoteComputeError(err).message,
-        }),
-      );
+      setErrorState({ kind: "raw", err });
     } finally {
       if (mountedRef.current) setSubmitBusy(false);
     }
@@ -556,7 +568,7 @@ export function InsarRemoteComputePanel({
       return;
     }
     setRefreshingJobs(true);
-    setErrorMessage(null);
+    setErrorState(null);
     try {
       const res = await pollRemoteComputeJob(
         activeJob.profile_id,
@@ -580,11 +592,7 @@ export function InsarRemoteComputePanel({
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
-        t("panels.insarRemote.errorPrefix", {
-          error: extractRemoteComputeError(err).message,
-        }),
-      );
+      setErrorState({ kind: "raw", err });
     } finally {
       if (mountedRef.current) setRefreshingJobs(false);
     }
@@ -597,7 +605,7 @@ export function InsarRemoteComputePanel({
       return;
     }
     setCancelBusy(true);
-    setErrorMessage(null);
+    setErrorState(null);
     try {
       await cancelRemoteComputeJob(activeJob.profile_id, activeJob.client_submission_token);
       if (!mountedRef.current) return;
@@ -616,11 +624,7 @@ export function InsarRemoteComputePanel({
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
-        t("panels.insarRemote.errorPrefix", {
-          error: extractRemoteComputeError(err).message,
-        }),
-      );
+      setErrorState({ kind: "raw", err });
     } finally {
       if (mountedRef.current) setCancelBusy(false);
     }
@@ -629,7 +633,7 @@ export function InsarRemoteComputePanel({
   const handlePullback = async () => {
     if (!activeJob || !hasProjectRoot) return;
     setPullbackBusy(true);
-    setErrorMessage(null);
+    setErrorState(null);
     try {
       const baseSpec = buildSpec();
       const snapshots = readJobSpecSnapshots();
@@ -732,11 +736,7 @@ export function InsarRemoteComputePanel({
       onPullbackComplete?.(receipt);
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
-        t("panels.insarRemote.errorPrefix", {
-          error: extractRemoteComputeError(err).message,
-        }),
-      );
+      setErrorState({ kind: "raw", err });
     } finally {
       if (mountedRef.current) setPullbackBusy(false);
     }
@@ -983,12 +983,18 @@ export function InsarRemoteComputePanel({
           </div>
 
           {/* AOI Extent readout */}
-          <div className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-card px-2 py-1 text-xs">
-            <span className="text-sp-text-muted shrink-0">
+          <div
+            className="flex flex-col gap-0.5 rounded-sp-sm bg-sp-card px-2 py-1.5 text-xs"
+            title={`SNWE: ${formattedSnwe}`}
+          >
+            <span className="text-sp-text-muted">
               {t("panels.insarRemote.aoiExtentLabel")}
             </span>
-            <span className="font-mono text-sp-text truncate tabular-nums">
-              {aoiSnwe.map((n) => n.toFixed(2)).join(", ")}
+            <span
+              data-testid="remote-panel-aoi-snwe"
+              className="font-mono text-sp-text tabular-nums leading-snug break-words"
+            >
+              {formattedSnwe}
             </span>
           </div>
 
@@ -1015,14 +1021,25 @@ export function InsarRemoteComputePanel({
       )}
 
       {/* Error banner */}
-      {errorMessage && (
+      {resolvedError && (
         <div
           role="alert"
           data-testid="remote-panel-error"
+          title={resolvedError.detail ?? undefined}
           className="flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
-          <span className="break-words">{errorMessage}</span>
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span className="break-words">{resolvedError.text}</span>
+            {resolvedError.code && (
+              <code
+                data-testid="remote-panel-error-code"
+                className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
+              >
+                {resolvedError.code}
+              </code>
+            )}
+          </div>
         </div>
       )}
 

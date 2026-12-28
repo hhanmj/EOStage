@@ -186,6 +186,27 @@ export interface ParsedRemoteComputeError {
   message: string;
 }
 
+export interface LocalizedRemoteComputeError {
+  code: string | null;
+  summary: string;
+  detail: string | null;
+}
+
+export const KNOWN_REMOTE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ERR_SSH_KEY_NOT_FOUND",
+  "ERR_SSH_AUTH_FAILED",
+  "ERR_SSH_TIMEOUT",
+  "ERR_SSH_CONNECT_TIMEOUT",
+  "ERR_SSH_UNREACHABLE",
+  "ERR_SLURM_NOT_FOUND",
+  "ERR_PROFILE_HAS_ACTIVE_JOBS",
+  "ERR_PROFILE_MISMATCH",
+  "ERR_PULLBACK_QUOTA_EXCEEDED",
+  "ERR_PLAN_DIGEST_MISMATCH",
+  "ERR_JOB_NOT_FOUND",
+  "ERR_JOB_NOT_SUCCEEDED",
+]);
+
 function extractFromErrorRecord(obj: Record<string, unknown>): ParsedRemoteComputeError | null {
   const code =
     typeof obj.code === "string" && obj.code.trim().length > 0
@@ -266,6 +287,36 @@ export function extractRemoteComputeError(err: unknown): ParsedRemoteComputeErro
     // Ignore non-serializable values
   }
   return { code: null, message: String(err ?? "Unknown error") };
+}
+
+export function formatRemoteComputeError(
+  err: unknown,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): LocalizedRemoteComputeError {
+  const parsed = extractRemoteComputeError(err);
+  if (parsed.code && KNOWN_REMOTE_ERROR_CODES.has(parsed.code)) {
+    const key = `panels.insarRemote.errorCodes.${parsed.code}`;
+    const summary = t(key);
+    if (summary && summary !== key) {
+      const stripped = parsed.message
+        .replace(new RegExp(`^${parsed.code}\\s*[:：-]\\s*`), "")
+        .trim();
+      const detail =
+        stripped && stripped !== parsed.code && stripped !== summary
+          ? stripped
+          : null;
+      return {
+        code: parsed.code,
+        summary,
+        detail,
+      };
+    }
+  }
+  return {
+    code: parsed.code,
+    summary: parsed.message,
+    detail: null,
+  };
 }
 
 export interface RemoteJobRecord {

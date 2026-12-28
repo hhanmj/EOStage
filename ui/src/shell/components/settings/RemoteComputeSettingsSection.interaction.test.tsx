@@ -320,3 +320,70 @@ test("SettingsModal exposes remote_compute navigation item and mounts RemoteComp
   const section = await waitFor(() => view.getByTestId("remote-compute-settings-section"));
   assert.ok(section);
 });
+
+test("RemoteComputeSettingsSection: custom dark-safe radios/checkbox, neutral selected card, styled selects, and localized ERR_SSH_KEY_NOT_FOUND probe error", async () => {
+  const profile = makeProfile({
+    auth: {
+      mode: "identity_file",
+      identity_file: "/opt/ssh/missing_id_ed25519",
+      identities_only: true,
+    },
+  });
+
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [profile],
+    preflight: async () => {
+      throw {
+        code: "ERR_SSH_KEY_NOT_FOUND",
+        message_key: "remote_compute.ssh_key_not_found",
+        context: "IdentityFile /opt/ssh/missing_id_ed25519 does not exist",
+      };
+    },
+  });
+
+  const view = render(<RemoteComputeSettingsSection />);
+  const profileBtn = await waitFor(() =>
+    view.getByTestId(`remote-profile-item-${profile.profile_id}`),
+  );
+
+  // Neutral selected cluster card (no bright-blue border-sp-accent)
+  assert.equal(profileBtn.className.includes("bg-sp-selected"), true);
+  assert.equal(profileBtn.className.includes("border-sp-accent"), false);
+
+  // Custom radio buttons preserve radiogroup/radio a11y & checked state with sr-only input
+  const radioGroup = view.getByRole("radiogroup");
+  assert.ok(radioGroup);
+  const radios = view.getAllByRole("radio") as HTMLInputElement[];
+  assert.equal(radios.length, 2);
+  assert.equal(radios[0].className.includes("sr-only"), true);
+  assert.equal(radios[1].className.includes("sr-only"), true);
+  assert.equal(radios[0].checked, false);
+  assert.equal(radios[1].checked, true);
+  assert.equal(radios[0].closest("label")?.getAttribute("data-selected"), "false");
+  assert.equal(radios[1].closest("label")?.getAttribute("data-selected"), "true");
+
+  // Custom IdentitiesOnly checkbox preserves role="checkbox" & checked toggle
+  const checkbox = view.getByRole("checkbox") as HTMLInputElement;
+  assert.equal(checkbox.className.includes("sr-only"), true);
+  assert.equal(checkbox.checked, true);
+  fireEvent.click(checkbox);
+  assert.equal(checkbox.checked, false);
+  fireEvent.click(checkbox);
+  assert.equal(checkbox.checked, true);
+
+  // Native <select> elements keep compatibility while styled with appearance-none + pr-7
+  const hostKeySelect = view.container.querySelector("#rc-host-key-policy") as HTMLSelectElement;
+  const probeSelect = view.getByTestId("remote-probe-engine-select") as HTMLSelectElement;
+  assert.equal(hostKeySelect.className.includes("appearance-none"), true);
+  assert.equal(hostKeySelect.className.includes("pr-7"), true);
+  assert.equal(probeSelect.className.includes("appearance-none"), true);
+  assert.equal(probeSelect.className.includes("pr-7"), true);
+
+  // Probe failure with ERR_SSH_KEY_NOT_FOUND renders localized summary + trailing code badge
+  fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+  const errBanner = await waitFor(() => view.getByTestId("remote-probe-error"));
+  const errCode = view.getByTestId("remote-probe-error-code");
+  assert.equal((errBanner.textContent || "").includes("[object Object]"), false);
+  assert.equal(errCode.textContent, "ERR_SSH_KEY_NOT_FOUND");
+  assert.match(errBanner.textContent || "", /未找到指定的 SSH 私钥文件|SSH private key file was not found/);
+});
