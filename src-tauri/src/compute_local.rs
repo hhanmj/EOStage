@@ -532,16 +532,10 @@ pub fn discover_python_environments(
         }
     }
 
-    // 4. System python3 fallback (safe regular executable on PATH or standard paths)
-    #[cfg(not(windows))]
-    let system_candidates = [
-        PathBuf::from("/usr/bin/python3"),
-        PathBuf::from("/opt/homebrew/bin/python3"),
-        PathBuf::from("/usr/local/bin/python3"),
-    ];
-    #[cfg(windows)]
-    let system_candidates: [PathBuf; 0] = [];
-    for cand in system_candidates {
+    // 4. System python3 fallback (safe regular executable on standard paths).
+    // On macOS, prioritize real standalone interpreters ahead of Apple's
+    // /usr/bin/python3 (xcrun shim) which fails under Seatbelt confinement.
+    for cand in system_python_candidate_paths() {
         if let Ok(canon) = fs::canonicalize(&cand) {
             if crate::log_dehydrator::is_safe_executable_file(&canon) && seen_bins.insert(canon) {
                 envs.push(DetectedPythonEnv {
@@ -562,6 +556,30 @@ pub fn discover_python_environments(
     let _ = workspace_root;
 
     envs
+}
+
+fn system_python_candidate_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+            PathBuf::from("/Library/Frameworks/Python.framework/Versions/Current/bin/python3"),
+            PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/python3"),
+            PathBuf::from("/usr/bin/python3"),
+        ]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/usr/local/bin/python3"),
+            PathBuf::from("/usr/bin/python3"),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        Vec::new()
+    }
 }
 
 fn select_python_env<'a>(
@@ -739,6 +757,7 @@ fn build_macos_seatbelt_profile(
         "/usr/lib",
         "/usr/share",
         "/Library/Frameworks",
+        "/Library/Developer/CommandLineTools",
         "/opt/homebrew",
         "/usr/local/lib",
         "/usr/local/share",
@@ -3159,5 +3178,64 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
         );
         assert_eq!(opt_in_status, GeoComputeStatus::Succeeded);
         assert!(opt_in_report.passed);
+    }
+
+    #[test]
+    fn system_python_candidates_prioritize_standalone_interpreters_over_apple_shim() {
+        let candidates = system_python_candidate_paths();
+        #[cfg(target_os = "macos")]
+        {
+            let pos = |p: &str| {
+                candidates
+                    .iter()
+                    .position(|c| c == Path::new(p))
+                    .unwrap_or_else(|| panic!("missing candidate {p}"))
+            };
+            let usr_bin = pos("/usr/bin/python3");
+            assert!(pos("/opt/homebrew/bin/python3") < usr_bin);
+            assert!(pos("/usr/local/bin/python3") < usr_bin);
+            assert!(
+                pos("/Library/Frameworks/Python.framework/Versions/Current/bin/python3") < usr_bin
+            );
+            assert!(pos("/Library/Developer/CommandLineTools/usr/bin/python3") < usr_bin);
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            let pos = |p: &str| {
+                candidates
+                    .iter()
+                    .position(|c| c == Path::new(p))
+                    .unwrap_or_else(|| panic!("missing candidate {p}"))
+            };
+            assert!(pos("/usr/local/bin/python3") < pos("/usr/bin/python3"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(candidates.is_empty());
+        }
+
+        let envs = vec![
+            DetectedPythonEnv {
+                kind: "system".to_owned(),
+                name: "system".to_owned(),
+                python_bin: PathBuf::from("/opt/homebrew/bin/python3"),
+                env_prefix: None,
+                python_version: String::new(),
+                key_packages: BTreeMap::new(),
+            },
+            DetectedPythonEnv {
+                kind: "system".to_owned(),
+                name: "system".to_owned(),
+                python_bin: PathBuf::from("/usr/bin/python3"),
+                env_prefix: None,
+                python_version: String::new(),
+                key_packages: BTreeMap::new(),
+            },
+        ];
+        let selected = select_python_env(&envs, Some("system")).unwrap();
+        assert_eq!(
+            selected.python_bin,
+            PathBuf::from("/opt/homebrew/bin/python3")
+        );
     }
 }
