@@ -1,9 +1,10 @@
 //! Validated landing bridge from remote SSH/SLURM pullbacks into local EOStage
 //! InSAR projects, `ifg_manifest`, and MintPy handoff directories.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use insar_agent::insar_engine_adapter::{
     InsarRemoteEngineKind, InsarStackJobSpec, MintpyBridgeOutput,
@@ -13,15 +14,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::ifg_manifest::IfgManifestRuntimeState as IfgS;
-use crate::insar_assistant_tools::InsarEventEmitter;
+use crate::insar_assistant_tools::{
+    InsarEventEmitter, INSAR_MAP_OVERLAY_READY_EVENT, INSAR_PROJECT_UPDATED_EVENT,
+};
 use crate::insar_project::{
     self, InsarL2EngineKind, InsarProjectRunEntry, InsarProjectRuntimeState as ProjS,
     InsarRunMetricsSnapshot, InsarSopRecipeId, RemoteComputeProjectBinding,
 };
 use crate::remote_compute_commands::{map_e, pb_io, rc_err};
+use crate::workspace_commands::strip_windows_verbatim_disk_prefix;
 use crate::ShellError;
 
 type Res<T> = Result<T, ShellError>;
+
+pub const PULLBACK_MANIFEST_FILENAME: &str = "pullback_manifest.v1.json";
 
 pub fn engine_slug(engine: InsarRemoteEngineKind) -> &'static str {
     match engine {
@@ -33,12 +39,231 @@ pub fn engine_slug(engine: InsarRemoteEngineKind) -> &'static str {
     }
 }
 
+pub(crate) fn is_safe_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && !trimmed.starts_with('.')
+        && !trimmed.contains("..")
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub(crate) fn normalize_persisted_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    strip_windows_verbatim_disk_prefix(&raw).unwrap_or_else(|_| raw.into_owned())
+}
+
+fn is_disallowed_root_or_system_dir(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return true;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let lower = normalized.trim_end_matches('/').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower.len() == 2 && lower.as_bytes()[1] == b':' {
+        return true;
+    }
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/system",
+        "/library",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+    ];
+    if SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}/")))
+    {
+        return true;
+    }
+    path.components().any(|c| {
+        let seg = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(seg.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube")
+    })
+}
+
+/// Validates `project_root` before initiating any remote SSH transfer or landing
+/// pullback files locally: must be an existing non-symlink absolute directory,
+/// outside OS/system/credential directories, and (when `require_manifest` is true)
+/// contain a valid `project.eostage.json` manifest.
+pub(crate) fn validate_project_root_dir(raw: &Path, require_manifest: bool) -> Res<PathBuf> {
+    let raw_str = raw.to_string_lossy();
+    let stripped = strip_windows_verbatim_disk_prefix(&raw_str)
+        .map_err(|e| rc_err("REMOTE_PULLBACK_INVALID_PROJECT_ROOT", e.message_key))?;
+    let path = PathBuf::from(stripped.trim());
+    if !path.is_absolute() {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "project_root must be an absolute directory path",
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "project_root must not contain parent-directory traversal segments",
+        ));
+    }
+    if is_disallowed_root_or_system_dir(&path) {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "project_root must not point to a root, system, or credential directory",
+        ));
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|_| {
+        rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "project_root does not exist or cannot be inspected",
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_SYMLINK",
+            "project_root must not be a symbolic link",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "project_root must be an existing directory",
+        ));
+    }
+    let canon = fs::canonicalize(&path).map_err(|_| {
+        rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "failed to canonicalize project_root",
+        )
+    })?;
+    let canon_clean = PathBuf::from(normalize_persisted_path(&canon));
+    if is_disallowed_root_or_system_dir(&canon_clean) {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+            "canonical project_root resolves to a disallowed system or credential directory",
+        ));
+    }
+    if require_manifest {
+        let manifest_path = canon_clean.join(insar_project::INSAR_PROJECT_MANIFEST_FILENAME);
+        let m_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+            rc_err(
+                "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+                "project_root must contain project.eostage.json",
+            )
+        })?;
+        if m_meta.file_type().is_symlink() || !m_meta.is_file() {
+            return Err(rc_err(
+                "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+                "project.eostage.json must be a regular file",
+            ));
+        }
+        let raw_manifest = fs::read_to_string(&manifest_path).map_err(|_| {
+            rc_err(
+                "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+                "failed to read project.eostage.json",
+            )
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw_manifest).map_err(|_| {
+            rc_err(
+                "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+                "project.eostage.json is not valid JSON",
+            )
+        })?;
+        if parsed
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(rc_err(
+                "REMOTE_PULLBACK_INVALID_PROJECT_ROOT",
+                "project.eostage.json is missing a valid project_id",
+            ));
+        }
+    }
+    Ok(canon_clean)
+}
+
+fn validated_relative_subpath(rel_raw: &str) -> Res<PathBuf> {
+    let rel = Path::new(rel_raw);
+    if rel.is_absolute() || rel_raw.trim().is_empty() || rel_raw.contains('\\') {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_POLICY_DENIED",
+            "Invalid relative path in pullback manifest",
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(rc_err(
+                        "REMOTE_PULLBACK_POLICY_DENIED",
+                        "Invalid path segment in pullback manifest",
+                    ));
+                }
+                clean.push(seg);
+            }
+            _ => {
+                return Err(rc_err(
+                    "REMOTE_PULLBACK_POLICY_DENIED",
+                    "Non-normal path component in pullback manifest",
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(rc_err(
+            "REMOTE_PULLBACK_POLICY_DENIED",
+            "Empty relative path in pullback manifest",
+        ));
+    }
+    Ok(clean)
+}
+
+fn sanitize_mintpy_cfg_lines(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("eostage.") {
+                format!("# {trimmed}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemotePullbackLandReceipt {
     pub stack_id: String,
     pub stack_dir: PathBuf,
     pub handoff_dir: PathBuf,
     pub qc_summary_path: PathBuf,
+    pub pullback_manifest_path: PathBuf,
     pub recommended_mintpy_cfg_path: Option<PathBuf>,
     pub dolphin_handoff_hint: Option<String>,
     pub direct_velocity_h5_path: Option<PathBuf>,
@@ -47,6 +272,8 @@ pub struct RemotePullbackLandReceipt {
     pub total_bytes: u64,
     pub manifest_registered: bool,
     pub project_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Res<()> {
@@ -84,32 +311,36 @@ pub fn land_validated_pullback(
     recipe_id: InsarSopRecipeId,
 ) -> Res<RemotePullbackLandReceipt> {
     let rid = spec.run_id.trim();
-    if rid.is_empty()
-        || rid.len() > 96
-        || rid.contains("..")
-        || !rid
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
-    {
+    if !is_safe_id(rid) {
         return Err(rc_err("REMOTE_PULLBACK_INVALID_TOKEN", "Invalid run_id"));
     }
+    let canon_project_root = validate_project_root_dir(project_root, false)?;
     let slug = engine_slug(spec.engine);
     let val = PullbackValidator::default();
-    let total_bytes = val
-        .validate_manifest(manifest)
-        .map_err(map_e("REMOTE_PULLBACK_POLICY_DENIED"))?;
+    let total_bytes = val.validate_manifest(manifest).map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.to_ascii_lowercase().contains("quota")
+            || msg.to_ascii_lowercase().contains("exceed")
+            || msg.to_ascii_lowercase().contains("limit")
+        {
+            "ERR_PULLBACK_QUOTA_EXCEEDED"
+        } else {
+            "REMOTE_PULLBACK_POLICY_DENIED"
+        };
+        rc_err(code, msg)
+    })?;
     for entry in &manifest.files {
         val.verify_pulled_file_under_root(staging_dir, entry)
             .map_err(map_e("REMOTE_PULLBACK_VERIFY_FAILED"))?;
     }
 
-    let s_dir = project_root
+    let s_dir = canon_project_root
         .join("03_Ifg_Stacks")
         .join(format!("remote_{slug}_{rid}"));
     let (qc_dir, der_dir, h_dir) = (
         s_dir.join("qc"),
         s_dir.join("derived"),
-        project_root
+        canon_project_root
             .join("04_Inversion_Runs")
             .join(format!("remote_{rid}")),
     );
@@ -118,20 +349,35 @@ pub fn land_validated_pullback(
     }
 
     let (mut files, mut pngs, mut vel_h5) = (Vec::new(), Vec::new(), None);
+    let mut seen_destinations: BTreeSet<PathBuf> = BTreeSet::new();
     for e in &manifest.files {
-        let f = Path::new(&e.rel_path)
+        let clean_rel = validated_relative_subpath(&e.rel_path)?;
+        let fname = clean_rel
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| rc_err("REMOTE_PULLBACK_IO", "f"))?;
-        let lo = f.to_ascii_lowercase();
-        let dst = if lo.ends_with(".h5") || e.rel_path.starts_with("derived/") {
-            der_dir.join(f)
+            .ok_or_else(|| rc_err("REMOTE_PULLBACK_IO", "missing filename"))?;
+        let lo = fname.to_ascii_lowercase();
+        let first_seg = clean_rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let dst = if first_seg == "derived" || first_seg == "qc" {
+            s_dir.join(&clean_rel)
+        } else if lo.ends_with(".h5") {
+            der_dir.join(&clean_rel)
         } else {
-            qc_dir.join(f)
+            qc_dir.join(&clean_rel)
         };
+        if !seen_destinations.insert(dst.clone()) {
+            return Err(rc_err(
+                "REMOTE_PULLBACK_PATH_COLLISION",
+                format!("duplicate pullback destination '{}'", e.rel_path),
+            ));
+        }
         write_atomic(
             &dst,
-            &fs::read(staging_dir.join(&e.rel_path)).map_err(pb_io)?,
+            &fs::read(staging_dir.join(&clean_rel)).map_err(pb_io)?,
         )?;
         files.push(e.rel_path.clone());
         if lo.ends_with(".png") {
@@ -141,8 +387,27 @@ pub fn land_validated_pullback(
         }
     }
 
+    let pullback_manifest_path = qc_dir.join(PULLBACK_MANIFEST_FILENAME);
+    write_atomic(
+        &pullback_manifest_path,
+        &serde_json::to_vec_pretty(manifest).map_err(pb_io)?,
+    )?;
+
+    let s_dir_str = normalize_persisted_path(&s_dir);
+    let h_dir_str = normalize_persisted_path(&h_dir);
     let qc_path = qc_dir.join("qc_summary.json");
-    let qc = json!({"schema_version":1,"engine":slug,"run_id":rid,"slurm_job_id":slurm_job_id,"total_bytes":total_bytes,"verified_files":files,"mintpy_load_processor":bridge.mintpy_load_processor,"qc_metrics":bridge.qc_metrics,"qc_warnings":bridge.qc_warnings});
+    let qc = json!({
+        "schema_version": 1,
+        "engine": slug,
+        "run_id": rid,
+        "slurm_job_id": slurm_job_id,
+        "total_bytes": total_bytes,
+        "verified_files": files,
+        "pullback_manifest": normalize_persisted_path(&pullback_manifest_path),
+        "mintpy_load_processor": bridge.mintpy_load_processor,
+        "qc_metrics": bridge.qc_metrics,
+        "qc_warnings": bridge.qc_warnings
+    });
     write_atomic(&qc_path, &serde_json::to_vec_pretty(&qc).map_err(pb_io)?)?;
 
     let (cfg_path, hint) = if bridge
@@ -156,11 +421,25 @@ pub fn land_validated_pullback(
         )
     } else {
         let cfg = h_dir.join("recommended_mintpy.cfg");
-        let body = format!("# EOStage Remote ({slug})\nmintpy.load.processor = {}\neostage.remote.stackDir = {}\n{}\n", bridge.mintpy_load_processor, s_dir.display(), bridge.recommended_mintpy_cfg.trim());
+        let sanitized_bridge_cfg = sanitize_mintpy_cfg_lines(bridge.recommended_mintpy_cfg.trim());
+        let body = format!(
+            "# EOStage-Source: remote_hpc\n# EOStage-Remote-Engine: {slug}\n# EOStage-Remote-JobId: {slurm_job_id}\n# EOStage-Remote-RunId: {rid}\n# EOStage-Remote-StackDir: {s_dir_str}\nmintpy.load.processor = {}\n{}\n",
+            bridge.mintpy_load_processor.trim(),
+            sanitized_bridge_cfg
+        );
         write_atomic(&cfg, body.as_bytes())?;
         (Some(cfg), None)
     };
-    let hj = json!({"schema_version":1,"engine":slug,"run_id":rid,"stack_dir":s_dir,"recommended_mintpy_cfg":cfg_path,"dolphin_handoff_hint":hint,"direct_velocity_h5":vel_h5});
+    let hj = json!({
+        "schema_version": 1,
+        "engine": slug,
+        "run_id": rid,
+        "stack_dir": s_dir_str,
+        "recommended_mintpy_cfg": cfg_path.as_deref().map(normalize_persisted_path),
+        "dolphin_handoff_hint": hint,
+        "direct_velocity_h5": vel_h5.as_deref().map(normalize_persisted_path),
+        "pullback_manifest": normalize_persisted_path(&pullback_manifest_path),
+    });
     write_atomic(
         &h_dir.join("mintpy_handoff.json"),
         &serde_json::to_vec_pretty(&hj).map_err(pb_io)?,
@@ -185,16 +464,17 @@ pub fn land_validated_pullback(
     )?;
 
     let now = chrono::Utc::now().to_rfc3339();
-    let prev = pngs.first().map(|p| p.to_string_lossy().into_owned());
+    let prev = pngs.first().map(|p| normalize_persisted_path(p));
+    let run_id_key = format!("remote_{rid}");
     let run_entry = InsarProjectRunEntry {
-        run_id: format!("remote_{rid}"),
+        run_id: run_id_key.clone(),
         recipe_id,
         l2_engine: InsarL2EngineKind::RemoteSshSlurm,
         created_at: now.clone(),
         finished_at: Some(now),
         final_state: "succeeded".into(),
-        workspace_dir: Some(s_dir.to_string_lossy().into_owned()),
-        mintpy_dir: Some(h_dir.to_string_lossy().into_owned()),
+        workspace_dir: Some(s_dir_str),
+        mintpy_dir: Some(h_dir_str.clone()),
         snapshot_dir: None,
         param_overrides_snapshot: BTreeMap::new(),
         metrics: InsarRunMetricsSnapshot::default(),
@@ -213,33 +493,49 @@ pub fn land_validated_pullback(
         last_run_id: Some(rid.into()),
         last_slurm_job_id: Some(slurm_job_id.into()),
     };
-    let project_updated = if project_root
+    let project_id = if canon_project_root
         .join(insar_project::INSAR_PROJECT_MANIFEST_FILENAME)
         .is_file()
     {
-        insar_project::register_remote_pullback_run(
+        let updated_manifest = insar_project::register_remote_pullback_run(
             proj,
             data_dir,
-            project_root,
+            &canon_project_root,
             &stack_id,
-            Some(&h_dir.to_string_lossy()),
+            Some(&h_dir_str),
             binding,
             run_entry,
         )?;
-        true
+        Some(updated_manifest.project_id)
     } else {
-        false
+        None
     };
+    let project_updated = project_id.is_some();
 
-    if let Some(emit) = emitter {
+    if let (Some(emit), Some(pid)) = (emitter, project_id.as_deref()) {
         emit(
-            "insar:project-updated",
-            json!({"stack_id":stack_id,"run_id":rid,"engine":slug,"project_updated":project_updated}),
+            INSAR_PROJECT_UPDATED_EVENT,
+            json!({
+                "project_id": pid,
+                "reason": "remote_hpc_pullback_done",
+                "run_id": run_id_key,
+                "timestamp_ms": now_epoch_ms(),
+            }),
         );
-        if let Some(png) = pngs.first() {
+        if vel_h5.is_some() || !pngs.is_empty() {
+            let layer_kind = if vel_h5.is_some() {
+                "velocity"
+            } else {
+                "coherence"
+            };
             emit(
-                "insar:map-overlay-ready",
-                json!({"stack_id":stack_id,"overlay_png_path":png,"engine":slug}),
+                INSAR_MAP_OVERLAY_READY_EVENT,
+                json!({
+                    "project_id": pid,
+                    "source_kind": "remote_hpc",
+                    "layer_kind": layer_kind,
+                    "run_id": run_id_key,
+                }),
             );
         }
     }
@@ -248,6 +544,7 @@ pub fn land_validated_pullback(
         stack_dir: s_dir,
         handoff_dir: h_dir,
         qc_summary_path: qc_path,
+        pullback_manifest_path,
         recommended_mintpy_cfg_path: cfg_path,
         dolphin_handoff_hint: hint,
         direct_velocity_h5_path: vel_h5,
@@ -256,6 +553,7 @@ pub fn land_validated_pullback(
         total_bytes,
         manifest_registered: true,
         project_updated,
+        project_id,
     })
 }
 
@@ -263,6 +561,7 @@ pub fn land_validated_pullback(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn lands_all_four_engines_and_blocks_raw_slc() {
@@ -275,12 +574,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("eostage_rpb_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let (d, p, s) = (tmp.join("d"), tmp.join("p"), tmp.join("s"));
-        for dir in [&d, &p, &s.join("qc"), &s.join("derived")] {
+        for dir in [
+            &d,
+            &p,
+            &s.join("qc"),
+            &s.join("qc/nested"),
+            &s.join("derived"),
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x40\0\0\0\x40\x08\x02\0\0\0\0\0\0\0\0\0\0\0IEND\xAE\x42\x60\x82";
         let h5 = b"HDF5_MOCK_VELOCITY_PAYLOAD";
         fs::write(s.join("qc/coherence.png"), png).unwrap();
+        fs::write(s.join("qc/nested/coherence.png"), png).unwrap();
         fs::write(s.join("derived/geo_velocity.h5"), h5).unwrap();
         fs::write(s.join("raw.slc"), b"RAW_SLC").unwrap();
         let (ifg, proj) = (IfgS::new(), ProjS::new());
@@ -288,13 +594,27 @@ mod tests {
             json!({"name":"R","root_dir":p,"active_recipe_id":"sop03_hyp3_mintpy_sbas"}),
         )
         .unwrap();
-        insar_project::create_project(&proj, &d, &cr).unwrap();
-        let m_ok: PullbackManifest = serde_json::from_str(&format!(r#"{{"schema_version":1,"run_id":"t","files":[{{"rel_path":"qc/coherence.png","byte_size":{},"sha256":"{}","is_quicklook_png":true,"allow_derived_h5":false}},{{"rel_path":"derived/geo_velocity.h5","byte_size":{},"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":true}}]}}"#, png.len(), sha(png), h5.len(), sha(h5))).unwrap();
+        let created = insar_project::create_project(&proj, &d, &cr).unwrap();
+        let m_ok: PullbackManifest = serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"run_id":"t","files":[{{"rel_path":"qc/coherence.png","byte_size":{},"sha256":"{}","is_quicklook_png":true,"allow_derived_h5":false}},{{"rel_path":"qc/nested/coherence.png","byte_size":{},"sha256":"{}","is_quicklook_png":true,"allow_derived_h5":false}},{{"rel_path":"derived/geo_velocity.h5","byte_size":{},"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":true}}]}}"#,
+            png.len(),
+            sha(png),
+            png.len(),
+            sha(png),
+            h5.len(),
+            sha(h5)
+        ))
+        .unwrap();
         let mk = |eng: &str, run: &str, pn: &str| -> (InsarStackJobSpec, MintpyBridgeOutput) {
             let sp = serde_json::from_str(&format!(r#"{{"target_profile_id":"h1","project_id":"p1","run_id":"{run}","engine":"{eng}","sensor":"sentinel-1","aoi_bbox_snwe":[30.0,31.0,100.0,101.0],"zone_r_slc_dir":"/r","zone_r_dem_path":"/d","zone_w_run_dir":"/s","slurm_partition":"g","cpus_per_task":8,"mem_gb":32,"gpus":0,"walltime_hours":4,"max_pullback_bytes":1048576}}"#)).unwrap();
             let br = serde_json::from_str(&format!(r#"{{"engine":"{eng}","local_qc_dir":"{}","local_manifest_path":"{}","mintpy_load_processor":"{pn}","recommended_mintpy_cfg":"mintpy.load.unwFile=derived/geo_velocity.h5","pulled_files":[],"pulled_quicklooks":[],"total_pulled_bytes":128,"qc_metrics":{{}},"qc_warnings":[]}}"#, s.join("qc").display(), s.join("m.json").display())).unwrap();
             (sp, br)
         };
+        let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let emitter: InsarEventEmitter = Arc::new(move |ev, payload| {
+            events_cb.lock().unwrap().push((ev.to_owned(), payload));
+        });
         for (i, (eng, pn, cfg)) in [
             ("isce2_tops_stack", "isce", true),
             ("gamma_commercial", "gamma", true),
@@ -309,7 +629,7 @@ mod tests {
                 &d,
                 &ifg,
                 &proj,
-                None,
+                Some(&emitter),
                 &sp,
                 "99",
                 &p,
@@ -322,7 +642,10 @@ mod tests {
             assert!(
                 r.manifest_registered
                     && r.project_updated
+                    && r.project_id.as_deref() == Some(created.project_id.as_str())
                     && r.qc_summary_path.is_file()
+                    && r.pullback_manifest_path.is_file()
+                    && r.stack_dir.join("qc/nested/coherence.png").is_file()
                     && r.direct_velocity_h5_path
                         .as_ref()
                         .is_some_and(|f| f.is_file())
@@ -334,7 +657,23 @@ mod tests {
                 ),
                 (*cfg, !*cfg)
             );
+            if let Some(cfg_file) = &r.recommended_mintpy_cfg_path {
+                let text = fs::read_to_string(cfg_file).unwrap();
+                assert!(!text.contains("\neostage.remote.stackDir"));
+                assert!(text.contains("# EOStage-Remote-StackDir:"));
+            }
         }
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(recorded[0].0, INSAR_PROJECT_UPDATED_EVENT);
+        assert_eq!(recorded[0].1["project_id"], created.project_id);
+        assert_eq!(recorded[0].1["reason"], "remote_hpc_pullback_done");
+        assert!(recorded[0].1["timestamp_ms"].as_u64().is_some());
+        assert_eq!(recorded[1].0, INSAR_MAP_OVERLAY_READY_EVENT);
+        assert_eq!(recorded[1].1["project_id"], created.project_id);
+        assert_eq!(recorded[1].1["source_kind"], "remote_hpc");
+        assert_eq!(recorded[1].1["layer_kind"], "velocity");
+
         assert_eq!(ifg.list_manifests_readonly(&d).unwrap().stacks.len(), 4);
         let bad: PullbackManifest = serde_json::from_str(&format!(r#"{{"schema_version":1,"run_id":"b","files":[{{"rel_path":"raw.slc","byte_size":7,"sha256":"{}","is_quicklook_png":false,"allow_derived_h5":false}}]}}"#, sha(b"RAW_SLC"))).unwrap();
         let (sp, br) = mk("isce2_tops_stack", "bad", "isce");
@@ -357,6 +696,27 @@ mod tests {
             "REMOTE_PULLBACK_POLICY_DENIED"
         );
         assert!(!p.join("03_Ifg_Stacks/remote_isce2_bad").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_project_root_boundaries_and_rejects_system_and_symlink_dirs() {
+        let tmp = std::env::temp_dir().join(format!("eostage_rpb_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(validate_project_root_dir(Path::new("relative/dir"), false).is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_project_root_dir(Path::new("/"), false).is_err());
+            assert!(validate_project_root_dir(Path::new("/etc"), false).is_err());
+            let link = tmp.join("sym_root");
+            std::os::unix::fs::symlink(&tmp, &link).unwrap();
+            assert_eq!(
+                validate_project_root_dir(&link, false).unwrap_err().code,
+                "REMOTE_PULLBACK_SYMLINK"
+            );
+        }
+        assert!(validate_project_root_dir(&tmp, true).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

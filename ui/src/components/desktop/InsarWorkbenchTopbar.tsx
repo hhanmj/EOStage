@@ -42,6 +42,7 @@ function l2EngineLabelKey(engine: InsarL2EngineKind, isPlanned: boolean): Messag
   if (engine === "hyp3_cloud") return "panels.insarWorkbench.engineShortHyp3";
   if (engine === "nisar_l2_local") return "panels.insarWorkbench.engineShortNisarL2";
   if (engine === "external_ingest") return "panels.insarWorkbench.engineShortExternal";
+  if (engine === "remote_ssh_slurm") return "panels.insarWorkbench.engineShortRemoteSshSlurm";
   return isPlanned
     ? "panels.insarWorkbench.engineShortRustLocal"
     : "panels.insarWorkbench.engineShortRustLocalExecutable";

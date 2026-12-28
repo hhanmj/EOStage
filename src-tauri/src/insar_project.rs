@@ -884,6 +884,11 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     label_key: s("panels.insarSop.engineHyp3Cloud"),
                 },
                 InsarSopEngineOption {
+                    engine: InsarL2EngineKind::RemoteSshSlurm,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineRemoteSshSlurm"),
+                },
+                InsarSopEngineOption {
                     engine: InsarL2EngineKind::ExternalIngest,
                     support_state: InsarEngineSupportState::Executable,
                     label_key: s("panels.insarSop.engineExternalIngest"),
@@ -907,6 +912,11 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     engine: InsarL2EngineKind::ExternalIngest,
                     support_state: InsarEngineSupportState::Executable,
                     label_key: s("panels.insarSop.engineExternalIngest"),
+                },
+                InsarSopEngineOption {
+                    engine: InsarL2EngineKind::RemoteSshSlurm,
+                    support_state: InsarEngineSupportState::Executable,
+                    label_key: s("panels.insarSop.engineRemoteSshSlurm"),
                 },
                 InsarSopEngineOption {
                     engine: InsarL2EngineKind::NisarL2Local,
@@ -3325,7 +3335,34 @@ fn aggregate_stage_qc_reports(
                     if let Some(ws) = stack.workspace_dir.as_deref().or(stack.root_dir.as_deref()) {
                         evidence_paths.push(ws.to_owned());
                     }
-                    if stack.corrupt_count > 0
+                    if stack.source_kind == crate::ifg_manifest::IfgSourceKind::RemoteHpc {
+                        if stack.corrupt_count > 0 || stack.missing_path_count > 0 {
+                            blocking_error = Some(if stack.corrupt_count > 0 {
+                                format!(
+                                    "{} corrupt product(s) in linked remote HPC stack",
+                                    stack.corrupt_count
+                                )
+                            } else {
+                                format!(
+                                    "{} missing file(s) in linked remote HPC stack",
+                                    stack.missing_path_count
+                                )
+                            });
+                            StageQcStatus::Block
+                        } else if stack.mintpy_ready {
+                            info_notes.push(
+                                "Remote SSH/SLURM HPC pullback verified (derived velocity.h5 or recommended_mintpy.cfg ready)."
+                                    .to_owned(),
+                            );
+                            StageQcStatus::Pass
+                        } else {
+                            warnings.push(
+                                "Remote SSH/SLURM HPC pullback contains QC summary/quicklooks only (e.g. ISCE3 COMPASS); direct MintPy inversion requires derived velocity.h5 or handoff cfg."
+                                    .to_owned(),
+                            );
+                            StageQcStatus::Warn
+                        }
+                    } else if stack.corrupt_count > 0
                         || stack.missing_path_count > 0
                         || !stack.mintpy_ready
                     {

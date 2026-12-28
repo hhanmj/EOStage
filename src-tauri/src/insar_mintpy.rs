@@ -1267,6 +1267,22 @@ pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path
     if cfg_is_nisar {
         return locate_effective_input_root_for_source(input_dir, workspace_dir, true);
     }
+    let handoff_path = workspace_dir.join("mintpy_handoff.json");
+    if let Ok(raw) = fs::read_to_string(&handoff_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(stack_dir) = val
+                .get("stack_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(stack_dir);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+    }
     let aligned = workspace_dir.join("aligned");
     if aligned.join("clip_manifest.json").is_file() {
         return aligned;
@@ -3977,7 +3993,24 @@ pub fn query_result(
 
     let allow_temp = cfg!(test);
     let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
-    let mintpy_dir = ws.join("mintpy");
+    let mintpy_dir = {
+        let standard = ws.join("mintpy");
+        if standard.is_dir() {
+            standard
+        } else {
+            fs::read_to_string(ws.join("mintpy_handoff.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|val| {
+                    val.get("direct_velocity_h5")
+                        .and_then(|v| v.as_str())
+                        .map(PathBuf::from)
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .filter(|p| p.is_dir())
+                })
+                .unwrap_or(standard)
+        }
+    };
     let derived_dir = mintpy_dir.join("derived");
     let req_uid = format!(
         "{}_{}",

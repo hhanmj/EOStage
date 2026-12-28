@@ -4073,6 +4073,52 @@ fn card_snapshot(
             });
             Ok((snapshot, "hyp3".to_owned(), serde_json::Map::new()))
         }
+        Some(
+            tool @ ("remote_compute_submit_slurm"
+            | "remote_compute_cancel_slurm"
+            | "remote_compute_pullback_results"),
+        ) => {
+            let profile_id = input
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let run_id = input.get("run_id").and_then(Value::as_str).unwrap_or("");
+            let job_id = input.get("job_id").and_then(Value::as_str);
+            let pullback_mb = input.get("estimated_pullback_mb").and_then(Value::as_f64);
+            let estimated_bytes = pullback_mb
+                .filter(|mb| mb.is_finite() && *mb >= 0.0)
+                .map(|mb| (mb * 1024.0 * 1024.0).round() as u64);
+            let snapshot = json!({
+                "kind": "extension_remote_compute",
+                "tool_id": tool,
+                "source": "remote_compute",
+                "profile_id": profile_id,
+                "run_id": run_id,
+                "job_id": job_id,
+                "estimated_core_hours": input.get("estimated_core_hours").cloned().unwrap_or(Value::Null),
+                "estimated_gpu_hours": input.get("estimated_gpu_hours").cloned().unwrap_or(Value::Null),
+                "estimated_pullback_mb": input.get("estimated_pullback_mb").cloned().unwrap_or(Value::Null),
+                "zone_r_stays_remote": true,
+                "raw_slc_pullback_forbidden": true,
+                "expected_plan_digest_sha256": input.get("expected_plan_digest_sha256").cloned().unwrap_or(Value::Null),
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{tool}: {profile_id}/{run_id}"),
+                },
+                "estimated_bytes": estimated_bytes,
+                "output_dir": Value::Null,
+                "result_count": 1,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((
+                snapshot,
+                "remote_compute".to_owned(),
+                serde_json::Map::new(),
+            ))
+        }
         Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
             let snapshot = json!({
                 "source": "local_files",
@@ -9561,7 +9607,14 @@ where
                 .application_extension_tool_is_read_only(&call.name);
         if is_side_effect_download_extension_tool(&call.name, &call.arguments)
             || is_side_effect_geo_vector_tool(&call.name)
-            || matches!(call.name.as_str(), "hyp3_submit_jobs" | "hyp3_download_job")
+            || matches!(
+                call.name.as_str(),
+                "hyp3_submit_jobs"
+                    | "hyp3_download_job"
+                    | "remote_compute_submit_slurm"
+                    | "remote_compute_cancel_slurm"
+                    | "remote_compute_pullback_results"
+            )
             || (web_tainted && is_mutating_mcp)
         {
             let mode = self.host.effective_mode(&self.session_id);
@@ -9604,6 +9657,17 @@ where
                     "requires_user_confirmation",
                     "HyP3 付费提交与产物下载必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
                     "请说明作业参数与额度或下载产物，并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
+                ))
+            } else if matches!(
+                call.name.as_str(),
+                "remote_compute_submit_slurm"
+                    | "remote_compute_cancel_slurm"
+                    | "remote_compute_pullback_results"
+            ) {
+                Some((
+                    "requires_user_confirmation",
+                    "远端 SSH/SLURM 作业提交、取消与产物回传属于外部算力副作用操作，必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
+                    "请先说明目标集群、预估核时/GPU 小时或回传体积（Zone R 原始 SLC 留在远端不回传），并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
                 ))
             } else if web_tainted {
                 Some((
@@ -16886,7 +16950,14 @@ where
                     // display annotation: freeze it in the persisted step as
                     // well as the digest/card so later preference changes
                     // cannot retarget an approved paid write.
-                    if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+                    if matches!(
+                        tool_id,
+                        "hyp3_submit_jobs"
+                            | "hyp3_download_job"
+                            | "remote_compute_submit_slurm"
+                            | "remote_compute_cancel_slurm"
+                            | "remote_compute_pullback_results"
+                    ) {
                         if let Some(obj) = input.as_object_mut() {
                             for (k, v) in ann {
                                 obj.insert(k.clone(), v.clone());

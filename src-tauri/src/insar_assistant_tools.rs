@@ -140,8 +140,12 @@ impl InsarAssistantRuntime {
         self
     }
 
+    pub fn current_event_emitter(&self) -> Option<InsarEventEmitter> {
+        self.emitter.lock().ok().and_then(|s| s.clone())
+    }
+
     pub fn emit(&self, event: &str, payload: Value) {
-        let emitter_opt = self.emitter.lock().ok().and_then(|s| s.clone());
+        let emitter_opt = self.current_event_emitter();
         if let Some(emit_fn) = emitter_opt {
             emit_fn(event, payload);
         }

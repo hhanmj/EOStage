@@ -161,11 +161,48 @@ impl RemoteJobLedger {
             .collect()
     }
 
+    pub fn has_active_jobs_for_profile(&self, profile_id: &str) -> bool {
+        self.data
+            .jobs
+            .values()
+            .any(|r| r.profile_id == profile_id && !r.state.is_terminal())
+    }
+
+    pub fn find_for_pullback(
+        &self,
+        profile_id: &str,
+        job_id: &str,
+        run_id: &str,
+    ) -> Option<&RemoteJobRecord> {
+        self.data.jobs.values().find(|r| {
+            r.profile_id == profile_id
+                && r.run_id == run_id
+                && (r.slurm_job_id.as_deref() == Some(job_id)
+                    || r.client_submission_token == job_id)
+        })
+    }
+
     pub fn upsert_and_save(&mut self, record: RemoteJobRecord) -> Result<(), LedgerError> {
         self.data
             .jobs
             .insert(record.client_submission_token.clone(), record);
         self.save_atomic()
+    }
+
+    pub fn update_record_and_save(
+        &mut self,
+        token: &str,
+        updater: impl FnOnce(&mut RemoteJobRecord),
+    ) -> Result<RemoteJobRecord, LedgerError> {
+        let rec = self
+            .data
+            .jobs
+            .get_mut(token)
+            .ok_or_else(|| LedgerError::NotFound(token.to_owned()))?;
+        updater(rec);
+        let updated = rec.clone();
+        self.save_atomic()?;
+        Ok(updated)
     }
 
     pub fn record_reconnect(

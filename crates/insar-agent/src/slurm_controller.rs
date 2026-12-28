@@ -225,10 +225,13 @@ fn aggregate_slurm_records(records: &[SlurmJobStatusRecord]) -> Option<SlurmJobS
     best
 }
 
+pub type SharedRemoteJobLedger = Arc<Mutex<RemoteJobLedger>>;
+pub type SharedTokenLocks = Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>;
+
 pub struct SlurmJobController {
     transport: Arc<dyn RemoteTransportExecutor>,
-    ledger: Mutex<RemoteJobLedger>,
-    in_flight_tokens: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    ledger: SharedRemoteJobLedger,
+    in_flight_tokens: SharedTokenLocks,
     remote_user: String,
     cmd_timeout: Duration,
 }
@@ -239,17 +242,36 @@ impl SlurmJobController {
         ledger: RemoteJobLedger,
         remote_user: impl Into<String>,
     ) -> Result<Self, SCE> {
+        Self::with_shared_state(
+            transport,
+            Arc::new(Mutex::new(ledger)),
+            Arc::new(Mutex::new(BTreeMap::new())),
+            remote_user,
+        )
+    }
+
+    pub fn with_shared_state(
+        transport: Arc<dyn RemoteTransportExecutor>,
+        ledger: SharedRemoteJobLedger,
+        in_flight_tokens: SharedTokenLocks,
+        remote_user: impl Into<String>,
+    ) -> Result<Self, SCE> {
         let remote_user = remote_user.into();
         if !is_valid_ssh_username(&remote_user) {
             return Err(SCE::InvalidRequest("invalid remote_user".to_owned()));
         }
         Ok(Self {
             transport,
-            ledger: Mutex::new(ledger),
-            in_flight_tokens: Mutex::new(BTreeMap::new()),
+            ledger,
+            in_flight_tokens,
             remote_user,
             cmd_timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    pub fn with_cmd_timeout(mut self, timeout: Duration) -> Self {
+        self.cmd_timeout = timeout.max(Duration::from_secs(1));
+        self
     }
 
     fn token_mutex(&self, token: &str) -> Arc<Mutex<()>> {

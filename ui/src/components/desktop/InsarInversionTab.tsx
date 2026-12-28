@@ -317,6 +317,10 @@ function manifestSourceLabelKey(kind: IfgSourceKind) {
       return "panels.hyp3.manifestSourceEgms" as const;
     case "local_isce":
       return "panels.hyp3.manifestSourceIsce" as const;
+    case "remote_hpc":
+      return "panels.hyp3.manifestSourceRemoteHpc" as const;
+    default:
+      return "panels.hyp3.manifestSourceLocal" as const;
   }
 }
 

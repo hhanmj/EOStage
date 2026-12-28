@@ -901,7 +901,12 @@ WGS84_E2 = 2.0 * WGS84_F - WGS84_F * WGS84_F
 WGS84_B = WGS84_A * (1.0 - WGS84_F)
 ALLOWED_EXTS = {{".json", ".txt", ".cfg", ".yaml", ".yml", ".png", ".tif", ".tiff", ".vrt", ".csv", ".log"}}
 DENYLIST_EXTS = {{"slc", "rslc", "cslc", "zip", "safe", "tar", "gz", "tgz", "bz2", "xz", "nc", "raw", "bin", "img"}}
-DERIVED_H5_ALLOWLIST = {{"velocity.h5", "temporalcoherence.h5"}}
+DERIVED_H5_ALLOWLIST = {{
+    "velocity.h5",
+    "geo_velocity.h5",
+    "temporalcoherence.h5",
+    "geo_temporalcoherence.h5",
+}}
 WINDOWS_RESERVED_STEMS = {{
     "con", "prn", "aux", "nul",
     "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",

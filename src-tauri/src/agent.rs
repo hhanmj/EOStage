@@ -1492,7 +1492,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         session_id: &str,
         run_id: &str,
     ) -> Option<Result<Value, ErrorClass>> {
-        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
+            || crate::remote_compute_agent_tools::is_side_effect(tool_id)
+        {
             let Some(plan_id) = input
                 .get("_eostage_approval_plan_id")
                 .and_then(Value::as_str)
@@ -1838,13 +1840,21 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if tool_id.starts_with("remote_compute_")
             && crate::remote_compute_agent_tools::is_remote_compute_tool(tool_id)
         {
-            if let Some(denied) = crate::remote_compute_agent_tools::validate_input(tool_id, input)
+            if let Some(denied) =
+                crate::remote_compute_agent_tools::validate_execution_input(tool_id, input)
             {
                 return Some(Ok(denied));
             }
             let clean = if crate::remote_compute_agent_tools::is_side_effect(tool_id) {
                 match self.verify_persisted_extension_approval(tool_id, input) {
-                    Ok(value) => value,
+                    Ok(mut value) => {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove(
+                                crate::remote_compute_agent_tools::REMOTE_COMPUTE_PLAN_DIGEST_FIELD,
+                            );
+                        }
+                        value
+                    }
                     Err(denied) => return Some(Ok(denied)),
                 }
             } else {
@@ -1852,6 +1862,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 if let Some(obj) = clean.as_object_mut() {
                     obj.remove("_eostage_approval_plan_id");
                     obj.remove(crate::insar_assistant_tools::PLAN_DIGEST_FIELD);
+                    obj.remove(crate::remote_compute_agent_tools::REMOTE_COMPUTE_PLAN_DIGEST_FIELD);
                 }
                 clean
             };
@@ -9676,6 +9687,93 @@ mod tests {
             let result = svc.application_call_extension_tool("hyp3_list_jobs", &json!({"limit":1}));
             assert!(result.is_some(), "handled inside Tokio without panic");
         });
+        svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_compute_approval_blocks_direct_call_wrong_session_and_tampered_digest() {
+        let (root, svc) = hyp3_test_service();
+        let raw_submit = json!({
+            "profile_id": "hpc-test",
+            "engine": "isce2_tops_stack",
+            "project_id": "proj-1",
+            "run_id": "run-1",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [30.0, 31.0, 100.0, 101.0],
+            "zone_r_slc_dir": "/data/slc",
+            "zone_r_dem_path": "/data/dem.wgs84",
+            "zone_w_run_dir": "/scratch/u/run-1",
+            "slurm_partition": "gpu",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 1,
+            "walltime_hours": 4,
+            "expected_plan_digest_sha256": "deadbeef"
+        });
+        // 1. Direct call without approval / frozen plan digest is rejected immediately.
+        let unapproved = svc
+            .application_call_extension_tool("remote_compute_submit_slurm", &raw_submit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unapproved["ok"], false);
+        assert_eq!(unapproved["code"], "ERR_APPROVAL_REQUIRED");
+
+        // 2. Annotate via propose_plan -> freezes resource estimates & tamper-proof digest.
+        let ann = svc
+            .application_annotate_extension_plan_step("remote_compute_submit_slurm", &raw_submit)
+            .unwrap()
+            .expect("remote_compute_submit_slurm must annotate plan step");
+        assert_eq!(ann["zone_r_stays_remote"], json!(true));
+        assert_eq!(ann["raw_slc_pullback_forbidden"], json!(true));
+        assert_eq!(ann["estimated_core_hours"], json!(32.0));
+        assert_eq!(ann["estimated_gpu_hours"], json!(4.0));
+        assert_eq!(ann["expected_plan_digest_sha256"], json!("deadbeef"));
+        let mut annotated = raw_submit.clone();
+        for (k, v) in ann {
+            annotated.as_object_mut().unwrap().insert(k, v);
+        }
+
+        // 3. Persist approval and verify wrong-session is blocked.
+        let approved =
+            approve_test_extension_call(&svc, "remote_compute_submit_slurm", annotated.clone());
+        let wrong_session = svc
+            .application_call_extension_tool_for_session(
+                "remote_compute_submit_slurm",
+                &approved,
+                "other-session",
+                "other-run",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrong_session["code"], "AGENT_APPROVAL_REQUIRED");
+
+        // 4. Tampering with any argument after approval is rejected by digest check.
+        let mut tampered = approved.clone();
+        tampered["walltime_hours"] = json!(99);
+        let denied = svc
+            .application_call_extension_tool_for_session(
+                "remote_compute_submit_slurm",
+                &tampered,
+                "test-sess",
+                "test-run",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["code"], "ERR_PLAN_DIGEST_MISMATCH");
+
+        // 5. Valid session & untampered args pass approval gate and reach runtime (missing profile).
+        let authorized = svc
+            .application_call_extension_tool_for_session(
+                "remote_compute_submit_slurm",
+                &approved,
+                "test-sess",
+                "test-run",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorized["code"], "REMOTE_PROFILE_NOT_FOUND");
+
         svc.inner.0.shutdown().ok();
         std::fs::remove_dir_all(root).unwrap();
     }

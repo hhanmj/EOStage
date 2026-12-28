@@ -274,8 +274,13 @@ impl IfgManifestRuntimeState {
         mintpy_ready: bool,
     ) -> Result<String, ShellError> {
         let now = now_rfc3339();
-        let stack_dir_str = stack_dir.to_string_lossy().into_owned();
-        let handoff_dir_str = handoff_dir.to_string_lossy().into_owned();
+        let norm = |p: &Path| {
+            let raw = p.to_string_lossy();
+            crate::workspace_commands::strip_windows_verbatim_disk_prefix(&raw)
+                .unwrap_or_else(|_| raw.into_owned())
+        };
+        let stack_dir_str = norm(stack_dir);
+        let handoff_dir_str = norm(handoff_dir);
         let stack = IfgStackRecord {
             stack_id: stack_id.to_owned(),
             name: display_name.to_owned(),
@@ -299,7 +304,7 @@ impl IfgManifestRuntimeState {
             display_name: display_name.to_owned(),
             original_zip_path: None,
             unpacked_dir: Some(stack_dir_str),
-            product_file_path: primary_product_path.map(|p| p.to_string_lossy().into_owned()),
+            product_file_path: primary_product_path.map(norm),
             product_level_tag: Some("REMOTE_HPC".to_owned()),
             checksum_sha256: None,
             size_bytes: total_bytes,
@@ -764,6 +769,103 @@ impl IfgManifestRuntimeState {
                 warnings: vec![
                     "NISAR L2 GUNW 直通模式：跳过 HyP3 ZIP 解包，运行反演时将自动执行 HDF5 适配与电离层改正。".to_owned(),
                 ],
+            });
+        }
+
+        if stack_rec.source_kind == IfgSourceKind::RemoteHpc {
+            let stack_dir_str = stack_rec
+                .root_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| shell_err("IFG_DIR_NOT_FOUND", "远端 HPC 回传栈缺少本地落盘目录。"))?
+                .to_owned();
+            let handoff_dir_str = req
+                .workspace_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    stack_rec
+                        .workspace_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| stack_dir_str.clone());
+            let stack_path = PathBuf::from(&stack_dir_str);
+            let handoff_path = PathBuf::from(&handoff_dir_str);
+            let cfg_candidate = handoff_path.join("recommended_mintpy.cfg");
+            let derived_dir = stack_path.join("derived");
+            let has_direct_velocity = derived_dir.join("velocity.h5").is_file()
+                || derived_dir.join("geo_velocity.h5").is_file()
+                || stack_products.iter().any(|p| {
+                    p.product_file_path.as_deref().is_some_and(|fp| {
+                        let low = fp.to_ascii_lowercase();
+                        (low.ends_with("velocity.h5") || low.ends_with("geo_velocity.h5"))
+                            && Path::new(fp).is_file()
+                    })
+                });
+            let has_cfg = cfg_candidate.is_file();
+            if !has_direct_velocity && !has_cfg {
+                return Err(shell_err(
+                    "IFG_REMOTE_HPC_HANDOFF_ONLY",
+                    "当前远端 HPC 回传仅包含 QC 摘要与快视图像（例如 ISCE3 COMPASS mintpy_load_processor=none），未包含可直接反演的 MintPy 配置或成品 velocity.h5。",
+                ));
+            }
+            let canon_ws = fs::canonicalize(&handoff_path).unwrap_or(handoff_path);
+            let canon_ws_raw = canon_ws.to_string_lossy();
+            let canon_ws_str =
+                crate::workspace_commands::strip_windows_verbatim_disk_prefix(&canon_ws_raw)
+                    .unwrap_or_else(|_| canon_ws_raw.into_owned());
+            let now = now_rfc3339();
+            {
+                let _guard = self
+                    .io_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut store = load_manifest_store_unlocked(data_dir)?;
+                stack_rec.workspace_dir = Some(canon_ws_str.clone());
+                stack_rec.updated_at = now;
+                upsert_stack_record(&mut store.stacks, stack_rec);
+                store.materialized_workspaces.retain(|w| w != &canon_ws_str);
+                store
+                    .materialized_workspaces
+                    .insert(0, canon_ws_str.clone());
+                store
+                    .materialized_workspaces
+                    .truncate(MAX_MATERIALIZED_WORKSPACES);
+                write_atomic_json(&data_dir.join(IFG_MANIFEST_FILENAME), &store)?;
+            }
+            let cfg_str = if has_cfg {
+                let raw = cfg_candidate.to_string_lossy();
+                crate::workspace_commands::strip_windows_verbatim_disk_prefix(&raw)
+                    .unwrap_or_else(|_| raw.into_owned())
+            } else {
+                String::new()
+            };
+            let warning = if has_direct_velocity {
+                "远端 SSH/SLURM HPC 直通模式：检测到成品 velocity.h5 / geo_velocity.h5，跳过本地 GeoTIFF 解包，可直接用于时序查看与地图叠加。".to_owned()
+            } else {
+                "远端 SSH/SLURM HPC 交接模式：已就绪 recommended_mintpy.cfg，跳过本地 GeoTIFF 解包。".to_owned()
+            };
+            return Ok(IfgPrepareWorkspaceResult {
+                stack_id: stack_id.to_owned(),
+                effective_input_dir: stack_dir_str,
+                workspace_dir: canon_ws_str,
+                unpacked_pair_count: stack_products.len().max(1),
+                total_pair_count: stack_products.len().max(1),
+                valid_bperp_count: 0,
+                cfg_path: cfg_str,
+                prep_script_path: String::new(),
+                bperp_file_path: String::new(),
+                plot_script_path: String::new(),
+                run_script_sh_path: String::new(),
+                run_script_ps1_path: String::new(),
+                generated_files: Vec::new(),
+                warnings: vec![warning],
             });
         }
 
@@ -3230,6 +3332,7 @@ fn summarize_stack(stack: &IfgStackRecord, all_products: &[IfgProductEntry]) -> 
     }
     if !is_external_format
         && stack.source_kind != IfgSourceKind::NisarGunw
+        && stack.source_kind != IfgSourceKind::RemoteHpc
         && !has_conncomp_all
         && ready_product_count > 0
     {
@@ -3287,6 +3390,14 @@ fn summarize_stack(stack: &IfgStackRecord, all_products: &[IfgProductEntry]) -> 
         }
         IfgSourceKind::AriaGunw => {
             warnings.push("ARIA S1 GUNW NetCDF4 产品（~90 m EPSG:4326）：注意其电离层 (~1 km)、固体潮 (0.1°) 与 HRRR 对流层 (0.05°) 改正层分辨率各异，需通过 MintPy `processor = aria` 读取。".to_owned());
+        }
+        IfgSourceKind::RemoteHpc => {
+            let any_mintpy_ready = products.iter().any(|p| p.layers.mintpy_ready);
+            if any_mintpy_ready {
+                warnings.push("远端 SSH/SLURM HPC 回传栈：已通过 Zone L 校验落盘，可直接读取衍生 velocity.h5 或通过 recommended_mintpy.cfg 衔接 MintPy，无需本地 GeoTIFF 解包。".to_owned());
+            } else {
+                warnings.push("远端 SSH/SLURM HPC 回传栈仅含 QC 摘要与快视图（例如 ISCE3 COMPASS），不包含直接 MintPy 输入；请按交接提示继续处理。".to_owned());
+            }
         }
         _ => {}
     }

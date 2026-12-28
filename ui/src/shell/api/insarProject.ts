@@ -12,7 +12,8 @@ export type InsarL2EngineKind =
   | "rust_local"
   | "hyp3_cloud"
   | "nisar_l2_local"
-  | "external_ingest";
+  | "external_ingest"
+  | "remote_ssh_slurm";
 
 export type InsarEngineSupportState = "executable" | "planned_l2";
 
@@ -727,14 +728,15 @@ export interface InsarProjectUpdatedEvent {
     | "configured"
     | "local_dinsar_done"
     | "local_sbas_done"
-    | "mintpy_done";
+    | "mintpy_done"
+    | "remote_hpc_pullback_done";
   run_id?: string | null;
   timestamp_ms: number;
 }
 
 export interface InsarMapOverlayReadyEvent {
   project_id: string;
-  source_kind: "local_burst_dinsar" | "local_sbas_mintpy";
+  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc";
   layer_kind: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
   run_id?: string | null;
 }

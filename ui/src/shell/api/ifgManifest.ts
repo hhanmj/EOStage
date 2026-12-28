@@ -12,7 +12,8 @@ export type IfgSourceKind =
   | "nisar_gunw"
   | "opera"
   | "egms"
-  | "local_isce";
+  | "local_isce"
+  | "remote_hpc";
 
 export type IfgProductFamily = "interferogram_stack" | "displacement_product";
 

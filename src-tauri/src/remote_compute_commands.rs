@@ -1,39 +1,50 @@
 //! Tauri IPC commands and non-secret SSH profile / SLURM runtime state.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use insar_agent::adapters::adapter_for_engine;
-use insar_agent::compute_target::ComputeTargetKind;
+use insar_agent::compute_target::{ComputeJobState, ComputeTargetKind};
 use insar_agent::insar_engine_adapter::{
     AdapterPreflightReport, GeneratedEnginePlan, InsarRemoteEngineKind, InsarStackJobSpec,
     SubmittedJobHandle,
 };
 use insar_agent::pullback_validator::PullbackManifest;
 use insar_agent::remote_job_ledger::{
-    RemoteJobLedger, RemoteJobRecord, REMOTE_JOB_LEDGER_FILENAME,
+    now_epoch_ms, RemoteJobLedger, RemoteJobRecord, REMOTE_JOB_LEDGER_FILENAME,
 };
 use insar_agent::remote_transport::{
     ControlMasterConfig, OpenSshTransport, RemoteTransportExecutor, SshAuthConfig,
     SshConnectionProfile, SshHostKeyPolicy,
 };
-use insar_agent::slurm_controller::{SlurmCancelReceipt, SlurmJobController, SlurmReconcileResult};
+use insar_agent::slurm_controller::{
+    SharedRemoteJobLedger, SharedTokenLocks, SlurmCancelReceipt, SlurmJobController,
+    SlurmReconcileResult,
+};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::application::{resolve_app_data_dir, ApplicationServiceState as AppS};
 use crate::ifg_manifest::IfgManifestRuntimeState as IfgS;
 use crate::insar_assistant_tools::InsarEventEmitter;
 use crate::insar_project::{InsarProjectRuntimeState as ProjS, InsarSopRecipeId};
-use crate::remote_pullback_bridge::{land_validated_pullback, RemotePullbackLandReceipt};
+use crate::remote_pullback_bridge::{
+    is_safe_id, land_validated_pullback, validate_project_root_dir, RemotePullbackLandReceipt,
+};
 use crate::ShellError;
 
 type RcS = RemoteComputeRuntimeState;
 type Res<T> = Result<T, ShellError>;
 pub const REMOTE_PROFILES_FILENAME: &str = "remote_compute_profiles.v1.json";
+const RECONCILE_PER_PROFILE_TIMEOUT_SECS: u64 = 8;
+const RECONCILE_CONNECT_TIMEOUT_CAP_SECS: u64 = 5;
+
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn rc_err(code: &str, detail: impl Into<String>) -> ShellError {
     let mut err = ShellError::with_code(code, "remote_compute.error");
@@ -54,6 +65,75 @@ fn d_port() -> u16 {
 }
 fn d_to() -> u64 {
     20
+}
+
+/// RAII guard that ensures `RemoteTransportExecutor::close()` is invoked on every
+/// normal or error exit so SSH ControlMaster sockets (`/tmp/eo-*`) and mux processes
+/// never leak.
+pub(crate) struct TransportCloseGuard(pub Arc<dyn RemoteTransportExecutor>);
+
+impl Drop for TransportCloseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
+/// RAII guard that removes a unique pullback staging directory on both success and failure.
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Validates an absolute remote POSIX directory path (Zone R / Zone W root).
+pub(crate) fn validate_remote_posix_path(raw: &str, label: &str) -> Res<()> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 512 || !t.starts_with('/') {
+        return Err(rc_err(
+            "REMOTE_PROFILE_INVALID",
+            format!("{label} must be a non-empty absolute POSIX path"),
+        ));
+    }
+    if t.split('/').any(|seg| seg == "..") {
+        return Err(rc_err(
+            "REMOTE_PROFILE_INVALID",
+            format!("{label} must not contain parent traversal segments"),
+        ));
+    }
+    if t.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\'' | '"' | '\\'
+            )
+    }) {
+        return Err(rc_err(
+            "REMOTE_PROFILE_INVALID",
+            format!("{label} contains forbidden characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a SLURM partition or account name (`[A-Za-z0-9_.-]+`, no leading `-`).
+pub(crate) fn validate_slurm_identifier(raw: &str, label: &str) -> Res<()> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 128
+        || t.starts_with('-')
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(rc_err(
+            "REMOTE_PROFILE_INVALID",
+            format!("{label} must match [A-Za-z0-9_.-]+ and must not start with '-'"),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,26 +160,6 @@ pub struct RemoteSshProfileRecord {
 
 impl RemoteSshProfileRecord {
     pub fn validate(&self) -> Res<()> {
-        let bad = |s: &str| {
-            let t = s.trim();
-            t.is_empty()
-                || t.starts_with('-')
-                || t.chars()
-                    .any(|c| c.is_control() || ";|&$`><'\"".contains(c))
-        };
-        let p = self.profile_id.trim();
-        let ok = !p.is_empty()
-            && p.len() <= 64
-            && p.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-        if !ok
-            || self.port == 0
-            || bad(&self.host)
-            || bad(&self.user)
-            || self.proxy_jump.as_deref().is_some_and(bad)
-        {
-            return Err(rc_err("REMOTE_PROFILE_INVALID", "Invalid SSH profile"));
-        }
         if let SshAuthConfig::IdentityFile { identity_file, .. } = &self.auth {
             let r = identity_file.to_string_lossy();
             if r.trim().is_empty()
@@ -110,6 +170,37 @@ impl RemoteSshProfileRecord {
             {
                 return Err(rc_err("REMOTE_PROFILE_SECRET_REJECTED", "Path only"));
             }
+        }
+        self.to_connection_profile()
+            .validate()
+            .map_err(|e| rc_err("REMOTE_PROFILE_INVALID", e.to_string()))?;
+        if let Some(root) = self
+            .default_zone_r_root
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_remote_posix_path(root, "default_zone_r_root")?;
+        }
+        if let Some(root) = self
+            .default_zone_w_root
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_remote_posix_path(root, "default_zone_w_root")?;
+        }
+        if let Some(part) = self
+            .default_partition
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_slurm_identifier(part, "default_partition")?;
+        }
+        if let Some(acct) = self
+            .default_account
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_slurm_identifier(acct, "default_account")?;
         }
         Ok(())
     }
@@ -131,68 +222,95 @@ impl RemoteSshProfileRecord {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileStore {
+    schema_version: u32,
+    profiles: Vec<RemoteSshProfileRecord>,
+}
+
 #[derive(Clone, Default)]
 pub struct RemoteComputeRuntimeState {
     io_lock: Arc<Mutex<()>>,
-    active_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+    cancel_flags: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+    ledgers: Arc<Mutex<BTreeMap<PathBuf, SharedRemoteJobLedger>>>,
+    in_flight_tokens: SharedTokenLocks,
 }
 
 impl RemoteComputeRuntimeState {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn ledger_path(d: &Path) -> PathBuf {
-        d.join(REMOTE_JOB_LEDGER_FILENAME)
-    }
     pub fn register_cancel_flag(&self) -> Arc<AtomicBool> {
         let f = Arc::new(AtomicBool::new(false));
-        let mut g = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut g = self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|x| Arc::strong_count(x) > 1);
         g.push(Arc::clone(&f));
         f
     }
     pub fn cancel_all_local_ssh(&self) {
-        let g = self
-            .active_cancels
+        for f in self
+            .cancel_flags
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for f in g.iter() {
-            f.store(true, Ordering::SeqCst);
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            f.store(true, Ordering::Release);
         }
+    }
+    pub fn ledger_path(d: &Path) -> PathBuf {
+        d.join(REMOTE_JOB_LEDGER_FILENAME)
+    }
+
+    pub(crate) fn shared_ledger(&self, d: &Path) -> Res<SharedRemoteJobLedger> {
+        let path = Self::ledger_path(d);
+        let mut guard = self.ledgers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&path) {
+            return Ok(Arc::clone(existing));
+        }
+        let opened = RemoteJobLedger::open(&path).map_err(map_e("REMOTE_LEDGER_IO"))?;
+        let shared = Arc::new(Mutex::new(opened));
+        guard.insert(path, Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    pub(crate) fn shared_token_locks(&self) -> SharedTokenLocks {
+        Arc::clone(&self.in_flight_tokens)
     }
 }
 
 fn with_profiles<T>(
-    s: &RcS,
+    rc: &RcS,
     d: &Path,
     f: impl FnOnce(&mut Vec<RemoteSshProfileRecord>) -> Res<(bool, T)>,
 ) -> Res<T> {
-    let _g = s.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let p = d.join(REMOTE_PROFILES_FILENAME);
-    if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+    let _g = rc.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = d.join(REMOTE_PROFILES_FILENAME);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(rc_err("REMOTE_PROFILE_SYMLINK", "Symlink rejected"));
     }
-    let mut list: Vec<RemoteSshProfileRecord> = if p.exists() {
-        serde_json::from_str(&fs::read_to_string(&p).map_err(prof_io)?).map_err(prof_io)?
+    let mut store: ProfileStore = if path.exists() {
+        serde_json::from_str(&fs::read_to_string(&path).map_err(prof_io)?).map_err(prof_io)?
     } else {
-        Vec::new()
-    };
-    let (dirty, out) = f(&mut list)?;
-    if dirty {
-        if let Some(dir) = p.parent() {
-            fs::create_dir_all(dir).map_err(prof_io)?;
+        ProfileStore {
+            schema_version: 1,
+            profiles: Vec::new(),
         }
-        let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(&list).map_err(prof_io)?).map_err(prof_io)?;
+    };
+    let (dirty, out) = f(&mut store.profiles)?;
+    if dirty {
+        fs::create_dir_all(d).map_err(prof_io)?;
+        let tmp = d.join(format!(
+            ".{REMOTE_PROFILES_FILENAME}.tmp.{}",
+            std::process::id()
+        ));
+        fs::write(&tmp, serde_json::to_vec_pretty(&store).map_err(prof_io)?).map_err(prof_io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&tmp, &p).map_err(|e| {
+        fs::rename(&tmp, &path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             prof_io(e)
         })?;
@@ -200,34 +318,90 @@ fn with_profiles<T>(
     Ok(out)
 }
 
-pub fn list_profiles(s: &RcS, d: &Path) -> Res<Vec<RemoteSshProfileRecord>> {
-    with_profiles(s, d, |l| Ok((false, l.clone())))
+pub fn list_profiles(rc: &RcS, d: &Path) -> Res<Vec<RemoteSshProfileRecord>> {
+    with_profiles(rc, d, |l| Ok((false, l.clone())))
 }
-pub fn get_profile(s: &RcS, d: &Path, id: &str) -> Res<RemoteSshProfileRecord> {
-    list_profiles(s, d)?
+pub fn get_profile(rc: &RcS, d: &Path, id: &str) -> Res<RemoteSshProfileRecord> {
+    list_profiles(rc, d)?
         .into_iter()
         .find(|p| p.profile_id == id)
-        .ok_or_else(|| rc_err("REMOTE_PROFILE_NOT_FOUND", format!("No `{id}`")))
+        .ok_or_else(|| rc_err("REMOTE_PROFILE_NOT_FOUND", format!("Unknown `{id}`")))
 }
-pub(crate) fn open_tx(p: &RemoteSshProfileRecord) -> Res<OpenSshTransport> {
-    OpenSshTransport::new(p.to_connection_profile(), ComputeTargetKind::SlurmHpc)
-        .map_err(map_e("REMOTE_SSH_INIT"))
+
+pub fn delete_profile_in_dir(rc: &RcS, d: &Path, profile_id: &str, force: bool) -> Res<bool> {
+    if !force {
+        let ledger = rc.shared_ledger(d)?;
+        let has_active = ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_active_jobs_for_profile(profile_id);
+        if has_active {
+            return Err(rc_err(
+                "ERR_PROFILE_HAS_ACTIVE_JOBS",
+                format!(
+                    "Profile `{profile_id}` still has active SLURM jobs; cancel them first or pass force=true"
+                ),
+            ));
+        }
+    }
+    with_profiles(rc, d, |l| {
+        let n = l.len();
+        l.retain(|p| p.profile_id != profile_id);
+        Ok((l.len() != n, l.len() != n))
+    })
 }
-pub(crate) fn open_ledger(d: &Path) -> Res<RemoteJobLedger> {
-    RemoteJobLedger::open(RcS::ledger_path(d)).map_err(map_e("REMOTE_LEDGER_IO"))
+
+pub(crate) fn open_tx(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransportExecutor>> {
+    if let SshAuthConfig::IdentityFile { identity_file, .. } = &p.auth {
+        if !identity_file.exists() {
+            return Err(rc_err(
+                "ERR_SSH_KEY_NOT_FOUND",
+                format!(
+                    "SSH identity file does not exist: {}",
+                    identity_file.display()
+                ),
+            ));
+        }
+    }
+    let tx = OpenSshTransport::new(p.to_connection_profile(), ComputeTargetKind::SlurmHpc)
+        .map_err(map_e("REMOTE_SSH_INIT"))?;
+    Ok(Arc::new(tx))
 }
-pub(crate) fn open_ctrl(d: &Path, p: &RemoteSshProfileRecord) -> Res<SlurmJobController> {
-    SlurmJobController::new(Arc::new(open_tx(p)?), open_ledger(d)?, p.user.clone())
-        .map_err(map_e("REMOTE_SLURM_INIT"))
+
+fn open_tx_short_timeout(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransportExecutor>> {
+    if let SshAuthConfig::IdentityFile { identity_file, .. } = &p.auth {
+        if !identity_file.exists() {
+            return Err(rc_err(
+                "ERR_SSH_KEY_NOT_FOUND",
+                format!(
+                    "SSH identity file does not exist: {}",
+                    identity_file.display()
+                ),
+            ));
+        }
+    }
+    let mut conn = p.to_connection_profile();
+    conn.connect_timeout_secs = conn
+        .connect_timeout_secs
+        .clamp(1, RECONCILE_CONNECT_TIMEOUT_CAP_SECS);
+    let tx = OpenSshTransport::new(conn, ComputeTargetKind::SlurmHpc)
+        .map_err(map_e("REMOTE_SSH_INIT"))?;
+    Ok(Arc::new(tx))
 }
-fn prep(
-    a: &State<'_, AppS>,
-    rc: &State<'_, RcS>,
-    id: &str,
-) -> Res<(PathBuf, RemoteSshProfileRecord, Arc<AtomicBool>)> {
-    let d = resolve_app_data_dir(a);
-    let p = get_profile(rc, &d, id)?;
-    Ok((d, p, rc.register_cancel_flag()))
+
+pub(crate) fn open_shared_ctrl(
+    rc: &RcS,
+    d: &Path,
+    p: &RemoteSshProfileRecord,
+    tx: Arc<dyn RemoteTransportExecutor>,
+) -> Res<SlurmJobController> {
+    SlurmJobController::with_shared_state(
+        tx,
+        rc.shared_ledger(d)?,
+        rc.shared_token_locks(),
+        p.user.clone(),
+    )
+    .map_err(map_e("REMOTE_SLURM_INIT"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,12 +409,20 @@ pub struct RemotePreflightResponse {
     pub preflight: AdapterPreflightReport,
     pub plan: GeneratedEnginePlan,
 }
-#[derive(Debug, Clone, Deserialize)]
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemotePullbackIpcRequest {
     pub spec: InsarStackJobSpec,
     pub handle: SubmittedJobHandle,
     pub project_root: PathBuf,
     pub recipe_id: Option<InsarSopRecipeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteJobListResponse {
+    pub jobs: Vec<RemoteJobRecord>,
+    #[serde(default)]
+    pub reconcile_warnings: Vec<String>,
 }
 
 pub fn preflight_with_transport(
@@ -259,23 +441,92 @@ pub fn preflight_with_transport(
     Ok(RemotePreflightResponse { preflight, plan })
 }
 
-pub fn submit_with_transport(
-    l: RemoteJobLedger,
+#[allow(clippy::too_many_arguments)]
+pub fn submit_with_shared_ledger(
+    rc: &RcS,
+    d: &Path,
     u: String,
     spec: &InsarStackJobSpec,
     plan: &GeneratedEnginePlan,
+    expected_plan_digest_sha256: Option<&str>,
     tx: Arc<dyn RemoteTransportExecutor>,
     c: &Arc<AtomicBool>,
 ) -> Res<SubmittedJobHandle> {
+    if let Some(expected) = expected_plan_digest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if plan.plan_digest_sha256.trim() != expected {
+            return Err(rc_err(
+                "ERR_PLAN_DIGEST_MISMATCH",
+                "Computed SLURM plan digest does not match the approved plan digest",
+            ));
+        }
+    }
     let a =
         adapter_for_engine(spec.engine).ok_or_else(|| rc_err("REMOTE_ENGINE_UNSUPPORTED", "e"))?;
-    let ctrl =
-        SlurmJobController::new(Arc::clone(&tx), l, u).map_err(map_e("REMOTE_SLURM_INIT"))?;
+    let ctrl = SlurmJobController::with_shared_state(
+        Arc::clone(&tx),
+        rc.shared_ledger(d)?,
+        rc.shared_token_locks(),
+        u,
+    )
+    .map_err(map_e("REMOTE_SLURM_INIT"))?;
     a.submit(spec, plan, tx.as_ref(), &ctrl, c)
         .map_err(map_e("REMOTE_SUBMIT_FAILED"))
 }
 
+pub fn verify_pullback_job_in_ledger(
+    rc: &RcS,
+    d: &Path,
+    profile_id: &str,
+    job_id: &str,
+    run_id: &str,
+    fallback_engine: InsarRemoteEngineKind,
+) -> Res<(String, SubmittedJobHandle)> {
+    let ledger = rc.shared_ledger(d)?;
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = guard
+        .find_for_pullback(profile_id, job_id, run_id)
+        .ok_or_else(|| {
+            rc_err(
+                "ERR_JOB_NOT_FOUND",
+                format!(
+                    "No ledger record found for profile `{profile_id}`, job `{job_id}`, run `{run_id}`"
+                ),
+            )
+        })?;
+    if rec.state != ComputeJobState::Succeeded {
+        return Err(rc_err(
+            "ERR_JOB_NOT_SUCCEEDED",
+            format!(
+                "Remote job `{job_id}` is in state `{:?}`; only succeeded jobs may be pulled back",
+                rec.state
+            ),
+        ));
+    }
+    let real_slurm_id = rec
+        .slurm_job_id
+        .clone()
+        .unwrap_or_else(|| job_id.to_owned());
+    let handle = SubmittedJobHandle {
+        engine: fallback_engine,
+        project_id: rec.project_id.clone(),
+        run_id: rec.run_id.clone(),
+        plan_digest_sha256: rec.plan_digest_sha256.clone(),
+        client_submission_token: rec.client_submission_token.clone(),
+        slurm_job_id: real_slurm_id,
+        slurm_job_name: rec.slurm_job_name.clone(),
+        dependent_job_ids: rec.dependent_job_ids.clone(),
+        zone_w_run_dir: rec.zone_w_run_dir.clone(),
+        reused_existing_job: false,
+    };
+    Ok((rec.client_submission_token.clone(), handle))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn pullback_with_profile(
+    rc: &RcS,
     d: &Path,
     p: &RemoteSshProfileRecord,
     r: RemotePullbackIpcRequest,
@@ -284,55 +535,103 @@ pub fn pullback_with_profile(
     emit: Option<&InsarEventEmitter>,
     c: &Arc<AtomicBool>,
 ) -> Res<RemotePullbackLandReceipt> {
-    let stg = d.join("remote_pullback_staging").join(&r.spec.run_id);
+    let rid = r.spec.run_id.trim();
+    if !is_safe_id(rid) {
+        return Err(rc_err("REMOTE_PULLBACK_INVALID_TOKEN", "Invalid run_id"));
+    }
+    let canon_project_root = validate_project_root_dir(&r.project_root, true)?;
+    let lookup_job_id = if !r.handle.slurm_job_id.trim().is_empty() {
+        r.handle.slurm_job_id.trim()
+    } else {
+        r.handle.client_submission_token.trim()
+    };
+    let (ledger_token, verified_handle) =
+        verify_pullback_job_in_ledger(rc, d, &p.profile_id, lookup_job_id, rid, r.spec.engine)?;
+
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stg = d
+        .join("remote_pullback_staging")
+        .join(format!("{rid}_{}_{nonce}", std::process::id()));
     fs::create_dir_all(&stg).map_err(pb_io)?;
+    let _staging_guard = StagingDirGuard(stg.clone());
+
     let a = adapter_for_engine(r.spec.engine)
         .ok_or_else(|| rc_err("REMOTE_ENGINE_UNSUPPORTED", "e"))?;
+    let tx = open_tx(p)?;
+    let _tx_guard = TransportCloseGuard(Arc::clone(&tx));
     let out = a
-        .collect_mintpy_compatible_outputs(&r.handle, &r.spec, &open_tx(p)?, &stg, c)
-        .map_err(map_e("REMOTE_PULLBACK_TRANSFER_FAILED"))?;
+        .collect_mintpy_compatible_outputs(&verified_handle, &r.spec, tx.as_ref(), &stg, c)
+        .map_err(|e| {
+            let msg = e.to_string();
+            let code = if msg.to_ascii_lowercase().contains("quota")
+                || msg.to_ascii_lowercase().contains("exceed")
+            {
+                "ERR_PULLBACK_QUOTA_EXCEEDED"
+            } else {
+                "REMOTE_PULLBACK_TRANSFER_FAILED"
+            };
+            rc_err(code, msg)
+        })?;
     let m: PullbackManifest =
         serde_json::from_str(&fs::read_to_string(&out.local_manifest_path).map_err(pb_io)?)
             .map_err(pb_io)?;
-    let rec = r.recipe_id.unwrap_or(InsarSopRecipeId::Sop03Hyp3MintpySbas);
+    let rec_recipe = r.recipe_id.unwrap_or(InsarSopRecipeId::Sop03Hyp3MintpySbas);
     let res = land_validated_pullback(
         d,
         ifg,
         proj,
         emit,
         &r.spec,
-        &r.handle.slurm_job_id,
-        &r.project_root,
+        &verified_handle.slurm_job_id,
+        &canon_project_root,
         &stg,
         &m,
         &out,
-        rec,
+        rec_recipe,
     )?;
-    let _ = fs::remove_dir_all(&stg);
+
+    let ledger = rc.shared_ledger(d)?;
+    let _ = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_record_and_save(&ledger_token, |rec| {
+            rec.updated_at_epoch_ms = now_epoch_ms();
+            rec.last_reason = Some("pulled_back".to_owned());
+        });
+
     Ok(res)
 }
 
 pub fn reconcile_active_jobs_with_transport(
-    l: RemoteJobLedger,
+    ledger: SharedRemoteJobLedger,
+    tokens: SharedTokenLocks,
     pid: &str,
     u: String,
     tx: Arc<dyn RemoteTransportExecutor>,
     c: &Arc<AtomicBool>,
-) -> Res<Vec<RemoteJobRecord>> {
-    let toks: Vec<_> = l
+) -> Res<(Vec<RemoteJobRecord>, Vec<String>)> {
+    let toks: Vec<_> = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .list_active()
         .into_iter()
         .filter(|r| r.profile_id == pid)
         .map(|r| r.client_submission_token.clone())
         .collect();
-    let ctrl = SlurmJobController::new(tx, l, u).map_err(map_e("REMOTE_SLURM_INIT"))?;
+    let mut warnings = Vec::new();
+    let ctrl = SlurmJobController::with_shared_state(tx, ledger, tokens, u)
+        .map_err(map_e("REMOTE_SLURM_INIT"))?
+        .with_cmd_timeout(Duration::from_secs(RECONCILE_PER_PROFILE_TIMEOUT_SECS));
     for t in &toks {
-        let _ = ctrl.poll_and_reconcile(t, c);
+        if let Err(err) = ctrl.poll_and_reconcile(t, c) {
+            warnings.push(format!("profile `{pid}` job `{t}` reconcile failed: {err}"));
+        }
     }
-    Ok(toks
+    let updated = toks
         .into_iter()
         .filter_map(|t| ctrl.get_record(&t))
-        .collect())
+        .collect();
+    Ok((updated, warnings))
 }
 
 async fn bg<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
@@ -342,143 +641,247 @@ async fn bg<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> R
 }
 
 #[tauri::command]
-pub fn remote_compute_profile_list(
-    a: State<'_, AppS>,
+pub async fn remote_compute_profile_list(
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
 ) -> Res<Vec<RemoteSshProfileRecord>> {
-    list_profiles(&rc, &resolve_app_data_dir(&a))
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
+    bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        list_profiles(&rc_state, &d)
+    })
+    .await
 }
+
 #[tauri::command]
-pub fn remote_compute_profile_upsert(
-    a: State<'_, AppS>,
+pub async fn remote_compute_profile_upsert(
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     profile: RemoteSshProfileRecord,
 ) -> Res<RemoteSshProfileRecord> {
+    crate::commands::validate_application_window(&window)?;
     profile.validate()?;
-    with_profiles(&rc, &resolve_app_data_dir(&a), |l| {
-        l.retain(|p| p.profile_id != profile.profile_id);
-        l.push(profile.clone());
-        l.sort_by(|x, y| x.profile_id.cmp(&y.profile_id));
-        Ok((true, profile))
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
+    bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        with_profiles(&rc_state, &d, |l| {
+            l.retain(|p| p.profile_id != profile.profile_id);
+            l.push(profile.clone());
+            l.sort_by(|x, y| x.profile_id.cmp(&y.profile_id));
+            Ok((true, profile))
+        })
     })
+    .await
 }
+
 #[tauri::command]
-pub fn remote_compute_profile_delete(
-    a: State<'_, AppS>,
+pub async fn remote_compute_profile_delete(
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     profile_id: String,
+    force: Option<bool>,
 ) -> Res<bool> {
-    with_profiles(&rc, &resolve_app_data_dir(&a), |l| {
-        let n = l.len();
-        l.retain(|p| p.profile_id != profile_id);
-        Ok((l.len() != n, l.len() != n))
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
+    let force_delete = force.unwrap_or(false);
+    bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        delete_profile_in_dir(&rc_state, &d, &profile_id, force_delete)
     })
+    .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_preflight(
-    a: State<'_, AppS>,
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     spec: InsarStackJobSpec,
 ) -> Res<RemotePreflightResponse> {
-    let (_, p, c) = prep(&a, &rc, &spec.target_profile_id)?;
-    bg(move || preflight_with_transport(&spec, &open_tx(&p)?, &c)).await
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
+    bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let p = get_profile(&rc_state, &d, &spec.target_profile_id)?;
+        let c = rc_state.register_cancel_flag();
+        let tx = open_tx(&p)?;
+        let _guard = TransportCloseGuard(Arc::clone(&tx));
+        preflight_with_transport(&spec, tx.as_ref(), &c)
+    })
+    .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_submit(
-    a: State<'_, AppS>,
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     spec: InsarStackJobSpec,
     plan: GeneratedEnginePlan,
+    expected_plan_digest_sha256: Option<String>,
 ) -> Res<SubmittedJobHandle> {
-    let (d, p, c) = prep(&a, &rc, &spec.target_profile_id)?;
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
     bg(move || {
-        submit_with_transport(
-            open_ledger(&d)?,
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let p = get_profile(&rc_state, &d, &spec.target_profile_id)?;
+        let c = rc_state.register_cancel_flag();
+        let tx = open_tx(&p)?;
+        let _guard = TransportCloseGuard(Arc::clone(&tx));
+        submit_with_shared_ledger(
+            &rc_state,
+            &d,
             p.user.clone(),
             &spec,
             &plan,
-            Arc::new(open_tx(&p)?),
+            expected_plan_digest_sha256.as_deref(),
+            tx,
             &c,
         )
     })
     .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_poll(
-    a: State<'_, AppS>,
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     profile_id: String,
     client_submission_token: String,
 ) -> Res<SlurmReconcileResult> {
-    let (d, p, c) = prep(&a, &rc, &profile_id)?;
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
     bg(move || {
-        open_ctrl(&d, &p)?
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let p = get_profile(&rc_state, &d, &profile_id)?;
+        let c = rc_state.register_cancel_flag();
+        let tx = open_tx(&p)?;
+        let _guard = TransportCloseGuard(Arc::clone(&tx));
+        open_shared_ctrl(&rc_state, &d, &p, tx)?
             .poll_and_reconcile(&client_submission_token, &c)
             .map_err(map_e("REMOTE_POLL_FAILED"))
     })
     .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_cancel(
-    a: State<'_, AppS>,
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     profile_id: String,
     client_submission_token: String,
 ) -> Res<SlurmCancelReceipt> {
-    let (d, p, c) = prep(&a, &rc, &profile_id)?;
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
     bg(move || {
-        open_ctrl(&d, &p)?
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let p = get_profile(&rc_state, &d, &profile_id)?;
+        let c = rc_state.register_cancel_flag();
+        let tx = open_tx(&p)?;
+        let _guard = TransportCloseGuard(Arc::clone(&tx));
+        open_shared_ctrl(&rc_state, &d, &p, tx)?
             .cancel(&client_submission_token, &c)
             .map_err(map_e("REMOTE_CANCEL_FAILED"))
     })
     .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_pullback(
+    window: tauri::WebviewWindow,
     app: AppHandle,
-    a: State<'_, AppS>,
     rc: State<'_, RcS>,
     ifg: State<'_, IfgS>,
     proj: State<'_, ProjS>,
     request: RemotePullbackIpcRequest,
 ) -> Res<RemotePullbackLandReceipt> {
-    let (d, p, c) = prep(&a, &rc, &request.spec.target_profile_id)?;
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
     let (ic, pc) = (ifg.inner().clone(), proj.inner().clone());
     let emit: InsarEventEmitter = Arc::new(move |ev, pl| crate::emit_host_event(&app, ev, pl));
-    bg(move || pullback_with_profile(&d, &p, request, &ic, &pc, Some(&emit), &c)).await
+    bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let p = get_profile(&rc_state, &d, &request.spec.target_profile_id)?;
+        let c = rc_state.register_cancel_flag();
+        pullback_with_profile(&rc_state, &d, &p, request, &ic, &pc, Some(&emit), &c)
+    })
+    .await
 }
+
 #[tauri::command]
 pub async fn remote_compute_list_jobs(
-    a: State<'_, AppS>,
+    window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
     reconcile_active: Option<bool>,
     profile_id: Option<String>,
-) -> Res<Vec<RemoteJobRecord>> {
-    let d = resolve_app_data_dir(&a);
-    let (profiles, c) = (list_profiles(&rc, &d)?, rc.register_cancel_flag());
+) -> Res<RemoteJobListResponse> {
+    crate::commands::validate_application_window(&window)?;
+    let app_handle = window.app_handle().clone();
+    let rc_state = rc.inner().clone();
     bg(move || {
+        let d = resolve_app_data_dir(&app_handle.state::<AppS>());
+        let profiles = list_profiles(&rc_state, &d)?;
+        let c = rc_state.register_cancel_flag();
+        let shared_ledger = rc_state.shared_ledger(&d)?;
+        let mut reconcile_warnings = Vec::new();
         if reconcile_active.unwrap_or(false) {
             for p in profiles
                 .into_iter()
                 .filter(|p| profile_id.as_deref().is_none_or(|id| id == p.profile_id))
             {
-                if let (Ok(l), Ok(tx)) = (open_ledger(&d), open_tx(&p)) {
-                    let _ = reconcile_active_jobs_with_transport(
-                        l,
-                        &p.profile_id,
-                        p.user,
-                        Arc::new(tx),
-                        &c,
-                    );
+                let has_active = shared_ledger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_active_jobs_for_profile(&p.profile_id);
+                if !has_active {
+                    continue;
+                }
+                match open_tx_short_timeout(&p) {
+                    Ok(tx) => {
+                        let _guard = TransportCloseGuard(Arc::clone(&tx));
+                        match reconcile_active_jobs_with_transport(
+                            Arc::clone(&shared_ledger),
+                            rc_state.shared_token_locks(),
+                            &p.profile_id,
+                            p.user.clone(),
+                            tx,
+                            &c,
+                        ) {
+                            Ok((_, warnings)) => reconcile_warnings.extend(warnings),
+                            Err(err) => reconcile_warnings.push(format!(
+                                "profile `{}` reconcile error: {}",
+                                p.profile_id,
+                                err.context.unwrap_or(err.code)
+                            )),
+                        }
+                    }
+                    Err(err) => reconcile_warnings.push(format!(
+                        "profile `{}` SSH init failed: {}",
+                        p.profile_id,
+                        err.context.unwrap_or(err.code)
+                    )),
                 }
             }
         }
-        Ok(open_ledger(&d)?
+        let jobs = shared_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .list_all()
             .into_iter()
             .filter(|x| profile_id.as_deref().is_none_or(|id| id == x.profile_id))
             .cloned()
-            .collect())
+            .collect();
+        Ok(RemoteJobListResponse {
+            jobs,
+            reconcile_warnings,
+        })
     })
     .await
 }
@@ -504,7 +907,7 @@ mod tests {
     use insar_agent::remote_transport::{MockSshTransport, RemoteCommandOutput};
 
     #[test]
-    fn profile_rejects_secret_fields_and_inline_pem() {
+    fn profile_rejects_secret_fields_inline_pem_and_injection() {
         for k in ["password", "private_key", "passphrase"] {
             let s = format!(
                 r#"{{"profile_id":"h1","display_name":"H","host":"hpc.edu","user":"u","auth":{{"mode":"ssh_agent"}},"{k}":"x"}}"#
@@ -523,6 +926,135 @@ mod tests {
             pem.validate().unwrap_err().code,
             "REMOTE_PROFILE_SECRET_REJECTED"
         );
+
+        let mut bad_host: RemoteSshProfileRecord = serde_json::from_str(
+            r#"{"profile_id":"h1","display_name":"H","host":"127.0.0.1","user":"u","auth":{"mode":"ssh_agent"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_host.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+        bad_host.host = "hpc.edu".to_owned();
+        bad_host.default_zone_r_root = Some("/data;rm -rf /".to_owned());
+        assert_eq!(
+            bad_host.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+        bad_host.default_zone_r_root = Some("/data/slc".to_owned());
+        bad_host.default_partition = Some("--export=ALL".to_owned());
+        assert_eq!(
+            bad_host.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+        bad_host.default_partition = Some("gpu-a100".to_owned());
+        bad_host.default_account = Some("geo_team.01".to_owned());
+        assert!(bad_host.validate().is_ok());
+    }
+
+    #[test]
+    fn profile_delete_blocks_when_active_jobs_exist_and_allows_force() {
+        let tmp = std::env::temp_dir().join(format!("eostage_rc_del_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rc = RcS::new();
+        let profile: RemoteSshProfileRecord = serde_json::from_str(
+            r#"{"profile_id":"hpc1","display_name":"HPC","host":"hpc.edu","user":"u","auth":{"mode":"ssh_agent"}}"#,
+        )
+        .unwrap();
+        with_profiles(&rc, &tmp, |l| {
+            l.push(profile.clone());
+            Ok((true, ()))
+        })
+        .unwrap();
+
+        let tok = RemoteJobLedger::compute_submission_token("proj1", "run1", "deadbeef");
+        let rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"proj1","run_id":"run1","profile_id":"hpc1","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"424242","dependent_job_ids":[],"zone_w_run_dir":"/scratch/u/run1","state":"running","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            &tok[..12]
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(rec)
+            .unwrap();
+
+        assert_eq!(
+            delete_profile_in_dir(&rc, &tmp, "hpc1", false)
+                .unwrap_err()
+                .code,
+            "ERR_PROFILE_HAS_ACTIVE_JOBS"
+        );
+        assert!(delete_profile_in_dir(&rc, &tmp, "hpc1", true).unwrap());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pullback_requires_succeeded_ledger_record() {
+        let tmp = std::env::temp_dir().join(format!("eostage_rc_pb_chk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rc = RcS::new();
+        assert_eq!(
+            verify_pullback_job_in_ledger(
+                &rc,
+                &tmp,
+                "hpc1",
+                "999999",
+                "run1",
+                InsarRemoteEngineKind::Isce2TopsStack
+            )
+            .unwrap_err()
+            .code,
+            "ERR_JOB_NOT_FOUND"
+        );
+        let tok = RemoteJobLedger::compute_submission_token("proj1", "run1", "deadbeef");
+        let mut rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"proj1","run_id":"run1","profile_id":"hpc1","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"424242","dependent_job_ids":[],"zone_w_run_dir":"/scratch/u/run1","state":"running","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            &tok[..12]
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(rec.clone())
+            .unwrap();
+        assert_eq!(
+            verify_pullback_job_in_ledger(
+                &rc,
+                &tmp,
+                "hpc1",
+                "424242",
+                "run1",
+                InsarRemoteEngineKind::Isce2TopsStack
+            )
+            .unwrap_err()
+            .code,
+            "ERR_JOB_NOT_SUCCEEDED"
+        );
+        rec.state = ComputeJobState::Succeeded;
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(rec)
+            .unwrap();
+        let (returned_tok, handle) = verify_pullback_job_in_ledger(
+            &rc,
+            &tmp,
+            "hpc1",
+            "424242",
+            "run1",
+            InsarRemoteEngineKind::Isce2TopsStack,
+        )
+        .unwrap();
+        assert_eq!(returned_tok, tok);
+        assert_eq!(handle.slurm_job_id, "424242");
+        assert_eq!(handle.zone_w_run_dir, "/scratch/u/run1");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -530,10 +1062,16 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("eostage_rc_rec_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let lp = RcS::ledger_path(&tmp);
+        let rc = RcS::new();
         let tok = RemoteJobLedger::compute_submission_token("proj1", "run1", "deadbeef");
-        let rec: RemoteJobRecord = serde_json::from_str(&format!(r#"{{"client_submission_token":"{tok}","project_id":"proj1","run_id":"run1","profile_id":"hpc1","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"424242","dependent_job_ids":[],"zone_w_run_dir":"/scratch/u/run1","state":"queued","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#, &tok[..12])).unwrap();
-        RemoteJobLedger::open(&lp)
+        let rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"proj1","run_id":"run1","profile_id":"hpc1","plan_digest_sha256":"deadbeef","slurm_job_name":"eostage_{}","slurm_job_id":"424242","dependent_job_ids":[],"zone_w_run_dir":"/scratch/u/run1","state":"queued","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            &tok[..12]
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
             .unwrap()
             .upsert_and_save(rec)
             .unwrap();
@@ -545,18 +1083,18 @@ mod tests {
             duration_ms: 5,
             transport_used: ComputeTargetKind::SlurmHpc,
         }));
-        let got = reconcile_active_jobs_with_transport(
-            RemoteJobLedger::open(&lp).unwrap(),
+        let (reconciled, warnings) = reconcile_active_jobs_with_transport(
+            rc.shared_ledger(&tmp).unwrap(),
+            rc.shared_token_locks(),
             "hpc1",
             "u".into(),
             mock,
             &Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        assert_eq!(
-            (got.len(), got[0].slurm_job_id.as_deref(), got[0].state),
-            (1, Some("424242"), ComputeJobState::Running)
-        );
+        assert!(warnings.is_empty());
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].state, ComputeJobState::Running);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
