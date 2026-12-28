@@ -329,7 +329,7 @@ export function LocalAcpAgentsSection({
       return probe?.detail || found?.detail || t("settings.acp.statusAuthRequired");
     }
     if (status === "missing_adapter") {
-      return found?.detail || t("settings.acp.statusMissingAdapter");
+      return t("settings.acp.statusMissingAdapter");
     }
     if (status === "error") {
       return probe?.detail || found?.detail || t("settings.acp.statusError");
@@ -448,7 +448,20 @@ export function LocalAcpAgentsSection({
                       disabled={
                         !canInvoke ||
                         isProbing ||
-                        (effectiveStatus === "not_installed" && !entry?.executableOverride)
+                        ((effectiveStatus === "not_installed" ||
+                          effectiveStatus === "missing_adapter" ||
+                          (effectiveStatus as string) === "missing_cli") &&
+                          !entry?.executableOverride)
+                      }
+                      title={
+                        (effectiveStatus === "not_installed" ||
+                          effectiveStatus === "missing_adapter" ||
+                          (effectiveStatus as string) === "missing_cli") &&
+                        !entry?.executableOverride
+                          ? effectiveStatus === "missing_adapter"
+                            ? t("settings.acp.statusMissingAdapter")
+                            : t("settings.acp.statusNotInstalled")
+                          : undefined
                       }
                       onClick={() =>
                         void handleProbe(

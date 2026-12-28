@@ -101,6 +101,57 @@ test("AgentModelPicker renders ACP detail pane when an ACP adapter is selected a
   await waitFor(() => selectedView.getByTestId("model-picker-acp-detail-pane"));
 });
 
+test("[E2E Visual P1 #1] AgentModelPicker suppresses official Free badge and sets ACP title when local ACP adapter is selected", () => {
+  const freeOfficialChannel: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "eo-free-model",
+    models: [
+      {
+        id: "eo-free-model",
+        name: "EO Free Model",
+        input_types: ["text"],
+        reasoning_levels: [],
+        is_free: true,
+      },
+    ],
+    key_ready: true,
+    is_default: true,
+  };
+  const codexAcp: AcpPickerAdapterItem = {
+    channelId: "acp:codex_cli",
+    adapterId: "codex_cli",
+    displayName: "Codex CLI",
+    status: "ready",
+    protocolVersion: 1,
+    executable: "/opt/homebrew/bin/codex-acp",
+    args: [],
+    enabled: true,
+  };
+
+  const view = render(
+    <AgentModelPicker
+      channels={[freeOfficialChannel]}
+      acpAdapters={[codexAcp]}
+      selectedAcpAdapter={codexAcp}
+      sessionId="acp-suppress-free-test"
+      ready={true}
+    />,
+  );
+
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "Codex CLI");
+  assert.equal(view.queryByTestId("agent-model-picker-free-badge"), null, "official Free badge must be hidden when ACP adapter is active");
+  assert.equal(trigger.textContent?.includes("Free"), false, "trigger pill must never display Free for local ACP adapter");
+  assert.equal(view.getByTestId("agent-model-picker-acp-badge").textContent, "ACP");
+
+  const title = trigger.getAttribute("title") ?? "";
+  assert.ok(title.includes("Codex CLI"), `expected ACP adapter name in title, got ${title}`);
+  assert.ok(title.includes("ACP"), `expected ACP label in title, got ${title}`);
+  assert.equal(title.includes("eo-free-model"), false, `title must not leak native model id, got ${title}`);
+});
+
 test("AgentConfirmCard renders generic ACP permission copy and transitions on progress_card resolution", async () => {
   const { AgentConfirmCard } = await import("./AgentConfirmCard");
   const {

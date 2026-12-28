@@ -1846,19 +1846,24 @@ export function AgentModelPicker({
         data-selection-stale={isStale || undefined}
         aria-label={t("agent.modelPicker.modelMenuAria")}
         title={
-          ready
-            ? health.status === "stale"
-              ? t("agent.modelPicker.staleTriggerTitle", {
-                  model: health.staleIdentity.model_id,
-                })
-              : t("agent.modelPicker.triggerTitle", {
-                  model: fullLabel,
-                  channel: channelDisplayName(
-                    groups.find((g) => g.channel.id === (selection?.channel_id ?? effectiveDefaultGroup?.channel.id))?.channel ??
-                      { id: selection?.channel_id ?? effectiveDefaultGroup?.channel.id ?? "" }
-                  ),
-                })
-            : t("agent.modelPicker.configureChannelHint")
+          selectedAcpAdapter
+            ? t("agent.modelPicker.triggerTitle", {
+                model: selectedAcpAdapter.displayName,
+                channel: `${t("agent.acp.groupLocalAgents")} · ${acpStatusSummary(selectedAcpAdapter)}`,
+              })
+            : ready
+              ? health.status === "stale"
+                ? t("agent.modelPicker.staleTriggerTitle", {
+                    model: health.staleIdentity.model_id,
+                  })
+                : t("agent.modelPicker.triggerTitle", {
+                    model: fullLabel,
+                    channel: channelDisplayName(
+                      groups.find((g) => g.channel.id === (selection?.channel_id ?? effectiveDefaultGroup?.channel.id))?.channel ??
+                        { id: selection?.channel_id ?? effectiveDefaultGroup?.channel.id ?? "" }
+                    ),
+                  })
+              : t("agent.modelPicker.configureChannelHint")
         }
         aria-haspopup="menu"
         aria-expanded={open}
@@ -1876,13 +1881,22 @@ export function AgentModelPicker({
         >
           {displayLabel}
         </span>
-        {activeModelMeta.isFree === true && (
+        {selectedAcpAdapter ? (
           <span
-            data-testid="agent-model-picker-free-badge"
-            className="shrink-0 whitespace-nowrap rounded-[4px] bg-sp-success-bg px-1 py-0 text-xs font-semibold leading-[16px] text-sp-success-text"
+            data-testid="agent-model-picker-acp-badge"
+            className="shrink-0 whitespace-nowrap rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1 py-0 text-xs font-medium leading-[16px] text-sp-text-muted"
           >
-            Free
+            ACP
           </span>
+        ) : (
+          activeModelMeta.isFree === true && (
+            <span
+              data-testid="agent-model-picker-free-badge"
+              className="shrink-0 whitespace-nowrap rounded-[4px] bg-sp-success-bg px-1 py-0 text-xs font-semibold leading-[16px] text-sp-success-text"
+            >
+              Free
+            </span>
+          )
         )}
       </button>
       {popoverNode ? (portalTarget ? createPortal(popoverNode, portalTarget) : popoverNode) : null}

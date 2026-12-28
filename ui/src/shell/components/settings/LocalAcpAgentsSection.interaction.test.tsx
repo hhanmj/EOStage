@@ -130,3 +130,55 @@ test("LocalAcpAgentsSection renders 4 presets with statuses, probes handshake, v
     assert.ok(svg.classList.contains("lucide"), "All icons must come from lucide-react");
   }
 });
+
+test("[E2E Visual P1 #2] LocalAcpAgentsSection deduplicates missing_adapter install command, shows localized copy, and disables probe without override", async () => {
+  const codexInstallCmd = "npm i -g @agentclientprotocol/codex-acp";
+  const discoverFn = async (): Promise<AcpDiscoveredAdapter[]> => [
+    {
+      adapterId: "gemini_cli",
+      displayName: "Gemini CLI",
+      status: "not_installed",
+      args: [],
+    },
+    {
+      adapterId: "claude_code",
+      displayName: "Claude Code",
+      status: "not_installed",
+      args: [],
+    },
+    {
+      adapterId: "codex_cli",
+      displayName: "Codex CLI",
+      status: "missing_adapter",
+      args: [],
+      detail: codexInstallCmd,
+    },
+    {
+      adapterId: "open_code",
+      displayName: "OpenCode",
+      status: "not_installed",
+      args: [],
+    },
+  ];
+
+  const view = render(<LocalAcpAgentsSection forceDesktop discoverFn={discoverFn} />);
+  await waitFor(() => {
+    assert.equal(view.getByTestId("acp-status-dot-codex_cli").getAttribute("data-status"), "missing_adapter");
+  });
+
+  const codexRow = view.getByTestId("acp-adapter-row-codex_cli");
+  const rowText = codexRow.textContent ?? "";
+  const occurrences = rowText.split(codexInstallCmd).length - 1;
+  assert.equal(occurrences, 1, `expected install command exactly once, found ${occurrences} in: ${rowText}`);
+  assert.ok(
+    rowText.includes("检测到主 CLI，但缺少 ACP 适配器。"),
+    `expected localized statusMissingAdapter text in: ${rowText}`,
+  );
+
+  const probeBtn = view.getByTestId("acp-probe-btn-codex_cli") as HTMLButtonElement;
+  assert.equal(probeBtn.disabled, true, "probe button must be disabled for missing_adapter without executable override");
+  assert.ok(
+    (probeBtn.getAttribute("title") ?? "").includes("检测到主 CLI，但缺少 ACP 适配器。"),
+    "disabled probe button should carry localized status tooltip",
+  );
+});
