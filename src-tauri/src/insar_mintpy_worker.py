@@ -2155,14 +2155,15 @@ def build_dem_error_bp_weights(
     dates: list[str],
     step_func_date: str | None,
 ) -> tuple[Any, Any] | None:
-    """Build joint OLS projection weights for Bperp in A = [1, t, H(t-t_k), Bperp]."""
+    """Build FWL orthogonal-projection weights for Bperp against X = [1, t, H(t-t_k)]."""
     import numpy as np
 
     n_dates = len(dates)
     if n_dates < 3 or len(bperp) != n_dates or float(np.std(bperp)) <= 1e-3:
         return None
     bp_centered = bperp - np.mean(bperp)
-    if float(np.sum(bp_centered ** 2)) <= 1e-6:
+    bp_ss = float(np.sum(bp_centered ** 2))
+    if bp_ss <= 1e-6:
         return None
     t_c = t_years - np.mean(t_years)
     cols = [np.ones(n_dates, dtype=np.float64), t_c]
@@ -2181,10 +2182,15 @@ def build_dem_error_bp_weights(
                     step_col = (t_years >= sy).astype(np.float64)
                     if 0.0 < float(np.sum(step_col)) < float(n_dates):
                         cols.append(step_col)
-    cols.append(bp_centered)
-    A = np.column_stack(cols)
-    pinv_a = np.linalg.pinv(A)
-    return bp_centered, pinv_a[-1, :]
+    X = np.column_stack(cols)
+    rank_x = int(np.linalg.matrix_rank(X))
+    if n_dates <= rank_x:
+        return None
+    bp_resid = bp_centered - X @ (np.linalg.pinv(X) @ bp_centered)
+    resid_ss = float(np.sum(bp_resid ** 2))
+    if resid_ss <= 1e-6 or resid_ss <= 1e-3 * bp_ss:
+        return None
+    return bp_centered, bp_resid / resid_ss
 PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
 MODE_QUALITY_CONTEXT_FILENAME = "mode_quality_context.json"
 NO_BASELINE_SOURCE = ".eostage/no_timeseries_source.h5"

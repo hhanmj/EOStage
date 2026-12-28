@@ -1427,15 +1427,114 @@ fn resolve_topographic_residual(params: &InsarPipelineConfigParams) -> bool {
     params.topographic_residual.unwrap_or(false)
 }
 
+fn is_valid_calendar_date(year: u32, month: u32, day: u32) -> bool {
+    if !(1990..=2100).contains(&year) || !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+/// Normalizes comma-separated `stepFuncDate` tokens into MintPy's strict compact
+/// `YYYYMMDD[,YYYYMMDD...]` / `YYYYMMDDTHHMM` form.
+pub fn normalize_step_func_date_for_mintpy(
+    raw: Option<&str>,
+) -> Result<Option<String>, ShellError> {
+    reject_cfg_control_chars("step_func_date", raw)?;
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut normalized = Vec::new();
+    for raw_token in trimmed.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                "step_func_date contains an empty comma-separated token.",
+            ));
+        }
+        let bytes = token.as_bytes();
+        let (compact, time_part): (String, Option<(&str, &str)>) = if bytes.len() == 10
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            (
+                format!("{}{}{}", &token[0..4], &token[5..7], &token[8..10]),
+                None,
+            )
+        } else if bytes.len() == 8 && bytes.iter().all(u8::is_ascii_digit) {
+            (token.to_owned(), None)
+        } else if bytes.len() == 13
+            && bytes[8] == b'T'
+            && bytes[0..8].iter().all(u8::is_ascii_digit)
+            && bytes[9..13].iter().all(u8::is_ascii_digit)
+        {
+            (token.to_owned(), Some((&token[9..11], &token[11..13])))
+        } else {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!(
+                    "step_func_date token `{token}` must be strict YYYY-MM-DD, YYYYMMDD, or YYYYMMDDTHHMM."
+                ),
+            ));
+        };
+        let year: u32 = compact[0..4].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid year."),
+            )
+        })?;
+        let month: u32 = compact[4..6].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid month."),
+            )
+        })?;
+        let day: u32 = compact[6..8].parse().map_err(|_| {
+            insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("step_func_date token `{token}` has an invalid day."),
+            )
+        })?;
+        if !is_valid_calendar_date(year, month, day) {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!(
+                    "step_func_date token `{token}` is not a valid calendar date within 1990..=2100."
+                ),
+            ));
+        }
+        if let Some((hh, mm)) = time_part {
+            let hour: u32 = hh.parse().unwrap_or(99);
+            let minute: u32 = mm.parse().unwrap_or(99);
+            if hour > 23 || minute > 59 {
+                return Err(insar_err(
+                    "INSAR_PRESET_CONFIG_INVALID",
+                    &format!("step_func_date token `{token}` has an invalid HHMM time component."),
+                ));
+            }
+        }
+        normalized.push(compact);
+    }
+    Ok(Some(normalized.join(",")))
+}
+
 fn resolve_topographic_residual_step_func_date(
     params: &InsarPipelineConfigParams,
 ) -> Option<String> {
-    params
-        .topographic_residual_step_func_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    normalize_step_func_date_for_mintpy(params.topographic_residual_step_func_date.as_deref())
+        .ok()
+        .flatten()
 }
 
 fn resolve_unwrap_error_ramp(params: &InsarPipelineConfigParams) -> Option<String> {
@@ -1536,12 +1635,14 @@ pub fn validate_pipeline_preset_params(
     let unwrap_ramp =
         normalize_lowercase_field("unwrap_error_ramp", params.unwrap_error_ramp.as_deref())?;
     let unwrap_method = normalize_unwrap_for_whitelist(params.unwrap_error_method.as_deref())?;
+    let step_func_date =
+        normalize_step_func_date_for_mintpy(params.topographic_residual_step_func_date.as_deref())?;
     let input = crate::insar_presets::PresetConfigWhitelistInput {
         deramp: deramp.clone(),
         unwrap_error_ramp: unwrap_ramp,
         unwrap_error_method: unwrap_method,
         tropo_method: tropo,
-        step_func_date: params.topographic_residual_step_func_date.clone(),
+        step_func_date,
         time_func_periodic: None,
     };
     crate::insar_presets::validate_preset_config_whitelist(&input)
@@ -4120,12 +4221,13 @@ pub fn validate_apply_corrections_params(
     reject_cfg_control_chars("study_area_preset_id", req.study_area_preset_id.as_deref())?;
     let deramp = normalize_lowercase_field("deramp", req.deramp.as_deref())?;
     let tropo = normalize_lowercase_field("troposphere", req.troposphere.as_deref())?;
+    let step_func_date = normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
     let input = crate::insar_presets::PresetConfigWhitelistInput {
         deramp: deramp.clone(),
         unwrap_error_ramp: None,
         unwrap_error_method: None,
         tropo_method: tropo,
-        step_func_date: req.step_func_date.clone(),
+        step_func_date,
         time_func_periodic: None,
     };
     crate::insar_presets::validate_preset_config_whitelist(&input)
@@ -4142,6 +4244,8 @@ pub fn apply_corrections(
     req: &InsarApplyCorrectionsRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_apply_corrections_params(req)?;
+    let normalized_step_func_date =
+        normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
     check_free_disk_space(&ws)?;
     let mintpy_dir = ws.join("mintpy");
@@ -4158,7 +4262,7 @@ pub fn apply_corrections(
         "deramp": req.deramp.as_deref().unwrap_or("linear"),
         "troposphere": req.troposphere.as_deref().unwrap_or("no"),
         "topographic_residual": req.topographic_residual,
-        "step_func_date": req.step_func_date,
+        "step_func_date": normalized_step_func_date,
         "temporal_coherence_threshold": req.temporal_coherence_threshold.unwrap_or(0.7),
         "memory_budget_mb": req.memory_budget_mb.unwrap_or(3072.0),
         "signal_mask": req.signal_mask,
@@ -7041,6 +7145,28 @@ expected_signal = (
 )
 max_err = float(np.max(np.abs(y_corr - expected_signal)))
 assert max_err < 1e-9, f"coseismic step/velocity distorted: max_err={max_err}"
+
+# Verify FWL orthogonality: weights @ X == 0 to machine precision
+t_c = t_years - np.mean(t_years)
+X_full = np.column_stack([np.ones(len(dates)), t_c, step_vec])
+ortho_err = float(np.max(np.abs(w_bp @ X_full)))
+assert ortho_err < 1e-12, f"FWL orthogonality violated: ortho_err={ortho_err}"
+
+# 3. Underdetermined stacks (3 epochs + 1 step, 4 epochs + 2 steps) must return None.
+d3 = ["20230101", "20230201", "20230301"]
+t3 = np.array(mod.dates_to_decimal_years(d3), dtype=np.float64)
+bp3 = np.array([-80.0, 90.0, -10.0], dtype=np.float64)
+assert mod.build_dem_error_bp_weights(t3, bp3, d3, "20230206") is None
+
+d4 = ["20230101", "20230201", "20230301", "20230401"]
+t4 = np.array(mod.dates_to_decimal_years(d4), dtype=np.float64)
+bp4 = np.array([-80.0, 90.0, -30.0, 20.0], dtype=np.float64)
+assert mod.build_dem_error_bp_weights(t4, bp4, d4, "20230206,20230315") is None
+
+# 4. Collinear Bperp with coseismic step (12 epochs pure +250 mm step -> 0 mis-subtraction).
+bp_collinear = -40.0 + 15.0 * t_c + 120.0 * step_vec
+assert mod.build_dem_error_bp_weights(t_years, bp_collinear, dates, "20230206") is None
+
 print("OK")
 "#;
 
@@ -7054,5 +7180,92 @@ print("OK")
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn normalize_step_func_date_for_mintpy_enforces_strict_syntax_and_flows_to_cfg_and_apply() {
+        assert_eq!(normalize_step_func_date_for_mintpy(None).unwrap(), None);
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("2023-02-06")).unwrap(),
+            Some("20230206".to_owned())
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("20230206, 2023-02-20")).unwrap(),
+            Some("20230206,20230220".to_owned())
+        );
+        assert_eq!(
+            normalize_step_func_date_for_mintpy(Some("20230206T0117")).unwrap(),
+            Some("20230206T0117".to_owned())
+        );
+
+        for bad in [
+            "1989-12-31",
+            "2023-2-6",
+            "20230230",
+            "\n",
+            "20230206\n",
+            "20230206,",
+            "20230-206",
+        ] {
+            let err = normalize_step_func_date_for_mintpy(Some(bad)).unwrap_err();
+            assert_eq!(
+                err.code, "INSAR_PRESET_CONFIG_INVALID",
+                "expected invalid for `{bad}`"
+            );
+        }
+
+        // Verify hyphenated + spaced list passes pipeline & apply validation and emits compact cfg.
+        let p = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("no".to_owned()),
+            topographic_residual: Some(true),
+            topographic_residual_step_func_date: Some("20230206, 2023-02-20".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(validate_pipeline_preset_params(&p).is_ok());
+        assert_eq!(
+            resolve_topographic_residual_step_func_date(&p).as_deref(),
+            Some("20230206,20230220")
+        );
+
+        let ws =
+            std::env::temp_dir().join(format!("eostage_step_date_norm_{}", std::process::id()));
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("input");
+        let _ = fs::create_dir_all(&mintpy_dir);
+        let _ = fs::create_dir_all(&input_dir);
+        let cfg = generate_hyp3_mintpy_cfg(&mintpy_dir, &input_dir, None, &p);
+        assert!(
+            cfg.contains("mintpy.topographicResidual.stepFuncDate = 20230206,20230220"),
+            "cfg must contain compact normalized stepFuncDate:\n{cfg}"
+        );
+        let _ = fs::remove_dir_all(&ws);
+
+        let apply_ok = InsarApplyCorrectionsRequest {
+            workspace_dir: "/tmp/ws".to_owned(),
+            deramp: Some("no".to_owned()),
+            topographic_residual: true,
+            step_func_date: Some("2023-02-06, 20230220T0117".to_owned()),
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&apply_ok).is_ok());
+
+        for bad in ["1989-12-31", "2023-2-6", "20230230", "\n"] {
+            let apply_bad = InsarApplyCorrectionsRequest {
+                workspace_dir: "/tmp/ws".to_owned(),
+                deramp: Some("no".to_owned()),
+                topographic_residual: true,
+                step_func_date: Some(bad.to_owned()),
+                study_area_preset_id: None,
+                ..InsarApplyCorrectionsRequest::default()
+            };
+            let err = validate_apply_corrections_params(&apply_bad).unwrap_err();
+            assert_eq!(err.code, "INSAR_PRESET_CONFIG_INVALID");
+        }
     }
 }

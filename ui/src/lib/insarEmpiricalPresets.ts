@@ -733,26 +733,61 @@ function normalizeUnwrapMethodAlias(raw: string | null | undefined): string {
   return lower;
 }
 
-/** Validates empty or comma-separated YYYYMMDD / YYYY-MM-DD stepFuncDate tokens. */
-export function isValidStepFuncDateInput(raw: string | null | undefined): boolean {
-  const trimmed = (raw ?? '').trim();
+/**
+ * Normalizes comma-separated stepFuncDate tokens into MintPy's compact
+ * `YYYYMMDD[,YYYYMMDD...]` / `YYYYMMDDTHHMM` form.
+ * Rejects control characters, empty tokens, non-strict date syntax (e.g. `2023-2-6`),
+ * invalid calendar dates, and years outside `1990..=2100`.
+ * Returns `null` when empty or invalid.
+ */
+export function normalizeStepFuncDateForMintpy(
+  raw: string | null | undefined,
+): string | null {
+  if (raw == null) {
+    return null;
+  }
+  if (/[\r\n\0\u2028\u2029]/.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
   if (!trimmed) {
-    return true;
+    return null;
   }
   const tokens = trimmed.split(',').map((t) => t.trim());
   if (tokens.some((t) => !t)) {
-    return false;
+    return null;
   }
+  const normalized: string[] = [];
   for (const token of tokens) {
-    const compact = token.replace(/-/g, '');
-    if (!/^\d{8}$/.test(compact)) {
-      return false;
+    let yearStr: string;
+    let monthStr: string;
+    let dayStr: string;
+    let timeSuffix = '';
+
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(token);
+    if (isoMatch) {
+      [, yearStr, monthStr, dayStr] = isoMatch;
+    } else {
+      const compactMatch = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?$/.exec(token);
+      if (!compactMatch) {
+        return null;
+      }
+      [, yearStr, monthStr, dayStr] = compactMatch;
+      if (compactMatch[4] !== undefined && compactMatch[5] !== undefined) {
+        const hour = Number(compactMatch[4]);
+        const minute = Number(compactMatch[5]);
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+          return null;
+        }
+        timeSuffix = `T${compactMatch[4]}${compactMatch[5]}`;
+      }
     }
-    const year = Number(compact.slice(0, 4));
-    const month = Number(compact.slice(4, 6));
-    const day = Number(compact.slice(6, 8));
-    if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
-      return false;
+
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const day = Number(dayStr);
+    if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
     }
     const probe = new Date(Date.UTC(year, month - 1, day));
     if (
@@ -760,18 +795,35 @@ export function isValidStepFuncDateInput(raw: string | null | undefined): boolea
       probe.getUTCMonth() !== month - 1 ||
       probe.getUTCDate() !== day
     ) {
-      return false;
+      return null;
     }
+    normalized.push(`${yearStr}${monthStr}${dayStr}${timeSuffix}`);
   }
-  return true;
+  return normalized.join(',');
+}
+
+/** Validates empty or comma-separated YYYY-MM-DD / YYYYMMDD / YYYYMMDDTHHMM stepFuncDate tokens. */
+export function isValidStepFuncDateInput(raw: string | null | undefined): boolean {
+  if (raw == null) {
+    return true;
+  }
+  if (/[\r\n\0\u2028\u2029]/.test(raw)) {
+    return false;
+  }
+  if (!raw.trim()) {
+    return true;
+  }
+  return normalizeStepFuncDateForMintpy(raw) !== null;
 }
 
 export function evaluatePresetDrift(
   preset: InsarEmpiricalPresetSpec,
   currentMintPy: Partial<InsarPresetMintPyParams>,
+  sourceKind?: string | null,
 ): PresetDriftResult {
   const overriddenKeys: string[] = [];
   const base = preset.mintpy;
+  const isNisar = sourceKind === 'nisar_gunw';
   for (const key of Object.keys(currentMintPy) as Array<keyof InsarPresetMintPyParams>) {
     const candidate = currentMintPy[key];
     if (candidate === undefined) {
@@ -782,6 +834,12 @@ export function evaluatePresetDrift(
         normalizeUnwrapMethodAlias(String(candidate)) !==
         normalizeUnwrapMethodAlias(String(base[key]))
       ) {
+        overriddenKeys.push(key);
+      }
+      continue;
+    }
+    if (key === 'inversionMaskDataset' && isNisar) {
+      if (candidate !== 'avgSpatialCoh') {
         overriddenKeys.push(key);
       }
       continue;

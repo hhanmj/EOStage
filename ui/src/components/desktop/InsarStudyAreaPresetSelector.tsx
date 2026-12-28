@@ -88,19 +88,23 @@ export function InsarStudyAreaPresetSelector({
   const activePreset = selectedPresetId ? presets.find((p) => p.id === selectedPresetId) ?? null : null;
 
   const drift = activePreset
-    ? evaluatePresetDrift(activePreset, {
-        networkMinCoherence: Number.isFinite(coherenceThreshold) ? coherenceThreshold : undefined,
-        solidEarthTides,
-        deramp,
-        topographicResidual,
-        tropoMethod: tropoMethod as InsarEmpiricalPresetSpec["mintpy"]["tropoMethod"],
-        unwrapErrorMethod: unwrapErrorMethod as InsarEmpiricalPresetSpec["mintpy"]["unwrapErrorMethod"],
-        ...(inversionWeightFunc ? { inversionWeightFunc: inversionWeightFunc as InsarEmpiricalPresetSpec["mintpy"]["inversionWeightFunc"] } : {}),
-        ...(inversionMaskDataset ? { inversionMaskDataset: inversionMaskDataset as InsarEmpiricalPresetSpec["mintpy"]["inversionMaskDataset"] } : {}),
-        ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
-          ? { inversionMaskThreshold }
-          : {}),
-      })
+    ? evaluatePresetDrift(
+        activePreset,
+        {
+          networkMinCoherence: Number.isFinite(coherenceThreshold) ? coherenceThreshold : undefined,
+          solidEarthTides,
+          deramp,
+          topographicResidual,
+          tropoMethod: tropoMethod as InsarEmpiricalPresetSpec["mintpy"]["tropoMethod"],
+          unwrapErrorMethod: unwrapErrorMethod as InsarEmpiricalPresetSpec["mintpy"]["unwrapErrorMethod"],
+          ...(inversionWeightFunc ? { inversionWeightFunc: inversionWeightFunc as InsarEmpiricalPresetSpec["mintpy"]["inversionWeightFunc"] } : {}),
+          ...(inversionMaskDataset ? { inversionMaskDataset: inversionMaskDataset as InsarEmpiricalPresetSpec["mintpy"]["inversionMaskDataset"] } : {}),
+          ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
+            ? { inversionMaskThreshold }
+            : {}),
+        },
+        sourceKind,
+      )
     : null;
 
   const redlines = evaluateInsarPresetRedlines({

@@ -107,6 +107,7 @@ import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   evaluateInsarPresetRedlines,
   listInsarStudyAreaPresets,
+  normalizeStepFuncDateForMintpy,
   type InsarEmpiricalPresetSpec,
   type InsarStudyAreaPresetId,
 } from "@/lib/insarEmpiricalPresets";
@@ -1335,7 +1336,8 @@ export function InsarInversionTab({
       solid_earth_tides: solidEarthTides,
       deramp: corrDeramp,
       topographic_residual: corrTopoRes,
-      topographic_residual_step_func_date: stepFuncDate.trim() || null,
+      topographic_residual_step_func_date:
+        normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
       study_area_preset_id: selectedPresetId ?? null,
       ...nisarOpts,
     };
@@ -1486,7 +1488,8 @@ export function InsarInversionTab({
           solid_earth_tides: solidEarthTides,
           deramp: corrDeramp,
           topographic_residual: corrTopoRes,
-          topographic_residual_step_func_date: stepFuncDate.trim() || undefined,
+          topographic_residual_step_func_date:
+            normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || undefined),
           study_area_preset_id: selectedPresetId ?? undefined,
           auto_clip_align: true,
           ...nisarOpts,
@@ -1534,7 +1537,8 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: effTropo,
         topographic_residual: corrTopoRes,
-        step_func_date: stepFuncDate.trim() || null,
+        step_func_date:
+          normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
         study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
@@ -2017,7 +2021,8 @@ export function InsarInversionTab({
         deramp: corrDeramp,
         troposphere: tropoMethod,
         topographic_residual: corrTopoRes,
-        step_func_date: stepFuncDate.trim() || null,
+        step_func_date:
+          normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
         study_area_preset_id: selectedPresetId,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,

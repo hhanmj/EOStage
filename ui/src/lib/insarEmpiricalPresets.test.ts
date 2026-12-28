@@ -12,7 +12,9 @@ import {
   evaluatePresetDrift,
   formatPresetOverrideLabel,
   getInsarStudyAreaPresetById,
+  isValidStepFuncDateInput,
   listInsarStudyAreaPresets,
+  normalizeStepFuncDateForMintpy,
   type InsarStudyAreaPresetId,
 } from './insarEmpiricalPresets.ts';
 
@@ -268,4 +270,53 @@ test('evaluateInsarPresetRedlines catches coseismic/volcano/permafrost deramp, h
     topographicResidual: true, topographicResidualStepFuncDate: '2024-05-01,bad',
   });
   assert.ok(badDate.some((w) => w.code === 'invalid_step_func_date' && w.severity === 'error'));
+});
+
+test('normalizeStepFuncDateForMintpy and isValidStepFuncDateInput enforce strict MintPy date syntax and 1990..=2100 bounds', () => {
+  assert.equal(normalizeStepFuncDateForMintpy(''), null);
+  assert.equal(normalizeStepFuncDateForMintpy('   '), null);
+  assert.equal(isValidStepFuncDateInput(''), true);
+  assert.equal(isValidStepFuncDateInput('   '), true);
+
+  assert.equal(normalizeStepFuncDateForMintpy('2023-02-06'), '20230206');
+  assert.equal(normalizeStepFuncDateForMintpy('20230206, 2023-02-20'), '20230206,20230220');
+  assert.equal(normalizeStepFuncDateForMintpy('20230206T0117'), '20230206T0117');
+  assert.equal(isValidStepFuncDateInput('2023-02-06'), true);
+  assert.equal(isValidStepFuncDateInput('20230206, 2023-02-20'), true);
+  assert.equal(isValidStepFuncDateInput('20230206T0117'), true);
+
+  for (const bad of ['1989-12-31', '2023-2-6', '20230230', '\n', '20230206\n', '20230206,', '20230-206']) {
+    assert.equal(normalizeStepFuncDateForMintpy(bad), null, `expected null for ${JSON.stringify(bad)}`);
+    assert.equal(isValidStepFuncDateInput(bad), false, `expected invalid for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('evaluatePresetDrift aligns inversionMaskDataset baseline to avgSpatialCoh for NISAR L-band stacks across all 6 presets', () => {
+  for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+    const nisarDrift = evaluatePresetDrift(
+      preset,
+      {
+        networkMinCoherence: preset.mintpy.networkMinCoherence,
+        solidEarthTides: preset.mintpy.solidEarthTides,
+        deramp: preset.mintpy.deramp,
+        topographicResidual: preset.mintpy.topographicResidual,
+        tropoMethod: preset.mintpy.tropoMethod,
+        unwrapErrorMethod: preset.mintpy.unwrapErrorMethod,
+        inversionWeightFunc: preset.mintpy.inversionWeightFunc,
+        inversionMaskDataset: 'avgSpatialCoh',
+        inversionMaskThreshold: preset.mintpy.inversionMaskThreshold,
+      },
+      'nisar_gunw',
+    );
+    assert.equal(nisarDrift.hasOverrides, false, `expected 0 drift for NISAR preset ${preset.id}`);
+    assert.deepEqual(nisarDrift.overriddenKeys, []);
+
+    const modifiedNisar = evaluatePresetDrift(
+      preset,
+      { inversionMaskDataset: 'coherence' },
+      'nisar_gunw',
+    );
+    assert.equal(modifiedNisar.hasOverrides, true);
+    assert.deepEqual(modifiedNisar.overriddenKeys, ['inversionMaskDataset']);
+  }
 });

@@ -16,6 +16,7 @@ function PresetHarness({ sourceKind = "hyp3", nisarApplyIonosphere = true }: { s
   const [tropoMethod, setTropoMethod] = useState<string>("no");
   const [unwrapErrorMethod, setUnwrapErrorMethod] = useState<string>("no");
   const [coherenceThreshold, setCoherenceThreshold] = useState<number>(0.45);
+  const [inversionMaskDataset, setInversionMaskDataset] = useState<string>("no");
 
   const handleSelect = (preset: InsarEmpiricalPresetSpec) => {
     setSelectedPresetId(preset.id);
@@ -25,6 +26,7 @@ function PresetHarness({ sourceKind = "hyp3", nisarApplyIonosphere = true }: { s
     setTropoMethod(preset.mintpy.tropoMethod);
     setUnwrapErrorMethod(preset.mintpy.unwrapErrorMethod);
     setCoherenceThreshold(preset.mintpy.networkMinCoherence);
+    setInversionMaskDataset(sourceKind === "nisar_gunw" ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
   };
 
   return (
@@ -44,10 +46,12 @@ function PresetHarness({ sourceKind = "hyp3", nisarApplyIonosphere = true }: { s
         tropoMethod={tropoMethod}
         unwrapErrorMethod={unwrapErrorMethod}
         coherenceThreshold={coherenceThreshold}
+        inversionMaskDataset={inversionMaskDataset}
         sourceKind={sourceKind}
         nisarApplyIonosphere={nisarApplyIonosphere}
       />
       <button type="button" data-testid="force-linear-deramp" onClick={() => setDeramp("linear")}>Force Linear</button>
+      <button type="button" data-testid="force-quadratic-deramp" onClick={() => setDeramp("quadratic")}>Force Quadratic</button>
     </I18nProvider>
   );
 }
@@ -79,6 +83,32 @@ test("displays L-band NISAR ionosphere and zero-redundancy advisories when sourc
   const view = render(<PresetHarness sourceKind="nisar_gunw" nisarApplyIonosphere={false} />);
   assert.ok(view.getByTestId("insar-redline-l_band_ionosphere_off"));
   assert.ok(view.getByTestId("insar-redline-nisar_zero_redundancy_coh"));
+});
+
+test("NISAR stacks show zero preset drift across all 6 presets and reset cleanly after customization", () => {
+  const view = render(<PresetHarness sourceKind="nisar_gunw" nisarApplyIonosphere={true} />);
+  for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+    fireEvent.click(view.getByTestId(`insar-preset-btn-${preset.id}`));
+    assert.equal(
+      view.queryByTestId("insar-preset-custom-badge"),
+      null,
+      `expected zero drift badge for NISAR preset ${preset.id}`,
+    );
+    assert.equal(
+      view.queryByTestId("insar-preset-reset-btn"),
+      null,
+      `expected no reset button for NISAR preset ${preset.id}`,
+    );
+  }
+
+  fireEvent.click(view.getByTestId("insar-preset-btn-urban_subsidence"));
+  fireEvent.click(view.getByTestId("force-quadratic-deramp"));
+  assert.ok(view.getByTestId("insar-preset-custom-badge"));
+  assert.ok(view.getByTestId("insar-preset-reset-btn"));
+
+  fireEvent.click(view.getByTestId("insar-preset-reset-btn"));
+  assert.equal(view.queryByTestId("insar-preset-custom-badge"), null);
+  assert.equal(view.queryByTestId("insar-preset-reset-btn"), null);
 });
 
 test("renders localized Japanese preset labels and physics rationale under ja locale", () => {
