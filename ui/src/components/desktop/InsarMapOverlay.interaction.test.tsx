@@ -819,19 +819,31 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
       deformation_layer_rel: "rasters/velocity.tif",
       deformation_qml_rel: "styles/velocity.qml",
       deformation_v_max: 28.0,
-      blend_mode: "multiply",
+      blend_mode: 6,
       included_layers: ["velocity", "mdow_hillshade"],
     } as T;
   };
 
   const revealedPaths: string[] = [];
+  let revealAttempt = 0;
   const view = render(
     <InsarMapHudAndInspector
-      layer={{ ...SAMPLE_LAYER, demPath: "/tmp/mintpy_hefei/dem.tif", vabsOverrideMmYr: 28.0 }}
+      layer={{
+        ...SAMPLE_LAYER,
+        demPath: "/tmp/mintpy_hefei/dem.tif",
+        deformationTifPath: "/tmp/mintpy_hefei/exports/velocity.tif",
+        vabsOverrideMmYr: 28.0,
+      }}
       providerCrs="WGS84"
       workspaceId="manual"
       qgisInvoker={invoker}
-      onRevealExportPath={(p) => { revealedPaths.push(p); }}
+      onRevealExportPath={(p) => {
+        revealedPaths.push(p);
+        revealAttempt += 1;
+        return revealAttempt === 1
+          ? { ok: true }
+          : { ok: false, error: "V3_LOCAL_FILE_ROOT_DENIED" };
+      }}
       inspectMode="off"
       pixelData={null}
       queryingPixel={false}
@@ -857,6 +869,9 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
       assert.ok(view.getByTestId("insar-map-qgis-export-card"));
     });
 
+    const cardText = view.getByTestId("insar-map-qgis-export-card").textContent ?? "";
+    assert.ok(!cardText.includes("{") && !cardText.includes("}"), `no literal brace residue: ${cardText}`);
+
     const exportCalls = calls.filter((c) => c.command === "export_insar_qgis_project");
     assert.equal(exportCalls.length, 2);
     const req = exportCalls[1].args.request as Record<string, unknown>;
@@ -870,6 +885,12 @@ test("Slice I2-C: Export QGIS (.qgz) invokes export_insar_qgis_project with symm
     fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
     await waitFor(() => {
       assert.deepEqual(revealedPaths, ["/tmp/mintpy_hefei/exports/eostage-sbas-hefei/eostage-sbas-hefei.qgz"]);
+    });
+
+    // Second reveal returning { ok: false } must surface error instead of swallowing it
+    fireEvent.click(view.getByTestId("insar-map-qgis-reveal-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-map-qgis-error").textContent?.includes("V3_LOCAL_FILE_ROOT_DENIED"));
     });
   } finally {
     view.unmount();

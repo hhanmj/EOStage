@@ -5015,8 +5015,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             prev
               ? {
                   ...rebuilt,
+                  id: prev.id,
                   visible: prev.visible,
                   opacity: prev.opacity,
+                  demPath: prev.demPath ?? rebuilt.demPath ?? null,
+                  deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                  coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 }
               : null,
           );
@@ -5102,6 +5106,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 id: prev.id,
                 visible: prev.visible,
                 opacity: prev.opacity,
+                demPath: prev.demPath ?? rebuilt.demPath ?? null,
+                deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+                coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
                 provenance: prev.provenance,
               }
             : prev,
@@ -12520,7 +12527,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
         insarMapGenTrackerRef.current.resetOverlay();
-        setInsarMapOverlay(null);
+        setInsarMapOverlay((prev) => {
+          if (prev) {
+            cleanupInsarRegistryLayers({ workspaceId: "manual", layerId: prev.id });
+          }
+          return null;
+        });
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
         setInsarMapInspectError(null);

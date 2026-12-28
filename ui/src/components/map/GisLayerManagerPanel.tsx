@@ -106,6 +106,7 @@ export interface GisLayerManagerPanelProps {
    */
   swipeSupported?: boolean;
   onFocusBounds?: (bbox: Bbox) => void;
+  onRemoveInsarLayer?: (layerId: string) => void;
   /** Sets a vector/polygon or bounded layer as the active workspace study AOI. */
   onSetLayerAsAoi?: (layer: MapLayerRecord) => void;
   /** Whether pixel/coordinate probe mode is currently active. */
@@ -853,6 +854,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     if (isRegistryNativeRow(layer)) {
       // Registry-native rows are removed from MapLayerRegistry directly.
       removeRegistryLayer(props.workspaceId, layer.id);
+      removeRegistryLayer(props.workspaceId, `mdow-hillshade:${layer.id}`);
+      props.onRemoveInsarLayer?.(layer.id);
     } else {
       removeLayer(props.workspaceId, layer.id);
     }

@@ -5,6 +5,7 @@ import {
   removeLayer,
   selectWorkspaceBucket,
   setBlendMode,
+  setVisibility,
   updateLayer,
 } from "./mapLayers/mapLayerRegistry.ts";
 import type { BboxTuple, MapWorkspaceId } from "./mapLayers/types.ts";
@@ -15,8 +16,13 @@ import {
   type QgisExportResponse,
   type QgisInteropInvoker,
 } from "./qgisInteropClient.ts";
+import { insarMintpyExport, type InsarExportRequest } from "../shell/api/insarMintpy.ts";
 
 const HILLSHADE_LAYER_PREFIX = "mdow-hillshade:";
+
+export type MintpyGeotiffExporter = (
+  request: InsarExportRequest,
+) => Promise<Record<string, unknown>>;
 
 export function getInsarMdowHillshadeLayerId(insarLayerId: string): string {
   return `${HILLSHADE_LAYER_PREFIX}${insarLayerId}`;
@@ -27,8 +33,9 @@ function joinPath(baseDir: string, leaf: string): string {
   return `${baseDir.replace(/[\\/]+$/, "")}${sep}${leaf}`;
 }
 
-function isAbsolutePath(path: string): boolean {
-  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
+export function isLikelyAbsolutePath(path: string | null | undefined): boolean {
+  const trimmed = path?.trim() ?? "";
+  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
 }
 
 function isSinglePairLocalLayer(layer: InsarMapOverlayLayer): boolean {
@@ -39,29 +46,40 @@ function isSinglePairLocalLayer(layer: InsarMapOverlayLayer): boolean {
   );
 }
 
+export function isNonDeformationAuxiliaryLayer(layer: InsarMapOverlayLayer): boolean {
+  return layer.layerKind === "wrapped_phase" || layer.layerKind === "coherence";
+}
+
 export function resolveInsarDemPath(layer: InsarMapOverlayLayer): string | null {
   return layer.demPath?.trim() || null;
 }
 
 export function resolveInsarDeformationTifPath(layer: InsarMapOverlayLayer): string | null {
+  if (isNonDeformationAuxiliaryLayer(layer)) return null;
   if (layer.deformationTifPath?.trim()) return layer.deformationTifPath.trim();
-  const workspaceDir = layer.workspaceDir?.trim();
-  if (!workspaceDir) return null;
   const activeFile = layer.provenance.activeVelocityFile?.trim();
-  if (activeFile) {
-    if (isAbsolutePath(activeFile)) return activeFile;
-    if (/\.tiff?$/i.test(activeFile)) return joinPath(workspaceDir, activeFile);
+  if (activeFile && /\.tiff?$/i.test(activeFile)) {
+    if (isLikelyAbsolutePath(activeFile)) return activeFile;
   }
-  return joinPath(workspaceDir, isSinglePairLocalLayer(layer) ? "los_displacement_wgs84.tif" : "velocity.tif");
+  return null;
 }
 
 export function resolveInsarCoherenceTifPath(layer: InsarMapOverlayLayer): string | null {
   return layer.coherenceTifPath?.trim() || null;
 }
 
-export function resolveInsarExportsDir(layer: InsarMapOverlayLayer): string {
+export function resolveInsarExportsDir(layer: InsarMapOverlayLayer): string | null {
   const workspaceDir = layer.workspaceDir?.trim();
-  return workspaceDir ? joinPath(workspaceDir, "exports") : "exports";
+  if (!isLikelyAbsolutePath(workspaceDir)) return null;
+  return joinPath(workspaceDir!, "exports");
+}
+
+export function canExportInsarQgisBundle(layer: InsarMapOverlayLayer): boolean {
+  if (isNonDeformationAuxiliaryLayer(layer)) return false;
+  if (!resolveInsarExportsDir(layer)) return false;
+  if (resolveInsarDeformationTifPath(layer)) return true;
+  // MintPy velocity layers can materialize velocity.tif via insarMintpyExport on demand.
+  return !isSinglePairLocalLayer(layer);
 }
 
 export function resolveInsarSymmetricVmax(layer: InsarMapOverlayLayer): number {
@@ -89,16 +107,20 @@ export async function enableInsarMdowHillshade(params: {
   workspaceId: MapWorkspaceId;
   layer: InsarMapOverlayLayer;
   invoker?: QgisInteropInvoker;
+  isCurrent?: () => boolean;
 }): Promise<MdowHillshadeResponse> {
-  const { workspaceId, layer, invoker } = params;
+  const { workspaceId, layer, invoker, isCurrent } = params;
   const demPath = resolveInsarDemPath(layer);
   if (!demPath) throw new Error("No DEM path is associated with this InSAR layer.");
+  const outputDir = resolveInsarExportsDir(layer);
+  if (!outputDir) throw new Error("InSAR workspace directory must be an absolute path.");
 
   const targetBbox = toBboxTuple(layer);
   const response = await generateMdowHillshade(
-    { dem_path: demPath, output_dir: resolveInsarExportsDir(layer), target_wgs84_bbox: targetBbox, write_geotiff: true },
+    { dem_path: demPath, output_dir: outputDir, target_wgs84_bbox: targetBbox, write_geotiff: true },
     invoker,
   );
+  if (isCurrent && !isCurrent()) return response;
 
   const insarProjectId = layer.stackId ?? layer.id;
   registerLayer(workspaceId, {
@@ -108,7 +130,7 @@ export async function enableInsarMdowHillshade(params: {
     renderKind: "hillshade_mdow",
     anchorSlot: "raster_bottom",
     bbox: response.wgs84_bbox,
-    visible: true,
+    visible: layer.visible,
     opacity: 1,
     pinned: false,
     removable: true,
@@ -160,13 +182,18 @@ export function disableInsarMdowHillshade(params: { workspaceId: MapWorkspaceId;
 }
 
 export function syncInsarRegistryLayerState(params: { workspaceId: MapWorkspaceId; layer: InsarMapOverlayLayer }): void {
-  const existing = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), params.workspaceId).layersById[params.layer.id];
+  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), params.workspaceId);
+  const existing = bucket.layersById[params.layer.id];
   if (!existing || existing.renderKind !== "raster_image") return;
   updateLayer(params.workspaceId, params.layer.id, {
     visible: params.layer.visible,
     opacity: params.layer.opacity,
     renderSpec: { renderKind: "raster_image", imageUrl: params.layer.pngDataUrl, bounds: toBboxTuple(params.layer) },
   });
+  const hillshadeId = getInsarMdowHillshadeLayerId(params.layer.id);
+  if (bucket.layersById[hillshadeId]) {
+    setVisibility(params.workspaceId, hillshadeId, params.layer.visible);
+  }
 }
 
 export function cleanupInsarRegistryLayers(params: { workspaceId: MapWorkspaceId; layerId: string }): void {
@@ -179,16 +206,41 @@ export async function exportInsarQgisBundle(params: {
   mdowHillshadeTif?: string | null;
   outputDir?: string;
   invoker?: QgisInteropInvoker;
+  mintpyExporter?: MintpyGeotiffExporter;
 }): Promise<QgisExportResponse> {
-  const { layer, mdowHillshadeTif, outputDir, invoker } = params;
-  const deformationTif = resolveInsarDeformationTifPath(layer);
-  if (!deformationTif) throw new Error("No deformation GeoTIFF path is available for QGIS export.");
+  const { layer, mdowHillshadeTif, outputDir, invoker, mintpyExporter } = params;
+  if (isNonDeformationAuxiliaryLayer(layer)) {
+    throw new Error("QGIS deformation export is only supported for velocity or LOS displacement layers.");
+  }
+  const resolvedOutDir = outputDir?.trim()
+    ? isLikelyAbsolutePath(outputDir) ? outputDir.trim() : null
+    : resolveInsarExportsDir(layer);
+  if (!resolvedOutDir) {
+    throw new Error("InSAR export output directory must be an absolute path.");
+  }
+
+  const projectSlug = sanitizeProjectSlug(layer.stackId || layer.title || layer.id);
+  let deformationTif = resolveInsarDeformationTifPath(layer);
+  if (!deformationTif && !isSinglePairLocalLayer(layer)) {
+    const targetGeoTiff = joinPath(resolvedOutDir, `${projectSlug}_velocity.tif`);
+    const exported = await (mintpyExporter ?? insarMintpyExport)({
+      workspace_dir: layer.workspaceDir,
+      format: "geotiff",
+      output_path: targetGeoTiff,
+      conda_env_path: layer.condaEnvPath ?? undefined,
+    });
+    const returnedPath = typeof exported?.output_path === "string" ? exported.output_path.trim() : "";
+    deformationTif = returnedPath || targetGeoTiff;
+  }
+  if (!deformationTif) {
+    throw new Error("No deformation GeoTIFF path is available for QGIS export.");
+  }
 
   return exportInsarQgisProject(
     {
-      project_slug: sanitizeProjectSlug(layer.stackId || layer.title || layer.id),
+      project_slug: projectSlug,
       project_title: layer.title,
-      output_dir: outputDir?.trim() || resolveInsarExportsDir(layer),
+      output_dir: resolvedOutDir,
       deformation_tif: deformationTif,
       deformation_kind: resolveInsarDeformationKind(layer),
       deformation_v_max: resolveInsarSymmetricVmax(layer),

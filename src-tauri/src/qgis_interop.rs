@@ -700,11 +700,18 @@ pub async fn export_insar_qgis_project(
         .app_handle()
         .try_state::<crate::agent::AgentHostState>()
         .and_then(|s| s.application().data_root());
-    tauri::async_runtime::spawn_blocking(move || {
+    let response = tauri::async_runtime::spawn_blocking(move || {
         export_insar_qgis_project_sync_with_root(&request, data_root.as_deref())
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    if let Some(agent_state) = window
+        .app_handle()
+        .try_state::<crate::agent::AgentHostState>()
+    {
+        agent_state.record_exported_file(std::path::PathBuf::from(&response.qgz_path));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

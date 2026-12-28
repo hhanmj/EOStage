@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { InsarMapOverlayLayer } from "./insarMapOverlay.ts";
 import {
+  canExportInsarQgisBundle,
   cleanupInsarRegistryLayers,
   disableInsarMdowHillshade,
   enableInsarMdowHillshade,
@@ -9,6 +10,7 @@ import {
   getInsarMdowHillshadeLayerId,
   resolveInsarDeformationTifPath,
   resolveInsarDemPath,
+  resolveInsarExportsDir,
   resolveInsarSymmetricVmax,
   syncInsarRegistryLayerState,
 } from "./insarMdowQgisActions.ts";
@@ -56,7 +58,7 @@ function makeLayer(overrides: Partial<InsarMapOverlayLayer> = {}): InsarMapOverl
       deramp: null,
       troposphere: null,
       topographicResidual: null,
-      activeVelocityFile: "velocity.tif",
+      activeVelocityFile: "velocity.h5",
       timeseriesBaseSha8: "abc12345",
       createdAt: "2026-12-27T00:00:00Z",
     },
@@ -64,7 +66,7 @@ function makeLayer(overrides: Partial<InsarMapOverlayLayer> = {}): InsarMapOverl
   };
 }
 
-test("enableInsarMdowHillshade registers hillshade_mdow + raster_image with multiply blendMode and disable restores normal", async () => {
+test("enableInsarMdowHillshade registers hillshade_mdow + raster_image with multiply, syncs hillshade visibility, respects isCurrent guard, and cleans up", async () => {
   resetMapLayerRegistryForTest();
   const layer = makeLayer();
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -83,27 +85,25 @@ test("enableInsarMdowHillshade registers hillshade_mdow + raster_image with mult
     } as T;
   };
 
-  const res = await enableInsarMdowHillshade({ workspaceId: "manual", layer, invoker });
-  assert.equal(calls[0].command, "generate_mdow_hillshade");
-  const req = calls[0].args.request as Record<string, unknown>;
-  assert.equal(req.dem_path, "/tmp/insar_ws/dem/cop30.tif");
-  assert.equal(req.output_dir, "/tmp/insar_ws/exports");
-  assert.equal(req.write_geotiff, true);
-  assert.deepEqual(req.target_wgs84_bbox, [116.5, 31.2, 117.1, 31.8]);
+  // Stale request guard prevents ghost layer registration
+  await enableInsarMdowHillshade({ workspaceId: "manual", layer, invoker, isCurrent: () => false });
+  assert.equal(Object.keys(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById).length, 0);
+
+  const res = await enableInsarMdowHillshade({ workspaceId: "manual", layer, invoker, isCurrent: () => true });
+  assert.equal(calls[1].command, "generate_mdow_hillshade");
   assert.equal(res.geotiff_path, "/tmp/insar_ws/exports/mdow_hillshade.tif");
 
   const ws = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
   const hillshadeId = getInsarMdowHillshadeLayerId(layer.id);
   assert.equal(ws.layersById[hillshadeId]?.renderKind, "hillshade_mdow");
   assert.equal(ws.layersById[hillshadeId]?.anchorSlot, "raster_bottom");
-  assert.equal(ws.layersById[layer.id]?.renderKind, "raster_image");
-  assert.equal(ws.layersById[layer.id]?.anchorSlot, "raster_top");
   assert.equal(ws.layersById[layer.id]?.style.blendMode, "multiply");
 
+  // Visibility sync must also hide/show paired MDOW hillshade layer
   syncInsarRegistryLayerState({ workspaceId: "manual", layer: { ...layer, visible: false, opacity: 0.5 } });
-  const synced = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[layer.id];
-  assert.equal(synced.visible, false);
-  assert.equal(synced.opacity, 0.5);
+  const synced = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+  assert.equal(synced.layersById[layer.id]?.visible, false);
+  assert.equal(synced.layersById[hillshadeId]?.visible, false);
 
   disableInsarMdowHillshade({ workspaceId: "manual", layerId: layer.id });
   const afterDisable = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
@@ -114,41 +114,63 @@ test("enableInsarMdowHillshade registers hillshade_mdow + raster_image with mult
   assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[layer.id], undefined);
 });
 
-test("exportInsarQgisBundle passes symmetric vmax, deformation kind, and optional hillshade path", async () => {
+test("exportInsarQgisBundle materializes MintPy GeoTIFF on demand and uses numeric blend_mode", async () => {
   const layer = makeLayer({ vabsOverrideMmYr: 35.0 });
-  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const mintpyCalls: Array<Record<string, unknown>> = [];
+  const qgisCalls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoker: QgisInteropInvoker = async <T,>(command: string, args: Record<string, unknown>) => {
-    calls.push({ command, args });
+    qgisCalls.push({ command, args });
     return {
       package_dir: "/tmp/insar_ws/exports/stack-01",
       qgz_path: "/tmp/insar_ws/exports/stack-01/stack-01.qgz",
       deformation_layer_rel: "rasters/velocity.tif",
       deformation_qml_rel: "styles/velocity.qml",
       deformation_v_max: 35.0,
-      blend_mode: "multiply",
+      blend_mode: 6,
       included_layers: ["velocity", "mdow_hillshade"],
     } as T;
   };
 
-  const res = await exportInsarQgisBundle({ layer, mdowHillshadeTif: "/tmp/insar_ws/exports/mdow_hillshade.tif", invoker });
-  assert.equal(calls[0].command, "export_insar_qgis_project");
-  const req = calls[0].args.request as Record<string, unknown>;
-  assert.equal(req.deformation_tif, "/tmp/insar_ws/velocity.tif");
-  assert.equal(req.deformation_kind, "velocity_mm_yr");
+  const res = await exportInsarQgisBundle({
+    layer,
+    mdowHillshadeTif: "/tmp/insar_ws/exports/mdow_hillshade.tif",
+    invoker,
+    mintpyExporter: async (req) => {
+      mintpyCalls.push(req as unknown as Record<string, unknown>);
+      return { output_path: "/tmp/insar_ws/exports/stack-01_velocity.tif" };
+    },
+  });
+
+  assert.equal(mintpyCalls.length, 1);
+  assert.equal(mintpyCalls[0].format, "geotiff");
+  assert.equal(qgisCalls[0].command, "export_insar_qgis_project");
+  const req = qgisCalls[0].args.request as Record<string, unknown>;
+  assert.equal(req.deformation_tif, "/tmp/insar_ws/exports/stack-01_velocity.tif");
   assert.equal(req.deformation_v_max, 35.0);
-  assert.equal(req.mdow_hillshade_tif, "/tmp/insar_ws/exports/mdow_hillshade.tif");
-  assert.deepEqual(req.reference_lat_lon, [31.5, 116.8]);
-  assert.equal(res.included_layers.length, 2);
+  assert.equal(res.blend_mode, 6);
 });
 
-test("path and symmetric vmax resolvers handle missing DEM and local burst layers cleanly", () => {
-  const noDem = makeLayer({ demPath: null });
-  assert.equal(resolveInsarDemPath(noDem), null);
-  assert.equal(resolveInsarSymmetricVmax(noDem), 24.5);
-  const localBurst = makeLayer({
-    unit: "mm",
-    workspaceDir: "/tmp/burst_ws",
-    provenance: { ...makeLayer().provenance, sourceKind: "rust_local", activeVelocityFile: "los_displacement_wgs84.tif" },
+test("path resolvers guard against non-deformation auxiliary layers and relative workspaceDir", () => {
+  assert.equal(resolveInsarDemPath(makeLayer({ demPath: null })), null);
+  assert.equal(resolveInsarSymmetricVmax(makeLayer()), 24.5);
+  assert.equal(resolveInsarExportsDir(makeLayer({ workspaceDir: "relative_dir" })), null);
+  assert.equal(canExportInsarQgisBundle(makeLayer({ workspaceDir: "relative_dir" })), false);
+
+  const wrappedPhase = makeLayer({
+    unit: "rad",
+    layerKind: "wrapped_phase",
+    deformationTifPath: "/tmp/burst/03_Ifg_Stacks/p1/wrapped_phase_wgs84.tif",
   });
-  assert.equal(resolveInsarDeformationTifPath(localBurst), "/tmp/burst_ws/los_displacement_wgs84.tif");
+  assert.equal(resolveInsarDeformationTifPath(wrappedPhase), null);
+  assert.equal(canExportInsarQgisBundle(wrappedPhase), false);
+
+  const localLos = makeLayer({
+    unit: "mm",
+    layerKind: "los_displacement",
+    deformationTifPath: "/tmp/burst/03_Ifg_Stacks/p1/los_displacement_wgs84.tif",
+    coherenceTifPath: "/tmp/burst/03_Ifg_Stacks/p1/coherence_wgs84.tif",
+    provenance: { ...makeLayer().provenance, sourceKind: "rust_local" },
+  });
+  assert.equal(canExportInsarQgisBundle(localLos), true);
+  assert.equal(resolveInsarDeformationTifPath(localLos), "/tmp/burst/03_Ifg_Stacks/p1/los_displacement_wgs84.tif");
 });

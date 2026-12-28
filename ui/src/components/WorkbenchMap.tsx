@@ -6340,6 +6340,11 @@ function WorkbenchMapComponent({
             canEditAoi={canEditAoi && !drawDisabled}
             editingVertices={editingVertices}
             onToggleEditVertices={handleToggleEditVertices}
+            onRemoveInsarLayer={(removedId) => {
+              if (insarMapBinding?.layer.id === removedId) {
+                insarMapBinding.onRemoveLayer?.();
+              }
+            }}
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(

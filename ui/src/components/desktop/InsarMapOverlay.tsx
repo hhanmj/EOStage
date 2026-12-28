@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -31,13 +31,15 @@ import {
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import {
+  canExportInsarQgisBundle,
   disableInsarMdowHillshade,
   enableInsarMdowHillshade,
   exportInsarQgisBundle,
   getInsarMdowHillshadeLayerId,
-  resolveInsarDeformationTifPath,
+  isNonDeformationAuxiliaryLayer,
   resolveInsarDemPath,
   syncInsarRegistryLayerState,
+  type MintpyGeotiffExporter,
 } from "@/lib/insarMdowQgisActions";
 import {
   getMapLayerRegistrySnapshot,
@@ -190,7 +192,8 @@ export interface InsarMapHudAndInspectorProps {
   providerCrs: MapProviderCrs;
   workspaceId?: MapWorkspaceId;
   qgisInvoker?: QgisInteropInvoker;
-  onRevealExportPath?: (path: string) => Promise<unknown> | void;
+  mintpyExporter?: MintpyGeotiffExporter;
+  onRevealExportPath?: (path: string) => Promise<{ ok: boolean; error?: string | null } | void> | { ok: boolean; error?: string | null } | void;
   inspectMode: InsarMapInspectMode;
   pixelData: MintpyPixelData | null;
   queryingPixel: boolean;
@@ -253,6 +256,7 @@ export function InsarMapHudAndInspector({
   providerCrs,
   workspaceId = "manual",
   qgisInvoker,
+  mintpyExporter,
   onRevealExportPath,
   inspectMode,
   pixelData,
@@ -292,12 +296,21 @@ export function InsarMapHudAndInspector({
   );
 
   const layerId = layer?.id ?? null;
+  const actionGenRef = useRef(0);
+  const activeScopeRef = useRef<string>(`${workspaceId}::${layerId ?? ""}`);
   useEffect(() => {
+    actionGenRef.current += 1;
+    activeScopeRef.current = `${workspaceId}::${layerId ?? ""}`;
+    setMdowPending(false);
     setMdowError(null);
     setMdowGeotiffPath(null);
+    setQgisPending(false);
     setQgisError(null);
     setQgisResult(null);
-  }, [layerId]);
+    return () => {
+      actionGenRef.current += 1;
+    };
+  }, [workspaceId, layerId]);
 
   useEffect(() => {
     if (!layer) return;
@@ -329,33 +342,48 @@ export function InsarMapHudAndInspector({
       ? hillshadeRecord.provenance.localPath
       : null);
   const demPath = resolveInsarDemPath(layer);
-  const canExportQgis = Boolean(resolveInsarDeformationTifPath(layer));
+  const isAuxLayer = isNonDeformationAuxiliaryLayer(layer);
+  const canExportQgis = canExportInsarQgisBundle(layer);
 
   const handleToggleMdow = async () => {
     if (mdowPending) return;
     setMdowError(null);
     if (mdowActive) {
+      actionGenRef.current += 1;
       disableInsarMdowHillshade({ workspaceId, layerId: layer.id });
       setMdowGeotiffPath(null);
       return;
     }
+    const requestGen = ++actionGenRef.current;
+    const scope = `${workspaceId}::${layer.id}`;
+    const isCurrent = () => actionGenRef.current === requestGen && activeScopeRef.current === scope;
     setMdowPending(true);
     try {
       const res = await enableInsarMdowHillshade({
         workspaceId,
         layer,
         invoker: qgisInvoker,
+        isCurrent,
       });
-      setMdowGeotiffPath(res.geotiff_path ?? null);
+      if (isCurrent()) {
+        setMdowGeotiffPath(res.geotiff_path ?? null);
+      }
     } catch (err) {
-      setMdowError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) {
+        setMdowError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setMdowPending(false);
+      if (isCurrent()) {
+        setMdowPending(false);
+      }
     }
   };
 
   const handleExportQgis = async () => {
     if (qgisPending) return;
+    const requestGen = ++actionGenRef.current;
+    const scope = `${workspaceId}::${layer.id}`;
+    const isCurrent = () => actionGenRef.current === requestGen && activeScopeRef.current === scope;
     setQgisError(null);
     setQgisPending(true);
     try {
@@ -363,21 +391,29 @@ export function InsarMapHudAndInspector({
         layer,
         mdowHillshadeTif: mdowActive ? activeMdowGeotiff : null,
         invoker: qgisInvoker,
+        mintpyExporter,
       });
-      setQgisResult(res);
+      if (isCurrent()) {
+        setQgisResult(res);
+      }
     } catch (err) {
-      setQgisError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) {
+        setQgisError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setQgisPending(false);
+      if (isCurrent()) {
+        setQgisPending(false);
+      }
     }
   };
 
   const handleRevealExport = async (targetPath: string) => {
     try {
-      if (onRevealExportPath) {
-        await onRevealExportPath(targetPath);
-      } else {
-        await revealLocalFile(targetPath);
+      const res = onRevealExportPath
+        ? await onRevealExportPath(targetPath)
+        : await revealLocalFile(targetPath);
+      if (res && typeof res === "object" && "ok" in res && !res.ok) {
+        setQgisError(res.error || t("panels.hyp3.mapQgisExportErrorPrefix"));
       }
     } catch (err) {
       setQgisError(err instanceof Error ? err.message : String(err));
@@ -746,7 +782,7 @@ export function InsarMapHudAndInspector({
                     !demPath || mdowPending
                       ? "cursor-not-allowed opacity-45 border-sp-line bg-sp-card text-sp-text-muted"
                       : mdowActive
-                        ? "cursor-pointer border-[#F4F4F5] bg-[#F4F4F5] text-[#09090B] hover:bg-[#E4E4E7]"
+                        ? "cursor-pointer border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink hover:opacity-90"
                         : "cursor-pointer border-sp-line bg-sp-card text-sp-text hover:bg-sp-hover",
                   )}
                 >
@@ -771,12 +807,13 @@ export function InsarMapHudAndInspector({
                   type="button"
                   data-testid="insar-map-qgis-export-btn"
                   disabled={!canExportQgis || qgisPending}
+                  title={!canExportQgis && isAuxLayer ? t("panels.hyp3.mapQgisNonDeformationTooltip") : undefined}
                   onClick={() => void handleExportQgis()}
                   className={cn(
                     "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors",
                     !canExportQgis || qgisPending
                       ? "cursor-not-allowed opacity-45 border-sp-line bg-sp-card text-sp-text-muted"
-                      : "cursor-pointer border-[#F4F4F5] bg-[#F4F4F5] text-[#09090B] hover:bg-[#E4E4E7]",
+                      : "cursor-pointer border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink hover:opacity-90",
                   )}
                 >
                   {showQgisSpinner ? (
