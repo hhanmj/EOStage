@@ -242,7 +242,14 @@ pub trait UnifiedApplication: Send {
         run_id: &str,
         cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<Result<Value, ErrorClass>> {
-        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+        if matches!(
+            tool_id,
+            "hyp3_submit_jobs"
+                | "hyp3_download_job"
+                | "remote_compute_submit_slurm"
+                | "remote_compute_cancel_slurm"
+                | "remote_compute_pullback_results"
+        ) {
             let _ = cancel_flag;
             self.application_call_extension_tool_for_session(tool_id, input, session_id, run_id)
         } else {

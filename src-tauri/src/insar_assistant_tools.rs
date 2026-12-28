@@ -91,6 +91,7 @@ pub struct InsarAssistantRuntime {
     pub project_state: InsarProjectRuntimeState,
     pub ifg_state: IfgManifestRuntimeState,
     pub mintpy_runtime: InsarMintpyRuntimeState,
+    pub remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState,
     emitter: Arc<std::sync::Mutex<Option<InsarEventEmitter>>>,
 }
 
@@ -114,8 +115,17 @@ impl InsarAssistantRuntime {
             project_state,
             ifg_state,
             mintpy_runtime,
+            remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState::new(),
             emitter: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn with_remote_compute_state(
+        mut self,
+        remote_compute_state: crate::remote_compute_commands::RemoteComputeRuntimeState,
+    ) -> Self {
+        self.remote_compute_state = remote_compute_state;
+        self
     }
 
     pub fn set_emitter(&self, emitter: InsarEventEmitter) {
@@ -130,8 +140,12 @@ impl InsarAssistantRuntime {
         self
     }
 
+    pub fn current_event_emitter(&self) -> Option<InsarEventEmitter> {
+        self.emitter.lock().ok().and_then(|s| s.clone())
+    }
+
     pub fn emit(&self, event: &str, payload: Value) {
-        let emitter_opt = self.emitter.lock().ok().and_then(|s| s.clone());
+        let emitter_opt = self.current_event_emitter();
         if let Some(emit_fn) = emitter_opt {
             emit_fn(event, payload);
         }

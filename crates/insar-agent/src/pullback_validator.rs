@@ -23,7 +23,12 @@ const DENYLIST_EXTS: &[&str] = &[
 const ALLOWLIST_EXTS: &[&str] = &[
     "json", "txt", "cfg", "yaml", "yml", "png", "tif", "tiff", "vrt", "csv", "log",
 ];
-const ALLOWED_DERIVED_H5: &[&str] = &["velocity.h5", "temporalcoherence.h5"];
+const ALLOWED_DERIVED_H5: &[&str] = &[
+    "velocity.h5",
+    "temporalcoherence.h5",
+    "geo_velocity.h5",
+    "geo_temporalcoherence.h5",
+];
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
@@ -548,5 +553,39 @@ mod tests {
             let _ = fs::remove_dir_all(&outside);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allows_geo_velocity_and_blocks_raw_slc() {
+        let (v, d) = (PullbackValidator::default(), "a".repeat(64));
+        let mk = |files| PullbackManifest {
+            schema_version: PULLBACK_MANIFEST_SCHEMA_VERSION,
+            run_id: "r".into(),
+            files,
+        };
+        let ok = mk(vec![
+            entry("derived/geo_velocity.h5", 4 << 20, d.clone(), false, true),
+            entry(
+                "derived/geo_temporalCoherence.h5",
+                2 << 20,
+                d.clone(),
+                false,
+                true,
+            ),
+            entry("qc/coherence_mean.png", 64 << 10, d.clone(), true, false),
+        ]);
+        assert_eq!(v.validate_manifest(&ok).unwrap(), (6 << 20) + (64 << 10));
+        for f in [
+            "a.slc",
+            "a.rslc",
+            "b.cslc",
+            "s.safe",
+            "derived/ifgramStack.h5",
+        ] {
+            assert!(matches!(
+                v.validate_manifest(&mk(vec![entry(f, 1024, d.clone(), false, false)])),
+                Err(E::DisallowedExtension(_))
+            ));
+        }
     }
 }

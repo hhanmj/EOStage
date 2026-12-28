@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { resolveInsarMapSourceKindOverride } from "@/lib/insarMapSourceKind";
 import { cn } from "@/lib/utils";
 import {
   inspectExternalGis,
@@ -180,6 +181,8 @@ function suggestJobName(seed?: string | null): string {
     .slice(0, 40);
   return cleanSeed ? `s1-${cleanSeed}-${today}` : `s1-hyp3-${today}`;
 }
+
+export { resolveInsarMapSourceKindOverride };
 
 export function InsarProcessingPage({
   scenes,
@@ -2001,10 +2004,9 @@ export function InsarProcessingPage({
                   const ctrl = workbenchControllerRef.current;
                   if (!ctrl) return;
                   if (targetWs) {
-                    const sourceKindOverride =
-                      proj?.manifest.active_l2_engine === "rust_local"
-                        ? "local_rust_sbas"
-                        : null;
+                    const sourceKindOverride = resolveInsarMapSourceKindOverride(
+                      proj?.manifest.active_l2_engine,
+                    );
                     await ctrl.hydrateAndPushOverviewToMap(
                       targetWs,
                       proj?.manifest.name ?? null,

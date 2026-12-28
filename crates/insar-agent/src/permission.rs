@@ -173,6 +173,9 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
                 | "insar_run_local_dinsar"
                 | "insar_run_local_sbas_and_mintpy"
                 | "insar_push_result_to_map"
+                | "remote_compute_submit_slurm"
+                | "remote_compute_cancel_slurm"
+                | "remote_compute_pullback_results"
         )
 }
 

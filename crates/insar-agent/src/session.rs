@@ -4073,6 +4073,52 @@ fn card_snapshot(
             });
             Ok((snapshot, "hyp3".to_owned(), serde_json::Map::new()))
         }
+        Some(
+            tool @ ("remote_compute_submit_slurm"
+            | "remote_compute_cancel_slurm"
+            | "remote_compute_pullback_results"),
+        ) => {
+            let profile_id = input
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let run_id = input.get("run_id").and_then(Value::as_str).unwrap_or("");
+            let job_id = input.get("job_id").and_then(Value::as_str);
+            let pullback_mb = input.get("estimated_pullback_mb").and_then(Value::as_f64);
+            let estimated_bytes = pullback_mb
+                .filter(|mb| mb.is_finite() && *mb >= 0.0)
+                .map(|mb| (mb * 1024.0 * 1024.0).round() as u64);
+            let snapshot = json!({
+                "kind": "extension_remote_compute",
+                "tool_id": tool,
+                "source": "remote_compute",
+                "profile_id": profile_id,
+                "run_id": run_id,
+                "job_id": job_id,
+                "estimated_core_hours": input.get("estimated_core_hours").cloned().unwrap_or(Value::Null),
+                "estimated_gpu_hours": input.get("estimated_gpu_hours").cloned().unwrap_or(Value::Null),
+                "estimated_pullback_mb": input.get("estimated_pullback_mb").cloned().unwrap_or(Value::Null),
+                "zone_r_stays_remote": true,
+                "raw_slc_pullback_forbidden": true,
+                "expected_plan_digest_sha256": input.get("expected_plan_digest_sha256").cloned().unwrap_or(Value::Null),
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{tool}: {profile_id}/{run_id}"),
+                },
+                "estimated_bytes": estimated_bytes,
+                "output_dir": Value::Null,
+                "result_count": 1,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((
+                snapshot,
+                "remote_compute".to_owned(),
+                serde_json::Map::new(),
+            ))
+        }
         Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
             let snapshot = json!({
                 "source": "local_files",
@@ -6689,13 +6735,13 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
 /// Maximum number of tools expected on the model wire in a single turn.
 /// Exceeding this threshold triggers a diagnostic warning to catch accidental
 /// full-catalog leakage.
-pub(crate) const MAX_WIRE_TOOLS: usize = 64;
+pub(crate) const MAX_WIRE_TOOLS: usize = 80;
 
 /// Single authoritative entry point for building the model wire tool list.
 ///
 /// Guarantees:
 /// - Tools with no required toolset group (core tools) are always preserved.
-/// - Toolset-gated tools (`gee`, `nisar`, `local_gis`, `mcp`) are disclosed
+/// - Toolset-gated tools (`gee`, `hyp3`, `nisar`, `local_gis`, `remote_compute`, `mcp`) are disclosed
 ///   only when their group is active.
 /// - Duplicate tool names are dropped deterministically.
 /// - Every `type: "object"` schema node is normalized to include `"required": []`
@@ -6742,6 +6788,8 @@ fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
         || tool_id.starts_with("geo_vector_")
     {
         Some("local_gis")
+    } else if tool_id.starts_with("remote_compute_") {
+        Some("remote_compute")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
     } else {
@@ -6830,6 +6878,38 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
     .any(|kw| lower.contains(kw))
     {
         active.insert("local_gis".to_owned());
+    }
+    if [
+        "slurm",
+        "sbatch",
+        "squeue",
+        "scancel",
+        "hpc",
+        "集群",
+        "远端算力",
+        "远程算力",
+        "远端计算",
+        "远程计算",
+        "remote_compute",
+        "remote compute",
+        "ssh",
+        "isce2",
+        "isce3",
+        "gamma",
+        "compass",
+        "dolphin",
+        "超算",
+        "计算服务器",
+        "算力节点",
+        "远端作业",
+        "远程作业",
+        "回传",
+        "pullback",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        active.insert("remote_compute".to_owned());
     }
     if ["mcp", "连接器", "外部工具"]
         .iter()
@@ -9056,8 +9136,10 @@ where
             if let Some(arr) = call.arguments.get("toolsets").and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str().map(str::trim) {
-                        if matches!(s, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3")
-                            && !requested.iter().any(|existing| existing == s)
+                        if matches!(
+                            s,
+                            "gee" | "nisar" | "local_gis" | "mcp" | "hyp3" | "remote_compute"
+                        ) && !requested.iter().any(|existing| existing == s)
                         {
                             requested.push(s.to_owned());
                         }
@@ -9070,7 +9152,10 @@ where
                 .and_then(Value::as_str)
                 .map(str::trim)
             {
-                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3") {
+                if matches!(
+                    single,
+                    "gee" | "nisar" | "local_gis" | "mcp" | "hyp3" | "remote_compute"
+                ) {
                     requested.push(single.to_owned());
                 }
             }
@@ -9078,8 +9163,10 @@ where
                 self.note_failure();
                 let mut denial =
                     ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
-                denial.detail =
-                    Some("toolsets must include one of: gee, nisar, local_gis, mcp".into());
+                denial.detail = Some(
+                    "toolsets must include one of: gee, nisar, local_gis, mcp, hyp3, remote_compute"
+                        .into(),
+                );
                 let result = denial.result(&call.arguments);
                 let _ = self.with_writer(|writer| {
                     self.host
@@ -9561,7 +9648,14 @@ where
                 .application_extension_tool_is_read_only(&call.name);
         if is_side_effect_download_extension_tool(&call.name, &call.arguments)
             || is_side_effect_geo_vector_tool(&call.name)
-            || matches!(call.name.as_str(), "hyp3_submit_jobs" | "hyp3_download_job")
+            || matches!(
+                call.name.as_str(),
+                "hyp3_submit_jobs"
+                    | "hyp3_download_job"
+                    | "remote_compute_submit_slurm"
+                    | "remote_compute_cancel_slurm"
+                    | "remote_compute_pullback_results"
+            )
             || (web_tainted && is_mutating_mcp)
         {
             let mode = self.host.effective_mode(&self.session_id);
@@ -9604,6 +9698,17 @@ where
                     "requires_user_confirmation",
                     "HyP3 付费提交与产物下载必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
                     "请说明作业参数与额度或下载产物，并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
+                ))
+            } else if matches!(
+                call.name.as_str(),
+                "remote_compute_submit_slurm"
+                    | "remote_compute_cancel_slurm"
+                    | "remote_compute_pullback_results"
+            ) {
+                Some((
+                    "requires_user_confirmation",
+                    "远端 SSH/SLURM 作业提交、取消与产物回传属于外部算力副作用操作，必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
+                    "请先说明目标集群、预估核时/GPU 小时或回传体积（Zone R 原始 SLC 留在远端不回传），并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
                 ))
             } else if web_tainted {
                 Some((
@@ -10789,7 +10894,12 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                     if let Some(s) = item.as_str().map(str::trim) {
                                         if matches!(
                                             s,
-                                            "gee" | "nisar" | "local_gis" | "mcp" | "hyp3"
+                                            "gee"
+                                                | "nisar"
+                                                | "local_gis"
+                                                | "mcp"
+                                                | "hyp3"
+                                                | "remote_compute"
                                         ) {
                                             found.insert(s.to_owned());
                                         }
@@ -10801,8 +10911,15 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                             {
-                                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3")
-                                {
+                                if matches!(
+                                    single,
+                                    "gee"
+                                        | "nisar"
+                                        | "local_gis"
+                                        | "mcp"
+                                        | "hyp3"
+                                        | "remote_compute"
+                                ) {
                                     found.insert(single.to_owned());
                                 }
                             }
@@ -16886,7 +17003,14 @@ where
                     // display annotation: freeze it in the persisted step as
                     // well as the digest/card so later preference changes
                     // cannot retarget an approved paid write.
-                    if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+                    if matches!(
+                        tool_id,
+                        "hyp3_submit_jobs"
+                            | "hyp3_download_job"
+                            | "remote_compute_submit_slurm"
+                            | "remote_compute_cancel_slurm"
+                            | "remote_compute_pullback_results"
+                    ) {
                         if let Some(obj) = input.as_object_mut() {
                             for (k, v) in ann {
                                 obj.insert(k.clone(), v.clone());
@@ -21793,6 +21917,92 @@ mod tests {
         assert!(!names_gis.contains(&"gee_catalog_search"));
         assert!(!names_gis.contains(&"nisar_subset_preflight"));
         assert!(!names_gis.contains(&"mcp__ext__ping"));
+    }
+
+    #[test]
+    fn remote_compute_toolset_gating_and_max_wire_tools_headroom_with_mcp() {
+        let mk = |name: &str| ToolDescription {
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        };
+        let remote_ids = [
+            "remote_compute_list_profiles",
+            "remote_compute_preflight",
+            "remote_compute_poll_slurm",
+            "remote_compute_submit_slurm",
+            "remote_compute_cancel_slurm",
+            "remote_compute_pullback_results",
+        ];
+        for id in remote_ids {
+            assert_eq!(tool_required_toolset(id), Some("remote_compute"));
+        }
+        assert!(
+            detect_toolsets_from_text("提交 Slurm 作业到远端算力集群").contains("remote_compute")
+        );
+        assert!(
+            detect_toolsets_from_text("pullback remote_compute results").contains("remote_compute")
+        );
+
+        // Build a full realistic toolset: all generated runtime tools + core host tools + 16 MCP tools.
+        let mut all_tools: Vec<ToolDescription> = crate::catalog::RUNTIME_TOOL_IDS
+            .iter()
+            .map(|id| mk(id))
+            .collect();
+        for core in [
+            "service_readiness",
+            "capabilities_get",
+            "working_aoi_get",
+            "working_aoi_set",
+            "admin_boundary_search",
+            "search_start",
+            "search_refine",
+            "local_raster_inspect",
+            "scan_local_directory",
+            "export_local_table",
+            "write_local_document",
+            "export_spatial_vector",
+            "coordinate_convert",
+            "hyp3_account_status",
+            "hyp3_plan_jobs",
+            "hyp3_submit_jobs",
+            "hyp3_list_jobs",
+            "hyp3_download_job",
+            "geo_inspect",
+        ] {
+            all_tools.push(mk(core));
+        }
+        for idx in 0..16 {
+            all_tools.push(mk(&format!("mcp__srv__tool_{idx}")));
+        }
+
+        // With empty active_toolsets, remote_compute_* must not leak onto the wire.
+        let wire_empty = build_wire_tool_catalog(&all_tools, &BTreeSet::new());
+        for id in remote_ids {
+            assert!(
+                !wire_empty.iter().any(|t| t.name == id),
+                "inactive remote_compute tool {id} leaked onto wire"
+            );
+        }
+
+        // Activating all built-in toolsets + MCP must remain within MAX_WIRE_TOOLS.
+        let all_active: BTreeSet<String> =
+            ["gee", "hyp3", "nisar", "local_gis", "remote_compute", "mcp"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let wire_all = build_wire_tool_catalog(&all_tools, &all_active);
+        assert!(
+            wire_all.len() <= MAX_WIRE_TOOLS,
+            "all built-in + MCP tools ({}) exceeded MAX_WIRE_TOOLS ({MAX_WIRE_TOOLS})",
+            wire_all.len()
+        );
+        for id in remote_ids {
+            assert!(
+                wire_all.iter().any(|t| t.name == id),
+                "active remote_compute tool {id} missing from wire"
+            );
+        }
     }
 
     #[test]

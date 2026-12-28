@@ -28,6 +28,12 @@ pub enum SlurmControllerError {
     InvalidRequest(String),
     #[error("SLURM job not found for token '{0}'")]
     JobNotFound(String),
+    #[error("profile mismatch for token '{token}': ledger record belongs to profile '{expected_profile_id}', not '{selected_profile_id}'")]
+    ProfileMismatch {
+        token: String,
+        expected_profile_id: String,
+        selected_profile_id: String,
+    },
     #[error("failed to parse SLURM output: {0}")]
     ParseError(String),
     #[error("transport error: {0}")]
@@ -225,10 +231,13 @@ fn aggregate_slurm_records(records: &[SlurmJobStatusRecord]) -> Option<SlurmJobS
     best
 }
 
+pub type SharedRemoteJobLedger = Arc<Mutex<RemoteJobLedger>>;
+pub type SharedTokenLocks = Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>;
+
 pub struct SlurmJobController {
     transport: Arc<dyn RemoteTransportExecutor>,
-    ledger: Mutex<RemoteJobLedger>,
-    in_flight_tokens: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    ledger: SharedRemoteJobLedger,
+    in_flight_tokens: SharedTokenLocks,
     remote_user: String,
     cmd_timeout: Duration,
 }
@@ -239,17 +248,36 @@ impl SlurmJobController {
         ledger: RemoteJobLedger,
         remote_user: impl Into<String>,
     ) -> Result<Self, SCE> {
+        Self::with_shared_state(
+            transport,
+            Arc::new(Mutex::new(ledger)),
+            Arc::new(Mutex::new(BTreeMap::new())),
+            remote_user,
+        )
+    }
+
+    pub fn with_shared_state(
+        transport: Arc<dyn RemoteTransportExecutor>,
+        ledger: SharedRemoteJobLedger,
+        in_flight_tokens: SharedTokenLocks,
+        remote_user: impl Into<String>,
+    ) -> Result<Self, SCE> {
         let remote_user = remote_user.into();
         if !is_valid_ssh_username(&remote_user) {
             return Err(SCE::InvalidRequest("invalid remote_user".to_owned()));
         }
         Ok(Self {
             transport,
-            ledger: Mutex::new(ledger),
-            in_flight_tokens: Mutex::new(BTreeMap::new()),
+            ledger,
+            in_flight_tokens,
             remote_user,
             cmd_timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    pub fn with_cmd_timeout(mut self, timeout: Duration) -> Self {
+        self.cmd_timeout = timeout.max(Duration::from_secs(1));
+        self
     }
 
     fn token_mutex(&self, token: &str) -> Arc<Mutex<()>> {
@@ -261,6 +289,18 @@ impl SlurmJobController {
 
     pub fn get_record(&self, token: &str) -> Option<RemoteJobRecord> {
         self.ledger.lock().unwrap().get(token).cloned()
+    }
+
+    fn ensure_record_matches_profile(&self, token: &str, rec: &RemoteJobRecord) -> Result<(), SCE> {
+        let selected = self.transport.profile_id();
+        if rec.profile_id != selected {
+            return Err(SCE::ProfileMismatch {
+                token: token.to_owned(),
+                expected_profile_id: rec.profile_id.clone(),
+                selected_profile_id: selected.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     pub fn submit_idempotent(
@@ -297,6 +337,7 @@ impl SlurmJobController {
         let job_name = format!("eo_{token}");
         let existing = self.get_record(&token);
         if let Some(rec) = &existing {
+            self.ensure_record_matches_profile(&token, rec)?;
             if let Some(id) = &rec.slurm_job_id {
                 return Ok(Self::outcome(
                     token,
@@ -414,6 +455,7 @@ impl SlurmJobController {
         let rec = self
             .get_record(token)
             .ok_or_else(|| SCE::JobNotFound(token.to_owned()))?;
+        self.ensure_record_matches_profile(token, &rec)?;
         if rec.state.is_terminal() && rec.slurm_job_id.is_some() {
             return Ok(Self::make_res(
                 token,
@@ -594,6 +636,7 @@ impl SlurmJobController {
         let rec = self
             .get_record(token)
             .ok_or_else(|| SCE::JobNotFound(token.to_owned()))?;
+        self.ensure_record_matches_profile(token, &rec)?;
         if rec.state.is_terminal() && rec.slurm_job_id.is_some() {
             return Ok(SlurmCancelReceipt {
                 client_submission_token: token.to_owned(),
@@ -1198,5 +1241,81 @@ mod tests {
             .unwrap();
         assert_eq!(rec3.state, ComputeJobState::Failed);
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn rejects_profile_mismatch_on_poll_cancel_and_submit_without_mutating_ledger() {
+        let (dir, ledger) = temp_ledger("profile_mismatch");
+        let shared_ledger = Arc::new(Mutex::new(ledger));
+        let shared_locks = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let mock_a = Arc::new(MockSshTransport::new(
+            "profile-a",
+            ComputeTargetKind::SlurmHpc,
+        ));
+        mock_a.push_exec_stdout("910001\n");
+        let ctrl_a = SlurmJobController::with_shared_state(
+            mock_a.clone(),
+            Arc::clone(&shared_ledger),
+            Arc::clone(&shared_locks),
+            "user_a",
+        )
+        .unwrap();
+        let sub = ctrl_a.submit_idempotent(&req_no_deps(), &cancel).unwrap();
+        let before = ctrl_a
+            .get_record(&sub.client_submission_token)
+            .expect("profile-a record must exist");
+        assert_eq!(before.profile_id, "profile-a");
+        assert_eq!(before.state, ComputeJobState::Queued);
+
+        let mock_b = Arc::new(MockSshTransport::new(
+            "profile-b",
+            ComputeTargetKind::SlurmHpc,
+        ));
+        let ctrl_b = SlurmJobController::with_shared_state(
+            mock_b.clone(),
+            Arc::clone(&shared_ledger),
+            Arc::clone(&shared_locks),
+            "user_b",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            ctrl_b.poll_and_reconcile(&sub.client_submission_token, &cancel),
+            Err(SCE::ProfileMismatch {
+                expected_profile_id,
+                selected_profile_id,
+                ..
+            }) if expected_profile_id == "profile-a" && selected_profile_id == "profile-b"
+        ));
+        assert!(matches!(
+            ctrl_b.cancel(&sub.client_submission_token, &cancel),
+            Err(SCE::ProfileMismatch {
+                expected_profile_id,
+                selected_profile_id,
+                ..
+            }) if expected_profile_id == "profile-a" && selected_profile_id == "profile-b"
+        ));
+        assert!(matches!(
+            ctrl_b.submit_idempotent(&req_no_deps(), &cancel),
+            Err(SCE::ProfileMismatch {
+                expected_profile_id,
+                selected_profile_id,
+                ..
+            }) if expected_profile_id == "profile-a" && selected_profile_id == "profile-b"
+        ));
+        assert!(
+            mock_b.recorded_calls().is_empty(),
+            "mismatched profile must never issue remote SLURM commands"
+        );
+        let after = ctrl_a
+            .get_record(&sub.client_submission_token)
+            .expect("profile-a record must remain intact");
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.slurm_job_id, before.slurm_job_id);
+        assert_eq!(after.profile_id, "profile-a");
+        assert_eq!(after.updated_at_epoch_ms, before.updated_at_epoch_ms);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

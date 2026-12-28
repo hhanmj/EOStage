@@ -1505,7 +1505,7 @@ export function InsarStandardWorkbenchView({
           .catch(() => undefined);
         return;
       }
-      if (evt.source_kind === "local_sbas_mintpy") {
+      if (evt.source_kind === "local_sbas_mintpy" || evt.source_kind === "remote_hpc") {
         // [R3-3 / R4-1] Refresh project inspection and await fresh MintPy overview
         // hydration before pushing; NEVER push if inspectInsarProject fails or returns null.
         void inspectInsarProject({ project_id: evt.project_id })

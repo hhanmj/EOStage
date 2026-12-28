@@ -980,7 +980,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend([
             ToolDescription {
                 name: "toolset_activate".into(),
-                description: "按需激活专域工具包（gee / nisar / local_gis / mcp），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
+                description: "按需激活专域工具包（gee / nisar / local_gis / mcp / hyp3 / remote_compute），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -989,10 +989,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "toolsets": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 5,
+                            "maxItems": 6,
                             "items": {
                                 "type": "string",
-                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3"]
+                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3", "remote_compute"]
                             },
                             "description": "要解锁的专域工具包名称列表"
                         }
@@ -1070,6 +1070,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         tools.extend(crate::hyp3_agent::extension_tools());
         tools.extend(crate::insar_assistant_tools::extension_tools());
+        tools.extend(crate::remote_compute_agent_tools::extension_tools());
         if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
             .is_none_or(|v| v != "1")
         {
@@ -1491,7 +1492,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         session_id: &str,
         run_id: &str,
     ) -> Option<Result<Value, ErrorClass>> {
-        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
+            || crate::remote_compute_agent_tools::is_side_effect(tool_id)
+        {
             let Some(plan_id) = input
                 .get("_eostage_approval_plan_id")
                 .and_then(Value::as_str)
@@ -1523,6 +1526,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
             return Some(denied);
         }
         if let Some(denied) = crate::insar_assistant_tools::validate_input(tool_id, input) {
+            return Some(denied);
+        }
+        if let Some(denied) = crate::remote_compute_agent_tools::validate_input(tool_id, input) {
             return Some(denied);
         }
         let host_session_id = host_session_scope_from_input(input);
@@ -1692,6 +1698,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if crate::insar_assistant_tools::is_insar_tool(tool_id) {
             return crate::insar_assistant_tools::annotate_plan_step(tool_id, host_input);
         }
+        if crate::remote_compute_agent_tools::is_remote_compute_tool(tool_id) {
+            return crate::remote_compute_agent_tools::annotate_plan_step(tool_id, host_input);
+        }
         if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
             let Some(data_dir) = self.inner.data_root() else {
                 return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1768,7 +1777,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
     }
     fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
-        if crate::insar_assistant_tools::is_read_only(tool_id) {
+        if crate::insar_assistant_tools::is_read_only(tool_id)
+            || crate::remote_compute_agent_tools::is_read_only(tool_id)
+        {
             return true;
         }
         if tool_id.starts_with("mcp__") {
@@ -1824,6 +1835,51 @@ impl UnifiedApplication for DesktopGeeAgentService {
             };
             return Some(Ok(crate::insar_assistant_tools::execute(
                 tool_id, &clean, &data_dir, &runtime,
+            )));
+        }
+        if tool_id.starts_with("remote_compute_")
+            && crate::remote_compute_agent_tools::is_remote_compute_tool(tool_id)
+        {
+            if let Some(denied) =
+                crate::remote_compute_agent_tools::validate_execution_input(tool_id, input)
+            {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::remote_compute_agent_tools::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(mut value) => {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove(
+                                crate::remote_compute_agent_tools::REMOTE_COMPUTE_PLAN_DIGEST_FIELD,
+                            );
+                        }
+                        value
+                    }
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                    obj.remove(crate::insar_assistant_tools::PLAN_DIGEST_FIELD);
+                    obj.remove(crate::remote_compute_agent_tools::REMOTE_COMPUTE_PLAN_DIGEST_FIELD);
+                }
+                clean
+            };
+            let Some(data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let rc_state = self
+                .insar_runtime
+                .as_ref()
+                .map(|r| r.remote_compute_state.clone())
+                .unwrap_or_default();
+            return Some(Ok(crate::remote_compute_agent_tools::execute(
+                tool_id,
+                &clean,
+                &data_dir,
+                &rc_state,
+                self.insar_runtime.as_ref(),
             )));
         }
         if tool_id.starts_with("hyp3_") {
@@ -2355,6 +2411,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str("\n\n");
     prompt.push_str(crate::insar_assistant_tools::INSAR_ASSISTANT_SYSTEM_PROMPT);
     prompt.push_str("\n\n");
+    prompt.push_str(crate::remote_compute_agent_tools::REMOTE_COMPUTE_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
     if gee_active {
         prompt.push_str(GEE_AGENT_SYSTEM_PROMPT);
         prompt.push_str("\n\n");
@@ -2366,11 +2424,12 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3`）：\n\
+         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3` / `remote_compute`）：\n\
          - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
     );
     prompt.push_str(local_gis_summary);
     prompt.push_str("- `hyp3`: `hyp3_account_status` / `hyp3_plan_jobs` / `hyp3_submit_jobs` / `hyp3_list_jobs` / `hyp3_download_job`\n");
+    prompt.push_str("- `remote_compute`: `remote_compute_list_profiles` / `remote_compute_preflight` / `remote_compute_poll_slurm` / `remote_compute_submit_slurm` / `remote_compute_cancel_slurm` / `remote_compute_pullback_results`\n");
     prompt.push_str("- `mcp`: `mcp__*`\n");
     if gee_active {
         prompt.push_str("- `gee`: GEE 算子已就绪\n");
@@ -9634,6 +9693,100 @@ mod tests {
     }
 
     #[test]
+    fn remote_compute_approval_blocks_direct_call_wrong_session_and_tampered_digest() {
+        let (root, svc) = hyp3_test_service();
+        let raw_submit = json!({
+            "profile_id": "hpc-test",
+            "engine": "isce2_tops_stack",
+            "project_id": "proj-1",
+            "run_id": "run-1",
+            "sensor": "sentinel-1",
+            "aoi_bbox_snwe": [30.0, 31.0, 100.0, 101.0],
+            "zone_r_slc_dir": "/data/slc",
+            "zone_r_dem_path": "/data/dem.wgs84",
+            "zone_w_run_dir": "/scratch/u/run-1",
+            "slurm_partition": "gpu",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 1,
+            "walltime_hours": 4,
+            "expected_plan_digest_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        });
+        // 1. Direct call without approval / frozen plan digest is rejected immediately.
+        let unapproved = svc
+            .application_call_extension_tool("remote_compute_submit_slurm", &raw_submit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unapproved["ok"], false);
+        assert_eq!(unapproved["code"], "ERR_APPROVAL_REQUIRED");
+
+        // 2. Annotate via propose_plan -> freezes resource estimates & tamper-proof digest.
+        let ann = svc
+            .application_annotate_extension_plan_step("remote_compute_submit_slurm", &raw_submit)
+            .unwrap()
+            .expect("remote_compute_submit_slurm must annotate plan step");
+        assert_eq!(ann["zone_r_stays_remote"], json!(true));
+        assert_eq!(ann["raw_slc_pullback_forbidden"], json!(true));
+        assert_eq!(ann["estimated_core_hours"], json!(32.0));
+        assert_eq!(ann["estimated_gpu_hours"], json!(4.0));
+        assert_eq!(
+            ann["expected_plan_digest_sha256"],
+            json!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+        );
+        let mut annotated = raw_submit.clone();
+        for (k, v) in ann {
+            annotated.as_object_mut().unwrap().insert(k, v);
+        }
+
+        // 3. Persist approval and verify wrong-session is blocked via the production cancellable path.
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let approved =
+            approve_test_extension_call(&svc, "remote_compute_submit_slurm", annotated.clone());
+        let wrong_session = svc
+            .application_call_extension_tool_for_session_cancellable(
+                "remote_compute_submit_slurm",
+                &approved,
+                "other-session",
+                "other-run",
+                &cancel_flag,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrong_session["code"], "AGENT_APPROVAL_REQUIRED");
+
+        // 4. Tampering with any argument after approval is rejected by digest check.
+        let mut tampered = approved.clone();
+        tampered["walltime_hours"] = json!(99);
+        let denied = svc
+            .application_call_extension_tool_for_session_cancellable(
+                "remote_compute_submit_slurm",
+                &tampered,
+                "test-sess",
+                "test-run",
+                &cancel_flag,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["code"], "ERR_PLAN_DIGEST_MISMATCH");
+
+        // 5. Valid session & untampered args pass approval gate and reach runtime (missing profile).
+        let authorized = svc
+            .application_call_extension_tool_for_session_cancellable(
+                "remote_compute_submit_slurm",
+                &approved,
+                "test-sess",
+                "test-run",
+                &cancel_flag,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorized["code"], "REMOTE_PROFILE_NOT_FOUND");
+
+        svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hyp3_toolset_registers_five_tools_and_localized_prompt() {
         let (_root, svc) = hyp3_test_service();
         let tools = svc.application_extension_tools();
@@ -10513,8 +10666,8 @@ data: [DONE]
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
-        // + 7 InSAR assistant tools (Phase 3B) + 1 geo_compute
-        assert_eq!(tools.len(), 38);
+        // + 7 InSAR assistant tools (Phase 3B) + 6 remote compute tools + 1 geo_compute
+        assert_eq!(tools.len(), 44);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -12030,9 +12183,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 28 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 34 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools + 6 remote_compute tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 28, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 34, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -12104,7 +12257,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 36);
+        assert_eq!(svc.application_extension_tools().len(), 42);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -12113,7 +12266,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 37);
+        assert_eq!(svc.application_extension_tools().len(), 43);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -12126,7 +12279,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 38);
+        assert_eq!(svc.application_extension_tools().len(), 44);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -12166,7 +12319,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 30);
+        assert_eq!(svc.application_extension_tools().len(), 36);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -12186,7 +12339,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 28);
+        assert_eq!(svc.application_extension_tools().len(), 34);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -12198,7 +12351,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 26);
+        assert_eq!(tools_web_disabled.len(), 32);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -12216,7 +12369,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 28);
+        assert_eq!(tools_web_reenabled.len(), 34);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -12885,7 +13038,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 38);
+        assert_eq!(gee_tools.len(), 44);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
         assert!(gee_tools

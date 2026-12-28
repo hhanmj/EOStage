@@ -5156,7 +5156,22 @@ def _derived_tropo_matches_pipeline(pipeline_tropo: str, derived_mode: str) -> b
     return False
 
 
-def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | None]:
+def resolve_temporal_coherence_file(mintpy_dir: Path) -> Path:
+    for candidate in (
+        mintpy_dir / "temporalCoherence.h5",
+        mintpy_dir / "geo_temporalCoherence.h5",
+        mintpy_dir / "geo" / "geo_temporalCoherence.h5",
+    ):
+        if candidate.is_file():
+            return candidate
+    return mintpy_dir / "temporalCoherence.h5"
+
+
+def resolve_active_result_files(
+    mintpy_dir: Path,
+    *,
+    require_timeseries: bool = True,
+) -> tuple[Path, Path | None, Path | None]:
     marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
     pipeline_tropo = (
         marker_path.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -5187,15 +5202,21 @@ def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | No
                         },
                     )
 
-    vel_std = mintpy_dir / "velocity.h5"
-    vel_path = vel_derived if vel_derived.is_file() else vel_std
+    vel_candidates = (
+        vel_derived,
+        mintpy_dir / "geo_velocity.h5",
+        mintpy_dir / "geo" / "geo_velocity.h5",
+        mintpy_dir / "velocity.h5",
+    )
+    vel_path = next((p for p in vel_candidates if p.is_file()), mintpy_dir / "velocity.h5")
     if not vel_path.is_file():
         raise WorkerError("RESULT_NOT_READY", "尚未生成速度场产物，请先运行 MintPy 时序反演。")
 
     ts_base = mintpy_dir / "timeseries_base.h5"
     ts_std = mintpy_dir / "timeseries.h5"
-    ts_path = ts_derived if ts_derived.is_file() else (ts_base if ts_base.is_file() else ts_std)
-    if not ts_path.is_file():
+    ts_candidate = ts_derived if ts_derived.is_file() else (ts_base if ts_base.is_file() else ts_std)
+    ts_path: Path | None = ts_candidate if ts_candidate.is_file() else None
+    if ts_path is None and require_timeseries:
         raise WorkerError("RESULT_NOT_READY", "尚未生成形变时间序列 HDF5，请先运行 MintPy 时序反演。")
 
     msk_std = mintpy_dir / "maskTempCoh.h5"
@@ -5453,7 +5474,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
     mintpy_dir = Path(cfg["mintpy_dir"])
     preview_path = Path(cfg["preview_path"])
     preview_path.parent.mkdir(parents=True, exist_ok=True)
-    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir, require_timeseries=False)
 
     applied_colormap, _ = normalize_velocity_colormap(cfg.get("colormap"))
     raw_min_coh = cfg.get("min_spatial_coh")
@@ -5640,10 +5661,15 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
     vel_warp_m = res_pass["warp_vel"]
     warp_valid = res_pass["warp_valid"]
 
-    with h5py.File(ts_path, "r") as ft:
-        ts_attrs = read_h5_attrs(ft)
-        dates = [attr_to_str(d) for d in ft["date"][:]]
-        bperp = [float(x) for x in ft["bperp"][:]] if "bperp" in ft else []
+    if ts_path is not None and ts_path.is_file():
+        with h5py.File(ts_path, "r") as ft:
+            ts_attrs = read_h5_attrs(ft)
+            dates = [attr_to_str(d) for d in ft["date"][:]]
+            bperp = [float(x) for x in ft["bperp"][:]] if "bperp" in ft else []
+    else:
+        ts_attrs = {}
+        dates = []
+        bperp = []
 
     full_valid_pixels = int(res_pass["full_count"])
     sampled_valid_count = int(np.count_nonzero(valid))
@@ -5770,79 +5796,81 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "active_velocity_file": vel_path.name,
         "timeseries_base_sha256": base_sha,
     }
-    base_mode, corrected_mode, mode_error = resolve_query_quality_modes(
-        mintpy_dir,
-        ts_path,
-        vel_path,
-        ts_attrs,
-        attrs,
-    )
-    active_context = load_mode_quality_context(mintpy_dir)
-    if str(cfg.get("signal_mask") or "").strip():
-        signal_mask = Path(cfg["signal_mask"])
-    elif active_context and active_context.get("signal_mask"):
-        signal_mask = Path(active_context["signal_mask"])
-    else:
-        signal_mask = None
-    reusable_verdict = reusable_mode_quality_verdict(mintpy_dir, ts_path, vel_path)
-    requested_signal_mask = str(cfg.get("signal_mask") or "").strip()
-    canonical_signal_mask = str(
-        ((reusable_verdict or {}).get("inputs") or {}).get("signal_mask")
-        or (active_context or {}).get("signal_mask")
-        or ""
-    )
-    signal_mask_unchanged = not requested_signal_mask or requested_signal_mask == canonical_signal_mask
-    if reusable_verdict is not None and mode_error is None and signal_mask_unchanged:
-        mode_quality_verdict = reusable_verdict
-    elif mode_error is not None:
-        mode_quality_verdict = _failed_mode_quality_verdict(
-            base_mode,
-            corrected_mode,
-            mode_error,
-            "当前运行缺少 base mode 或 active corrected 产物来源标记，禁止回退为 no。",
+    mode_quality_verdict: dict[str, Any] | None = None
+    if ts_path is not None and ts_path.is_file():
+        base_mode, corrected_mode, mode_error = resolve_query_quality_modes(
+            mintpy_dir,
+            ts_path,
+            vel_path,
+            ts_attrs,
+            attrs,
         )
-        persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
-    else:
-        try:
-            active_threshold = float(active_context.get("temporal_coherence_threshold", 0.7)) if active_context else 0.7
-            mode_quality_verdict = production_mode_quality(
-                mintpy_dir,
-                ts_path,
-                vel_path,
+        active_context = load_mode_quality_context(mintpy_dir)
+        if str(cfg.get("signal_mask") or "").strip():
+            signal_mask = Path(cfg["signal_mask"])
+        elif active_context and active_context.get("signal_mask"):
+            signal_mask = Path(active_context["signal_mask"])
+        else:
+            signal_mask = None
+        reusable_verdict = reusable_mode_quality_verdict(mintpy_dir, ts_path, vel_path)
+        requested_signal_mask = str(cfg.get("signal_mask") or "").strip()
+        canonical_signal_mask = str(
+            ((reusable_verdict or {}).get("inputs") or {}).get("signal_mask")
+            or (active_context or {}).get("signal_mask")
+            or ""
+        )
+        signal_mask_unchanged = not requested_signal_mask or requested_signal_mask == canonical_signal_mask
+        if reusable_verdict is not None and mode_error is None and signal_mask_unchanged:
+            mode_quality_verdict = reusable_verdict
+        elif mode_error is not None:
+            mode_quality_verdict = _failed_mode_quality_verdict(
                 base_mode,
                 corrected_mode,
-                active_threshold,
-                signal_mask,
-            )
-        except Exception as exc:
-            severity = "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK"
-            mode_quality_verdict = _seal_mode_quality_verdict(
-                {
-                    "contract_version": MODE_QUALITY_CONTRACT_VERSION,
-                    "schema_version": MODE_QUALITY_CONTRACT_VERSION,
-                    "base_mode": base_mode,
-                    "corrected_mode": corrected_mode,
-                    "mode": corrected_mode,
-                    "comparison_scope": "no_vs_corrected_mintpy_products",
-                    "status": severity,
-                    "reasons": [_quality_reason(
-                        exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
-                        severity,
-                        exc.message if isinstance(exc, WorkerError) else str(exc),
-                        **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
-                    )],
-                    "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
-                    "metrics": {},
-                    "thresholds": MODE_QUALITY_THRESHOLDS,
-                    "inputs": {},
-                }
+                mode_error,
+                "当前运行缺少 base mode 或 active corrected 产物来源标记，禁止回退为 no。",
             )
             persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
+        else:
+            try:
+                active_threshold = float(active_context.get("temporal_coherence_threshold", 0.7)) if active_context else 0.7
+                mode_quality_verdict = production_mode_quality(
+                    mintpy_dir,
+                    ts_path,
+                    vel_path,
+                    base_mode,
+                    corrected_mode,
+                    active_threshold,
+                    signal_mask,
+                )
+            except Exception as exc:
+                severity = "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK"
+                mode_quality_verdict = _seal_mode_quality_verdict(
+                    {
+                        "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                        "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                        "base_mode": base_mode,
+                        "corrected_mode": corrected_mode,
+                        "mode": corrected_mode,
+                        "comparison_scope": "no_vs_corrected_mintpy_products",
+                        "status": severity,
+                        "reasons": [_quality_reason(
+                            exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                            severity,
+                            exc.message if isinstance(exc, WorkerError) else str(exc),
+                            **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                        )],
+                        "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
+                        "metrics": {},
+                        "thresholds": MODE_QUALITY_THRESHOLDS,
+                        "inputs": {},
+                    }
+                )
+                persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
 
     payload: dict[str, Any] = {
         "ok": True,
         "velocity_h5_path": str(vel_path),
-        "timeseries_h5_path": str(ts_path),
+        "timeseries_h5_path": str(ts_path) if ts_path is not None else None,
         "preview_png_path": str(preview_path),
         "shape": [n_rows, n_cols],
         "unit": "mm/yr",
@@ -5857,6 +5885,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "reference_lon": ref_lon,
         "reference_date": attrs.get("REF_DATE") or (dates[0] if dates else None),
         "dates": dates,
+        "epoch_count": len(dates),
         "bperp_m": [round(x, 3) for x in bperp],
         "stats": stats,
         "provenance": provenance,
@@ -5872,10 +5901,16 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
 
     mintpy_dir = Path(cfg["mintpy_dir"])
-    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir, require_timeseries=False)
+    if ts_path is None or not ts_path.is_file():
+        raise WorkerError(
+            "REMOTE_TIMESERIES_NOT_PULLED_BACK",
+            "Full time-series cube (timeseries.h5) remains on the remote HPC cluster; only the derived velocity product was pulled back locally.",
+            {"velocity_h5_path": str(vel_path)},
+        )
     base_path = mintpy_dir / "timeseries_base.h5"
     geom_path = locate_geometry_file(mintpy_dir)
-    tcoh_path = mintpy_dir / "temporalCoherence.h5"
+    tcoh_path = resolve_temporal_coherence_file(mintpy_dir)
     fit_model = str(cfg.get("fit_model") or "linear").lower()
     compare_ref_lalo = cfg.get("compare_reference_lalo")
     has_compare_ref_lalo = bool(compare_ref_lalo and str(compare_ref_lalo).strip())
@@ -6102,7 +6137,7 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(cfg["output_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mintpy_dir = Path(cfg["mintpy_dir"])
-    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir, require_timeseries=False)
 
     if fmt == "geotiff":
         from osgeo import gdal, osr
@@ -6152,6 +6187,12 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     if fmt in ("gpkg", "shp"):
+        if ts_path is None or not ts_path.is_file():
+            raise WorkerError(
+                "REMOTE_TIMESERIES_NOT_PULLED_BACK",
+                "Full time-series cube (timeseries.h5) remains on the remote HPC cluster; only the derived velocity product was pulled back locally.",
+                {"velocity_h5_path": str(vel_path)},
+            )
         from osgeo import gdal, ogr, osr
 
         gdal.UseExceptions()
@@ -6201,7 +6242,7 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
             else:
                 msk = np.isfinite(vel_m)
 
-            tcoh_path = mintpy_dir / "temporalCoherence.h5"
+            tcoh_path = resolve_temporal_coherence_file(mintpy_dir)
             if tcoh_path.is_file():
                 with h5py.File(tcoh_path, "r") as fc:
                     tcoh = np.array(fc["temporalCoherence"][:], dtype=np.float32)
