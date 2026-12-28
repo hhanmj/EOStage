@@ -1433,6 +1433,58 @@ fn gacos_plan_merges_out_of_batch_asf_esd_neighbor_crossing_utc_midnight_and_exp
         forged.is_err(),
         "unanchored extra ESD scene must be rejected"
     );
+
+    // Extra ESD scene that omits anchor_source_item_id altogether must also be rejected.
+    let missing_anchor = service.gacos_plan(&json!({
+        "request_id": "gacos-p22-esd-missing-anchor",
+        "source_kind": "online_selected",
+        "source_batch_id": "batch-gacos-esd-p02",
+        "selected_scene_ids": [anchor_scene_id, neighbor_scene_id],
+        "extra_scenes": [{
+            "scene_id": neighbor_scene_id,
+            "acquisition_datetime": "2025-05-02T00:00:01Z",
+            "s1_esd_asf_neighbor": true
+        }],
+        "aoi_source": "frozen_import",
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[102.0, 23.0], [102.4, 23.0], [102.4, 23.4], [102.0, 23.4], [102.0, 23.0]]]
+        },
+        "aoi_name": "Burst Anchor AOI",
+        "output_format": "geotiff",
+        "output_dir": output_dir
+    }));
+    assert!(
+        missing_anchor.is_err(),
+        "extra ESD scene without anchor_source_item_id must be rejected"
+    );
+
+    // Extra ESD scene whose anchor is excluded by predicate/excluded_item_ids in online_batch scope must be rejected.
+    let excluded_anchor = service.gacos_plan(&json!({
+        "request_id": "gacos-p22-esd-excluded-anchor",
+        "source_kind": "online_batch",
+        "import_scope": "all",
+        "source_batch_id": "batch-gacos-esd-p02",
+        "predicate": { "relative_orbit": 999 },
+        "extra_scenes": [{
+            "scene_id": neighbor_scene_id,
+            "acquisition_datetime": "2025-05-02T00:00:01Z",
+            "anchor_source_item_id": anchor_item_id,
+            "s1_esd_asf_neighbor": true
+        }],
+        "aoi_source": "frozen_import",
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[102.0, 23.0], [102.4, 23.0], [102.4, 23.4], [102.0, 23.4], [102.0, 23.0]]]
+        },
+        "aoi_name": "Burst Anchor AOI",
+        "output_format": "geotiff",
+        "output_dir": output_dir
+    }));
+    assert!(
+        excluded_anchor.is_err(),
+        "extra ESD scene whose anchor was filtered out by predicate must be rejected"
+    );
 }
 
 #[test]

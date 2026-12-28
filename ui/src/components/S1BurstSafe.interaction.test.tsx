@@ -1696,3 +1696,117 @@ test("Carbon R2 P1-1: multi-page all_matching Track 157 on Page 2 produces non-e
   assert.deepEqual(gacosDates, ["2025-06-15", "2025-06-27"]);
   view.unmount();
 });
+
+test("all_matching single-track pill synchronously filters allMatchAuthoritativeBurstScenes before async preview resolves", async () => {
+  const track84Items = Array.from({ length: 3 }, (_, idx) => ({
+    item_id: `ASF::SLC-BURST::S1A_${135000 + idx}_IW1_20250501T100000_VV_E764-BURST`,
+    scene_id: `S1A_${135000 + idx}_IW1_20250501T100000_VV_E764-BURST`,
+    acquisition_datetime: "2025-05-01T10:00:00Z",
+    relative_orbit: 84,
+    pass_direction: "ASCENDING",
+    polarization: "VV",
+    subswath: "IW1",
+    platform: "Sentinel-1A",
+    bbox: [100.0, 20.0, 100.5, 20.5] as [number, number, number, number],
+  }));
+  const track157Items = Array.from({ length: 2 }, (_, idx) => ({
+    item_id: `ASF::SLC-BURST::S1A_${135100 + idx}_IW1_20250615T110000_VV_E764-BURST`,
+    scene_id: `S1A_${135100 + idx}_IW1_20250615T110000_VV_E764-BURST`,
+    acquisition_datetime: "2025-06-15T11:00:00Z",
+    relative_orbit: 157,
+    pass_direction: "DESCENDING",
+    polarization: "VV",
+    subswath: "IW1",
+    platform: "Sentinel-1A",
+    bbox: [105.0, 25.0, 105.8, 25.9] as [number, number, number, number],
+  }));
+  const mixedPreview: BatchAllMatchPreview = {
+    batch_id: "batch-sync-filter-p2-3",
+    revision: 0,
+    batch_total_count: 5,
+    matched_count: 5,
+    excluded_count: 0,
+    skipped_active_count: 0,
+    rejected_count: 0,
+    admissible_count: 5,
+    known_bytes: 5000,
+    unknown_size_count: 0,
+    selection_digest: "digest-mixed-5",
+    track_summaries: [
+      { relative_orbit: 84, pass_direction: "ASCENDING", count: 3, admissible_count: 3 },
+      { relative_orbit: 157, pass_direction: "DESCENDING", count: 2, admissible_count: 2 },
+    ],
+    companion_union_bbox: [100.0, 20.0, 105.8, 25.9],
+    companion_dates: ["2025-05-01", "2025-06-15"],
+    s1_burst_items: [...track84Items, ...track157Items],
+  };
+
+  const draft: DownloadAcquisitionDraft = {
+    sourceBatchId: "batch-sync-filter-p2-3",
+    sourceBatchRevision: 0,
+    selectionScope: "all_matching",
+    selectedProductIds: track84Items.map((i) => i.item_id),
+    selectedProductCount: 5,
+    allMatchPreview: mixedPreview,
+    allMatchPreviewLoading: false,
+    destinationPrefill: "/data/s1-sync-filter",
+    layout: "direct",
+    concurrency: 2,
+    acquisition: {
+      kind: "burst",
+      frozenParameters: {
+        reconstruct_safe: true,
+        allow_companion_orbit: false,
+        allow_companion_gacos: false,
+      },
+    },
+  };
+
+  const plannedCalls: string[][] = [];
+  const mockPlan = async (req: DesktopS1BurstSafePlanRequest): Promise<DesktopS1BurstSafePlanReport> => {
+    plannedCalls.push(req.selected_bursts.map((b) => b.burst_id));
+    return {
+      selected_burst_count: req.selected_bursts.length,
+      predicted_safe_count: 1,
+      subswaths: ["IW1"],
+      polarizations: ["VV"],
+      groups: [],
+      esd_warnings: [],
+      auto_completed_burst_ids: [],
+      sbas_tracks: [],
+    };
+  };
+
+  // Deliberately do NOT rerender with a filtered preview inside onAllMatchPredicateChange
+  // to simulate the transient window before async previewAllMatchTask resolves.
+  const view = render(
+    <DownloadDestinationConfirmation
+      draft={draft}
+      defaultOutputRoot="/data/s1-sync-filter"
+      selectedScenes={[]}
+      candidateScenes={[]}
+      planS1BurstSafe={mockPlan}
+      onAllMatchPredicateChange={() => {}}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+
+  const track157Btn = await screen.findByRole("button", { name: /Track 157/ });
+  plannedCalls.length = 0;
+  await act(async () => {
+    fireEvent.click(track157Btn);
+  });
+
+  await waitFor(() => {
+    assert.ok(plannedCalls.length > 0, "expected planS1BurstSafe to re-run after clicking Track 157");
+  });
+  const latestIds = plannedCalls[plannedCalls.length - 1]!;
+  assert.equal(latestIds.length, 2, "must immediately filter down to the 2 Track 157 bursts");
+  assert.ok(
+    latestIds.every((id) => id.includes("20250615")),
+    `expected zero cross-track leakage from Track 84, got ${JSON.stringify(latestIds)}`,
+  );
+  view.unmount();
+});
+

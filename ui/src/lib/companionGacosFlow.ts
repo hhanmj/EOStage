@@ -12,6 +12,7 @@ import {
 } from "./bridge.ts";
 import {
   type AuxiliaryExtentMode,
+  buildAllMatchUnionEnvelopeScene,
   resolveAuxiliaryExtentGeojson,
 } from "./companionDownloadLogic.ts";
 
@@ -30,7 +31,7 @@ export interface ExecuteCompanionGacosParams {
   allMatchPredicate?: Record<string, unknown> | null;
   excludedItemIds?: string[];
   extraS1EsdBursts?: ExtraCompanionEsdBurst[];
-  allMatchCompanionUnionBbox?: [number, number, number, number] | null;
+  allMatchCompanionUnionBbox?: readonly [number, number, number, number] | null;
   itemIds: string[];
   scenes: SceneRow[];
   extentMode: AuxiliaryExtentMode;
@@ -87,13 +88,17 @@ export async function executeCompanionGacosRequest(
   params: ExecuteCompanionGacosParams
 ): Promise<ExecuteCompanionGacosOutcome> {
   const extraScenesPayload = (params.extraS1EsdBursts ?? [])
-    .filter((b) => typeof b.product_id === "string" && b.product_id.trim().length > 0)
+    .filter(
+      (b) =>
+        typeof b.product_id === "string" &&
+        b.product_id.trim().length > 0 &&
+        typeof b.anchor_source_item_id === "string" &&
+        b.anchor_source_item_id.trim().length > 0
+    )
     .map((b) => ({
       scene_id: b.product_id.trim(),
       s1_esd_asf_neighbor: true,
-      ...(b.anchor_source_item_id?.trim()
-        ? { anchor_source_item_id: b.anchor_source_item_id.trim() }
-        : {}),
+      anchor_source_item_id: b.anchor_source_item_id!.trim(),
       ...(b.acquisition_datetime?.trim()
         ? { acquisition_datetime: b.acquisition_datetime.trim() }
         : b.acquisition_date?.trim()
@@ -155,23 +160,18 @@ export async function executeCompanionGacosRequest(
     };
   }
 
-  const fallbackBboxScenes: SceneRow[] =
-    matchedScenes.length > 0
-      ? matchedScenes
-      : Array.isArray(params.allMatchCompanionUnionBbox) &&
-          params.allMatchCompanionUnionBbox.length === 4
-        ? [
-            {
-              scene_id: "all-matching-union-envelope",
-              bbox: params.allMatchCompanionUnionBbox,
-            } as unknown as SceneRow,
-          ]
-        : [];
+  const unionEnvelopeScene =
+    params.selectionScope === "all_matching"
+      ? buildAllMatchUnionEnvelopeScene(params.allMatchCompanionUnionBbox)
+      : null;
+  const extentScenes: SceneRow[] = unionEnvelopeScene
+    ? [...matchedScenes, unionEnvelopeScene]
+    : matchedScenes;
   const resolvedGeojson = resolveAuxiliaryExtentGeojson(
     params.extentMode,
     params.studyAreaGeometry,
     params.studyAreaBbox,
-    fallbackBboxScenes,
+    extentScenes,
     { envelopeScenes: params.envelopeScenes }
   );
   const safeAoiName = (params.studyAreaName || "").trim() || "GACOS_StudyArea";
@@ -193,7 +193,9 @@ export async function executeCompanionGacosRequest(
             snapshot_scenes: matchedScenes,
           }),
       ...(extraScenesPayload.length > 0 ? { extra_scenes: extraScenesPayload } : {}),
-      ...(params.envelopeScenes === true ? { expand_aoi_to_scenes: true } : {}),
+      ...(params.envelopeScenes === true || params.extentMode === "scene_coverage"
+        ? { expand_aoi_to_scenes: true }
+        : {}),
       ...(resolvedGeojson
         ? {
             aoi_source: "frozen_import" as const,

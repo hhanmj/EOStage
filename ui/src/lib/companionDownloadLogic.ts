@@ -716,6 +716,35 @@ export function extractSceneBbox(scene: SceneRow): Bbox | null {
 }
 
 /**
+ * 构造强类型的全批次并集外包框合成 SceneRow（使用标准 footprint_bbox，供 extractSceneBbox 识别）
+ */
+export function buildAllMatchUnionEnvelopeScene(
+  bbox?: readonly number[] | null
+): SceneRow | null {
+  if (
+    !Array.isArray(bbox) ||
+    bbox.length !== 4 ||
+    !bbox.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    return null;
+  }
+  const [west, south, east, north] = bbox;
+  if (west >= east || south >= north) {
+    return null;
+  }
+  return {
+    scene_id: "all-matching-union-envelope",
+    footprint_bbox: {
+      west,
+      south,
+      east,
+      north,
+      crs: "EPSG:4326",
+    },
+  } as SceneRow;
+}
+
+/**
  * 从 SceneRow 列表中提取外包框
  */
 export function scenesCoverageBbox(scenes: SceneRow[]): Bbox | null {

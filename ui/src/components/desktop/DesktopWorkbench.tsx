@@ -216,6 +216,7 @@ import {
   setSavedCompanionDemExportOptions,
   getSavedCompanionGacosPreference,
   setSavedCompanionGacosPreference,
+  buildAllMatchUnionEnvelopeScene,
   getSavedCompanionExtentMode,
   isSentinel1Resource,
   mergeCompanionWarnings,
@@ -8593,6 +8594,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaBbox,
     scope,
     allMatchPredicate,
+    allMatchCompanionUnionBbox,
     excludedItemIds,
     selectionDigest,
     admissibleCount,
@@ -8626,6 +8628,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaBbox?: Bbox | null;
     scope: "row" | "checked" | "all_matching";
     allMatchPredicate?: import("@/shell/api/types").BatchSelectionPredicate | null;
+    allMatchCompanionUnionBbox?: readonly [number, number, number, number] | null;
     excludedItemIds?: string[];
     selectionDigest?: string;
     admissibleCount?: number;
@@ -8777,6 +8780,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         gacosStudyAreaGeometry: effectiveGacosStudyAreaGeometry,
         gacosStudyAreaBbox: effectiveGacosStudyAreaBbox,
         scope,
+        allMatchPredicate,
+        allMatchCompanionUnionBbox,
         excludedItemIds,
         selectionDigest,
         admissibleCount,
@@ -9096,6 +9101,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           allMatchPredicate: allMatchPredicate
             ? (allMatchPredicate as unknown as Record<string, unknown>)
             : null,
+          allMatchCompanionUnionBbox:
+            scope === "all_matching" ? (allMatchCompanionUnionBbox ?? null) : null,
           excludedItemIds,
           extraS1EsdBursts: extraS1EsdBursts ? [...extraS1EsdBursts] : undefined,
           itemIds: gacosItemIds,
@@ -9146,11 +9153,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           .map((b) => b.product_id.trim())
           .filter(Boolean);
         const targetIdSet = new Set([...itemIds, ...extraEsdIds]);
-        const demScenes = scope === "all_matching"
+        const baseDemScenes = scope === "all_matching"
           ? effectiveDemScenes.filter((s) => !excludedSet.has(s.scene_id))
           : effectiveDemScenes.filter(
               (s) => targetIdSet.has(s.scene_id) || (s.product_key ? targetIdSet.has(s.product_key) : false),
             );
+        const demUnionEnvelopeScene =
+          scope === "all_matching"
+            ? buildAllMatchUnionEnvelopeScene(allMatchCompanionUnionBbox)
+            : null;
+        const demScenes = demUnionEnvelopeScene
+          ? [...baseDemScenes, demUnionEnvelopeScene]
+          : baseDemScenes;
         const demBbox = resolveAuxiliaryExtent(
           effectiveDemExtentMode,
           effectiveDemTargetAoi,
@@ -9172,7 +9186,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               convertToWgs84Ellipsoid: effectiveDemWgs84,
               exportSarscape: effectiveDemSarscape,
               allowExplicitBboxOverride:
-                reconstructSafe === true || effectiveDemExtentMode === "scene_coverage",
+                reconstructSafe === true ||
+                effectiveDemExtentMode === "scene_coverage" ||
+                effectiveDemExtentMode === "redraw_on_map",
             },
           );
           if (demRes.ok && notice) {
@@ -14399,6 +14415,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             {
               convertToWgs84Ellipsoid: curCompanion.demConvertToWgs84Ellipsoid ?? true,
               exportSarscape: curCompanion.demExportSarscape ?? true,
+              allowExplicitBboxOverride:
+                curCompanion.extentMode === "scene_coverage" ||
+                curCompanion.extentMode === "redraw_on_map",
             },
           );
           if (demRes.ok) {
@@ -15785,8 +15804,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               downloadConfirmationDraft?.frozenAoiBbox !== undefined
                 ? downloadConfirmationDraft.frozenAoiBbox
                 : workingAoi;
+            const companionExtentMode = companionStateRef.current.extentMode;
             const demBbox = resolveAuxiliaryExtent(
-              companionStateRef.current.extentMode,
+              companionExtentMode,
               demTargetAoi,
               allKnownScenes
             );
@@ -15803,6 +15823,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 {
                   convertToWgs84Ellipsoid: resolvedWgs84,
                   exportSarscape: resolvedSarscape,
+                  allowExplicitBboxOverride:
+                    companionExtentMode === "scene_coverage" ||
+                    companionExtentMode === "redraw_on_map",
                 },
               );
               void taskOverviewSource.refreshNow().catch(() => {});
@@ -16610,6 +16633,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     ? "checked"
                     : "row",
                   allMatchPredicate: confirmed.allMatchPredicate ?? null,
+                  allMatchCompanionUnionBbox: confirmed.allMatchPreview?.companion_union_bbox ?? null,
                   excludedItemIds: mergedExcludedIds.length > 0 ? mergedExcludedIds : undefined,
                   selectionDigest: confirmed.allMatchPreview?.selection_digest,
                   admissibleCount: confirmed.allMatchPreview?.admissible_count,

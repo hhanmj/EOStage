@@ -1068,18 +1068,8 @@ impl ApplicationService {
         let (scenes, source_scope_all, source_batch_candidate_count) = if let Some(source_batch) =
             source_batch.as_ref()
         {
-            let batch_anchor_ids: BTreeSet<String> = source_batch
-                .candidates
-                .iter()
-                .flat_map(|c| {
-                    let mut ids = vec![c.item_id.clone()];
-                    if let Some(sid) = gacos_snapshot_scene_id(c) {
-                        ids.push(sid);
-                    }
-                    ids
-                })
-                .collect();
-            let mut validated_extra_scenes: Vec<(String, Value, Option<[f64; 4]>)> = Vec::new();
+            let mut validated_extra_scenes: Vec<(String, Value, Option<[f64; 4]>, String)> =
+                Vec::new();
             let mut seen_extra_ids: BTreeSet<String> = BTreeSet::new();
             let explicit_extra_iter = object
                 .get("extra_scenes")
@@ -1114,19 +1104,16 @@ impl ApplicationService {
                         "GACOS extra_scenes only accepts valid Sentinel-1 Burst ESD neighbors",
                     ));
                 }
-                if let Some(anchor_id) = extra_obj
+                let anchor_id = extra_obj
                     .get("anchor_source_item_id")
                     .or_else(|| extra_obj.get(insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
-                {
-                    if !batch_anchor_ids.contains(anchor_id) {
-                        return Err(invalid(
-                            "GACOS extra ESD scene anchor_source_item_id is not present in the frozen source batch",
-                        ));
-                    }
-                }
+                    .ok_or_else(|| {
+                        invalid("GACOS extra ESD scene requires a non-empty anchor_source_item_id")
+                    })?
+                    .to_owned();
                 let acq_dt = extra_obj
                     .get("acquisition_datetime")
                     .and_then(Value::as_str)
@@ -1164,7 +1151,12 @@ impl ApplicationService {
                             .get("bbox")
                             .and_then(crate::unified_tasks::extract_bbox_value)
                     });
-                validated_extra_scenes.push((scene_id, Value::Object(normalized), extra_bbox));
+                validated_extra_scenes.push((
+                    scene_id,
+                    Value::Object(normalized),
+                    extra_bbox,
+                    anchor_id,
+                ));
             }
 
             let requested_scope = object
@@ -1240,6 +1232,16 @@ impl ApplicationService {
                         extra_scene_bboxes.push(b);
                     }
                 }
+                let active_anchor_ids: BTreeSet<String> = filtered_candidates
+                    .iter()
+                    .flat_map(|c| {
+                        let mut ids = vec![c.item_id.clone()];
+                        if let Some(sid) = gacos_snapshot_scene_id(c) {
+                            ids.push(sid);
+                        }
+                        ids
+                    })
+                    .collect();
                 let mut merged_scenes = gacos_scenes_from_candidates(&filtered_candidates)?;
                 let mut existing_ids: BTreeSet<String> = merged_scenes
                     .iter()
@@ -1249,7 +1251,12 @@ impl ApplicationService {
                             .map(ToOwned::to_owned)
                     })
                     .collect();
-                for (eid, escene, ebbox) in validated_extra_scenes {
+                for (eid, escene, ebbox, anchor_id) in validated_extra_scenes {
+                    if !active_anchor_ids.contains(&anchor_id) {
+                        return Err(invalid(
+                            "GACOS extra ESD scene anchor_source_item_id is not present in the active matched batch selection",
+                        ));
+                    }
                     if let Some(b) = ebbox {
                         extra_scene_bboxes.push(b);
                     }
@@ -1287,6 +1294,23 @@ impl ApplicationService {
                         }
                     }
                 }
+                let active_anchor_ids: BTreeSet<String> = source_batch
+                    .candidates
+                    .iter()
+                    .filter(|c| {
+                        selected_id_set.contains(&c.item_id)
+                            || gacos_snapshot_scene_id(c)
+                                .as_deref()
+                                .is_some_and(|sid| selected_id_set.contains(sid))
+                    })
+                    .flat_map(|c| {
+                        let mut ids = vec![c.item_id.clone()];
+                        if let Some(sid) = gacos_snapshot_scene_id(c) {
+                            ids.push(sid);
+                        }
+                        ids
+                    })
+                    .collect();
                 let mut matched_ids: BTreeSet<String> = selected_scenes
                     .iter()
                     .filter_map(|s| {
@@ -1295,7 +1319,12 @@ impl ApplicationService {
                             .map(ToOwned::to_owned)
                     })
                     .collect();
-                for (eid, escene, ebbox) in validated_extra_scenes {
+                for (eid, escene, ebbox, anchor_id) in validated_extra_scenes {
+                    if !active_anchor_ids.contains(&anchor_id) {
+                        return Err(invalid(
+                            "GACOS extra ESD scene anchor_source_item_id is not present in the selected source batch items",
+                        ));
+                    }
                     if matched_ids.insert(eid.clone()) {
                         effective_selected_id_set.insert(eid);
                         selected_scenes.push(escene);

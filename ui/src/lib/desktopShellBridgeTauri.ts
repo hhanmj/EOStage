@@ -5510,6 +5510,11 @@ export function createTauriDesktopShellBridge(
           })) as Record<string, unknown>;
           const matchedCount = typeof raw.matched_count === "number" ? raw.matched_count : 0;
           const excludedCount = excluded.length;
+          const orbitDirections = Array.isArray(raw.orbit_directions)
+            ? raw.orbit_directions
+                .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+                .map((entry) => entry.trim())
+            : undefined;
           const trackSummaries = Array.isArray(raw.track_summaries)
             ? raw.track_summaries
                 .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
@@ -5519,6 +5524,57 @@ export function createTauriDesktopShellBridge(
                   count: typeof entry.count === "number" ? entry.count : 0,
                   admissible_count: typeof entry.admissible_count === "number" ? entry.admissible_count : 0,
                 }))
+            : undefined;
+          const companionUnionBbox: [number, number, number, number] | undefined =
+            Array.isArray(raw.companion_union_bbox) &&
+            raw.companion_union_bbox.length === 4 &&
+            raw.companion_union_bbox.every((n): n is number => typeof n === "number" && Number.isFinite(n))
+              ? [
+                  raw.companion_union_bbox[0],
+                  raw.companion_union_bbox[1],
+                  raw.companion_union_bbox[2],
+                  raw.companion_union_bbox[3],
+                ]
+              : undefined;
+          const companionDates = Array.isArray(raw.companion_dates)
+            ? raw.companion_dates
+                .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+                .map((entry) => entry.trim())
+            : undefined;
+          const s1BurstItems = Array.isArray(raw.s1_burst_items)
+            ? raw.s1_burst_items
+                .filter(
+                  (entry): entry is Record<string, unknown> =>
+                    Boolean(entry && typeof entry === "object" && !Array.isArray(entry)),
+                )
+                .map((entry) => {
+                  const itemId = typeof entry.item_id === "string" ? entry.item_id.trim() : "";
+                  const sceneId = typeof entry.scene_id === "string" ? entry.scene_id.trim() : "";
+                  if (!itemId || !sceneId) return null;
+                  const rawBbox = entry.bbox;
+                  const bbox: [number, number, number, number] | null =
+                    Array.isArray(rawBbox) &&
+                    rawBbox.length === 4 &&
+                    rawBbox.every((n): n is number => typeof n === "number" && Number.isFinite(n))
+                      ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
+                      : null;
+                  return {
+                    item_id: itemId,
+                    scene_id: sceneId,
+                    acquisition_datetime:
+                      typeof entry.acquisition_datetime === "string" ? entry.acquisition_datetime : null,
+                    relative_orbit:
+                      typeof entry.relative_orbit === "number" && Number.isFinite(entry.relative_orbit)
+                        ? entry.relative_orbit
+                        : null,
+                    pass_direction: typeof entry.pass_direction === "string" ? entry.pass_direction : null,
+                    polarization: typeof entry.polarization === "string" ? entry.polarization : null,
+                    subswath: typeof entry.subswath === "string" ? entry.subswath : null,
+                    platform: typeof entry.platform === "string" ? entry.platform : null,
+                    bbox,
+                  };
+                })
+                .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
             : undefined;
           return {
             batch_id: typeof raw.batch_id === "string" ? raw.batch_id : request.batch_id,
@@ -5536,7 +5592,11 @@ export function createTauriDesktopShellBridge(
               : typeof raw.membership_digest === "string"
               ? raw.membership_digest
               : "",
+            ...(orbitDirections ? { orbit_directions: orbitDirections } : {}),
             ...(trackSummaries ? { track_summaries: trackSummaries } : {}),
+            ...(companionUnionBbox ? { companion_union_bbox: companionUnionBbox } : {}),
+            ...(companionDates ? { companion_dates: companionDates } : {}),
+            ...(s1BurstItems ? { s1_burst_items: s1BurstItems } : {}),
           };
         },
         createAllMatchTask: async (request) => {

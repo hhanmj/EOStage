@@ -3204,3 +3204,90 @@ test("Tauri raster probe availability uses the named native command", async () =
     args: { request: { source: "fixture" } },
   }]);
 });
+
+test("Tauri unified.previewAllMatchTask preserves companion_union_bbox, companion_dates, s1_burst_items, and orbit_directions", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command, args) => {
+      calls.push({ command, args });
+      return {
+        batch_id: "batch-multipage-s1",
+        revision: 3,
+        batch_total_count: 65,
+        matched_count: 15,
+        excluded_count: 2,
+        skipped_active_count: 1,
+        rejected_count: 0,
+        admissible_count: 14,
+        known_bytes: 12345678,
+        unknown_size_count: 0,
+        membership_digest: "sha256-digest-p2",
+        orbit_directions: ["descending", ""],
+        track_summaries: [
+          {
+            relative_orbit: 157,
+            pass_direction: "DESCENDING",
+            count: 15,
+            admissible_count: 14,
+          },
+        ],
+        companion_union_bbox: [105.0, 25.0, 105.8, 25.9],
+        companion_dates: ["2025-06-15", "2025-06-27", "   "],
+        s1_burst_items: [
+          {
+            item_id: "ASF::SLC-BURST::S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+            scene_id: "S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+            acquisition_datetime: "2025-06-15T11:00:00Z",
+            relative_orbit: 157,
+            pass_direction: "DESCENDING",
+            polarization: "VV",
+            subswath: "IW1",
+            platform: "Sentinel-1A",
+            bbox: [105.0, 25.0, 105.8, 25.9],
+          },
+          {
+            // Malformed entry missing item_id should be filtered out safely
+            item_id: "",
+            scene_id: "S1A_INVALID-BURST",
+          },
+        ],
+      };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  const preview = await bridge.application.unified!.previewAllMatchTask({
+    batch_id: "batch-multipage-s1",
+    expected_revision: 3,
+    predicate: { version: 1, relative_orbit: 157, orbit_direction: "descending" },
+    excluded_item_ids: ["excl-1", "excl-2"],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.command, "application_preview_all_match_task");
+  assert.equal(preview.selection_digest, "sha256-digest-p2");
+  assert.deepEqual(preview.orbit_directions, ["descending"]);
+  assert.deepEqual(preview.companion_union_bbox, [105.0, 25.0, 105.8, 25.9]);
+  assert.deepEqual(preview.companion_dates, ["2025-06-15", "2025-06-27"]);
+  assert.deepEqual(preview.s1_burst_items, [
+    {
+      item_id: "ASF::SLC-BURST::S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+      scene_id: "S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+      acquisition_datetime: "2025-06-15T11:00:00Z",
+      relative_orbit: 157,
+      pass_direction: "DESCENDING",
+      polarization: "VV",
+      subswath: "IW1",
+      platform: "Sentinel-1A",
+      bbox: [105.0, 25.0, 105.8, 25.9],
+    },
+  ]);
+});
+

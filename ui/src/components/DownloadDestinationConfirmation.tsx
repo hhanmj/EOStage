@@ -536,34 +536,54 @@ export function DownloadDestinationConfirmation({
       if (scene.product_key?.trim()) localById.set(scene.product_key.trim(), scene);
       if (scene.scene_id?.trim()) localById.set(scene.scene_id.trim(), scene);
     }
-    return activeAllMatchPreview.s1_burst_items.map((item) => {
-      const existing = localById.get(item.item_id) ?? localById.get(item.scene_id);
-      if (existing) {
-        return existing;
-      }
-      return {
-        scene_id: item.scene_id,
-        product_key: item.item_id,
-        product_id: item.scene_id,
-        acquisition_datetime: item.acquisition_datetime ?? undefined,
-        relative_orbit: item.relative_orbit ?? undefined,
-        orbit_direction: item.pass_direction ?? undefined,
-        polarization: item.polarization ?? undefined,
-        platform: item.platform ?? undefined,
-        ...(Array.isArray(item.bbox) && item.bbox.length === 4
-          ? {
-              footprint_bbox: {
-                west: item.bbox[0],
-                south: item.bbox[1],
-                east: item.bbox[2],
-                north: item.bbox[3],
-                crs: "EPSG:4326",
-              },
-            }
-          : {}),
-      } as SceneRow;
-    });
-  }, [isAllMatchingScope, activeAllMatchPreview, effSelectedScenes]);
+    const predicateOrbit =
+      typeof activeAllMatchPredicate?.relative_orbit === "number"
+        ? activeAllMatchPredicate.relative_orbit
+        : null;
+    const predicateDir = activeAllMatchPredicate?.orbit_direction
+      ? normalizeS1PassDirection(activeAllMatchPredicate.orbit_direction)
+      : null;
+    return activeAllMatchPreview.s1_burst_items
+      .filter((item) => {
+        if (predicateOrbit !== null && item.relative_orbit !== predicateOrbit) {
+          return false;
+        }
+        if (predicateDir) {
+          const itemDir = normalizeS1PassDirection(item.pass_direction);
+          if (itemDir !== predicateDir) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((item) => {
+        const existing = localById.get(item.item_id) ?? localById.get(item.scene_id);
+        if (existing) {
+          return existing;
+        }
+        return {
+          scene_id: item.scene_id,
+          product_key: item.item_id,
+          product_id: item.scene_id,
+          acquisition_datetime: item.acquisition_datetime ?? undefined,
+          relative_orbit: item.relative_orbit ?? undefined,
+          orbit_direction: item.pass_direction ?? undefined,
+          polarization: item.polarization ?? undefined,
+          platform: item.platform ?? undefined,
+          ...(Array.isArray(item.bbox) && item.bbox.length === 4
+            ? {
+                footprint_bbox: {
+                  west: item.bbox[0],
+                  south: item.bbox[1],
+                  east: item.bbox[2],
+                  north: item.bbox[3],
+                  crs: "EPSG:4326",
+                },
+              }
+            : {}),
+        } as SceneRow;
+      });
+  }, [isAllMatchingScope, activeAllMatchPreview, effSelectedScenes, activeAllMatchPredicate]);
   const activeSelectedScenes = useMemo(() => {
     if (isAllMatchingScope && allMatchAuthoritativeBurstScenes.length > 0) {
       return allMatchAuthoritativeBurstScenes;

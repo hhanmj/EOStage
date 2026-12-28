@@ -393,6 +393,7 @@ export interface BatchAllMatchPreview {
   known_bytes: number;
   unknown_size_count: number;
   selection_digest: string;
+  orbit_directions?: string[];
   track_summaries?: BatchAllMatchTrackSummary[];
   companion_union_bbox?: [number, number, number, number] | null;
   companion_dates?: string[];
