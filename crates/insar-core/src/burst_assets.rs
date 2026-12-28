@@ -159,6 +159,220 @@ fn proposed_matches_expected_burst_item(
     normalized_proposed == normalized_expected
 }
 
+fn validate_asf_burst_asset_href(
+    official_href: &str,
+    file_name: &str,
+) -> Result<(), BurstAssetEvidenceInvalid> {
+    if official_href
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+        || file_name.is_empty()
+        || file_name.len() > 255
+        || file_name.contains(['/', '\\', '%'])
+        || file_name.chars().any(char::is_control)
+        || file_name.chars().any(char::is_whitespace)
+    {
+        return Err(BurstAssetEvidenceInvalid);
+    }
+    let parsed = Url::parse(official_href).map_err(|_| BurstAssetEvidenceInvalid)?;
+    let url_file_name = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .ok_or(BurstAssetEvidenceInvalid)?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(ASF_BURST_ASSET_HOST)
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path().contains('%')
+        || url_file_name != file_name
+    {
+        return Err(BurstAssetEvidenceInvalid);
+    }
+    Ok(())
+}
+
+fn validate_s1_esd_asf_neighbor_items(
+    parent_ids: &BTreeSet<&str>,
+    policy: BurstAssetPolicy,
+    neighbors: &[&SnapshotItem],
+) -> Result<(), BurstAssetEvidenceInvalid> {
+    if neighbors.is_empty() {
+        return Ok(());
+    }
+    if policy != BurstAssetPolicy::All {
+        return Err(BurstAssetEvidenceInvalid);
+    }
+    let mut by_source: std::collections::BTreeMap<&str, Vec<&SnapshotItem>> =
+        std::collections::BTreeMap::new();
+    for item in neighbors {
+        let source_item_id = item
+            .metadata
+            .get("source_item_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(BurstAssetEvidenceInvalid)?;
+        if parent_ids.contains(source_item_id) {
+            return Err(BurstAssetEvidenceInvalid);
+        }
+        by_source.entry(source_item_id).or_default().push(*item);
+    }
+
+    for (neighbor_source_id, group) in by_source {
+        if group.len() != 2 {
+            return Err(BurstAssetEvidenceInvalid);
+        }
+        let mut seen_primary = false;
+        let mut seen_metadata = false;
+        let mut group_anchor_id: Option<&str> = None;
+
+        for item in group {
+            if item.provider_id != "asf.catalog"
+                || item
+                    .metadata
+                    .get("dataset")
+                    .and_then(Value::as_str)
+                    .is_none_or(|dataset| !dataset.eq_ignore_ascii_case("SLC-BURST"))
+                || item
+                    .metadata
+                    .get("product_family")
+                    .and_then(Value::as_str)
+                    .is_none_or(|family| !family.eq_ignore_ascii_case("BURST"))
+                || item
+                    .metadata
+                    .get("product_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|pid| !pid.ends_with("-BURST"))
+            {
+                return Err(BurstAssetEvidenceInvalid);
+            }
+            let anchor_id = item
+                .metadata
+                .get(S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(BurstAssetEvidenceInvalid)?;
+            if !parent_ids.contains(anchor_id) {
+                return Err(BurstAssetEvidenceInvalid);
+            }
+            match group_anchor_id {
+                Some(existing) if existing != anchor_id => return Err(BurstAssetEvidenceInvalid),
+                None => group_anchor_id = Some(anchor_id),
+                _ => {}
+            }
+            if item
+                .metadata
+                .get("burst_asset_policy")
+                .and_then(Value::as_str)
+                != Some("all")
+                || item
+                    .payload
+                    .get("burst_asset_policy")
+                    .and_then(Value::as_str)
+                    != Some("all")
+                || item.payload.get("burst_asset").and_then(Value::as_bool) != Some(true)
+                || item.payload.get("source_item_id").and_then(Value::as_str)
+                    != Some(neighbor_source_id)
+                || item
+                    .metadata
+                    .get("stable_asset_key")
+                    .and_then(Value::as_str)
+                    != Some(item.item_id.as_str())
+            {
+                return Err(BurstAssetEvidenceInvalid);
+            }
+            if let Some(val) = item.metadata.get(S1_TRACK_SUBDIR_KEY) {
+                if !val.as_str().is_some_and(is_valid_s1_track_subdir) {
+                    return Err(BurstAssetEvidenceInvalid);
+                }
+            }
+            let reconstruct_val = item.metadata.get(S1_RECONSTRUCT_SAFE_KEY);
+            if let Some(val) = reconstruct_val {
+                if !val.is_boolean() {
+                    return Err(BurstAssetEvidenceInvalid);
+                }
+            }
+            if let Some(val) = item.metadata.get(S1_ENFORCE_ESD_MIN_BURSTS_KEY) {
+                if !val.is_boolean() {
+                    return Err(BurstAssetEvidenceInvalid);
+                }
+                if val.as_bool() == Some(true)
+                    && reconstruct_val.and_then(Value::as_bool) != Some(true)
+                {
+                    return Err(BurstAssetEvidenceInvalid);
+                }
+            }
+            let Some(exec_policy) = item.execution_policy.as_ref() else {
+                return Err(BurstAssetEvidenceInvalid);
+            };
+            if exec_policy.authority != AssetExecutionAuthority::ResolverAuthoritative
+                || exec_policy.policy_id != ASF_BURST_ASSET_EXECUTION_POLICY_ID
+                || exec_policy.collection_profile_id.as_deref()
+                    != Some(ASF_BURST_COLLECTION_PROFILE_ID)
+            {
+                return Err(BurstAssetEvidenceInvalid);
+            }
+            let official_href = item
+                .metadata
+                .get("official_href")
+                .and_then(Value::as_str)
+                .ok_or(BurstAssetEvidenceInvalid)?;
+            let file_name = item
+                .metadata
+                .get("asset_basename")
+                .and_then(Value::as_str)
+                .ok_or(BurstAssetEvidenceInvalid)?;
+            let media_type = item
+                .metadata
+                .get("media_type")
+                .and_then(Value::as_str)
+                .ok_or(BurstAssetEvidenceInvalid)?;
+            let role = item
+                .metadata
+                .get("asset_role")
+                .and_then(Value::as_str)
+                .ok_or(BurstAssetEvidenceInvalid)?;
+            if item.payload.get("download_url").and_then(Value::as_str) != Some(official_href)
+                || item.payload.get("file_name").and_then(Value::as_str) != Some(file_name)
+                || item.payload.get("media_type").and_then(Value::as_str) != Some(media_type)
+                || item.payload.get("asset_role").and_then(Value::as_str) != Some(role)
+                || item.display_name != file_name
+            {
+                return Err(BurstAssetEvidenceInvalid);
+            }
+            validate_asf_burst_asset_href(official_href, file_name)?;
+            match (role, media_type) {
+                ("primary", "image/tiff") if file_name.ends_with(".tiff") => {
+                    let size_ok = item
+                        .metadata
+                        .get("size_bytes")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|size| size > 0);
+                    if !size_ok || seen_primary {
+                        return Err(BurstAssetEvidenceInvalid);
+                    }
+                    seen_primary = true;
+                }
+                ("metadata", "application/xml") if file_name.ends_with(".xml") => {
+                    if seen_metadata {
+                        return Err(BurstAssetEvidenceInvalid);
+                    }
+                    seen_metadata = true;
+                }
+                _ => return Err(BurstAssetEvidenceInvalid),
+            }
+        }
+        if !seen_primary || !seen_metadata {
+            return Err(BurstAssetEvidenceInvalid);
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_burst_task_items_for_policy(
     parents: &[SnapshotItem],
     policy: BurstAssetPolicy,
@@ -170,10 +384,28 @@ pub fn validate_burst_task_items_for_policy(
         .iter()
         .map(|item| (item.item_id.as_str(), item))
         .collect::<std::collections::HashMap<_, _>>();
-    if proposed_by_id.len() != proposed.len()
-        || expected.len() != proposed.len()
+    if proposed_by_id.len() != proposed.len() {
+        return Err(BurstAssetEvidenceInvalid);
+    }
+
+    let mut parent_proposed_by_id = std::collections::HashMap::new();
+    let mut neighbor_proposed = Vec::new();
+    for item in proposed {
+        if item
+            .metadata
+            .get(S1_ESD_ASF_NEIGHBOR_KEY)
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            neighbor_proposed.push(item);
+        } else {
+            parent_proposed_by_id.insert(item.item_id.as_str(), item);
+        }
+    }
+
+    if expected.len() != parent_proposed_by_id.len()
         || expected.iter().any(|item| {
-            proposed_by_id
+            parent_proposed_by_id
                 .get(item.item_id.as_str())
                 .copied()
                 .is_none_or(|cand| !proposed_matches_expected_burst_item(item, cand, policy))
@@ -181,6 +413,15 @@ pub fn validate_burst_task_items_for_policy(
     {
         return Err(BurstAssetEvidenceInvalid);
     }
+
+    if !neighbor_proposed.is_empty() {
+        let parent_ids = parents
+            .iter()
+            .map(|parent| parent.item_id.as_str())
+            .collect::<BTreeSet<_>>();
+        validate_s1_esd_asf_neighbor_items(&parent_ids, policy, &neighbor_proposed)?;
+    }
+
     Ok(())
 }
 

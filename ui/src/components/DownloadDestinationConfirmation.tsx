@@ -39,6 +39,7 @@ import type {
   DesktopS1BurstEsdNeighborLookupRequest,
   DesktopS1BurstEsdNeighborLookupResponse,
   DesktopS1BurstSafePlanReport,
+  DesktopS1BurstSafePlanRequest,
 } from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
@@ -299,6 +300,9 @@ export interface DownloadDestinationConfirmationProps {
   lookupS1BurstEsdNeighbors?: (
     request: DesktopS1BurstEsdNeighborLookupRequest,
   ) => Promise<DesktopS1BurstEsdNeighborLookupResponse | DesktopApplicationError>;
+  planS1BurstSafe?: (
+    request: DesktopS1BurstSafePlanRequest,
+  ) => Promise<DesktopS1BurstSafePlanReport>;
   onOpenAccountSettings?: (accountId?: AccountId) => void;
 }
 
@@ -333,6 +337,7 @@ export function DownloadDestinationConfirmation({
   onPrecheckFilterChange,
   onAllMatchPredicateChange,
   lookupS1BurstEsdNeighbors,
+  planS1BurstSafe,
   onOpenAccountSettings,
 }: DownloadDestinationConfirmationProps) {
   const { t } = useI18n();
@@ -359,12 +364,23 @@ export function DownloadDestinationConfirmation({
   const userEditedOutputRootRef = useRef(false);
   const prevDraftPrefillRef = useRef(draft.destinationPrefill);
   const prevDraftIdentityRef = useRef(computeDraftIdentity(draft));
+  const lastAppliedAllMatchRef = useRef<{
+    preview: DownloadAcquisitionDraft["allMatchPreview"];
+    predicate: DownloadAcquisitionDraft["allMatchPredicate"];
+  }>({
+    preview: draft.allMatchPreview,
+    predicate: draft.allMatchPredicate ?? null,
+  });
   useEffect(() => {
     const nextIdentity = computeDraftIdentity(draft);
     if (prevDraftIdentityRef.current !== nextIdentity) {
       prevDraftIdentityRef.current = nextIdentity;
       userEditedOutputRootRef.current = false;
       prevDraftPrefillRef.current = draft.destinationPrefill;
+      lastAppliedAllMatchRef.current = {
+        preview: draft.allMatchPreview,
+        predicate: draft.allMatchPredicate ?? null,
+      };
       return;
     }
     if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
@@ -382,23 +398,41 @@ export function DownloadDestinationConfirmation({
       onOutputRootChange?.(draft.destinationPrefill);
     }
   }, [draft, state.status, onOutputRootChange]);
+  const isAllMatchPreviewLoading =
+    state.status !== "idle" ? Boolean(state.draft.allMatchPreviewLoading) : false;
   useEffect(() => {
     if (
-      draft.selectionScope === "all_matching" &&
-      draft.allMatchPreview &&
-      state.status !== "idle" &&
-      state.status !== "submitting" &&
-      (state.draft.allMatchPreviewLoading ||
-        state.draft.allMatchPreview !== draft.allMatchPreview ||
-        state.draft.allMatchPredicate !== draft.allMatchPredicate)
+      draft.selectionScope !== "all_matching" ||
+      !draft.allMatchPreview ||
+      state.status === "idle" ||
+      state.status === "submitting"
     ) {
+      return;
+    }
+    const nextPredicate = draft.allMatchPredicate ?? null;
+    const prev = lastAppliedAllMatchRef.current;
+    if (
+      isAllMatchPreviewLoading ||
+      prev.preview !== draft.allMatchPreview ||
+      prev.predicate !== nextPredicate
+    ) {
+      lastAppliedAllMatchRef.current = {
+        preview: draft.allMatchPreview,
+        predicate: nextPredicate,
+      };
       dispatch({
         type: "all_match_preview_resolved",
         preview: draft.allMatchPreview,
-        predicate: draft.allMatchPredicate ?? null,
+        predicate: nextPredicate,
       });
     }
-  }, [draft.selectionScope, draft.allMatchPreview, draft.allMatchPredicate, state]);
+  }, [
+    draft.selectionScope,
+    draft.allMatchPreview,
+    draft.allMatchPredicate,
+    state.status,
+    isAllMatchPreviewLoading,
+  ]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -488,44 +522,103 @@ export function DownloadDestinationConfirmation({
           : {}),
     };
   }, [isAllMatchingScope, activeTrackGroup]);
-  const activeSelectedScenes = useMemo(
-    () => (activeTrackGroup ? activeTrackGroup.scenes : effSelectedScenes),
-    [activeTrackGroup, effSelectedScenes],
-  );
-  const activeSelectedProductIds = useMemo(
-    () =>
-      activeTrackGroup
-        ? activeTrackGroup.productIds
-        : (state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds),
-    [activeTrackGroup, state, draft.selectedProductIds],
-  );
+  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
+  const allMatchPreviewLoading =
+    activeDraftForDisplay.selectionScope === "all_matching" &&
+    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
+  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
+  const allMatchAuthoritativeBurstScenes = useMemo<SceneRow[]>(() => {
+    if (!isAllMatchingScope || !activeAllMatchPreview?.s1_burst_items?.length) {
+      return [];
+    }
+    const localById = new Map<string, SceneRow>();
+    for (const scene of effSelectedScenes ?? []) {
+      if (scene.product_key?.trim()) localById.set(scene.product_key.trim(), scene);
+      if (scene.scene_id?.trim()) localById.set(scene.scene_id.trim(), scene);
+    }
+    return activeAllMatchPreview.s1_burst_items.map((item) => {
+      const existing = localById.get(item.item_id) ?? localById.get(item.scene_id);
+      if (existing) {
+        return existing;
+      }
+      return {
+        scene_id: item.scene_id,
+        product_key: item.item_id,
+        product_id: item.scene_id,
+        acquisition_datetime: item.acquisition_datetime ?? undefined,
+        relative_orbit: item.relative_orbit ?? undefined,
+        orbit_direction: item.pass_direction ?? undefined,
+        polarization: item.polarization ?? undefined,
+        platform: item.platform ?? undefined,
+        ...(Array.isArray(item.bbox) && item.bbox.length === 4
+          ? {
+              footprint_bbox: {
+                west: item.bbox[0],
+                south: item.bbox[1],
+                east: item.bbox[2],
+                north: item.bbox[3],
+                crs: "EPSG:4326",
+              },
+            }
+          : {}),
+      } as SceneRow;
+    });
+  }, [isAllMatchingScope, activeAllMatchPreview, effSelectedScenes]);
+  const activeSelectedScenes = useMemo(() => {
+    if (isAllMatchingScope && allMatchAuthoritativeBurstScenes.length > 0) {
+      return allMatchAuthoritativeBurstScenes;
+    }
+    return activeTrackGroup ? activeTrackGroup.scenes : effSelectedScenes;
+  }, [isAllMatchingScope, allMatchAuthoritativeBurstScenes, activeTrackGroup, effSelectedScenes]);
+  const activeSelectedProductIds = useMemo(() => {
+    if (isAllMatchingScope && allMatchAuthoritativeBurstScenes.length > 0) {
+      return allMatchAuthoritativeBurstScenes
+        .map((s) => s.product_key || s.scene_id)
+        .filter((id): id is string => Boolean(id));
+    }
+    return activeTrackGroup
+      ? activeTrackGroup.productIds
+      : (state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds);
+  }, [isAllMatchingScope, allMatchAuthoritativeBurstScenes, activeTrackGroup, state, draft.selectedProductIds]);
   const activeTrackCount = activeTrackGroup ? 1 : s1TrackGroups.length;
   const effectiveGroupByTrackSubdir = hasMixedTracks && activeTrackCount >= 2 && groupByTrackSubdir;
 
-  useEffect(() => {
-    onGroupByTrackSubdirChange?.(effectiveGroupByTrackSubdir);
-  }, [effectiveGroupByTrackSubdir, onGroupByTrackSubdirChange]);
+  const onGroupByTrackSubdirChangeRef = useRef(onGroupByTrackSubdirChange);
+  onGroupByTrackSubdirChangeRef.current = onGroupByTrackSubdirChange;
+  const onAllMatchPredicateChangeRef = useRef(onAllMatchPredicateChange);
+  onAllMatchPredicateChangeRef.current = onAllMatchPredicateChange;
+  const onPrecheckFilterChangeRef = useRef(onPrecheckFilterChange);
+  onPrecheckFilterChangeRef.current = onPrecheckFilterChange;
 
-  const didMountTrackFilterRef = useRef(false);
   useEffect(() => {
-    if (!didMountTrackFilterRef.current) {
-      didMountTrackFilterRef.current = true;
+    onGroupByTrackSubdirChangeRef.current?.(effectiveGroupByTrackSubdir);
+  }, [effectiveGroupByTrackSubdir]);
+
+  const activePrecheckSelectedIds =
+    !isAllMatchingScope && activeTrackGroup ? activeTrackGroup.productIds : null;
+  const trackFilterSig = JSON.stringify({
+    isAllMatchingScope,
+    selectedIds: activePrecheckSelectedIds,
+    predicate: activeAllMatchPredicate,
+  });
+  const lastTrackFilterSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastTrackFilterSigRef.current === null) {
+      lastTrackFilterSigRef.current = trackFilterSig;
       return;
     }
-    if (isAllMatchingScope) {
-      onAllMatchPredicateChange?.(activeAllMatchPredicate);
+    if (lastTrackFilterSigRef.current === trackFilterSig) {
+      return;
     }
-    onPrecheckFilterChange?.({
-      selectedIds: !isAllMatchingScope && activeTrackGroup ? activeTrackGroup.productIds : null,
+    lastTrackFilterSigRef.current = trackFilterSig;
+    if (isAllMatchingScope) {
+      onAllMatchPredicateChangeRef.current?.(activeAllMatchPredicate);
+    }
+    onPrecheckFilterChangeRef.current?.({
+      selectedIds: activePrecheckSelectedIds,
       predicate: activeAllMatchPredicate,
     });
-  }, [
-    isAllMatchingScope,
-    activeTrackGroup,
-    activeAllMatchPredicate,
-    onAllMatchPredicateChange,
-    onPrecheckFilterChange,
-  ]);
+  }, [trackFilterSig, isAllMatchingScope, activePrecheckSelectedIds, activeAllMatchPredicate]);
 
   const s1EsdAutoCompletion = useMemo(
     () =>
@@ -554,11 +647,6 @@ export function DownloadDestinationConfirmation({
     }
     return base;
   }, [reconstructSafe, s1EsdAutoCompletion, activeSelectedScenes, asfEsdNeighborScenes]);
-  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
-  const allMatchPreviewLoading =
-    activeDraftForDisplay.selectionScope === "all_matching" &&
-    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
-  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
   const effectiveProductCount = useMemo(() => {
     const baseCount = activeTrackGroup
       ? activeTrackGroup.burstCount
@@ -709,7 +797,8 @@ export function DownloadDestinationConfirmation({
       platform: scene.platform ?? null,
       pass_direction: scene.orbit_direction ?? null,
     }));
-    void planApplicationS1BurstSafe({
+    const planFn = planS1BurstSafe ?? planApplicationS1BurstSafe;
+    void planFn({
       selected_bursts: selectedInputs,
       ...(candidateInputs.length > 0 ? { candidate_batch_bursts: candidateInputs } : {}),
       source_batch_id: state.draft.sourceBatchId || null,
@@ -731,7 +820,8 @@ export function DownloadDestinationConfirmation({
     asfEsdNeighborScenes,
     s1EsdAutoCompletion.effectiveProductIds,
     candidateScenes,
-    state,
+    planS1BurstSafe,
+    state.status === "idle" ? "" : state.draft.sourceBatchId,
   ]);
 
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");

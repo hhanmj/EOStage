@@ -369,6 +369,18 @@ export interface BatchAllMatchTrackSummary {
   admissible_count: number;
 }
 
+export interface BatchAllMatchBurstSummary {
+  item_id: string;
+  scene_id: string;
+  acquisition_datetime?: string | null;
+  relative_orbit?: number | null;
+  pass_direction?: string | null;
+  polarization?: string | null;
+  subswath?: string | null;
+  platform?: string | null;
+  bbox?: [number, number, number, number] | null;
+}
+
 export interface BatchAllMatchPreview {
   batch_id: string;
   revision: number;
@@ -382,6 +394,9 @@ export interface BatchAllMatchPreview {
   unknown_size_count: number;
   selection_digest: string;
   track_summaries?: BatchAllMatchTrackSummary[];
+  companion_union_bbox?: [number, number, number, number] | null;
+  companion_dates?: string[];
+  s1_burst_items?: BatchAllMatchBurstSummary[];
 }
 
 export interface BatchAllMatchCreateTaskRequest {

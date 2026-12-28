@@ -78,7 +78,28 @@ pub struct BatchAllMatchTrackSummary {
     pub admissible_count: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchAllMatchBurstSummary {
+    pub item_id: String,
+    pub scene_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_datetime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_orbit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subswath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchAllMatchPreview {
     pub batch_id: String,
@@ -94,6 +115,19 @@ pub struct BatchAllMatchPreview {
     pub orbit_directions: Vec<String>,
     #[serde(default)]
     pub track_summaries: Vec<BatchAllMatchTrackSummary>,
+    /// Authoritative `[west, south, east, north]` union bbox across ALL matching
+    /// admissible items (all pages of the frozen batch, not just Page 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_union_bbox: Option<[f64; 4]>,
+    /// Sorted unique UTC acquisition dates (`YYYY-MM-DD`) across ALL matching
+    /// admissible items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_dates: Vec<String>,
+    /// Lightweight per-burst summaries across ALL matching admissible items when
+    /// the batch contains Sentinel-1 `SLC-BURST` products, enabling full-batch
+    /// `.SAFE` ESD planning even for tracks living on Page 2+.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub s1_burst_items: Vec<BatchAllMatchBurstSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4109,6 +4143,112 @@ impl ApplicationService {
                 .then_with(|| a.pass_direction.cmp(&b.pass_direction))
         });
 
+        let mut companion_union_bbox: Option<[f64; 4]> = None;
+        let mut companion_dates_set = BTreeSet::new();
+        let mut s1_burst_items = Vec::new();
+        for item in &admissible_items {
+            let item_bbox = extract_snapshot_item_bbox(item);
+            if let Some([w, s, e, n]) = item_bbox {
+                companion_union_bbox = Some(match companion_union_bbox {
+                    Some([cw, cs, ce, cn]) => [cw.min(w), cs.min(s), ce.max(e), cn.max(n)],
+                    None => [w, s, e, n],
+                });
+            }
+            let acq_dt = item
+                .acquisition_datetime
+                .as_deref()
+                .or_else(|| {
+                    item.metadata
+                        .get("acquisition_datetime")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    item.payload
+                        .get("acquisition_datetime")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if let Some(dt) = acq_dt {
+                if dt.len() >= 10 {
+                    companion_dates_set.insert(dt[..10].to_owned());
+                }
+            }
+            let is_s1_burst = item.provider_id == "asf.catalog"
+                && item
+                    .metadata
+                    .get("dataset")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case("SLC-BURST"));
+            if is_s1_burst {
+                let scene_id = item
+                    .metadata
+                    .get("product_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        item.metadata
+                            .get("scene_id")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| {
+                        item.payload
+                            .get("scene_id")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(item.display_name.as_str())
+                    .to_owned();
+                let burst_obj = item
+                    .metadata
+                    .get("burst")
+                    .and_then(serde_json::Value::as_object);
+                let relative_orbit =
+                    extract_u32_field(item, &["relative_orbit", "track"]).filter(|&o| o > 0);
+                let pass_direction =
+                    extract_item_orbit_direction(item).map(|dir| dir.to_ascii_uppercase());
+                let polarization = item
+                    .metadata
+                    .get("polarization")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        burst_obj
+                            .and_then(|b| b.get("polarization"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let subswath = item
+                    .metadata
+                    .get("subswath")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        burst_obj
+                            .and_then(|b| b.get("subswath"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let platform = item
+                    .metadata
+                    .get("platform")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                s1_burst_items.push(BatchAllMatchBurstSummary {
+                    item_id: item.item_id.clone(),
+                    scene_id,
+                    acquisition_datetime: acq_dt.map(ToOwned::to_owned),
+                    relative_orbit,
+                    pass_direction,
+                    polarization,
+                    subswath,
+                    platform,
+                    bbox: item_bbox,
+                });
+            }
+        }
+
         let preview = BatchAllMatchPreview {
             batch_id: batch_id.to_owned(),
             revision,
@@ -4122,6 +4262,9 @@ impl ApplicationService {
             membership_digest,
             orbit_directions: orbit_directions.into_iter().collect(),
             track_summaries,
+            companion_union_bbox,
+            companion_dates: companion_dates_set.into_iter().collect(),
+            s1_burst_items,
         };
 
         Ok(AllMatchEvaluation {
@@ -4422,7 +4565,108 @@ pub(crate) fn canonical_burst_scene_name(item: &SnapshotItem) -> Option<&str> {
         .filter(|value| !value.is_empty() && !is_bare_asset(value))
 }
 
-fn matches_selection_predicate(item: &SnapshotItem, predicate: &BatchSelectionPredicate) -> bool {
+pub(crate) fn extract_geojson_value_bbox(value: &serde_json::Value) -> Option<[f64; 4]> {
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    fn walk(
+        coords: &serde_json::Value,
+        west: &mut f64,
+        south: &mut f64,
+        east: &mut f64,
+        north: &mut f64,
+    ) {
+        let Some(arr) = coords.as_array() else {
+            return;
+        };
+        if arr.len() >= 2 && arr[0].is_number() && arr[1].is_number() {
+            if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                if lon.is_finite() && lat.is_finite() {
+                    *west = (*west).min(lon);
+                    *east = (*east).max(lon);
+                    *south = (*south).min(lat);
+                    *north = (*north).max(lat);
+                }
+            }
+            return;
+        }
+        for child in arr {
+            walk(child, west, south, east, north);
+        }
+    }
+    if let Some(coords) = value.get("coordinates") {
+        walk(coords, &mut west, &mut south, &mut east, &mut north);
+    } else if let Some(geom) = value.get("geometry") {
+        return extract_geojson_value_bbox(geom);
+    } else if let Some(geoms) = value
+        .get("geometries")
+        .and_then(serde_json::Value::as_array)
+    {
+        for g in geoms {
+            if let Some([w, s, e, n]) = extract_geojson_value_bbox(g) {
+                west = west.min(w);
+                south = south.min(s);
+                east = east.max(e);
+                north = north.max(n);
+            }
+        }
+    }
+    if west.is_finite()
+        && south.is_finite()
+        && east.is_finite()
+        && north.is_finite()
+        && west < east
+        && south < north
+    {
+        Some([west, south, east, north])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_bbox_value(value: &serde_json::Value) -> Option<[f64; 4]> {
+    if let Some(arr) = value.as_array() {
+        if arr.len() == 4 {
+            let w = arr[0].as_f64()?;
+            let s = arr[1].as_f64()?;
+            let e = arr[2].as_f64()?;
+            let n = arr[3].as_f64()?;
+            if [w, s, e, n].into_iter().all(f64::is_finite) && w < e && s < n {
+                return Some([w, s, e, n]);
+            }
+        }
+    } else if let Some(obj) = value.as_object() {
+        let w = obj.get("west").and_then(serde_json::Value::as_f64)?;
+        let s = obj.get("south").and_then(serde_json::Value::as_f64)?;
+        let e = obj.get("east").and_then(serde_json::Value::as_f64)?;
+        let n = obj.get("north").and_then(serde_json::Value::as_f64)?;
+        if [w, s, e, n].into_iter().all(f64::is_finite) && w < e && s < n {
+            return Some([w, s, e, n]);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_snapshot_item_bbox(item: &SnapshotItem) -> Option<[f64; 4]> {
+    if let Some(fp) = item.footprint_geojson.as_ref() {
+        if let Some(bbox) = extract_geojson_bbox(fp) {
+            return Some(bbox);
+        }
+    }
+    if let Some(bbox) = item.metadata.get("bbox").and_then(extract_bbox_value) {
+        return Some(bbox);
+    }
+    if let Some(bbox) = item.payload.get("bbox").and_then(extract_bbox_value) {
+        return Some(bbox);
+    }
+    None
+}
+
+pub(crate) fn matches_selection_predicate(
+    item: &SnapshotItem,
+    predicate: &BatchSelectionPredicate,
+) -> bool {
     if let Some(expected_dir) = predicate.orbit_direction.as_deref() {
         if extract_item_orbit_direction(item).as_deref() != Some(expected_dir) {
             return false;

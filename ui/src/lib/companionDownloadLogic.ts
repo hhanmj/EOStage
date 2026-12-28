@@ -352,7 +352,11 @@ export function setSavedCompanionDemPreference(resourceId: string, enabled: bool
 export async function startCompanionDemForExplicitBbox(
   bbox: Bbox,
   outputDir: string,
-  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  options: {
+    convertToWgs84Ellipsoid: boolean;
+    exportSarscape: boolean;
+    allowExplicitBboxOverride?: boolean;
+  },
   startDemDownloadBboxFn: (
     west: number,
     east: number,
@@ -363,7 +367,11 @@ export async function startCompanionDemForExplicitBbox(
     keySource: string,
     convert: boolean,
     provider: string,
-    options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+    options: {
+      convertToWgs84Ellipsoid: boolean;
+      exportSarscape: boolean;
+      allowExplicitBboxOverride?: boolean;
+    },
   ) => Promise<{ ok: boolean; code?: string | null; error?: string | null }>,
 ): Promise<{ ok: boolean; code?: string | null; error?: string | null }> {
   const anyGisWork = options.convertToWgs84Ellipsoid || options.exportSarscape;

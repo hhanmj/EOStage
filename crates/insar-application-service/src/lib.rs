@@ -1156,6 +1156,12 @@ pub struct StandaloneDemAoiTaskRequest {
     pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
+    /// Optional explicit bounded bbox `[west, south, east, north]` (e.g. expanded
+    /// Sentinel-1 Burst `.SAFE` union extent). When present, routes to
+    /// `create_standalone_dem_task` with that exact bbox instead of requiring
+    /// exact equality with the currently persisted working AOI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_bbox: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6268,6 +6274,21 @@ impl ApplicationService {
         &self,
         request: &StandaloneDemAoiTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
+        if let Some(explicit_bbox) = request.explicit_bbox.as_ref() {
+            return self.create_standalone_dem_task(&StandaloneDemTaskRequest {
+                request_id: request.request_id.clone(),
+                task_id: request.task_id.clone(),
+                dataset: request.dataset.clone(),
+                provider: request.provider.clone(),
+                bbox: explicit_bbox.clone(),
+                output_root: request.output_root.clone(),
+                convert: request.convert,
+                convert_to_wgs84_ellipsoid: request.convert_to_wgs84_ellipsoid,
+                export_sarscape: request.export_sarscape,
+                concurrency: request.concurrency,
+                created_at: request.created_at.clone(),
+            });
+        }
         self.ensure_formal_task_route()?;
         validate_standalone_dem_aoi_task_request(request)?;
         self.ensure_dem_provider_for_admission(&request.provider)?;

@@ -512,6 +512,7 @@ fn run_download_and_archive(
             created_at: CREATED_AT.to_owned(),
             convert_to_wgs84_ellipsoid: None,
             export_sarscape: None,
+            explicit_bbox: None,
         })
         .map_err(|error| service_error("DEM_COP90_LIVE_TASK_CREATE", &error))?;
     let created_task = task_evidence(&created)?;

@@ -826,6 +826,7 @@ export type DesktopStandaloneDemTaskRequest = {
   export_sarscape?: boolean | null;
   concurrency: number;
   created_at: string;
+  explicit_bbox?: [number, number, number, number] | null;
 };
 
 export type DesktopSceneImportRequest = {

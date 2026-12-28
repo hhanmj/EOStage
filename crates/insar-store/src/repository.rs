@@ -3166,6 +3166,7 @@ fn validate_explicit_task_items(
             if batch.provider_id != "asf.catalog"
                 || !valid_burst_product
                 || !source_ids.contains(anchor_id)
+                || source_ids.contains(source_item_id)
             {
                 return Err(StoreError::invalid(
                     "ASF ESD neighbor item does not match an admitted burst source product",

@@ -860,9 +860,127 @@ fn standalone_dem_creation_fails_closed_on_corrupt_network_settings() {
             created_at: "2026-08-11T00:00:00Z".to_owned(),
             convert_to_wgs84_ellipsoid: None,
             export_sarscape: None,
+            explicit_bbox: None,
         })
         .expect_err("standalone DEM AOI creation must also fail closed on corrupt settings");
     assert_eq!(aoi_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn standalone_dem_aoi_task_accepts_expanded_s1_burst_safe_union_explicit_bbox() {
+    let temp = TempStore::new("standalone-dem-explicit-union-bbox");
+    let port = Arc::new(LoopbackCompatibilityPort::default());
+    let service = ApplicationService::with_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&temp.database)
+            .with_capability_runtime_observations(
+                CapabilityRuntimeObservations::default()
+                    .with_build(
+                        "dem-provider.copernicus-aws.v1",
+                        BuildCapabilityState::Available,
+                    )
+                    .with_runtime(
+                        "dem-provider.copernicus-aws.v1",
+                        RuntimeReadinessState::Ready,
+                    ),
+            ),
+        Arc::new(EmptySearch),
+        Arc::new(LoopbackDownloadWorker),
+    )
+    .attach_dem_operation_port(port.clone() as Arc<dyn DemOperationPort>);
+
+    // Persist a small working AOI [102.0, 23.0, 102.2, 23.2].
+    let small_aoi_geojson = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[102.0, 23.0], [102.2, 23.0], [102.2, 23.2], [102.0, 23.2], [102.0, 23.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    service
+        .set_working_aoi(
+            &insar_application_service::ApplicationSetWorkingAoiRequest {
+                source_kind: "manual_bbox".to_owned(),
+                geometry: small_aoi_geojson.clone(),
+                bbox: vec![102.0, 23.0, 102.2, 23.2],
+                crs: "EPSG:4326".to_owned(),
+                display_name: "Small Study AOI".to_owned(),
+            },
+        )
+        .expect("persist small working AOI");
+
+    // Expanded S1 Burst .SAFE union bbox strictly larger than working AOI.
+    let expanded_union_bbox = vec![101.6, 22.7, 102.8, 23.6];
+    let snapshot = service
+        .create_standalone_dem_aoi_task(&StandaloneDemAoiTaskRequest {
+            request_id: "req-companion-dem-safe-union".to_owned(),
+            task_id: "dem-companion-safe-union-1".to_owned(),
+            dataset: "COP30".to_owned(),
+            provider: "COPERNICUS_AWS".to_owned(),
+            aoi_geojson: small_aoi_geojson.clone(),
+            aoi_name: "Small Study AOI".to_owned(),
+            output_root: temp.root.join("dem-output"),
+            convert: false,
+            convert_to_wgs84_ellipsoid: Some(false),
+            export_sarscape: Some(false),
+            concurrency: 1,
+            created_at: "2026-12-28T00:00:01Z".to_owned(),
+            explicit_bbox: Some(expanded_union_bbox.clone()),
+        })
+        .expect(
+            "explicit companion .SAFE union bbox must succeed even when larger than working AOI",
+        );
+
+    let created = snapshot
+        .core
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "dem-companion-safe-union-1")
+        .expect("created companion DEM task present in snapshot");
+    assert_eq!(
+        created.operation.as_ref().map(|op| op.region_id.as_str()),
+        Some("standalone-dem")
+    );
+    wait_for_completion(&service, "dem-companion-safe-union-1");
+    let payloads = port.payloads.lock().unwrap().clone();
+    assert_eq!(
+        payloads.first().and_then(|p| p.get("bbox")),
+        Some(&serde_json::json!({
+            "west": expanded_union_bbox[0],
+            "south": expanded_union_bbox[1],
+            "east": expanded_union_bbox[2],
+            "north": expanded_union_bbox[3],
+            "crs": "EPSG:4326",
+        }))
+    );
+
+    // Without explicit_bbox, a mismatched AOI geometry must still fail closed.
+    let mismatched_geojson = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[101.6, 22.7], [102.8, 22.7], [102.8, 23.6], [101.6, 23.6], [101.6, 22.7]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let stale_err = service
+        .create_standalone_dem_aoi_task(&StandaloneDemAoiTaskRequest {
+            request_id: "req-stale-aoi-must-fail".to_owned(),
+            task_id: "dem-stale-aoi-fail".to_owned(),
+            dataset: "COP30".to_owned(),
+            provider: "COPERNICUS_AWS".to_owned(),
+            aoi_geojson: mismatched_geojson,
+            aoi_name: "Small Study AOI".to_owned(),
+            output_root: temp.root.join("dem-output"),
+            convert: false,
+            convert_to_wgs84_ellipsoid: Some(false),
+            export_sarscape: Some(false),
+            concurrency: 1,
+            created_at: "2026-12-28T00:00:02Z".to_owned(),
+            explicit_bbox: None,
+        })
+        .expect_err("omitting explicit_bbox with mismatched geometry must still reject stale AOI");
+    assert_eq!(stale_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
     service.shutdown().unwrap();
 }
 

@@ -8473,10 +8473,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       demOptions?: {
         convertToWgs84Ellipsoid?: boolean;
         exportSarscape?: boolean;
+        allowExplicitBboxOverride?: boolean;
       },
     ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
       const wantWgs84 = demOptions?.convertToWgs84Ellipsoid ?? true;
       const wantSarscape = demOptions?.exportSarscape ?? true;
+      const allowExplicitBboxOverride = demOptions?.allowExplicitBboxOverride === true;
       const handleCop30Outcome = async (res: {
         ok: boolean;
         prompted?: boolean;
@@ -8519,7 +8521,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const res = await startCompanionDemForExplicitBbox(
             bbox,
             outputDir,
-            opts,
+            { ...opts, ...(allowExplicitBboxOverride ? { allowExplicitBboxOverride: true } : {}) },
             startDemDownloadBbox,
           );
           if (res && res.ok) {
@@ -9090,6 +9092,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const gacosOutcome = await executeCompanionGacosRequest({
           outputRoot,
           batchId,
+          selectionScope: scope === "all_matching" ? "all_matching" : "selected",
+          allMatchPredicate: allMatchPredicate
+            ? (allMatchPredicate as unknown as Record<string, unknown>)
+            : null,
+          excludedItemIds,
+          extraS1EsdBursts: extraS1EsdBursts ? [...extraS1EsdBursts] : undefined,
           itemIds: gacosItemIds,
           scenes: effectiveGacosScenes,
           extentMode: effectiveGacosExtentMode,
@@ -9163,6 +9171,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             {
               convertToWgs84Ellipsoid: effectiveDemWgs84,
               exportSarscape: effectiveDemSarscape,
+              allowExplicitBboxOverride:
+                reconstructSafe === true || effectiveDemExtentMode === "scene_coverage",
             },
           );
           if (demRes.ok && notice) {

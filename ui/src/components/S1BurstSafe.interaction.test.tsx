@@ -1523,3 +1523,176 @@ test("companion DEM/GACOS/Orbit envelope expands to cover ASF ESD neighbor footp
   assert.equal(Math.max(...lats), 29.6);
   view.unmount();
 });
+
+test("Carbon R2 P1-1: multi-page all_matching Track 157 on Page 2 produces non-empty DEM bbox, GACOS dates+bbox, and .SAFE plan", async () => {
+  // Simulate 65 scenes across 2 pages:
+  //   Page 1 (in memory): 50 Track 84 ASC scenes at [100.0, 20.0, 100.5, 20.5]
+  //   Page 2 (only in backend BatchAllMatchPreview.s1_burst_items): 15 Track 157 DESC scenes at [105.0, 25.0, 105.8, 25.9]
+  const page1Track84Scenes: SceneRow[] = Array.from({ length: 50 }, (_, idx) => {
+    const sid = `S1A_${String(135000 + idx).padStart(6, "0")}_IW1_20250401T100928_VV_E764-BURST`;
+    return {
+      ...makeBurstScene(sid, "2025-04-01T10:09:28Z", 84, "ASCENDING"),
+      product_key: `ASF::SLC-BURST::${sid}`,
+      footprint_bbox: { west: 100.0, south: 20.0, east: 100.5, north: 20.5 },
+    } as SceneRow;
+  });
+
+  const page2Track157BurstItems = Array.from({ length: 15 }, (_, idx) => {
+    const sid = `S1A_${String(135050 + idx).padStart(6, "0")}_IW1_${idx % 2 === 0 ? "20250615T221015" : "20250627T221015"}_VV_E764-BURST`;
+    return {
+      item_id: `ASF::SLC-BURST::${sid}`,
+      scene_id: sid,
+      acquisition_datetime: idx % 2 === 0 ? "2025-06-15T22:10:15Z" : "2025-06-27T22:10:15Z",
+      relative_orbit: 157,
+      pass_direction: "DESCENDING",
+      polarization: "VV",
+      subswath: "IW1",
+      platform: "Sentinel-1A",
+      bbox: [105.0, 25.0, 105.8, 25.9] as [number, number, number, number],
+    };
+  });
+
+  const baseAllMatchPreview = {
+    batch_id: "batch-multipage-p1-1",
+    revision: 1,
+    batch_total_count: 65,
+    matched_count: 65,
+    excluded_count: 0,
+    skipped_active_count: 0,
+    rejected_count: 0,
+    admissible_count: 65,
+    known_bytes: 65 * 50_000_000,
+    unknown_size_count: 0,
+    selection_digest: "digest-all-65",
+    track_summaries: [
+      { relative_orbit: 84, pass_direction: "ASCENDING", count: 50, admissible_count: 50 },
+      { relative_orbit: 157, pass_direction: "DESCENDING", count: 15, admissible_count: 15 },
+    ],
+    companion_union_bbox: [100.0, 20.0, 105.8, 25.9] as [number, number, number, number],
+    companion_dates: ["2025-04-01", "2025-06-15", "2025-06-27"],
+    s1_burst_items: [
+      ...page1Track84Scenes.map((s) => ({
+        item_id: s.product_key!,
+        scene_id: s.scene_id,
+        acquisition_datetime: s.acquisition_datetime ?? null,
+        relative_orbit: 84,
+        pass_direction: "ASCENDING",
+        polarization: "VV",
+        subswath: "IW1",
+        platform: "Sentinel-1A",
+        bbox: [100.0, 20.0, 100.5, 20.5] as [number, number, number, number],
+      })),
+      ...page2Track157BurstItems,
+    ],
+  };
+
+  const track157Preview = {
+    ...baseAllMatchPreview,
+    matched_count: 15,
+    admissible_count: 15,
+    known_bytes: 15 * 50_000_000,
+    selection_digest: "digest-track-157",
+    track_summaries: [
+      { relative_orbit: 157, pass_direction: "DESCENDING", count: 15, admissible_count: 15 },
+    ],
+    companion_union_bbox: [105.0, 25.0, 105.8, 25.9] as [number, number, number, number],
+    companion_dates: ["2025-06-15", "2025-06-27"],
+    s1_burst_items: page2Track157BurstItems,
+  };
+
+  const { computeLocalS1BurstSafePlan } = await import("../lib/s1BurstSafePlanFallback");
+  const plannedBurstIds: string[][] = [];
+  let confirmed: ConfirmedDownloadTaskDraft | null = null;
+  const mockPlanS1BurstSafe: NonNullable<React.ComponentProps<typeof DownloadDestinationConfirmation>["planS1BurstSafe"]> = async (req) => {
+    plannedBurstIds.push(req.selected_bursts.map((s) => s.burst_id));
+    return computeLocalS1BurstSafePlan(req);
+  };
+  const makeDraft = (preview: typeof baseAllMatchPreview) =>
+    createDownloadAcquisitionDraft({
+      sourceBatchId: "batch-multipage-p1-1",
+      sourceBatchRevision: 1,
+      destinationPrefill: "/data/s1-burst-multipage-p1-1",
+      layout: "direct",
+      taskPolicy: "asf_burst",
+      concurrency: 2,
+      selectionScope: "all_matching",
+      selectedProductIds: [],
+      selectedProductCount: preview.admissible_count,
+      allMatchPreview: preview,
+      frozenSelectedScenes: page1Track84Scenes,
+      acquisition: {
+        kind: "burst",
+        frozenParameters: {
+          allow_companion_orbit: true,
+          download_orbit: true,
+          allow_companion_gacos: true,
+          request_gacos: true,
+          allow_companion_dem: true,
+          download_dem: true,
+        },
+      },
+    });
+
+  const view = render(
+    <DownloadDestinationConfirmation
+      draft={makeDraft(baseAllMatchPreview)}
+      defaultOutputRoot="/data/s1-burst-multipage-p1-1"
+      selectedScenes={page1Track84Scenes}
+      candidateScenes={page1Track84Scenes}
+      planS1BurstSafe={mockPlanS1BurstSafe}
+      onAllMatchPredicateChange={(pred) => {
+        const nextPreview = pred?.relative_orbit === 157 ? track157Preview : baseAllMatchPreview;
+        view.rerender(
+          <DownloadDestinationConfirmation
+            draft={makeDraft(nextPreview)}
+            defaultOutputRoot="/data/s1-burst-multipage-p1-1"
+            selectedScenes={page1Track84Scenes}
+            candidateScenes={page1Track84Scenes}
+            planS1BurstSafe={mockPlanS1BurstSafe}
+            onCancel={() => {}}
+            onConfirm={async (c) => {
+              confirmed = c;
+            }}
+          />,
+        );
+      }}
+      onCancel={() => {}}
+      onConfirm={async (c) => {
+        confirmed = c;
+      }}
+    />,
+  );
+
+  // Select Track 157 (which exists ONLY on Page 2, NOT in Page 1's page1Track84Scenes!).
+  const track157Btn = await screen.findByRole("button", { name: /Track 157/ });
+  await act(async () => {
+    fireEvent.click(track157Btn);
+  });
+
+  // Enable .SAFE reconstruction and verify planS1BurstSafe receives all 15 Page 2 bursts.
+  const safeCheckbox = screen.getByTestId("confirm-checkbox-s1-reconstruct-safe");
+  await act(async () => {
+    fireEvent.click(safeCheckbox);
+  });
+  await waitFor(() => {
+    assert.ok(
+      plannedBurstIds.some((ids) => ids.length === 15 && ids.every((id) => id.includes("202506"))),
+      "expected planS1BurstSafe to plan over all 15 Track 157 Page 2 bursts",
+    );
+  });
+
+  // Confirm and verify finalCompanionScenes covers Page 2's 15 Track 157 scenes + non-empty DEM/GACOS bbox & dates.
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmed !== null);
+  });
+  const finalScenes = confirmed!.finalCompanionScenes ?? [];
+  assert.equal(finalScenes.length, 15, "finalCompanionScenes must contain all 15 Page 2 Track 157 scenes");
+  const demExtent = resolveAuxiliaryExtent("scene_coverage", null, finalScenes, undefined, { envelopeScenes: true });
+  assert.deepEqual(demExtent, { west: 105.0, south: 25.0, east: 105.8, north: 25.9, crs: "EPSG:4326" });
+  const gacosDates = Array.from(new Set(finalScenes.map((s) => (s.acquisition_datetime ?? "").slice(0, 10)))).sort();
+  assert.deepEqual(gacosDates, ["2025-06-15", "2025-06-27"]);
+  view.unmount();
+});

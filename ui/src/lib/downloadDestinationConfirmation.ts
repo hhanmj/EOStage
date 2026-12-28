@@ -40,6 +40,17 @@ export type DownloadAllMatchPredicate = Readonly<{
   max_acquisition_datetime?: string | null;
   max_cloud_cover?: number | null;
 }>;
+export type DownloadAllMatchBurstSummary = Readonly<{
+  item_id: string;
+  scene_id: string;
+  acquisition_datetime?: string | null;
+  relative_orbit?: number | null;
+  pass_direction?: string | null;
+  polarization?: string | null;
+  subswath?: string | null;
+  platform?: string | null;
+  bbox?: readonly [number, number, number, number] | null;
+}>;
 export type DownloadAllMatchPreview = Readonly<{
   batch_id: string;
   revision: number;
@@ -53,6 +64,9 @@ export type DownloadAllMatchPreview = Readonly<{
   unknown_size_count: number;
   selection_digest: string;
   track_summaries?: readonly DownloadAllMatchTrackSummary[];
+  companion_union_bbox?: readonly [number, number, number, number] | null;
+  companion_dates?: readonly string[];
+  s1_burst_items?: readonly DownloadAllMatchBurstSummary[];
 }>;
 export type LandsatDeliveryForm = "official_archive" | "complete_asset_set";
 export type DownloadAcquisitionKind =
