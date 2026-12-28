@@ -185,7 +185,7 @@ export function InsarStructuredPipeline({
             <span className="font-medium text-sp-text-muted whitespace-nowrap">
               {t("panels.insarWorkbench.zoneL2")}
             </span>
-            <div className="w-[156px] min-w-0">
+            <div className="min-w-[232px] max-w-full shrink-0">
               <SpSelect
                 data-testid="insar-l2-engine-select"
                 value={activeL2Engine ?? recipe.default_l2_engine}

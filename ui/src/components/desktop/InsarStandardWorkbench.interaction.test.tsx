@@ -21,6 +21,7 @@ import {
   type LocalSbasStackInputs,
   type StageQcReport,
 } from "@/shell/api/insarProject";
+import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
@@ -6140,4 +6141,129 @@ test("Shot-02 polish: post_process has strictly one Open Full Analysis CTA and K
     view.getByTestId("insar-viewport-valid-pixels-label").textContent,
     "显示有效像元（未滤波）",
   );
+});
+
+test("InsarAssetExplorer formats remote_hpc stack asset subtitles without raw manifest: prefix", () => {
+  const view = render(
+    React.createElement(InsarAssetExplorer, {
+      open: true,
+      onClose: () => undefined,
+      manifest: null,
+      assets: {
+        project_id: "proj-remote",
+        root_dir: "/tmp/proj-remote",
+        buckets: [
+          {
+            bucket_key: "03_ifg_stacks",
+            dir_name: "03_Ifg_Stacks",
+            dir_path: "/tmp/proj-remote/03_Ifg_Stacks",
+            exists_on_disk: true,
+            items: [
+              {
+                asset_id: "ast_remote_1",
+                bucket: "03_ifg_stacks",
+                label: "Remote Stack A",
+                abs_path: "/tmp/proj-remote/03_Ifg_Stacks/remote_a",
+                size_bytes: 2048,
+                exists_on_disk: true,
+                producer_node_id: "l2_stack_prepare",
+                run_id: null,
+                metadata_hint: "manifest:remote_isce2_tops_stack_20261228",
+              },
+              {
+                asset_id: "ast_remote_2",
+                bucket: "03_ifg_stacks",
+                label: "Remote Stack B",
+                abs_path: "/tmp/proj-remote/03_Ifg_Stacks/remote_b",
+                size_bytes: 4096,
+                exists_on_disk: true,
+                producer_node_id: "l2_stack_prepare",
+                run_id: null,
+                metadata_hint: "manifest:remote_hpc:isce2:run-42",
+              },
+            ],
+            empty_reason: null,
+            truncated: false,
+          },
+        ],
+        total_entries_scanned: 2,
+        truncated: false,
+      },
+      availableRecipes: [],
+      availableStacks: [],
+      selectedAssetId: null,
+      onSelectAsset: () => undefined,
+      compareMode: false,
+      onToggleCompareMode: () => undefined,
+      selectedCompareRunIds: [],
+      onToggleCompareRunId: () => undefined,
+      onOpenProjectDir: () => undefined,
+      onCreateProject: async () => undefined,
+      onAdoptProject: async () => undefined,
+      createDialogOpen: false,
+      onSetCreateDialogOpen: () => undefined,
+    }),
+  );
+
+  const item1 = view.getByTestId("insar-asset-item-ast_remote_1");
+  const item2 = view.getByTestId("insar-asset-item-ast_remote_2");
+  assert.equal((item1.textContent || "").includes("manifest:"), false);
+  assert.equal((item2.textContent || "").includes("manifest:"), false);
+  assert.match(item1.textContent || "", /ISCE2 TOPS · 20261228/);
+  assert.match(item2.textContent || "", /ISCE2 TOPS · run-42/);
+});
+
+test("InsarNodeInspector hides noEditableParamsHint only when remote_ssh_slurm L2 panel is mounted", () => {
+  const emptyL2Node = {
+    node_id: "l2_remote_empty",
+    layer: "L2" as const,
+    label_key: "panels.insarNodes.ifgStackLabel",
+    description_key: "panels.insarNodes.ifgStackDesc",
+    upstream_node_ids: [],
+    downstream_node_ids: [],
+    locked_params: [],
+    default_params: {},
+    affected_param_keys: [],
+    qc_gate_kind: "stage" as const,
+    cache_namespace: "l2",
+  };
+  const recipe = BUILTIN_RECIPES[0];
+
+  const remoteView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj-remote-check",
+      recipe,
+      node: emptyL2Node,
+      activeL2Engine: "remote_ssh_slurm",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.equal((remoteView.container.textContent || "").includes("该节点无直接可调参数"), false);
+  assert.equal((remoteView.container.textContent || "").includes("no directly editable parameters"), false);
+  cleanup();
+
+  const localView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj-local-check",
+      recipe,
+      node: emptyL2Node,
+      activeL2Engine: "external_ingest",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.match(localView.container.textContent || "", /该节点无直接可调参数|no directly editable parameters/);
 });
