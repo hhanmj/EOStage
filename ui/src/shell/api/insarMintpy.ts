@@ -55,6 +55,12 @@ export interface InsarProbeResponse {
     shp_dbf_exceeds_255?: boolean;
     mintpy_ready?: boolean;
     packages?: Record<string, string | null>;
+    source_kind?: string;
+    band?: string;
+    wavelength_m?: number | null;
+    available_frequencies?: string[];
+    common_polarizations?: string[];
+    ionosphere_available_count?: number;
   };
 }
 
@@ -90,6 +96,9 @@ export interface InsarPipelineConfigParams {
   auto_clip_align?: boolean;
   custom_cfg_path?: string | null;
   allow_temp_for_test?: boolean;
+  nisar_apply_ionosphere_correction?: boolean;
+  nisar_frequency?: "A" | "B" | string;
+  nisar_polarization?: string | null;
 }
 
 export type InsarPipelineEvent =
@@ -168,7 +177,9 @@ const PIPELINE_STAGE_STEPS = new Set([
 
 export function normalizePipelineLogStage(step: string | null | undefined): string {
   if (!step) return "workspace_prepare";
-  if (step === "probe" || step === "clip_align") return "workspace_prepare";
+  if (step === "probe" || step === "clip_align" || step === "adapt_nisar_gunw") {
+    return "workspace_prepare";
+  }
   if (step === "apply_corrections" || step === "query_result") return "post_process";
   return step;
 }
@@ -605,4 +616,69 @@ export async function insarCheckTransitWeather(
 ): Promise<InsarTransitWeatherReport> {
   if (testAdapter?.checkTransitWeather) return testAdapter.checkTransitWeather(request);
   return invokeInsar<InsarTransitWeatherReport>("insar_check_transit_weather", { request });
+}
+
+export interface NisarRunOptionResolution {
+  nisar_apply_ionosphere_correction?: boolean;
+  nisar_frequency?: "A" | "B";
+  nisar_polarization?: string | null;
+}
+
+/**
+ * Resolves NISAR L2 GUNW pipeline options strictly from the resolved target
+ * stack and explicit override parameters so HyP3/Workbench runs never leak or
+ * drop `nisar_*` fields.
+ */
+/**
+ * Pure helper computing the target source kind for a pipeline run without ever
+ * leaking the hidden classic `activeStack` into Workbench-initiated runs.
+ */
+export function resolvePipelineTargetSourceKind(params: {
+  invokedFromWorkbench: boolean;
+  resolvedStackSourceKind?: string | null;
+  projectL2Engine?: string | null;
+  activeStackSourceKind?: string | null;
+}): string | null {
+  if (params.invokedFromWorkbench) {
+    if (params.resolvedStackSourceKind) {
+      return params.resolvedStackSourceKind;
+    }
+    return params.projectL2Engine === "nisar_l2_local" ? "nisar_gunw" : null;
+  }
+  return params.activeStackSourceKind ?? null;
+}
+
+export function resolveNisarPipelineOptions(
+  targetSourceKind: string | null | undefined,
+  state: {
+    applyIonosphere: boolean;
+    frequency: "A" | "B";
+    polarization: string;
+  },
+  overrideParams?: Record<string, unknown> | null,
+): NisarRunOptionResolution {
+  if (targetSourceKind !== "nisar_gunw") {
+    return {};
+  }
+  const applyIono =
+    typeof overrideParams?.nisar_apply_ionosphere_correction === "boolean"
+      ? overrideParams.nisar_apply_ionosphere_correction
+      : state.applyIonosphere;
+  const rawFreq =
+    typeof overrideParams?.nisar_frequency === "string" && overrideParams.nisar_frequency.trim()
+      ? overrideParams.nisar_frequency.trim().toUpperCase()
+      : state.frequency;
+  const frequency: "A" | "B" = rawFreq === "B" || rawFreq === "FREQUENCYB" ? "B" : "A";
+  const rawPol =
+    overrideParams && "nisar_polarization" in overrideParams
+      ? typeof overrideParams.nisar_polarization === "string"
+        ? overrideParams.nisar_polarization.trim().toUpperCase()
+        : ""
+      : state.polarization.trim().toUpperCase();
+  const polarization = rawPol && rawPol !== "AUTO" ? rawPol : null;
+  return {
+    nisar_apply_ionosphere_correction: applyIono,
+    nisar_frequency: frequency,
+    nisar_polarization: polarization,
+  };
 }

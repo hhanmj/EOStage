@@ -140,6 +140,12 @@
   --sp-empty-ink: #7a869d;
   --sp-empty-accent: #64748b;
   --sp-empty-shadow: rgba(15, 23, 42, 0.06);
+  /* 代码高亮语义变量 (WCAG AA >= 4.5:1 浅色主题) */
+  --sp-code-kw: #7c3aed;
+  --sp-code-str: #047857;
+  --sp-code-comment: #57606a;
+  --sp-code-num: #b45309;
+  --sp-code-fn: #005cc5;
 }
 
 .dark {
@@ -249,6 +255,12 @@
   --sp-empty-ink: #9aa4b8;
   --sp-empty-accent: #8ea0ba;
   --sp-empty-shadow: rgba(0, 0, 0, 0.28);
+  /* 代码高亮语义变量 (WCAG AA >= 4.5:1 深色主题) */
+  --sp-code-kw: #c4b5fd;
+  --sp-code-str: #6ee7b7;
+  --sp-code-comment: #9ca3af;
+  --sp-code-num: #fcd34d;
+  --sp-code-fn: #93c5fd;
 }
 
 [data-theme="dark"] {
@@ -305,6 +317,11 @@
   --sp-empty-ink: #9aa4b8;
   --sp-empty-accent: #8ea0ba;
   --sp-empty-shadow: rgba(0, 0, 0, 0.28);
+  --sp-code-kw: #c4b5fd;
+  --sp-code-str: #6ee7b7;
+  --sp-code-comment: #9ca3af;
+  --sp-code-num: #fcd34d;
+  --sp-code-fn: #93c5fd;
 }
 
 /* Agent 外壳（DesktopWorkbench 根节点 .sp-modern）专用字号阶梯与主色，经典工作台不受影响。

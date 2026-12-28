@@ -36,6 +36,7 @@ pub mod pullback_validator;
 pub mod remote_job_ledger;
 pub mod remote_transport;
 pub mod run;
+pub mod script_artifact;
 pub mod session;
 pub mod slurm_controller;
 pub mod steer;

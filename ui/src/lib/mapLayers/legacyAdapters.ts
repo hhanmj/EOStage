@@ -18,6 +18,7 @@ import type {
 export interface LegacyCloudLayerLike {
   id: string;
   title: string;
+  subtitle?: string;
   datasetId: string;
   operation: string;
   bbox: [number, number, number, number];
@@ -29,7 +30,7 @@ export interface LegacyCloudLayerLike {
   vectorGeoJson?: Record<string, any> | null;
   aoiGeometry?: Record<string, any> | null;
   aoiGeometryDeferred?: boolean;
-  sourceKind?: "gee" | "local_raster" | "local_vector" | "geo_compute";
+  sourceKind?: "gee" | "local_raster" | "local_vector" | "geo_compute" | "insar_deck";
   localPath?: string | null;
   visMin: number;
   visMax: number;
@@ -49,6 +50,9 @@ export function resolveSourceKindFromLegacy(layer: {
   sourceKind?: string;
   localPath?: string | null;
 }): MapLayerSourceKind {
+  if (layer.sourceKind === "insar_deck" || layer.datasetId === "insar_deck") {
+    return "insar_deck";
+  }
   if (layer.sourceKind === "local_raster" || layer.sourceKind === "local_vector") {
     return "local_file";
   }
@@ -139,6 +143,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
     Array.isArray(layer.bbox) && layer.bbox.length === 4
       ? [layer.bbox[0], layer.bbox[1], layer.bbox[2], layer.bbox[3]]
       : [0, 0, 0, 0];
+  // Registry ids are bare: strip the legacy store-side `gee:` shell so local,
+  // compute and InSAR layers are never keyed behind a GEE prefix.
+  const registryId = layer.id.startsWith("gee:") ? layer.id.slice("gee:".length) : layer.id;
   const legend =
     palette.length > 0
       ? {
@@ -152,8 +159,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       : {};
 
   const shared = {
-    id: layer.id,
+    id: registryId,
     title: layer.title,
+    subtitle: layer.subtitle,
     renderKind,
     renderSpec,
     bbox,
@@ -180,6 +188,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       palette,
     },
     metadata: {
+      legacyCloudFacade: true,
       legacyDatasetId: layer.datasetId,
       legacyOperation: layer.operation,
       legacyUnit: layer.unit,
@@ -213,6 +222,14 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       operation: layer.operation,
       outputPath: layer.localPath ?? null,
       stats: layer.stats ?? null,
+    };
+  }
+
+  if (sourceKind === "insar_deck") {
+    return {
+      ...shared,
+      sourceKind: "insar_deck",
+      insarProjectId: layer.datasetId || "default",
     };
   }
 
@@ -261,6 +278,8 @@ export function registryRecordToLegacyCloudLayer(record: MapLayerRecord): Legacy
   } else if (record.sourceKind === "geo_compute") {
     const orig = meta.legacySourceKind as LegacyCloudLayerLike["sourceKind"] | null | undefined;
     legacySourceKind = orig ?? "geo_compute";
+  } else if (record.sourceKind === "insar_deck") {
+    legacySourceKind = "insar_deck";
   }
 
   const datasetId =
@@ -287,6 +306,7 @@ export function registryRecordToLegacyCloudLayer(record: MapLayerRecord): Legacy
   return {
     id: record.id,
     title: record.title,
+    subtitle: record.subtitle,
     datasetId,
     operation,
     bbox,

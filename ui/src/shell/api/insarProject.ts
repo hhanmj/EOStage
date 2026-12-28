@@ -8,7 +8,11 @@ export type InsarSopRecipeId =
   | "sop_03_hyp3_mintpy_sbas"
   | "sop_04_external_timeseries";
 
-export type InsarL2EngineKind = "rust_local" | "hyp3_cloud" | "external_ingest";
+export type InsarL2EngineKind =
+  | "rust_local"
+  | "hyp3_cloud"
+  | "nisar_l2_local"
+  | "external_ingest";
 
 export type InsarEngineSupportState = "executable" | "planned_l2";
 

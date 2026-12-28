@@ -347,7 +347,7 @@ impl IfgManifestRuntimeState {
         if discovered.is_empty() {
             return Err(shell_err(
                 "IFG_IMPORT_NO_PRODUCTS",
-                "所选目录中未发现可识别的干涉或形变产品（支持 HyP3 ZIP/GeoTIFF、COMET-LiCSAR *.geo.unw.tif、ARIA S1-GUNW-*.nc、OPERA_L3_DISP-S1_*.h5 与 EGMS_L2a/L2b/L3_*）",
+                "所选目录中未发现可识别的干涉或形变产品（支持 HyP3 ZIP/GeoTIFF、NISAR_*_PR_GUNW_*.h5、COMET-LiCSAR *.geo.unw.tif、ARIA S1-GUNW-*.nc、OPERA_L3_DISP-S1_*.h5 与 EGMS_L2a/L2b/L3_*）",
             ));
         }
 
@@ -374,7 +374,7 @@ impl IfgManifestRuntimeState {
         if stack_product_family == IfgProductFamily::InterferogramStack
             && !matches!(
                 stack_source_kind,
-                IfgSourceKind::Licsar | IfgSourceKind::AriaGunw
+                IfgSourceKind::Licsar | IfgSourceKind::AriaGunw | IfgSourceKind::NisarGunw
             )
         {
             if let Some(conda_env) = req
@@ -567,6 +567,129 @@ impl IfgManifestRuntimeState {
                 "IFG_UNSUPPORTED_MINTPY_DIRECT_FORMAT",
                 "COMET-LiCSAR 与 ARIA S1 GUNW 属于外部标准干涉图格式：LiCSAR 建议使用 LiCSBAS 或 MintPy `processor = licsar`，ARIA GUNW 建议使用 MintPy `processor = aria`。",
             ));
+        }
+        if stack_rec.source_kind == IfgSourceKind::NisarGunw {
+            refresh_fast_disk_status(&mut stack_products);
+            let ready_count = stack_products
+                .iter()
+                .filter(|p| p.disk_status == IfgDiskStatus::Ready)
+                .count();
+            if ready_count == 0 {
+                return Err(shell_err(
+                    "IFG_MANIFEST_NO_READY_PRODUCTS",
+                    "当前 NISAR L2 GUNW 清单中没有可用的本地 HDF5 产物，请检查文件路径后重试。",
+                ));
+            }
+            let effective_input_dir = stack_rec
+                .root_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    stack_products
+                        .iter()
+                        .find_map(|p| p.product_file_path.as_deref())
+                        .and_then(|p| Path::new(p).parent())
+                        .map(|d| d.to_string_lossy().into_owned())
+                })
+                .ok_or_else(|| {
+                    shell_err(
+                        "IFG_DIR_NOT_FOUND",
+                        "无法确定 NISAR L2 GUNW 干涉栈的本地输入目录。",
+                    )
+                })?;
+
+            let batch_slug = sanitize_hyp3_segment(&stack_rec.name)
+                .unwrap_or_else(|_| sha256_hex12(&stack_rec.name));
+            let target_ws_raw = if let Some(raw) = req
+                .workspace_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                raw.to_owned()
+            } else if let Some(existing_ws) = stack_rec
+                .workspace_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                existing_ws.to_owned()
+            } else if let Some(root_dir) = stack_rec
+                .root_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(root_dir)
+                    .join(format!("mintpy_{batch_slug}"))
+                    .to_string_lossy()
+                    .into_owned()
+            } else if let Some(base) = default_out_dir {
+                PathBuf::from(base)
+                    .join(format!("mintpy_{batch_slug}"))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                return Err(shell_err(
+                    "HYP3_OUTPUT_DIR_REQUIRED",
+                    "请先选择或配置本地 MintPy 工作区目录",
+                ));
+            };
+
+            let workspace_path = validate_output_dir(&target_ws_raw, cfg!(test))?;
+            fs::create_dir_all(&workspace_path).map_err(|e| {
+                shell_err(
+                    "HYP3_WORKSPACE_CREATE_FAILED",
+                    &format!("创建 MintPy 工作区目录失败: {e}"),
+                )
+            })?;
+            let canon_ws = fs::canonicalize(&workspace_path).map_err(|e| {
+                shell_err(
+                    "HYP3_WORKSPACE_CREATE_FAILED",
+                    &format!("规范化工作区路径失败: {e}"),
+                )
+            })?;
+            let canon_ws_str = canon_ws.to_string_lossy().into_owned();
+            let now = now_rfc3339();
+            {
+                let _guard = self
+                    .io_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut store = load_manifest_store_unlocked(data_dir)?;
+                stack_rec.workspace_dir = Some(canon_ws_str.clone());
+                stack_rec.updated_at = now;
+                upsert_stack_record(&mut store.stacks, stack_rec);
+                store.materialized_workspaces.retain(|w| w != &canon_ws_str);
+                store
+                    .materialized_workspaces
+                    .insert(0, canon_ws_str.clone());
+                store
+                    .materialized_workspaces
+                    .truncate(MAX_MATERIALIZED_WORKSPACES);
+                write_atomic_json(&data_dir.join(IFG_MANIFEST_FILENAME), &store)?;
+            }
+
+            return Ok(IfgPrepareWorkspaceResult {
+                stack_id: stack_id.to_owned(),
+                effective_input_dir,
+                workspace_dir: canon_ws_str,
+                unpacked_pair_count: ready_count,
+                total_pair_count: stack_products.len(),
+                valid_bperp_count: 0,
+                cfg_path: String::new(),
+                prep_script_path: String::new(),
+                bperp_file_path: String::new(),
+                plot_script_path: String::new(),
+                run_script_sh_path: String::new(),
+                run_script_ps1_path: String::new(),
+                generated_files: Vec::new(),
+                warnings: vec![
+                    "NISAR L2 GUNW 直通模式：跳过 HyP3 ZIP 解包，运行反演时将自动执行 HDF5 适配与电离层改正。".to_owned(),
+                ],
+            });
         }
 
         refresh_fast_disk_status(&mut stack_products);
@@ -1048,9 +1171,25 @@ pub enum IfgSourceKind {
     LocalDir,
     Licsar,
     AriaGunw,
+    NisarGunw,
     Opera,
     Egms,
     LocalIsce,
+}
+
+/// Canonical localized/human display label for an interferogram product source kind.
+#[allow(dead_code)]
+pub fn ifg_source_display_label(kind: IfgSourceKind) -> &'static str {
+    match kind {
+        IfgSourceKind::Hyp3 => "ASF HyP3",
+        IfgSourceKind::LocalDir => "Local GeoTIFF",
+        IfgSourceKind::Licsar => "COMET-LiCSAR",
+        IfgSourceKind::AriaGunw => "ARIA S1 GUNW",
+        IfgSourceKind::NisarGunw => "NISAR L2 GUNW",
+        IfgSourceKind::Opera => "OPERA DISP-S1",
+        IfgSourceKind::Egms => "EGMS",
+        IfgSourceKind::LocalIsce => "Local ISCE2",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1858,6 +1997,12 @@ fn infer_stack_kind_and_family(products: &[IfgProductEntry]) -> (IfgSourceKind, 
             return (only, default_product_family_for_source(only));
         }
     }
+    if kinds.contains(&IfgSourceKind::NisarGunw) {
+        return (
+            IfgSourceKind::NisarGunw,
+            IfgProductFamily::InterferogramStack,
+        );
+    }
     if kinds.contains(&IfgSourceKind::Opera) && !kinds.contains(&IfgSourceKind::LocalDir) {
         return (IfgSourceKind::Opera, IfgProductFamily::DisplacementProduct);
     }
@@ -1905,6 +2050,16 @@ fn classify_single_file_external_product(
         return None;
     }
     let lower = filename.to_ascii_lowercase();
+    if let Some(meta) = crate::nisar_l2_adapter::parse_nisar_gunw_filename(filename) {
+        let tag = if meta.is_mosaic_subset {
+            "NISAR L2 GUNW Mosaic Subset"
+        } else if meta.is_subset {
+            "NISAR L2 GUNW Subset"
+        } else {
+            "NISAR L2 GUNW"
+        };
+        return Some((IfgSourceKind::NisarGunw, Some(tag)));
+    }
     if lower.starts_with("s1-gunw-") && lower.ends_with(".nc") {
         return Some((IfgSourceKind::AriaGunw, Some("ARIA S1 GUNW")));
     }
@@ -1939,7 +2094,36 @@ fn build_single_file_external_entry(
     let (checksum, size_bytes) = sha256_file_hex(file_path)
         .map(|(h, sz)| (Some(h), sz))
         .unwrap_or((None, 0));
-    let (date1, date2, temporal_baseline_days) = parse_pair_dates_from_text_or_name(None, filename);
+    let (date1, date2, temporal_baseline_days, job_type, layers) =
+        if source_kind == IfgSourceKind::NisarGunw {
+            let meta = crate::nisar_l2_adapter::parse_nisar_gunw_filename(filename);
+            let (d1, d2, dt) = meta
+                .as_ref()
+                .map(|m| (m.date1.clone(), m.date2.clone(), m.temporal_baseline_days))
+                .unwrap_or_else(|| parse_pair_dates_from_text_or_name(None, filename));
+            let jt = meta.as_ref().map(|m| {
+                let dir_short = match m.pass_direction.as_deref() {
+                    Some("ASCENDING") => "ASC",
+                    Some("DESCENDING") => "DESC",
+                    _ => "UNK",
+                };
+                format!("NISAR_{}_GUNW_{dir_short}", m.band.as_str())
+            });
+            let ly = IfgLayerPresence {
+                unw_phase: true,
+                corr: true,
+                dem: true,
+                lv_theta: true,
+                lv_phi: true,
+                conncomp: true,
+                mintpy_ready: true,
+                ..Default::default()
+            };
+            (d1, d2, dt, jt, ly)
+        } else {
+            let (d1, d2, dt) = parse_pair_dates_from_text_or_name(None, filename);
+            (d1, d2, dt, None, IfgLayerPresence::default())
+        };
     let (status, detail) = if size_bytes > 0 {
         (IfgDiskStatus::Ready, None)
     } else {
@@ -1962,12 +2146,12 @@ fn build_single_file_external_entry(
         date1,
         date2,
         temporal_baseline_days,
-        job_type: None,
+        job_type,
         source_job_id: None,
         source_deployment: None,
         source_batch_name: None,
         bperp_m: None,
-        layers: IfgLayerPresence::default(),
+        layers,
         disk_status: status,
         original_zip_exists: false,
         unpacked_dir_exists: false,
@@ -2967,12 +3151,42 @@ fn summarize_stack(stack: &IfgStackRecord, all_products: &[IfgProductEntry]) -> 
             "有 {corrupt_count} 项产物压缩包损坏或校验和不一致，请执行重新核验或重新下载。"
         ));
     }
-    if !is_external_format && !has_conncomp_all && ready_product_count > 0 {
+    if !is_external_format
+        && stack.source_kind != IfgSourceKind::NisarGunw
+        && !has_conncomp_all
+        && ready_product_count > 0
+    {
         warnings.push(
             "部分产物缺少 conncomp 连通分量图层，MintPy 解缠误差改正将自动降级为 no。".to_owned(),
         );
     }
     match stack.source_kind {
+        IfgSourceKind::NisarGunw => {
+            let names: Vec<&str> = products.iter().map(|p| p.display_name.as_str()).collect();
+            let meta_map = crate::nisar_l2_adapter::summarize_nisar_stack_from_filenames(&names);
+            let bands = meta_map.get("bands").map(String::as_str).unwrap_or("L");
+            let subset_cnt = meta_map
+                .get("subset_count")
+                .map(String::as_str)
+                .unwrap_or("0");
+            warnings.push(format!(
+                "NISAR L2 GUNW 产品（波段: {bands}，在线裁剪子集: {subset_cnt} 景）：运行 MintPy 时将自动适配为北上 GeoTIFF 并按选项扣除官方电离层相位屏（ionospherePhaseScreen）。"
+            ));
+            let non_nisar_count = products
+                .iter()
+                .filter(|p| p.source_kind != IfgSourceKind::NisarGunw)
+                .count();
+            if non_nisar_count > 0 {
+                warnings.push(format!(
+                    "检测到目录内混有 {non_nisar_count} 项非 NISAR L2 GUNW 产物；建议将 NISAR GUNW 单独存放，避免混用不兼容产品布局。"
+                ));
+            }
+            if bands.contains(',') {
+                warnings.push(
+                    "检测到目录内同时包含 L 与 S 波段 NISAR GUNW；启动反演前预检将阻断混波段栈，请按波段拆分。".to_owned(),
+                );
+            }
+        }
         IfgSourceKind::Opera => {
             warnings.push("OPERA DISP-S1 属于北美 30 m 雷达视线向 (LOS) Level-3 已反演地表位移产品，无需再次运行 MintPy SBAS 反演。".to_owned());
         }
@@ -4086,5 +4300,93 @@ mod tests {
         assert!(!canon_pair_dir.join("._nested_corr.tif").exists());
         assert!(!canon_pair_dir.join(".hidden").exists());
         assert!(!canon_pair_dir.join("__MACOSX").exists());
+    }
+
+    #[test]
+    fn imports_nisar_l2_gunw_full_and_subset_files_as_mintpy_ready() {
+        let dir =
+            std::env::temp_dir().join(format!("eostage_nisar_gunw_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_dir = dir.join("appdata");
+        let gunw_dir = dir.join("gunw_stack");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&gunw_dir).unwrap();
+
+        let full = "NISAR_L2_PR_GUNW_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001.h5";
+        let subset = "NISAR_L2_PR_GUNW_038_163_D_073_038_2005_SH_A_20261218T225743_20261230T225743_001_SUBSET.h5";
+        fs::write(gunw_dir.join(full), b"synthetic-h5-1").unwrap();
+        fs::write(gunw_dir.join(subset), b"synthetic-h5-2").unwrap();
+
+        let runtime = IfgManifestRuntimeState::new();
+        let summary = runtime
+            .import_local_dir(
+                &data_dir,
+                &IfgImportLocalDirRequest {
+                    dir_path: gunw_dir.to_string_lossy().into_owned(),
+                    stack_name: Some("NISAR L-band Test".to_owned()),
+                    conda_env_path: None,
+                },
+            )
+            .expect("should import NISAR GUNW directory");
+
+        assert_eq!(summary.source_kind, IfgSourceKind::NisarGunw);
+        assert_eq!(
+            ifg_source_display_label(summary.source_kind),
+            "NISAR L2 GUNW"
+        );
+        assert_eq!(summary.product_count, 2);
+        assert_eq!(summary.ready_product_count, 2);
+        assert!(summary.mintpy_ready);
+        assert_eq!(
+            summary.epoch_dates,
+            vec!["20261206", "20261218", "20261230"]
+        );
+        assert_eq!(summary.products[0].temporal_baseline_days, Some(12));
+        assert!(summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("ionospherePhaseScreen")));
+
+        let ws_target = dir.join("nisar_ws");
+        let prep_res = runtime
+            .prepare_workspace(
+                &data_dir,
+                &IfgPrepareWorkspaceRequest {
+                    stack_id: summary.stack_id.clone(),
+                    workspace_dir: Some(ws_target.to_string_lossy().into_owned()),
+                    use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
+                    coherence_threshold: None,
+                    reference_lalo: None,
+                },
+            )
+            .expect("NISAR L2 GUNW prepare_workspace should succeed via direct-pass path");
+        assert_eq!(prep_res.stack_id, summary.stack_id);
+        assert_eq!(prep_res.unpacked_pair_count, 2);
+        assert_eq!(prep_res.total_pair_count, 2);
+        assert!(prep_res.generated_files.is_empty());
+        assert!(prep_res.effective_input_dir.ends_with("gunw_stack"));
+        assert!(Path::new(&prep_res.workspace_dir).is_dir());
+
+        // Mixed incompatible layout emits non-blocking warning instead of dropping NISAR stack.
+        let opera = "OPERA_L3_DISP-S1_IW_F001_VV_20260101_20260113_v1.h5";
+        fs::write(gunw_dir.join(opera), b"synthetic-opera").unwrap();
+        let mixed = runtime
+            .import_local_dir(
+                &data_dir,
+                &IfgImportLocalDirRequest {
+                    dir_path: gunw_dir.to_string_lossy().into_owned(),
+                    stack_name: None,
+                    conda_env_path: None,
+                },
+            )
+            .expect("mixed dir should still scan with warning");
+        assert_eq!(mixed.source_kind, IfgSourceKind::NisarGunw);
+        assert!(mixed
+            .warnings
+            .iter()
+            .any(|w| w.contains("混有 1 项非 NISAR")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

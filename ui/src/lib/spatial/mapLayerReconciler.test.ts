@@ -20,6 +20,7 @@ import {
   makeReconcilerBaseLayerId,
   makeReconcilerSourceId,
   MapLayerReconciler,
+  multiplyPixelBuffers,
   type MapReconcilerTarget,
 } from "./mapLayerReconciler.ts";
 import { rasterSourceId } from "./globeLayers.ts";
@@ -599,5 +600,261 @@ describe("Canonical Anchor Stack & MapLayerReconciler", () => {
     assert.ok(ids.indexOf(untrackedId) < ids.indexOf(localLayerId), "untracked quicklook still stays below store rasters");
     assert.ok(ids.indexOf(localLayerId) < ids.indexOf(pinnedId), "reordered pinned quicklook renders above local GeoTIFF");
     assert.ok(ids.indexOf(pinnedId) < ids.indexOf(ANCHOR_RASTER_TOP));
+  });
+});
+
+describe("hillshade_mdow terrain basemap (Slice I2-A R1 P2-2)", () => {
+  it("mounts an MDOW hillshade image source and layer anchored at raster bottom", () => {
+    const map = new FakeMapLibreMap();
+    const reconciler = new MapLayerReconciler();
+    const record: MapLayerRecord = {
+      ...makeRasterRecord("mdow-1", 0),
+      sourceKind: "local_file",
+      renderKind: "hillshade_mdow",
+      anchorSlot: "raster_bottom",
+      renderSpec: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "/mock-images/mdow.png",
+        bounds: [116.8, 31.5, 117.6, 32.1],
+        azimuths: [225, 270, 315, 360],
+        altitudeDeg: 35,
+        zFactor: 1.5,
+      },
+    };
+    const normalRaster = makeRasterRecord("deform-1", 1);
+    reconciler.reconcile(map, [record, normalRaster]);
+    assert.ok(map.sources.has(makeReconcilerSourceId("mdow-1")), "MDOW image source must mount");
+    assert.ok(
+      map.layers.some((item) => item.id === makeReconcilerBaseLayerId("mdow-1")),
+      "MDOW raster layer must mount",
+    );
+
+    // P2-1: computeOrderedRasterLayerIds must exclude hillshade_mdow so
+    // orderRasterLayers never pulls MDOW out of ANCHOR_RASTER_BOTTOM up to ANCHOR_RASTER_TOP
+    const orderedIds = computeOrderedRasterLayerIds([], [record, normalRaster]);
+    assert.equal(orderedIds.includes(makeReconcilerBaseLayerId("mdow-1")), false);
+    assert.equal(orderedIds.includes(makeReconcilerBaseLayerId("deform-1")), true);
+    for (const id of orderedIds) {
+      if (map.getLayer(id)) map.moveLayer(id, ANCHOR_RASTER_TOP);
+    }
+
+    const ids = map.layerIds();
+    assert.ok(
+      ids.indexOf(makeReconcilerBaseLayerId("mdow-1")) < ids.indexOf(ANCHOR_RASTER_BOTTOM),
+      "MDOW hillshade must remain strictly below ANCHOR_RASTER_BOTTOM",
+    );
+    assert.ok(
+      ids.indexOf(ANCHOR_RASTER_BOTTOM) < ids.indexOf(makeReconcilerBaseLayerId("deform-1")),
+      "normal raster must remain above ANCHOR_RASTER_BOTTOM",
+    );
+  });
+});
+
+describe("pixel-level Multiply compositing over hillshade_mdow (Codex P2)", () => {
+  function makeRasterImageRecord(
+    id: string,
+    zIndex: number,
+    imageUrl: string,
+    blendMode: "normal" | "multiply" = "normal",
+  ): MapLayerRecord {
+    return {
+      id,
+      workspaceId: "manual",
+      title: id,
+      sourceKind: "local_file",
+      renderKind: "raster_image",
+      anchorSlot: "raster_top",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      zIndex,
+      status: "ready",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      legend: {},
+      provenance: { createdAt: 5000 + zIndex },
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl,
+        bounds: [116.8, 31.5, 117.6, 32.1],
+      },
+      style: { opacity: 0.9, visible: true, blendMode },
+      localSubkind: "local_raster",
+      localPath: `/tmp/${id}.tif`,
+    };
+  }
+
+  function makeMdowRecord(id: string, imageUrl: string, visible = true): MapLayerRecord {
+    return {
+      ...makeRasterRecord(id, 0),
+      sourceKind: "local_file",
+      renderKind: "hillshade_mdow",
+      anchorSlot: "raster_bottom",
+      visible,
+      renderSpec: {
+        renderKind: "hillshade_mdow",
+        imageUrl,
+        bounds: [116.8, 31.5, 117.6, 32.1],
+        azimuths: [225, 270, 315, 360],
+        altitudeDeg: 35,
+        zFactor: 1.5,
+      },
+      style: { opacity: 0.9, visible },
+    };
+  }
+
+  it("multiplyPixelBuffers computes round((fg * hillshade_gray) / 255) and preserves foreground alpha", () => {
+    const fg = new Uint8ClampedArray([
+      200, 100, 50, 220,
+      255, 0, 128, 0,
+    ]);
+    const hs = new Uint8ClampedArray([
+      128, 128, 128, 255,
+      255, 255, 255, 255,
+    ]);
+    const out = multiplyPixelBuffers(fg, hs);
+    assert.deepEqual(Array.from(out), [
+      Math.round((200 * 128) / 255),
+      Math.round((100 * 128) / 255),
+      Math.round((50 * 128) / 255),
+      220,
+      255,
+      0,
+      128,
+      0,
+    ]);
+  });
+
+  it("triggers pixel Multiply compositing via updateImage when hillshade_mdow is visible and restores original URL on normal/hide/remove", async () => {
+    const map = new FakeMapLibreMap();
+    const updateCalls: Array<{ sourceId: string; url?: string }> = [];
+    const origAddSource = map.addSource.bind(map);
+    map.addSource = (id: string, source: Record<string, unknown>) => {
+      origAddSource(id, source);
+      const stored = map.sources.get(id)!;
+      stored.updateImage = (opts: { url?: string; image?: unknown; coordinates?: unknown }) => {
+        if (opts.url !== undefined) stored.url = opts.url;
+        if (opts.image !== undefined) stored.image = opts.image;
+        updateCalls.push({ sourceId: id, url: opts.url });
+      };
+    };
+
+    const compositorCalls: Array<{ foregroundUrl: string; hillshadeUrl: string }> = [];
+    const reconciler = new MapLayerReconciler({
+      compositeMultiplyImage: async ({ foregroundUrl, hillshadeUrl }) => {
+        compositorCalls.push({ foregroundUrl, hillshadeUrl });
+        const blended = multiplyPixelBuffers(
+          new Uint8ClampedArray([200, 100, 50, 255]),
+          new Uint8ClampedArray([128, 128, 128, 255]),
+        );
+        return { url: `data:image/png;multiply=${Array.from(blended).join(",")}` };
+      },
+    });
+
+    const mdow = makeMdowRecord("mdow-1", "/mock/mdow.png", true);
+    const fgNormal = makeRasterImageRecord("vel-1", 1, "/mock/vel.png", "normal");
+    const fgSrcId = makeReconcilerSourceId("vel-1");
+
+    // 1. Initial mount in normal mode -> no compositing, original URL intact
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    assert.equal(compositorCalls.length, 0);
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel.png");
+
+    // 2. Toggle foreground to multiply -> triggers pixel compositor & updates image source
+    const fgMultiply = makeRasterImageRecord("vel-1", 1, "/mock/vel.png", "multiply");
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(compositorCalls.length, 1);
+    assert.deepEqual(compositorCalls[0], {
+      foregroundUrl: "/mock/vel.png",
+      hillshadeUrl: "/mock/mdow.png",
+    });
+    assert.equal(
+      (map.getSource(fgSrcId) as Record<string, unknown>).url,
+      "data:image/png;multiply=100,50,25,255",
+    );
+    assert.equal(updateCalls[updateCalls.length - 1]?.url, "data:image/png;multiply=100,50,25,255");
+
+    // 3. Toggle back to normal -> restores exact original URL
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel.png");
+
+    // 4. Re-enable multiply, then hide hillshade_mdow -> restores original URL automatically
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      (map.getSource(fgSrcId) as Record<string, unknown>).url,
+      "data:image/png;multiply=100,50,25,255",
+    );
+    reconciler.reconcile(map, [makeMdowRecord("mdow-1", "/mock/mdow.png", false), fgMultiply]);
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel.png");
+
+    // 5. Re-show updated hillshade_mdow -> recomposites with new hillshade URL
+    reconciler.reconcile(map, [makeMdowRecord("mdow-1", "/mock/mdow-v2.png", true), fgMultiply]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(compositorCalls[compositorCalls.length - 1]?.hillshadeUrl, "/mock/mdow-v2.png");
+    assert.equal(
+      (map.getSource(fgSrcId) as Record<string, unknown>).url,
+      "data:image/png;multiply=100,50,25,255",
+    );
+
+    // 6. Remove hillshade_mdow -> restores original URL
+    reconciler.reconcile(map, [fgMultiply]);
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel.png");
+  });
+
+  it("remounts image source when updateImage is unavailable and guards against stale async callbacks", async () => {
+    const map = new FakeMapLibreMap();
+    let resolveSlow!: (v: { url: string }) => void;
+    const slowPromise = new Promise<{ url: string }>((resolve) => {
+      resolveSlow = resolve;
+    });
+    let callIndex = 0;
+    const reconciler = new MapLayerReconciler({
+      compositeMultiplyImage: async () => {
+        callIndex += 1;
+        if (callIndex === 1) return { url: "data:image/png;composited-remount" };
+        return slowPromise;
+      },
+    });
+
+    const mdow = makeMdowRecord("mdow-1", "/mock/mdow.png", true);
+    const fgNormal = makeRasterImageRecord("vel-2", 1, "/mock/vel-2.png", "normal");
+    const fgMultiply = makeRasterImageRecord("vel-2", 1, "/mock/vel-2.png", "multiply");
+    const fgSrcId = makeReconcilerSourceId("vel-2");
+
+    // Without updateImage on FakeMapLibreMap source, reconciler remounts source cleanly
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "data:image/png;composited-remount");
+
+    // Switch back to normal -> remounts with original URL
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel-2.png");
+
+    // Async race guard: start slow multiply, then switch back to normal before it resolves
+    reconciler.reconcile(map, [mdow, fgMultiply]);
+    reconciler.reconcile(map, [mdow, fgNormal]);
+    resolveSlow({ url: "data:image/png;stale-should-be-ignored" });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((map.getSource(fgSrcId) as Record<string, unknown>).url, "/mock/vel-2.png");
+  });
+
+  it("degrades safely without throwing in headless Node environments lacking Canvas 2D", async () => {
+    const map = new FakeMapLibreMap();
+    const reconciler = new MapLayerReconciler();
+    const mdow = makeMdowRecord("mdow-1", "/mock/mdow.png", true);
+    const fgMultiply = makeRasterImageRecord("vel-headless", 1, "/mock/vel-headless.png", "multiply");
+    assert.doesNotThrow(() => {
+      reconciler.reconcile(map, [mdow, fgMultiply]);
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      (map.getSource(makeReconcilerSourceId("vel-headless")) as Record<string, unknown>).url,
+      "/mock/vel-headless.png",
+    );
   });
 });

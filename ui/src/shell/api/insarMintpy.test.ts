@@ -7,6 +7,9 @@ import {
   insarMintpyListOperators,
   insarMintpyProbe,
   insarMintpyQueryPixel,
+  normalizePipelineLogStage,
+  resolveNisarPipelineOptions,
+  resolvePipelineTargetSourceKind,
   setInsarMintpyTestAdapterForTests,
   willShapefileExceedDbfLimit,
 } from "./insarMintpy.ts";
@@ -15,6 +18,92 @@ test("willShapefileExceedDbfLimit respects 7 fixed + 248 max epochs = 255 ceilin
   assert.equal(willShapefileExceedDbfLimit(248), false);
   assert.equal(willShapefileExceedDbfLimit(249), true);
   assert.equal(willShapefileExceedDbfLimit(250), true);
+});
+
+test("resolveNisarPipelineOptions isolates non-NISAR targets and honors overrides", () => {
+  const dirtyState = {
+    applyIonosphere: false,
+    frequency: "B" as const,
+    polarization: "HV",
+  };
+  // HyP3 target must NEVER inherit stale NISAR fields.
+  assert.deepEqual(resolveNisarPipelineOptions("hyp3", dirtyState, { nisar_frequency: "B" }), {});
+  assert.deepEqual(resolveNisarPipelineOptions(null, dirtyState), {});
+
+  // NISAR target uses state when no overrides supplied.
+  assert.deepEqual(resolveNisarPipelineOptions("nisar_gunw", dirtyState), {
+    nisar_apply_ionosphere_correction: false,
+    nisar_frequency: "B",
+    nisar_polarization: "HV",
+  });
+
+  // Explicit overrides take precedence and AUTO maps to null.
+  assert.deepEqual(
+    resolveNisarPipelineOptions("nisar_gunw", dirtyState, {
+      nisar_apply_ionosphere_correction: true,
+      nisar_frequency: "frequencyA",
+      nisar_polarization: "auto",
+    }),
+    {
+      nisar_apply_ionosphere_correction: true,
+      nisar_frequency: "A",
+      nisar_polarization: null,
+    },
+  );
+});
+
+test("resolvePipelineTargetSourceKind never leaks classic activeStack into Workbench runs", () => {
+  // Workbench SOP-02 S1 run with null overrideManifestId while classic activeStack is NISAR.
+  const sop02Target = resolvePipelineTargetSourceKind({
+    invokedFromWorkbench: true,
+    resolvedStackSourceKind: null,
+    projectL2Engine: "rust_local",
+    activeStackSourceKind: "nisar_gunw",
+  });
+  assert.equal(sop02Target, null);
+  assert.deepEqual(
+    resolveNisarPipelineOptions(sop02Target, {
+      applyIonosphere: false,
+      frequency: "B",
+      polarization: "HV",
+    }),
+    {},
+  );
+
+  // Workbench SOP-04 nisar_l2_local run with null overrideManifestId while classic activeStack is HyP3.
+  const sop04NisarTarget = resolvePipelineTargetSourceKind({
+    invokedFromWorkbench: true,
+    resolvedStackSourceKind: null,
+    projectL2Engine: "nisar_l2_local",
+    activeStackSourceKind: "hyp3",
+  });
+  assert.equal(sop04NisarTarget, "nisar_gunw");
+  assert.deepEqual(
+    resolveNisarPipelineOptions(sop04NisarTarget, {
+      applyIonosphere: true,
+      frequency: "A",
+      polarization: "AUTO",
+    }),
+    {
+      nisar_apply_ionosphere_correction: true,
+      nisar_frequency: "A",
+      nisar_polarization: null,
+    },
+  );
+
+  // Classic tab run still reads activeStack.
+  assert.equal(
+    resolvePipelineTargetSourceKind({
+      invokedFromWorkbench: false,
+      resolvedStackSourceKind: null,
+      projectL2Engine: null,
+      activeStackSourceKind: "nisar_gunw",
+    }),
+    "nisar_gunw",
+  );
+
+  // adapt_nisar_gunw maps to workspace_prepare stage/log bucket.
+  assert.equal(normalizePipelineLogStage("adapt_nisar_gunw"), "workspace_prepare");
 });
 
 test("insarMintpy test adapter handles operator listing, probe, corrections, pixel, and export", async () => {
