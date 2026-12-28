@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
 
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
@@ -1275,19 +1275,24 @@ export function DownloadDestinationConfirmation({
           <div>
             <span className="text-muted-foreground">{t("panels.downloadDestination.layout")}</span>
             <span
+              data-testid="confirm-summary-layout"
               title={
-                draft.layout === "direct"
-                  ? t("panels.downloadDestination.layoutDirectTitle")
-                  : draft.layout === "sar_dataset_processing"
-                    ? t("panels.downloadDestination.layoutStructuredTitle")
-                    : undefined
+                effectiveGroupByTrackSubdir
+                  ? t("panels.downloadDestination.layoutSplitByTrackTitle")
+                  : draft.layout === "direct"
+                    ? t("panels.downloadDestination.layoutDirectTitle")
+                    : draft.layout === "sar_dataset_processing"
+                      ? t("panels.downloadDestination.layoutStructuredTitle")
+                      : undefined
               }
             >
-              {draft.layout === "direct"
-                ? t("panels.downloadDestination.layoutDirectLabel")
-                : draft.layout === "sar_dataset_processing"
-                  ? t("panels.downloadDestination.layoutStructuredLabel")
-                  : draft.layout}
+              {effectiveGroupByTrackSubdir
+                ? t("panels.downloadDestination.layoutSplitByTrackLabel")
+                : draft.layout === "direct"
+                  ? t("panels.downloadDestination.layoutDirectLabel")
+                  : draft.layout === "sar_dataset_processing"
+                    ? t("panels.downloadDestination.layoutStructuredLabel")
+                    : draft.layout}
             </span>
           </div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.concurrency")}</span>{draft.concurrency}</div>
@@ -1651,14 +1656,44 @@ export function DownloadDestinationConfirmation({
             {hasMixedTracks && (
               <div
                 data-testid="confirm-s1-mixed-track-warning"
-                className="rounded-sp-sm border border-sp-warning-line/70 bg-sp-warning-surface/60 px-3 py-2.5 text-xs space-y-2"
+                data-state={activeTrackGroup ? "resolved" : "warning"}
+                className={
+                  activeTrackGroup
+                    ? "rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-3 py-2.5 text-xs space-y-2"
+                    : "rounded-sp-sm border border-sp-warning-line/70 bg-sp-warning-surface/60 px-3 py-2.5 text-xs space-y-2"
+                }
               >
-                <div className="flex items-start gap-2 text-sp-warning-text font-medium">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div
+                  className={
+                    activeTrackGroup
+                      ? "flex items-start gap-2 text-sp-text font-medium"
+                      : "flex items-start gap-2 text-sp-warning-text font-medium"
+                  }
+                >
+                  {activeTrackGroup ? (
+                    <CheckCircle2
+                      data-testid="confirm-s1-mixed-track-resolved-icon"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-accent"
+                    />
+                  ) : (
+                    <AlertTriangle
+                      data-testid="confirm-s1-mixed-track-warning-icon"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                    />
+                  )}
                   <span>
-                    {t("panels.downloadDestination.s1MixedTrackWarningTitle", {
-                      trackCount: s1TrackGroups.length,
-                    })}
+                    {activeTrackGroup
+                      ? t("panels.downloadDestination.s1MixedTrackResolvedTitle", {
+                          count: s1TrackGroups.length,
+                          trackLabel: formatTrackLabel(
+                            activeTrackGroup.trackNumber,
+                            activeTrackGroup.passDirection,
+                          ),
+                          sceneCount: activeTrackGroup.burstCount,
+                        })
+                      : t("panels.downloadDestination.s1MixedTrackWarningTitle", {
+                          trackCount: s1TrackGroups.length,
+                        })}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-sp-text-secondary pl-5">
@@ -1973,9 +2008,16 @@ export function DownloadDestinationConfirmation({
                             subswath: track.subswath,
                             pol: track.polarization,
                             bursts: track.recommended_common_burst_ids.join(", ") || "—",
-                            complete: track.complete_date_count,
-                            total: track.total_dates,
-                          })}
+                          })}{" "}
+                          <span
+                            data-testid="confirm-s1-safe-sbas-complete-dates"
+                            className="whitespace-nowrap tabular-nums"
+                          >
+                            · {t("panels.downloadDestination.s1SafeSbasCompleteDates", {
+                              complete: track.complete_date_count,
+                              total: track.total_dates,
+                            })}
+                          </span>
                         </div>
                         {track.incomplete_dates.length > 0 && (
                           <div className="text-sp-warning-text">

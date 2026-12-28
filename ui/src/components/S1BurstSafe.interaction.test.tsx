@@ -100,9 +100,16 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
   const summaryText = screen.getByTestId("confirm-s1-safe-esd-single-burst-summary").textContent ?? "";
   assert.ok(summaryText.includes("单 Burst"));
   assert.ok(summaryText.includes("可直接重构 .SAFE"));
+  assert.ok(summaryText.includes("ESD 精密配准"), `expected unified ESD 精密配准 in summary, got: ${summaryText}`);
+  assert.equal(summaryText.includes("ESD 精配准"), false);
   assert.equal(screen.queryByTestId("confirm-s1-safe-esd-details-list"), null);
   const asfToggle = screen.getByTestId("confirm-checkbox-s1-esd-asf-lookup") as HTMLInputElement;
   assert.equal(asfToggle.checked, false);
+  const asfLabelText = asfToggle.closest("label")?.textContent ?? "";
+  assert.ok(
+    asfLabelText.includes("自动从 ASF 检索并补齐相邻 Burst（用于 ESD 精密配准）"),
+    `expected unified ESD 精密配准 in checkbox label, got: ${asfLabelText}`,
+  );
 
   const confirmBtn = screen.getByRole("button", { name: /创建下载任务/ });
   await act(async () => {
@@ -880,9 +887,15 @@ test("Requirement 1: mixed-track warning, SBAS per-row track/pass label, default
   );
 
   const warning = screen.getByTestId("confirm-s1-mixed-track-warning");
+  assert.equal(warning.getAttribute("data-state"), "warning");
+  assert.ok(screen.getByTestId("confirm-s1-mixed-track-warning-icon"));
+  assert.equal(screen.queryByTestId("confirm-s1-mixed-track-resolved-icon"), null);
   assert.ok(warning.textContent?.includes("检测到混选了 2 条不同轨道"));
   assert.ok(warning.textContent?.includes("Track 84 · 升轨"));
   assert.ok(warning.textContent?.includes("Track 11 · 降轨"));
+
+  const layoutSummary1 = screen.getByTestId("confirm-summary-layout");
+  assert.equal(layoutSummary1.textContent, "按轨道分子文件夹保存");
 
   const subdirCb = screen.getByTestId("confirm-checkbox-s1-group-by-track-subdir") as HTMLInputElement;
   assert.equal(subdirCb.checked, true);
@@ -890,6 +903,18 @@ test("Requirement 1: mixed-track warning, SBAS per-row track/pass label, default
   const preview = screen.getByTestId("confirm-s1-track-subdir-preview");
   assert.ok(preview.textContent?.includes("/data/s1-burst-out/T084_ASC/"));
   assert.ok(preview.textContent?.includes("/data/s1-burst-out/T011_DESC/"));
+
+  // Unchecking split-by-track immediately updates top summary back to direct save mode.
+  await act(async () => {
+    fireEvent.click(subdirCb);
+  });
+  assert.equal(subdirCb.checked, false);
+  assert.equal(layoutSummary1.textContent, "直接保存到所选文件夹");
+  await act(async () => {
+    fireEvent.click(subdirCb);
+  });
+  assert.equal(subdirCb.checked, true);
+  assert.equal(layoutSummary1.textContent, "按轨道分子文件夹保存");
 
   await act(async () => {
     fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
@@ -900,6 +925,13 @@ test("Requirement 1: mixed-track warning, SBAS per-row track/pass label, default
   const sbasText = screen.getByTestId("confirm-s1-safe-sbas-summary").textContent ?? "";
   assert.ok(sbasText.includes("Track 84 · 升轨 · IW1 (VV)"), `expected Track 84 ASC in SBAS: ${sbasText}`);
   assert.ok(sbasText.includes("Track 11 · 降轨 · IW2 (VV)"), `expected Track 11 DESC in SBAS: ${sbasText}`);
+  const completeDateSpans = screen.getAllByTestId("confirm-s1-safe-sbas-complete-dates");
+  assert.equal(completeDateSpans.length, 2);
+  for (const span of completeDateSpans) {
+    assert.ok(span.className.includes("whitespace-nowrap"));
+    assert.ok(span.className.includes("tabular-nums"));
+    assert.match(span.textContent ?? "", /· 完整时相 \d+\/\d+/);
+  }
 
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
@@ -931,10 +963,39 @@ test("Requirement 1: mixed-track warning, SBAS per-row track/pass label, default
   });
 
   assert.equal(screen.queryByTestId("confirm-s1-track-subdir-section"), null);
+  assert.equal(screen.getByTestId("confirm-summary-layout").textContent, "直接保存到所选文件夹");
+  const resolvedBanner = screen.getByTestId("confirm-s1-mixed-track-warning");
+  assert.equal(resolvedBanner.getAttribute("data-state"), "resolved");
+  assert.ok(resolvedBanner.className.includes("border-sp-accent/30"));
+  assert.ok(resolvedBanner.className.includes("bg-sp-accent/10"));
+  assert.equal(resolvedBanner.className.includes("warning"), false);
+  assert.ok(screen.getByTestId("confirm-s1-mixed-track-resolved-icon"));
+  assert.equal(screen.queryByTestId("confirm-s1-mixed-track-warning-icon"), null);
+  assert.ok(
+    resolvedBanner.textContent?.includes("原勾选包含 2 条不同轨道，当前已仅保留 Track 84 · 升轨（2 景）"),
+    `expected resolved banner copy, got: ${resolvedBanner.textContent}`,
+  );
+  // All filter pills stay visible and clickable.
+  assert.ok(screen.getByTestId("confirm-s1-track-filter-all"));
+  assert.ok(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
+  assert.ok(screen.getByTestId("confirm-s1-track-filter-T011_DESC"));
   await waitFor(() => {
     const filteredSbas = screen.getByTestId("confirm-s1-safe-sbas-summary").textContent ?? "";
     assert.ok(filteredSbas.includes("Track 84 · 升轨"));
     assert.equal(filteredSbas.includes("Track 11 · 降轨"), false);
+  });
+
+  // Clicking back to All restores warning banner and split-by-track save mode.
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-all"));
+  });
+  assert.equal(screen.getByTestId("confirm-s1-mixed-track-warning").getAttribute("data-state"), "warning");
+  assert.ok(screen.getByTestId("confirm-s1-mixed-track-warning-icon"));
+  assert.equal(screen.getByTestId("confirm-summary-layout").textContent, "按轨道分子文件夹保存");
+
+  // Re-select Track 84 before confirming single-track submission.
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
   });
 
   await act(async () => {
@@ -1808,5 +1869,71 @@ test("all_matching single-track pill synchronously filters allMatchAuthoritative
     `expected zero cross-track leakage from Track 84, got ${JSON.stringify(latestIds)}`,
   );
   view.unmount();
+});
+
+test("Visual QA Round 1: en and ja dynamic save mode, calm resolved banner, and SBAS complete-dates nowrap span", async () => {
+  const t84d1 = "S1A_021658_IW1_20260916T100931_VV_A101-BURST";
+  const t84d2 = "S1A_021658_IW1_20260928T100931_VV_A102-BURST";
+  const t11d1 = "S1A_004321_IW2_20260917T101500_VV_B201-BURST";
+  const t11d2 = "S1A_004321_IW2_20260929T101500_VV_B202-BURST";
+  const selectedScenes = [
+    makeBurstScene(t84d1, "2026-09-16T10:09:31Z", 84, "ASCENDING"),
+    makeBurstScene(t84d2, "2026-09-28T10:09:31Z", 84, "ASCENDING"),
+    makeBurstScene(t11d1, "2026-09-17T10:15:00Z", 11, "DESCENDING"),
+    makeBurstScene(t11d2, "2026-09-29T10:15:00Z", 11, "DESCENDING"),
+  ];
+  for (const [lang, expectedSplit, expectedDirect, expectedResolved, expectedCompletePrefix] of [
+    [
+      "en",
+      "Split into per-track subfolders",
+      "Save flat in chosen folder",
+      "Original selection included 2 different tracks; currently keeping only Track 84 · Ascending (2 bursts)",
+      "· Complete dates ",
+    ],
+    [
+      "ja",
+      "軌道別サブフォルダに保存",
+      "選択したフォルダに直接保存",
+      "元の選択には 2 本の異なる軌道が含まれていましたが、現在は Track 84 · 昇交軌道（2 シーン）のみ保持しています",
+      "· 完全時期 ",
+    ],
+  ] as const) {
+    setCurrentLocale(lang);
+    const view = render(
+      React.createElement(DownloadDestinationConfirmation, {
+        draft: makeBurstDraft([t84d1, t84d2, t11d1, t11d2]),
+        selectedScenes,
+        chooseDirectory: async () => null,
+        onCancel: () => {},
+        onConfirm: async () => {},
+      }),
+    );
+    assert.equal(screen.getByTestId("confirm-summary-layout").textContent, expectedSplit);
+    assert.equal(screen.getByTestId("confirm-s1-mixed-track-warning").getAttribute("data-state"), "warning");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+    });
+    await waitFor(() => {
+      assert.ok(screen.getAllByTestId("confirm-s1-safe-sbas-complete-dates").length > 0);
+    });
+    for (const span of screen.getAllByTestId("confirm-s1-safe-sbas-complete-dates")) {
+      assert.ok(span.className.includes("whitespace-nowrap"));
+      assert.ok(span.className.includes("tabular-nums"));
+      assert.ok((span.textContent ?? "").startsWith(expectedCompletePrefix));
+    }
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("confirm-s1-track-filter-T084_ASC"));
+    });
+    assert.equal(screen.getByTestId("confirm-summary-layout").textContent, expectedDirect);
+    const resolved = screen.getByTestId("confirm-s1-mixed-track-warning");
+    assert.equal(resolved.getAttribute("data-state"), "resolved");
+    assert.ok(resolved.textContent?.includes(expectedResolved), `unexpected ${lang} resolved text: ${resolved.textContent}`);
+    assert.ok(screen.getByTestId("confirm-s1-mixed-track-resolved-icon"));
+    if (lang === "en") {
+      assert.equal(CJK_RE.test(resolved.textContent ?? ""), false);
+      assert.equal(CJK_RE.test(screen.getByTestId("confirm-summary-layout").textContent ?? ""), false);
+    }
+    view.unmount();
+  }
 });
 
