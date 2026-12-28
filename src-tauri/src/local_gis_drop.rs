@@ -1042,31 +1042,8 @@ fn read_shapefile_sidecars(shp_path: &Path) -> Result<Vec<(String, Vec<u8>)>, St
 }
 
 fn hydro_color_ramp(t: f32) -> [u8; 4] {
-    let t = t.clamp(0.0, 1.0);
-    let stops: [(f32, [f32; 3]); 4] = [
-        (0.0, [56.0, 224.0, 242.0]),
-        (0.35, [20.0, 168.0, 228.0]),
-        (0.7, [29.0, 99.0, 216.0]),
-        (1.0, [49.0, 46.0, 158.0]),
-    ];
-    for win in stops.windows(2) {
-        let (t0, c0) = win[0];
-        let (t1, c1) = win[1];
-        if t <= t1 {
-            let f = if (t1 - t0).abs() < 1e-6 {
-                0.0
-            } else {
-                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
-            };
-            return [
-                (c0[0] + (c1[0] - c0[0]) * f).round() as u8,
-                (c0[1] + (c1[1] - c0[1]) * f).round() as u8,
-                (c0[2] + (c1[2] - c0[2]) * f).round() as u8,
-                226,
-            ];
-        }
-    }
-    [49, 46, 158, 226]
+    let [r, g, b] = insar_colormap::sample_rgb("oslo", f64::from(t.clamp(0.0, 1.0)));
+    [r, g, b, 226]
 }
 
 fn inspect_and_render_netcdf4_raster(

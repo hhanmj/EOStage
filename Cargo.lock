@@ -1121,6 +1121,7 @@ dependencies = [
  "insar-agent-model",
  "insar-application-service",
  "insar-burst-l2",
+ "insar-colormap",
  "insar-core",
  "insar-download",
  "insar-gis",
@@ -2431,6 +2432,7 @@ name = "insar-burst-l2"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "insar-colormap",
  "insar-s1-safe",
  "num-complex",
  "png 0.17.16",
@@ -2440,6 +2442,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "insar-colormap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ use crate::error::ShellError;
 use crate::hyp3::shell_err;
 use crate::insar_burst_l2_cmd::{validate_input_file_path, validate_optional_input_file};
 use crate::terrain_shading::{
-    estimate_geotiff_p98_abs, read_geotiff_meta, validate_output_dir_path_with_root,
+    estimate_geotiff_robust_bounds, read_geotiff_meta, validate_output_dir_path_with_root,
 };
 use crate::workspace_commands::strip_windows_verbatim_disk_prefix;
 
@@ -44,7 +44,11 @@ pub struct QgisExportRequest {
     #[serde(default)]
     pub deformation_kind: Option<String>,
     #[serde(default)]
+    pub deformation_v_min: Option<f64>,
+    #[serde(default)]
     pub deformation_v_max: Option<f64>,
+    #[serde(default)]
+    pub colormap_id: Option<String>,
     #[serde(default)]
     pub coherence_tif: Option<String>,
     #[serde(default)]
@@ -236,26 +240,24 @@ fn wrap_qml(inner: &str) -> String {
     )
 }
 
-fn build_symmetric_rdbu_renderer_xml(v_max: f64, unit_label: &str) -> String {
+fn build_crameri_raster_renderer_xml(
+    colormap_id: &str,
+    stretch: insar_colormap::ZeroAnchoredStretch,
+    unit_label: &str,
+) -> String {
     let unit = escape_xml(unit_label);
-    let stops = [
-        (-v_max, "#053061"),
-        (-v_max * (2.0 / 3.0), "#2166AC"),
-        (-v_max * (1.0 / 3.0), "#4393C3"),
-        (0.0, "#FFFFFF"),
-        (v_max * (1.0 / 3.0), "#FEE08B"),
-        (v_max * (2.0 / 3.0), "#F46D43"),
-        (v_max, "#B2182B"),
-    ];
-    let mut items = String::new();
-    for (v, color) in stops {
-        let lbl = if v == 0.0 {
+    let stops = stretch.qml_color_ramp_stops(colormap_id);
+    let mut items = String::with_capacity(stops.len() * 88);
+    for (v, [r, g, b]) in stops {
+        let lbl = if unit.is_empty() {
+            format!("{v:.2}")
+        } else if v.abs() < 1e-9 {
             format!("0.0 {unit}")
         } else {
             format!("{v:+.2} {unit}")
         };
         items.push_str(&format!(
-            "        <item alpha=\"255\" value=\"{v:.6}\" label=\"{}\" color=\"{color}\"/>\n",
+            "        <item alpha=\"255\" value=\"{v:.6}\" label=\"{}\" color=\"#{r:02X}{g:02X}{b:02X}\"/>\n",
             escape_xml(&lbl)
         ));
     }
@@ -263,8 +265,21 @@ fn build_symmetric_rdbu_renderer_xml(v_max: f64, unit_label: &str) -> String {
         "    <rasterrenderer opacity=\"1\" alphaBand=\"-1\" band=\"1\" type=\"singlebandpseudocolor\" classificationMin=\"{min:.6}\" classificationMax=\"{max:.6}\">\n\
          \x20     <rastershader><colorrampshader colorRampType=\"INTERPOLATED\" classificationMode=\"1\" clip=\"0\" minimumValue=\"{min:.6}\" maximumValue=\"{max:.6}\">\n\
          {items}\x20     </colorrampshader></rastershader>\n    </rasterrenderer>",
-        min = -v_max, max = v_max
+        min = stretch.vmin,
+        max = stretch.vmax
     )
+}
+
+pub fn build_crameri_raster_qml(
+    colormap_id: &str,
+    stretch: insar_colormap::ZeroAnchoredStretch,
+    unit_label: &str,
+    blend_mode: u8,
+) -> String {
+    wrap_qml(&format!(
+        "  <pipe>\n{}\n  </pipe>\n  <blendMode>{blend_mode}</blendMode>",
+        build_crameri_raster_renderer_xml(colormap_id, stretch, unit_label)
+    ))
 }
 
 pub fn build_symmetric_rdbu_qml(v_max: f64, unit_label: &str) -> String {
@@ -272,27 +287,26 @@ pub fn build_symmetric_rdbu_qml(v_max: f64, unit_label: &str) -> String {
 }
 
 pub fn build_symmetric_rdbu_qml_with_blend(v_max: f64, unit_label: &str, blend_mode: u8) -> String {
-    wrap_qml(&format!(
-        "  <pipe>\n{}\n  </pipe>\n  <blendMode>{blend_mode}</blendMode>",
-        build_symmetric_rdbu_renderer_xml(v_max, unit_label)
-    ))
+    build_crameri_raster_qml(
+        insar_colormap::DEFAULT_DEFORMATION_COLORMAP,
+        insar_colormap::ZeroAnchoredStretch::symmetric(v_max),
+        unit_label,
+        blend_mode,
+    )
 }
 
-fn build_viridis_renderer_xml() -> &'static str {
-    "    <rasterrenderer opacity=\"1\" alphaBand=\"-1\" band=\"1\" type=\"singlebandpseudocolor\" classificationMin=\"0.000000\" classificationMax=\"1.000000\">\n\
-     \x20     <rastershader><colorrampshader colorRampType=\"INTERPOLATED\" classificationMode=\"1\" clip=\"0\" minimumValue=\"0.000000\" maximumValue=\"1.000000\">\n\
-     \x20       <item alpha=\"255\" value=\"0.000000\" label=\"0.00\" color=\"#440154\"/>\n\
-     \x20       <item alpha=\"255\" value=\"0.250000\" label=\"0.25\" color=\"#3B528B\"/>\n\
-     \x20       <item alpha=\"255\" value=\"0.500000\" label=\"0.50\" color=\"#21918C\"/>\n\
-     \x20       <item alpha=\"255\" value=\"0.750000\" label=\"0.75\" color=\"#5EC962\"/>\n\
-     \x20       <item alpha=\"255\" value=\"1.000000\" label=\"1.00\" color=\"#FDE725\"/>\n\
-     \x20     </colorrampshader></rastershader>\n    </rasterrenderer>"
+fn build_coherence_crameri_renderer_xml() -> String {
+    build_crameri_raster_renderer_xml(
+        insar_colormap::DEFAULT_COHERENCE_COLORMAP,
+        insar_colormap::ZeroAnchoredStretch::linear(0.0, 1.0),
+        "",
+    )
 }
 
 pub fn build_viridis_coherence_qml() -> String {
     wrap_qml(&format!(
         "  <pipe>\n{}\n  </pipe>",
-        build_viridis_renderer_xml()
+        build_coherence_crameri_renderer_xml()
     ))
 }
 
@@ -510,14 +524,24 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
     let ref_gj_src =
         validate_optional_input_file("reference_point_geojson", ref_gj_norm.as_deref())?;
 
-    let (stem, label, unit) = match req
+    let (stem, label, unit, bounds_kind) = match req
         .deformation_kind
         .as_deref()
         .unwrap_or("velocity_mm_yr")
         .trim()
     {
-        "velocity_mm_yr" => ("velocity_mm_yr", "LOS Velocity (mm/yr)", "mm/yr"),
-        "los_displacement_mm" => ("los_displacement_mm", "LOS Displacement (mm)", "mm"),
+        "velocity_mm_yr" => (
+            "velocity_mm_yr",
+            "LOS Velocity (mm/yr)",
+            "mm/yr",
+            insar_colormap::BoundsKind::VelocityMmYr,
+        ),
+        "los_displacement_mm" => (
+            "los_displacement_mm",
+            "LOS Displacement (mm)",
+            "mm",
+            insar_colormap::BoundsKind::DisplacementMm,
+        ),
         other => {
             return Err(err(
                 "QGIS_EXPORT_INVALID_KIND",
@@ -531,6 +555,10 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
     let coh_meta = coh_src.as_deref().map(read_geotiff_meta).transpose()?;
     let mdow_meta = mdow_src.as_deref().map(read_geotiff_meta).transpose()?;
 
+    let colormap_id = insar_colormap::resolve_colormap_id(
+        req.colormap_id.as_deref(),
+        insar_colormap::DEFAULT_DEFORMATION_COLORMAP,
+    );
     let v_max = match req.deformation_v_max {
         Some(v) if v.is_finite() && (MIN_V_MAX..=MAX_V_MAX).contains(&v) => v,
         Some(_) => {
@@ -539,7 +567,25 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
                 format!("deformation_v_max must be in [{MIN_V_MAX}, {MAX_V_MAX}]."),
             ))
         }
-        None => estimate_geotiff_p98_abs(&def_src)?.unwrap_or(DEFAULT_FALLBACK_V_MAX),
+        None => estimate_geotiff_robust_bounds(&def_src, bounds_kind)?
+            .map(|est| est.vabs_auto)
+            .unwrap_or(DEFAULT_FALLBACK_V_MAX),
+    };
+    let def_stretch = match req.deformation_v_min {
+        Some(v_min) if v_min.is_finite() && v_min < v_max && v_min.abs() <= MAX_V_MAX => {
+            if insar_colormap::is_zero_anchored(&colormap_id) && v_min < 0.0 && v_max > 0.0 {
+                insar_colormap::ZeroAnchoredStretch::asymmetric(v_min, v_max)
+            } else {
+                insar_colormap::ZeroAnchoredStretch::linear(v_min, v_max)
+            }
+        }
+        Some(_) => {
+            return Err(err(
+                "QGIS_EXPORT_INVALID_VMIN",
+                format!("deformation_v_min must be finite, < deformation_v_max, and within [-{MAX_V_MAX}, {MAX_V_MAX}]."),
+            ))
+        }
+        None => insar_colormap::ZeroAnchoredStretch::symmetric(v_max),
     };
 
     if let Some([lat, lon]) = req.reference_lat_lon {
@@ -582,7 +628,7 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
         copy_synced(&def_src, &layers_dir.join(&def_tif))?;
         write_synced(
             &layers_dir.join(&def_qml),
-            build_symmetric_rdbu_qml_with_blend(v_max, unit, blend).as_bytes(),
+            build_crameri_raster_qml(&colormap_id, def_stretch, unit, blend).as_bytes(),
         )?;
 
         let (mut specs, mut included) = (Vec::new(), Vec::new());
@@ -633,7 +679,11 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
             blend,
             epsg: def_meta.epsg,
             extent: def_meta.extent,
-            pipe: Some(build_symmetric_rdbu_renderer_xml(v_max, unit)),
+            pipe: Some(build_crameri_raster_renderer_xml(
+                &colormap_id,
+                def_stretch,
+                unit,
+            )),
             vector_renderer: None,
         });
 
@@ -654,7 +704,7 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
                 blend: QGIS_BLEND_MODE_NORMAL,
                 epsg: meta.epsg,
                 extent: meta.extent,
-                pipe: Some(build_viridis_renderer_xml().into()),
+                pipe: Some(build_coherence_crameri_renderer_xml()),
                 vector_renderer: None,
             });
         }
@@ -878,7 +928,7 @@ mod tests {
         })
         .expect("export");
         assert_eq!(resp.blend_mode, QGIS_BLEND_MODE_MULTIPLY);
-        assert!(resp.deformation_v_max > 25.0 && resp.deformation_v_max <= 32.0);
+        assert!(resp.deformation_v_max > 25.0 && resp.deformation_v_max <= 40.0);
 
         let qgs = read_qgs(&resp.qgz_path);
         assert_xml_ok(&qgs);
@@ -906,7 +956,11 @@ mod tests {
         let qml = fs::read_to_string(pkg.join("layers/velocity_mm_yr.qml")).expect("qml");
         assert_xml_ok(&qml);
         assert!(qml.contains("<blendMode>6</blendMode>"));
-        assert!(qml.contains("value=\"0.000000\" label=\"0.0 mm/yr\" color=\"#FFFFFF\""));
+        assert_eq!(qml.matches("<item alpha=\"255\"").count(), 257);
+        let [zr, zg, zb] = insar_colormap::sample_rgb("roma", 0.5);
+        let expected_zero =
+            format!("value=\"0.000000\" label=\"0.0 mm/yr\" color=\"#{zr:02X}{zg:02X}{zb:02X}\"");
+        assert!(qml.contains(&expected_zero));
         assert!(qml.contains(&format!(
             "classificationMin=\"{:.6}\"",
             -resp.deformation_v_max
@@ -915,10 +969,26 @@ mod tests {
             "classificationMax=\"{:.6}\"",
             resp.deformation_v_max
         )));
-        assert_xml_ok(&fs::read_to_string(pkg.join("layers/coherence.qml")).expect("cqml"));
+        let cqml = fs::read_to_string(pkg.join("layers/coherence.qml")).expect("cqml");
+        assert_xml_ok(&cqml);
+        assert_eq!(cqml.matches("<item alpha=\"255\"").count(), 256);
         assert_xml_ok(&fs::read_to_string(pkg.join("layers/mdow_hillshade.qml")).expect("mqml"));
         assert_xml_ok(&fs::read_to_string(pkg.join("layers/reference_point.qml")).expect("sqml"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asymmetric_vik_r_qml_emits_257_stops_and_pins_zero_pivot() {
+        let stretch = insar_colormap::ZeroAnchoredStretch::asymmetric(-120.0, 20.0);
+        let qml = build_crameri_raster_qml("vik_r", stretch, "mm/yr", QGIS_BLEND_MODE_NORMAL);
+        assert_xml_ok(&qml);
+        assert_eq!(qml.matches("<item alpha=\"255\"").count(), 257);
+        assert!(qml.contains("classificationMin=\"-120.000000\""));
+        assert!(qml.contains("classificationMax=\"20.000000\""));
+        let [zr, zg, zb] = insar_colormap::sample_rgb("vik_r", 0.5);
+        assert!(qml.contains(&format!(
+            "value=\"0.000000\" label=\"0.0 mm/yr\" color=\"#{zr:02X}{zg:02X}{zb:02X}\""
+        )));
     }
 
     #[test]
@@ -964,10 +1034,10 @@ mod tests {
         })
         .expect("utm export");
 
-        // P0-3: P98 must reflect ~85 mm/yr (NOT hardcoded fallback 20.0, and ignoring -9999 nodata!)
+        // P0-3: Robust bounds reflect ~85 mm/yr rounded to clean scientific tick (NOT hardcoded 20.0, and ignoring -9999 nodata!)
         assert!(
-            resp.deformation_v_max > 75.0 && resp.deformation_v_max <= 85.5,
-            "unexpected P98: {}",
+            resp.deformation_v_max > 75.0 && resp.deformation_v_max <= 100.5,
+            "unexpected robust bound: {}",
             resp.deformation_v_max
         );
 
