@@ -795,6 +795,90 @@ class NisarGslcMintpyLoaderTests(unittest.TestCase):
                     worker.build_mintpy_inputs_from_nisar_gslc(mintpy_dir, root)
                 self.assertEqual(ctx.exception.code, expected_code)
 
+    def test_discover_isolates_foreign_or_stale_aligned_dir_and_prevents_duplicates(self) -> None:
+        worker = _load_mintpy_worker_module()
+
+        def _write_stub_pair(parent: Path, stem: str, date12: str) -> None:
+            pdir = parent / stem
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / f"{stem}_unw_phase_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_corr_clip.tif").write_bytes(b"stub")
+            (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "NISAR",
+                        "wavelength_m": 0.2384035,
+                        "epsg": 32645,
+                        "date12": date12,
+                        "pass_direction": "ASCENDING",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mintpy_ready"
+            foreign_src = Path(tmp) / "other_stack"
+            foreign_src.mkdir(parents=True)
+            cur_stem = "NISAR_20260112_20260124"
+            foreign_stem = "NISAR_20250101_20250113"
+            _write_stub_pair(root, cur_stem, "20260112_20260124")
+            # Populate aligned/ with both a foreign pair AND a duplicate of the current pair.
+            aligned = root / "aligned"
+            _write_stub_pair(aligned, foreign_stem, "20250101_20250113")
+            _write_stub_pair(aligned, cur_stem, "20260112_20260124")
+
+            # 1. Foreign source_input_dir in aligned/clip_manifest.json -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "nisar_gslc",
+                        "source_input_dir": str(foreign_src.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_foreign = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_foreign], [cur_stem])
+            self.assertEqual(pairs_foreign[0]["pair_dir"], root / cur_stem)
+
+            # 2. Wrong source_kind (hyp3) -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "hyp3",
+                        "source_input_dir": str(root.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_hyp3 = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_hyp3], [cur_stem])
+            self.assertEqual(pairs_hyp3[0]["pair_dir"], root / cur_stem)
+
+            # 3. Missing clip_manifest.json -> aligned/ MUST be ignored.
+            (aligned / "clip_manifest.json").unlink()
+            pairs_no_manifest = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual([p["pair_stem"] for p in pairs_no_manifest], [cur_stem])
+            self.assertEqual(pairs_no_manifest[0]["pair_dir"], root / cur_stem)
+
+            # 4. Matching nisar_gslc clip_manifest.json -> select ONLY aligned/ (zero root duplicates).
+            (aligned / "clip_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "source_kind": "nisar_gslc",
+                        "source_input_dir": str(root.resolve()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_aligned = worker.discover_nisar_gslc_mintpy_pairs(root)
+            self.assertEqual(
+                sorted(p["pair_stem"] for p in pairs_aligned),
+                sorted([foreign_stem, cur_stem]),
+            )
+            self.assertTrue(all(p["pair_dir"].parent == aligned for p in pairs_aligned))
+
 
 if __name__ == "__main__":
     unittest.main()

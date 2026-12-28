@@ -206,7 +206,7 @@ fn sweep_orphan_scratch_dirs(canon_root: &Path) {
 
 // --- Wire Contract Structs (1:1 parity with ui/src/lib/nisarGslcClient.ts) ---
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct NisarGslcCommonOpts {
     pub project_id: Option<String>,
     pub root_dir: Option<String>,
@@ -216,7 +216,7 @@ pub struct NisarGslcCommonOpts {
     pub conda_env_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct NisarGslcProcessingOpts {
     pub multilook_x: Option<usize>,
     pub multilook_y: Option<usize>,
@@ -225,10 +225,18 @@ pub struct NisarGslcProcessingOpts {
     pub coherence_threshold: Option<f64>,
 }
 
+// Note: Wire request structs declare flat fields directly instead of using
+// `#[serde(flatten)]` because `serde_json` is compiled with `arbitrary_precision`
+// in this workspace, where flattened numeric fields deserialize through an internal
+// `$serde_json::private::Number` map and fail with `invalid type: map, expected f64`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NisarGslcPreflightRequest {
-    #[serde(flatten)]
-    pub common: NisarGslcCommonOpts,
+    pub project_id: Option<String>,
+    pub root_dir: Option<String>,
+    pub frequency: String,
+    pub polarization: String,
+    pub aoi_wgs84_bbox: Option<[f64; 4]>,
+    pub conda_env_path: Option<String>,
     pub master_h5: String,
     pub secondary_h5: String,
 }
@@ -250,13 +258,42 @@ pub struct NisarGslcPreflightResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NisarGslcPairRequest {
-    #[serde(flatten)]
-    pub common: NisarGslcCommonOpts,
-    #[serde(flatten)]
-    pub proc: NisarGslcProcessingOpts,
+    pub project_id: Option<String>,
+    pub root_dir: Option<String>,
+    pub frequency: String,
+    pub polarization: String,
+    pub aoi_wgs84_bbox: Option<[f64; 4]>,
+    pub conda_env_path: Option<String>,
+    pub multilook_x: Option<usize>,
+    pub multilook_y: Option<usize>,
+    pub goldstein_enabled: Option<bool>,
+    pub unwrap_method: Option<String>,
+    pub coherence_threshold: Option<f64>,
     pub master_h5: String,
     pub secondary_h5: String,
     pub export_mintpy_compat: Option<bool>,
+}
+
+impl NisarGslcPairRequest {
+    fn common_opts(&self) -> NisarGslcCommonOpts {
+        NisarGslcCommonOpts {
+            project_id: self.project_id.clone(),
+            root_dir: self.root_dir.clone(),
+            frequency: self.frequency.clone(),
+            polarization: self.polarization.clone(),
+            aoi_wgs84_bbox: self.aoi_wgs84_bbox,
+            conda_env_path: self.conda_env_path.clone(),
+        }
+    }
+    fn proc_opts(&self) -> NisarGslcProcessingOpts {
+        NisarGslcProcessingOpts {
+            multilook_x: self.multilook_x,
+            multilook_y: self.multilook_y,
+            goldstein_enabled: self.goldstein_enabled,
+            unwrap_method: self.unwrap_method.clone(),
+            coherence_threshold: self.coherence_threshold,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -300,14 +337,43 @@ pub struct NisarGslcPairResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NisarGslcSbasRequest {
-    #[serde(flatten)]
-    pub common: NisarGslcCommonOpts,
-    #[serde(flatten)]
-    pub proc: NisarGslcProcessingOpts,
+    pub project_id: Option<String>,
+    pub root_dir: Option<String>,
+    pub frequency: String,
+    pub polarization: String,
+    pub aoi_wgs84_bbox: Option<[f64; 4]>,
+    pub conda_env_path: Option<String>,
+    pub multilook_x: Option<usize>,
+    pub multilook_y: Option<usize>,
+    pub goldstein_enabled: Option<bool>,
+    pub unwrap_method: Option<String>,
+    pub coherence_threshold: Option<f64>,
     pub epoch_h5_paths: Vec<String>,
     pub max_temporal_baseline_days: Option<f64>,
     pub k_nearest: Option<usize>,
     pub resume_skip_valid: Option<bool>,
+}
+
+impl NisarGslcSbasRequest {
+    fn common_opts(&self) -> NisarGslcCommonOpts {
+        NisarGslcCommonOpts {
+            project_id: self.project_id.clone(),
+            root_dir: self.root_dir.clone(),
+            frequency: self.frequency.clone(),
+            polarization: self.polarization.clone(),
+            aoi_wgs84_bbox: self.aoi_wgs84_bbox,
+            conda_env_path: self.conda_env_path.clone(),
+        }
+    }
+    fn proc_opts(&self) -> NisarGslcProcessingOpts {
+        NisarGslcProcessingOpts {
+            multilook_x: self.multilook_x,
+            multilook_y: self.multilook_y,
+            goldstein_enabled: self.goldstein_enabled,
+            unwrap_method: self.unwrap_method.clone(),
+            coherence_threshold: self.coherence_threshold,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -558,28 +624,113 @@ fn prepare_sbas_output_dir(out_dir: &Path, sig: &str, resume: bool) -> Result<bo
     Ok(false)
 }
 
+fn is_protected_workspace_subdir(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "mintpy"
+            | "mintpy_ready"
+            | "pairs"
+            | "aligned"
+            | "pic"
+            | "inputs"
+            | "derived"
+            | "exports"
+            | "gacos"
+            | "weather"
+            | "eostage_meta"
+            | "nisar_gunw_adapted"
+            | "interferograms"
+            | "hyp3"
+    )
+}
+
+fn has_nisar_pair_dir_name(name: &str) -> bool {
+    let rest = if let Some(r) = name.strip_prefix("NISAR_") {
+        r
+    } else if let Some(r) = name.strip_prefix("nisar_gslc_") {
+        r
+    } else {
+        return false;
+    };
+    let date_tokens = rest
+        .split(['_', '-'])
+        .filter(|tok| {
+            let bytes = tok.as_bytes();
+            bytes.len() >= 8
+                && bytes[..8].iter().all(|b| b.is_ascii_digit())
+                && (bytes.len() == 8 || bytes[8] == b'T')
+        })
+        .count();
+    date_tokens >= 2
+}
+
+fn dir_has_nisar_pair_markers(path: &Path, dir_name: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let expected_txt = format!("{dir_name}.txt");
+    let Ok(rd) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in rd.flatten().take(128) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.ends_with("_unw_phase.tif")
+            || fname.ends_with("_unw_phase_clip.tif")
+            || fname.ends_with("_corr.tif")
+            || fname.ends_with("_corr_clip.tif")
+            || fname.ends_with("_nisar_mintpy_meta.json")
+            || fname == "unwrapped_phase_utm.tif"
+            || fname == "pair_qc.json"
+            || fname == "nisar_gslc_qc.json"
+            || fname == ".eostage_pair_done"
+            || fname == expected_txt
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_managed_nisar_pair_dir(path: &Path, name: &str) -> bool {
+    if is_protected_workspace_subdir(name) {
+        return false;
+    }
+    has_nisar_pair_dir_name(name) || dir_has_nisar_pair_markers(path, name)
+}
+
 fn prune_stale_sbas_pairs(out_dir: &Path, mintpy_ready_dir: &Path, active_stems: &HashSet<String>) {
     // Real NISAR GSLC SBAS layout writes pair subdirectories directly under `out_dir/<pair_stem>`
     // alongside `mintpy_ready/<pair_stem>` (and legacy `out_dir/pairs/<pair_stem>` if any).
-    if let Ok(rd) = fs::read_dir(out_dir) {
-        for entry in rd.flatten().take(512) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "mintpy_ready" || name == "pairs" {
-                continue;
-            }
-            if !active_stems.contains(&name) {
-                remove_non_symlink_subdir(&entry.path());
-            }
-        }
-    }
-    for container in [out_dir.join("pairs"), mintpy_ready_dir.to_path_buf()] {
+    // Strictly prune only recognized stale NISAR pair directories so MintPy workspace folders
+    // (`mintpy/`, `aligned/`, `.eostage/`, `pic/`, `inputs/`, and user subdirs) are preserved.
+    for container in [
+        out_dir.to_path_buf(),
+        out_dir.join("pairs"),
+        mintpy_ready_dir.to_path_buf(),
+    ] {
         let Ok(rd) = fs::read_dir(&container) else {
             continue;
         };
         for entry in rd.flatten().take(512) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !active_stems.contains(&name) {
-                remove_non_symlink_subdir(&entry.path());
+            if active_stems.contains(&name) {
+                continue;
+            }
+            let p = entry.path();
+            if is_managed_nisar_pair_dir(&p, &name) {
+                remove_non_symlink_subdir(&p);
             }
         }
     }
@@ -1009,12 +1160,10 @@ pub async fn preflight_nisar_gslc_pair(
     let proj = project_state.inner().clone();
     run_blocking(move || {
         let has_proj_scope = request
-            .common
             .project_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
             || request
-                .common
                 .root_dir
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
@@ -1022,23 +1171,23 @@ pub async fn preflight_nisar_gslc_pair(
             let _ = resolve_canonical_project_root(
                 &proj,
                 &data_dir,
-                request.common.project_id.as_deref(),
-                request.common.root_dir.as_deref(),
+                request.project_id.as_deref(),
+                request.root_dir.as_deref(),
             )?;
         }
         let m_h5 = validate_input_file_path("master_h5", &request.master_h5)?;
         let s_h5 = validate_input_file_path("secondary_h5", &request.secondary_h5)?;
         let (env_prefix, python_exe) =
-            resolve_python_for_nisar(&data_dir, request.common.conda_env_path.as_deref())?;
+            resolve_python_for_nisar(&data_dir, request.conda_env_path.as_deref())?;
         let script = materialize_extractor_script(&data_dir)?;
         let ctrl = ProcessTreeController::new();
         let ctx = ExtractorCtx {
             env_prefix: &env_prefix,
             python_exe: &python_exe,
             script: &script,
-            freq: validate_frequency(&request.common.frequency)?,
-            pol: validate_polarization(&request.common.polarization)?,
-            aoi_bbox: validate_aoi_bbox(request.common.aoi_wgs84_bbox)?,
+            freq: validate_frequency(&request.frequency)?,
+            pol: validate_polarization(&request.polarization)?,
+            aoi_bbox: validate_aoi_bbox(request.aoi_wgs84_bbox)?,
             ctrl: &ctrl,
         };
         let m = ctx.run("inspect", &m_h5, None, INSPECT_TIMEOUT, None)?;
@@ -1089,9 +1238,11 @@ pub async fn run_nisar_gslc_pair(
     run_blocking(move || {
         let m_h5 = validate_input_file_path("master_h5", &request.master_h5)?;
         let s_h5 = validate_input_file_path("secondary_h5", &request.secondary_h5)?;
-        let p = validate_run_params(&request.common, &request.proc)?;
+        let common = request.common_opts();
+        let proc_opts = request.proc_opts();
+        let p = validate_run_params(&common, &proc_opts)?;
         let export_mintpy = request.export_mintpy_compat.unwrap_or(true);
-        let rt = JobRuntime::open(&proj, &data_dir, &request.common, "pair")?;
+        let rt = JobRuntime::open(&proj, &data_dir, &common, "pair")?;
         let (m_dir, s_dir, ctx) = (
             rt.scratch.0.join("master"),
             rt.scratch.0.join("secondary"),
@@ -1153,7 +1304,7 @@ pub async fn run_nisar_gslc_pair(
                 &ifg,
                 &res.output_dir.join("mintpy_compat"),
                 &slug,
-                request.common.conda_env_path,
+                request.conda_env_path,
                 false,
             )?;
         }
@@ -1187,7 +1338,9 @@ pub async fn run_nisar_gslc_sbas(
             .enumerate()
             .map(|(i, r)| validate_input_file_path(&format!("epoch_h5_paths[{i}]"), r))
             .collect::<Result<_, _>>()?;
-        let p = validate_run_params(&request.common, &request.proc)?;
+        let common = request.common_opts();
+        let proc_opts = request.proc_opts();
+        let p = validate_run_params(&common, &proc_opts)?;
         let max_dt = request.max_temporal_baseline_days.unwrap_or(60.0);
         let k_nearest = request.k_nearest.unwrap_or(3);
         if !max_dt.is_finite() || max_dt <= 0.0 || k_nearest == 0 {
@@ -1198,7 +1351,7 @@ pub async fn run_nisar_gslc_sbas(
         }
         let resume = request.resume_skip_valid.unwrap_or(true);
         let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest);
-        let rt = JobRuntime::open(&proj, &data_dir, &request.common, "sbas")?;
+        let rt = JobRuntime::open(&proj, &data_dir, &common, "sbas")?;
         let ctx = rt.ctx(&p);
         let mut epochs = Vec::with_capacity(h5s.len());
         for (i, h5) in h5s.iter().enumerate() {
@@ -1290,7 +1443,7 @@ pub async fn run_nisar_gslc_sbas(
             &ifg,
             Path::new(&rep.mintpy_ready_dir),
             &slug,
-            request.common.conda_env_path,
+            request.conda_env_path,
             true,
         )?;
         emit_evt(
@@ -1354,9 +1507,10 @@ mod tests {
     #[test]
     fn wire_json_serde_parity_matches_nisar_gslc_client_ts() {
         let pre: NisarGslcPreflightRequest = serde_json::from_str(
-            r#"{"project_id":"p","root_dir":"/tmp/p","master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"HH","aoi_wgs84_bbox":[90,29,91,30],"conda_env_path":"/opt/env"}"#,
+            r#"{"project_id":"p","root_dir":"/tmp/p","master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"HH","aoi_wgs84_bbox":[90.25,29.5,91.75,30.5],"conda_env_path":"/opt/env"}"#,
         ).expect("pre");
-        assert_eq!(pre.common.frequency, "A");
+        assert_eq!(pre.frequency, "A");
+        assert_eq!(pre.aoi_wgs84_bbox, Some([90.25, 29.5, 91.75, 30.5]));
         let pv = serde_json::to_value(NisarGslcPreflightResponse {
             ok: true,
             epsg: 32645,
@@ -1378,7 +1532,7 @@ mod tests {
             r#"{"master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"VV","multilook_x":4,"multilook_y":4,"goldstein_enabled":true,"unwrap_method":"mcf","coherence_threshold":0.3,"export_mintpy_compat":true}"#,
         ).expect("pair");
         let sbas: NisarGslcSbasRequest = serde_json::from_str(
-            r#"{"epoch_h5_paths":["/tmp/e1.h5","/tmp/e2.h5"],"frequency":"B","polarization":"HH","max_temporal_baseline_days":48,"k_nearest":2,"resume_skip_valid":true}"#,
+            r#"{"epoch_h5_paths":["/tmp/e1.h5","/tmp/e2.h5"],"frequency":"B","polarization":"HH","max_temporal_baseline_days":48.5,"k_nearest":2,"resume_skip_valid":true}"#,
         ).expect("sbas");
         let evt = serde_json::to_value(NisarGslcProgressEvent {
             stage: "unwrap".into(),
@@ -1390,8 +1544,13 @@ mod tests {
         })
         .expect("evt");
         assert_eq!(
-            (pair.proc.multilook_x, sbas.epoch_h5_paths.len()),
-            (Some(4), 2)
+            (
+                pair.multilook_x,
+                pair.coherence_threshold,
+                sbas.epoch_h5_paths.len(),
+                sbas.max_temporal_baseline_days
+            ),
+            (Some(4), Some(0.3), 2, Some(48.5))
         );
         assert_eq!(evt["stage"], "unwrap");
         assert_eq!(evt["completed_pairs"], 1);
@@ -1708,5 +1867,93 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn prune_stale_sbas_pairs_preserves_mintpy_aligned_and_workspace_dirs() {
+        let base = temp_test_dir("prune_preserve_ws");
+        let out_dir = base.join("nisar_gslc_sbas_A_HH");
+        let mp_ready = out_dir.join("mintpy_ready");
+
+        // Active and stale NISAR pair directories.
+        let active_pair = out_dir.join("NISAR_20260112_20260124");
+        let active_mp = mp_ready.join("NISAR_20260112_20260124");
+        let stale_named_pair = out_dir.join("NISAR_20260101_20260113");
+        let stale_named_mp = mp_ready.join("NISAR_20260101_20260113");
+        let stale_marker_mp = mp_ready.join("legacy_custom_pair");
+
+        // Protected MintPy / workspace / user directories that MUST survive pruning.
+        let mp_mintpy = mp_ready.join("mintpy");
+        let mp_aligned = mp_ready.join("aligned");
+        let mp_eostage = mp_ready.join(".eostage");
+        let mp_pic = mp_ready.join("pic");
+        let mp_inputs = mp_ready.join("inputs");
+        let mp_user_notes = mp_ready.join("user_notes");
+        let out_user_notes = out_dir.join("custom_exports");
+
+        for d in [
+            &active_pair,
+            &active_mp,
+            &stale_named_pair,
+            &stale_named_mp,
+            &stale_marker_mp,
+            &mp_mintpy,
+            &mp_aligned,
+            &mp_eostage,
+            &mp_pic,
+            &mp_inputs,
+            &mp_user_notes,
+            &out_user_notes,
+        ] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        // Put a recognized pair marker inside `legacy_custom_pair` so marker-based pruning catches it.
+        fs::write(
+            stale_marker_mp.join("legacy_custom_pair_unw_phase.tif"),
+            b"stub",
+        )
+        .expect("w");
+        // Put sentinel files inside protected workspace dirs.
+        fs::write(mp_mintpy.join("smallbaselineApp.cfg"), b"cfg").expect("cfg");
+        fs::write(mp_aligned.join("clip_manifest.json"), b"{}").expect("clip");
+
+        let active: HashSet<String> = ["NISAR_20260112_20260124".to_owned()].into_iter().collect();
+        prune_stale_sbas_pairs(&out_dir, &mp_ready, &active);
+
+        assert!(active_pair.is_dir() && active_mp.is_dir());
+        assert!(
+            !stale_named_pair.exists(),
+            "stale out_dir pair must be pruned"
+        );
+        assert!(
+            !stale_named_mp.exists(),
+            "stale mintpy_ready pair must be pruned"
+        );
+        assert!(
+            !stale_marker_mp.exists(),
+            "stale marker pair must be pruned"
+        );
+
+        assert!(
+            mp_mintpy.join("smallbaselineApp.cfg").is_file(),
+            "mintpy/ must survive"
+        );
+        assert!(
+            mp_aligned.join("clip_manifest.json").is_file(),
+            "aligned/ must survive"
+        );
+        assert!(mp_eostage.is_dir(), ".eostage/ must survive");
+        assert!(mp_pic.is_dir(), "pic/ must survive");
+        assert!(mp_inputs.is_dir(), "inputs/ must survive");
+        assert!(
+            mp_user_notes.is_dir(),
+            "user subdir in mintpy_ready must survive"
+        );
+        assert!(
+            out_user_notes.is_dir(),
+            "user subdir in out_dir must survive"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

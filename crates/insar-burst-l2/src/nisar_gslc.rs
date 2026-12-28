@@ -1537,6 +1537,53 @@ fn compute_global_overlap_window(
     })
 }
 
+const TRANSIENT_META_PATH_KEYS: &[&str] = &[
+    "complex_bin_path",
+    "meta_json_path",
+    "output_dir",
+    "scratch_dir",
+    "staging_dir",
+];
+
+fn canonicalize_json_value(
+    v: &serde_json::Value,
+    strip_top_level_paths: bool,
+) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, val) in map {
+                if strip_top_level_paths && TRANSIENT_META_PATH_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json_value(val, false));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| canonicalize_json_value(item, false))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn canonical_epoch_meta_sha256(raw_meta: &str) -> Res<String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_meta).map_err(|e| inv(format!("parse GSLC meta: {e}")))?;
+    let canon = canonicalize_json_value(&val, true);
+    let bytes = serde_json::to_vec(&canon)
+        .map_err(|e| inv(format!("serialize canonical GSLC meta: {e}")))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGslcSbasPlan)> {
     let dt_max = req.max_temporal_baseline_days;
     let ok = req.epochs.len() >= 2
@@ -1570,8 +1617,7 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
                 bin_art.bytes
             )));
         }
-        let digest = Sha256::digest(raw_meta.as_bytes());
-        let meta_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let meta_sha = canonical_epoch_meta_sha256(&raw_meta)?;
         let epoch_fp = format!("{meta_sha}:{}", bin_art.sha256);
         let (date, _, secs, _) = parse_iso8601_utc(&m.acq_time_utc)?;
         loaded.push((ep.clone(), m, secs, date, bin_len, epoch_fp));
@@ -2786,6 +2832,91 @@ mod tests {
         .err()
         .expect("resample must cancel");
         assert!(res_err.to_string().contains("NISAR_GSLC_CANCELLED"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_resume_fingerprint_ignores_transient_scratch_paths() {
+        let tmp = tmp_dir("sbas_resume_scratch");
+        let (w, h) = (64usize, 64usize);
+        let dates = [
+            "2026-01-12T01:00:00Z",
+            "2026-01-24T01:00:00Z",
+            "2026-02-05T01:00:00Z",
+        ];
+        let stage_with_scratch = |scratch_tag: &str| -> Vec<NisarGslcEpochInput> {
+            let mut out = Vec::new();
+            for (i, d) in dates.iter().enumerate() {
+                let mut data = Vec::with_capacity(w * h);
+                for r in 0..h {
+                    for c in 0..w {
+                        data.push(c32(-0.03 * i as f64 * (r + c) as f64));
+                    }
+                }
+                let ep = stage(
+                    &tmp,
+                    &format!("{scratch_tag}/epoch_{i:03}"),
+                    &meta(w, h, d),
+                    &data,
+                );
+                // Inject transient extractor paths pointing at this specific scratch dir.
+                let mut mv: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&ep.meta_json).unwrap()).unwrap();
+                mv["complex_bin_path"] = serde_json::json!(ep.complex_bin.to_string_lossy());
+                mv["meta_json_path"] = serde_json::json!(ep.meta_json.to_string_lossy());
+                fs::write(&ep.meta_json, serde_json::to_string_pretty(&mv).unwrap()).unwrap();
+                out.push(ep);
+            }
+            out
+        };
+
+        let epochs_run1 = stage_with_scratch("scratch_run_1");
+        let epochs_run2 = stage_with_scratch("scratch_run_2");
+
+        // Verify canonical_epoch_meta_sha256 is identical across distinct scratch dirs
+        // even though raw meta.json bytes differ due to complex_bin_path / meta_json_path.
+        let raw1 = fs::read_to_string(&epochs_run1[0].meta_json).unwrap();
+        let raw2 = fs::read_to_string(&epochs_run2[0].meta_json).unwrap();
+        assert_ne!(raw1, raw2);
+        assert_eq!(
+            canonical_epoch_meta_sha256(&raw1).unwrap(),
+            canonical_epoch_meta_sha256(&raw2).unwrap()
+        );
+
+        // Run 1 populates SBAS outputs from scratch_run_1.
+        let out = tmp.join("sbas");
+        let mut req1: NisarGslcSbasRequest = serde_json::from_value(serde_json::json!({
+            "epochs": epochs_run1,
+            "output_dir": out,
+            "max_temporal_baseline_days": 36.0,
+            "k_nearest": 2,
+            "coherence_window": [3, 3],
+            "overwrite": false,
+            "resume_skip_valid": true
+        }))
+        .unwrap();
+        req1.goldstein.enabled = false;
+        req1.unwrap.coherence_threshold = 0.25;
+        req1.unwrap.min_component_pixels = 16;
+        let r1 = run_nisar_gslc_sbas(&req1, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (3, 0));
+
+        // Run 2 points at scratch_run_2 (different transient paths, same scientific inputs).
+        // All 3 pairs MUST resume cleanly without recomputation.
+        let mut req2 = req1.clone();
+        req2.epochs = epochs_run2;
+        let r2 = run_nisar_gslc_sbas(&req2, None).unwrap();
+        assert_eq!((r2.completed_pairs, r2.resumed_pairs), (0, 3));
+        assert!(r2.pairs.iter().all(|p| p.resumed));
+
+        // Changing a scientific metadata field MUST still invalidate the fingerprint.
+        let mut mv_changed: serde_json::Value = serde_json::from_str(&raw2).unwrap();
+        mv_changed["wavelength_m"] = serde_json::json!(0.0937);
+        assert_ne!(
+            canonical_epoch_meta_sha256(&raw1).unwrap(),
+            canonical_epoch_meta_sha256(&mv_changed.to_string()).unwrap()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1991,23 +1991,62 @@ def _find_layer_tif(pair_dir: Path, stem: str, layer: str) -> Path | None:
     return None
 
 
-def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
-    """Discovers NISAR L2 GSLC MintPy-compatible pair directories (root, depth-1,
-    and depth-2 under `interferograms`/`hyp3`/`aligned`) and reads authoritative
-    wavelength, orbit direction, and platform metadata from `*_nisar_mintpy_meta.json`
-    (or `.rsc` with `PLATFORM = NISAR`), never falling back to C-band defaults."""
-    candidates: list[Path] = []
-    if gslc_dir.is_dir() and not gslc_dir.is_symlink():
-        candidates.append(gslc_dir)
-        for child in sorted(gslc_dir.iterdir()):
-            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
-                continue
-            candidates.append(child)
-            if child.name in ("interferograms", "hyp3", "aligned"):
-                for grand in sorted(child.iterdir()):
-                    if grand.name.startswith(".") or grand.is_symlink() or not grand.is_dir():
-                        continue
-                    candidates.append(grand)
+_NISAR_NON_PAIR_SUBDIRS = frozenset({
+    "aligned",
+    "mintpy",
+    "inputs",
+    "pic",
+    "derived",
+    "exports",
+    "gacos",
+    "weather",
+    "eostage_meta",
+    "nisar_gunw_adapted",
+    "interferograms",
+    "hyp3",
+})
+
+
+def _clip_manifest_matches_nisar_gslc(aligned_dir: Path, expected_input_dir: Path) -> bool:
+    """Returns True only when `aligned_dir/clip_manifest.json` explicitly records
+    `source_kind == 'nisar_gslc'` and `source_input_dir` resolving to `expected_input_dir`."""
+    manifest_path = aligned_dir / "clip_manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("source_kind") or "").strip().lower() != "nisar_gslc":
+        return False
+    recorded = data.get("source_input_dir")
+    if not isinstance(recorded, str) or not recorded.strip():
+        return False
+    try:
+        rec_resolved = Path(recorded).resolve()
+        exp_resolved = expected_input_dir.resolve()
+    except OSError:
+        return False
+    return rec_resolved == exp_resolved
+
+
+def _candidate_pair_dirs_in_container(container: Path) -> list[Path]:
+    out: list[Path] = [container]
+    for child in sorted(container.iterdir()):
+        if (
+            child.name.startswith(".")
+            or child.is_symlink()
+            or not child.is_dir()
+            or child.name.lower() in _NISAR_NON_PAIR_SUBDIRS
+        ):
+            continue
+        out.append(child)
+    return out
+
+
+def _parse_nisar_gslc_pairs_from_dirs(candidates: list[Path]) -> list[dict[str, Any]]:
     discovered: list[dict[str, Any]] = []
     for pdir in candidates:
         meta_files = sorted(
@@ -2102,6 +2141,43 @@ def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
             "lv_phi": _find_layer_tif(pdir, stem, "lv_phi"),
         })
     return discovered
+
+
+def discover_nisar_gslc_mintpy_pairs(gslc_dir: Path) -> list[dict[str, Any]]:
+    """Discovers NISAR L2 GSLC MintPy-compatible pair directories from the single
+    effective source container under `gslc_dir` and reads authoritative wavelength,
+    orbit direction, and platform metadata from `*_nisar_mintpy_meta.json` (or `.rsc`
+    with `PLATFORM = NISAR`), never falling back to C-band defaults.
+
+    Source isolation rules:
+    - Recurse into `aligned/` ONLY when `aligned/clip_manifest.json` explicitly
+      matches `source_kind == 'nisar_gslc'` and `source_input_dir == gslc_dir.resolve()`,
+      and when it matches return ONLY `aligned/` pairs (never mixing root + `aligned/`).
+    - Otherwise discover directly under `gslc_dir` (ignoring `aligned/`, `mintpy/`,
+      and other non-pair workspace subdirs); only if no direct pairs exist, fall back
+      to the first matching container among `interferograms/` or `hyp3/`.
+    """
+    if not gslc_dir.is_dir() or gslc_dir.is_symlink():
+        return []
+    aligned_dir = gslc_dir / "aligned"
+    if (
+        aligned_dir.is_dir()
+        and not aligned_dir.is_symlink()
+        and _clip_manifest_matches_nisar_gslc(aligned_dir, gslc_dir)
+    ):
+        return _parse_nisar_gslc_pairs_from_dirs(_candidate_pair_dirs_in_container(aligned_dir))
+
+    direct = _parse_nisar_gslc_pairs_from_dirs(_candidate_pair_dirs_in_container(gslc_dir))
+    if direct:
+        return direct
+
+    for sub_name in ("interferograms", "hyp3"):
+        sub = gslc_dir / sub_name
+        if sub.is_dir() and not sub.is_symlink():
+            nested = _parse_nisar_gslc_pairs_from_dirs(_candidate_pair_dirs_in_container(sub))
+            if nested:
+                return nested
+    return []
 
 
 def build_mintpy_inputs_from_nisar_gslc(

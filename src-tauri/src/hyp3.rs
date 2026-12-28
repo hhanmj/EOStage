@@ -4723,10 +4723,17 @@ def main() -> None:
     for d in pair_dirs:
         out_dir = args.aligned_dir / d.name
         out_dir.mkdir(parents=True, exist_ok=True)
-        # Preserve colocated metadata sidecars (*.txt, *.rsc, *_nisar_mintpy_meta.json).
-        for pattern in ("*.txt", "*.rsc", "*_nisar_mintpy_meta.json"):
+        for txt in sorted(d.rglob("*.txt")):
+            if is_ignored_name(txt) or txt.name.lower().endswith("readme.md.txt"):
+                continue
+            out_txt = out_dir / txt.name
+            tmp_txt = out_txt.with_name(out_txt.name + ".tmp")
+            shutil.copyfile(txt, tmp_txt)
+            tmp_txt.replace(out_txt)
+        # Preserve colocated NISAR/ROI_PAC metadata sidecars (*.rsc, *_nisar_mintpy_meta.json).
+        for pattern in ("*.rsc", "*_nisar_mintpy_meta.json"):
             for sidecar in sorted(d.rglob(pattern)):
-                if is_ignored_name(sidecar) or sidecar.name.lower().endswith("readme.md.txt"):
+                if is_ignored_name(sidecar):
                     continue
                 out_sidecar = out_dir / sidecar.name
                 tmp_sidecar = out_sidecar.with_name(out_sidecar.name + ".tmp")
