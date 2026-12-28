@@ -56,7 +56,7 @@ export interface InsarMapOverlayLayer {
   minSpatialCoh?: number | null;
   maxVelocityStdMmYr?: number | null;
   vabsOverrideMmYr?: number | null;
-  stretchMode?: "symmetric" | "asymmetric";
+  stretchMode?: "auto" | "symmetric" | "asymmetric";
   vminMmYr?: number | null;
   vmaxMmYr?: number | null;
   fullValidPixelCount?: number | null;
@@ -238,6 +238,28 @@ export function buildInsarMapOverlayFromResult(
       Number.isFinite(overview.stats.vabs_override_mm_yr) &&
       overview.stats.vabs_override_mm_yr > 0
         ? overview.stats.vabs_override_mm_yr
+        : null,
+    stretchMode:
+      overview.stats?.stretch_mode === "asymmetric"
+        ? "asymmetric"
+        : overview.stats?.stretch_mode === "symmetric"
+          ? "symmetric"
+          : overview.stats?.stretch_mode === "auto"
+            ? "auto"
+            : overview.stats?.vabs_override_mm_yr != null &&
+                Number.isFinite(overview.stats.vabs_override_mm_yr) &&
+                overview.stats.vabs_override_mm_yr > 0
+              ? "symmetric"
+              : "auto",
+    vminMmYr:
+      overview.stats?.display_vmin_mm_yr != null &&
+      Number.isFinite(overview.stats.display_vmin_mm_yr)
+        ? normalizeSignedZero(overview.stats.display_vmin_mm_yr)
+        : null,
+    vmaxMmYr:
+      overview.stats?.display_vmax_mm_yr != null &&
+      Number.isFinite(overview.stats.display_vmax_mm_yr)
+        ? normalizeSignedZero(overview.stats.display_vmax_mm_yr)
         : null,
     fullValidPixelCount: overview.stats?.full_valid_pixels ?? overview.stats?.valid_sampled_pixels ?? null,
     p98AbsMmYr:

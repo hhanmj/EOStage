@@ -249,6 +249,18 @@ export function InsarProcessingPage({
     useState<InsarInversionRuntimeSummary | null>(null);
   const [projectRefreshNonce, setProjectRefreshNonce] = useState<number>(0);
   const workbenchControllerRef = useRef<InsarInversionWorkbenchController | null>(null);
+  const velocityDisplayDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingVelocityDisplayPatchRef = useRef<
+    Parameters<InsarInversionWorkbenchController["updateVelocityDisplay"]>[0]
+  >({});
+  useEffect(() => {
+    return () => {
+      if (velocityDisplayDebounceRef.current !== null) {
+        clearTimeout(velocityDisplayDebounceRef.current);
+        velocityDisplayDebounceRef.current = null;
+      }
+    };
+  }, []);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
 
   const refreshEntryStackCount = useCallback(async () => {
@@ -1938,11 +1950,25 @@ export function InsarProcessingPage({
           velocityColormap={inversionRuntime?.velocityColormap ?? DEFAULT_VELOCITY_COLORMAP}
           velocityMinSpatialCoh={inversionRuntime?.velocityMinSpatialCoh ?? 0.4}
           velocityVabsOverride={inversionRuntime?.velocityVabsOverride ?? null}
+          velocityStretchMode={inversionRuntime?.velocityStretchMode ?? "auto"}
+          velocityVminOverride={inversionRuntime?.velocityVminOverride ?? null}
+          velocityVmaxOverride={inversionRuntime?.velocityVmaxOverride ?? null}
           onChangeVelocityDisplay={(patch) => {
-            void workbenchControllerRef.current?.updateVelocityDisplay(
-              patch,
-              activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null,
-            );
+            pendingVelocityDisplayPatchRef.current = {
+              ...pendingVelocityDisplayPatchRef.current,
+              ...patch,
+            };
+            if (velocityDisplayDebounceRef.current !== null) {
+              clearTimeout(velocityDisplayDebounceRef.current);
+            }
+            const targetWs =
+              activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null;
+            velocityDisplayDebounceRef.current = setTimeout(() => {
+              velocityDisplayDebounceRef.current = null;
+              const merged = pendingVelocityDisplayPatchRef.current;
+              pendingVelocityDisplayPatchRef.current = {};
+              void workbenchControllerRef.current?.updateVelocityDisplay(merged, targetWs);
+            }, 250);
           }}
           logsTail={inversionRuntime?.logsTail ?? []}
           logsByStep={inversionRuntime?.logsByStep ?? []}

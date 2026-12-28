@@ -3,19 +3,27 @@ import assert from "node:assert/strict";
 import {
   CRAMERI_BASE_NAMES,
   CRAMERI_BASE_STOPS,
+  CRAMERI_CATEGORY_ORDER,
   CRAMERI_MULTI_SEQUENTIAL_BASES,
+  CRAMERI_PRESETS,
+  CRAMERI_PRESET_GROUPS,
+  isCrameriZeroAnchored,
 } from "./crameriColormaps.ts";
 import {
   PINNED_SERIES_COLORS,
   ROMA_LEGEND_GRADIENT,
   VIK_R_LEGEND_GRADIENT,
   buildMintpyTimeSeriesGeometry,
+  computeAsymmetricZeroPct,
   extractPairDatesFromFilename,
   formatPixelSeriesTsv,
+  getColormapPolarityInfo,
   getVelocityColormapGradient,
+  isValidAsymmetricRange,
   normalizeDateKey,
   normalizeVelocityColormap,
   selectTimeSeriesXAxisLabelIndexes,
+  toggleVelocityColormapReverse,
 } from "./insarMintpyPlot.ts";
 
 test("normalizeDateKey handles ISO and compact MintPy dates", () => {
@@ -213,4 +221,124 @@ test("every accepted Crameri canonical and reversed (_r) colormap produces a dis
   assert.equal(romaFwd[romaFwd.length - 1], "#033198");
   assert.equal(romaRev[0], "#033198");
   assert.equal(romaRev[romaRev.length - 1], "#7e1700");
+});
+
+test("all 4 Crameri v8.0.1 groups expose the exact 19 canonical presets and dark-mode metadata", () => {
+  assert.deepEqual([...CRAMERI_CATEGORY_ORDER], [
+    "diverging",
+    "sequential",
+    "cyclic",
+    "multi_sequential",
+  ]);
+  assert.equal(CRAMERI_PRESETS.length, 19);
+  assert.deepEqual(
+    CRAMERI_PRESET_GROUPS.diverging.map((p) => p.id),
+    ["roma", "vik_r", "berlin_r", "broc_r", "cork_r", "bam"],
+  );
+  assert.deepEqual(
+    CRAMERI_PRESET_GROUPS.sequential.map((p) => p.id),
+    ["batlow", "batlowW", "lajolla", "bilbao", "oslo", "lipari", "glasgow"],
+  );
+  assert.deepEqual(
+    CRAMERI_PRESET_GROUPS.cyclic.map((p) => p.id),
+    ["romaO", "bamO", "brocO"],
+  );
+  assert.deepEqual(
+    CRAMERI_PRESET_GROUPS.multi_sequential.map((p) => p.id),
+    ["oleron", "bukavu", "fes"],
+  );
+
+  assert.equal(getColormapPolarityInfo("berlin_r").recommendedDarkMode, true);
+  assert.equal(getColormapPolarityInfo("oslo").recommendedDarkMode, true);
+  assert.equal(getColormapPolarityInfo("roma").recommendedDarkMode, false);
+  assert.equal(isCrameriZeroAnchored("roma"), true);
+  assert.equal(isCrameriZeroAnchored("oleron"), true);
+  assert.equal(isCrameriZeroAnchored("batlow"), false);
+  assert.equal(isCrameriZeroAnchored("romaO"), false);
+});
+
+test("toggleVelocityColormapReverse & polarity metadata stay symmetric for _r", () => {
+  assert.equal(toggleVelocityColormapReverse("roma"), "roma_r");
+  assert.equal(toggleVelocityColormapReverse("roma_r"), "roma");
+  assert.equal(toggleVelocityColormapReverse("vik_r"), "vik");
+  assert.equal(toggleVelocityColormapReverse("vik"), "vik_r");
+  assert.equal(toggleVelocityColormapReverse("turbo_r"), "roma_r");
+  assert.equal(toggleVelocityColormapReverse("rdbu_r"), "vik");
+
+  const romaPol = getColormapPolarityInfo("roma");
+  const romaRPol = getColormapPolarityInfo("roma_r");
+  assert.equal(romaPol.negativeColorKey, "red");
+  assert.equal(romaPol.positiveColorKey, "blue");
+  assert.equal(romaRPol.negativeColorKey, "blue");
+  assert.equal(romaRPol.positiveColorKey, "red");
+
+  const bamPol = getColormapPolarityInfo("bam");
+  const bamRPol = getColormapPolarityInfo("bam_r");
+  assert.equal(bamPol.negativeColorKey, "magenta");
+  assert.equal(bamPol.positiveColorKey, "green");
+  assert.equal(bamRPol.negativeColorKey, "green");
+  assert.equal(bamRPol.positiveColorKey, "magenta");
+});
+
+test("asymmetric zero-anchored gradient anchors 0 at exact zeroPct with zero dead-zone plateau", () => {
+  assert.equal(computeAsymmetricZeroPct(-80, 20), 80);
+  assert.equal(computeAsymmetricZeroPct(-50, 50), 50);
+  assert.equal(computeAsymmetricZeroPct(-120, 30), 80);
+  // Same-sign or invalid ranges return null (no NaN / Infinity).
+  assert.equal(computeAsymmetricZeroPct(10, 50), null);
+  assert.equal(computeAsymmetricZeroPct(-50, -10), null);
+  assert.equal(computeAsymmetricZeroPct(20, 10), null);
+  assert.equal(computeAsymmetricZeroPct(10, 10), null);
+  assert.equal(computeAsymmetricZeroPct(Number.NaN, 10), null);
+  assert.equal(isValidAsymmetricRange(20, 10), false);
+  assert.equal(isValidAsymmetricRange(10, 10), false);
+  assert.equal(isValidAsymmetricRange(-80, 20), true);
+
+  // Symmetric asymmetric spec matches default roma gradient identically.
+  assert.equal(
+    getVelocityColormapGradient("roma", { mode: "asymmetric", vmin: -50, vmax: 50 }),
+    ROMA_LEGEND_GRADIENT,
+  );
+
+  // Asymmetric [-80, +20] pins neutral midpoint (index 8 of 17 = #c1eac3) at exactly 80%!
+  const asymGrad = getVelocityColormapGradient("roma", {
+    mode: "asymmetric",
+    vmin: -80,
+    vmax: 20,
+  });
+  const asymPositions = extractGradientPositions(asymGrad);
+  const asymColors = extractGradientColors(asymGrad);
+  assert.equal(asymColors[0], "#7e1700");
+  assert.equal(asymPositions[0], "0%");
+  assert.equal(asymColors[8], "#c1eac3");
+  assert.equal(asymPositions[8], "80%");
+  assert.equal(asymColors[16], "#033198");
+  assert.equal(asymPositions[16], "100%");
+  // Strictly increasing positions — zero dead-zone plateau.
+  const numericPos = asymPositions.map((p) => Number.parseFloat(p));
+  for (let i = 1; i < numericPos.length; i += 1) {
+    assert.ok(numericPos[i] > numericPos[i - 1], `Stop ${i} must strictly increase`);
+  }
+  assert.ok(!asymGrad.includes("NaN") && !asymGrad.includes("Infinity"));
+
+  // Multi-sequential oleron preserves sharp sea-level jump straddling zeroPct=80%.
+  const oleronAsym = getVelocityColormapGradient("oleron", {
+    mode: "asymmetric",
+    vmin: -80,
+    vmax: 20,
+  });
+  const oleronPos = extractGradientPositions(oleronAsym).map((p) => Number.parseFloat(p));
+  assert.ok(oleronPos[8] < 80 && oleronPos[8] > 79.5, `ocean edge ${oleronPos[8]}`);
+  assert.ok(oleronPos[9] > 80 && oleronPos[9] < 80.5, `land edge ${oleronPos[9]}`);
+
+  // Invalid vmin >= vmax falls back cleanly to standard gradient.
+  assert.equal(
+    getVelocityColormapGradient("vik_r", { mode: "asymmetric", vmin: 25, vmax: 10 }),
+    VIK_R_LEGEND_GRADIENT,
+  );
+  // Sequential colormap ignores zeroPct pivot.
+  assert.equal(
+    getVelocityColormapGradient("batlow", { mode: "asymmetric", vmin: -80, vmax: 20 }),
+    getVelocityColormapGradient("batlow"),
+  );
 });

@@ -4270,7 +4270,8 @@ test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides
   await waitFor(() => {
     assert.ok(view.getByTestId("insar-map-display-controls"));
   });
-  fireEvent.click(view.getByTestId("insar-map-cmap-vik_r"));
+  fireEvent.click(view.getByTestId("insar-map-cmap-trigger"));
+  fireEvent.click(view.getByTestId("insar-map-cmap-option-vik_r"));
   assert.deepEqual(patches, [{ colormap: "vik_r" }]);
 
   // local_burst_dinsar must hide display controls even when onChangeDisplayOptions is wired.

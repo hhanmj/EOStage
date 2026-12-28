@@ -1,9 +1,10 @@
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
+  getVelocityColormapGradient,
   OSLO_LEGEND_GRADIENT,
-  ROMA_LEGEND_GRADIENT,
   ROMAO_LEGEND_GRADIENT,
+  type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 
 export type InsarBurstColorbarMode = "phase" | "filtered" | "unwrapped" | "los_mm" | "coherence";
@@ -12,6 +13,7 @@ export interface InsarBurstColorbarProps {
   mode: InsarBurstColorbarMode;
   wavelengthM?: number | null;
   losClipAbsMm?: number | null;
+  colormap?: InsarVelocityColormap | string | null;
   className?: string;
   "data-testid"?: string;
 }
@@ -20,6 +22,7 @@ export function InsarBurstColorbar({
   mode,
   wavelengthM = null,
   losClipAbsMm = null,
+  colormap = "roma",
   className,
   "data-testid": dataTestId = "insar-burst-colorbar",
 }: InsarBurstColorbarProps) {
@@ -43,7 +46,7 @@ export function InsarBurstColorbar({
     ? ROMAO_LEGEND_GRADIENT
     : isCoh
       ? OSLO_LEGEND_GRADIENT
-      : ROMA_LEGEND_GRADIENT;
+      : getVelocityColormapGradient(colormap ?? "roma");
 
   const caption = isCyclic
     ? t("panels.insarWorkbench.burstColorbarPhaseCaption", { cm: halfCycleCm })

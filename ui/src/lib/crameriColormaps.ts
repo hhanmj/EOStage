@@ -26,6 +26,32 @@ export const CRAMERI_BASE_NAMES = [
 
 export type CrameriBaseName = (typeof CRAMERI_BASE_NAMES)[number];
 
+export const CRAMERI_CATEGORY_ORDER = [
+  "diverging",
+  "sequential",
+  "cyclic",
+  "multi_sequential",
+] as const;
+
+export type CrameriCategory = (typeof CRAMERI_CATEGORY_ORDER)[number];
+
+export interface CrameriPolarity {
+  readonly negativeColorKey: string;
+  readonly neutralColorKey: string;
+  readonly positiveColorKey: string;
+}
+
+export interface CrameriPresetMeta {
+  readonly id: string;
+  readonly base: CrameriBaseName;
+  readonly reversed: boolean;
+  readonly category: CrameriCategory;
+  readonly zeroAnchored: boolean;
+  readonly recommendedDarkMode: boolean;
+  readonly defaultFor: readonly string[];
+  readonly polarity?: CrameriPolarity;
+}
+
 export const CRAMERI_CANONICAL_BASES: Readonly<Record<string, CrameriBaseName>> = {
   roma: "roma",
   vik: "vik",
@@ -70,6 +96,221 @@ export const CRAMERI_MULTI_SEQUENTIAL_BASES: ReadonlySet<CrameriBaseName> = new 
   "fes",
 ]);
 
+export const CRAMERI_PRESETS: readonly CrameriPresetMeta[] = [
+  {
+    id: "roma",
+    base: "roma",
+    reversed: false,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: ["velocity", "los_displacement", "deformation_3d"],
+    polarity: {
+      negativeColorKey: "red",
+      neutralColorKey: "light_neutral",
+      positiveColorKey: "blue",
+    },
+  },
+  {
+    id: "vik_r",
+    base: "vik",
+    reversed: true,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+    polarity: {
+      negativeColorKey: "red",
+      neutralColorKey: "white",
+      positiveColorKey: "blue",
+    },
+  },
+  {
+    id: "berlin_r",
+    base: "berlin",
+    reversed: true,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: true,
+    defaultFor: [],
+    polarity: {
+      negativeColorKey: "red",
+      neutralColorKey: "dark_neutral",
+      positiveColorKey: "blue",
+    },
+  },
+  {
+    id: "broc_r",
+    base: "broc",
+    reversed: true,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+    polarity: {
+      negativeColorKey: "olive_brown",
+      neutralColorKey: "white",
+      positiveColorKey: "blue",
+    },
+  },
+  {
+    id: "cork_r",
+    base: "cork",
+    reversed: true,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+    polarity: {
+      negativeColorKey: "green",
+      neutralColorKey: "white",
+      positiveColorKey: "blue",
+    },
+  },
+  {
+    id: "bam",
+    base: "bam",
+    reversed: false,
+    category: "diverging",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+    polarity: {
+      negativeColorKey: "magenta",
+      neutralColorKey: "white",
+      positiveColorKey: "green",
+    },
+  },
+  {
+    id: "batlow",
+    base: "batlow",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: ["scalar", "dem_land"],
+  },
+  {
+    id: "batlowW",
+    base: "batlowW",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "lajolla",
+    base: "lajolla",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: ["gradient_magnitude"],
+  },
+  {
+    id: "bilbao",
+    base: "bilbao",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: ["uncertainty"],
+  },
+  {
+    id: "oslo",
+    base: "oslo",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: true,
+    defaultFor: ["coherence", "hydro"],
+  },
+  {
+    id: "lipari",
+    base: "lipari",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "glasgow",
+    base: "glasgow",
+    reversed: false,
+    category: "sequential",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "romaO",
+    base: "romaO",
+    reversed: false,
+    category: "cyclic",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: ["wrapped_phase", "aspect"],
+  },
+  {
+    id: "bamO",
+    base: "bamO",
+    reversed: false,
+    category: "cyclic",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "brocO",
+    base: "brocO",
+    reversed: false,
+    category: "cyclic",
+    zeroAnchored: false,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "oleron",
+    base: "oleron",
+    reversed: false,
+    category: "multi_sequential",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: ["dem_topo_bathy"],
+  },
+  {
+    id: "bukavu",
+    base: "bukavu",
+    reversed: false,
+    category: "multi_sequential",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+  {
+    id: "fes",
+    base: "fes",
+    reversed: false,
+    category: "multi_sequential",
+    zeroAnchored: true,
+    recommendedDarkMode: false,
+    defaultFor: [],
+  },
+];
+
+export const CRAMERI_PRESET_GROUPS: Readonly<Record<CrameriCategory, readonly CrameriPresetMeta[]>> = {
+  diverging: CRAMERI_PRESETS.filter((p) => p.category === "diverging"),
+  sequential: CRAMERI_PRESETS.filter((p) => p.category === "sequential"),
+  cyclic: CRAMERI_PRESETS.filter((p) => p.category === "cyclic"),
+  multi_sequential: CRAMERI_PRESETS.filter((p) => p.category === "multi_sequential"),
+};
+
+export const CRAMERI_PRESET_BY_BASE: Readonly<Record<CrameriBaseName, CrameriPresetMeta>> = Object.fromEntries(
+  CRAMERI_PRESETS.map((p) => [p.base, p]),
+) as Readonly<Record<CrameriBaseName, CrameriPresetMeta>>;
+
 export const CRAMERI_CONTINUOUS_STOP_POSITIONS: readonly number[] = [
   0, 6.25, 12.5, 18.75, 25, 31.25, 37.5, 43.75, 50, 56.25, 62.5, 68.75, 75, 81.25, 87.5, 93.75, 100,
 ];
@@ -105,16 +346,57 @@ export const CRAMERI_BASE_STOPS: Readonly<Record<CrameriBaseName, readonly strin
   fes: ["#0d0d0d", "#2b2b2b", "#464646", "#606060", "#777777", "#8e8e8e", "#aaaaaa", "#cbcbcb", "#f1f1f1", "#024026", "#325120", "#5d5d26", "#82672d", "#a9763d", "#c1976a", "#d0ba9d", "#dfd7cf", "#ededfc"],
 };
 
-export function getCrameriLegendGradient(canonicalId: string): string {
-  const isReversed = canonicalId.endsWith("_r");
-  const candidate = isReversed ? canonicalId.slice(0, -2) : canonicalId;
+function resolveBaseAndReverse(rawId: string): { base: CrameriBaseName; isReversed: boolean; matched: boolean } {
+  const trimmed = rawId.trim();
+  const lower = trimmed.toLowerCase();
+  const aliased = CRAMERI_LEGACY_ALIASES[lower] ?? trimmed;
+  const isReversed = aliased.endsWith("_r");
+  const candidate = isReversed ? aliased.slice(0, -2) : aliased;
   const base = CRAMERI_CANONICAL_BASES[candidate.toLowerCase()];
-  const resolvedBase: CrameriBaseName = base ?? "roma";
+  return { base: base ?? "roma", isReversed: Boolean(base && isReversed), matched: Boolean(base) };
+}
+
+export function getCrameriPresetMeta(rawId: string): CrameriPresetMeta {
+  const { base } = resolveBaseAndReverse(rawId);
+  return CRAMERI_PRESET_BY_BASE[base];
+}
+
+export function isCrameriZeroAnchored(rawId: string): boolean {
+  return getCrameriPresetMeta(rawId).zeroAnchored;
+}
+
+export function toggleCrameriReverse(rawId: string): string {
+  const { base, isReversed } = resolveBaseAndReverse(rawId);
+  return isReversed ? base : `${base}_r`;
+}
+
+function formatStopPct(pct: number): string {
+  if (Number.isInteger(pct)) return String(pct);
+  return pct.toFixed(4).replace(/\.?0+$/, "");
+}
+
+function remapZeroAnchoredStop(basePct: number, zeroPct: number): number {
+  if (basePct < 50) return (basePct / 50) * zeroPct;
+  if (basePct > 50) return zeroPct + ((basePct - 50) / 50) * (100 - zeroPct);
+  return zeroPct;
+}
+
+export function getCrameriLegendGradient(canonicalId: string, zeroPct?: number | null): string {
+  const { base: resolvedBase, isReversed, matched } = resolveBaseAndReverse(canonicalId);
   const baseStops = CRAMERI_BASE_STOPS[resolvedBase];
-  const orderedStops = base && isReversed ? [...baseStops].reverse() : baseStops;
-  const positions = CRAMERI_MULTI_SEQUENTIAL_BASES.has(resolvedBase)
+  const orderedStops = matched && isReversed ? [...baseStops].reverse() : baseStops;
+  const basePositions = CRAMERI_MULTI_SEQUENTIAL_BASES.has(resolvedBase)
     ? CRAMERI_MULTI_SEQUENTIAL_STOP_POSITIONS
     : CRAMERI_CONTINUOUS_STOP_POSITIONS;
-  const cssStops = orderedStops.map((hex, i) => `${hex} ${positions[i]}%`).join(", ");
+  const applyZeroPivot =
+    typeof zeroPct === "number" &&
+    Number.isFinite(zeroPct) &&
+    zeroPct > 0 &&
+    zeroPct < 100 &&
+    CRAMERI_PRESET_BY_BASE[resolvedBase].zeroAnchored;
+  const positions = applyZeroPivot
+    ? basePositions.map((p) => remapZeroAnchoredStop(p, zeroPct))
+    : basePositions;
+  const cssStops = orderedStops.map((hex, i) => `${hex} ${formatStopPct(positions[i])}%`).join(", ");
   return `linear-gradient(90deg, ${cssStops})`;
 }

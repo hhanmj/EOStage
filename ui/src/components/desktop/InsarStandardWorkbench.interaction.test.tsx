@@ -5362,15 +5362,17 @@ test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes
   );
   assert.ok((cbView.container.textContent ?? "").includes("850,000"));
   assert.ok((cbView.container.textContent ?? "").includes("Red: Subsidence / away"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-roma"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-vik_r"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-trigger"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-option-roma"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-trigger"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-option-vik_r"));
   fireEvent.click(cbView.getByTestId("insar-viewport-filter-0.55"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-scale-30"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-stretch-mode-symmetric"));
   assert.deepEqual(displayPatches, [
     { colormap: "roma" },
     { colormap: "vik_r" },
     { minSpatialCoh: 0.55 },
-    { vabsOverrideMmYr: 30 },
+    { stretchMode: "symmetric", vabsOverrideMmYr: 14, vminOverrideMmYr: null, vmaxOverrideMmYr: null },
   ]);
   cbView.rerender(React.createElement(InsarVelocityColorbar, { vabs: 20, colormap: "vik_r" }));
   assert.equal(
