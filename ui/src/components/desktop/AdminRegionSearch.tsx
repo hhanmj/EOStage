@@ -4,6 +4,7 @@ import { useI18n, type t as I18nTranslateFn } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "@/lib/bridge";
 import { searchAdminBoundaries, resolveAdminBoundary, normalizeMergedAoiGeometry } from "@/lib/bridge";
+import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AdminBoundaryModal } from "./AdminBoundaryModal";
@@ -226,7 +227,11 @@ export function AdminRegionSearch({
         : [];
       setCandidates(filtered);
       if (searchEpoch === errorEpochRef.current) {
-        setError(result.ok ? null : result.error || t("mapWorkbench.admin.inlineSearchFailed"));
+        setError(
+          result.ok
+            ? null
+            : formatBridgeErrorValue(result) || result.error || t("mapWorkbench.admin.inlineSearchFailed"),
+        );
       }
       setLoading(false);
     });
@@ -663,6 +668,7 @@ export function AdminRegionSearch({
             onChange={(event) => {
               setDraft(event.target.value);
               if (historyOpen) setHistoryOpen(false);
+              if (composing.current || (event.nativeEvent as InputEvent).isComposing) return;
               scheduleSearch(event.target.value);
             }}
             onCompositionStart={() => {

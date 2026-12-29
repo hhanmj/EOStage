@@ -159,8 +159,8 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
   assert.equal((globe.sources.get("globe-selected") as any).data.features.length, 1);
-  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#eab308");
-  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#facc15");
+  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#ffffff");
+  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#ffffff");
   const imageSource = await waitFor(() => {
     const source = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
     assert.ok(source);
@@ -3760,7 +3760,7 @@ test("AOI fill is strictly hollow (0) and scene footprints render strictly above
     const latestAoiFillOpacity = globe.state.paints.get("globe-aoi-fill:fill-opacity")
       ?? globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
     assert.equal(latestAoiFillOpacity, 0, `${label}: globe-aoi-fill must be hollow (fill-opacity 0)`);
-    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#facc15");
+    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#ffffff");
     assert.equal(
       globe.layers.get("aoi-fill")?.paint?.["fill-opacity"],
       0,

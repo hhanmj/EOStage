@@ -4326,6 +4326,16 @@ impl ProductionDownloadWorker {
                     );
                 }
             }
+            TransferUpdate::EnterVerifying { attempt } => {
+                let _ = self
+                    .transfer_activity
+                    .body_stopped(task_id, item_id, attempt, now);
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
+                control.enter_verifying();
+            }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
                     .transfer_activity

@@ -1488,6 +1488,13 @@ export function taskDataChannelLabel(provider: string | null | undefined): strin
   return CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? t("downloads.row.unknownChannel");
 }
 
+const LEGACY_PRODUCT_COUNT_SUFFIX_RE =
+  /\s*\(\d+\s*(?:个产品|products?|個のプロダクト)\)$/i;
+
+function stripLegacyProductCountSuffix(raw: string): string {
+  return raw.replace(LEGACY_PRODUCT_COUNT_SUFFIX_RE, "").trim();
+}
+
 /**
  * 将底层原始数据集代号（如 COP30、bhoonidhi_sband_products、内部点号 ID）规范化为人类可读名称。
  */
@@ -1507,7 +1514,7 @@ export function normalizeTaskDisplayName(
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
   }
-  const rawName = (task?.name || "").trim();
+  const rawName = stripLegacyProductCountSuffix((task?.name || "").trim());
   const fallbackDs = (task?.dataset || "").trim();
   const isXyzTileTask =
     fallbackDs.toLowerCase() === "xyz_tiles" ||

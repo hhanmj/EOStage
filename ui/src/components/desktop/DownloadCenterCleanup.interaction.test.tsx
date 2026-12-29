@@ -2428,7 +2428,7 @@ test("Returned page with mismatched result.page.revision is discarded while task
           ok: true,
           page: {
             task_id: request.task_id,
-            revision: 99,
+            revision: 0,
             page_index: 0,
             page_size: request.page_size,
             total_count: 2,

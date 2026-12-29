@@ -98,6 +98,13 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     OPEN_SCIENCE_UNSUPPORTED_REPO,
     OPEN_SCIENCE_BLOCKED_URL,
     OPEN_SCIENCE_UPSTREAM_ERROR,
+    BOUNDARY_PROVIDER_UNAVAILABLE,
+    BOUNDARY_PROVIDER_HTTP_ERROR,
+    BOUNDARY_PROVIDER_RATE_LIMITED,
+    BOUNDARY_PROVIDER_NON_DATA_RESPONSE,
+    BOUNDARY_PROVIDER_CONFIGURATION_INVALID,
+    V3_STORE_SCHEMA_NEWER,
+    STORE_SCHEMA_NEWER,
     ...bridge
   } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
@@ -106,8 +113,15 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(OPEN_SCIENCE_UNSUPPORTED_REPO, "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。");
   assert.equal(OPEN_SCIENCE_BLOCKED_URL, "开放科学数据源或文件链接未通过安全校验，请求已安全停止。");
   assert.equal(OPEN_SCIENCE_UPSTREAM_ERROR, "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。");
+  assert.ok(BOUNDARY_PROVIDER_UNAVAILABLE.trim().length > 0);
+  assert.ok(BOUNDARY_PROVIDER_HTTP_ERROR.trim().length > 0);
+  assert.ok(BOUNDARY_PROVIDER_RATE_LIMITED.trim().length > 0);
+  assert.ok(BOUNDARY_PROVIDER_NON_DATA_RESPONSE.trim().length > 0);
+  assert.ok(BOUNDARY_PROVIDER_CONFIGURATION_INVALID.trim().length > 0);
+  assert.ok(V3_STORE_SCHEMA_NEWER.trim().length > 0);
+  assert.equal(STORE_SCHEMA_NEWER, V3_STORE_SCHEMA_NEWER);
   assert.equal(Object.keys(zh.explanations).length, 46);
-  assert.equal(Object.keys(zh.bridge).length, 262);
+  assert.equal(Object.keys(zh.bridge).length, 269);
 });
 
 test("zh-CN explainErrorCode, formatErrorWithCode and explainActionError match previous output for every code", () => {

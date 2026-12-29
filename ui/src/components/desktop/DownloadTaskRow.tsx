@@ -568,11 +568,11 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   }, [task.status, task.revision, task.updated_at]);
   const hasCachedSingleScene =
     scenePage?.taskId === task.task_id &&
-    scenePage.revision === task.revision &&
+    scenePage.revision >= task.revision &&
     scenePage.items.length > 0;
   const hasLoadedNisarMeta =
     nisarMetaState?.taskId === task.task_id &&
-    nisarMetaState.revision === task.revision &&
+    nisarMetaState.revision >= task.revision &&
     nisarMetaState.status === task.status;
   const inlineItems: NisarHierarchyItemInput[] =
     (task as { items?: NisarHierarchyItemInput[] | null }).items ??
@@ -744,14 +744,19 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           recordSceneError(errText);
           return;
         }
-        if (
-          result.page.task_id !== taskId ||
-          result.page.revision !== revision
-        ) {
+        if (result.page.task_id !== taskId) {
           markAttemptedEmpty();
           recordSceneError(t("downloads.row.sceneRefreshFailed"));
           return;
         }
+        // Read-only task detail loads observe the latest SQLite revision; a newer
+        // revision is a valid monotonic forward snapshot, while strictly older
+        // responses are silently ignored so bursts completing mid-flight never flash
+        // a false refresh error banner.
+        if (result.page.revision < revision) {
+          return;
+        }
+        const resolvedRevision = result.page.revision;
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
           .map((entry) => entry.item
             ? {
@@ -766,14 +771,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
         const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
-          revision,
+          revision: resolvedRevision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         };
         putCachedNisarMeta(nextNisarMeta, scopeAtStart);
-        setNisarMetaState(nextNisarMeta);
+        setNisarMetaState((prev) =>
+          prev && prev.taskId === taskId && prev.revision > resolvedRevision
+            ? prev
+            : nextNisarMeta,
+        );
         if (fetchFullPage) {
           const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
             const rawItemId = result.page.items[index]?.item?.item_id;
@@ -783,14 +792,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           const nextScenePage = putCachedTaskScenePage(
             {
               taskId,
-              revision,
+              revision: resolvedRevision,
               items: mappedItems,
               hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
             },
             scopeAtStart,
           );
-          setScenePageError(null);
-          setScenePage(nextScenePage);
+          setScenePageError((prev) => (prev?.taskId === taskId ? null : prev));
+          setScenePage((prev) =>
+            prev && prev.taskId === taskId && prev.revision > resolvedRevision
+              ? prev
+              : nextScenePage,
+          );
         }
       } catch {
         const current = latestTaskRef.current;
@@ -885,11 +898,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         ) {
           return;
         }
-        if (
-          !result.ok ||
-          result.page.task_id !== taskId ||
-          result.page.revision !== revision
-        ) {
+        if (!result.ok || result.page.task_id !== taskId) {
           evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
           setScenePageError({
             taskId,
@@ -902,6 +911,10 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           });
           return;
         }
+        if (result.page.revision < revision) {
+          return;
+        }
+        const resolvedRevision = result.page.revision;
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
           .map((entry) => entry.item
             ? {
@@ -916,14 +929,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
         const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
-          revision,
+          revision: resolvedRevision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         };
         putCachedNisarMeta(nextNisarMeta, scopeAtRefresh);
-        setNisarMetaState(nextNisarMeta);
+        setNisarMetaState((prev) =>
+          prev && prev.taskId === taskId && prev.revision > resolvedRevision
+            ? prev
+            : nextNisarMeta,
+        );
         const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
@@ -931,14 +948,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const nextScenePage = putCachedTaskScenePage(
           {
             taskId,
-            revision,
+            revision: resolvedRevision,
             items: mappedItems,
             hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
           },
           scopeAtRefresh,
         );
-        setScenePageError(null);
-        setScenePage(nextScenePage);
+        setScenePageError((prev) => (prev?.taskId === taskId ? null : prev));
+        setScenePage((prev) =>
+          prev && prev.taskId === taskId && prev.revision > resolvedRevision
+            ? prev
+            : nextScenePage,
+        );
       } catch {
         const current = latestTaskRef.current;
         if (
@@ -1026,12 +1047,12 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
 
   const currentScenePage =
     scenePage?.taskId === task.task_id &&
-    (scenePage.revision === task.revision ||
+    (scenePage.revision >= task.revision ||
       (expanded && !isCurrentScenePageError && scenePage.revision <= task.revision))
       ? scenePage
       : null;
   const rawSceneItems =
-    isCurrentScenePageError && scenePage?.revision !== task.revision
+    isCurrentScenePageError && scenePage && scenePage.revision < task.revision
       ? undefined
       : (currentScenePage?.items ?? task.scene_items);
   const sceneItems = useMemo(
@@ -1202,7 +1223,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
   const currentNisarState =
-    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
+    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision >= task.revision
       ? nisarMetaState
       : null;
   const currentNisarItems: readonly NisarHierarchyItemInput[] =
@@ -1513,8 +1534,11 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   const showProductBadge = Boolean(
     dataType &&
       dataType !== "—" &&
-      dataType !== displayTitle &&
-      !(isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase())),
+      dataType.toLowerCase() !== displayTitle.toLowerCase() &&
+      !(
+        displayTitle.toLowerCase().endsWith(` ${dataType.toLowerCase()}`) ||
+        (isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase()))
+      ),
   );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;

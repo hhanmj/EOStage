@@ -1311,8 +1311,8 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
   });
 });
 
-test("DownloadTaskRow scene refresh failure and mismatched revision surface error + retry instead of stale rows", async () => {
-  let mode: "ok" | "fail" | "wrong_rev" = "ok";
+test("DownloadTaskRow scene refresh failure surfaces error + retry while monotonic revision handling ignores stale and accepts forward snapshots", async () => {
+  let mode: "ok" | "fail" | "wrong_rev" | "forward_rev" = "ok";
   let servedRev = 1;
 
   const makePage = (rev: number, sceneName: string) => ({
@@ -1371,6 +1371,9 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
         if (mode === "wrong_rev") {
           return { ok: true, page: makePage(1, "STALE_REV_SCENE") };
         }
+        if (mode === "forward_rev") {
+          return { ok: true, page: makePage(4, "FORWARD_REV4_SCENE") };
+        }
         return { ok: true, page: makePage(servedRev, servedRev >= 2 ? "FRESH_REV2_SCENE" : "INITIAL_REV1_SCENE") };
       },
     } as never,
@@ -1424,17 +1427,27 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
     assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
   });
 
-  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  // Strictly older revision 1 returned when expecting revision 3 is silently ignored without flashing error.
   mode = "wrong_rev";
   view.rerender(
     <I18nProvider>
       <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
     </I18nProvider>,
   );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+  assert.ok(view.queryByText("STALE_REV_SCENE") === null);
+
+  // Forward monotonic revision 4 (=== revision + 1) succeeds with zero error banner.
+  mode = "forward_rev";
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "running", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
   await waitFor(() => {
-    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
-    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
-    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+    assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+    assert.ok(view.queryByText("FORWARD_REV4_SCENE") !== null);
   });
 });
 

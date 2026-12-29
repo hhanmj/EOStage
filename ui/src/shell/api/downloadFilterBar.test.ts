@@ -2059,3 +2059,31 @@ test("groupBurstCompanionItems disambiguates duplicate readable burst IDs withou
   assert.equal(twoTiffs.length, 2);
   assert.notEqual(twoTiffs[0]!.burst_group_key, twoTiffs[1]!.burst_group_key);
 });
+
+test("normalizeTaskDisplayName strips legacy product-count suffixes across all task types while preserving XYZ_TILES", () => {
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-1 SLC (28个产品)", dataset: "SENTINEL-1" }),
+    "Sentinel-1 SLC",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "dem_convert", name: "Copernicus DEM 30m (4个产品)", dataset: "COP30" }),
+    "Copernicus DEM 30m",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-2 L2A (3 products)", dataset: "optical.sentinel-2.l2a" }),
+    "Sentinel-2 L2A",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "ALOS PALSAR (5個のプロダクト)", dataset: "ALOS" }),
+    "ALOS PALSAR",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({
+      category: "scene_download",
+      name: "Esri Wayback 2025 (2个产品)",
+      dataset: "xyz_tiles",
+      source_provider_id: "open_geodata.xyz_tiles",
+    }),
+    "Esri Wayback 2025",
+  );
+});

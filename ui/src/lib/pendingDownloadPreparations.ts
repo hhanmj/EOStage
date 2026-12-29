@@ -20,6 +20,9 @@ export type TaskOutputRef = { task_id: string; revision: number };
 /** Threshold (ms) after which a still-spinning `preparing` card exposes a manual dismiss escape hatch. */
 export const PREPARATION_MANUAL_DISMISS_AFTER_MS = 15_000;
 
+/** Bounded safety fallback (ms) to retire a `createdTaskId`-stamped placeholder if the task is filtered/archived. */
+export const PREPARATION_CREATED_FALLBACK_TIMEOUT_MS = 10_000;
+
 export interface DesktopPendingDownloadPreparation {
   id: string;
   title: string;
@@ -30,6 +33,7 @@ export interface DesktopPendingDownloadPreparation {
   status: "preparing" | "failed";
   createdAtMs?: number;
   createdTaskId?: string | null;
+  createdTaskAtMs?: number | null;
   sourceBatchId?: string | null;
   baselineTaskIds?: readonly string[];
   resourceId?: string | null;
@@ -251,6 +255,30 @@ export function reconcilePendingPreparations(
         baselineTaskIds: [...existingBaseline, ...additions],
       };
     });
+}
+
+export function stampPendingPreparationCreated(
+  prev: readonly DesktopPendingDownloadPreparation[],
+  prepId: string,
+  createdTaskId: string,
+  nowMs: number = Date.now(),
+): DesktopPendingDownloadPreparation[] {
+  const normalizedTaskId = createdTaskId.trim();
+  if (!normalizedTaskId) return prev as DesktopPendingDownloadPreparation[];
+  let changed = false;
+  const next = prev.map((item) => {
+    if (item.id !== prepId) return item;
+    changed = true;
+    return {
+      ...item,
+      status: "preparing" as const,
+      phase: "committing" as const,
+      createdTaskId: normalizedTaskId,
+      createdTaskAtMs: nowMs,
+      preparedCount: item.count,
+    };
+  });
+  return changed ? next : (prev as DesktopPendingDownloadPreparation[]);
 }
 
 /**

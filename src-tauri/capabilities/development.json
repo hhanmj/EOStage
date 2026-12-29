@@ -18,6 +18,7 @@
     "core:window:allow-start-resize-dragging",
     "core:window:allow-toggle-maximize",
     "core:window:allow-unmaximize",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-message"
   ]
 }

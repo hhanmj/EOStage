@@ -164,13 +164,7 @@ export function humanTaskLabel(params: {
     datasetLabel = fromHelper && fromHelper !== "SAR" ? fromHelper : rawDataset || t("shared.taskCardNaming.sarImageryFallback");
   }
 
-  const count = params.scene_count ?? params.selected_count ?? 1;
-  const countSuffix =
-    datasetLabel !== "NISAR" && !isBurstDataset && count > 1
-      ? t("shared.taskCardNaming.productCountSuffix", { count })
-      : "";
-
-  const title = `${datasetLabel}${countSuffix}`;
+  const title = datasetLabel;
   const subtitle = providerInfo.label && providerInfo.label !== "—" ? providerInfo.label : (params.provider_id || t("shared.taskCardNaming.sarDataSubtitleFallback"));
 
   return { title, subtitle };

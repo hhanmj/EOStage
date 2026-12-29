@@ -427,6 +427,28 @@ impl ApplicationService {
         &self,
         request: &AdminBoundarySearchRequest,
     ) -> Result<AdminBoundarySearchResult, ApplicationServiceError> {
+        let query = request.query.trim();
+        let province = request.province.trim();
+        let city = request.city.trim();
+        let district = request.district.trim();
+        let is_plain_national_search = !query.is_empty()
+            && matches!(province, "" | "全国" | "All")
+            && is_unrestricted(city)
+            && is_unrestricted(district);
+        if is_plain_national_search {
+            let limit = request.limit.unwrap_or(8).clamp(1, 24);
+            if let Ok(gazetteer_matches) = search_china_gazetteer(query, limit) {
+                if !gazetteer_matches.is_empty() {
+                    return Ok(AdminBoundarySearchResult {
+                        ok: true,
+                        query: query.to_owned(),
+                        provider: "datav".to_owned(),
+                        warning: None,
+                        results: gazetteer_matches,
+                    });
+                }
+            }
+        }
         let store = self.administrative_boundary_store()?;
         self.use_saved_boundary_route();
         self.boundary_service.search(request, store.as_ref())

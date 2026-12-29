@@ -606,11 +606,26 @@ pub struct TransferProgress {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TransferUpdate {
-    BodyStarted { attempt: u32, bytes_completed: u64 },
+    BodyStarted {
+        attempt: u32,
+        bytes_completed: u64,
+    },
     Progress(TransferProgress),
-    BodyStopped { attempt: u32 },
-    StallReconnect { attempt: u32 },
-    ThroughputStalled { attempt: u32, bytes_completed: u64 },
+    BodyStopped {
+        attempt: u32,
+    },
+    /// Network body bytes are fully received and file handles are closed;
+    /// the worker is entering local disk merge / SHA-256 / promote verification.
+    EnterVerifying {
+        attempt: u32,
+    },
+    StallReconnect {
+        attempt: u32,
+    },
+    ThroughputStalled {
+        attempt: u32,
+        bytes_completed: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6785,6 +6800,7 @@ impl HttpTransfer {
                 ),
             ));
         }
+        progress(TransferUpdate::EnterVerifying { attempt });
         let promotion_sha256 = if hashed_from_zero {
             if checksum
                 .zip(checksum_accumulator)
@@ -8165,6 +8181,8 @@ impl HttpTransfer {
                 ),
             ));
         }
+
+        progress(TransferUpdate::EnterVerifying { attempt });
 
         if !did_preallocate {
             merge_segment_temp_files_sequential(

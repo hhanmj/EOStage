@@ -41,6 +41,7 @@ import {
   AOI_MIDPOINTS_LAYER_ID,
   AOI_VERTICES_LAYER_ID,
   attachAoiDrawController,
+  prepareAoiGeometryForProjection,
   type AoiInteractionMode,
   type AttachedAoiController,
 } from "@/lib/spatial/aoiDrawController";
@@ -252,7 +253,7 @@ function syncCollection(
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
   if (isAoi) {
-    const casingOpacity = 0.85 * effectiveLineOpacity;
+    const casingOpacity = 0.88 * effectiveLineOpacity;
     if (!map.getLayer(casingId)) {
       map.addLayer({
         id: casingId,
@@ -264,7 +265,7 @@ function syncCollection(
           "line-cap": "round",
         },
         paint: {
-          "line-color": "#ffffff",
+          "line-color": "#0f172a",
           "line-width": 5,
           "line-opacity": casingOpacity,
         },
@@ -1629,15 +1630,28 @@ export function WorkbenchGlobeMap({
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
 
+      const aoiForProjection: FeatureCollection =
+        projectionRef.current === "globe"
+          ? {
+              ...cur.aoi,
+              features: cur.aoi.features.map((feature) => ({
+                ...feature,
+                geometry: feature.geometry
+                  ? prepareAoiGeometryForProjection(feature.geometry, "globe")
+                  : feature.geometry,
+              })),
+            }
+          : cur.aoi;
+
       syncCollection(
         map,
         "globe-aoi",
         "globe-aoi-fill",
-        cur.aoi,
+        aoiForProjection,
         {
-          fill: "#eab308",
+          fill: "#ffffff",
           fillOpacity: 0,
-          line: "#facc15",
+          line: "#ffffff",
           width: 2.5,
           lineOpacity: aoiOpacity,
         },
@@ -2464,6 +2478,9 @@ export function WorkbenchGlobeMap({
   // mounted ImageSource coordinates so static quicklooks re-project cleanly.
   useEffect(() => {
     aoiControllerRef.current?.setProjection(projection);
+    if (mapRef.current && styleReadyRef.current) {
+      syncAllLayers(mapRef.current);
+    }
     pendingZoomTargetRef.current = null;
     const map = mapRef.current;
     if (map && styleReadyRef.current) {

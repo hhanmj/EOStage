@@ -7,6 +7,7 @@ import {
   canonicalizeLeafletRectangle,
 } from "../antimeridian.ts";
 import type { MapLibreProjectionType } from "./globeProtocol.ts";
+import { unwrapDatelineGeometry } from "./globeLayers.ts";
 import {
   computeGeodesicAreaSqKm,
   prepareGlobeGeometry,
@@ -204,6 +205,92 @@ function extractExteriorRing(geometry: Json | null | undefined): [number, number
  * vertex deletion, bidirectional sync with bbox/geometry inputs, and live
  * geodesic area computation.
  */
+/**
+ * Builds a closed Polygon ring following constant-latitude parallels and
+ * meridians so geographic rectangles stay straight-edged on a 3D globe instead
+ * of bowing along great-circle arcs.
+ */
+export function densifyGeographicRectRing(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+  maxStepDeg = 2,
+): [number, number][] {
+  const step = Math.max(0.5, maxStepDeg);
+  const interpolateEdge = (
+    startLon: number,
+    startLat: number,
+    endLon: number,
+    endLat: number,
+  ): [number, number][] => {
+    const lonDelta = endLon - startLon;
+    const latDelta = endLat - startLat;
+    const segments = Math.max(1, Math.ceil(Math.max(Math.abs(lonDelta), Math.abs(latDelta)) / step));
+    const pts: [number, number][] = [];
+    for (let i = 0; i < segments; i += 1) {
+      const t = i / segments;
+      pts.push([startLon + lonDelta * t, startLat + latDelta * t]);
+    }
+    return pts;
+  };
+  const ring: [number, number][] = [
+    ...interpolateEdge(west, south, east, south),
+    ...interpolateEdge(east, south, east, north),
+    ...interpolateEdge(east, north, west, north),
+    ...interpolateEdge(west, north, west, south),
+  ];
+  ring.push([west, south]);
+  return ring;
+}
+
+function extractAxisAlignedRectBounds(
+  ring: readonly [number, number][],
+): { west: number; south: number; east: number; north: number } | null {
+  if (ring.length !== 5) return null;
+  const first = ring[0]!;
+  const last = ring[4]!;
+  if (Math.abs(first[0] - last[0]) > 1e-9 || Math.abs(first[1] - last[1]) > 1e-9) return null;
+  const lons = [ring[0]![0], ring[1]![0], ring[2]![0], ring[3]![0]];
+  const lats = [ring[0]![1], ring[1]![1], ring[2]![1], ring[3]![1]];
+  if (![...lons, ...lats].every(Number.isFinite)) return null;
+  const uniqueLons: number[] = [];
+  for (const lon of lons) {
+    if (!uniqueLons.some((v) => Math.abs(v - lon) <= 1e-9)) uniqueLons.push(lon);
+  }
+  const uniqueLats: number[] = [];
+  for (const lat of lats) {
+    if (!uniqueLats.some((v) => Math.abs(v - lat) <= 1e-9)) uniqueLats.push(lat);
+  }
+  if (uniqueLons.length !== 2 || uniqueLats.length !== 2) return null;
+  const west = Math.min(uniqueLons[0]!, uniqueLons[1]!);
+  const east = Math.max(uniqueLons[0]!, uniqueLons[1]!);
+  const south = Math.min(uniqueLats[0]!, uniqueLats[1]!);
+  const north = Math.max(uniqueLats[0]!, uniqueLats[1]!);
+  if (west >= east || south >= north) return null;
+  return { west, south, east, north };
+}
+
+export function prepareAoiGeometryForProjection(
+  geometry: Geometry,
+  projection: MapLibreProjectionType,
+): Geometry {
+  if (projection !== "globe") {
+    return unwrapDatelineGeometry(geometry);
+  }
+  if (geometry.type === "Polygon" && geometry.coordinates.length === 1) {
+    const outer = geometry.coordinates[0] as [number, number][];
+    const bounds = extractAxisAlignedRectBounds(outer);
+    if (bounds) {
+      return unwrapDatelineGeometry({
+        type: "Polygon",
+        coordinates: [densifyGeographicRectRing(bounds.west, bounds.south, bounds.east, bounds.north)],
+      });
+    }
+  }
+  return prepareGlobeGeometry(geometry);
+}
+
 export class AoiDrawStateMachine {
   private mode: AoiInteractionMode = "idle";
   private rectStart: [number, number] | null = null;
@@ -512,7 +599,7 @@ export class AoiDrawStateMachine {
    * Builds a single RFC 7946 `FeatureCollection` backing the unified `"aoi"`
    * GeoJSON source and its native fill / line / vertex / midpoint layers.
    */
-  toGeoJson(): FeatureCollection {
+  toGeoJson(projection: MapLibreProjectionType = "mercator"): FeatureCollection {
     const features: Feature[] = [];
 
     if (this.mode === "draw_rect" && this.rectStart && this.rectCurrent) {
@@ -522,12 +609,16 @@ export class AoiDrawStateMachine {
       const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
       const rectGeom: Geometry = {
         type: "Polygon",
-        coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+        coordinates: [
+          projection === "globe"
+            ? densifyGeographicRectRing(west, south, east, north)
+            : [[west, south], [east, south], [east, north], [west, north], [west, south]],
+        ],
       };
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: true },
-        geometry: prepareGlobeGeometry(rectGeom),
+        geometry: rectGeom,
       });
     } else if (this.mode === "draw_poly" && this.polyVertices.length > 0) {
       const chain = this.hover ? [...this.polyVertices, this.hover] : this.polyVertices;
@@ -535,17 +626,17 @@ export class AoiDrawStateMachine {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-line", sketch: true },
-          geometry: prepareGlobeGeometry({ type: "LineString", coordinates: chain }),
+          geometry: prepareAoiGeometryForProjection({ type: "LineString", coordinates: chain }, projection),
         });
       }
       if (this.polyVertices.length >= 3) {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-fill", sketch: true },
-          geometry: prepareGlobeGeometry({
+          geometry: prepareAoiGeometryForProjection({
             type: "Polygon",
             coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
-          }),
+          }, projection),
         });
       }
       for (let i = 0; i < this.polyVertices.length; i += 1) {
@@ -559,7 +650,7 @@ export class AoiDrawStateMachine {
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: false },
-        geometry: prepareGlobeGeometry({ type: "Polygon", coordinates: [this.activePolygon] }),
+        geometry: prepareAoiGeometryForProjection({ type: "Polygon", coordinates: [this.activePolygon] }, projection),
       });
       if (this.mode === "edit_vertex") {
         const open = openRingFromClosed(this.activePolygon);
@@ -681,7 +772,7 @@ export function attachAoiDrawController(
 
   const syncVisuals = () => {
     if (!options.isStyleReady()) return;
-    syncAoiLayers(map, machine.toGeoJson());
+    syncAoiLayers(map, machine.toGeoJson(projection));
     options.callbacks.onAreaChange?.(machine.getAreaSqKm());
   };
 
@@ -886,7 +977,9 @@ export function attachAoiDrawController(
       legacyPointMode = enabled;
     },
     setProjection(next: MapLibreProjectionType) {
+      if (projection === next) return;
       projection = next;
+      syncVisuals();
     },
     focusBbox(bbox: Bbox, geojson?: unknown) {
       const isMercator = projection === "mercator";
