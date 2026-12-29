@@ -33,7 +33,7 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-fn sensitive_reason(path: &Path) -> bool {
+pub(crate) fn sensitive_reason(path: &Path) -> bool {
     #[cfg(not(windows))]
     let normalized = path.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
@@ -311,7 +311,7 @@ pub fn windows_display_path(path: &Path) -> PathBuf {
     }
 }
 
-fn is_unc_or_device_path(trimmed: &str) -> bool {
+pub(crate) fn is_unc_or_device_path(trimmed: &str) -> bool {
     let norm = trimmed.replace('/', "\\");
     let lower = norm.to_ascii_lowercase();
     if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") || lower.starts_with(r"\??\") {

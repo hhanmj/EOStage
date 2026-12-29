@@ -709,3 +709,154 @@ test("GeoLineageDrawer exports PROV-O / STAC lineage bundle with path feedback a
     });
   }
 });
+
+test("GeoLineageDrawer renders workspace-level bundle export outside single-run card and shows dedicated localized export/open-folder errors", async () => {
+  // 1. Empty workspace (no selectedRunId): export button is still visible in workspace banner, disabled when 0 entries
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-empty",
+        entries: [],
+        total_entries: 0,
+        chain_verified: true,
+        chain_error: null,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  setCurrentLocale("en");
+  const emptyRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-empty" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const btn = emptyRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, true);
+  });
+  assert.equal(emptyRender.queryByTestId("geo-lineage-export-repro-btn"), null);
+  cleanup();
+
+  // 2. Bundle export failure uses dedicated bundleExportError copy (never failClosedError)
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-err",
+        entries: [SAMPLE_ENTRY],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async () => ({
+        workspace_id: "ws-err",
+        run_id: "run-geo-01",
+        manifest: { run_id: "run-geo-01" },
+        lineage_entry: SAMPLE_ENTRY,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async () => {
+        throw new Error("Permission denied on export root");
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const exportErrRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-err" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(
+      (exportErrRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+  fireEvent.click(exportErrRender.getByTestId("geo-lineage-export-bundle-btn"));
+  await waitFor(() => {
+    const errText = exportErrRender.getByTestId("geo-lineage-error").textContent ?? "";
+    assert.match(
+      errText,
+      /导出 PROV-O \/ STAC 包失败：|Failed to export PROV-O \/ STAC bundle:|PROV-O \/ STAC バンドルのエクスポートに失敗しました：/,
+    );
+    assert.match(errText, /Permission denied on export root/);
+    assert.ok(!errText.includes("谱系或复现脚本读取失败"));
+    assert.ok(!errText.includes("Failed to read lineage"));
+  });
+  cleanup();
+
+  // 3. Open-folder failure uses dedicated bundleOpenFolderError copy
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      revealLocalDirectory: async () => ({
+        ok: false,
+        error: "V3_LOCAL_DIRECTORY_ROOT_DENIED",
+      }),
+    },
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-open-err",
+        entries: [SAMPLE_ENTRY],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async () => ({
+        workspace_id: "ws-open-err",
+        run_id: "run-geo-01",
+        manifest: { run_id: "run-geo-01" },
+        lineage_entry: SAMPLE_ENTRY,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async () => ({
+        ok: true,
+        cancelled: false,
+        workspace_id: "ws-open-err",
+        run_id: null,
+        out_dir: "/exports/eostage-lineage-ws-open-err",
+        prov_jsonld_path: "/exports/eostage-lineage-ws-open-err/provenance/prov.jsonld",
+        stac_processing_path: "/exports/eostage-lineage-ws-open-err/provenance/stac_processing.json",
+        repro_manifest_path: "/exports/eostage-lineage-ws-open-err/repro_manifest.json",
+        mounts_example_path: "/exports/eostage-lineage-ws-open-err/mounts.example.json",
+        reproduce_py_path: "/exports/eostage-lineage-ws-open-err/reproduce.py",
+        reproduce_sh_path: "/exports/eostage-lineage-ws-open-err/reproduce.sh",
+        copied_scripts: [],
+        entry_count: 1,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const openErrRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-open-err" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(
+      (openErrRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+  fireEvent.click(openErrRender.getByTestId("geo-lineage-export-bundle-btn"));
+  await waitFor(() => {
+    assert.ok(openErrRender.getByTestId("geo-lineage-bundle-open-folder-btn"));
+  });
+  fireEvent.click(openErrRender.getByTestId("geo-lineage-bundle-open-folder-btn"));
+  await waitFor(() => {
+    const errText = openErrRender.getByTestId("geo-lineage-error").textContent ?? "";
+    assert.match(
+      errText,
+      /打开导出目录失败：|Failed to open export folder:|エクスポートフォルダを開けませんでした：/,
+    );
+    assert.match(errText, /V3_LOCAL_DIRECTORY_ROOT_DENIED/);
+    assert.ok(!errText.includes("谱系或复现脚本读取失败"));
+    assert.ok(!errText.includes("Failed to read lineage"));
+  });
+});

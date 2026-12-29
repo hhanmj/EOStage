@@ -322,7 +322,7 @@ export function GeoLineageDrawer({
     } catch (err) {
       if (reqId !== bundleExportSeqRef.current) return;
       setError(
-        t("agent.geoCompute.failClosedError", {
+        t("agent.geoCompute.bundleExportError", {
           error: formatLineageError(err),
         }),
       );
@@ -356,14 +356,14 @@ export function GeoLineageDrawer({
       const res = await revealLocalDirectory(outDir);
       if (!res.ok && res.error) {
         setError(
-          t("agent.geoCompute.failClosedError", {
+          t("agent.geoCompute.bundleOpenFolderError", {
             error: res.error,
           }),
         );
       }
     } catch (err) {
       setError(
-        t("agent.geoCompute.failClosedError", {
+        t("agent.geoCompute.bundleOpenFolderError", {
           error: formatLineageError(err),
         }),
       );
@@ -447,19 +447,76 @@ export function GeoLineageDrawer({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleVerifyChain()}
-                  disabled={verifying || loading}
-                  data-testid="geo-lineage-verify-btn"
-                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${verifying ? "animate-spin" : ""}`} />
-                  {verifying
-                    ? t("agent.geoCompute.verifyingChain")
-                    : t("agent.geoCompute.verifyChainBtn")}
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleVerifyChain()}
+                    disabled={verifying || loading}
+                    data-testid="geo-lineage-verify-btn"
+                    className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${verifying ? "animate-spin" : ""}`} />
+                    {verifying
+                      ? t("agent.geoCompute.verifyingChain")
+                      : t("agent.geoCompute.verifyChainBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBundle()}
+                    disabled={exportingBundle || loading || !lineage || lineage.entries.length === 0}
+                    data-testid="geo-lineage-export-bundle-btn"
+                    className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                  >
+                    <Package className="h-3 w-3" />
+                    {exportingBundle
+                      ? t("agent.geoCompute.exportingBundle")
+                      : t("agent.geoCompute.exportBundleBtn")}
+                  </button>
+                </div>
               </div>
+
+              {bundleResult?.out_dir && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text"
+                  data-testid="geo-lineage-bundle-notice"
+                >
+                  <span
+                    className="min-w-0 flex-1 truncate font-mono"
+                    title={bundleResult.out_dir}
+                  >
+                    {t("agent.geoCompute.bundleSavedNotice", {
+                      count: bundleResult.entry_count,
+                      path: middleTruncatePath(bundleResult.out_dir),
+                    })}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyBundlePath()}
+                      data-testid="geo-lineage-bundle-copy-path-btn"
+                      className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                    >
+                      {copiedBundlePath ? (
+                        <Check className="h-3 w-3 text-sp-success-text" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedBundlePath
+                        ? t("agent.geoCompute.bundleCopiedPathBtn")
+                        : t("agent.geoCompute.bundleCopyPathBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenBundleFolder()}
+                      data-testid="geo-lineage-bundle-open-folder-btn"
+                      className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      {t("agent.geoCompute.bundleOpenFolderBtn")}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {chainError && (
                 <div className="rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">
@@ -599,18 +656,6 @@ export function GeoLineageDrawer({
                           ? t("agent.geoCompute.exportingRepro")
                           : t("agent.geoCompute.exportReproBtn")}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleExportBundle()}
-                        disabled={exportingBundle || loading}
-                        data-testid="geo-lineage-export-bundle-btn"
-                        className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
-                      >
-                        <Package className="h-3 w-3" />
-                        {exportingBundle
-                          ? t("agent.geoCompute.exportingBundle")
-                          : t("agent.geoCompute.exportBundleBtn")}
-                      </button>
                       {scriptText && (
                         <>
                           <button
@@ -653,49 +698,6 @@ export function GeoLineageDrawer({
                       {t("agent.geoCompute.savedReproNotice", {
                         path: middleTruncatePath(savedPath),
                       })}
-                    </div>
-                  )}
-
-                  {bundleResult?.out_dir && (
-                    <div
-                      className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-2.5 py-1.5 text-xs text-sp-success-text"
-                      data-testid="geo-lineage-bundle-notice"
-                    >
-                      <span
-                        className="min-w-0 flex-1 truncate font-mono"
-                        title={bundleResult.out_dir}
-                      >
-                        {t("agent.geoCompute.bundleSavedNotice", {
-                          count: bundleResult.entry_count,
-                          path: middleTruncatePath(bundleResult.out_dir),
-                        })}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyBundlePath()}
-                          data-testid="geo-lineage-bundle-copy-path-btn"
-                          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
-                        >
-                          {copiedBundlePath ? (
-                            <Check className="h-3 w-3 text-sp-success-text" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          {copiedBundlePath
-                            ? t("agent.geoCompute.bundleCopiedPathBtn")
-                            : t("agent.geoCompute.bundleCopyPathBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenBundleFolder()}
-                          data-testid="geo-lineage-bundle-open-folder-btn"
-                          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
-                        >
-                          <FolderOpen className="h-3 w-3" />
-                          {t("agent.geoCompute.bundleOpenFolderBtn")}
-                        </button>
-                      </div>
                     </div>
                   )}
 

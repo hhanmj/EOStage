@@ -1027,6 +1027,8 @@ export const agent: Messages["agent"] = {
     bundleCopyPathBtn: "パスをコピー",
     bundleCopiedPathBtn: "コピー済み",
     bundleOpenFolderBtn: "フォルダーを開く",
+    bundleExportError: "PROV-O / STAC パッケージの出力に失敗：{error}",
+    bundleOpenFolderError: "出力先フォルダーを開けませんでした：{error}",
     failClosedError: "来歴または再現スクリプトの取得に失敗：{error}",
     refreshLineage: "来歴を更新",
     noWorkspaceSelected: "計算来歴を表示するワークスペースを選択してください",

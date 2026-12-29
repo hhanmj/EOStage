@@ -1025,6 +1025,8 @@ export const agent = {
     bundleCopyPathBtn: "复制路径",
     bundleCopiedPathBtn: "已复制路径",
     bundleOpenFolderBtn: "打开目录",
+    bundleExportError: "导出 PROV-O / STAC 包失败：{error}",
+    bundleOpenFolderError: "打开导出目录失败：{error}",
     failClosedError: "读取谱系或复现脚本失败：{error}",
     refreshLineage: "刷新谱系",
     noWorkspaceSelected: "请先选择有效工作区以查看计算谱系",

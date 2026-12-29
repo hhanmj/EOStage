@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -220,8 +220,8 @@ impl Md5Hasher {
             0xeb86_d391,
         ];
         let mut m = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(chunk);
         }
         let [mut a, mut b, mut c, mut d] = self.state;
         for i in 0..64 {
@@ -357,61 +357,8 @@ fn parse_expected_checksum(raw: Option<&str>) -> Result<Option<ExpectedChecksum>
     ))
 }
 
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let is_this_network = octets[0] == 0;
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
-    let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
-    let is_reserved = octets[0] >= 240;
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_this_network
-        || is_cgnat
-        || is_benchmark
-        || is_reserved)
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    let segments = ip.segments();
-    if segments[0..6] == [0; 6] {
-        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
-        return is_public_ipv4(embedded);
-    }
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
-        return false;
-    }
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
-        return is_public_ipv4(embedded);
-    }
-    if segments[0] == 0x2002 {
-        let embedded = Ipv4Addr::from(((segments[1] as u32) << 16) | (segments[2] as u32));
-        return is_public_ipv4(embedded);
-    }
-    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_unicast_link_local
-        || is_documentation)
-}
-
 fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
+    insar_provider::declarative_catalog::security::is_public_ip(ip)
 }
 
 fn is_loopback_url(url: &reqwest::Url) -> bool {
@@ -571,8 +518,14 @@ fn build_hop_client(
     proxy_policy: ProxyPolicy,
     remaining_timeout: Duration,
     allow_loopback: bool,
-) -> Result<reqwest::blocking::Client, ShellError> {
-    let mut builder = reqwest::blocking::Client::builder()
+) -> Result<
+    (
+        reqwest::blocking::Client,
+        Option<insar_download::IpPinnedConnectProxyGuard>,
+    ),
+    ShellError,
+> {
+    let builder = reqwest::blocking::Client::builder()
         .timeout(remaining_timeout)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(remaining_timeout))
         .referer(false)
@@ -595,50 +548,88 @@ fn build_hop_client(
             .unwrap_or(raw_host);
         let port = url.port_or_known_default().unwrap_or(443);
 
-        match (host, port).to_socket_addrs() {
-            Ok(iter) => {
-                let resolved: Vec<SocketAddr> = iter.collect();
-                if resolved.is_empty() {
-                    if proxy_policy == ProxyPolicy::Direct {
-                        return Err(open_science_err(
-                            "OPEN_SCIENCE_UPSTREAM_ERROR",
-                            "open_science.upstream_error",
-                            format!("DNS resolution returned no addresses for '{host}'"),
-                        ));
-                    }
-                } else {
-                    for addr in &resolved {
-                        if !is_public_ip(addr.ip()) {
-                            return Err(open_science_err(
-                                "OPEN_SCIENCE_BLOCKED_URL",
-                                "open_science.blocked_url",
-                                format!(
-                                    "resolved IP '{}' for host '{host}' is not publicly routable",
-                                    addr.ip()
-                                ),
-                            ));
-                        }
-                    }
-                    // Pin validated public IPs so neither Direct nor System proxy
-                    // direct-fallback / NO_PROXY paths can suffer DNS rebinding.
-                    if matches!(proxy_policy, ProxyPolicy::Direct | ProxyPolicy::System) {
-                        builder = builder.resolve_to_addrs(host, &resolved);
-                    }
-                }
-            }
-            Err(err) => {
-                if proxy_policy == ProxyPolicy::Direct {
-                    return Err(open_science_err(
-                        "OPEN_SCIENCE_UPSTREAM_ERROR",
-                        "open_science.upstream_error",
-                        format!("DNS resolution failed for '{host}': {err}"),
-                    ));
-                }
+        // Always resolve and validate public IPs fail-closed across Direct,
+        // System, and Manual proxy policies so direct/NO_PROXY fallbacks and
+        // upstream HTTP proxies cannot bypass SSRF IP pinning.
+        let resolved: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_UPSTREAM_ERROR",
+                    "open_science.upstream_error",
+                    format!("DNS resolution failed for '{host}': {err}"),
+                )
+            })?
+            .collect();
+        if resolved.is_empty() {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_UPSTREAM_ERROR",
+                "open_science.upstream_error",
+                format!("DNS resolution returned no addresses for '{host}'"),
+            ));
+        }
+        for addr in &resolved {
+            if !is_public_ip(addr.ip()) {
+                return Err(open_science_err(
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!(
+                        "resolved IP '{}' for host '{host}' is not publicly routable",
+                        addr.ip()
+                    ),
+                ));
             }
         }
+
+        if let Some(upstream_proxy) =
+            insar_download::resolve_effective_http_proxy_for_url(proxy_policy, url)
+        {
+            let (guard, local_proxy_url) = insar_download::IpPinnedConnectProxyGuard::spawn(
+                &upstream_proxy,
+                host,
+                port,
+                &resolved,
+                remaining_timeout.as_secs().max(5),
+            )
+            .map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!("failed to pin upstream proxy connection: {err}"),
+                )
+            })?;
+            let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_UPSTREAM_ERROR",
+                    "open_science.upstream_error",
+                    format!("failed to configure pinned proxy client: {err}"),
+                )
+            })?;
+            let client = builder.proxy(proxy).build().map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_UPSTREAM_ERROR",
+                    "open_science.upstream_error",
+                    format!("failed to build download HTTP client: {err}"),
+                )
+            })?;
+            return Ok((client, Some(guard)));
+        }
+
+        let client = builder
+            .resolve_to_addrs(host, &resolved)
+            .no_proxy()
+            .build()
+            .map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_UPSTREAM_ERROR",
+                    "open_science.upstream_error",
+                    format!("failed to build download HTTP client: {err}"),
+                )
+            })?;
+        return Ok((client, None));
     }
 
-    blocking_builder_with_proxy(builder, proxy_policy)
+    let client = blocking_builder_with_proxy(builder, proxy_policy)
         .build()
         .map_err(|err| {
             open_science_err(
@@ -646,7 +637,8 @@ fn build_hop_client(
                 "open_science.upstream_error",
                 format!("failed to build download HTTP client: {err}"),
             )
-        })
+        })?;
+    Ok((client, None))
 }
 
 fn download_open_science_file_core(
@@ -700,6 +692,7 @@ fn download_open_science_file_core(
 
     let started = Instant::now();
     let mut response = None;
+    let mut _active_proxy_guard: Option<insar_download::IpPinnedConnectProxyGuard> = None;
     for hop in 0..=MAX_DOWNLOAD_REDIRECT_HOPS {
         let elapsed = started.elapsed();
         if elapsed >= limits.total_timeout {
@@ -710,8 +703,9 @@ fn download_open_science_file_core(
             ));
         }
         let remaining = limits.total_timeout.saturating_sub(elapsed);
-        let client =
+        let (client, hop_proxy_guard) =
             build_hop_client(&current_url, proxy_policy, remaining, limits.allow_loopback)?;
+        _active_proxy_guard = hop_proxy_guard;
         let resp = client.get(current_url.clone()).send().map_err(|err| {
             open_science_err(
                 "OPEN_SCIENCE_UPSTREAM_ERROR",
@@ -964,9 +958,10 @@ fn download_open_science_file_core(
         ));
     }
 
+    let display_saved_path = crate::local_file_actions::windows_display_path(&final_path);
     Ok(OpenScienceDownloadFileResult {
         workspace_id: workspace_id.to_owned(),
-        saved_path: final_path.to_string_lossy().into_owned(),
+        saved_path: display_saved_path.to_string_lossy().into_owned(),
         relative_path: format!("downloads/open_science/{filename}"),
         filename,
         bytes_written,
@@ -975,6 +970,26 @@ fn download_open_science_file_core(
         computed_md5,
         expected_checksum: request.checksum.clone(),
     })
+}
+
+fn resolve_open_science_download_root(
+    ws_root_dir: Option<&str>,
+    default_export_root: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    if let Some(root) = ws_root_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(root);
+        if !crate::local_file_actions::sensitive_reason(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    crate::local_file_actions::resolve_workbench_export_directory(None, default_export_root)
+        .map_err(|code| {
+            open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                format!("failed to resolve authorized download root: {code}"),
+            )
+        })
 }
 
 fn map_open_science_error(err: OpenScienceError) -> ShellError {
@@ -1116,19 +1131,10 @@ pub async fn open_science_download_file_to_workspace(
                             format!("workspace '{ws_id}' not found"),
                         )
                     })?;
-                let scratch = PathBuf::from(&ws.scratch_root);
-                let root = ws
-                    .root_dir
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| default_export_root.as_deref().map(PathBuf::from))
-                    .unwrap_or_else(|| {
-                        scratch
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| scratch.clone())
-                    });
+                let root = resolve_open_science_download_root(
+                    ws.root_dir.as_deref(),
+                    default_export_root.as_deref(),
+                )?;
                 Ok::<_, ShellError>((ws_id, root))
             })
             .map_err(agent_error)??;
@@ -1510,5 +1516,94 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn default_workspace_download_root_uses_authorized_export_dir_and_is_revealable() {
+        let tmp_export = std::env::temp_dir().join(format!(
+            "eostage-os-default-root-{}-{}",
+            std::process::id(),
+            PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_export).unwrap();
+        let export_str = tmp_export.to_string_lossy().to_string();
+
+        // Default workspace (root_dir = None) resolves to authorized export root,
+        // never to ~/Library/Application Support/... scratch_root.
+        let resolved_none = resolve_open_science_download_root(None, Some(&export_str)).unwrap();
+        assert!(!crate::local_file_actions::sensitive_reason(&resolved_none));
+        assert_eq!(
+            resolved_none,
+            crate::local_file_actions::windows_display_path(
+                &fs::canonicalize(&tmp_export).unwrap()
+            )
+        );
+
+        // A sensitive workspace root_dir falls back to the authorized export root.
+        let resolved_sensitive = resolve_open_science_download_root(
+            Some("/Users/alice/Library/Application Support/EOStage/workspaces/default"),
+            Some(&export_str),
+        )
+        .unwrap();
+        assert!(!crate::local_file_actions::sensitive_reason(
+            &resolved_sensitive
+        ));
+        assert_eq!(resolved_sensitive, resolved_none);
+
+        // A file written under downloads/open_science passes reveal validation.
+        let dl_dir = ensure_confined_download_dir(&resolved_none).unwrap();
+        let sample = dl_dir.join("dataset.tif");
+        fs::write(&sample, b"data").unwrap();
+        let revealed = crate::local_file_actions::validate_local_file_action_target(
+            &crate::local_file_actions::windows_display_path(&sample).to_string_lossy(),
+            false,
+            Some(&export_str),
+            &[],
+        );
+        assert!(
+            revealed.is_ok(),
+            "default-workspace open-science download must be revealable: {revealed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_export);
+    }
+
+    #[test]
+    fn ipv6_allowlist_and_proxy_ssrf_pinning_fail_closed() {
+        // IPv6 uses repository 2000::/3 global unicast allowlist.
+        assert!(!is_public_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:10::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:20::1".parse().unwrap()));
+        assert!(!is_public_ip("100::1".parse().unwrap()));
+        assert!(!is_public_ip("fec0::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(is_public_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+
+        // Unresolvable host MUST fail closed even under ProxyPolicy::System
+        // (no silent IP-pinning bypass on DNS failure).
+        let scheme = "https";
+        let unresolvable =
+            reqwest::Url::parse(&format!("{scheme}://nonexistent.invalid/data.tif")).unwrap();
+        let err_sys = build_hop_client(
+            &unresolvable,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+        )
+        .expect_err("System proxy must fail closed when DNS fails");
+        assert_eq!(err_sys.code, "OPEN_SCIENCE_UPSTREAM_ERROR");
+
+        // Manual proxy with private non-loopback proxy host fails closed via
+        // IpPinnedConnectProxyGuard.
+        let public_url =
+            reqwest::Url::parse(&format!("{scheme}://93.184.216.34/data.tif")).unwrap();
+        let manual_private =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("10.0.0.1", 8080).unwrap());
+        let err_manual =
+            build_hop_client(&public_url, manual_private, Duration::from_secs(5), false)
+                .expect_err("Manual private proxy must be rejected by IP-pinned CONNECT guard");
+        assert_eq!(err_manual.code, "OPEN_SCIENCE_BLOCKED_URL");
     }
 }

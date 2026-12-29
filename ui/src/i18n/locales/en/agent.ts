@@ -1034,6 +1034,8 @@ export const agent: Messages["agent"] = {
     bundleCopyPathBtn: "Copy Path",
     bundleCopiedPathBtn: "Path Copied",
     bundleOpenFolderBtn: "Open Folder",
+    bundleExportError: "Failed to export PROV-O / STAC bundle: {error}",
+    bundleOpenFolderError: "Failed to open exported bundle folder: {error}",
     failClosedError: "Failed to read lineage or repro script: {error}",
     refreshLineage: "Refresh Lineage",
     noWorkspaceSelected: "Select a workspace to inspect GeoCompute lineage",

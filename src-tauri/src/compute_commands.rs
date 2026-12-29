@@ -127,13 +127,13 @@ fn validate_bundle_output_dir(raw: &str) -> Result<PathBuf, ShellError> {
             "output_dir must be a valid absolute directory path",
         ));
     }
-    if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\") {
+    if crate::local_file_actions::is_unc_or_device_path(trimmed) {
         return Err(compute_err(
             "COMPUTE_PATH_TRAVERSAL_REJECTED",
             "output_dir must not use UNC or device path prefixes",
         ));
     }
-    let path = PathBuf::from(trimmed);
+    let path = crate::local_file_actions::windows_display_path(Path::new(trimmed));
     if !path.is_absolute() {
         return Err(compute_err(
             "COMPUTE_INVALID_PATH",
@@ -141,12 +141,18 @@ fn validate_bundle_output_dir(raw: &str) -> Result<PathBuf, ShellError> {
         ));
     }
     for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
             return Err(compute_err(
                 "COMPUTE_PATH_TRAVERSAL_REJECTED",
-                "output_dir must not contain '..' traversal segments",
+                "output_dir must not contain '.' or '..' traversal segments",
             ));
         }
+    }
+    if crate::local_file_actions::sensitive_reason(&path) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not target a sensitive system or application directory",
+        ));
     }
     Ok(path)
 }
@@ -158,6 +164,31 @@ fn build_bundle_child_dir_name(workspace_id: &str, run_id: Option<&str>) -> Stri
         Some(rid) => format!("eostage-lineage-{workspace_id}-{rid}-{ts}-{seq}"),
         None => format!("eostage-lineage-{workspace_id}-{ts}-{seq}"),
     }
+}
+
+/// Confines caller-supplied IPC `output_dir` to authorized workbench export roots,
+/// rejects sensitive trees, and always isolates the export into a freshly named
+/// dedicated child subdirectory so no caller-supplied parent directory is ever
+/// written into directly or whitelisted in `VerifiedLocalOutputDirectories`.
+fn resolve_explicit_lineage_bundle_target_dir(
+    raw_output_dir: &str,
+    configured_export_root: Option<&str>,
+    workspace_id: &str,
+    run_id: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    let _ = validate_bundle_output_dir(raw_output_dir)?;
+    let authorized_parent = crate::local_file_actions::resolve_workbench_export_directory(
+        Some(raw_output_dir),
+        configured_export_root,
+    )
+    .map_err(|err| compute_err("COMPUTE_PATH_TRAVERSAL_REJECTED", err))?;
+    if crate::local_file_actions::sensitive_reason(&authorized_parent) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not target a sensitive system or application directory",
+        ));
+    }
+    Ok(authorized_parent.join(build_bundle_child_dir_name(workspace_id, run_id)))
 }
 
 fn is_os_root_symlink_ancestor(path: &Path) -> bool {
@@ -301,6 +332,13 @@ pub fn export_lineage_bundle_core(
         .to_str()
         .ok_or_else(|| compute_err("COMPUTE_INVALID_PATH", "output_dir must be valid UTF-8"))?;
     let validated_out_dir = validate_bundle_output_dir(output_dir_str)?;
+    let canonical_target = canonicalize_nearest_existing_ancestor(&validated_out_dir)?;
+    if crate::local_file_actions::sensitive_reason(&canonical_target) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir resolves inside a sensitive system or application directory",
+        ));
+    }
     enforce_not_inside_data_root(&validated_out_dir, data_root)?;
     let options = LineageExportOptions {
         run_id: validated_run_id.clone(),
@@ -324,18 +362,23 @@ pub fn export_lineage_bundle_core(
                 format!("exported repro_manifest.json invalid: {err}"),
             )
         })?;
+    let norm_path = |p: &Path| {
+        crate::local_file_actions::windows_display_path(p)
+            .to_string_lossy()
+            .into_owned()
+    };
     Ok(LineageBundleExportResult {
         ok: true,
         cancelled: false,
         workspace_id: ws_id,
         run_id: validated_run_id,
-        out_dir: Some(written.out_dir.to_string_lossy().into_owned()),
-        prov_jsonld_path: Some(written.prov_jsonld_path.to_string_lossy().into_owned()),
-        stac_processing_path: Some(written.stac_processing_path.to_string_lossy().into_owned()),
-        repro_manifest_path: Some(written.repro_manifest_path.to_string_lossy().into_owned()),
-        mounts_example_path: Some(written.mounts_example_path.to_string_lossy().into_owned()),
-        reproduce_py_path: Some(written.reproduce_py_path.to_string_lossy().into_owned()),
-        reproduce_sh_path: Some(written.reproduce_sh_path.to_string_lossy().into_owned()),
+        out_dir: Some(norm_path(&written.out_dir)),
+        prov_jsonld_path: Some(norm_path(&written.prov_jsonld_path)),
+        stac_processing_path: Some(norm_path(&written.stac_processing_path)),
+        repro_manifest_path: Some(norm_path(&written.repro_manifest_path)),
+        mounts_example_path: Some(norm_path(&written.mounts_example_path)),
+        reproduce_py_path: Some(norm_path(&written.reproduce_py_path)),
+        reproduce_sh_path: Some(norm_path(&written.reproduce_sh_path)),
         copied_scripts: written.copied_scripts,
         entry_count: manifest.entries_count,
     })
@@ -1229,16 +1272,24 @@ pub async fn compute_export_lineage_bundle(
         Some(rid) => Some(validate_identifier(rid, "run_id")?),
         None => None,
     };
+    let app = window.app_handle().clone();
+    let configured_export_root = app
+        .try_state::<crate::application::ApplicationServiceState>()
+        .and_then(|s| crate::agent::default_agent_export_root(&s));
     let explicit_out_dir = match output_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(validate_bundle_output_dir(raw)?),
+        Some(raw) => Some(resolve_explicit_lineage_bundle_target_dir(
+            raw,
+            configured_export_root.as_deref(),
+            &ws_id,
+            validated_run_id.as_deref(),
+        )?),
         None => None,
     };
 
-    let app = window.app_handle().clone();
     let app_for_preflight = app.clone();
     let ws_id_preflight = ws_id.clone();
     let run_id_preflight = validated_run_id.clone();
@@ -1298,6 +1349,12 @@ pub async fn compute_export_lineage_bundle(
         let picked_path = picked_fp
             .into_path()
             .map_err(|err| compute_err("COMPUTE_SAVE_INVALID_DESTINATION", err.to_string()))?;
+        if crate::local_file_actions::sensitive_reason(&picked_path) {
+            return Err(compute_err(
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                "selected export directory targets a sensitive system or application directory",
+            ));
+        }
         picked_path.join(build_bundle_child_dir_name(
             &ws_id,
             validated_run_id.as_deref(),
@@ -1875,5 +1932,64 @@ mod tests {
         let _ = fs::remove_dir_all(&data_root);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&out_parent);
+    }
+
+    #[test]
+    fn explicit_lineage_bundle_output_dir_enforces_authorized_roots_and_child_isolation() {
+        let authorized_root = temp_ws("bundle-auth-root");
+        let outside_dir = temp_ws("bundle-outside");
+        let configured_str = authorized_root.to_string_lossy().to_string();
+
+        // Arbitrary directory outside authorized roots MUST be rejected.
+        let err_outside = resolve_explicit_lineage_bundle_target_dir(
+            &outside_dir.to_string_lossy(),
+            Some(&configured_str),
+            "ws-1",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_outside.code, "COMPUTE_PATH_TRAVERSAL_REJECTED");
+
+        // Sensitive system/application paths MUST be rejected.
+        for sensitive in [
+            "/Users/alice/.ssh",
+            "/Users/alice/Library/Application Support/EOStage",
+            "/private/etc/ssh",
+        ] {
+            assert_eq!(
+                validate_bundle_output_dir(sensitive).unwrap_err().code,
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                "expected sensitive path rejection for {sensitive}"
+            );
+        }
+
+        // Authorized parent is ALWAYS isolated into a newly named child subdirectory.
+        let resolved_child = resolve_explicit_lineage_bundle_target_dir(
+            &configured_str,
+            Some(&configured_str),
+            "ws-1",
+            Some("run-7"),
+        )
+        .unwrap();
+        let expected_parent = crate::local_file_actions::windows_display_path(
+            &fs::canonicalize(&authorized_root).unwrap(),
+        );
+        assert_ne!(resolved_child, expected_parent);
+        assert_eq!(resolved_child.parent(), Some(expected_parent.as_path()));
+        let child_name = resolved_child
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(
+            child_name.starts_with("eostage-lineage-ws-1-run-7-"),
+            "unexpected child dir name: {child_name}"
+        );
+        assert!(
+            !resolved_child.to_string_lossy().starts_with(r"\\?\"),
+            "normalized display path must not retain Windows verbatim prefix"
+        );
+
+        let _ = fs::remove_dir_all(&authorized_root);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 }

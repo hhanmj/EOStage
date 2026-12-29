@@ -96,6 +96,7 @@ export type WorkspaceSpatialUpdatePayload = {
   time_range?: [string, string] | null;
   active_basemap?: string | null;
   viewport_json?: string | null;
+  clear_aoi?: boolean;
 };
 
 export type WorkspaceCreatePayload = {
