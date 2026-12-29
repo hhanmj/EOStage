@@ -3021,7 +3021,7 @@ fn decode_tiff_f64_array(
         buf
     };
     let mut out = Vec::with_capacity(count as usize);
-    for chunk in raw.chunks_exact(8) {
+    for chunk in raw.as_chunks::<8>().0 {
         let bits = read_u64_e(chunk, le)?;
         out.push(f64::from_bits(bits));
     }
@@ -3279,8 +3279,8 @@ fn read_north_up_float32_geotiff(path: &Path) -> Result<(PhaseGridSpec, Vec<f32>
         ));
     }
     let mut pixels = Vec::with_capacity(total_px);
-    for chunk in raw_bytes.chunks_exact(4) {
-        let arr: [u8; 4] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+    for chunk in raw_bytes.as_chunks::<4>().0 {
+        let arr: [u8; 4] = *chunk;
         let val = if le {
             f32::from_le_bytes(arr)
         } else {
@@ -3291,7 +3291,7 @@ fn read_north_up_float32_geotiff(path: &Path) -> Result<(PhaseGridSpec, Vec<f32>
 
     let mut epsg_code: Option<u64> = None;
     if let Some(ref keys) = geokeys {
-        for chunk in keys.chunks_exact(4).skip(1) {
+        for chunk in keys.as_chunks::<4>().0.iter().skip(1) {
             if (chunk[0] == 2048 || chunk[0] == 3072) && chunk[1] == 0 {
                 epsg_code = Some(chunk[3]);
                 if chunk[0] == 3072 {

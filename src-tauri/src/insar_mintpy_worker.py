@@ -3519,6 +3519,8 @@ def _mode_run_stage_impl(cfg: dict[str, Any]) -> dict[str, Any]:
         pre_inversion_closure_qc = run_pre_inversion_phase_closure_qc(
             mintpy_dir,
             fail_on_anomaly=bool(cfg.get("fail_on_phase_closure_anomaly", False)),
+            cfg_path=cfg_path,
+            unwrap_error_method=cfg.get("unwrap_error_method"),
         )
     if step == "reference_point":
         effective_cfg, temp_cfg = maybe_prepare_reference_point_cfg(mintpy_dir, cfg_path)
@@ -3937,7 +3939,36 @@ def _extract_ifgram_stack_grid_spec(h5: Any, height: int, width: int) -> dict[st
     }
 
 
-def _select_active_unwrap_dataset(h5: Any) -> str:
+def _select_active_unwrap_dataset(
+    h5: Any,
+    *,
+    cfg_path: Path | None = None,
+    unwrap_error_method: str | None = None,
+) -> str:
+    active_method: str | None = None
+    if unwrap_error_method is not None and str(unwrap_error_method).strip():
+        active_method = str(unwrap_error_method).strip()
+    elif cfg_path is not None and cfg_path.is_file():
+        active_method = read_unwrap_method_from_cfg(cfg_path)
+
+    if active_method is not None:
+        expected_ds = expected_unwrap_dataset_name(active_method)
+        if expected_ds is not None:
+            if expected_ds in h5:
+                return expected_ds
+            if "unwrapPhase" in h5:
+                return "unwrapPhase"
+            raise WorkerError(
+                "PHASE_CLOSURE_DATASET_MISSING",
+                f"ifgramStack.h5 is missing expected unwrap dataset {expected_ds} (or fallback unwrapPhase) for method {active_method!r}.",
+            )
+        if "unwrapPhase" in h5:
+            return "unwrapPhase"
+        raise WorkerError(
+            "PHASE_CLOSURE_DATASET_MISSING",
+            f"ifgramStack.h5 must contain unwrapPhase for unwrap method {active_method!r}.",
+        )
+
     for ds_name in PHASE_CLOSURE_UNWRAP_PRECEDENCE:
         if ds_name in h5:
             return ds_name
@@ -3986,10 +4017,13 @@ def compute_ifgram_stack_phase_closure_qc(
     coherence_threshold: float = PHASE_CLOSURE_COHERENCE_MIN,
     min_valid_pixels: int = PHASE_CLOSURE_MIN_VALID_PIXELS,
     closure_warn_rad: float = PHASE_CLOSURE_WARN_RAD,
+    cfg_path: Path | None = None,
+    unwrap_error_method: str | None = None,
 ) -> dict[str, Any]:
     """Compute pre-inversion wrapped phase triplet closure QC from MintPy `ifgramStack.h5`.
 
-    Prefers corrected unwrap datasets when present, streams HDF5 pairs in bounded row strips
+    Selects the active unwrap dataset matching the MintPy configuration (falling back to
+    corrected-dataset precedence only when cfg is absent), streams HDF5 pairs in bounded row strips
     with an LRU pair cache (never preloading the whole stack), validates `REF_Y`/`REF_X`
     strictly across all 3 edges (falling back to deterministic per-triplet re-referencing when
     `REF_Y`/`REF_X` is unset, NaN, or low-coherence on any edge), and handles standard full-frame
@@ -4011,7 +4045,11 @@ def compute_ifgram_stack_phase_closure_qc(
                 "PHASE_CLOSURE_DATASET_MISSING",
                 "ifgramStack.h5 must contain unwrapPhase, coherence, and date datasets.",
             )
-        unw_ds_name = _select_active_unwrap_dataset(h5)
+        unw_ds_name = _select_active_unwrap_dataset(
+            h5,
+            cfg_path=cfg_path,
+            unwrap_error_method=unwrap_error_method,
+        )
         unw_ds = h5[unw_ds_name]
         coh_ds = h5["coherence"]
         if unw_ds.ndim != 3 or coh_ds.shape != unw_ds.shape:
@@ -4271,6 +4309,8 @@ def run_pre_inversion_phase_closure_qc(
     mintpy_dir: Path,
     *,
     fail_on_anomaly: bool = False,
+    cfg_path: Path | None = None,
+    unwrap_error_method: str | None = None,
 ) -> dict[str, Any] | None:
     """Run wrapped phase triplet closure QC before MintPy `invert_network` and persist JSON atomically.
 
@@ -4280,8 +4320,13 @@ def run_pre_inversion_phase_closure_qc(
     ifgram_path = mintpy_dir / "inputs" / "ifgramStack.h5"
     if ifgram_path.is_symlink() or not ifgram_path.is_file():
         return None
+    qc_kwargs: dict[str, Any] = {}
+    if cfg_path is not None:
+        qc_kwargs["cfg_path"] = cfg_path
+    if unwrap_error_method is not None:
+        qc_kwargs["unwrap_error_method"] = unwrap_error_method
     try:
-        report = compute_ifgram_stack_phase_closure_qc(ifgram_path)
+        report = compute_ifgram_stack_phase_closure_qc(ifgram_path, **qc_kwargs)
     except WorkerError as we:
         if fail_on_anomaly:
             raise
@@ -4365,11 +4410,21 @@ def mode_phase_closure_qc(cfg: dict[str, Any]) -> dict[str, Any]:
             "PHASE_CLOSURE_INVALID_CONFIG",
             f"Invalid phase_closure_qc threshold parameter: {exc}",
         ) from exc
+    cfg_path_raw = str(cfg.get("cfg_path") or "").strip()
+    resolved_cfg_path: Path | None = Path(cfg_path_raw) if cfg_path_raw else None
+    if resolved_cfg_path is None:
+        mintpy_dir_raw = str(cfg.get("mintpy_dir") or "").strip()
+        if mintpy_dir_raw:
+            candidate_cfg = Path(mintpy_dir_raw) / "smallbaselineApp.cfg"
+            if candidate_cfg.is_file():
+                resolved_cfg_path = candidate_cfg
     report = compute_ifgram_stack_phase_closure_qc(
         ifgram_path,
         coherence_threshold=coh_thr,
         min_valid_pixels=min_px,
         closure_warn_rad=warn_rad,
+        cfg_path=resolved_cfg_path,
+        unwrap_error_method=cfg.get("unwrap_error_method"),
     )
     return {"ok": True, "phase_closure_qc": report}
 

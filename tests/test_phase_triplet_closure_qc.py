@@ -337,6 +337,145 @@ class WrappedPhaseTripletClosureTests(unittest.TestCase):
             self.assertLess(res["phase_closure_median_rad"], 1e-5)
             self.assertEqual(res["bad_pair_rankings"], [])
 
+    def test_active_unwrap_method_from_cfg_ignores_stale_corrected_datasets(self) -> None:
+        import contextlib
+        import sys
+        import tempfile
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "mintpy"
+            (mintpy_dir / "inputs").mkdir(parents=True)
+            h5_path = mintpy_dir / "inputs" / "ifgramStack.h5"
+            h, w = 20, 20
+            coh = np.full((3, h, w), 0.85, dtype=np.float32)
+
+            # Stale unwrapPhase_bridging_phaseClosure has a large non-uniform closure anomaly.
+            unw_stale = np.zeros((3, h, w), dtype=np.float32)
+            unw_stale[0, 2:, :] = 1.80
+
+            # Active unwrapPhase_bridging is clean (zero closure residual everywhere).
+            unw_bridging = np.zeros((3, h, w), dtype=np.float32)
+            unw_bridging[0, :, :] = 0.25
+            unw_bridging[1, :, :] = 0.40
+            unw_bridging[2, :, :] = 0.65
+
+            # Raw unwrapPhase has its own distinct non-uniform closure anomaly.
+            unw_raw = np.zeros((3, h, w), dtype=np.float32)
+            unw_raw[0, 2:, :] = 1.50
+
+            dates_arr = np.array(
+                [
+                    [b"20250101", b"20250113"],
+                    [b"20250113", b"20250125"],
+                    [b"20250101", b"20250125"],
+                ]
+            )
+            drop_arr = np.array([True, True, True])
+            attrs = {
+                "EPSG": "4326",
+                "X_FIRST": "100.0",
+                "Y_FIRST": "30.0",
+                "X_STEP": "0.001",
+                "Y_STEP": "-0.001",
+                "REF_Y": "0",
+                "REF_X": "0",
+            }
+
+            cfg_bridging = mintpy_dir / "smallbaselineApp_bridging.cfg"
+            cfg_bridging.write_text("mintpy.unwrapError.method = bridging\n", encoding="utf-8")
+            cfg_no = mintpy_dir / "smallbaselineApp_no.cfg"
+            cfg_no.write_text("mintpy.unwrapError.method = no\n", encoding="utf-8")
+
+            @contextlib.contextmanager
+            def _h5_env():
+                if h5py is not None:
+                    with h5py.File(h5_path, "w") as h5:
+                        for k, v in attrs.items():
+                            h5.attrs[k] = v
+                        h5.create_dataset("date", data=dates_arr)
+                        h5.create_dataset("dropIfgram", data=drop_arr)
+                        h5.create_dataset("unwrapPhase", data=unw_raw)
+                        h5.create_dataset("unwrapPhase_bridging", data=unw_bridging)
+                        h5.create_dataset("unwrapPhase_bridging_phaseClosure", data=unw_stale)
+                        h5.create_dataset("coherence", data=coh)
+                    yield
+                else:
+                    h5_path.write_bytes(b"fake-h5")
+                    datasets = {
+                        "date": dates_arr,
+                        "dropIfgram": drop_arr,
+                        "unwrapPhase": unw_raw,
+                        "unwrapPhase_bridging": unw_bridging,
+                        "unwrapPhase_bridging_phaseClosure": unw_stale,
+                        "coherence": coh,
+                    }
+
+                    class _FakeH5File:
+                        def __init__(self, _p: Path, _m: str = "r") -> None:
+                            self.attrs = attrs
+
+                        def __enter__(self) -> "_FakeH5File":
+                            return self
+
+                        def __exit__(self, *_a: object) -> None:
+                            return None
+
+                        def __contains__(self, key: str) -> bool:
+                            return key in datasets
+
+                        def __getitem__(self, key: str) -> "np.ndarray":
+                            return datasets[key]
+
+                    fake_mod = types.ModuleType("h5py")
+                    fake_mod.File = _FakeH5File  # type: ignore[attr-defined]
+                    prev = sys.modules.get("h5py")
+                    sys.modules["h5py"] = fake_mod
+                    try:
+                        yield
+                    finally:
+                        if prev is None:
+                            sys.modules.pop("h5py", None)
+                        else:
+                            sys.modules["h5py"] = prev
+
+            with _h5_env():
+                # 1. method = bridging must inspect ONLY unwrapPhase_bridging and pass even with fail_on_anomaly=True.
+                res_bridging = WORKER.run_pre_inversion_phase_closure_qc(
+                    mintpy_dir,
+                    fail_on_anomaly=True,
+                    cfg_path=cfg_bridging,
+                )
+                self.assertIsNotNone(res_bridging)
+                self.assertEqual(res_bridging["unwrap_dataset"], "unwrapPhase_bridging")
+                self.assertFalse(res_bridging["exceeds_threshold"])
+                self.assertLess(res_bridging["phase_closure_median_rad"], 1e-5)
+
+                # 2. method = no must inspect ONLY unwrapPhase (ignoring both stale corrected datasets).
+                res_no = WORKER.compute_ifgram_stack_phase_closure_qc(
+                    h5_path,
+                    cfg_path=cfg_no,
+                )
+                self.assertEqual(res_no["unwrap_dataset"], "unwrapPhase")
+                self.assertTrue(res_no["exceeds_threshold"])
+                self.assertAlmostEqual(res_no["phase_closure_median_rad"], 1.50, places=2)
+
+                with self.assertRaises(WORKER.WorkerError) as cm:
+                    WORKER.run_pre_inversion_phase_closure_qc(
+                        mintpy_dir,
+                        fail_on_anomaly=True,
+                        cfg_path=cfg_no,
+                    )
+                self.assertEqual(cm.exception.code, "MINTPY_PHASE_CLOSURE_ANOMALY")
+
+                # 3. Without cfg_path / unwrap_error_method, fallback still uses precedence.
+                res_fallback = WORKER.compute_ifgram_stack_phase_closure_qc(h5_path)
+                self.assertEqual(
+                    res_fallback["unwrap_dataset"],
+                    "unwrapPhase_bridging_phaseClosure",
+                )
+                self.assertTrue(res_fallback["exceeds_threshold"])
+
 
 if __name__ == "__main__":
     unittest.main()
