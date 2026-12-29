@@ -1520,6 +1520,19 @@ fn compact_source_entry(item: Value) -> Value {
             out.insert("accounts".to_owned(), v);
         }
     }
+    if let Some(rid) = out.get("resource_id").and_then(Value::as_str) {
+        if let Some(summary) = insar_core::decision_axes::source_summary(rid) {
+            out.insert(
+                "product_level_note_zh".to_owned(),
+                Value::String(summary.product_level_note_zh),
+            );
+            out.insert("auth_tier".to_owned(), Value::String(summary.auth_tier));
+            if let Some(insar_capable) = summary.insar_phase_capable {
+                out.insert("insar_phase_capable".to_owned(), Value::Bool(insar_capable));
+            }
+            out.insert("decision_axes".to_owned(), json!(summary.decision_axes));
+        }
+    }
     Value::Object(out)
 }
 
@@ -1552,5 +1565,83 @@ mod nisar_schema_tests {
         assert!(desc.contains("FULL"));
         assert!(desc.contains("PARTIAL"));
         assert!(desc.contains("science.nisar.s.ssar.rslc.v1"));
+    }
+
+    #[test]
+    fn compact_source_entry_enriches_decision_axes_for_sar_and_optical() {
+        let s1 = compact_source_entry(json!({
+            "resource_id": "science.sentinel-1.standard.v1",
+            "display_name_zh": "Sentinel-1",
+            "family": "sar",
+            "availability": "available",
+        }));
+        assert!(s1["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("SLC"));
+        assert!(s1["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("GRD"));
+        assert_eq!(s1["auth_tier"], "earthdata_required");
+        assert!(s1["decision_axes"].as_array().unwrap().len() >= 3);
+
+        let burst = compact_source_entry(json!({
+            "resource_id": "science.sentinel-1.slc-burst.v1",
+            "display_name_zh": "Sentinel-1 SLC-Burst",
+            "family": "sar",
+            "availability": "available",
+        }));
+        assert_eq!(burst["insar_phase_capable"], true);
+
+        let landsat = compact_source_entry(json!({
+            "resource_id": "science.landsat.c2-l2.v1",
+            "display_name_zh": "Landsat C2 L2",
+            "family": "optical",
+            "availability": "available",
+        }));
+        assert_eq!(landsat["auth_tier"], "usgs_m2m_or_public_stac");
+        assert!(landsat["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("GEE"));
+
+        let gee_l9 = compact_source_entry(json!({
+            "resource_id": "science.gee.landsat9.v1",
+            "display_name_zh": "GEE Landsat 9",
+            "family": "optical",
+            "availability": "available",
+        }));
+        assert_eq!(gee_l9["auth_tier"], "gee_cloud_project_required");
+        assert!(gee_l9["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("不可直接传给 search_start"));
+
+        let alos1 = compact_source_entry(json!({
+            "resource_id": "science.alos.palsar.v1",
+            "display_name_zh": "ALOS PALSAR",
+            "family": "sar",
+            "availability": "available",
+        }));
+        assert_eq!(alos1["auth_tier"], "earthdata_required");
+        assert!(alos1["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("不可干涉"));
+
+        let hls = compact_source_entry(json!({
+            "resource_id": "science.hls.l30.v2",
+            "display_name_zh": "HLS L30",
+            "family": "optical",
+            "availability": "available",
+        }));
+        assert_eq!(hls["auth_tier"], "public_stac");
+
+        assert!(crate::run::safe_value(&s1).is_ok());
+        assert!(crate::run::safe_value(&landsat).is_ok());
+        assert!(crate::run::safe_value(&gee_l9).is_ok());
+        assert!(crate::run::safe_value(&alos1).is_ok());
+        assert!(crate::run::safe_value(&hls).is_ok());
     }
 }
