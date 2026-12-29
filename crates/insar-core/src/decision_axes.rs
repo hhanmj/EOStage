@@ -20,6 +20,17 @@ pub enum ClarificationLevel {
     AskBeforeSearch,
 }
 
+/// Whether the user has already answered or dismissed a scientific retrieval
+/// clarification question in this run.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalQuestionState {
+    #[default]
+    Unasked,
+    Answered,
+    Dismissed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DecisionChoice {
     pub value: String,
@@ -105,7 +116,7 @@ pub fn purpose_axis() -> DecisionAxis {
                 value: "surface_water_backscatter".to_owned(),
                 label_zh: "地表水体、洪涝与后向散射变化".to_owned(),
                 description_zh: "派生 Sentinel-1 GRD（仅幅度无相位，不可用于 InSAR 干涉）或结合光学地表反射率产品。".to_owned(),
-                auth_tier: "earthdata_or_gee".to_owned(),
+                auth_tier: "earthdata_or_gee_project".to_owned(),
                 product_class: "sar_amplitude_or_optical".to_owned(),
                 insar_phase_capable: Some(false),
                 recommended_for: vec_str(&["洪涝监测", "水体提取", "地物分类", "后向散射强度"]),
@@ -113,8 +124,8 @@ pub fn purpose_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "optical_monitoring".to_owned(),
                 label_zh: "光学植被、真彩色与热红外监测".to_owned(),
-                description_zh: "派生 Sentinel-2 L2A（10m）、Landsat C2 L2（30m 含热红外）或 GEE 云端时序产品。".to_owned(),
-                auth_tier: "public_stac_or_usgs_or_gee".to_owned(),
+                description_zh: "派生 Sentinel-2 L2A（10m）、Landsat C2 L2（30m 含热红外）或 GEE 云端时序分析。".to_owned(),
+                auth_tier: "public_stac_or_usgs_or_gee_project".to_owned(),
                 product_class: "optical_surface_reflectance".to_owned(),
                 insar_phase_capable: None,
                 recommended_for: vec_str(&["NDVI", "地物分类", "真彩色底图", "地表温度"]),
@@ -122,7 +133,7 @@ pub fn purpose_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "multi_sensor_inventory".to_owned(),
                 label_zh: "多源可用数据盘点对比".to_owned(),
-                description_zh: "并列对比 SAR（明确区分 SLC 与 GRD）与光学路线（Sentinel-2、Landsat C2 及 GEE 云端）。".to_owned(),
+                description_zh: "并列对比 SAR（明确区分 SLC 与 GRD）与光学路线（Sentinel-2、Landsat C2 及 GEE 云端工具集）。".to_owned(),
                 auth_tier: "mixed".to_owned(),
                 product_class: "inventory".to_owned(),
                 insar_phase_capable: None,
@@ -161,7 +172,7 @@ pub fn sar_product_level_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "NISAR_RSLC_GSLC_GUNW".to_owned(),
                 label_zh: "NISAR RSLC / GSLC / GUNW".to_owned(),
-                description_zh: "L 与 S 双波段新一代 SAR；RSLC 保留复数相位，大区域推荐子集裁剪（L 波段 Earthdata，S 波段 Bhoonidhi）。".to_owned(),
+                description_zh: "L 与 S 波段新一代 SAR：RSLC 与 GSLC 保留复数相位可用于干涉计算，GUNW 为已解缠干涉相位产品。统一检索目前仅查 L1 RSLC（L2 GSLC 与 GUNW 走 nisar_products 扩展检索）。".to_owned(),
                 auth_tier: "earthdata_or_bhoonidhi".to_owned(),
                 product_class: "sar_nisar".to_owned(),
                 insar_phase_capable: Some(true),
@@ -180,7 +191,7 @@ pub fn sar_product_level_axis() -> DecisionAxis {
                 value: "GRD".to_owned(),
                 label_zh: "Sentinel-1 GRD（仅幅度，不可干涉）".to_owned(),
                 description_zh: "仅含幅度信息、已丢弃复数相位，不可用于 InSAR 干涉测形变；适合洪涝、水体与后向散射分类。".to_owned(),
-                auth_tier: "earthdata_or_gee".to_owned(),
+                auth_tier: "earthdata_or_gee_project".to_owned(),
                 product_class: "sar_grd".to_owned(),
                 insar_phase_capable: Some(false),
                 recommended_for: vec_str(&["洪涝提取", "水体监测", "强度变化", "土地覆盖"]),
@@ -209,7 +220,7 @@ pub fn sar_sensor_family_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "nisar".to_owned(),
                 label_zh: "NISAR（L 与 S 波段）".to_owned(),
-                description_zh: "提供 RSLC、GSLC、GUNW 等产品；L 波段走 Earthdata（支持 AOI 子集），S 波段走 Bhoonidhi。".to_owned(),
+                description_zh: "统一检索支持 L1 RSLC（L 波段走 Earthdata 支持 AOI 子集，S 波段走 Bhoonidhi）；L2 GSLC 与 GUNW 走 nisar_products 扩展检索。".to_owned(),
                 auth_tier: "earthdata_or_bhoonidhi".to_owned(),
                 product_class: "sar_nisar".to_owned(),
                 insar_phase_capable: Some(true),
@@ -239,7 +250,7 @@ pub fn optical_sensor_route_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "sentinel-2-l2a".to_owned(),
                 label_zh: "Sentinel-2 L2A（10m 整景下载）".to_owned(),
-                description_zh: "10m 地表反射率，适合城区细节与植被监测；CDSE 需账号，MPC 与 Earth Search 公开 STAC 镜像可免账号检索。".to_owned(),
+                description_zh: "10m 地表反射率，不含热红外波段；CDSE 需账号，MPC 与 Earth Search 公开 STAC 镜像可免账号检索。".to_owned(),
                 auth_tier: "public_stac_or_cdse".to_owned(),
                 product_class: "optical_sr_l2a".to_owned(),
                 insar_phase_capable: None,
@@ -257,8 +268,8 @@ pub fn optical_sensor_route_axis() -> DecisionAxis {
             DecisionChoice {
                 value: "gee-cloud-optical".to_owned(),
                 label_zh: "GEE 云端 L8 / L9 C2 T1 L2 与 S2 SR".to_owned(),
-                description_zh: "免下载原始整包、直接云端合成与时序统计（适合大范围或快速出图，不占本地大磁盘空间）。".to_owned(),
-                auth_tier: "gee_cloud_no_raw_download".to_owned(),
+                description_zh: "免下载原始整包、免 USGS 与 Earthdata 账号（需配置 GEE 云项目凭据，走 gee_* 云端工具集执行，不直接调用 search_start）。".to_owned(),
+                auth_tier: "gee_cloud_project_required".to_owned(),
                 product_class: "optical_cloud_l2".to_owned(),
                 insar_phase_capable: None,
                 recommended_for: vec_str(&["免下整包", "云端合成", "长时序统计"]),
@@ -352,7 +363,7 @@ pub fn for_catalog(_capabilities: &Value) -> Value {
             "defaulted_request_behavior": "disclose_assumptions_and_alternatives",
             "grd_insar_phase_capable": false,
             "slc_insar_phase_capable": true,
-            "landsat_auth_note_zh": "Landsat Collection 2 L2 整景下载中 USGS M2M 渠道需账号；MPC 与 Earth Search 公开 STAC 镜像可免 USGS 账号检索；GEE 云端 Landsat 8 与 9 C2 T1 L2 适合免下载云端分析。",
+            "landsat_auth_note_zh": "Landsat Collection 2 L2 整景下载中 USGS M2M 渠道需账号；MPC 与 Earth Search 公开 STAC 镜像可免 USGS 账号检索；GEE 云端路线免下载原始整包与 USGS/Earthdata 账号（需配置 GEE 云项目凭据，走 gee_* 工具集分析）。",
         }
     })
 }
@@ -360,18 +371,10 @@ pub fn for_catalog(_capabilities: &Value) -> Value {
 /// Concise source-level decision metadata for `source_list`.
 pub fn source_summary(resource_id: &str) -> Option<SourceDecisionSummary> {
     let summary = match resource_id {
-        "science.sentinel-1.standard.v1" | "science.sentinel-1.slc.v1" => SourceDecisionSummary {
-            product_level_note_zh: if resource_id.ends_with(".slc.v1") {
-                "SLC 保留复数相位，可用于 InSAR 干涉与形变测量（需 Earthdata 账号）。".to_owned()
-            } else {
-                "含 SLC（保留复数相位，可用于 InSAR 干涉）与 GRD（仅幅度无相位，不可用于 InSAR，适合洪涝、水体与后向散射分类）。".to_owned()
-            },
+        "science.sentinel-1.standard.v1" => SourceDecisionSummary {
+            product_level_note_zh: "含 SLC（保留复数相位，可用于 InSAR 干涉）与 GRD（仅幅度无相位，不可用于 InSAR，适合洪涝、水体与后向散射分类）。".to_owned(),
             auth_tier: "earthdata_required".to_owned(),
-            insar_phase_capable: if resource_id.ends_with(".slc.v1") {
-                Some(true)
-            } else {
-                None
-            },
+            insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "sar_product_level", "sar_sensor_family", "time_window"]),
         },
         "science.sentinel-1.slc-burst.v1" => SourceDecisionSummary {
@@ -381,7 +384,7 @@ pub fn source_summary(resource_id: &str) -> Option<SourceDecisionSummary> {
             decision_axes: vec_str(&["purpose", "sar_product_level", "sar_sensor_family", "time_window"]),
         },
         "science.nisar.l.rslc.provisional.v1" => SourceDecisionSummary {
-            product_level_note_zh: "NISAR L 波段 RSLC、GSLC、GUNW；保留复数相位，可用于 InSAR 形变，大区域推荐 AOI 子集裁剪。".to_owned(),
+            product_level_note_zh: "NISAR L 波段 L1 RSLC（保留复数相位，可用于 InSAR 形变，大区域推荐 AOI 子集裁剪；统一检索固定仅查 L1 RSLC，L2 GSLC 与 GUNW 请走 nisar_products 扩展检索）。".to_owned(),
             auth_tier: "earthdata_required".to_owned(),
             insar_phase_capable: Some(true),
             decision_axes: vec_str(&["purpose", "sar_product_level", "sar_sensor_family", "time_window"]),
@@ -398,39 +401,51 @@ pub fn source_summary(resource_id: &str) -> Option<SourceDecisionSummary> {
             insar_phase_capable: Some(true),
             decision_axes: vec_str(&["purpose", "sar_product_level", "sar_sensor_family", "time_window"]),
         },
+        "science.alos.palsar.v1" => SourceDecisionSummary {
+            product_level_note_zh: "ALOS-1 PALSAR（L 波段）；含保留复数相位的 L1.1 与仅幅度不可干涉的 L1.5、RTC_LOW_RES、RTC_HI_RES、KMZ 产品（需 Earthdata 账号）。".to_owned(),
+            auth_tier: "earthdata_required".to_owned(),
+            insar_phase_capable: None,
+            decision_axes: vec_str(&["purpose", "sar_product_level", "sar_sensor_family", "time_window"]),
+        },
         "science.sentinel-2.l2a.v1" => SourceDecisionSummary {
-            product_level_note_zh: "10m 地表反射率整景下载；CDSE 需账号，MPC 与 Earth Search 公开 STAC 镜像可免账号检索。".to_owned(),
+            product_level_note_zh: "10m 地表反射率整景下载，不含热红外波段；CDSE 需账号，MPC 与 Earth Search 公开 STAC 镜像可免账号检索。".to_owned(),
             auth_tier: "public_stac_or_cdse".to_owned(),
             insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
         },
         "science.sentinel-2.l1c.v1" => SourceDecisionSummary {
-            product_level_note_zh: "10m 大气表观反射率整景下载（CDSE 渠道，未做大气校正）。".to_owned(),
+            product_level_note_zh: "10m 大气表观反射率整景下载（CDSE 渠道，未做大气校正，不含热红外波段）。".to_owned(),
             auth_tier: "cdse_or_public".to_owned(),
             insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
         },
         "science.landsat.c2-l2.v1" => SourceDecisionSummary {
-            product_level_note_zh: "30m 含热红外 Collection 2 Level-2 整景下载；USGS M2M 需账号，MPC 与 Earth Search 镜像免 USGS 账号检索；免下载云端分析可选 GEE。".to_owned(),
+            product_level_note_zh: "30m 含热红外 Collection 2 Level-2 整景下载；USGS M2M 需账号，MPC 与 Earth Search 镜像免 USGS 账号检索；免下载云端分析请走 GEE 云端工具集。".to_owned(),
             auth_tier: "usgs_m2m_or_public_stac".to_owned(),
             insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
         },
+        "science.hls.l30.v2" | "science.hls.s30.v2" => SourceDecisionSummary {
+            product_level_note_zh: "HLS 30m 协调 Landsat 与 Sentinel-2 地表反射率产品（公开 STAC 镜像免账号检索）。".to_owned(),
+            auth_tier: "public_stac".to_owned(),
+            insar_phase_capable: None,
+            decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
+        },
         "science.gee.landsat8.v1" | "science.gee.landsat9.v1" => SourceDecisionSummary {
-            product_level_note_zh: "GEE 云端 Landsat 8 与 9 Collection 2 T1 L2；免下载原始整包，适合云端时序分析与合成。".to_owned(),
-            auth_tier: "gee_cloud_no_raw_download".to_owned(),
+            product_level_note_zh: "GEE 云端 Landsat 8 与 9 C2 T1 L2；免下载原始整包、免 USGS 与 Earthdata 账号（需配置 GEE 云项目凭据）；不可直接传给 search_start，请走 gee_* 云端工具集。".to_owned(),
+            auth_tier: "gee_cloud_project_required".to_owned(),
             insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
         },
         "science.gee.s2-sr.v1" => SourceDecisionSummary {
-            product_level_note_zh: "GEE 云端 Sentinel-2 SR 地表反射率；免下载原始整包，适合云端合成与时序统计。".to_owned(),
-            auth_tier: "gee_cloud_no_raw_download".to_owned(),
+            product_level_note_zh: "GEE 云端 Sentinel-2 SR；免下载原始整包（需配置 GEE 云项目凭据）；不可直接传给 search_start，请走 gee_* 云端工具集。".to_owned(),
+            auth_tier: "gee_cloud_project_required".to_owned(),
             insar_phase_capable: None,
             decision_axes: vec_str(&["purpose", "optical_sensor_route", "time_window"]),
         },
         "science.gee.s1-grd.v1" => SourceDecisionSummary {
-            product_level_note_zh: "GEE 云端 Sentinel-1 GRD；仅幅度无相位，不可用于 InSAR 干涉，适合水体、洪涝与分类时序。".to_owned(),
-            auth_tier: "gee_cloud_no_raw_download".to_owned(),
+            product_level_note_zh: "GEE 云端 Sentinel-1 GRD；仅幅度无相位，不可用于 InSAR 干涉，适合水体、洪涝与分类时序；需配置 GEE 云项目凭据并走 gee_* 云端工具集。".to_owned(),
+            auth_tier: "gee_cloud_project_required".to_owned(),
             insar_phase_capable: Some(false),
             decision_axes: vec_str(&["purpose", "sar_product_level", "time_window"]),
         },
@@ -470,38 +485,91 @@ fn has_four_digit_year(text: &str) -> bool {
     false
 }
 
+fn has_numeric_relative_window_zh(lower: &str) -> bool {
+    for prefix in ["最近", "过去", "近"] {
+        let mut rest = lower;
+        while let Some(pos) = rest.find(prefix) {
+            let after = rest[pos + prefix.len()..].trim_start();
+            rest = &rest[pos + prefix.len()..];
+            let mut chars = after.chars().peekable();
+            let mut saw_num = false;
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '一' | '二'
+                            | '两'
+                            | '三'
+                            | '四'
+                            | '五'
+                            | '六'
+                            | '七'
+                            | '八'
+                            | '九'
+                            | '十'
+                            | '半'
+                    )
+                {
+                    saw_num = true;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !saw_num {
+                continue;
+            }
+            let unit_tail: String = chars.collect::<String>();
+            let unit_trimmed = unit_tail.trim_start();
+            if ["个月", "月", "年", "周", "天", "日"]
+                .iter()
+                .any(|u| unit_trimmed.starts_with(u))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_numeric_relative_window_en(lower: &str) -> bool {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for win in tokens.windows(3) {
+        if matches!(win[0], "last" | "past")
+            && win[1].bytes().all(|b| b.is_ascii_digit())
+            && matches!(
+                win[2],
+                "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_relative_time_window(lower: &str) -> bool {
     contains_any(
         lower,
         &[
             "最近",
-            "近一年",
-            "近1年",
-            "近半年",
-            "近6个月",
-            "近六个月",
-            "近三个月",
-            "近3个月",
-            "近一月",
-            "近1个月",
-            "近30天",
-            "本月",
-            "上个月",
-            "上月",
             "今年",
             "去年",
             "前年",
+            "本月",
+            "上个月",
+            "上月",
             "recent",
             "last month",
             "last year",
-            "last 6",
-            "last 3",
             "past year",
-            "past 6",
-            "past 3",
             "this year",
         ],
-    )
+    ) || has_numeric_relative_window_zh(lower)
+        || has_numeric_relative_window_en(lower)
 }
 
 fn user_requests_defaults(lower: &str) -> bool {
@@ -534,6 +602,8 @@ fn user_specifies_sar_level_or_purpose(lower: &str) -> bool {
             "gunw",
             "l1.1",
             "l11",
+            "l1.5",
+            "rtc",
             "scansar",
             "disp-s1",
             "licsar",
@@ -553,6 +623,12 @@ fn user_specifies_sar_level_or_purpose(lower: &str) -> bool {
     )
 }
 
+fn contains_s2_token(lower: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "s2" || tok == "s2a" || tok == "s2b")
+}
+
 fn user_specifies_optical_route(lower: &str) -> bool {
     contains_any(
         lower,
@@ -562,6 +638,11 @@ fn user_specifies_optical_route(lower: &str) -> bool {
             "哨兵2",
             "哨兵-2",
             "哨兵二号",
+            "sentinel-3",
+            "sentinel3",
+            "哨兵3",
+            "哨兵-3",
+            "哨兵三号",
             "s2 l2a",
             "s2-l2a",
             "s2 l1c",
@@ -572,16 +653,85 @@ fn user_specifies_optical_route(lower: &str) -> bool {
             "hls",
             "l30",
             "s30",
+            "modis",
+            "ecostress",
+            "emit",
+            "enmap",
+            "viirs",
+            "black marble",
+            "worldcover",
+            "gaofen",
+            "高分",
+            "zy-3",
+            "zy3",
+            "资源三号",
             "gee",
             "earth engine",
         ],
     ) || contains_s2_token(lower)
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "gf1" | "gf2" | "gf3" | "gf6"))
 }
 
-fn contains_s2_token(lower: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok == "s2" || tok == "s2a" || tok == "s2b")
+fn is_auxiliary_data_only(lower: &str) -> bool {
+    let mentions_aux = contains_any(
+        lower,
+        &[
+            "dem",
+            "高程",
+            "地形",
+            "dsm",
+            "dtm",
+            "aw3d",
+            "srtm",
+            "cop30",
+            "cop90",
+            "fabdem",
+            "nasadem",
+            "aster",
+            "orbit",
+            "poeorb",
+            "resorb",
+            "精密轨道",
+            "定轨",
+            "星历",
+            "gacos",
+            "era5",
+            "ionex",
+            "电离层",
+            "对流层",
+        ],
+    );
+    if !mentions_aux {
+        return false;
+    }
+    let mentions_imagery = contains_any(
+        lower,
+        &[
+            "slc",
+            "grd",
+            "burst",
+            "rslc",
+            "gslc",
+            "gunw",
+            "sar数据",
+            "sar影像",
+            "雷达数据",
+            "雷达影像",
+            "光学",
+            "optical",
+            "sentinel-2",
+            "sentinel2",
+            "landsat",
+            "modis",
+            "ecostress",
+            "emit",
+            "sentinel-3",
+            "hls",
+        ],
+    );
+    !mentions_imagery
 }
 
 fn detect_sar_family(lower: &str) -> bool {
@@ -630,9 +780,21 @@ fn detect_optical_family(lower: &str) -> bool {
             "哨兵2",
             "哨兵-2",
             "哨兵二号",
+            "sentinel-3",
+            "sentinel3",
+            "哨兵3",
+            "哨兵-3",
+            "哨兵三号",
             "landsat",
             "陆地卫星",
             "hls",
+            "modis",
+            "ecostress",
+            "emit",
+            "enmap",
+            "viirs",
+            "black marble",
+            "worldcover",
             "ndvi",
             "真彩色",
             "多光谱",
@@ -641,6 +803,84 @@ fn detect_optical_family(lower: &str) -> bool {
             "lst",
         ],
     ) || contains_s2_token(lower)
+}
+
+fn is_conceptual_question(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "什么是",
+            "是什么",
+            "为什么",
+            "怎么理解",
+            "有何区别",
+            "有什么区别",
+            "的区别",
+            "有哪些极化",
+            "什么模式",
+            "怎么选",
+            "如何选择",
+            "原理",
+            "科普",
+            "解释一下",
+            "介绍一下",
+            "讲讲",
+            "what is",
+            "how does",
+            "why ",
+            "explain",
+            "difference between",
+        ],
+    )
+}
+
+fn has_retrieval_intent(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "检索",
+            "搜索",
+            "查找",
+            "查询",
+            "搜一下",
+            "查一下",
+            "找一下",
+            "帮我搜",
+            "帮我查",
+            "帮我找",
+            "帮我下",
+            "下载",
+            "获取",
+            "盘点",
+            "有哪些数据",
+            "数据覆盖",
+            "可用",
+            "按默认",
+            "默认直接搜",
+            "search",
+            "find",
+            "query",
+            "fetch",
+            "download",
+            "inventory",
+            "list",
+            "available",
+        ],
+    )
+}
+
+fn is_non_retrieval_local_or_ui_action(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "裁剪本地",
+            "本地已有",
+            "地图上开启",
+            "图层预览",
+            "快视图叠加",
+            "切换底图",
+        ],
+    )
 }
 
 fn format_assumptions_hint_zh(
@@ -676,18 +916,8 @@ fn format_assumptions_hint_zh(
 
 fn build_default_sar_assumptions_and_alternatives(
     sar_level_assumed: &str,
+    limitation: Option<String>,
 ) -> (Vec<AssumptionEntry>, Vec<AlternativeRoute>) {
-    let limitation = if sar_level_assumed.eq_ignore_ascii_case("GRD") {
-        Some(
-            "默认 GRD 仅含幅度不含复数相位，不可用于 InSAR 干涉测量；如需形变监测请改搜 Sentinel-1 SLC 或 SLC-Burst。"
-                .to_owned(),
-        )
-    } else {
-        Some(
-            "若研究目的为洪涝水体或后向散射强度分类而非 InSAR 干涉，可改选轻量的 Sentinel-1 GRD 或 GEE 云端 S1 GRD。"
-                .to_owned(),
-        )
-    };
     let assumptions = vec![AssumptionEntry {
         axis_id: "sar_product_level".to_owned(),
         label_zh: "SAR 产品级别".to_owned(),
@@ -705,9 +935,9 @@ fn build_default_sar_assumptions_and_alternatives(
         },
         AlternativeRoute {
             axis_id: "sar_product_level".to_owned(),
-            choice_value: "NISAR_RSLC_GSLC_GUNW".to_owned(),
-            label_zh: "NISAR L 与 S 波段 RSLC".to_owned(),
-            description_zh: "L 波段支持 AOI 子集，S 波段经 Bhoonidhi 获取".to_owned(),
+            choice_value: "NISAR_RSLC".to_owned(),
+            label_zh: "NISAR L 与 S 波段 L1 RSLC".to_owned(),
+            description_zh: "L 波段支持 AOI 子集，S 波段经 Bhoonidhi 获取；L2 GSLC 与 GUNW 走 nisar_products 扩展检索".to_owned(),
             resource_ids: vec_str(&[
                 "science.nisar.l.rslc.provisional.v1",
                 "science.nisar.s.ssar.rslc.v1",
@@ -724,104 +954,172 @@ fn build_default_sar_assumptions_and_alternatives(
             axis_id: "sar_product_level".to_owned(),
             choice_value: "GRD".to_owned(),
             label_zh: "Sentinel-1 GRD".to_owned(),
-            description_zh: "仅幅度无相位，不可用于 InSAR，适合水体洪涝".to_owned(),
-            resource_ids: vec_str(&["science.sentinel-1.standard.v1", "science.gee.s1-grd.v1"]),
+            description_zh: "仅幅度无相位，不可用于 InSAR，适合水体洪涝（GEE 云端 S1 GRD 需走 gee_* 工具集）".to_owned(),
+            resource_ids: vec_str(&["science.sentinel-1.standard.v1"]),
         },
     ];
     (assumptions, alternatives)
 }
 
-fn build_default_optical_assumptions_and_alternatives(
-) -> (Vec<AssumptionEntry>, Vec<AlternativeRoute>) {
-    let assumptions = vec![AssumptionEntry {
+fn gee_cloud_optical_alternative() -> AlternativeRoute {
+    AlternativeRoute {
         axis_id: "optical_sensor_route".to_owned(),
-        label_zh: "光学传感器路线".to_owned(),
-        assumed_value: "Sentinel-2 L2A（10m 地表反射率）".to_owned(),
-        reason_zh: "未指定具体光学传感器时的默认高分辨率路线".to_owned(),
-        limitation_zh: Some(
-            "Sentinel-2 不含热红外波段；如需地表温度或更长历史存档，请改选 Landsat C2 L2（USGS M2M 需账号，MPC 与 Earth Search STAC 镜像免 USGS 账号）或 GEE 云端。".to_owned(),
+        choice_value: "gee-cloud-optical".to_owned(),
+        label_zh: "GEE 云端 Landsat 8 与 9 C2 T1 L2、S2 SR".to_owned(),
+        description_zh: "免下载原始整包、免 USGS 与 Earthdata 账号（需配置 GEE 云项目凭据，请激活 GEE 工具集调用 gee_catalog_search 与 gee_cloud_analyze，不直接传给 search_start）".to_owned(),
+        resource_ids: Vec::new(),
+    }
+}
+
+fn build_optical_assumptions_and_alternatives(
+    resource_id: &str,
+) -> (Vec<AssumptionEntry>, Vec<AlternativeRoute>) {
+    match resource_id {
+        "science.landsat.c2-l2.v1" => (
+            vec![AssumptionEntry {
+                axis_id: "optical_sensor_route".to_owned(),
+                label_zh: "光学获取路线".to_owned(),
+                assumed_value: "Landsat C2 L2（30m 整景下载）".to_owned(),
+                reason_zh: "已选择 30m 含热红外的 Landsat Collection 2 Level-2".to_owned(),
+                limitation_zh: Some(
+                    "USGS M2M 渠道需账号；MPC 与 Earth Search 公开 STAC 镜像可免 USGS 账号检索；免下载云端时序分析请改走 GEE 工具集（需配置 GEE 云项目凭据）。".to_owned(),
+                ),
+            }],
+            vec![
+                AlternativeRoute {
+                    axis_id: "optical_sensor_route".to_owned(),
+                    choice_value: "sentinel-2-l2a".to_owned(),
+                    label_zh: "Sentinel-2 L2A（10m 整景下载）".to_owned(),
+                    description_zh: "更高空间分辨率，不含热红外；MPC 与 Earth Search STAC 镜像免账号检索".to_owned(),
+                    resource_ids: vec_str(&["science.sentinel-2.l2a.v1"]),
+                },
+                gee_cloud_optical_alternative(),
+            ],
         ),
-    }];
-    let alternatives = vec![
-        AlternativeRoute {
-            axis_id: "optical_sensor_route".to_owned(),
-            choice_value: "landsat-c2-l2-download".to_owned(),
-            label_zh: "Landsat C2 L2 整景下载".to_owned(),
-            description_zh: "30m 含热红外；USGS M2M 需账号，MPC 与 Earth Search 镜像免账号检索"
-                .to_owned(),
-            resource_ids: vec_str(&["science.landsat.c2-l2.v1"]),
-        },
-        AlternativeRoute {
-            axis_id: "optical_sensor_route".to_owned(),
-            choice_value: "gee-cloud-optical".to_owned(),
-            label_zh: "GEE 云端 Landsat 8 与 9 C2 T1 L2、S2 SR".to_owned(),
-            description_zh: "免下载原始整包，适合云端时序分析与合成".to_owned(),
-            resource_ids: vec_str(&[
-                "science.gee.landsat8.v1",
-                "science.gee.landsat9.v1",
-                "science.gee.s2-sr.v1",
-            ]),
-        },
-    ];
-    (assumptions, alternatives)
+        "science.hls.l30.v2" | "science.hls.s30.v2" => (
+            vec![AssumptionEntry {
+                axis_id: "optical_sensor_route".to_owned(),
+                label_zh: "光学获取路线".to_owned(),
+                assumed_value: "HLS 30m 协调地表反射率".to_owned(),
+                reason_zh: "未指定具体光学路线时的默认协调产品".to_owned(),
+                limitation_zh: Some("不含热红外波段；如需更高分辨率可选 Sentinel-2 L2A（10m），如需热红外可选 Landsat C2 L2。".to_owned()),
+            }],
+            vec![
+                AlternativeRoute {
+                    axis_id: "optical_sensor_route".to_owned(),
+                    choice_value: "sentinel-2-l2a".to_owned(),
+                    label_zh: "Sentinel-2 L2A（10m）".to_owned(),
+                    description_zh: "10m 高分辨率地表反射率".to_owned(),
+                    resource_ids: vec_str(&["science.sentinel-2.l2a.v1"]),
+                },
+                AlternativeRoute {
+                    axis_id: "optical_sensor_route".to_owned(),
+                    choice_value: "landsat-c2-l2-download".to_owned(),
+                    label_zh: "Landsat C2 L2 整景下载".to_owned(),
+                    description_zh: "30m 含热红外；USGS M2M 需账号，MPC 与 Earth Search 镜像免账号检索".to_owned(),
+                    resource_ids: vec_str(&["science.landsat.c2-l2.v1"]),
+                },
+                gee_cloud_optical_alternative(),
+            ],
+        ),
+        _ => (
+            vec![AssumptionEntry {
+                axis_id: "optical_sensor_route".to_owned(),
+                label_zh: "光学传感器路线".to_owned(),
+                assumed_value: "Sentinel-2 L2A（10m 地表反射率）".to_owned(),
+                reason_zh: "未指定具体光学传感器时的默认高分辨率路线".to_owned(),
+                limitation_zh: Some(
+                    "Sentinel-2 不含热红外波段；如需地表温度或更长历史存档，请改选 Landsat C2 L2（USGS M2M 需账号，MPC 与 Earth Search STAC 镜像免 USGS 账号）或 GEE 云端工具集。".to_owned(),
+                ),
+            }],
+            vec![
+                AlternativeRoute {
+                    axis_id: "optical_sensor_route".to_owned(),
+                    choice_value: "landsat-c2-l2-download".to_owned(),
+                    label_zh: "Landsat C2 L2 整景下载".to_owned(),
+                    description_zh: "30m 含热红外；USGS M2M 需账号，MPC 与 Earth Search 镜像免账号检索".to_owned(),
+                    resource_ids: vec_str(&["science.landsat.c2-l2.v1"]),
+                },
+                gee_cloud_optical_alternative(),
+            ],
+        ),
+    }
 }
 
-fn has_retrieval_intent(lower: &str) -> bool {
-    contains_any(
-        lower,
-        &[
-            "检索",
-            "搜索",
-            "查找",
-            "查询",
-            "搜一下",
-            "查一下",
-            "找一下",
-            "搜",
-            "下载",
-            "获取",
-            "盘点",
-            "可用",
-            "有哪些数据",
-            "数据覆盖",
-            "search",
-            "find",
-            "query",
-            "fetch",
-            "download",
-            "inventory",
-            "list",
-            "available",
-        ],
-    )
-}
-
-fn is_conceptual_question(lower: &str) -> bool {
-    contains_any(
-        lower,
-        &[
-            "什么是",
-            "是什么",
-            "为什么",
-            "怎么理解",
-            "有何区别",
-            "有什么区别",
-            "原理",
-            "科普",
-            "解释一下",
-            "介绍一下",
-            "what is",
-            "how does",
-            "explain",
-            "difference between",
-        ],
-    )
+fn describe_sar_selection(
+    resource_id: &str,
+    processing_levels: &[String],
+) -> (String, Option<String>) {
+    let selects_grd = processing_levels
+        .iter()
+        .any(|l| l == "GRD" || l.starts_with("GRD_"))
+        || resource_id == "science.gee.s1-grd.v1";
+    let selects_alos1_non_phase = resource_id == "science.alos.palsar.v1"
+        && processing_levels.iter().any(|l| {
+            matches!(
+                l.as_str(),
+                "L1.5" | "RTC_LOW_RES" | "RTC_HI_RES" | "KMZ" | "L2.2"
+            )
+        });
+    if selects_grd {
+        (
+            "GRD（仅幅度）".to_owned(),
+            Some(
+                "默认 GRD 仅含幅度不含复数相位，不可用于 InSAR 干涉测形变；如需形变监测请改搜 Sentinel-1 SLC 或 SLC-Burst。"
+                    .to_owned(),
+            ),
+        )
+    } else if selects_alos1_non_phase {
+        (
+            format!("ALOS-1 PALSAR（{}）", processing_levels.join("、")),
+            Some(
+                "所选 ALOS-1 PALSAR 级别为幅度或地理编码产品，不含复数相位，不可用于 InSAR 干涉；如需干涉请改选 L1.1。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.sentinel-1.slc-burst.v1" {
+        (
+            "Sentinel-1 SLC-Burst（保留复数相位）".to_owned(),
+            Some(
+                "若研究目的为洪涝水体或后向散射强度分类而非 InSAR 干涉，可改选轻量的 Sentinel-1 GRD。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.nisar.l.rslc.provisional.v1" {
+        (
+            "NISAR L 波段 L1 RSLC（保留复数相位）".to_owned(),
+            Some(
+                "统一检索仅查 L1 RSLC；如需 L2 GSLC 或已解缠 GUNW 请走 nisar_products 扩展检索；若仅需水体与强度变化可改选 Sentinel-1 GRD。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.sentinel-1.standard.v1" && processing_levels.is_empty() {
+        (
+            "未限定 processing_levels（混合 SLC 与 GRD）".to_owned(),
+            Some(
+                "混合结果中包含 GRD（仅幅度无相位，不可用于 InSAR 干涉）与 SLC（保留复数相位）；请按研究目的明确筛选。"
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (
+            "Sentinel-1 SLC（保留复数相位）".to_owned(),
+            Some(
+                "若研究目的为洪涝水体或后向散射强度分类而非 InSAR 干涉，可改选轻量的 Sentinel-1 GRD（或通过 gee_* 工具集使用 GEE 云端 S1 GRD）。"
+                    .to_owned(),
+            ),
+        )
+    }
 }
 
 /// Deterministic clarity check on raw user retrieval text.
 pub fn assess_retrieval_clarity(user_text: &str) -> ClarificationAssessment {
     let lower = user_text.trim().to_ascii_lowercase();
-    if is_conceptual_question(&lower) && !has_retrieval_intent(&lower) {
+    if is_conceptual_question(&lower)
+        || is_non_retrieval_local_or_ui_action(&lower)
+        || !has_retrieval_intent(&lower)
+        || is_auxiliary_data_only(&lower)
+    {
         return ClarificationAssessment {
             level: ClarificationLevel::Proceed,
             detected_families: Vec::new(),
@@ -831,6 +1129,7 @@ pub fn assess_retrieval_clarity(user_text: &str) -> ClarificationAssessment {
             assumptions_markdown_hint_zh: None,
         };
     }
+
     let has_sar = detect_sar_family(&lower);
     let has_optical = detect_optical_family(&lower);
     let mut detected_families = Vec::new();
@@ -885,12 +1184,18 @@ pub fn assess_retrieval_clarity(user_text: &str) -> ClarificationAssessment {
     let mut proposed_assumptions = Vec::new();
     let mut alternatives = Vec::new();
     if has_sar && !has_sar_spec {
-        let (a, alt) = build_default_sar_assumptions_and_alternatives("SLC");
+        let (a, alt) = build_default_sar_assumptions_and_alternatives(
+            "SLC",
+            Some(
+                "若研究目的为洪涝水体或后向散射强度分类而非 InSAR 干涉，可改选轻量的 Sentinel-1 GRD（GRD 仅含幅度不含相位，不可用于 InSAR 干涉）。"
+                    .to_owned(),
+            ),
+        );
         proposed_assumptions.extend(a);
         alternatives.extend(alt);
     }
     if has_optical && !has_optical_spec {
-        let (a, alt) = build_default_optical_assumptions_and_alternatives();
+        let (a, alt) = build_optical_assumptions_and_alternatives("science.sentinel-2.l2a.v1");
         proposed_assumptions.extend(a);
         alternatives.extend(alt);
     }
@@ -921,22 +1226,42 @@ pub fn assess_retrieval_clarity(user_text: &str) -> ClarificationAssessment {
     }
 }
 
-/// Inspect a concrete `search_start` step in `propose_plan` so the host attaches
-/// deterministic physics caveats (`GRD` non-InSAR, Landsat auth tiers, missing
-/// time window) regardless of model output.
+/// Inspect a concrete `search_start` step in `propose_plan`, preserving the
+/// user-prompt clarity verdict (`assess_retrieval_clarity`) so model-guessed
+/// defaults never silently erase missing axes or suppress `assumptions_hint`.
 pub fn assess_search_plan_step(
     resource_id: &str,
     filters: &Value,
     time_range: &Value,
     user_text: &str,
-    question_answered: bool,
+    question_state: RetrievalQuestionState,
 ) -> ClarificationAssessment {
+    // Non-imagery auxiliary resources (DEM, orbit, atmospheric, ionospheric)
+    // never belong to SAR/optical product-level clarification.
+    if !resource_id.is_empty() && !resource_id.starts_with("science.") {
+        return ClarificationAssessment {
+            level: ClarificationLevel::Proceed,
+            detected_families: Vec::new(),
+            missing_axes: Vec::new(),
+            proposed_assumptions: Vec::new(),
+            alternatives: Vec::new(),
+            assumptions_markdown_hint_zh: None,
+        };
+    }
+
     let lower = user_text.trim().to_ascii_lowercase();
+    let wants_default = user_requests_defaults(&lower);
     let base = assess_retrieval_clarity(user_text);
-    let is_s1_standard = matches!(
-        resource_id,
-        "science.sentinel-1.standard.v1" | "science.sentinel-1.slc.v1"
-    );
+    let base_missing_ids: Vec<&str> = base
+        .missing_axes
+        .iter()
+        .map(|a| a.axis_id.as_str())
+        .collect();
+    let base_missing_purpose = base_missing_ids.contains(&"purpose");
+    let base_missing_sar_level = base_missing_ids.contains(&"sar_product_level");
+    let base_missing_optical_route = base_missing_ids.contains(&"optical_sensor_route");
+    let base_missing_time = base_missing_ids.contains(&"time_window");
+
     let is_sar = resource_id.contains("sentinel-1")
         || resource_id.contains("nisar")
         || resource_id.contains("alos")
@@ -954,12 +1279,20 @@ pub fn assess_search_plan_step(
         detected_families.push("optical".to_owned());
     }
     if detected_families.is_empty() {
-        detected_families = base.detected_families;
+        detected_families = base.detected_families.clone();
     }
 
     let mut proposed_assumptions = Vec::new();
     let mut alternatives = Vec::new();
     let mut missing_axes = Vec::new();
+
+    if ((is_sar && base_missing_sar_level) || (is_optical && base_missing_optical_route))
+        && base_missing_purpose
+        && question_state == RetrievalQuestionState::Unasked
+        && !wants_default
+    {
+        missing_axes.push(purpose_axis());
+    }
 
     let processing_levels: Vec<String> = filters
         .get("processing_levels")
@@ -980,60 +1313,60 @@ pub fn assess_search_plan_step(
         &["grd", "洪涝", "洪水", "水体", "后向散射", "幅度", "强度"],
     );
 
-    if is_s1_standard && processing_levels.is_empty() && !resource_id.ends_with(".slc.v1") {
-        let (a, alt) = build_default_sar_assumptions_and_alternatives(
-            "未限定 processing_levels（混合 SLC 与 GRD）",
-        );
+    if is_sar {
+        let is_s1_standard = resource_id == "science.sentinel-1.standard.v1";
+        let mixed_s1 = is_s1_standard && processing_levels.is_empty();
+        if base_missing_sar_level || mixed_s1 {
+            let (assumed_label, limitation) =
+                describe_sar_selection(resource_id, &processing_levels);
+            let (a, alt) =
+                build_default_sar_assumptions_and_alternatives(&assumed_label, limitation);
+            proposed_assumptions.extend(a);
+            alternatives.extend(alt);
+            if question_state == RetrievalQuestionState::Unasked && !wants_default {
+                missing_axes.push(sar_product_level_axis());
+            }
+        } else if selects_grd && !explicitly_wants_amplitude {
+            let (assumed_label, limitation) =
+                describe_sar_selection(resource_id, &processing_levels);
+            proposed_assumptions.push(AssumptionEntry {
+                axis_id: "sar_product_level".to_owned(),
+                label_zh: "SAR 产品级别".to_owned(),
+                assumed_value: assumed_label,
+                reason_zh: "当前检索请求选择了 GRD 幅度检测产品".to_owned(),
+                limitation_zh: limitation,
+            });
+            alternatives.push(AlternativeRoute {
+                axis_id: "sar_product_level".to_owned(),
+                choice_value: "SLC".to_owned(),
+                label_zh: "Sentinel-1 SLC".to_owned(),
+                description_zh: "保留复数相位，可用于 InSAR、DInSAR、SBAS".to_owned(),
+                resource_ids: vec_str(&["science.sentinel-1.standard.v1"]),
+            });
+        }
+    }
+
+    if is_optical
+        && (base_missing_optical_route
+            || (resource_id == "science.landsat.c2-l2.v1"
+                && question_state != RetrievalQuestionState::Answered))
+    {
+        let (a, alt) = build_optical_assumptions_and_alternatives(resource_id);
         proposed_assumptions.extend(a);
         alternatives.extend(alt);
-        if !question_answered && !user_requests_defaults(&lower) {
-            missing_axes.push(sar_product_level_axis());
+        if base_missing_optical_route
+            && question_state == RetrievalQuestionState::Unasked
+            && !wants_default
+        {
+            missing_axes.push(optical_sensor_route_axis());
         }
-    } else if selects_grd && !explicitly_wants_amplitude {
-        proposed_assumptions.push(AssumptionEntry {
-            axis_id: "sar_product_level".to_owned(),
-            label_zh: "SAR 产品级别".to_owned(),
-            assumed_value: "GRD（仅幅度）".to_owned(),
-            reason_zh: "当前检索请求选择了 GRD 幅度检测产品".to_owned(),
-            limitation_zh: Some(
-                "GRD 仅含幅度不含相位，不可用于 InSAR 干涉测形变；如需形变监测请改搜 Sentinel-1 SLC 或 SLC-Burst。"
-                    .to_owned(),
-            ),
-        });
-        alternatives.push(AlternativeRoute {
-            axis_id: "sar_product_level".to_owned(),
-            choice_value: "SLC".to_owned(),
-            label_zh: "Sentinel-1 SLC".to_owned(),
-            description_zh: "保留复数相位，可用于 InSAR、DInSAR、SBAS".to_owned(),
-            resource_ids: vec_str(&["science.sentinel-1.standard.v1"]),
-        });
     }
 
-    if resource_id == "science.landsat.c2-l2.v1" && !question_answered {
-        proposed_assumptions.push(AssumptionEntry {
-            axis_id: "optical_sensor_route".to_owned(),
-            label_zh: "光学获取路线".to_owned(),
-            assumed_value: "Landsat C2 L2 整景下载".to_owned(),
-            reason_zh: "已选择 30m 含热红外的 Landsat Collection 2 Level-2".to_owned(),
-            limitation_zh: Some(
-                "USGS M2M 渠道需账号；MPC 与 Earth Search STAC 镜像可免 USGS 账号检索；免下载云端时序分析可改用 GEE Landsat 8 与 9 C2 T1 L2。"
-                    .to_owned(),
-            ),
-        });
-        alternatives.push(AlternativeRoute {
-            axis_id: "optical_sensor_route".to_owned(),
-            choice_value: "gee-cloud-optical".to_owned(),
-            label_zh: "GEE 云端 Landsat 8 与 9 C2 T1 L2".to_owned(),
-            description_zh: "免下载原始整包，适合云端分析".to_owned(),
-            resource_ids: vec_str(&["science.gee.landsat8.v1", "science.gee.landsat9.v1"]),
-        });
-    }
-
-    let time_missing = time_range.is_null()
+    let time_missing_in_input = time_range.is_null()
         || time_range
             .as_object()
             .is_some_and(|m| m.get("start").is_none_or(Value::is_null));
-    if time_missing {
+    if time_missing_in_input {
         proposed_assumptions.push(AssumptionEntry {
             axis_id: "time_window".to_owned(),
             label_zh: "时间窗口".to_owned(),
@@ -1041,18 +1374,54 @@ pub fn assess_search_plan_step(
             reason_zh: "检索未传 time_range".to_owned(),
             limitation_zh: Some("结果可能跨越多年度，建议按研究时段缩小范围。".to_owned()),
         });
-        if !question_answered && !user_requests_defaults(&lower) {
+        if question_state == RetrievalQuestionState::Unasked && !wants_default {
+            missing_axes.push(time_window_axis());
+        }
+    } else if base_missing_time {
+        let start = time_range
+            .get("start")
+            .and_then(Value::as_str)
+            .unwrap_or("未指定");
+        let end = time_range
+            .get("end")
+            .and_then(Value::as_str)
+            .unwrap_or("至今");
+        proposed_assumptions.push(AssumptionEntry {
+            axis_id: "time_window".to_owned(),
+            label_zh: "时间窗口".to_owned(),
+            assumed_value: format!("{start} 至 {end}"),
+            reason_zh: "用户未指定具体年份或起止日期，已采用默认推断时间窗".to_owned(),
+            limitation_zh: Some("如关注特定历史事件或长时序形变，请指定具体起止日期。".to_owned()),
+        });
+        if question_state == RetrievalQuestionState::Unasked && !wants_default {
             missing_axes.push(time_window_axis());
         }
     }
 
-    let level = if !missing_axes.is_empty() && !question_answered && !user_requests_defaults(&lower)
-    {
-        ClarificationLevel::AskBeforeSearch
-    } else if !proposed_assumptions.is_empty() {
-        ClarificationLevel::ProceedWithAssumptions
-    } else {
-        ClarificationLevel::Proceed
+    let level = match question_state {
+        RetrievalQuestionState::Answered => {
+            if proposed_assumptions.is_empty() {
+                ClarificationLevel::Proceed
+            } else {
+                ClarificationLevel::ProceedWithAssumptions
+            }
+        }
+        RetrievalQuestionState::Dismissed => {
+            if proposed_assumptions.is_empty() {
+                ClarificationLevel::Proceed
+            } else {
+                ClarificationLevel::ProceedWithAssumptions
+            }
+        }
+        RetrievalQuestionState::Unasked => {
+            if !wants_default && !missing_axes.is_empty() {
+                ClarificationLevel::AskBeforeSearch
+            } else if !proposed_assumptions.is_empty() {
+                ClarificationLevel::ProceedWithAssumptions
+            } else {
+                ClarificationLevel::Proceed
+            }
+        }
     };
     let hint = format_assumptions_hint_zh(&proposed_assumptions, &alternatives);
 
@@ -1094,35 +1463,25 @@ mod tests {
         let grd = sar_axis.choices.iter().find(|c| c.value == "GRD").unwrap();
         assert_eq!(grd.insar_phase_capable, Some(false));
         assert!(grd.description_zh.contains("不可用于 InSAR"));
-        let slc = sar_axis.choices.iter().find(|c| c.value == "SLC").unwrap();
-        assert_eq!(slc.insar_phase_capable, Some(true));
-        let burst = sar_axis
+        let nisar = sar_axis
             .choices
             .iter()
-            .find(|c| c.value == "SLC-BURST")
+            .find(|c| c.value == "NISAR_RSLC_GSLC_GUNW")
             .unwrap();
-        assert_eq!(burst.insar_phase_capable, Some(true));
-        assert!(sar_axis
-            .choices
-            .iter()
-            .any(|c| c.value == "NISAR_RSLC_GSLC_GUNW"));
-        assert!(sar_axis.choices.iter().any(|c| c.value == "ALOS2_L1_1"));
+        assert!(nisar.description_zh.contains("GUNW 为已解缠"));
 
         let opt_axis = assessment
             .missing_axes
             .iter()
             .find(|a| a.axis_id == "optical_sensor_route")
             .unwrap();
-        let landsat = opt_axis
+        let gee = opt_axis
             .choices
             .iter()
-            .find(|c| c.value == "landsat-c2-l2-download")
+            .find(|c| c.value == "gee-cloud-optical")
             .unwrap();
-        assert!(landsat.description_zh.contains("USGS M2M"));
-        assert!(opt_axis
-            .choices
-            .iter()
-            .any(|c| c.value == "gee-cloud-optical"));
+        assert!(gee.description_zh.contains("GEE 云项目凭据"));
+        assert!(gee.description_zh.contains("gee_*"));
     }
 
     #[test]
@@ -1135,59 +1494,118 @@ mod tests {
     }
 
     #[test]
-    fn explicit_default_request_proceeds_with_assumptions_disclosure() {
-        let assessment = assess_retrieval_clarity("按默认直接搜武汉市sar数据和光学数据");
-        assert_eq!(assessment.level, ClarificationLevel::ProceedWithAssumptions);
-        assert!(!assessment.proposed_assumptions.is_empty());
-        assert!(!assessment.alternatives.is_empty());
-        let hint = assessment.assumptions_markdown_hint_zh.unwrap();
-        assert!(hint.contains("检索假设与替代方案"));
-        assert!(hint.contains("GRD"));
-        assert!(hint.contains("Landsat"));
+    fn model_guessed_defaults_do_not_bypass_missing_axes_or_assumptions() {
+        // Unasked broad query with model-guessed SLC + 6m dates still flags AskBeforeSearch!
+        let sar_guessed = assess_search_plan_step(
+            "science.sentinel-1.standard.v1",
+            &json!({"processing_levels": ["SLC"]}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "检索武汉市的可用sar数据和光学数据",
+            RetrievalQuestionState::Unasked,
+        );
+        assert_eq!(sar_guessed.level, ClarificationLevel::AskBeforeSearch);
+        let ids: Vec<&str> = sar_guessed
+            .missing_axes
+            .iter()
+            .map(|a| a.axis_id.as_str())
+            .collect();
+        assert!(ids.contains(&"purpose"));
+        assert!(ids.contains(&"sar_product_level"));
+        assert!(ids.contains(&"time_window"));
+
+        // Defaulted query with model-guessed Sentinel-2 L2A + 6m dates MUST still disclose assumptions!
+        let opt_defaulted = assess_search_plan_step(
+            "science.sentinel-2.l2a.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "按默认直接搜武汉市sar数据和光学数据",
+            RetrievalQuestionState::Unasked,
+        );
+        assert_eq!(
+            opt_defaulted.level,
+            ClarificationLevel::ProceedWithAssumptions
+        );
+        let hint = opt_defaulted.assumptions_markdown_hint_zh.unwrap();
+        assert!(hint.contains("不含热红外"));
+        assert!(hint.contains("Landsat C2 L2"));
+        assert!(hint.contains("2026-06-29T00:00:00Z"));
+        // Verify fake science.gee.* IDs are NOT placed into AlternativeRoute.resource_ids.
+        assert!(opt_defaulted
+            .alternatives
+            .iter()
+            .flat_map(|a| a.resource_ids.iter())
+            .all(|rid| !rid.starts_with("science.gee.")));
     }
 
     #[test]
-    fn search_plan_step_flags_unprompted_grd_and_mixed_s1() {
-        let mixed = assess_search_plan_step(
-            "science.sentinel-1.standard.v1",
+    fn dismissed_question_preserves_assumptions_disclosure() {
+        let landsat = assess_search_plan_step(
+            "science.landsat.c2-l2.v1",
             &json!({}),
-            &json!({"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"}),
-            "检索武汉市2025年sar数据",
-            false,
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "检索武汉市的可用sar数据和光学数据",
+            RetrievalQuestionState::Dismissed,
         );
-        assert_eq!(mixed.level, ClarificationLevel::AskBeforeSearch);
-        assert!(mixed
-            .assumptions_markdown_hint_zh
-            .as_deref()
-            .unwrap()
-            .contains("GRD"));
+        assert_eq!(landsat.level, ClarificationLevel::ProceedWithAssumptions);
+        let hint = landsat.assumptions_markdown_hint_zh.unwrap();
+        assert!(hint.contains("USGS M2M"));
+        assert!(hint.contains("GEE"));
+    }
 
-        let grd_warn = assess_search_plan_step(
-            "science.sentinel-1.standard.v1",
-            &json!({"processing_levels": ["GRD"]}),
-            &json!({"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"}),
-            "检索武汉市2025年sar数据",
-            true,
-        );
-        assert_eq!(grd_warn.level, ClarificationLevel::ProceedWithAssumptions);
-        assert!(grd_warn.proposed_assumptions[0]
-            .limitation_zh
-            .as_deref()
-            .unwrap()
-            .contains("不可用于 InSAR"));
+    #[test]
+    fn dem_orbit_conceptual_and_secondary_sensors_avoid_false_positives() {
+        for q in [
+            "检索武汉市的 NISAR DEM 数据",
+            "下载那曲 ALOS World 3D 30m DEM",
+            "检索武汉 2025 年 Sentinel-1 精密轨道数据",
+            "获取哨兵1号 POEORB 定轨文件",
+            "你好，什么是 InSAR？",
+            "什么是 SAR SLC 和 GRD 的区别，分别在什么场景可用？",
+            "为什么 InSAR 不能用下载的 GRD 数据？",
+            "讲讲 SAR SLC 和 GRD 的区别",
+            "帮我裁剪本地已有的 Sentinel-1 SLC 数据",
+            "在地图上开启 SAR 图层预览",
+            "检索武汉近两年的 Sentinel-1 SLC 升轨",
+            "检索武汉过去5年的 Sentinel-1 SLC 升轨",
+            "检索武汉 2025 年 MODIS NDVI",
+            "检索武汉 2025 年 ECOSTRESS 地表温度",
+        ] {
+            let a = assess_retrieval_clarity(q);
+            assert_eq!(
+                a.level,
+                ClarificationLevel::Proceed,
+                "unexpected gate for: {q}"
+            );
+        }
 
-        let grd_hd_warn = assess_search_plan_step(
+        for rid in [
+            "dem.nisar-dem.v1",
+            "dem.aw3d30.v1",
+            "orbit.sentinel-1.poeorb.v1",
+        ] {
+            let a = assess_search_plan_step(
+                rid,
+                &json!({}),
+                &Value::Null,
+                "检索相关数据",
+                RetrievalQuestionState::Unasked,
+            );
+            assert_eq!(a.level, ClarificationLevel::Proceed, "aux resource {rid}");
+            assert!(a.detected_families.is_empty());
+        }
+    }
+
+    #[test]
+    fn search_plan_step_flags_grd_variants_and_mixed_s1() {
+        let grd_hd = assess_search_plan_step(
             "science.sentinel-1.standard.v1",
             &json!({"processing_levels": ["GRD_HD", "GRD_HS", "GRD_MD", "GRD_MS"]}),
             &json!({"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"}),
             "按默认直接搜武汉市sar数据和光学数据",
-            false,
+            RetrievalQuestionState::Unasked,
         );
-        assert_eq!(
-            grd_hd_warn.level,
-            ClarificationLevel::ProceedWithAssumptions
-        );
-        assert!(grd_hd_warn.proposed_assumptions[0]
+        assert_eq!(grd_hd.level, ClarificationLevel::ProceedWithAssumptions);
+        assert!(grd_hd.proposed_assumptions[0]
             .limitation_zh
             .as_deref()
             .unwrap()
@@ -1198,41 +1616,31 @@ mod tests {
             &json!({"processing_levels": ["SLC"], "flight_direction": "ASCENDING"}),
             &json!({"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"}),
             "检索武汉市2025年Sentinel-1 SLC升轨",
-            false,
+            RetrievalQuestionState::Unasked,
         );
         assert_eq!(clean_slc.level, ClarificationLevel::Proceed);
         assert!(clean_slc.proposed_assumptions.is_empty());
     }
 
     #[test]
-    fn source_summaries_distinguish_sar_levels_and_optical_routes() {
-        let s1 = source_summary("science.sentinel-1.standard.v1").unwrap();
-        assert!(s1.product_level_note_zh.contains("SLC"));
-        assert!(s1.product_level_note_zh.contains("GRD"));
-        assert!(s1.product_level_note_zh.contains("不可用于 InSAR"));
-        assert_eq!(s1.auth_tier, "earthdata_required");
+    fn source_summaries_align_with_real_registry_resources() {
+        assert!(source_summary("science.sentinel-1.slc.v1").is_none());
 
-        let burst = source_summary("science.sentinel-1.slc-burst.v1").unwrap();
-        assert_eq!(burst.insar_phase_capable, Some(true));
+        let nisar_l = source_summary("science.nisar.l.rslc.provisional.v1").unwrap();
+        assert!(nisar_l.product_level_note_zh.contains("固定仅查 L1 RSLC"));
+        assert!(nisar_l.product_level_note_zh.contains("nisar_products"));
 
-        let landsat = source_summary("science.landsat.c2-l2.v1").unwrap();
-        assert!(landsat.product_level_note_zh.contains("USGS M2M"));
-        assert!(landsat.product_level_note_zh.contains("GEE"));
-        assert_eq!(landsat.auth_tier, "usgs_m2m_or_public_stac");
+        let alos1 = source_summary("science.alos.palsar.v1").unwrap();
+        assert!(alos1.product_level_note_zh.contains("L1.1"));
+        assert!(alos1.product_level_note_zh.contains("不可干涉"));
+
+        let hls = source_summary("science.hls.l30.v2").unwrap();
+        assert_eq!(hls.auth_tier, "public_stac");
 
         let gee_l9 = source_summary("science.gee.landsat9.v1").unwrap();
-        assert_eq!(gee_l9.auth_tier, "gee_cloud_no_raw_download");
-        assert!(gee_l9.product_level_note_zh.contains("免下载"));
-    }
-
-    #[test]
-    fn greeting_and_conceptual_questions_stay_proceed() {
-        let hi = assess_retrieval_clarity("你好，什么是 InSAR？");
-        assert_eq!(hi.level, ClarificationLevel::Proceed);
-        assert!(hi.detected_families.is_empty());
-
-        let pure_hi = assess_retrieval_clarity("你好");
-        assert_eq!(pure_hi.level, ClarificationLevel::Proceed);
-        assert!(pure_hi.detected_families.is_empty());
+        assert_eq!(gee_l9.auth_tier, "gee_cloud_project_required");
+        assert!(gee_l9
+            .product_level_note_zh
+            .contains("不可直接传给 search_start"));
     }
 }

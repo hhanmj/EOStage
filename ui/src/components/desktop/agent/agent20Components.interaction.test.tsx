@@ -428,6 +428,34 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
     assert.ok(descView.getByText("保留复数相位，可用于 InSAR 形变干涉测量"));
     assert.ok(descView.getByText("仅含幅度无相位，不可用于 InSAR，适合洪涝水体提取"));
     cleanup();
+
+    // 4.4 Settled/answered expanded card also preserves option description_zh
+    const settledDescView = render(
+      <AgentQuestionCard
+        questionId="q-desc-settled"
+        questionZh="请选择 SAR 产品级别："
+        status="answered"
+        readOnly={true}
+        answerSummaryZh="Sentinel-1 SLC"
+        answers={[{ question_id: "q1", values: ["SLC"], labels_zh: ["Sentinel-1 SLC"] }]}
+        options={[
+          {
+            label_zh: "Sentinel-1 SLC",
+            value: "SLC",
+            description_zh: "保留复数相位，可用于 InSAR 形变干涉测量",
+          },
+          {
+            label_zh: "Sentinel-1 GRD",
+            value: "GRD",
+            description_zh: "仅含幅度无相位，不可用于 InSAR",
+          },
+        ]}
+      />
+    );
+    fireEvent.click(settledDescView.getByTestId("agent-question-expand-details"));
+    assert.ok(settledDescView.getByText("保留复数相位，可用于 InSAR 形变干涉测量"));
+    assert.ok(settledDescView.getByText("仅含幅度无相位，不可用于 InSAR"));
+    cleanup();
   });
 
   await suite.test("5. AgentMapSceneDrawer 分栏地图底部景详情抽屉交互", () => {

@@ -8323,7 +8323,7 @@ fn single_plan_stages_working_aoi_set_before_search_start_without_stale_aoi() {
     f.host
         .send(
             &f.session,
-            "检索四川省 2026 年 9 月的 Sentinel-1 数据",
+            "检索四川省 2026 年 9 月的 Sentinel-1 SLC 数据",
             SendContext::default(),
         )
         .unwrap();
@@ -21142,6 +21142,55 @@ fn geo_compute_plan_approve_maps_failed_timed_out_and_cancelled_tool_round_statu
 
 #[test]
 fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direct() {
+    // Case A0: In auto_approve mode, if the model skips ask_user_question and guesses
+    // SLC + 6-month dates on an ambiguous broad query, the HOST refuses with
+    // clarification_required instead of silently executing the search.
+    let f_gate = fixture("item240-wuhan-host-gate", vec![]);
+    f_gate
+        .host
+        .permission_mode_set_session(&f_gate.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f_gate.fake.next_search_batch.lock().unwrap() = Some("batch-never".into());
+    f_gate.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "s-guess",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "猜测默认 SLC",
+                "input": {
+                    "resource_id": "science.sentinel-1.standard.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {"processing_levels": ["SLC"]}
+                }
+            }]}),
+        ),
+        raw_turn("请先确认您的研究目的与光学路线。"),
+    ]);
+    let _gate_run = f_gate
+        .host
+        .send(
+            &f_gate.session,
+            "检索武汉市的可用sar数据和光学数据",
+            with_aoi(),
+        )
+        .unwrap();
+    f_gate.wait_for("conclusion");
+    let refused_tool = f_gate
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("clarification_required"))
+        .cloned()
+        .expect("host must refuse unclarified ambiguous search in auto_approve");
+    assert!(refused_tool.content.contains("plan_refused"));
+    assert!(refused_tool.content.contains("missing_axes="));
+
     // Case A: Ambiguous Wuhan SAR + Optical in auto_approve mode emits waiting
     // question_card with typed description_zh and resumes cleanly after answer.
     let f = fixture("item240-wuhan-ambiguous", vec![]);
@@ -21251,24 +21300,38 @@ fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direc
     let conc = f.wait_for("conclusion");
     assert_eq!(conc.payload["run_id"], json!(run_id));
 
-    // Case B: Defaulted GRD search emits assumptions_hint warning GRD is non-InSAR.
-    let f_def = fixture("item240-default-grd", vec![]);
-    *f_def.fake.next_search_batch.lock().unwrap() = Some("batch-grd".into());
+    // Case B: Defaulted search with model-guessed Sentinel-1 SLC + Sentinel-2 L2A + 6m dates
+    // STILL injects assumptions_hint deterministically (never silently empty).
+    let f_def = fixture("item240-default-slc-s2", vec![]);
+    *f_def.fake.next_search_batch.lock().unwrap() = Some("batch-default".into());
     f_def.replay.turns.lock().unwrap().extend([
         tool_turn(
-            "s-grd",
+            "s-def",
             "propose_plan",
-            json!({"steps": [{
-                "tool_id": "search_start",
-                "label_zh": "检索默认 GRD",
-                "input": {
-                    "resource_id": "science.sentinel-1.standard.v1",
-                    "aoi": {"ref": "context_aoi"},
-                    "aoi_name": "武汉市",
-                    "time_range": {"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"},
-                    "filters": {"processing_levels": ["GRD"]}
+            json!({"steps": [
+                {
+                    "tool_id": "search_start",
+                    "label_zh": "检索默认 SLC",
+                    "input": {
+                        "resource_id": "science.sentinel-1.standard.v1",
+                        "aoi": {"ref": "context_aoi"},
+                        "aoi_name": "武汉市",
+                        "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                        "filters": {"processing_levels": ["SLC"]}
+                    }
+                },
+                {
+                    "tool_id": "search_start",
+                    "label_zh": "检索默认 S2",
+                    "input": {
+                        "resource_id": "science.sentinel-2.l2a.v1",
+                        "aoi": {"ref": "context_aoi"},
+                        "aoi_name": "武汉市",
+                        "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                        "filters": {}
+                    }
                 }
-            }]}),
+            ]}),
         ),
         text_turn(json!({"text": "已完成默认检索。", "claims": []})),
     ]);
@@ -21281,22 +21344,20 @@ fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direc
         )
         .unwrap();
     events_of(&f_def, "conclusion", 1);
-    let seen_tools: Vec<String> = f_def
+    let def_tool_msg = f_def
         .replay
         .seen
         .lock()
         .unwrap()
         .iter()
         .flat_map(|msgs| msgs.iter())
-        .filter(|m| m.role == "tool")
+        .find(|m| m.role == "tool" && m.content.contains("assumptions_hint"))
         .map(|m| m.content.clone())
-        .collect();
-    let def_tool_msg = seen_tools
-        .iter()
-        .find(|c| c.contains("assumptions_hint"))
-        .expect("defaulted GRD search must pass assumptions_hint back to model");
+        .expect("defaulted SLC+S2 search must pass assumptions_hint back to model");
     assert!(def_tool_msg.contains("proceed_with_assumptions"));
-    assert!(def_tool_msg.contains("不可用于 InSAR"));
+    assert!(def_tool_msg.contains("GRD"));
+    assert!(def_tool_msg.contains("不含热红外"));
+    assert!(def_tool_msg.contains("2026-06-29T00:00:00Z"));
 
     // Case C: Explicit "武汉市2025年Sentinel-1 SLC升轨" runs cleanly with zero clarification overhead.
     let f_dir = fixture("item240-explicit-slc", vec![]);
@@ -21340,4 +21401,82 @@ fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direc
         !any_assumptions_hint,
         "explicit SLC ascending query must incur zero clarification overhead"
     );
+
+    // Case D: User dismisses/skips ask_user_question (dismissed = true) -> subsequent
+    // search_start proceeds with defaults AND mandatorily injects assumptions_hint!
+    let f_dis = fixture("item240-dismissed-assumptions", vec![]);
+    *f_dis.fake.next_search_batch.lock().unwrap() = Some("batch-landsat".into());
+    f_dis.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-skip",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择光学获取路线：",
+                "options": [
+                    {"label_zh": "Sentinel-2 L2A", "value": "sentinel-2-l2a", "recommended": true},
+                    {"label_zh": "Landsat C2 L2", "value": "landsat-c2-l2-download"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "s-landsat",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "默认检索 Landsat C2",
+                "input": {
+                    "resource_id": "science.landsat.c2-l2.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {}
+                }
+            }]}),
+        ),
+        text_turn(json!({"text": "已按默认执行检索。", "claims": []})),
+    ]);
+    let dis_run = f_dis
+        .host
+        .send(
+            &f_dis.session,
+            "检索武汉市的可用sar数据和光学数据",
+            with_aoi(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_skip = loop {
+        let page = f_dis.host.stream_poll(&f_dis.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(dis_run)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting skip question_card missing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let skip_qid = q_skip.payload["question_id"].as_str().unwrap().to_owned();
+    let skip_res = f_dis
+        .host
+        .question_answer(&skip_qid, json!([]), true)
+        .unwrap();
+    assert_eq!(skip_res["status"], "dismissed");
+    events_of(&f_dis, "conclusion", 1);
+    let dis_tool_msg = f_dis
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("assumptions_hint"))
+        .map(|m| m.content.clone())
+        .expect("dismissed question must STILL inject assumptions_hint for defaulted search");
+    assert!(dis_tool_msg.contains("proceed_with_assumptions"));
+    assert!(dis_tool_msg.contains("USGS M2M"));
+    assert!(dis_tool_msg.contains("GEE"));
 }

@@ -763,15 +763,10 @@ export function classifyStreamEvents(
           (Array.isArray(raw) ? raw : [])
             .filter((o: unknown): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
             .map((o) => {
-              const rawDesc =
-                typeof o.description_zh === "string"
-                  ? o.description_zh
-                  : typeof o.note_zh === "string"
-                    ? o.note_zh
-                    : typeof o.note === "string"
-                      ? o.note
-                      : "";
-              const trimmedDesc = rawDesc.trim();
+              const trimmedDesc =
+                [o.description_zh, o.note_zh, o.note]
+                  .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+                  ?.trim() ?? "";
               return {
                 label_zh: String(o.label_zh || o.value || ""),
                 value: String(o.value || o.label_zh || ""),

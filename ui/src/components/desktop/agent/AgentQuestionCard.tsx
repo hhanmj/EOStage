@@ -629,6 +629,10 @@ export function AgentQuestionCard({
                     >
                       {q.options.map((opt, idx) => {
                         const isSelected = qSelectedValues.includes(opt.value);
+                        const optDesc =
+                          typeof opt.description_zh === "string" && opt.description_zh.trim()
+                            ? opt.description_zh.trim()
+                            : null;
                         return (
                           <button
                             key={`${opt.value}-${idx}`}
@@ -637,15 +641,25 @@ export function AgentQuestionCard({
                             data-option-value={opt.value}
                             aria-pressed={isSelected}
                             disabled
+                            title={optDesc ?? undefined}
                             className={cn(
-                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs cursor-default",
+                              "inline-flex items-start gap-1.5 rounded-md border px-2 py-1 text-left text-xs cursor-default",
                               isSelected
                                 ? "border-sp-accent/35 bg-sp-accent/10 text-sp-text font-medium"
                                 : "border-transparent bg-sp-surface-muted/50 text-sp-text-muted"
                             )}
                           >
-                            {isSelected && <Check className="h-3 w-3 shrink-0 text-sp-accent" />}
-                            <span>{opt.label_zh}</span>
+                            {isSelected && (
+                              <Check className="mt-0.5 h-3 w-3 shrink-0 text-sp-accent" />
+                            )}
+                            <span className="flex flex-col gap-0.5 min-w-0">
+                              <span>{opt.label_zh}</span>
+                              {optDesc && (
+                                <span className="text-xs font-normal leading-[1.4] text-sp-text-muted">
+                                  {optDesc}
+                                </span>
+                              )}
+                            </span>
                           </button>
                         );
                       })}

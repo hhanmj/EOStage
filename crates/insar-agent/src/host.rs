@@ -1612,9 +1612,36 @@ mod nisar_schema_tests {
             "family": "optical",
             "availability": "available",
         }));
-        assert_eq!(gee_l9["auth_tier"], "gee_cloud_no_raw_download");
+        assert_eq!(gee_l9["auth_tier"], "gee_cloud_project_required");
+        assert!(gee_l9["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("不可直接传给 search_start"));
+
+        let alos1 = compact_source_entry(json!({
+            "resource_id": "science.alos.palsar.v1",
+            "display_name_zh": "ALOS PALSAR",
+            "family": "sar",
+            "availability": "available",
+        }));
+        assert_eq!(alos1["auth_tier"], "earthdata_required");
+        assert!(alos1["product_level_note_zh"]
+            .as_str()
+            .unwrap()
+            .contains("不可干涉"));
+
+        let hls = compact_source_entry(json!({
+            "resource_id": "science.hls.l30.v2",
+            "display_name_zh": "HLS L30",
+            "family": "optical",
+            "availability": "available",
+        }));
+        assert_eq!(hls["auth_tier"], "public_stac");
+
         assert!(crate::run::safe_value(&s1).is_ok());
         assert!(crate::run::safe_value(&landsat).is_ok());
         assert!(crate::run::safe_value(&gee_l9).is_ok());
+        assert!(crate::run::safe_value(&alos1).is_ok());
+        assert!(crate::run::safe_value(&hls).is_ok());
     }
 }
