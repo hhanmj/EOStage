@@ -3752,6 +3752,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const sid = activeAcpSessionIdRef.current;
     activeAcpSessionIdRef.current = null;
     activeAcpNormStateRef.current = null;
+    if (activeRunIdRef.current?.startsWith("acp-run-")) {
+      activeRunIdRef.current = null;
+      setActiveRunId(null);
+      liveDeltaStore.setImmediate(null);
+    }
     setAcpModels({ currentModelId: null, availableModels: [], switching: false });
     setAcpQuestions([]);
     setAcpReadOnlyNotice(null);
@@ -3762,7 +3767,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         /* best effort cleanup */
       }
     }
-  }, [cleanupAcpListeners]);
+  }, [cleanupAcpListeners, liveDeltaStore]);
   closeActiveAcpSessionRef.current = closeActiveAcpSession;
 
   useEffect(() => {
@@ -7105,6 +7110,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           ? buildAcpSessionStartLaunchOverrides(preMatchedAdapter)
           : {};
         await closeActiveAcpSession();
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        liveDeltaStore.setImmediate(null);
+        setRuns([]);
         const epoch = acpLifecycleEpochRef.current;
         const res = await acpSessionResume({
           historySessionId,
@@ -7135,6 +7144,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         );
         eventsRef.current = hydrated.events;
         setEvents(hydrated.events);
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        liveDeltaStore.setImmediate(null);
         setRuns([]);
         activeAcpSeqRef.current = hydrated.nextSeq;
 
@@ -7207,6 +7219,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       displayedPermissionViewValue?.effective,
       isFixtureMode,
       isRealDesktop,
+      liveDeltaStore,
       refreshAcpHistory,
       resolveResumeAdapter,
       t,

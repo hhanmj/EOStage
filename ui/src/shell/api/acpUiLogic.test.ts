@@ -1117,3 +1117,31 @@ test("[E2E P1] Read-only ACP transcript cache, classifyStreamEvents rendering wi
     "handleAcpResumeHistory must persist execution track for read-only ACP session so adapter does not reset",
   );
 });
+
+test("[Codex PR255 P2] closeActiveAcpSession and handleAcpResumeHistory clear stale active ACP run state", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+
+  const closeStart = wbContent.indexOf("const closeActiveAcpSession = useCallback");
+  const closeEnd = wbContent.indexOf("closeActiveAcpSessionRef.current = closeActiveAcpSession;", closeStart);
+  assert.ok(closeStart > 0 && closeEnd > closeStart);
+  const closeBody = wbContent.slice(closeStart, closeEnd);
+  assert.ok(closeBody.includes('activeRunIdRef.current?.startsWith("acp-run-")'));
+  assert.ok(closeBody.includes("activeRunIdRef.current = null;"));
+  assert.ok(closeBody.includes("setActiveRunId(null);"));
+  assert.ok(closeBody.includes("liveDeltaStore.setImmediate(null);"));
+
+  const resumeStart = wbContent.indexOf("const handleAcpResumeHistory = useCallback");
+  const resumeEnd = wbContent.indexOf("const handleAcpDeleteHistory = useCallback", resumeStart);
+  assert.ok(resumeStart > 0 && resumeEnd > resumeStart);
+  const resumeBody = wbContent.slice(resumeStart, resumeEnd);
+  const clearRefMatches = resumeBody.match(/activeRunIdRef\.current = null;/g) ?? [];
+  const clearStateMatches = resumeBody.match(/setActiveRunId\(null\);/g) ?? [];
+  const clearDeltaMatches = resumeBody.match(/liveDeltaStore\.setImmediate\(null\);/g) ?? [];
+  assert.ok(clearRefMatches.length >= 2, "handleAcpResumeHistory must clear activeRunIdRef on close and hydrate");
+  assert.ok(clearStateMatches.length >= 2, "handleAcpResumeHistory must clear activeRunId on close and hydrate");
+  assert.ok(clearDeltaMatches.length >= 2, "handleAcpResumeHistory must clear liveDeltaStore on close and hydrate");
+  assert.ok(resumeBody.includes("setRuns([]);"));
+});
