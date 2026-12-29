@@ -351,8 +351,10 @@ test("UsageAnalyticsDashboard & UsageShareCardModal: quiet scientific interactiv
     fireEvent.click(getByTestId("usage-window-pill-week"));
     assert.deepEqual(switchedWindows, ["week"]);
 
-    // Confluence ribbon hover highlight & tooltip
+    // Confluence ribbon hover highlight & tooltip, plus full display of common model names up to 28 chars
     assert.ok(getByTestId("usage-confluence-ribbon"));
+    const firstModelText = getByTestId("confluence-model-node-0").querySelector("text")?.textContent;
+    assert.equal(firstModelText, "anthropic/claude-sonnet-4");
     fireEvent.mouseEnter(getByTestId("confluence-model-node-1"));
     const confluenceTip = getByTestId("usage-confluence-tooltip");
     assert.ok(confluenceTip.textContent?.includes("local/custom-geoscience-llm"));
@@ -451,13 +453,30 @@ test("UsageAnalyticsDashboard & UsageShareCardModal: quiet scientific interactiv
     });
     assert.equal(invokeWindows.filter((w) => w === "day").length, 1);
 
+    // KPI Card 3 subtitle wraps each CJK/i18n metric segment atomically without mid-word breaks
+    const tokensMeta = getByTestId("usage-stat-tokens-meta");
+    assert.ok(tokensMeta.className.includes("flex-wrap"));
+    const metaSpans = tokensMeta.querySelectorAll("span.whitespace-nowrap");
+    assert.equal(metaSpans.length, 3);
+
     // Open share card modal
     fireEvent.click(getByTestId("open-usage-share-card-btn"));
     assert.ok(getByTestId("usage-share-card-modal"));
     assert.equal(getByTestId("usage-share-card-preview").getAttribute("data-aspect"), "3:4");
+    assert.ok(getByTestId("share-card-preview-legend").className.includes("grid-cols-3"));
+    assert.ok(getByTestId("share-card-preview-footer").className.includes("shrink-0"));
+    assert.equal(
+      getByTestId("share-card-preview-legend").querySelectorAll(".whitespace-nowrap").length,
+      5,
+    );
 
     fireEvent.click(getByTestId("share-card-aspect-4x3"));
     assert.equal(getByTestId("usage-share-card-preview").getAttribute("data-aspect"), "4:3");
+    assert.ok(getByTestId("share-card-preview-body").className.includes("items-start"));
+    assert.equal(
+      getByTestId("share-card-preview-legend").querySelectorAll(".whitespace-nowrap").length,
+      5,
+    );
 
     fireEvent.click(getByTestId("share-card-theme-dark"));
     assert.equal(getByTestId("usage-share-card-preview").getAttribute("data-card-theme"), "dark");

@@ -758,12 +758,22 @@ export function SettingsModal({
                   <div className="mt-1 text-xl font-semibold font-mono text-sp-text">
                     {(usageStats?.total_tokens ?? 0).toLocaleString()}
                   </div>
-                  <div className="mt-1 text-xs text-sp-text-secondary">
+                  <div
+                    data-testid="usage-stat-tokens-meta"
+                    className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-sp-text-secondary"
+                  >
                     {t("settings.usageStats.tokensMeta", {
                       prompt: (usageStats?.prompt_tokens ?? 0).toLocaleString(),
                       completion: (usageStats?.completion_tokens ?? 0).toLocaleString(),
                       reasoning: (usageStats?.reasoning_tokens ?? 0).toLocaleString(),
-                    })}
+                    })
+                      .split(" · ")
+                      .map((segment, idx, arr) => (
+                        <span key={idx} className="whitespace-nowrap">
+                          {segment}
+                          {idx < arr.length - 1 ? " ·" : ""}
+                        </span>
+                      ))}
                   </div>
                 </div>
 

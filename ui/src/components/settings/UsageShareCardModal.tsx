@@ -232,35 +232,41 @@ export function renderShareCardToCanvas(
     ctx.restore();
   }
 
-  // 5-way legend grid
-  cursorY += 46;
-  const cols = isPortrait ? 2 : 5;
+  // 5-way legend grid (3-col / 2-row for 3:4 portrait, 5-col / 1-row for 4:3 landscape)
+  cursorY += isPortrait ? 40 : 42;
+  const cols = isPortrait ? 3 : 5;
   const colW = contentW / cols;
+  const legendRowStep = 52;
   FIVE_WAY_KEYS.forEach((key, idx) => {
     const col = idx % cols;
     const row = Math.floor(idx / cols);
     const cellX = contentX + col * colW;
-    const cellY = cursorY + row * 56;
+    const cellY = cursorY + row * legendRowStep;
     const val = payload.fiveWay[key];
     const pct = totalFive > 0 ? ((val / totalFive) * 100).toFixed(1) : "0.0";
 
     ctx.fillStyle = FIVE_WAY_COLORS[key];
-    drawRoundedRect(ctx, cellX, cellY - 12, 12, 12, 3);
+    drawRoundedRect(ctx, cellX, cellY - 11, 11, 11, 3);
     ctx.fill();
 
     ctx.fillStyle = pal.textMuted;
-    ctx.font = `500 16px ${fontSans}`;
-    ctx.fillText(options.labels.categoryLabels[key], cellX + 20, cellY);
+    ctx.font = `500 15px ${fontSans}`;
+    ctx.fillText(options.labels.categoryLabels[key], cellX + 18, cellY);
 
     ctx.fillStyle = pal.textPrimary;
-    ctx.font = `600 18px ${fontMono}`;
-    ctx.fillText(`${formatCompactTokenCount(val)} (${pct}%)`, cellX + 20, cellY + 24);
+    ctx.font = `600 ${isPortrait ? 16 : 15}px ${fontMono}`;
+    ctx.fillText(
+      `${formatCompactTokenCount(val)} (${pct}%)`,
+      cellX + (isPortrait ? 18 : 0),
+      cellY + 22,
+      colW - (isPortrait ? 24 : 8),
+    );
   });
 
-  cursorY += isPortrait ? 186 : 74;
+  cursorY += isPortrait ? legendRowStep * 2 + 22 : 70;
 
   // Two-column bottom body for 4:3, stacked for 3:4
-  const sparkH = isPortrait ? 150 : 140;
+  const sparkH = isPortrait ? 140 : 140;
   if (isPortrait) {
     // Sparkline card
     drawSparklineSection(ctx, contentX, cursorY, contentW, sparkH, payload.sparkline, pal);
@@ -286,7 +292,7 @@ export function renderShareCardToCanvas(
     drawTopModelsSection(
       ctx,
       contentX + leftW + 32,
-      cursorY + 12,
+      cursorY + 14,
       rightW,
       payload,
       pal,
@@ -735,13 +741,13 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
             }}
           >
             <div
-              className="h-full w-full flex flex-col justify-between p-5"
+              className="h-full w-full flex flex-col justify-between p-4"
               style={{ backgroundColor: pal.cardBg }}
             >
               {/* Card Header */}
-              <div className="space-y-3">
+              <div className={aspect === "3:4" ? "space-y-2" : "space-y-2.5"}>
                 <div
-                  className="flex items-center justify-between pb-2.5 border-b"
+                  className="flex items-center justify-between pb-2 border-b"
                   style={{ borderColor: pal.border }}
                 >
                   <span className="text-sm font-bold tracking-tight">EOStage</span>
@@ -758,19 +764,23 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
                   <div className="text-[10px]" style={{ color: pal.textMuted }}>
                     {renderLabels.totalTokensLabel}
                   </div>
-                  <div className="mt-0.5 text-2xl font-bold font-mono tabular-nums tracking-tight">
+                  <div
+                    className={`mt-0.5 font-bold font-mono tabular-nums tracking-tight leading-tight ${
+                      aspect === "3:4" ? "text-[22px]" : "text-2xl"
+                    }`}
+                  >
                     {payload.totalTokens.toLocaleString()}
                   </div>
                   <div
-                    className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] font-mono tabular-nums"
+                    className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono tabular-nums"
                     style={{ color: pal.textSecondary }}
                   >
-                    <span>{renderLabels.runsLabel}</span>
-                    <span>
+                    <span className="whitespace-nowrap">{renderLabels.runsLabel}</span>
+                    <span className="whitespace-nowrap">
                       {renderLabels.cacheHitLabel} {payload.cacheHitPct.toFixed(1)}%
                     </span>
                     {includeCost && (
-                      <span data-testid="share-card-preview-cost">
+                      <span data-testid="share-card-preview-cost" className="whitespace-nowrap">
                         {renderLabels.costLabel} {costDisplay}
                       </span>
                     )}
@@ -779,7 +789,7 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
 
                 {/* 5-way composition bar */}
                 <div
-                  className="h-2.5 w-full rounded-full overflow-hidden flex"
+                  className="h-2 w-full rounded-full overflow-hidden flex"
                   style={{ backgroundColor: pal.trackBg }}
                 >
                   {totalFive > 0 &&
@@ -798,28 +808,35 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
                     })}
                 </div>
 
-                {/* 5-way breakdown */}
+                {/* 5-way breakdown: compact 3-col / 2-row for 3:4, 5-col / 1-row for 4:3 */}
                 <div
-                  className={`grid gap-1.5 text-[10px] ${
-                    aspect === "3:4" ? "grid-cols-2" : "grid-cols-5"
+                  data-testid="share-card-preview-legend"
+                  className={`grid ${
+                    aspect === "3:4"
+                      ? "grid-cols-3 gap-x-2 gap-y-1 text-[9.5px]"
+                      : "grid-cols-5 gap-x-1.5 gap-y-1 text-[9.5px]"
                   }`}
                 >
                   {FIVE_WAY_KEYS.map((key) => {
                     const val = payload.fiveWay[key];
                     const pct = totalFive > 0 ? ((val / totalFive) * 100).toFixed(1) : "0.0";
                     return (
-                      <div key={key} className="min-w-0">
+                      <div key={key} className="min-w-0 leading-tight">
                         <div
                           className="flex items-center gap-1 truncate"
                           style={{ color: pal.textMuted }}
                         >
                           <span
-                            className="w-2 h-2 rounded-[2px] shrink-0"
+                            className="w-1.5 h-1.5 rounded-[2px] shrink-0"
                             style={{ backgroundColor: FIVE_WAY_COLORS[key] }}
                           />
                           <span className="truncate">{renderLabels.categoryLabels[key]}</span>
                         </div>
-                        <div className="pl-3 font-mono tabular-nums font-semibold">
+                        <div
+                          className={`font-mono tabular-nums font-semibold whitespace-nowrap ${
+                            aspect === "3:4" ? "pl-2.5 text-[9.5px]" : "text-[9px]"
+                          }`}
+                        >
                           {formatCompactTokenCount(val)}{" "}
                           <span style={{ color: pal.textMuted }}>({pct}%)</span>
                         </div>
@@ -831,17 +848,22 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
 
               {/* Sparkline + Top Models */}
               <div
+                data-testid="share-card-preview-body"
                 className={
                   aspect === "3:4"
-                    ? "space-y-3 my-2"
-                    : "grid grid-cols-2 gap-3 items-end my-1"
+                    ? "space-y-2.5 my-1"
+                    : "grid grid-cols-2 gap-3.5 items-start my-1"
                 }
               >
                 <div
-                  className="rounded-lg border p-2.5"
+                  className={`rounded-lg border ${aspect === "3:4" ? "p-2" : "p-2.5"}`}
                   style={{ backgroundColor: pal.bg, borderColor: pal.border }}
                 >
-                  <svg viewBox="0 0 240 44" className="w-full h-11" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 240 44"
+                    className={aspect === "3:4" ? "w-full h-9" : "w-full h-20"}
+                    aria-hidden="true"
+                  >
                     {payload.sparkline.map((norm, i) => {
                       const slot = 240 / Math.max(1, payload.sparkline.length);
                       const bw = Math.max(2, Math.min(8, slot - 1.5));
@@ -861,8 +883,8 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
                   </svg>
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="text-[10px] font-semibold" style={{ color: pal.textMuted }}>
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold leading-tight" style={{ color: pal.textMuted }}>
                     {renderLabels.topModelsHeading}
                   </div>
                   {payload.topModels.length === 0 ? (
@@ -871,10 +893,10 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
                     </div>
                   ) : (
                     payload.topModels.slice(0, 4).map((m, idx) => (
-                      <div key={`${m.label}-${idx}`} className="space-y-0.5 text-[10px]">
+                      <div key={`${m.label}-${idx}`} className="space-y-0.5 text-[9.5px] leading-tight">
                         <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
                           <span className="truncate font-medium">{m.label}</span>
-                          <span className="shrink-0" style={{ color: pal.textSecondary }}>
+                          <span className="shrink-0 whitespace-nowrap" style={{ color: pal.textSecondary }}>
                             {(m.ratio * 100).toFixed(1)}%
                           </span>
                         </div>
@@ -898,19 +920,20 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
 
               {/* Footer */}
               <div
-                className="pt-2 border-t space-y-0.5"
+                data-testid="share-card-preview-footer"
+                className="pt-2 border-t space-y-0.5 shrink-0"
                 style={{ borderColor: pal.border }}
               >
                 {includeEo && (
                   <div
                     data-testid="share-card-preview-eo"
-                    className="text-[10px] font-mono tabular-nums"
+                    className="text-[9.5px] font-mono tabular-nums truncate"
                     style={{ color: pal.textSecondary }}
                   >
                     {renderLabels.eoSummaryLabel}
                   </div>
                 )}
-                <div className="text-[9.5px]" style={{ color: pal.textMuted }}>
+                <div className="text-[9px] truncate" style={{ color: pal.textMuted }}>
                   {renderLabels.footerLabel}
                 </div>
               </div>

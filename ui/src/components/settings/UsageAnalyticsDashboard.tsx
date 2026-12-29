@@ -389,15 +389,15 @@ export const UsageAnalyticsDashboard: React.FC<UsageAnalyticsDashboardProps> = (
 
   // Confluence SVG layout computation
   const confluenceLayout = useMemo(() => {
-    const svgW = 620;
+    const svgW = 640;
     const svgH = 216;
     const topPad = 14;
     const usableH = svgH - topPad * 2;
-    const leftX = 160;
+    const leftX = 188;
     const leftNodeW = 10;
-    const centerX = 304;
+    const centerX = 326;
     const centerW = 12;
-    const rightX = 450;
+    const rightX = 466;
     const rightNodeW = 10;
 
     const totalModelTokens = confluenceModels.reduce((acc, m) => acc + m.tokens, 0);
@@ -1223,7 +1223,7 @@ export const UsageAnalyticsDashboard: React.FC<UsageAnalyticsDashboardProps> = (
                       opacity={isHighlighted ? 0.9 : 0.45}
                       className="font-mono"
                     >
-                      {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
+                      {node.label.length > 28 ? `${node.label.slice(0, 27)}…` : node.label}
                     </text>
                   </g>
                 );
