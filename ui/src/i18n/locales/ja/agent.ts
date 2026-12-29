@@ -652,6 +652,8 @@ export const agent: Messages["agent"] = {
     dismissWorkbenchHandoff: "ワークベンチ検索の引用を削除",
     viewWorkbenchHandoffOnMap: "取り込んだワークベンチ検索結果を Agent 地図で表示",
     pullWorkbenchResults: "ワークベンチ検索を引用",
+    pullWorkbenchNewSearch: "新規ワークベンチ検索を引用",
+    pullWorkbenchSelected: "ワークベンチで選択中の {selected} シーンを引用",
     cancelWorkbenchResults: "ワークベンチ検索の引用を解除",
     pullWorkbenchResultsTooltip: "ワークベンチから取り込み：{name} · {count} シーン",
     pullWorkbenchResultsTooltipSelected: "ワークベンチから取り込み：{name} · {count} シーン（{selected} 件選択）",

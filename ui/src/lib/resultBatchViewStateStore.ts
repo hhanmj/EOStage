@@ -1,0 +1,329 @@
+/**
+ * Single Source of Truth (SSOT) store for per-batch result-list view state and
+ * shared multi-source batch color palette across:
+ * - Map Workbench (`ManualWorkbench`)
+ * - Agent Split-Screen & Results Deck (`DesktopAgentWorkbench` / `AgentUnifiedResultsDeck`)
+ *
+ * Bounded by an LRU cap (`MAX_RESULT_BATCH_VIEW_STATES = 64`) so switching datasets
+ * or navigating across surfaces never resets grouping mode, collapsed track groups,
+ * sort order, checked scenes, filter text, or scroll position — while preventing
+ * unbounded memory growth.
+ */
+
+import type { ResultGroupingMode } from "../shell/api/resultGrouping.ts";
+import type { SortKey } from "../shell/api/resultListLogic.ts";
+
+export const MAX_RESULT_BATCH_VIEW_STATES = 64;
+
+/**
+ * Shared multi-source dataset color palette used identically by:
+ * - Agent split-screen multi-batch tabs (`AgentMultiBatchPillBar`)
+ * - Map Workbench multi-source capsule bar (`ManualWorkbench`)
+ * - Simultaneous map footprint overlays and bottom-left legend (`WorkbenchMap`)
+ */
+export const MULTI_SOURCE_BATCH_COLORS = [
+  "#2563eb", // blue-600
+  "#ea580c", // orange-600
+  "#059669", // emerald-600
+  "#7c3aed", // violet-600
+  "#db2777", // pink-600
+  "#0891b2", // cyan-600
+] as const;
+
+export function getMultiSourceBatchColor(index: number): string {
+  const len = MULTI_SOURCE_BATCH_COLORS.length;
+  const safeIdx = ((Math.trunc(index) % len) + len) % len;
+  return MULTI_SOURCE_BATCH_COLORS[safeIdx];
+}
+
+export interface ResultBatchViewState {
+  groupMode: ResultGroupingMode;
+  sortBy?: SortKey;
+  sortDir?: "asc" | "desc";
+  collapsedGroupKeys: string[];
+  filterText?: string;
+  scrollTop?: number;
+  checkedSceneIds: string[];
+  /** Explicit flag indicating the user toggled collapse/expand for this batch. */
+  userToggledGroups?: boolean;
+}
+
+export interface ResultBatchViewStatePatch {
+  groupMode?: ResultGroupingMode;
+  sortBy?: SortKey;
+  sortDir?: "asc" | "desc";
+  collapsedGroupKeys?: readonly string[];
+  filterText?: string;
+  scrollTop?: number;
+  checkedSceneIds?: readonly string[];
+  userToggledGroups?: boolean;
+}
+
+const DEFAULT_VIEW_STATE: ResultBatchViewState = {
+  groupMode: "flat",
+  collapsedGroupKeys: [],
+  checkedSceneIds: [],
+};
+
+function normalizeBatchId(batchId: string | null | undefined): string {
+  return typeof batchId === "string" ? batchId.trim() : "";
+}
+
+function dedupeStrings(values: readonly string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const val = typeof raw === "string" ? raw.trim() : "";
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
+function cloneViewState(state: ResultBatchViewState): ResultBatchViewState {
+  return {
+    groupMode: state.groupMode,
+    ...(state.sortBy !== undefined ? { sortBy: state.sortBy } : {}),
+    ...(state.sortDir !== undefined ? { sortDir: state.sortDir } : {}),
+    collapsedGroupKeys: [...state.collapsedGroupKeys],
+    ...(state.filterText !== undefined ? { filterText: state.filterText } : {}),
+    ...(state.scrollTop !== undefined ? { scrollTop: state.scrollTop } : {}),
+    checkedSceneIds: [...state.checkedSceneIds],
+    ...(state.userToggledGroups !== undefined ? { userToggledGroups: state.userToggledGroups } : {}),
+  };
+}
+
+class ResultBatchViewStateStore {
+  private readonly entries = new Map<string, ResultBatchViewState>();
+  private readonly listeners = new Set<() => void>();
+  private version = 0;
+
+  getVersion(): number {
+    return this.version;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    this.version += 1;
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors so sibling surfaces stay consistent.
+      }
+    }
+  }
+
+  private touch(key: string, value: ResultBatchViewState): void {
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    while (this.entries.size > MAX_RESULT_BATCH_VIEW_STATES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+  }
+
+  get(batchId: string | null | undefined): ResultBatchViewState | null {
+    const key = normalizeBatchId(batchId);
+    if (!key) return null;
+    const found = this.entries.get(key);
+    if (!found) return null;
+    // Promote on read so actively toggled batches remain warm in the LRU window.
+    this.entries.delete(key);
+    this.entries.set(key, found);
+    return cloneViewState(found);
+  }
+
+  /** Read without mutating LRU order or triggering listeners (safe inside React render). */
+  peek(batchId: string | null | undefined): ResultBatchViewState | null {
+    const key = normalizeBatchId(batchId);
+    if (!key) return null;
+    const found = this.entries.get(key);
+    return found ? cloneViewState(found) : null;
+  }
+
+  update(batchId: string | null | undefined, patch: ResultBatchViewStatePatch): ResultBatchViewState | null {
+    const key = normalizeBatchId(batchId);
+    if (!key) return null;
+    const prev = this.entries.get(key) ?? cloneViewState(DEFAULT_VIEW_STATE);
+    const next: ResultBatchViewState = {
+      groupMode: patch.groupMode ?? prev.groupMode,
+      ...(patch.sortBy !== undefined
+        ? { sortBy: patch.sortBy }
+        : prev.sortBy !== undefined
+          ? { sortBy: prev.sortBy }
+          : {}),
+      ...(patch.sortDir !== undefined
+        ? { sortDir: patch.sortDir }
+        : prev.sortDir !== undefined
+          ? { sortDir: prev.sortDir }
+          : {}),
+      collapsedGroupKeys:
+        patch.collapsedGroupKeys !== undefined
+          ? dedupeStrings(patch.collapsedGroupKeys)
+          : [...prev.collapsedGroupKeys],
+      ...(patch.filterText !== undefined
+        ? { filterText: patch.filterText }
+        : prev.filterText !== undefined
+          ? { filterText: prev.filterText }
+          : {}),
+      ...(patch.scrollTop !== undefined
+        ? { scrollTop: Math.max(0, Number.isFinite(patch.scrollTop) ? patch.scrollTop : 0) }
+        : prev.scrollTop !== undefined
+          ? { scrollTop: prev.scrollTop }
+          : {}),
+      checkedSceneIds:
+        patch.checkedSceneIds !== undefined
+          ? dedupeStrings(patch.checkedSceneIds)
+          : [...prev.checkedSceneIds],
+      ...(patch.userToggledGroups !== undefined
+        ? { userToggledGroups: patch.userToggledGroups }
+        : prev.userToggledGroups !== undefined
+          ? { userToggledGroups: prev.userToggledGroups }
+          : {}),
+    };
+
+    const unchanged =
+      this.entries.has(key) &&
+      prev.groupMode === next.groupMode &&
+      prev.sortBy === next.sortBy &&
+      prev.sortDir === next.sortDir &&
+      prev.filterText === next.filterText &&
+      prev.scrollTop === next.scrollTop &&
+      prev.userToggledGroups === next.userToggledGroups &&
+      arraysEqual(prev.collapsedGroupKeys, next.collapsedGroupKeys) &&
+      arraysEqual(prev.checkedSceneIds, next.checkedSceneIds);
+
+    this.touch(key, next);
+    if (!unchanged) {
+      this.emit();
+    }
+    return cloneViewState(next);
+  }
+
+  copy(fromBatchId: string | null | undefined, toBatchId: string | null | undefined): ResultBatchViewState | null {
+    const fromKey = normalizeBatchId(fromBatchId);
+    const toKey = normalizeBatchId(toBatchId);
+    if (!fromKey || !toKey) return null;
+    if (fromKey === toKey) return this.peek(fromKey);
+    const source = this.entries.get(fromKey);
+    if (!source) return null;
+    const cloned = cloneViewState(source);
+    this.touch(toKey, cloned);
+    this.emit();
+    return cloneViewState(cloned);
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    if (this.entries.size === 0) return;
+    this.entries.clear();
+    this.emit();
+  }
+}
+
+function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const singletonStore = new ResultBatchViewStateStore();
+
+export function getResultBatchViewState(batchId: string | null | undefined): ResultBatchViewState | null {
+  return singletonStore.get(batchId);
+}
+
+export function peekResultBatchViewState(batchId: string | null | undefined): ResultBatchViewState | null {
+  return singletonStore.peek(batchId);
+}
+
+export function updateResultBatchViewState(
+  batchId: string | null | undefined,
+  patch: ResultBatchViewStatePatch,
+): ResultBatchViewState | null {
+  return singletonStore.update(batchId, patch);
+}
+
+export function setResultBatchGroupMode(
+  batchId: string | null | undefined,
+  groupMode: ResultGroupingMode,
+): void {
+  singletonStore.update(batchId, { groupMode });
+}
+
+export function setResultBatchCollapsedKeys(
+  batchId: string | null | undefined,
+  collapsedKeys: ReadonlySet<string> | readonly string[],
+  userToggledGroups = true,
+): void {
+  const list = Array.isArray(collapsedKeys) ? collapsedKeys : Array.from(collapsedKeys);
+  singletonStore.update(batchId, { collapsedGroupKeys: list, userToggledGroups });
+}
+
+export function setResultBatchSort(
+  batchId: string | null | undefined,
+  sortBy: SortKey,
+  sortDir: "asc" | "desc",
+): void {
+  singletonStore.update(batchId, { sortBy, sortDir });
+}
+
+export function setResultBatchCheckedIds(
+  batchId: string | null | undefined,
+  checkedIds: ReadonlySet<string> | readonly string[],
+): void {
+  const list = Array.isArray(checkedIds) ? checkedIds : Array.from(checkedIds);
+  singletonStore.update(batchId, { checkedSceneIds: list });
+}
+
+export function setResultBatchScrollTop(
+  batchId: string | null | undefined,
+  scrollTop: number,
+): void {
+  singletonStore.update(batchId, { scrollTop });
+}
+
+export function setResultBatchFilterText(
+  batchId: string | null | undefined,
+  filterText: string,
+): void {
+  singletonStore.update(batchId, { filterText });
+}
+
+export function copyResultBatchViewState(
+  fromBatchId: string | null | undefined,
+  toBatchId: string | null | undefined,
+): ResultBatchViewState | null {
+  return singletonStore.copy(fromBatchId, toBatchId);
+}
+
+export function subscribeResultBatchViewState(listener: () => void): () => void {
+  return singletonStore.subscribe(listener);
+}
+
+export function getResultBatchViewStateStoreVersion(): number {
+  return singletonStore.getVersion();
+}
+
+export function getResultBatchViewStateStoreSize(): number {
+  return singletonStore.size();
+}
+
+export function clearResultBatchViewStateStoreForTest(): void {
+  singletonStore.clear();
+}

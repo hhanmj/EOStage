@@ -194,7 +194,13 @@ import {
   type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import {
+  copyResultBatchViewState,
+  peekResultBatchViewState,
+  setResultBatchCheckedIds,
+} from "@/lib/resultBatchViewStateStore";
+import {
   buildDetachedWorkbenchHandoffPatch,
+  canonicalAgentDatasetShortName,
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
   cacheImportedAgentWorkbenchBatch,
@@ -215,10 +221,12 @@ import {
   type AgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
 import {
+  buildWorkbenchSelectionSignature,
   clearScopedWorkbenchHandoffForSession,
   computeBboxFromPolygonGeometry,
   computeBboxUnionForSync,
   computeManualWorkbenchHandoffAvailability,
+  computeSmartWorkbenchReferenceState,
   createWorkbenchHandoffOrchestrator,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
@@ -228,12 +236,14 @@ import {
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
+  resolveAllAgentReverseSyncBatches,
   resolveManualWorkbenchHandoffSelectedSceneIds,
   resolvePendingWorkbenchHandoffForSession,
   restoreScopedWorkbenchHandoffIfEmpty,
   type HandoffPreStateSnapshot,
   type ScopedWorkbenchHandoff,
   type WorkbenchHandoffSnapshot,
+  type WorkbenchMultiSourceBatch,
 } from "@/shell/api/workbenchAgentHandoff";
 import {
   isSentinel1OrbitApplicable,
@@ -2894,6 +2904,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [handoffOrchestrator, newChatNonce]);
   const [syncedAgentLayers, setSyncedAgentLayers] = useState<SyncedAgentMapLayer[]>([]);
+  const [workbenchMultiBatches, setWorkbenchMultiBatches] = useState<WorkbenchMultiSourceBatch[]>([]);
+  const workbenchMultiBatchesRef = useRef<WorkbenchMultiSourceBatch[]>([]);
+  workbenchMultiBatchesRef.current = workbenchMultiBatches;
+  const [activeWorkbenchMultiBatchId, setActiveWorkbenchMultiBatchId] = useState<string | null>(null);
+  const activeWorkbenchMultiBatchIdRef = useRef<string | null>(null);
+  activeWorkbenchMultiBatchIdRef.current = activeWorkbenchMultiBatchId;
+  const switchingMultiSourceBatchRef = useRef(false);
+  const [smartRefEpoch, setSmartRefEpoch] = useState(0);
+  const knownReferenceKeysBySessionRef = useRef<Map<string, Set<string>>>(new Map());
+  const syncedBatchIdsBySessionRef = useRef<Map<string, Set<string>>>(new Map());
   const syncedAgentWorkbenchBatchRef = useRef<{ resourceId: string; view: SourceView } | null>(null);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
@@ -3416,6 +3436,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const nextRows = new Map<string, RowTaskState>();
     for (const row of page.rows) nextRows.set(row.item_id, row);
     setRowStates(nextRows);
+    // Keep any coexisting multi-source batch entry fresh when a single-source search replaces it.
+    if (!switchingMultiSourceBatchRef.current && workbenchMultiBatchesRef.current.length >= 2) {
+      const targetResId = activeResourceIdRef.current;
+      const prevList = workbenchMultiBatchesRef.current;
+      const matchIdx = prevList.findIndex(
+        (b) => b.batchId === page.batch_id || b.resourceId === targetResId
+      );
+      if (matchIdx >= 0) {
+        const oldEntry = prevList[matchIdx];
+        const nextList = prevList.map((b, idx) =>
+          idx === matchIdx
+            ? {
+                ...b,
+                batchId: page.batch_id,
+                revision: page.revision,
+                scenes: page.scenes,
+                totalCount: Math.max(page.total_count, page.scenes.length),
+                rowStates: nextRows,
+                updatedAtMs: Date.now(),
+              }
+            : b
+        );
+        workbenchMultiBatchesRef.current = nextList;
+        setWorkbenchMultiBatches(nextList);
+        if (activeWorkbenchMultiBatchIdRef.current === oldEntry.batchId) {
+          activeWorkbenchMultiBatchIdRef.current = page.batch_id;
+          setActiveWorkbenchMultiBatchId(page.batch_id);
+        }
+      }
+    }
   }, []);
 
   // Populate scenes produced by direct open-geodata or GEE routes without a backend batch.
@@ -3787,6 +3837,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     beginResultTransition(preserveDownloadConfirmation);
+    setWorkbenchMultiBatches([]);
+    workbenchMultiBatchesRef.current = [];
+    setActiveWorkbenchMultiBatchId(null);
+    activeWorkbenchMultiBatchIdRef.current = null;
     setLastSentinel1Snapshot(null);
     setSourceViewLoading(false);
     setCancellingSearch(false);
@@ -13319,6 +13373,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const next = new Set(prev);
         if (next.has(sceneId)) next.delete(sceneId);
         else next.add(sceneId);
+        const ownerBatchIds = new Set(
+          (ws?.batches?.find((b) => b.batchId === owner.batchId)?.scenes ?? [owner.scene]).map(
+            (s) => s.scene_id
+          )
+        );
+        const batchChecked = Array.from(next).filter((id) => ownerBatchIds.has(id));
+        setResultBatchCheckedIds(owner.batchId, batchChecked);
         return next;
       });
       return;
@@ -13341,6 +13402,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (next.has(sceneId)) next.delete(sceneId);
       else next.add(sceneId);
       syncWaybackPeriodsFromChecked(next, scenesRef.current);
+      if (displayedBatchRef.current) {
+        setResultBatchCheckedIds(displayedBatchRef.current, next);
+      }
       return next;
     });
   }, [batchFor, syncWaybackPeriodsFromChecked]);
@@ -14114,10 +14178,110 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ]
   );
 
+  const effectivePendingWorkbenchHandoff = useMemo(
+    () => resolvePendingWorkbenchHandoffForSession(
+      scopedPendingHandoff,
+      hasActiveAgentSession ? activeAgentSessionId : null
+    ),
+    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
+  );
+
+  const smartWorkbenchReferenceState = useMemo(() => {
+    const scopeKey = hasActiveAgentSession && activeAgentSessionId ? activeAgentSessionId : "draft";
+    const knownBatches = new Set<string>();
+    for (const b of agentWorkspaceForActiveSession?.batches ?? []) {
+      if (b.batchId) knownBatches.add(b.batchId);
+    }
+    if (agentWorkspaceForActiveSession?.batchId) {
+      knownBatches.add(agentWorkspaceForActiveSession.batchId);
+    }
+    const syncedSet = syncedBatchIdsBySessionRef.current.get(scopeKey);
+    if (syncedSet) {
+      for (const id of syncedSet) knownBatches.add(id);
+    }
+    if (effectivePendingWorkbenchHandoff?.sourceBatchId) {
+      knownBatches.add(effectivePendingWorkbenchHandoff.sourceBatchId);
+    }
+    const knownRefKeys = new Set<string>(knownReferenceKeysBySessionRef.current.get(scopeKey) ?? []);
+    const wbBatchIds =
+      workbenchMultiBatches.length >= 2
+        ? workbenchMultiBatches.map((b) => b.batchId)
+        : displayedBatchRef.current
+          ? [displayedBatchRef.current]
+          : activeSourceView?.batch_id
+            ? [activeSourceView.batch_id]
+            : [];
+    const selectionSig = buildWorkbenchSelectionSignature(handoffSelectedSceneIds);
+    const isNewEmptyConversation =
+      !hasActiveAgentSession &&
+      !agentDraftWorkspace.workingAoi &&
+      (agentDraftWorkspace.scenes?.length ?? 0) === 0;
+    return computeSmartWorkbenchReferenceState({
+      availability: manualWorkbenchHandoffAvailability,
+      workbenchBatchIds: wbBatchIds,
+      workbenchSelectionSignature: selectionSig,
+      workbenchAoi: workingAoi,
+      isNewEmptyConversation,
+      conversationAoi: agentEffectiveAoi,
+      conversationKnownBatchIds: knownBatches,
+      conversationKnownReferenceKeys: knownRefKeys,
+      hasActiveHandoffChip: Boolean(effectivePendingWorkbenchHandoff),
+    });
+  }, [
+    hasActiveAgentSession,
+    activeAgentSessionId,
+    agentWorkspaceForActiveSession?.batches,
+    agentWorkspaceForActiveSession?.batchId,
+    agentDraftWorkspace.workingAoi,
+    agentDraftWorkspace.scenes,
+    agentEffectiveAoi,
+    effectivePendingWorkbenchHandoff,
+    workbenchMultiBatches,
+    activeSourceView?.batch_id,
+    handoffSelectedSceneIds,
+    workingAoi,
+    manualWorkbenchHandoffAvailability,
+    smartRefEpoch,
+  ]);
+
+  const smartManualWorkbenchHandoffAvailability = useMemo(
+    () =>
+      smartWorkbenchReferenceState.visible
+        ? {
+            ...manualWorkbenchHandoffAvailability,
+            referenceMode: smartWorkbenchReferenceState.mode,
+          }
+        : null,
+    [smartWorkbenchReferenceState, manualWorkbenchHandoffAvailability]
+  );
+
   const applyManualWorkbenchHandoff = useCallback(
     async (options?: { switchToAgent?: boolean }) => {
       const sourceBatchId = displayedBatchRef.current;
       if (!sourceBatchId) return;
+      const scopeKey = activeAgentSessionIdRef.current || "draft";
+      const currentSelectionSig = buildWorkbenchSelectionSignature(handoffSelectedSceneIds);
+      const wbBatchIds =
+        workbenchMultiBatchesRef.current.length >= 2
+          ? workbenchMultiBatchesRef.current.map((b) => b.batchId).sort()
+          : [sourceBatchId];
+      const refKey = `${wbBatchIds.join(",")}::${currentSelectionSig}`;
+      const recordReference = (extraBatchIds: readonly string[] = []) => {
+        let refSet = knownReferenceKeysBySessionRef.current.get(scopeKey);
+        if (!refSet) {
+          refSet = new Set<string>();
+          knownReferenceKeysBySessionRef.current.set(scopeKey, refSet);
+        }
+        refSet.add(refKey);
+        let batchSet = syncedBatchIdsBySessionRef.current.get(scopeKey);
+        if (!batchSet) {
+          batchSet = new Set<string>();
+          syncedBatchIdsBySessionRef.current.set(scopeKey, batchSet);
+        }
+        for (const id of wbBatchIds) batchSet.add(id);
+        for (const id of extraBatchIds) if (id) batchSet.add(id);
+        setSmartRefEpoch((v) => v + 1);
+      };
       const snapshot = createWorkbenchHandoffSnapshot({
         sourceBatchId,
         sourceId: activeResourceId,
@@ -14173,6 +14337,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? { ...snapshot, totalCount: imported.totalCount, importedBatchId: imported.batchId }
           : snapshot;
         setScopedPendingHandoff({ scopeSessionId: sid, snapshot: effectiveSnapshot, preState });
+        recordReference(imported.batchId ? [imported.batchId] : []);
         if (activeAgentSessionIdRef.current === sid) {
           setAgentSessionWorkspace(saved);
         }
@@ -14184,6 +14349,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           aoiLabel: preDraft.aoiLabel,
         };
         setScopedPendingHandoff({ scopeSessionId: null, snapshot, preState });
+        recordReference();
         setAgentDraftWorkspace((prev) => ({
           workingAoi: snapshot.workingAoi ?? prev.workingAoi,
           workingGeometry: snapshot.workingGeometry ?? prev.workingGeometry,
@@ -14225,14 +14391,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       handoffOrchestrator,
       navigate,
     ]
-  );
-
-  const effectivePendingWorkbenchHandoff = useMemo(
-    () => resolvePendingWorkbenchHandoffForSession(
-      scopedPendingHandoff,
-      hasActiveAgentSession ? activeAgentSessionId : null
-    ),
-    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
   );
 
   const cancelManualWorkbenchHandoff = useCallback(
@@ -14363,6 +14521,170 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // effectivePendingWorkbenchHandoff moved above handlePullManualWorkbenchIntoAgent
 
+  const applyWorkbenchSourceFormForBatch = useCallback(
+    (
+      nextResourceId: string,
+      batchScenes: readonly SceneRow[],
+      options?: { useGeeWhenEmpty?: boolean; resetOpticalDraft?: boolean }
+    ) => {
+      const prevResourceId = activeResourceIdRef.current;
+      if (DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
+        const mappedDem = DEM_RESOURCE_ID_TO_CODE[nextResourceId];
+        if (!prevResourceId.startsWith("dem.")) {
+          lastImageResourceIdRef.current = prevResourceId;
+        }
+        setScientificMode("dem");
+        setDemSource(mappedDem);
+        setAutoConvertEllipsoid(
+          !nextResourceId.includes("ellipsoidal") && nextResourceId !== "dem.nisar-dem.v1",
+        );
+        activeResourceIdRef.current = nextResourceId;
+        setActiveResourceId(nextResourceId);
+        setSensor(nextResourceId);
+      } else {
+        const useGeeMode =
+          Boolean(options?.useGeeWhenEmpty) &&
+          nextResourceId.startsWith("science.gee.") &&
+          batchScenes.length === 0;
+        if (nextResourceId !== prevResourceId) {
+          applyResourceSwitchFilters(prevResourceId, nextResourceId);
+        }
+        setScientificMode(useGeeMode ? "gee" : "sar");
+        activeResourceIdRef.current = nextResourceId;
+        setActiveResourceId(nextResourceId);
+        setSensor(nextResourceId);
+        setPlatforms([]);
+        setPolarizations([]);
+        setBeamModes([]);
+        setLookDirection(null);
+        setOrbitDirection("all");
+        setRelativeOrbit("");
+        setPath("");
+        setFrame("");
+        setProductType(nextResourceId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+        if (options?.resetOpticalDraft) {
+          const optSchema = SEARCH_FILTER_SCHEMA_CATALOG.schemas.find(
+            (s) => s.resource_id === nextResourceId
+          );
+          if (optSchema) {
+            setOpticalDrafts((prev) => ({
+              ...prev,
+              [nextResourceId]: initialSearchFilterDraft(optSchema),
+            }));
+          }
+        }
+      }
+
+      const inferred = inferSearchParamsFromSyncedScenes(nextResourceId, batchScenes);
+      if (inferred.nisarProductLevel) {
+        updateWorkbenchToolOptions({ nisarProductLevel: inferred.nisarProductLevel as "RSLC" });
+        setProductType(inferred.nisarProductLevel);
+      } else if (inferred.productType && !DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
+        setProductType(inferred.productType);
+      }
+      if (inferred.startDate) {
+        startDateRef.current = inferred.startDate;
+        setStartDate(inferred.startDate);
+      }
+      if (inferred.endDate) {
+        endDateRef.current = inferred.endDate;
+        setEndDate(inferred.endDate);
+      }
+      return inferred;
+    },
+    [applyResourceSwitchFilters]
+  );
+
+  const activateMultiSourceBatchEntry = useCallback(
+    (entry: WorkbenchMultiSourceBatch) => {
+      switchingMultiSourceBatchRef.current = true;
+      try {
+        applyWorkbenchSourceFormForBatch(entry.resourceId, entry.scenes, {
+          useGeeWhenEmpty: false,
+          resetOpticalDraft: false,
+        });
+        const page: BatchPageResult = {
+          batch_id: entry.batchId,
+          revision: entry.revision,
+          page: 0,
+          page_size: Math.max(RESULT_PAGE_SIZE, entry.scenes.length),
+          total_count: Math.max(entry.totalCount, entry.scenes.length),
+          scenes: entry.scenes,
+          rows: Array.from(entry.rowStates.values()),
+          state: "complete",
+          loaded_count: entry.scenes.length,
+        };
+        applyFirstBatchPage(page);
+        activeWorkbenchMultiBatchIdRef.current = entry.batchId;
+        setActiveWorkbenchMultiBatchId(entry.batchId);
+        // Restore per-batch checked scene IDs from the shared SSOT store.
+        const saved = peekResultBatchViewState(entry.batchId);
+        const validIds = new Set(entry.scenes.map((s) => s.scene_id));
+        const restoredIds = (saved?.checkedSceneIds ?? []).filter((id) => validIds.has(id));
+        checkedScenesRef.current.clear();
+        for (const sc of entry.scenes) {
+          if (restoredIds.includes(sc.scene_id)) {
+            checkedScenesRef.current.set(sc.scene_id, sc);
+          }
+        }
+        setCheckedSceneIds(new Set(restoredIds));
+        setAllMatchingSelected(false);
+        setExcludedSceneIds(new Set());
+      } finally {
+        switchingMultiSourceBatchRef.current = false;
+      }
+    },
+    [applyFirstBatchPage, applyWorkbenchSourceFormForBatch]
+  );
+
+  const handleSelectWorkbenchMultiBatch = useCallback(
+    (batchId: string) => {
+      const prevBatchId = activeWorkbenchMultiBatchIdRef.current ?? displayedBatchRef.current;
+      if (prevBatchId && prevBatchId !== batchId) {
+        setResultBatchCheckedIds(prevBatchId, Array.from(checkedScenesRef.current.keys()));
+      }
+      const target = workbenchMultiBatchesRef.current.find((b) => b.batchId === batchId);
+      if (!target) return;
+      activateMultiSourceBatchEntry(target);
+    },
+    [activateMultiSourceBatchEntry]
+  );
+
+  const handleToggleWorkbenchMultiBatchVisibility = useCallback((batchId: string) => {
+    setWorkbenchMultiBatches((prev) => {
+      const next = prev.map((b) =>
+        b.batchId === batchId ? { ...b, visible: !b.visible } : b
+      );
+      workbenchMultiBatchesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleRemoveWorkbenchMultiBatch = useCallback(
+    (batchId: string) => {
+      const prev = workbenchMultiBatchesRef.current;
+      const remaining = prev.filter((b) => b.batchId !== batchId);
+      if (remaining.length === prev.length) return;
+      const wasActive = (activeWorkbenchMultiBatchIdRef.current ?? displayedBatchRef.current) === batchId;
+      if (remaining.length <= 1) {
+        workbenchMultiBatchesRef.current = [];
+        setWorkbenchMultiBatches([]);
+        activeWorkbenchMultiBatchIdRef.current = null;
+        setActiveWorkbenchMultiBatchId(null);
+        if (wasActive && remaining.length === 1) {
+          activateMultiSourceBatchEntry(remaining[0]);
+        }
+        return;
+      }
+      workbenchMultiBatchesRef.current = remaining;
+      setWorkbenchMultiBatches(remaining);
+      if (wasActive) {
+        activateMultiSourceBatchEntry(remaining[0]);
+      }
+    },
+    [activateMultiSourceBatchEntry]
+  );
+
   const handleOpenAgentInMapWorkbench = useCallback(
     async (targetResourceId?: string | null, targetBatchId?: string | null) => {
       const sid = activeAgentSessionIdRef.current;
@@ -14396,9 +14718,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       searchingRef.current = false;
       setSearching(false);
 
+      const registeredIds = new Set<string>([
+        ...availableSources.map((s) => s.resource_id),
+        ...Object.keys(CATALOG_METADATA_REGISTRY),
+        ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+      ]);
+
+      const multiResolved = resolveAllAgentReverseSyncBatches({
+        sessionId: sid,
+        batches: ws?.batches ?? [],
+        targetBatchId,
+        activeBatchFilter: ws?.activeBatchFilter ?? "all",
+        registeredIds,
+        resolveShortLabel: (candidate, normalizedResourceId) =>
+          canonicalAgentDatasetShortName(
+            normalizedResourceId,
+            candidate.scenes,
+            agentSourceNames,
+            candidate.sourceLabel ?? null
+          ),
+        fallbackResourceId: activeResourceIdRef.current,
+      });
+
+      const isMultiBatchSync = multiResolved.batches.length >= 2;
       let hydratedPage: BatchPageResult | null = null;
       let syncedScenes = resolved.syncedScenes;
-      if (syncedScenes.length === 0 && resolvedBatchId && !isFixtureBackend()) {
+      if (!isMultiBatchSync && syncedScenes.length === 0 && resolvedBatchId && !isFixtureBackend()) {
         try {
           hydratedPage = await getBatchPage(
             resolvedBatchId,
@@ -14414,11 +14759,57 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       }
 
+      const hydratedMultiBatches: WorkbenchMultiSourceBatch[] = [];
+      if (isMultiBatchSync) {
+        for (const candidate of multiResolved.batches) {
+          if (candidate.scenes.length === 0 && candidate.batchId && !isFixtureBackend()) {
+            try {
+              const p = await getBatchPage(
+                candidate.batchId,
+                candidate.revision,
+                0,
+                RESULT_PAGE_SIZE
+              );
+              if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+              const rows = new Map<string, RowTaskState>();
+              for (const r of p.rows ?? []) rows.set(r.item_id, r);
+              hydratedMultiBatches.push({
+                ...candidate,
+                revision: p.revision,
+                scenes: p.scenes ?? [],
+                totalCount: Math.max(p.total_count ?? 0, p.scenes?.length ?? 0),
+                rowStates: rows.size > 0 ? rows : candidate.rowStates,
+              });
+              continue;
+            } catch {
+              if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+            }
+          }
+          hydratedMultiBatches.push(candidate);
+        }
+      }
+      const nonEmptyMulti = hydratedMultiBatches.filter(
+        (b) => b.scenes.length > 0 || b.totalCount > 0
+      );
+      const effectiveMultiBatches =
+        nonEmptyMulti.length >= 2 ? nonEmptyMulti : [];
+      const activeMultiEntry =
+        effectiveMultiBatches.length >= 2
+          ? (effectiveMultiBatches.find((b) => b.batchId === multiResolved.activeBatchId) ??
+              effectiveMultiBatches[0])
+          : null;
+
+      if (activeMultiEntry) {
+        syncedScenes = activeMultiEntry.scenes;
+      }
+
       const unwrappedTargetPolygon = normalizeReverseSyncPolygonGeometry(targetGeo, null);
       const effectiveGeo =
         unwrappedTargetPolygon ?? normalizeReverseSyncPolygonGeometry(null, targetAoi);
       const effectiveAoi = targetAoi ?? computeBboxFromPolygonGeometry(effectiveGeo);
-      const hasAoiOrScenes = Boolean(effectiveAoi || effectiveGeo || syncedScenes.length > 0);
+      const hasAoiOrScenes = Boolean(
+        effectiveAoi || effectiveGeo || syncedScenes.length > 0 || effectiveMultiBatches.length >= 2
+      );
       const geeWorkspaceKey: `agent:${string}` = sid ? `agent:${sid}` : "agent:draft";
 
       if (!hasAoiOrScenes) {
@@ -14427,84 +14818,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
 
-      // 1. Switch dataset & scientific mode BEFORE loading scenes so results bind to the right source.
-      //    Always reset spatially-coupled filters and unpinned overlays even on same-datasource sync.
+      // 1 & 2. Switch dataset, scientific mode, and inferred search parameters BEFORE loading scenes.
       const prevResourceId = activeResourceIdRef.current;
-      const registeredIds = new Set<string>([
-        ...availableSources.map((s) => s.resource_id),
-        ...Object.keys(CATALOG_METADATA_REGISTRY),
-        ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
-      ]);
-      const normalizedResolvedResourceId = normalizeReverseSyncResourceId(
-        resolvedResourceId,
-        syncedScenes,
-        registeredIds
-      );
+      const normalizedResolvedResourceId = activeMultiEntry
+        ? activeMultiEntry.resourceId
+        : normalizeReverseSyncResourceId(resolvedResourceId, syncedScenes, registeredIds);
       const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
       clearUnpinnedGeeMapLayers();
       setGeodataRasterOverlay(null);
       lastCompletedGeodataSearchRef.current = null;
-      if (DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
-        const mappedDem = DEM_RESOURCE_ID_TO_CODE[nextResourceId];
-        if (!prevResourceId.startsWith("dem.")) {
-          lastImageResourceIdRef.current = prevResourceId;
-        }
-        setScientificMode("dem");
-        setDemSource(mappedDem);
-        setAutoConvertEllipsoid(
-          !nextResourceId.includes("ellipsoidal") && nextResourceId !== "dem.nisar-dem.v1",
-        );
-        activeResourceIdRef.current = nextResourceId;
-        setActiveResourceId(nextResourceId);
-        setSensor(nextResourceId);
-      } else {
-        const useGeeMode =
-          nextResourceId.startsWith("science.gee.") && syncedScenes.length === 0;
-        if (nextResourceId !== prevResourceId) {
-          applyResourceSwitchFilters(prevResourceId, nextResourceId);
-        }
-        setScientificMode(useGeeMode ? "gee" : "sar");
-        activeResourceIdRef.current = nextResourceId;
-        setActiveResourceId(nextResourceId);
-        setSensor(nextResourceId);
-        // Unconditionally clear stale AOI-coupled filter drafts so old track/path/frame/cloud filters
-        // never leak into the newly synced region (including same-datasource reverse sync).
-        setPlatforms([]);
-        setPolarizations([]);
-        setBeamModes([]);
-        setLookDirection(null);
-        setOrbitDirection("all");
-        setRelativeOrbit("");
-        setPath("");
-        setFrame("");
-        setProductType(nextResourceId === "science.sentinel-1.standard.v1" ? "SLC" : "");
-        const optSchema = SEARCH_FILTER_SCHEMA_CATALOG.schemas.find(
-          (s) => s.resource_id === nextResourceId
-        );
-        if (optSchema) {
-          setOpticalDrafts((prev) => ({
-            ...prev,
-            [nextResourceId]: initialSearchFilterDraft(optSchema),
-          }));
-        }
-      }
-
-      // 2. Sync inferred search parameters (product level/type and date span) from synced scenes.
-      const inferred = inferSearchParamsFromSyncedScenes(nextResourceId, syncedScenes);
-      if (inferred.nisarProductLevel) {
-        updateWorkbenchToolOptions({ nisarProductLevel: inferred.nisarProductLevel as "RSLC" });
-        setProductType(inferred.nisarProductLevel);
-      } else if (inferred.productType && !DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
-        setProductType(inferred.productType);
-      }
-      if (inferred.startDate) {
-        startDateRef.current = inferred.startDate;
-        setStartDate(inferred.startDate);
-      }
-      if (inferred.endDate) {
-        endDateRef.current = inferred.endDate;
-        setEndDate(inferred.endDate);
-      }
+      const inferred = applyWorkbenchSourceFormForBatch(nextResourceId, syncedScenes, {
+        useGeeWhenEmpty: true,
+        resetOpticalDraft: true,
+      });
 
       // 3. Sync AOI (real polygon + bbox + label + backend working_aoi persistence).
       const aoiDisplayLabel =
@@ -14576,10 +14902,59 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
       }
 
-      // 4. Load the real synced batch/scenes into Manual Workbench's active results list.
+      // 4. Load ALL synced batches (N >= 2) or the single synced batch into Manual Workbench.
       //    When a standard catalog source arrives with scenes but no batchId, freeze a real
       //    SourceView batch via recordSourceViewBatch so download/clip/select-all all work.
-      if (syncedScenes.length > 0) {
+      const recordSyncedIdsForSession = (ids: readonly string[]) => {
+        const scopeKey = sid || "draft";
+        let set = syncedBatchIdsBySessionRef.current.get(scopeKey);
+        if (!set) {
+          set = new Set<string>();
+          syncedBatchIdsBySessionRef.current.set(scopeKey, set);
+        }
+        for (const id of ids) {
+          if (id) set.add(id);
+        }
+        setSmartRefEpoch((v) => v + 1);
+      };
+
+      if (effectiveMultiBatches.length >= 2 && activeMultiEntry) {
+        const nowIso = new Date().toISOString();
+        const nextViewByRes = new Map<string, SourceView>();
+        for (const v of sourceViewsRef.current) {
+          nextViewByRes.set(v.resource_id, v);
+        }
+        for (const entry of effectiveMultiBatches) {
+          suppressedAoiOnlyResourcesRef.current.delete(entry.resourceId);
+          clearedSourceBatchesRef.current.delete(entry.resourceId);
+          nextViewByRes.set(entry.resourceId, {
+            resource_id: entry.resourceId,
+            batch_id: entry.batchId,
+            revision: entry.revision,
+            item_count: Math.max(entry.totalCount, entry.scenes.length),
+            searched_at: nowIso,
+            pending_request_id: null,
+            last_error: null,
+          });
+        }
+        const mergedViews = Array.from(nextViewByRes.values());
+        sourceViewsRef.current = mergedViews;
+        setSourceViews(mergedViews);
+        const activeView = nextViewByRes.get(activeMultiEntry.resourceId) ?? null;
+        syncedAgentWorkbenchBatchRef.current = activeView
+          ? { resourceId: activeMultiEntry.resourceId, view: activeView }
+          : null;
+        workbenchMultiBatchesRef.current = effectiveMultiBatches;
+        setWorkbenchMultiBatches(effectiveMultiBatches);
+        activeWorkbenchMultiBatchIdRef.current = activeMultiEntry.batchId;
+        setActiveWorkbenchMultiBatchId(activeMultiEntry.batchId);
+        activateMultiSourceBatchEntry(activeMultiEntry);
+        recordSyncedIdsForSession(effectiveMultiBatches.map((b) => b.batchId));
+      } else if (syncedScenes.length > 0) {
+        workbenchMultiBatchesRef.current = [];
+        setWorkbenchMultiBatches([]);
+        activeWorkbenchMultiBatchIdRef.current = null;
+        setActiveWorkbenchMultiBatchId(null);
         suppressedAoiOnlyResourcesRef.current.delete(nextResourceId);
         // Capture generation AFTER applyResourceSwitchFilters() completes so a cross-resource
         // sync never invalidates its own recordSourceViewBatch / getBatchPage continuation,
@@ -14632,6 +15007,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
           }
         }
+        if (resolvedBatchId && adoptedBatchId && adoptedBatchId !== resolvedBatchId) {
+          copyResultBatchViewState(resolvedBatchId, adoptedBatchId);
+        }
         if (adoptedBatchId) {
           const totalCount = Math.max(
             hydratedPage?.total_count ?? adoptedViewFromFreeze?.item_count ?? resolvedBatchTotalCount,
@@ -14670,6 +15048,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sourceViewsRef.current = nextViews;
           setSourceViews(nextViews);
           applyFirstBatchPage(page);
+          const saved = peekResultBatchViewState(adoptedBatchId);
+          const validIds = new Set(page.scenes.map((s) => s.scene_id));
+          const restoredIds = (saved?.checkedSceneIds ?? []).filter((id) => validIds.has(id));
+          if (restoredIds.length > 0) {
+            checkedScenesRef.current.clear();
+            for (const sc of page.scenes) {
+              if (restoredIds.includes(sc.scene_id)) {
+                checkedScenesRef.current.set(sc.scene_id, sc);
+              }
+            }
+            setCheckedSceneIds(new Set(restoredIds));
+          }
+          recordSyncedIdsForSession([adoptedBatchId, ...(resolvedBatchId ? [resolvedBatchId] : [])]);
         } else {
           syncedAgentWorkbenchBatchRef.current = null;
           activateNonBatchSceneList(syncedScenes);
@@ -14678,6 +15069,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
         }
       } else {
+        workbenchMultiBatchesRef.current = [];
+        setWorkbenchMultiBatches([]);
+        activeWorkbenchMultiBatchIdRef.current = null;
+        setActiveWorkbenchMultiBatchId(null);
         // AOI-only sync: suppress stale SourceView auto-rehydration for nextResourceId
         // across both the source auto-load effect and route-entry source_views refreshes
         // until the user explicitly searches again or adopts a non-empty batch.
@@ -14709,7 +15104,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       copyWorkspaceGeeLayersToManual(geeWorkspaceKey);
 
       // 7. Smoothly fit the Map Workbench viewport to the synced AOI & scenes.
-      const focusBbox = computeBboxUnionForSync(effectiveAoi, syncedScenes);
+      const allSyncedScenesForFocus =
+        effectiveMultiBatches.length >= 2
+          ? effectiveMultiBatches.flatMap((b) => b.scenes)
+          : syncedScenes;
+      const focusBbox = computeBboxUnionForSync(effectiveAoi, allSyncedScenesForFocus);
       if (focusBbox) {
         manualFocusNonceRef.current += 1;
         setManualFocusBoundsRequest({
@@ -14720,23 +15119,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
       navigate("workbench");
       notifyMapResizeSettledNextFrame();
+      const totalMultiCount = effectiveMultiBatches.reduce(
+        (sum, b) => sum + Math.max(b.totalCount, b.scenes.length),
+        0
+      );
       emitTopToast({
         tone: "success",
         text:
-          syncedScenes.length > 0
-            ? translate("mapWorkbench.map.syncedToWorkbenchToast", {
+          effectiveMultiBatches.length >= 2
+            ? translate("mapWorkbench.map.multiSourceSyncedToast", {
                 aoi: aoiDisplayLabel,
-                count: syncedScenes.length,
+                sources: effectiveMultiBatches.length,
+                count: totalMultiCount,
               })
-            : translate("mapWorkbench.map.syncedAoiToWorkbenchToast", {
-                aoi: aoiDisplayLabel,
-              }),
+            : syncedScenes.length > 0
+              ? translate("mapWorkbench.map.syncedToWorkbenchToast", {
+                  aoi: aoiDisplayLabel,
+                  count: syncedScenes.length,
+                })
+              : translate("mapWorkbench.map.syncedAoiToWorkbenchToast", {
+                  aoi: aoiDisplayLabel,
+                }),
       });
     },
     [
+      activateMultiSourceBatchEntry,
       activateNonBatchSceneList,
+      agentSourceNames,
       applyFirstBatchPage,
-      applyResourceSwitchFilters,
+      applyWorkbenchSourceFormForBatch,
+      availableSources,
       beginResultTransition,
       navigate,
       translate,
@@ -16003,7 +16415,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onCancelWorkbenchHandoff={handleCancelWorkbenchHandoff}
                 onRestoreWorkbenchHandoff={handleRestoreWorkbenchHandoff}
                 onActivateWorkbenchHandoff={handleActivateAgentHandoff}
-                manualWorkbenchHandoffAvailability={manualWorkbenchHandoffAvailability}
+                manualWorkbenchHandoffAvailability={smartManualWorkbenchHandoffAvailability}
                 onPullFromManualWorkbench={handlePullManualWorkbenchIntoAgent}
                 drawMode={drawMode}
                 drawActive={drawActive}
@@ -16406,6 +16818,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
+              multiSourceBatches={workbenchMultiBatches}
+              activeMultiSourceBatchId={activeWorkbenchMultiBatchId}
+              onSelectMultiSourceBatch={handleSelectWorkbenchMultiBatch}
+              onToggleMultiSourceBatchVisibility={handleToggleWorkbenchMultiBatchVisibility}
+              onRemoveMultiSourceBatch={handleRemoveWorkbenchMultiBatch}
               focusBoundsRequest={
                 insarMapFocusRequest &&
                 (!manualFocusBoundsRequest ||

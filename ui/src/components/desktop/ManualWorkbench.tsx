@@ -63,6 +63,12 @@ import {
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
+import {
+  peekResultBatchViewState,
+  setResultBatchScrollTop,
+  setResultBatchSort,
+} from "@/lib/resultBatchViewStateStore";
+import type { WorkbenchMultiSourceBatch } from "@/shell/api/workbenchAgentHandoff";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { modShortcut } from "@/lib/platformShortcuts";
 import type { WorkbenchPanelToggles } from "./DesktopTitlebar";
@@ -392,6 +398,12 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  /** Multi-source dataset batches held in Map Workbench (capsule bar renders only when length >= 2). */
+  multiSourceBatches?: readonly WorkbenchMultiSourceBatch[];
+  activeMultiSourceBatchId?: string | null;
+  onSelectMultiSourceBatch?: (batchId: string) => void;
+  onToggleMultiSourceBatchVisibility?: (batchId: string) => void;
+  onRemoveMultiSourceBatch?: (batchId: string) => void;
   /** Explicit one-shot fitBounds request keyed by nonce (e.g., Agent → Workbench sync). */
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   insarMapStageNonce?: number;
@@ -573,6 +585,11 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  multiSourceBatches = [],
+  activeMultiSourceBatchId = null,
+  onSelectMultiSourceBatch,
+  onToggleMultiSourceBatchVisibility,
+  onRemoveMultiSourceBatch,
   focusBoundsRequest = null,
   insarMapStageNonce = 0,
   insarMapBinding = null,
@@ -673,9 +690,66 @@ export function ManualWorkbench({
     activeResourceId === "orbit.nisar.oe.v1" ||
     activeResourceId === "orbit.copernicus.pod.v1";
 
-  // 排序与分页状态
-  const [sortState, setSortState] = useState<SortState>(() =>
-    defaultSortForDomain(resolveResultListDomain(activeResourceId, null, scientificMode))
+  // Canonical multi-source active batch & overlays (only active when 2+ batches coexist).
+  const hasMultiSourceBatches = multiSourceBatches.length >= 2;
+  const activeMultiSourceBatch = useMemo(() => {
+    if (!hasMultiSourceBatches) return null;
+    if (activeMultiSourceBatchId) {
+      const exact = multiSourceBatches.find((b) => b.batchId === activeMultiSourceBatchId);
+      if (exact) return exact;
+    }
+    return multiSourceBatches.find((b) => b.resourceId === activeResourceId) ?? multiSourceBatches[0] ?? null;
+  }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatchId, activeResourceId]);
+
+  const multiSourceOverlayLayers = useMemo(() => {
+    if (!hasMultiSourceBatches || !activeMultiSourceBatch) return [];
+    return multiSourceBatches
+      .filter((b) => b.batchId !== activeMultiSourceBatch.batchId && b.visible && b.scenes.length > 0)
+      .map((b) => ({
+        batchId: b.batchId,
+        resourceId: b.resourceId,
+        sourceLabel: b.sourceLabel,
+        color: b.color,
+        scenes: b.scenes,
+        visible: b.visible,
+      }));
+  }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatch]);
+
+  const multiSourceActiveLegend = useMemo(() => {
+    if (!hasMultiSourceBatches || !activeMultiSourceBatch) return null;
+    return {
+      batchId: activeMultiSourceBatch.batchId,
+      sourceLabel: activeMultiSourceBatch.sourceLabel,
+      color: activeMultiSourceBatch.color,
+      sceneCount: activeMultiSourceBatch.scenes.length,
+      visible: activeMultiSourceBatch.visible,
+    };
+  }, [hasMultiSourceBatches, activeMultiSourceBatch]);
+
+  // Canonical batch key for SSOT per-batch view-state persistence (grouping, collapse, sort, scroll).
+  const activeBatchViewKey = (
+    activeMultiSourceBatch?.batchId ??
+    activeSourceView?.batch_id ??
+    batchDelivery?.batchId ??
+    ""
+  ).trim();
+
+  // 排序与分页状态（按 batchId 从 SSOT 仓库读写，切换数据集不重置排序）
+  const [sortState, setSortStateRaw] = useState<SortState>(() => {
+    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
+    if (saved?.sortBy && saved?.sortDir) {
+      return { key: saved.sortBy, dir: saved.sortDir };
+    }
+    return defaultSortForDomain(resolveResultListDomain(activeResourceId, null, scientificMode));
+  });
+  const setSortState = useCallback(
+    (next: SortState) => {
+      if (activeBatchViewKey) {
+        setResultBatchSort(activeBatchViewKey, next.key, next.dir);
+      }
+      setSortStateRaw(next);
+    },
+    [activeBatchViewKey],
   );
   const [columns, setColumns] = useState(readManualColumnState);
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -1301,13 +1375,23 @@ export function ManualWorkbench({
   } = resultListCapabilities;
   const [resultQuickFilter, setResultQuickFilter] = useState<ResultQuickFilterId>("all");
   const prevSortDomainRef = React.useRef(resultListCapabilities.domain);
+  const prevSortBatchKeyRef = React.useRef(activeBatchViewKey);
 
   React.useEffect(() => {
-    if (prevSortDomainRef.current !== resultListCapabilities.domain) {
-      prevSortDomainRef.current = resultListCapabilities.domain;
-      setSortState(defaultSort);
+    const batchChanged = prevSortBatchKeyRef.current !== activeBatchViewKey;
+    const domainChanged = prevSortDomainRef.current !== resultListCapabilities.domain;
+    if (!batchChanged && !domainChanged) return;
+    prevSortBatchKeyRef.current = activeBatchViewKey;
+    prevSortDomainRef.current = resultListCapabilities.domain;
+    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
+    if (saved?.sortBy && saved?.sortDir) {
+      setSortStateRaw({ key: saved.sortBy, dir: saved.sortDir });
+      return;
     }
-  }, [resultListCapabilities.domain, defaultSort]);
+    if (domainChanged) {
+      setSortStateRaw(defaultSort);
+    }
+  }, [activeBatchViewKey, resultListCapabilities.domain, defaultSort]);
 
   React.useEffect(() => {
     setResultQuickFilter("all");
@@ -1404,6 +1488,7 @@ export function ManualWorkbench({
   const [adminPreviewGeometry, setAdminPreviewGeometry] = useState<Record<string, unknown> | null>(null);
   // 共享 SSOT 三态分组坞（平铺 / 同幅 / 同轨）+ 组级地图范围显隐（Eye / Solo）
   const grouping = useSceneResultGrouping({
+    batchId: activeBatchViewKey || null,
     scenes: sortedScenes,
     mapBaseScenes: filteredScenes,
     supportsStackGrouping,
@@ -1604,11 +1689,23 @@ export function ManualWorkbench({
     }
   }, [resultsVirtualList.virtualItems, virtualResultRows, columnLayout.collapsed.results]);
 
+  const restoringScrollRef = React.useRef(false);
   React.useLayoutEffect(() => {
-    if (resultsScrollRef.current) {
-      resultsScrollRef.current.scrollTop = 0;
-    }
-  }, [activeBatchResetKey]);
+    const el = resultsScrollRef.current;
+    if (!el) return;
+    const savedScrollTop = activeBatchViewKey
+      ? (peekResultBatchViewState(activeBatchViewKey)?.scrollTop ?? 0)
+      : 0;
+    restoringScrollRef.current = true;
+    el.scrollTop = savedScrollTop;
+    const timer = window.setTimeout(() => {
+      restoringScrollRef.current = false;
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      restoringScrollRef.current = false;
+    };
+  }, [activeBatchResetKey, activeBatchViewKey]);
 
   const prevScrolledSelectedSceneIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {
@@ -1755,7 +1852,9 @@ export function ManualWorkbench({
       onLocalPmTilesChange={onLocalPmTilesChange}
       strictWorkspaceAoi={true}
       orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: t("mapWorkbench.conditions.orbitDirection") }}
-      scenes={mapVisibleScenes}
+      scenes={activeMultiSourceBatch && !activeMultiSourceBatch.visible ? [] : mapVisibleScenes}
+      multiSourceOverlayLayers={multiSourceOverlayLayers}
+      multiSourceActiveLegend={multiSourceActiveLegend}
       selectedSceneId={
         selectedSceneId ? (identityIndex.toIdentity.get(selectedSceneId) ?? selectedSceneId) : null
       }
@@ -2130,6 +2229,101 @@ export function ManualWorkbench({
         )}
         style={{ width: columnLayout.widths.results }}
       >
+        {/* 多数据源胶囊切换栏（仅在 >= 2 个批次共存时呈现；单源保持零额外噪音） */}
+        {hasMultiSourceBatches && (
+          <div
+            data-testid="workbench-multi-source-bar"
+            role="tablist"
+            aria-label={t("mapWorkbench.map.multiSourceBarAria")}
+            className="shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 border-b border-sp-line bg-sp-surface overflow-x-auto no-scrollbar select-none"
+          >
+            {multiSourceBatches.map((batch) => {
+              const isActive = activeMultiSourceBatch?.batchId === batch.batchId;
+              const displayCount = Math.max(batch.totalCount, batch.scenes.length);
+              return (
+                <div
+                  key={batch.batchId}
+                  data-testid={`workbench-multi-source-capsule-${batch.batchId}`}
+                  data-active={isActive ? "true" : "false"}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 rounded-full border pl-2 pr-1 py-0.5 text-xs transition-colors",
+                    isActive
+                      ? "border-sp-text/30 bg-sp-selected text-sp-text font-semibold shadow-2xs"
+                      : "border-sp-line bg-sp-surface-muted text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                    !batch.visible && "opacity-65",
+                  )}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid={`btn-select-multi-source-${batch.batchId}`}
+                    aria-selected={isActive}
+                    onClick={() => onSelectMultiSourceBatch?.(batch.batchId)}
+                    className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <span
+                      data-testid={`multi-source-dot-${batch.batchId}`}
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: batch.color }}
+                      aria-hidden="true"
+                    />
+                    <span className="max-w-[10rem] truncate">{batch.sourceLabel}</span>
+                    <span className="font-mono text-xs tabular-nums opacity-80">
+                      · {displayCount}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`btn-toggle-multi-source-eye-${batch.batchId}`}
+                    aria-pressed={!batch.visible}
+                    aria-label={
+                      batch.visible
+                        ? t("mapWorkbench.map.hideSourceOnMap")
+                        : t("mapWorkbench.map.showSourceOnMap")
+                    }
+                    title={
+                      batch.visible
+                        ? t("mapWorkbench.map.hideSourceOnMap")
+                        : t("mapWorkbench.map.showSourceOnMap")
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleMultiSourceBatchVisibility?.(batch.batchId);
+                    }}
+                    className={cn(
+                      "inline-flex h-5 w-5 items-center justify-center rounded-full cursor-pointer transition-colors",
+                      batch.visible
+                        ? "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                        : "text-sp-text-muted hover:bg-sp-hover hover:text-sp-text",
+                    )}
+                  >
+                    {batch.visible ? (
+                      <Eye className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <EyeOff className="h-3 w-3 shrink-0" />
+                    )}
+                  </button>
+                  {onRemoveMultiSourceBatch && (
+                    <button
+                      type="button"
+                      data-testid={`btn-remove-multi-source-${batch.batchId}`}
+                      aria-label={t("mapWorkbench.map.removeSourceFromWorkbench")}
+                      title={t("mapWorkbench.map.removeSourceFromWorkbench")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveMultiSourceBatch(batch.batchId);
+                      }}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+                    >
+                      <X className="h-3 w-3 shrink-0" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {/* 顶部统计与操作条 (.sumbar — 固定两行稳定高度，避免勾选首景时 1 行跳 2 行的垂直 CLS) */}
         <div
           data-testid="workbench-sumbar"
@@ -2960,7 +3154,15 @@ export function ManualWorkbench({
             );
           })()
         ) : (
-          <div ref={setResultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
+          <div
+            ref={setResultsScrollRef}
+            data-testid="results-scroll-container"
+            onScroll={(e) => {
+              if (restoringScrollRef.current || !activeBatchViewKey) return;
+              setResultBatchScrollTop(activeBatchViewKey, e.currentTarget.scrollTop);
+            }}
+            className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20"
+          >
             <div className="flex flex-col">
               <SceneGroupedResultsList
                 scenes={sortedScenes}

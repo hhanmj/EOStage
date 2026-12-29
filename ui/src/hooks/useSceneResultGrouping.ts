@@ -7,9 +7,16 @@
  * changes or new searches, and auto-expansion when a scene is selected/located.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
+import {
+  getResultBatchViewStateStoreVersion,
+  peekResultBatchViewState,
+  setResultBatchCollapsedKeys,
+  setResultBatchGroupMode,
+  subscribeResultBatchViewState,
+} from "@/lib/resultBatchViewStateStore";
 import {
   EMPTY_GROUP_MAP_VISIBILITY,
   countHiddenGroupsOnMap,
@@ -26,6 +33,12 @@ import {
 } from "@/shell/api/resultGrouping";
 
 export interface UseSceneResultGroupingOptions {
+  /**
+   * Optional canonical batch identifier backing grouping mode and collapsed group keys
+   * in the shared SSOT `resultBatchViewStateStore` so switching datasets or syncing across
+   * Agent split-screen and Map Workbench never resets `"同轨"` or collapsed track groups.
+   */
+  batchId?: string | null;
   /** Sorted scenes used to build collapsible groups in the result list. */
   scenes: readonly SceneRow[];
   /** Base scenes rendered on the map before group-level Eye/Solo filtering. Defaults to `scenes`. */
@@ -68,6 +81,7 @@ export interface SceneResultGroupingState {
 }
 
 export function useSceneResultGrouping({
+  batchId = null,
   scenes,
   mapBaseScenes,
   supportsStackGrouping,
@@ -78,10 +92,48 @@ export function useSceneResultGrouping({
   autoExpandSeq = 0,
 }: UseSceneResultGroupingOptions): SceneResultGroupingState {
   const { t, locale } = useI18n();
-  const [groupingMode, setGroupingMode] = useState<ResultGroupingMode>("flat");
-  const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const normalizedBatchId = typeof batchId === "string" ? batchId.trim() : "";
+  const storeVersion = useSyncExternalStore(
+    subscribeResultBatchViewState,
+    getResultBatchViewStateStoreVersion,
+    getResultBatchViewStateStoreVersion
+  );
+
+  const [localGroupingMode, setLocalGroupingMode] = useState<ResultGroupingMode>("flat");
+  const [localCollapsedKeys, setLocalCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [groupMapVisibility, setGroupMapVisibility] = useState<GroupMapVisibilityState>(
     EMPTY_GROUP_MAP_VISIBILITY
+  );
+
+  const storedBatchState = useMemo(
+    () => (normalizedBatchId ? peekResultBatchViewState(normalizedBatchId) : null),
+    [normalizedBatchId, storeVersion]
+  );
+
+  const groupingMode: ResultGroupingMode = normalizedBatchId
+    ? (storedBatchState?.groupMode ?? "flat")
+    : localGroupingMode;
+
+  const collapsedKeysSig = normalizedBatchId
+    ? (storedBatchState?.collapsedGroupKeys.join("\0") ?? "")
+    : "";
+  const collapsedKeys = useMemo(
+    () =>
+      normalizedBatchId
+        ? new Set(storedBatchState?.collapsedGroupKeys ?? [])
+        : localCollapsedKeys,
+    [normalizedBatchId, collapsedKeysSig, localCollapsedKeys]
+  );
+
+  const setGroupingMode = useCallback(
+    (mode: ResultGroupingMode) => {
+      if (normalizedBatchId) {
+        setResultBatchGroupMode(normalizedBatchId, mode);
+        return;
+      }
+      setLocalGroupingMode(mode);
+    },
+    [normalizedBatchId]
   );
 
   const effectiveGroupingMode: ResultGroupingMode = !supportsStackGrouping
@@ -144,14 +196,25 @@ export function useSceneResultGrouping({
     [visibleMapSceneIdSet]
   );
 
-  const toggleGroupCollapse = useCallback((groupKey: string) => {
-    setCollapsedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupKey)) next.delete(groupKey);
-      else next.add(groupKey);
-      return next;
-    });
-  }, []);
+  const toggleGroupCollapse = useCallback(
+    (groupKey: string) => {
+      if (normalizedBatchId) {
+        const current = peekResultBatchViewState(normalizedBatchId);
+        const next = new Set(current?.collapsedGroupKeys ?? []);
+        if (next.has(groupKey)) next.delete(groupKey);
+        else next.add(groupKey);
+        setResultBatchCollapsedKeys(normalizedBatchId, next, true);
+        return;
+      }
+      setLocalCollapsedKeys((prev) => {
+        const next = new Set(prev);
+        if (next.has(groupKey)) next.delete(groupKey);
+        else next.add(groupKey);
+        return next;
+      });
+    },
+    [normalizedBatchId]
+  );
 
   const canToggleAllGroups = Boolean(groups && groups.length > 1);
   const allGroupsCollapsed = Boolean(
@@ -162,13 +225,24 @@ export function useSceneResultGrouping({
     (overrideGroupKeys?: readonly string[]) => {
       const keys = overrideGroupKeys ?? activeGroupKeys;
       if (keys.length <= 1) return;
-      setCollapsedKeys((prev) => {
+      if (normalizedBatchId) {
+        const current = peekResultBatchViewState(normalizedBatchId);
+        const prev = new Set(current?.collapsedGroupKeys ?? []);
+        const allCollapsed = keys.every((k) => prev.has(k));
+        setResultBatchCollapsedKeys(
+          normalizedBatchId,
+          allCollapsed ? [] : keys,
+          true
+        );
+        return;
+      }
+      setLocalCollapsedKeys((prev) => {
         const allCollapsed = keys.every((k) => prev.has(k));
         if (allCollapsed) return new Set();
         return new Set(keys);
       });
     },
-    [activeGroupKeys]
+    [activeGroupKeys, normalizedBatchId]
   );
 
   const toggleAllGroupsTitle = !canToggleAllGroups
@@ -194,12 +268,16 @@ export function useSceneResultGrouping({
   }, []);
 
   useEffect(() => {
-    if (!supportsStackGrouping && groupingMode !== "flat") {
-      setGroupingMode("flat");
-    } else if (!supportsTrackGrouping && groupingMode === "track") {
-      setGroupingMode("frame");
+    // Only clamp local (unbacked) mode; batch-backed mode preserves the user's saved
+    // preference per batchId so switching away to a non-track dataset and back never
+    // permanently overwrites "track" or "frame".
+    if (normalizedBatchId) return;
+    if (!supportsStackGrouping && localGroupingMode !== "flat") {
+      setLocalGroupingMode("flat");
+    } else if (!supportsTrackGrouping && localGroupingMode === "track") {
+      setLocalGroupingMode("frame");
     }
-  }, [supportsStackGrouping, supportsTrackGrouping, groupingMode]);
+  }, [normalizedBatchId, supportsStackGrouping, supportsTrackGrouping, localGroupingMode]);
 
   useEffect(() => {
     if (hasOrphanedSoloKey) {
@@ -209,8 +287,10 @@ export function useSceneResultGrouping({
 
   useEffect(() => {
     setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
-    setCollapsedKeys(new Set());
-  }, [visibilityResetKey]);
+    if (!normalizedBatchId) {
+      setLocalCollapsedKeys(new Set());
+    }
+  }, [visibilityResetKey, normalizedBatchId]);
 
   useEffect(() => {
     setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
@@ -230,13 +310,20 @@ export function useSceneResultGrouping({
     const match = scenes.find((s) => s.scene_id === autoExpandSceneId);
     if (!match) return;
     const targetKey = sceneGroupKeyForMode(match, effectiveGroupingMode);
-    setCollapsedKeys((prev) => {
+    if (normalizedBatchId) {
+      const current = peekResultBatchViewState(normalizedBatchId);
+      if (!current?.collapsedGroupKeys.includes(targetKey)) return;
+      const next = current.collapsedGroupKeys.filter((k) => k !== targetKey);
+      setResultBatchCollapsedKeys(normalizedBatchId, next, true);
+      return;
+    }
+    setLocalCollapsedKeys((prev) => {
       if (!prev.has(targetKey)) return prev;
       const next = new Set(prev);
       next.delete(targetKey);
       return next;
     });
-  }, [autoExpandSceneId, autoExpandSeq, effectiveGroupingMode, scenes]);
+  }, [autoExpandSceneId, autoExpandSeq, effectiveGroupingMode, scenes, normalizedBatchId]);
 
   return {
     groupingMode,

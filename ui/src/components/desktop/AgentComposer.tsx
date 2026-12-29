@@ -178,6 +178,7 @@ export interface AgentComposerProps {
     sourceLabel: string;
     totalCount: number;
     selectedCount: number;
+    referenceMode?: "hidden" | "recent" | "new_batch" | "new_selection";
   } | null;
   onPullFromManualWorkbench?: () => void;
   vectorBusy?: boolean;
@@ -1592,46 +1593,61 @@ export function AgentComposer({
                 compact={compact}
               />
 
-              {/* 4. Explicit Pull / Toggle from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
-              {manualWorkbenchHandoff?.hasResults && onPullFromManualWorkbench && (
-                <button
-                  type="button"
-                  data-testid="btn-pull-workbench-handoff"
-                  onClick={onPullFromManualWorkbench}
-                  aria-pressed={Boolean(hasWorkbenchHandoff)}
-                  aria-label={
-                    hasWorkbenchHandoff
-                      ? t("agent.liveContext.cancelWorkbenchResults")
-                      : t("agent.liveContext.pullWorkbenchResults")
-                  }
-                  title={
-                    hasWorkbenchHandoff
-                      ? t("agent.liveContext.cancelWorkbenchResultsTooltip", {
-                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
-                          count: manualWorkbenchHandoff.totalCount,
+              {/* 4. Explicit Pull / Toggle from Manual Workbench (Entry B — smart context-aware visibility) */}
+              {manualWorkbenchHandoff?.hasResults &&
+                manualWorkbenchHandoff.referenceMode !== "hidden" &&
+                onPullFromManualWorkbench && (() => {
+                  const refMode = manualWorkbenchHandoff.referenceMode ?? "recent";
+                  const buttonLabel = hasWorkbenchHandoff
+                    ? t("agent.liveContext.pullWorkbenchResults")
+                    : refMode === "new_selection" && manualWorkbenchHandoff.selectedCount > 0
+                      ? t("agent.liveContext.pullWorkbenchSelected", {
+                          selected: manualWorkbenchHandoff.selectedCount,
                         })
-                      : manualWorkbenchHandoff.selectedCount > 0
-                        ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
-                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
-                            count: manualWorkbenchHandoff.totalCount,
-                            selected: manualWorkbenchHandoff.selectedCount,
-                          })
-                        : t("agent.liveContext.pullWorkbenchResultsTooltip", {
-                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
-                            count: manualWorkbenchHandoff.totalCount,
-                          })
-                  }
-                  className={cn(
-                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
-                    hasWorkbenchHandoff
-                      ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:bg-sp-accent/15"
-                      : "border-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
-                  )}
-                >
-                  <Layers className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t("agent.liveContext.pullWorkbenchResults")}</span>
-                </button>
-              )}
+                      : refMode === "new_batch"
+                        ? t("agent.liveContext.pullWorkbenchNewSearch")
+                        : t("agent.liveContext.pullWorkbenchResults");
+                  return (
+                    <button
+                      type="button"
+                      data-testid="btn-pull-workbench-handoff"
+                      data-reference-mode={refMode}
+                      onClick={onPullFromManualWorkbench}
+                      aria-pressed={Boolean(hasWorkbenchHandoff)}
+                      aria-label={
+                        hasWorkbenchHandoff
+                          ? t("agent.liveContext.cancelWorkbenchResults")
+                          : buttonLabel
+                      }
+                      title={
+                        hasWorkbenchHandoff
+                          ? t("agent.liveContext.cancelWorkbenchResultsTooltip", {
+                              name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                              count: manualWorkbenchHandoff.totalCount,
+                            })
+                          : manualWorkbenchHandoff.selectedCount > 0
+                            ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
+                                name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                                count: manualWorkbenchHandoff.totalCount,
+                                selected: manualWorkbenchHandoff.selectedCount,
+                              })
+                            : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                                name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                                count: manualWorkbenchHandoff.totalCount,
+                              })
+                      }
+                      className={cn(
+                        "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
+                        hasWorkbenchHandoff
+                          ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:bg-sp-accent/15"
+                          : "border-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                      )}
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0" />
+                      <span>{buttonLabel}</span>
+                    </button>
+                  );
+                })()}
             </div>
 
             {/* Right: Minimal Context Ring HUD + Model Picker + Single Circular Send Button */}

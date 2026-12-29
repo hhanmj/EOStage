@@ -339,6 +339,24 @@ export interface SyncedAgentMapLayer {
   syncedAtMs: number;
 }
 
+/** Simultaneous multi-source footprint overlay layer rendered beneath the active batch. */
+export interface MultiSourceMapOverlayLayer {
+  batchId: string;
+  resourceId: string;
+  sourceLabel: string;
+  color: string;
+  scenes: readonly SceneRow[];
+  visible: boolean;
+}
+
+export interface MultiSourceActiveLegendSpec {
+  batchId: string;
+  sourceLabel: string;
+  color: string;
+  sceneCount: number;
+  visible: boolean;
+}
+
 type MapLayerConfig = {
   label: string;
   desc: string;
@@ -1837,6 +1855,10 @@ export interface WorkbenchMapProps {
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Non-active visible multi-source batches rendered simultaneously beneath the active batch footprints. */
+  multiSourceOverlayLayers?: readonly MultiSourceMapOverlayLayer[];
+  /** Active batch legend metadata when Map Workbench holds 2+ multi-source batches. */
+  multiSourceActiveLegend?: MultiSourceActiveLegendSpec | null;
   /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
   insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
@@ -2048,6 +2070,8 @@ function WorkbenchMapComponent({
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
+  multiSourceOverlayLayers = [],
+  multiSourceActiveLegend = null,
   insarMapBinding = null,
   mapWorkspaceId = "manual",
   sessionResetKey,
@@ -4179,6 +4203,32 @@ function WorkbenchMapComponent({
       }
     }
 
+    if (multiSourceActiveLegend && multiSourceActiveLegend.visible && multiSourceActiveLegend.sceneCount > 0) {
+      items.push({
+        key: `ms-active-${multiSourceActiveLegend.batchId}`,
+        dot: (
+          <span
+            className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-sp-text/25"
+            style={{ background: multiSourceActiveLegend.color }}
+          />
+        ),
+        label: `${multiSourceActiveLegend.sourceLabel} (${multiSourceActiveLegend.sceneCount})`,
+      });
+    }
+    for (const overlay of multiSourceOverlayLayers) {
+      if (!overlay.visible || overlay.scenes.length === 0) continue;
+      items.push({
+        key: `ms-overlay-${overlay.batchId}`,
+        dot: (
+          <span
+            className="w-2 h-2 rounded-full shrink-0 opacity-80"
+            style={{ background: overlay.color }}
+          />
+        ),
+        label: `${overlay.sourceLabel} (${overlay.scenes.length})`,
+      });
+    }
+
     return items;
   }, [
     declutter,
@@ -4190,6 +4240,8 @@ function WorkbenchMapComponent({
     visibleScenes,
     hasOrbitDirection,
     orbitLabels,
+    multiSourceActiveLegend,
+    multiSourceOverlayLayers,
     t,
   ]);
 
@@ -5056,6 +5108,36 @@ function WorkbenchMapComponent({
       }
     }
 
+    // Simultaneous non-active visible multi-source batches render subtly underneath
+    // the active batch's prominent footprints (no purple ghost provenance badge).
+    for (const overlay of multiSourceOverlayLayers) {
+      if (!overlay.visible || overlay.scenes.length === 0) continue;
+      const features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> = [];
+      for (const sc of overlay.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT)) {
+        const geom = sc.footprint_geojson ?? (isValidBbox(sc.footprint_bbox) ? bboxToGeom(sc.footprint_bbox) : null);
+        if (geom) {
+          features.push({
+            type: "Feature",
+            properties: { kind: "multisource-scene", batchId: overlay.batchId },
+            geometry: geom,
+          });
+        }
+      }
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: `multisource-overlay-${overlay.batchId}`,
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: overlay.color,
+          fillColor: overlay.color,
+          // Subtle hollow/near-hollow outlines so overlapping footprints stay crisp and legible.
+          fillOpacity: 0,
+          lineWidth: 1.4,
+          dashArray: [3, 2],
+          opacity: 0.65,
+        });
+      }
+    }
+
     if (subsetFootprintGeometries.length > 0) {
       const features = subsetFootprintGeometries
         .filter((geom): geom is Record<string, unknown> => Boolean(geom && typeof geom === "object"))
@@ -5213,7 +5295,7 @@ function WorkbenchMapComponent({
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
-    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers,
+    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
     insarMapBinding?.layer,

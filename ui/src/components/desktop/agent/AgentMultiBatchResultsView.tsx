@@ -23,6 +23,12 @@ import {
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
+import {
+  getMultiSourceBatchColor,
+  peekResultBatchViewState,
+  setResultBatchScrollTop,
+  setResultBatchSort,
+} from "@/lib/resultBatchViewStateStore";
 import type { ApplicationTask, RowAction, RowTaskState } from "@/shell/api/types";
 import {
   canonicalAgentDatasetShortName,
@@ -126,10 +132,11 @@ export function AgentMultiBatchPillBar({
         {t("agent.multiBatch.allDatasets", { count: combinedCount })}
       </button>
 
-      {batches.map((b) => {
+      {batches.map((b, idx) => {
         const isSelected = !isAllActive && activeFilter === b.batchId;
         const count = Math.max(b.totalCount, b.scenes.length);
         const name = resolveAgentBatchShortName(b, sourceNames, batchLabelsById);
+        const dotColor = getMultiSourceBatchColor(idx);
         return (
           <button
             key={b.batchId}
@@ -139,13 +146,19 @@ export function AgentMultiBatchPillBar({
             aria-selected={isSelected}
             onClick={() => onSelectFilter(b.batchId)}
             className={cn(
-              "shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
               isSelected
                 ? "bg-sp-text text-sp-surface shadow-xs"
                 : "bg-sp-surface-muted text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text border border-sp-line"
             )}
           >
-            {t("agent.multiBatch.datasetCount", { name, count })}
+            <span
+              data-testid={`agent-batch-dot-${b.batchId}`}
+              className="h-2 w-2 rounded-full shrink-0"
+              style={{ backgroundColor: dotColor }}
+              aria-hidden="true"
+            />
+            <span>{t("agent.multiBatch.datasetCount", { name, count })}</span>
           </button>
         );
       })}
@@ -253,26 +266,82 @@ export function AgentUnifiedResultsDeck({
     () => (activeDomain ? defaultSortForDomain(activeDomain) : DEFAULT_SORT_STATE),
     [activeDomain]
   );
-  const [internalSortState, setInternalSortState] = useState<SortState>(() => domainDefaultSort);
+  const activeBatchViewKey = useMemo(() => {
+    if (activeFilter !== "all" && batches.some((b) => b.batchId === activeFilter)) {
+      return activeFilter;
+    }
+    if (batches.length === 1) return batches[0].batchId;
+    return defaultBatchId?.trim() || "";
+  }, [activeFilter, batches, defaultBatchId]);
+  const [internalSortState, setInternalSortState] = useState<SortState>(() => {
+    if (activeBatchViewKey) {
+      const saved = peekResultBatchViewState(activeBatchViewKey);
+      if (saved?.sortBy && saved?.sortDir) {
+        return { key: saved.sortBy, dir: saved.sortDir };
+      }
+    }
+    return domainDefaultSort;
+  });
   const isControlledSort = onSortStateChange !== undefined;
   const sortState = isControlledSort
     ? (controlledSortState ?? domainDefaultSort)
     : internalSortState;
-  const setSortState = onSortStateChange ?? setInternalSortState;
+  const rawSetSortState = onSortStateChange ?? setInternalSortState;
+  const setSortState = (next: SortState | null) => {
+    if (next && activeBatchViewKey) {
+      setResultBatchSort(activeBatchViewKey, next.key, next.dir);
+    }
+    if (isControlledSort) {
+      onSortStateChange(next);
+    } else if (next) {
+      setInternalSortState(next);
+    }
+  };
+  const prevActiveBatchViewKeyRef = useRef(activeBatchViewKey);
   const prevActiveDomainRef = useRef(activeDomain);
   useEffect(() => {
-    if (prevActiveDomainRef.current !== activeDomain) {
-      prevActiveDomainRef.current = activeDomain;
+    const batchChanged = prevActiveBatchViewKeyRef.current !== activeBatchViewKey;
+    const domainChanged = prevActiveDomainRef.current !== activeDomain;
+    if (!batchChanged && !domainChanged) return;
+    prevActiveBatchViewKeyRef.current = activeBatchViewKey;
+    prevActiveDomainRef.current = activeDomain;
+    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
+    if (saved?.sortBy && saved?.sortDir) {
+      if (isControlledSort) {
+        onSortStateChange({ key: saved.sortBy, dir: saved.sortDir });
+      } else {
+        setInternalSortState({ key: saved.sortBy, dir: saved.sortDir });
+      }
+      return;
+    }
+    if (domainChanged) {
       if (isControlledSort) {
         onSortStateChange(null);
       } else {
         setInternalSortState(domainDefaultSort);
       }
     }
-  }, [activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
+  }, [activeBatchViewKey, activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
+  const restoringScrollRef = useRef(false);
+  useEffect(() => {
+    const el = resultsScrollRef.current;
+    if (!el) return;
+    const targetScroll = activeBatchViewKey
+      ? (peekResultBatchViewState(activeBatchViewKey)?.scrollTop ?? 0)
+      : 0;
+    restoringScrollRef.current = true;
+    el.scrollTop = targetScroll;
+    const timer = window.setTimeout(() => {
+      restoringScrollRef.current = false;
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      restoringScrollRef.current = false;
+    };
+  }, [activeBatchViewKey]);
 
   const batchResourceById = useMemo(() => {
     const map = new Map<string, string>();
@@ -367,6 +436,7 @@ export function AgentUnifiedResultsDeck({
   );
 
   const internalGrouping = useSceneResultGrouping({
+    batchId: controlledGrouping ? null : (activeBatchViewKey || null),
     scenes: controlledGrouping ? [] : sortedScenes,
     mapBaseScenes: controlledGrouping ? [] : scenes,
     supportsStackGrouping: controlledGrouping ? false : supportsStackGrouping,
@@ -659,6 +729,10 @@ export function AgentUnifiedResultsDeck({
       <div
         ref={resultsScrollRef}
         data-testid="agent-results-scroll-container"
+        onScroll={(e) => {
+          if (restoringScrollRef.current || !activeBatchViewKey) return;
+          setResultBatchScrollTop(activeBatchViewKey, e.currentTarget.scrollTop);
+        }}
         className="flex-1 min-h-0 overflow-y-auto flex flex-col"
       >
         <SceneGroupedResultsList

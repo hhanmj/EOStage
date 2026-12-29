@@ -653,6 +653,8 @@ export const agent: Messages["agent"] = {
     dismissWorkbenchHandoff: "Remove workbench search context",
     viewWorkbenchHandoffOnMap: "View handed-off workbench results on the Agent map",
     pullWorkbenchResults: "Use workbench search",
+    pullWorkbenchNewSearch: "Use new workbench search",
+    pullWorkbenchSelected: "Use {selected} selected from workbench",
     cancelWorkbenchResults: "Remove workbench search reference",
     pullWorkbenchResultsTooltip: "Import from workbench: {name} · {count} scenes",
     pullWorkbenchResultsTooltipSelected: "Import from workbench: {name} · {count} scenes ({selected} selected)",

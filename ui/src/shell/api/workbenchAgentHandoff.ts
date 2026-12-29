@@ -7,6 +7,7 @@
  */
 
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
+import { getMultiSourceBatchColor } from "../../lib/resultBatchViewStateStore.ts";
 import type { RowTaskState } from "./types.ts";
 
 export interface WorkbenchHandoffSnapshot {
@@ -33,6 +34,8 @@ export interface ManualWorkbenchHandoffAvailability {
   loadedCount: number;
   totalCount: number;
   selectedCount: number;
+  /** Context-aware display mode computed for the composer reference button. */
+  referenceMode?: SmartWorkbenchReferenceMode;
 }
 
 export interface CreateWorkbenchHandoffInput {
@@ -1058,4 +1061,267 @@ export function inferSearchParamsFromSyncedScenes(
     startDate: minDate,
     endDate: maxDate,
   };
+}
+
+/**
+ * A single dataset batch preserved inside Manual Map Workbench's multi-source state
+ * (e.g. after syncing 2+ heterogeneous batches from an Agent conversation).
+ */
+export interface WorkbenchMultiSourceBatch {
+  batchId: string;
+  resourceId: string;
+  sourceLabel: string;
+  revision: number;
+  scenes: SceneRow[];
+  totalCount: number;
+  rowStates: Map<string, RowTaskState>;
+  visible: boolean;
+  color: string;
+  searchParams: {
+    productType: string | null;
+    nisarProductLevel: string | null;
+    startDate: string | null;
+    endDate: string | null;
+  };
+  fromAgentSessionId?: string | null;
+  updatedAtMs: number;
+}
+
+/**
+ * Lightweight batch entry for resolving N-batch reverse sync without losing any
+ * non-empty dataset from the Agent session.
+ */
+export interface AgentReverseSyncBatchCandidate {
+  batchId: string;
+  resourceId: string | null;
+  revision: number;
+  scenes: SceneRow[];
+  rowStates?: Map<string, RowTaskState>;
+  totalCount?: number;
+  sourceLabel?: string | null;
+  updatedAtMs?: number;
+}
+
+/**
+ * Resolves ALL effective batches for `Agent -> 同步到地图工作台` handoff.
+ * Filters out empty 0-scene placeholder batches whenever at least one non-empty
+ * batch exists (matching Agent split-screen counts), normalizes resource IDs,
+ * infers per-batch search parameters, and assigns deterministic colors from the
+ * shared `MULTI_SOURCE_BATCH_COLORS` SSOT palette.
+ */
+export function resolveAllAgentReverseSyncBatches(input: {
+  sessionId: string | null;
+  batches: readonly AgentReverseSyncBatchCandidate[];
+  targetBatchId?: string | null;
+  activeBatchFilter?: "all" | string | null;
+  registeredIds?: ReadonlySet<string>;
+  resolveShortLabel?: (batch: AgentReverseSyncBatchCandidate, normalizedResourceId: string) => string;
+  fallbackResourceId?: string;
+}): {
+  batches: WorkbenchMultiSourceBatch[];
+  activeBatchId: string | null;
+} {
+  const {
+    sessionId,
+    batches,
+    targetBatchId,
+    activeBatchFilter,
+    registeredIds,
+    resolveShortLabel,
+    fallbackResourceId = "science.sentinel-1.standard.v1",
+  } = input;
+
+  const withId = batches.filter((b) => Boolean(b.batchId && b.batchId.trim().length > 0));
+  if (withId.length === 0) {
+    return { batches: [], activeBatchId: null };
+  }
+
+  const nonEmpty = withId.filter((b) => b.scenes.length > 0 || (b.totalCount ?? 0) > 0);
+  const effective = nonEmpty.length > 0 ? nonEmpty : withId;
+
+  // Deduplicate by canonical normalized resourceId, preferring the newest batch.
+  const deduped = new Map<string, { candidate: AgentReverseSyncBatchCandidate; normalizedResourceId: string }>();
+  for (const candidate of effective) {
+    const normalizedResourceId =
+      normalizeReverseSyncResourceId(candidate.resourceId, candidate.scenes, registeredIds) ??
+      (candidate.resourceId?.trim() || fallbackResourceId);
+    const prev = deduped.get(normalizedResourceId);
+    if (!prev || (candidate.updatedAtMs ?? 0) >= (prev.candidate.updatedAtMs ?? 0)) {
+      deduped.set(normalizedResourceId, { candidate, normalizedResourceId });
+    }
+  }
+
+  const resolved: WorkbenchMultiSourceBatch[] = [];
+  let idx = 0;
+  for (const { candidate, normalizedResourceId } of deduped.values()) {
+    const clonedScenes = candidate.scenes.map(cloneSceneRow);
+    const totalCount = Math.max(
+      typeof candidate.totalCount === "number" && Number.isFinite(candidate.totalCount)
+        ? Math.floor(candidate.totalCount)
+        : clonedScenes.length,
+      clonedScenes.length
+    );
+    const sourceLabel =
+      resolveShortLabel?.(candidate, normalizedResourceId) ||
+      candidate.sourceLabel?.trim() ||
+      normalizedResourceId;
+    resolved.push({
+      batchId: candidate.batchId.trim(),
+      resourceId: normalizedResourceId,
+      sourceLabel,
+      revision:
+        typeof candidate.revision === "number" && Number.isFinite(candidate.revision)
+          ? candidate.revision
+          : 0,
+      scenes: clonedScenes,
+      totalCount,
+      rowStates: new Map<string, RowTaskState>(candidate.rowStates ?? []),
+      visible: true,
+      color: getMultiSourceBatchColor(idx),
+      searchParams: inferSearchParamsFromSyncedScenes(normalizedResourceId, clonedScenes),
+      fromAgentSessionId: sessionId,
+      updatedAtMs: candidate.updatedAtMs ?? Date.now(),
+    });
+    idx += 1;
+  }
+
+  const preferredId =
+    (targetBatchId && resolved.some((b) => b.batchId === targetBatchId) ? targetBatchId : null) ??
+    (activeBatchFilter && activeBatchFilter !== "all" && resolved.some((b) => b.batchId === activeBatchFilter)
+      ? activeBatchFilter
+      : null) ??
+    resolved[resolved.length - 1]?.batchId ??
+    null;
+
+  return { batches: resolved, activeBatchId: preferredId };
+}
+
+/** Returns true when two EPSG:4326 bounding boxes overlap or touch. */
+export function bboxesIntersect(
+  a: Bbox | null | undefined,
+  b: Bbox | null | undefined
+): boolean {
+  const ca = cloneBbox(a);
+  const cb = cloneBbox(b);
+  if (!ca || !cb) return false;
+  if (ca.east < cb.west || ca.west > cb.east || ca.north < cb.south || ca.south > cb.north) {
+    return false;
+  }
+  return true;
+}
+
+/** Builds a deterministic sorted signature for a set/list of checked scene IDs. */
+export function buildWorkbenchSelectionSignature(
+  selectedSceneIds: ReadonlySet<string> | readonly string[] | null | undefined
+): string {
+  const normalized = normalizeSelectedIds(selectedSceneIds);
+  if (normalized.length === 0) return "";
+  normalized.sort();
+  return normalized.join("\0");
+}
+
+export type SmartWorkbenchReferenceMode =
+  | "hidden"
+  | "recent"
+  | "new_batch"
+  | "new_selection";
+
+export interface SmartWorkbenchReferenceInput {
+  availability: ManualWorkbenchHandoffAvailability | null | undefined;
+  /** All batch IDs currently loaded in Manual Workbench (single or multi-source). */
+  workbenchBatchIds: readonly string[];
+  /** Canonical sorted signature of checked scene IDs currently selected in Manual Workbench. */
+  workbenchSelectionSignature: string;
+  /** Active AOI bbox (or geometry bbox) in Manual Workbench. */
+  workbenchAoi: Bbox | null;
+  /** True when the Agent conversation is still a new empty draft (before first message / bound AOI). */
+  isNewEmptyConversation: boolean;
+  /** Active Agent conversation's bound working AOI bbox (`null` if global / unbound). */
+  conversationAoi: Bbox | null;
+  /** Batch IDs already present in this conversation (originated here, synced from here, or attached earlier). */
+  conversationKnownBatchIds: ReadonlySet<string>;
+  /** Full reference keys (`batchKey::selectionSig`) already attached/sent in this conversation. */
+  conversationKnownReferenceKeys: ReadonlySet<string>;
+  /** Whether a workbench handoff chip is currently attached in the composer. */
+  hasActiveHandoffChip: boolean;
+}
+
+export interface SmartWorkbenchReferenceResult {
+  visible: boolean;
+  mode: SmartWorkbenchReferenceMode;
+  referenceKey: string;
+}
+
+/**
+ * Computes context-aware visibility for `引用工作台最近检索` in AgentComposer.
+ * Eliminates noise when the workbench is empty, already in the current chat,
+ * already attached, or belongs to a disjoint study area.
+ */
+export function computeSmartWorkbenchReferenceState(
+  input: SmartWorkbenchReferenceInput
+): SmartWorkbenchReferenceResult {
+  const {
+    availability,
+    workbenchBatchIds,
+    workbenchSelectionSignature,
+    workbenchAoi,
+    isNewEmptyConversation,
+    conversationAoi,
+    conversationKnownBatchIds,
+    conversationKnownReferenceKeys,
+    hasActiveHandoffChip,
+  } = input;
+
+  if (!availability?.hasResults) {
+    return { visible: false, mode: "hidden", referenceKey: "" };
+  }
+
+  const cleanBatchIds = normalizeSelectedIds(workbenchBatchIds).sort();
+  const batchKey = cleanBatchIds.length > 0 ? cleanBatchIds.join(",") : (availability.sourceId || "").trim();
+  const referenceKey = `${batchKey}::${workbenchSelectionSignature}`;
+
+  // Hide once attached in the composer until another genuinely new batch/selection appears.
+  if (hasActiveHandoffChip) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  // Prevent cross-region context contamination when both conversation & workbench have AOIs.
+  if (conversationAoi && workbenchAoi && !bboxesIntersect(conversationAoi, workbenchAoi)) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  const hasNewBatch =
+    cleanBatchIds.length > 0
+      ? cleanBatchIds.some((id) => !conversationKnownBatchIds.has(id))
+      : false;
+  const hasSelection = workbenchSelectionSignature.length > 0;
+  const alreadyReferencedExact = conversationKnownReferenceKeys.has(referenceKey);
+
+  // If every workbench batch is already present in this conversation:
+  if (cleanBatchIds.length > 0 && !hasNewBatch) {
+    if (!hasSelection || alreadyReferencedExact) {
+      return { visible: false, mode: "hidden", referenceKey };
+    }
+    return { visible: true, mode: "new_selection", referenceKey };
+  }
+
+  // Avoid re-showing the exact same batch+selection that was already attached/sent.
+  if (alreadyReferencedExact) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  // New / empty conversation with recent workbench results.
+  if (isNewEmptyConversation) {
+    return { visible: true, mode: "recent", referenceKey };
+  }
+
+  // Mid-conversation: same/overlapping AOI with a new search batch or updated selection.
+  if (hasNewBatch) {
+    return { visible: true, mode: "new_batch", referenceKey };
+  }
+  if (hasSelection) {
+    return { visible: true, mode: "new_selection", referenceKey };
+  }
+
+  return { visible: false, mode: "hidden", referenceKey };
 }
