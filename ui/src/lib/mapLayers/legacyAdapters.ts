@@ -38,6 +38,7 @@ export interface LegacyCloudLayerLike {
   colormapId?: string | null;
   stretchVmin?: number | null;
   stretchVmax?: number | null;
+  zeroAnchored?: boolean;
   unit: string;
   stats?: Record<string, any> | null;
   createdAtEventSeq?: number | null;
@@ -157,6 +158,8 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
             max: layer.visMax ?? 1,
             unit: layer.unit || undefined,
             palette,
+            ...(layer.colormapId ? { colormapId: layer.colormapId } : {}),
+            ...(layer.zeroAnchored !== undefined ? { zeroAnchored: layer.zeroAnchored } : {}),
           },
         }
       : {};
@@ -205,6 +208,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
       ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
       ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
+      ...(layer.zeroAnchored !== undefined ? { zeroAnchored: layer.zeroAnchored } : {}),
     },
   };
 
@@ -221,6 +225,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
       ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
       ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
+      ...(layer.zeroAnchored !== undefined ? { zeroAnchored: layer.zeroAnchored } : {}),
     };
   }
 
@@ -234,6 +239,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
       ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
       ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
+      ...(layer.zeroAnchored !== undefined ? { zeroAnchored: layer.zeroAnchored } : {}),
     };
   }
 
@@ -362,6 +368,12 @@ export function registryRecordToLegacyCloudLayer(record: MapLayerRecord): Legacy
         : undefined) ??
       (meta.stretchVmax as number | null | undefined) ??
       null,
+    zeroAnchored:
+      (record.sourceKind === "local_file" || record.sourceKind === "geo_compute"
+        ? record.zeroAnchored
+        : undefined) ??
+      record.legend.continuous?.zeroAnchored ??
+      (meta.zeroAnchored as boolean | undefined),
     unit,
     stats,
     createdAtEventSeq: record.provenance.agentTurnSeq ?? null,

@@ -517,6 +517,7 @@ export function updateLayer(
       stretchMode,
       stretchVmin,
       stretchVmax,
+      zeroAnchored,
       colormapSymmetricMaxMmYr,
       ...basePatch
     } = patch;
@@ -551,6 +552,7 @@ export function updateLayer(
               ...(colormapId !== undefined ? { colormapId } : {}),
               ...(stretchVmin !== undefined ? { stretchVmin } : {}),
               ...(stretchVmax !== undefined ? { stretchVmax } : {}),
+              ...(zeroAnchored !== undefined ? { zeroAnchored } : {}),
             }
           : {
               ...existing,

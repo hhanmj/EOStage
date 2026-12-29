@@ -275,6 +275,7 @@ export type DesktopLocalGisInspectResult =
       colormap_id?: string | null;
       stretch_vmin?: number | null;
       stretch_vmax?: number | null;
+      zero_anchored?: boolean | null;
       vector_geojson?: DesktopJsonObject | null;
       aoi_geometry?: DesktopJsonObject | null;
       aoi_geometry_deferred?: boolean;

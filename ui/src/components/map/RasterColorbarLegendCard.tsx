@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, Palette } from "lucide-react";
 import { useI18n } from "@/i18n";
+import {
+  CRAMERI_CANONICAL_BASES,
+  CRAMERI_LEGACY_ALIASES,
+  getCrameriLegendGradient,
+  isCrameriZeroAnchored,
+} from "@/lib/crameriColormaps";
 
 export interface RasterColorbarLegendEntry {
   id: string;
@@ -9,6 +15,8 @@ export interface RasterColorbarLegendEntry {
   min: number;
   max: number;
   unit?: string;
+  colormapId?: string | null;
+  zeroAnchored?: boolean;
 }
 
 export interface RasterColorbarLegendCardProps {
@@ -126,6 +134,53 @@ export function normalizePaletteColor(raw: string): string {
   return `#${trimmed}`;
 }
 
+function isKnownCrameriColormapId(raw: string | null | undefined): raw is string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || trimmed.toLowerCase() === "gdal_palette") return false;
+  const aliased = CRAMERI_LEGACY_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+  const baseCandidate =
+    aliased.endsWith("_r") || aliased.endsWith("_R") ? aliased.slice(0, -2) : aliased;
+  return Boolean(CRAMERI_CANONICAL_BASES[baseCandidate.toLowerCase()]);
+}
+
+export interface ContinuousLegendVisual {
+  gradientCss: string;
+  zeroPct: number | null;
+  isZeroAnchored: boolean;
+}
+
+/**
+ * Computes the physically accurate CSS gradient and zero-anchor tick position
+ * for both linear palettes and zero-anchored Crameri ramps (`oleron`, `cork`,
+ * `cork_r`, `roma`, etc.). When `zeroAnchored` is active and `min < 0 < max`,
+ * `0` is positioned at `zeroPct = (-min / (max - min)) * 100` so asymmetric
+ * ranges (e.g. coastal topo-bathy DEM `[-250, +1400]`) pin sea level `0` to
+ * the true ramp pivot instead of mislabeling `(min + max) / 2`.
+ */
+export function buildContinuousLegendVisual(entry: {
+  palette: string[];
+  min: number;
+  max: number;
+  colormapId?: string | null;
+  zeroAnchored?: boolean;
+}): ContinuousLegendVisual {
+  const hasCrameri = isKnownCrameriColormapId(entry.colormapId);
+  const straddlesZero =
+    Number.isFinite(entry.min) &&
+    Number.isFinite(entry.max) &&
+    entry.min < 0 &&
+    entry.max > 0;
+  const isZeroAnchored =
+    straddlesZero &&
+    (entry.zeroAnchored === true ||
+      (entry.zeroAnchored !== false && hasCrameri && isCrameriZeroAnchored(entry.colormapId!)));
+  const zeroPct = isZeroAnchored ? ((-entry.min) / (entry.max - entry.min)) * 100 : null;
+  const gradientCss = hasCrameri
+    ? getCrameriLegendGradient(entry.colormapId!, zeroPct)
+    : `linear-gradient(90deg, ${entry.palette.map(normalizePaletteColor).join(", ")})`;
+  return { gradientCss, zeroPct, isZeroAnchored };
+}
+
 export function RasterColorbarLegendCard({
   entries,
   bottomOffsetPx = 44,
@@ -185,7 +240,7 @@ export function RasterColorbarLegendCard({
 
   const active =
     validEntries.find((entry) => entry.id === selectedId) ?? validEntries[0];
-  const gradientCss = `linear-gradient(90deg, ${active.palette.map(normalizePaletteColor).join(", ")})`;
+  const visual = buildContinuousLegendVisual(active);
   const midValue = active.min / 2 + active.max / 2;
 
   return (
@@ -262,18 +317,47 @@ export function RasterColorbarLegendCard({
 
           <div
             data-testid="raster-colorbar-gradient"
-            className="h-2.5 w-full rounded-full border border-sp-line/70"
-            style={{ background: gradientCss }}
-          />
-
-          <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums text-sp-text-secondary">
-            <span data-testid="raster-colorbar-min">{formatColorbarTickValue(active.min)}</span>
-            <span className="text-sp-text-muted">{formatColorbarTickValue(midValue)}</span>
-            <span data-testid="raster-colorbar-max">
-              {formatColorbarTickValue(active.max)}
-              {active.unit ? ` ${active.unit}` : ""}
-            </span>
+            data-colormap={active.colormapId ?? undefined}
+            data-zero-pct={visual.zeroPct !== null ? visual.zeroPct.toFixed(2) : undefined}
+            className="relative h-2.5 w-full rounded-full border border-sp-line/70"
+            style={{ background: visual.gradientCss }}
+          >
+            {visual.isZeroAnchored && visual.zeroPct !== null && (
+              <span
+                data-testid="raster-colorbar-zero-marker"
+                className="pointer-events-none absolute top-0 bottom-0 w-px bg-sp-text/75"
+                style={{ left: `${visual.zeroPct}%` }}
+              />
+            )}
           </div>
+
+          {visual.isZeroAnchored && visual.zeroPct !== null ? (
+            <div className="relative flex items-center justify-between gap-2 text-xs font-mono tabular-nums text-sp-text-secondary">
+              <span data-testid="raster-colorbar-min">{formatColorbarTickValue(active.min)}</span>
+              {visual.zeroPct >= 10 && visual.zeroPct <= 90 && (
+                <span
+                  data-testid="raster-colorbar-zero-tick"
+                  className="absolute top-0 -translate-x-1/2 text-sp-text-muted"
+                  style={{ left: `${visual.zeroPct}%` }}
+                >
+                  0
+                </span>
+              )}
+              <span data-testid="raster-colorbar-max">
+                {formatColorbarTickValue(active.max)}
+                {active.unit ? ` ${active.unit}` : ""}
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums text-sp-text-secondary">
+              <span data-testid="raster-colorbar-min">{formatColorbarTickValue(active.min)}</span>
+              <span className="text-sp-text-muted">{formatColorbarTickValue(midValue)}</span>
+              <span data-testid="raster-colorbar-max">
+                {formatColorbarTickValue(active.max)}
+                {active.unit ? ` ${active.unit}` : ""}
+              </span>
+            </div>
+          )}
         </div>
       )}
     </div>

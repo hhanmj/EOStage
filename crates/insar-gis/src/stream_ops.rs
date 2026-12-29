@@ -9997,8 +9997,10 @@ pub fn infer_single_band_scientific_style(
         };
     }
 
-    // 3. Signed deformation / velocity / difference / anomaly / residual ->
-    //    diverging Crameri `roma` with zero-anchored symmetric bounds [-M, +M].
+    // 3. Signed deformation / velocity / difference / anomaly / residual / unwrapped phase ->
+    //    diverging Crameri `roma` with zero-anchored symmetric bounds [-M, +M],
+    //    even when [lo, hi] is single-sign (e.g. clipped subsidence bowl [-65, -1.2],
+    //    zero-bounded uplift [0, +28], or glacier/landslide dsm_diff [-15, -0.5]).
     let is_signed_deformation = has_semantic_token(
         &tokens,
         &[
@@ -10025,7 +10027,7 @@ pub fn infer_single_band_scientific_style(
         ],
         &["veloc", "displac", "deform", "subsid", "anom", "resid"],
     );
-    if is_signed_deformation && lo < 0.0 && hi > 0.0 {
+    if is_signed_deformation {
         let sym_max = lo.abs().max(hi.abs()).max(1e-6);
         return SingleBandScientificStyle {
             colormap_id: insar_colormap::DEFAULT_DEFORMATION_COLORMAP.to_owned(),
@@ -10185,6 +10187,44 @@ fn render_palette_indices_rgba(
     }
 }
 
+fn apply_single_band_scale_offset(
+    raw_vals: &[f32],
+    nodata: Option<f64>,
+    scale: f64,
+    offset: f64,
+) -> Vec<f32> {
+    let eff_scale = if scale.is_finite() && scale != 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let eff_offset = if offset.is_finite() { offset } else { 0.0 };
+    raw_vals
+        .iter()
+        .map(|&raw| {
+            let is_valid = raw.is_finite()
+                && !nodata.is_some_and(|nd| {
+                    if nd.is_nan() {
+                        raw.is_nan()
+                    } else {
+                        let tol = 1e-5_f64.max(nd.abs() * 1e-6);
+                        (f64::from(raw) - nd).abs() <= tol
+                    }
+                });
+            if !is_valid {
+                f32::NAN
+            } else {
+                let calibrated = f64::from(raw) * eff_scale + eff_offset;
+                if calibrated.is_finite() {
+                    calibrated as f32
+                } else {
+                    f32::NAN
+                }
+            }
+        })
+        .collect()
+}
+
 fn render_single_band_crameri_rgba(
     vals: &[f32],
     nodata: Option<f64>,
@@ -10335,6 +10375,14 @@ pub(crate) fn render_raster_preview_png_with_meta(
             .map(|sym| *sym);
         let get_color_entry = runtime
             .gdal_symbol::<GdalGetColorEntry>(b"GDALGetColorEntry\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_scale = runtime
+            .gdal_symbol::<GdalGetRasterScale>(b"GDALGetRasterScale\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_offset = runtime
+            .gdal_symbol::<GdalGetRasterOffset>(b"GDALGetRasterOffset\0")
             .ok()
             .map(|sym| *sym);
 
@@ -10984,7 +11032,7 @@ pub(crate) fn render_raster_preview_png_with_meta(
                 render_palette_indices_rgba(&indices, &palette, nodata, &mut rgba);
                 colormap_id = Some("gdal_palette".to_owned());
             } else {
-                let mut vals = vec![0.0f32; npx];
+                let mut raw_vals = vec![0.0f32; npx];
                 if raster_io(
                     rb1,
                     GDAL_READ,
@@ -10992,7 +11040,7 @@ pub(crate) fn render_raster_preview_png_with_meta(
                     0,
                     rw1,
                     rh1,
-                    vals.as_mut_ptr().cast(),
+                    raw_vals.as_mut_ptr().cast(),
                     out_w,
                     out_h,
                     GDAL_FLOAT32,
@@ -11005,17 +11053,32 @@ pub(crate) fn render_raster_preview_png_with_meta(
                         "读取单波段预览像元失败",
                     ));
                 }
-                let is_valid = |v: f32| -> bool {
-                    v.is_finite()
-                        && !nodata.is_some_and(|nd| {
-                            if nd.is_nan() {
-                                v.is_nan()
-                            } else {
-                                (f64::from(v) - nd).abs() <= 1e-5
-                            }
-                        })
-                };
-                let (min_v, max_v) = compute_percentile_stretch_bounds(&vals, is_valid);
+                let mut has_scale = 0;
+                let band_scale = get_scale
+                    .map(|f| {
+                        let s = f(b1, &mut has_scale);
+                        if has_scale != 0 && s.is_finite() && s != 0.0 {
+                            s
+                        } else {
+                            1.0
+                        }
+                    })
+                    .unwrap_or(1.0);
+                let mut has_offset = 0;
+                let band_offset = get_offset
+                    .map(|f| {
+                        let o = f(b1, &mut has_offset);
+                        if has_offset != 0 && o.is_finite() {
+                            o
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                // Filter raw nodata first and apply GDAL scale/offset to match probe_raster_pixel.
+                let vals =
+                    apply_single_band_scale_offset(&raw_vals, nodata, band_scale, band_offset);
+                let (min_v, max_v) = compute_percentile_stretch_bounds(&vals, |v| v.is_finite());
                 let file_stem = raster_path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -11033,7 +11096,7 @@ pub(crate) fn render_raster_preview_png_with_meta(
                     min_v,
                     max_v,
                 );
-                render_single_band_crameri_rgba(&vals, nodata, &style, &mut rgba);
+                render_single_band_crameri_rgba(&vals, None, &style, &mut rgba);
                 colormap_id = Some(style.colormap_id);
                 stretch_vmin = Some(style.stretch_vmin);
                 stretch_vmax = Some(style.stretch_vmax);
@@ -14006,14 +14069,22 @@ mod tests {
 
     #[test]
     fn infer_single_band_scientific_style_covers_all_physical_domains_and_zero_hillshade() {
-        // 1. Signed deformation / velocity / diff -> Crameri `roma` with zero-anchored symmetric [-M, +M].
+        // 1. Signed deformation / velocity / diff / unwrapped phase -> Crameri `roma` with
+        //    zero-anchored symmetric [-M, +M], including single-sign and zero-bounded ranges.
         for (stem, desc, vmin, vmax, expected_m) in [
             ("los_velocity_2024", "", -42.5, 18.0, 42.5),
+            ("los_velocity_subsidence_bowl", "", -65.0, -1.2, 65.0),
+            ("los_velocity_zero_ref", "", -40.0, 0.0, 40.0),
+            ("uplift_los_positive", "", 1.5, 28.0, 28.0),
+            ("uplift_zero_ref", "", 0.0, 28.0, 28.0),
             ("subsidence_disp_mm", "", -12.0, 35.0, 35.0),
             ("dsm_diff_2020_2024", "", -15.0, 8.0, 15.0),
+            ("dsm_diff_glacier_thinning", "", -15.0, -0.5, 15.0),
+            ("dem_diff_landslide", "", -22.0, -0.8, 22.0),
             ("surface_anom", "", -3.5, 2.0, 3.5),
             ("model_resid", "", -0.8, 1.2, 1.2),
             ("unwrapped_phase_los", "", -2.5, 2.1, 2.5),
+            ("unwrapped_phase_single_sign", "", -22.0, 0.0, 22.0),
         ] {
             let style = infer_single_band_scientific_style(stem, desc, false, vmin, vmax);
             assert_eq!(style.colormap_id, "roma", "{stem}");
@@ -14175,5 +14246,44 @@ mod tests {
             &dem_rgba[8..12],
             "DEM preview must be pure hypsometric LUT with zero hillshade modulation"
         );
+    }
+
+    #[test]
+    fn single_band_scale_offset_calibrates_quantized_rasters_before_domain_inference() {
+        // Quantized Int16 coherence (scale=0.001, nodata=-9999) -> physical [0.0, 1.0] -> Crameri `oslo`.
+        let raw_coh = [-9999.0f32, 0.0, 450.0, 920.0, 1000.0];
+        let phys_coh = apply_single_band_scale_offset(&raw_coh, Some(-9999.0), 0.001, 0.0);
+        assert!(
+            phys_coh[0].is_nan(),
+            "raw nodata must become NaN before scaling"
+        );
+        let (coh_lo, coh_hi) = compute_percentile_stretch_bounds(&phys_coh, |v| v.is_finite());
+        let coh_style =
+            infer_single_band_scientific_style("s1_coherence_i16", "", true, coh_lo, coh_hi);
+        assert_eq!(coh_style.colormap_id, "oslo");
+        assert!((coh_style.stretch_vmin - 0.0).abs() < 1e-6);
+        assert!((coh_style.stretch_vmax - 1.0).abs() < 1e-6);
+
+        // Quantized Int16 NDVI (scale=0.0001, nodata=-32768) -> physical [-0.2, 0.85] -> zero-anchored `cork`.
+        let raw_ndvi = [-32768.0f32, -2000.0, 0.0, 4500.0, 8500.0];
+        let phys_ndvi = apply_single_band_scale_offset(&raw_ndvi, Some(-32768.0), 0.0001, 0.0);
+        assert!(phys_ndvi[0].is_nan());
+        let (ndvi_lo, ndvi_hi) = compute_percentile_stretch_bounds(&phys_ndvi, |v| v.is_finite());
+        let ndvi_style =
+            infer_single_band_scientific_style("modis_ndvi_i16", "", true, ndvi_lo, ndvi_hi);
+        assert_eq!(ndvi_style.colormap_id, "cork");
+        assert!(ndvi_style.zero_anchored);
+        assert!(ndvi_style.stretch_vmin < 0.0 && ndvi_style.stretch_vmax > 0.0);
+
+        // Quantized UInt16 Landsat C2 L2 LST (scale=0.00341802, offset=149.0, nodata=0) -> physical Kelvin.
+        let raw_lst = [0.0f32, 40000.0, 44000.0, 48000.0];
+        let phys_lst = apply_single_band_scale_offset(&raw_lst, Some(0.0), 0.00341802, 149.0);
+        assert!(phys_lst[0].is_nan());
+        assert!((f64::from(phys_lst[1]) - (40000.0 * 0.00341802 + 149.0)).abs() < 1e-3);
+        let (lst_lo, lst_hi) = compute_percentile_stretch_bounds(&phys_lst, |v| v.is_finite());
+        let lst_style =
+            infer_single_band_scientific_style("landsat_st_b10_lst", "", true, lst_lo, lst_hi);
+        assert_eq!(lst_style.colormap_id, "lajolla");
+        assert!(lst_style.stretch_vmin > 280.0 && lst_style.stretch_vmax < 320.0);
     }
 }

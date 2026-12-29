@@ -887,6 +887,22 @@ test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D a
   assert.equal(globe.state.layouts["globe-place-labels-vector:visibility"], "none");
   assert.equal(globe.state.layouts["globe-place-labels-terrain:visibility"], "none");
   assert.equal(globe.state.styles.length, stylesBefore);
+
+  // World boundary (ibo_w) source is mounted and toggles visibility independently without rebuilding style
+  assert.ok(style0.sources["world-boundary"].tiles.every((u: string) => u.includes("/ibo_w/wmts")));
+  const boundaryToggle = popover.getByTestId("gis-world-boundary-toggle");
+  assert.equal(boundaryToggle.getAttribute("aria-checked"), "false");
+  assert.equal(globe.state.layouts["globe-world-boundary:visibility"], "none");
+
+  fireEvent.click(boundaryToggle);
+  assert.equal(boundaryToggle.getAttribute("aria-checked"), "true");
+  assert.equal(globe.state.layouts["globe-world-boundary:visibility"], "visible");
+  assert.equal(globe.state.styles.length, stylesBefore);
+
+  fireEvent.click(boundaryToggle);
+  assert.equal(boundaryToggle.getAttribute("aria-checked"), "false");
+  assert.equal(globe.state.layouts["globe-world-boundary:visibility"], "none");
+  assert.equal(globe.state.styles.length, stylesBefore);
 });
 
 test("3D globe footprints use data-driven colors matching 2D ascending, descending, optical, and selected styles", async () => {

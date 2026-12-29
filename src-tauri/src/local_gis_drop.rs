@@ -496,6 +496,7 @@ fn inspect_raster_file(
     let mut colormap_id: Option<String> = None;
     let mut stretch_vmin: Option<f64> = None;
     let mut stretch_vmax: Option<f64> = None;
+    let mut zero_anchored: Option<bool> = None;
 
     if request.render_preview {
         if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
@@ -522,6 +523,7 @@ fn inspect_raster_file(
                         colormap_id = rendered.colormap_id;
                         stretch_vmin = rendered.stretch_vmin.filter(|v| v.is_finite());
                         stretch_vmax = rendered.stretch_vmax.filter(|v| v.is_finite());
+                        zero_anchored = Some(rendered.zero_anchored);
                         can_map_preview = true;
                     } else {
                         map_preview_reason = Some(
@@ -577,6 +579,7 @@ fn inspect_raster_file(
         "colormap_id": colormap_id,
         "stretch_vmin": stretch_vmin,
         "stretch_vmax": stretch_vmax,
+        "zero_anchored": zero_anchored,
         "vector_geojson": Value::Null,
         "aoi_geometry": Value::Null,
         "metadata": {
@@ -2347,9 +2350,11 @@ mod tests {
         assert!(obj.contains_key("colormap_id"));
         assert!(obj.contains_key("stretch_vmin"));
         assert!(obj.contains_key("stretch_vmax"));
+        assert!(obj.contains_key("zero_anchored"));
         assert!(res["colormap_id"].is_null());
         assert!(res["stretch_vmin"].is_null());
         assert!(res["stretch_vmax"].is_null());
+        assert!(res["zero_anchored"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
     }

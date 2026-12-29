@@ -35,6 +35,24 @@ export function placeNameLabelTiles(
   return provider.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain));
 }
 
+export function worldBoundaryProvider(): MapAnnotationProviderDefinition {
+  const provider = MAP_ANNOTATION_PROVIDERS.find(
+    (candidate) => candidate.key === "tiandituWorldBoundary",
+  );
+  if (!provider) throw new Error("TIANDITU_WORLD_BOUNDARY_PROVIDER_REQUIRED");
+  return provider;
+}
+
+/** Resolve Tianditu global political boundary (ibo_w) WMTS tile URLs across subdomains 0..7. */
+export function worldBoundaryTiles(tiandituToken?: string | null): string[] {
+  const provider = worldBoundaryProvider();
+  const template = provider.tile_url_template.replaceAll(
+    "{token}",
+    encodeURIComponent(effectiveTiandituToken(tiandituToken)),
+  );
+  return provider.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain));
+}
+
 /** Google Hybrid already embeds labels; every other basemap gets the Chinese reference layer. */
 export function placeNameLabelsEnabled(basemapKey: string): boolean {
   return basemapKey !== "googleHybrid";

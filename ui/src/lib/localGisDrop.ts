@@ -9,6 +9,7 @@ import {
   CRAMERI_BASE_STOPS,
   CRAMERI_CANONICAL_BASES,
   CRAMERI_LEGACY_ALIASES,
+  isCrameriZeroAnchored,
 } from "./crameriColormaps.ts";
 import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
 
@@ -284,6 +285,16 @@ export function pushLocalGisResultToMapLayer(
       : null;
   const palette =
     stretchVmin !== null && stretchVmax !== null ? resolveCrameriPaletteStops(colormapId) : [];
+  const zeroAnchored =
+    result.kind === "raster" &&
+    stretchVmin !== null &&
+    stretchVmax !== null &&
+    stretchVmin < 0 &&
+    stretchVmax > 0
+      ? typeof result.zero_anchored === "boolean"
+        ? result.zero_anchored
+        : Boolean(colormapId && palette.length >= 2 && isCrameriZeroAnchored(colormapId))
+      : false;
   const layer = pushGeeMapLayer(
     {
       id: `local-gis:${result.path}`,
@@ -307,6 +318,7 @@ export function pushLocalGisResultToMapLayer(
       colormapId,
       stretchVmin,
       stretchVmax,
+      zeroAnchored,
       unit: "",
       opacity: result.kind === "raster" ? 0.9 : 0.95,
       pinned: false,

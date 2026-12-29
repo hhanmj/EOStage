@@ -960,6 +960,94 @@ test("Slice 2: RasterColorbarLegendCard renders gradient, min/mid/max/unit, coll
   assert.equal(view.queryByTestId("raster-colorbar-gradient"), null);
 });
 
+test("Asymmetric zero-anchored Crameri legends (oleron DEM, cork NDVI) pin 0 at true zeroPct in RasterColorbarLegendCard and LayerLegendStrip", async () => {
+  const { RasterColorbarLegendCard, buildContinuousLegendVisual } = await import("./RasterColorbarLegendCard");
+  const { CRAMERI_BASE_STOPS, getCrameriLegendGradient } = await import("@/lib/crameriColormaps");
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+
+  const expectedZeroPct = (250 / (1400 - -250)) * 100; // 15.1515...%
+  const expectedGradient = getCrameriLegendGradient("oleron", expectedZeroPct);
+  const visual = buildContinuousLegendVisual({
+    palette: [...CRAMERI_BASE_STOPS.oleron],
+    min: -250,
+    max: 1400,
+    colormapId: "oleron",
+    zeroAnchored: true,
+  });
+  assert.equal(visual.isZeroAnchored, true);
+  assert.ok(visual.zeroPct !== null && Math.abs(visual.zeroPct - expectedZeroPct) < 1e-6);
+  assert.equal(visual.gradientCss, expectedGradient);
+
+  const view = render(
+    <RasterColorbarLegendCard
+      entries={[
+        {
+          id: "coastal-dem",
+          title: "gebco_coastal_dem.tif",
+          palette: [...CRAMERI_BASE_STOPS.oleron],
+          min: -250,
+          max: 1400,
+          unit: "m",
+          colormapId: "oleron",
+          zeroAnchored: true,
+        },
+      ]}
+    />,
+  );
+  const bar = view.getByTestId("raster-colorbar-gradient");
+  assert.equal(bar.getAttribute("data-colormap"), "oleron");
+  assert.equal(bar.getAttribute("data-zero-pct"), expectedZeroPct.toFixed(2));
+  assert.ok(view.getByTestId("raster-colorbar-zero-marker") !== null);
+  const zeroTick = view.getByTestId("raster-colorbar-zero-tick");
+  assert.equal(zeroTick.textContent, "0");
+  // Must NEVER display misleading arithmetic midpoint +575.0 under sea-level shoreline
+  assert.equal(view.container.textContent?.includes("575.0"), false);
+
+  // Verify GisLayerManagerPanel LayerLegendStrip also pins 0 at zeroPct for asymmetric zero-anchored local rasters
+  cleanup();
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    ...seedLayers(),
+    {
+      id: "gee:local-gis:/data/ndvi_signed.tif",
+      kind: "local_raster",
+      group: "overlay",
+      origin: "local",
+      title: "ndvi_signed.tif",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {
+        continuous: {
+          min: -0.2,
+          max: 0.88,
+          palette: [...CRAMERI_BASE_STOPS.cork],
+          colormapId: "cork",
+          zeroAnchored: true,
+        },
+      },
+      source: { geeLayerId: "local-gis:/data/ndvi_signed.tif", bbox: BBOX },
+    },
+  ]);
+  const panelView = render(
+    <GisLayerManagerPanel workspaceId="manual" hasColorbarLegend={false} />,
+  );
+  const ndviRow = panelView.getByTestId("gis-layer-row-gee:local-gis:/data/ndvi_signed.tif");
+  fireEvent.click(ndviRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const stripBar = panelView.getByTestId("gis-layer-legend-gradient");
+  const ndviZeroPct = (0.2 / (0.88 - -0.2)) * 100; // 18.5185...%
+  assert.equal(stripBar.getAttribute("data-zero-pct"), ndviZeroPct.toFixed(2));
+  assert.ok(panelView.getByTestId("gis-layer-legend-zero-marker") !== null);
+  assert.equal(panelView.getByTestId("gis-layer-legend-zero-tick").textContent, "0");
+});
+
 test("Slice 2: VectorFeatureInspectorPopover caps attribute rows, supports Escape dismiss, and fires Set-as-AOI on polygons", async () => {
   const { VectorFeatureInspectorPopover } = await import("./VectorFeatureInspectorPopover");
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");

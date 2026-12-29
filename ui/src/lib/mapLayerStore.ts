@@ -75,6 +75,8 @@ export interface MapLayerContinuousLegend {
   max: number;
   unit?: string;
   palette: string[];
+  colormapId?: string | null;
+  zeroAnchored?: boolean;
 }
 
 export interface MapLayerLegendSpec {
@@ -188,6 +190,7 @@ export interface CloudMapLayerItem {
   colormapId?: string | null;
   stretchVmin?: number | null;
   stretchVmax?: number | null;
+  zeroAnchored?: boolean;
   unit: string;
   stats?: Record<string, any>;
   /** Event sequence in an Agent session that created this cloud/analysis layer (for atomic turn-revert). */
