@@ -45,7 +45,9 @@ ROOTS = {
     "ecmwf": "https://data.ecmwf.int/forecasts",
     "aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
     "google": "https://storage.googleapis.com/ecmwf-open-data",
+    "azure": "https://ai4edataeuwest.blob.core.windows.net/ecmwf",
 }
+RESOLUTIONS = ("0p25", "0p1")
 # IFS Cycle 50r1: scda/scwv discontinued, 06/18z moved to oper/wave out to 144 h.
 # 12 May 2026 per ECMWF's 50r1 implementation notice; on the AWS mirror 20260512 06z has oper, not scda.
 CUTOVER_50R1 = date(2026, 5, 12)
@@ -113,6 +115,29 @@ def default_type(model: str, stream: str) -> str:
 # --- URLs -------------------------------------------------------------------------------------
 
 
+def resolve_0p1_levtype_suffix(
+    model: str,
+    stream: str,
+    resol: str,
+    levtype: str | None = None,
+    levelist=None,
+) -> str:
+    """IFS Cycle 50r1 0p1 oper/enfo products split surface (-sfc) and pressure-level (-pl) files."""
+    if resol not in RESOLUTIONS:
+        raise ValueError(f"unknown resolution {resol!r}; choose from {', '.join(RESOLUTIONS)}")
+    if resol != "0p1":
+        return ""
+    if model != "ifs":
+        raise ValueError(f"resolution '0p1' is only published for model 'ifs', got {model!r}")
+    if stream not in ("oper", "enfo"):
+        return ""
+    if levtype == "pl" or (levtype is None and levelist):
+        return "-pl"
+    if levtype in (None, "sfc", "sol"):
+        return "-sfc"
+    raise ValueError(f"unsupported levtype {levtype!r} for 0p1 stream {stream!r}; use sfc or pl")
+
+
 def file_url(
     run: datetime,
     model: str,
@@ -122,13 +147,19 @@ def file_url(
     source: str = "ecmwf",
     ext: str = "grib2",
     resol: str = "0p25",
+    levtype: str | None = None,
+    levelist=None,
 ) -> str:
     if source not in ROOTS:
         raise ValueError(f"unknown source {source!r}; choose from {', '.join(ROOTS)}")
     s = stream_for(model, stream, run.hour, run.date())
     t = type_ or default_type(model, stream)
+    suffix = resolve_0p1_levtype_suffix(model, stream, resol, levtype=levtype, levelist=levelist)
     ymd, hh = run.strftime("%Y%m%d"), f"{run.hour:02d}"
-    return f"{ROOTS[source]}/{ymd}/{hh}z/{model}/{resol}/{s}/{ymd}{hh}0000-{step}h-{s}-{t}.{ext}"
+    return (
+        f"{ROOTS[source]}/{ymd}/{hh}z/{model}/{resol}/{s}/"
+        f"{ymd}{hh}0000-{step}h-{s}-{t}{suffix}.{ext}"
+    )
 
 
 # --- index files ------------------------------------------------------------------------------
@@ -377,10 +408,10 @@ def _no_run_barrier(source: str) -> dict:
         "user_steps": [
             "1. Check the network can reach https://data.ecmwf.int/forecasts/ "
             "(proxies and firewalls often block it).",
-            "2. Retry with a mirror: --source aws or --source google.",
+            "2. Retry with a mirror: --source aws, --source google, or --source azure.",
             "3. Service status and announcements: https://status.ecmwf.int",
         ],
-        "agent": "Retry once with --source aws (then google); if all fail, report the "
+        "agent": "Retry once with --source aws (then google or azure); if all fail, report the "
         "steps above and name any other source used instead.",
     }
 
@@ -393,6 +424,8 @@ def latest_run(
     exists=http_exists,
     source: str = "ecmwf",
     max_back_hours: int = MAX_BACK_HOURS,
+    resol: str = "0p25",
+    levtype: str | None = None,
 ) -> datetime | None:
     """Most recent run whose `step` (default: final step, i.e. complete run) is published."""
     now = now or datetime.now(UTC)
@@ -400,7 +433,9 @@ def latest_run(
     stop = now - timedelta(hours=max_back_hours)
     while t >= stop:
         s = step if step is not None else steps_for(model, stream, t.hour, t.date())[-1]
-        if exists(file_url(t, model, stream, s, source=source, ext="index")):
+        if exists(
+            file_url(t, model, stream, s, source=source, ext="index", resol=resol, levtype=levtype)
+        ):
             return t
         t -= timedelta(hours=6)
     return None
@@ -481,7 +516,14 @@ def _resolve_run(a) -> datetime:
     need = max_step(str(a.step)) if getattr(a, "step", None) is not None else None
     if need is None and a.partial:
         need = 0
-    run = latest_run(a.model, a.stream, step=need, source=a.source)
+    run = latest_run(
+        a.model,
+        a.stream,
+        step=need,
+        source=a.source,
+        resol=getattr(a, "resol", "0p25"),
+        levtype=getattr(a, "levtype", None),
+    )
     if run is None:
         raise RuntimeError("no published run found in the last 72 h")
     return run
@@ -514,6 +556,12 @@ def main(argv=None) -> int:
         sp.add_argument("--model", default="ifs", help="ifs (default), aifs-single, aifs-ens")
         sp.add_argument("--stream", default=None, help="oper/enfo/wave/waef (default per model)")
         sp.add_argument("--source", default="ecmwf", choices=list(ROOTS))
+        sp.add_argument(
+            "--resol",
+            default="0p25",
+            choices=list(RESOLUTIONS),
+            help="grid resolution: 0p25 (default) or 0p1 (IFS Cycle 50r1 -sfc/-pl split)",
+        )
         sp.add_argument("--json", action="store_true")
         if run:
             sp.add_argument("--date", help="YYYYMMDD; omit for latest complete run")
@@ -534,11 +582,14 @@ def main(argv=None) -> int:
     common(sp)
     sp.add_argument("--step", type=int, required=True)
     sp.add_argument("--type", dest="type_")
+    sp.add_argument("--levtype", help="sfc | pl | sol (selects -sfc/-pl file for --resol 0p1)")
     for name in ("estimate", "download", "fields"):
         sp = sub.add_parser(name)
         common(sp)
         sp.add_argument("--step", default="0", help="e.g. 24 | 0,6,12 | 0-48")
         sp.add_argument("--type", dest="type_")
+        if name == "fields":
+            sp.add_argument("--levtype", help="sfc | pl | sol (selects -sfc/-pl file for --resol 0p1)")
         if name != "fields":
             sp.add_argument("--param", required=True, help="comma list, e.g. 2t,tp,10u,10v")
             sp.add_argument("--levtype", help="sfc | pl | sol")
@@ -560,7 +611,13 @@ def main(argv=None) -> int:
         att = attribution()
 
         if a.cmd == "latest":
-            run = latest_run(a.model, a.stream, step=0 if a.partial else None, source=a.source)
+            run = latest_run(
+                a.model,
+                a.stream,
+                step=0 if a.partial else None,
+                source=a.source,
+                resol=a.resol,
+            )
             if run is None:
                 return blocked(no_run_barrier(a.source), a.json, code=2)
             data = {
@@ -606,9 +663,19 @@ def main(argv=None) -> int:
 
         if a.cmd == "url":
             _parse_steps(str(a.step), available)
-            g = file_url(run, a.model, a.stream, a.step, a.type_, a.source)
+            g = file_url(
+                run,
+                a.model,
+                a.stream,
+                a.step,
+                a.type_,
+                a.source,
+                resol=a.resol,
+                levtype=a.levtype,
+            )
             data = {
                 "run": _iso(run),
+                "resol": a.resol,
                 "grib2": g,
                 "index": g[:-5] + "index",
                 "attribution": att,
@@ -618,8 +685,20 @@ def main(argv=None) -> int:
 
         steps = _parse_steps(a.step, available)
         per_step = []
+        levelist_vals = a.levelist.split(",") if getattr(a, "levelist", None) else None
         for s in steps:
-            idx_url = file_url(run, a.model, a.stream, s, a.type_, a.source, ext="index")
+            idx_url = file_url(
+                run,
+                a.model,
+                a.stream,
+                s,
+                a.type_,
+                a.source,
+                ext="index",
+                resol=a.resol,
+                levtype=getattr(a, "levtype", None),
+                levelist=levelist_vals,
+            )
             entries = parse_index(fetch_text(idx_url))
             if a.cmd == "fields":
                 per_step.append((s, idx_url, entries))

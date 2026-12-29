@@ -18,10 +18,12 @@ use quota::{
     estimate_job_eecu_seconds, finalize_gee_tracker, flush_pending_profiles, get_gee_quota_status,
     invalidate_quota_cache, GeeCallTracker, GeeLedgerOpKind,
 };
+#[cfg(test)]
+use raster_mosaic::write_geotiff_f32_epsg4326;
 use raster_mosaic::{
-    decode_npy_tile, plan_chunk_grid, summarize_raster_stats, write_geotiff_f32_epsg4326,
-    ChunkGridPlan, DecodedNpyTile, AUTO_CHUNK_CONFIRM_THRESHOLD, CHUNK_TILE_MAX_PX,
-    HARD_MAX_CHUNKS,
+    decode_npy_tile, plan_chunk_grid, summarize_raster_stats,
+    write_geotiff_f32_epsg4326_with_options, ChunkGridPlan, DecodedNpyTile,
+    AUTO_CHUNK_CONFIRM_THRESHOLD, CHUNK_TILE_MAX_PX, HARD_MAX_CHUNKS,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
@@ -3120,6 +3122,370 @@ pub fn verify_gee_account(
     }))
 }
 
+const LOCAL_PROXY_CANDIDATE_PORTS: &[u16] = &[7890, 7897, 10808, 10809];
+
+/// Redacts embedded `user:pass@` credentials from proxy URLs before exposing
+/// them in diagnostic payloads or logs.
+pub fn redact_proxy_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let auth_start = scheme_end + 3;
+        let rest = &trimmed[auth_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}<redacted>@{}",
+                &trimmed[..auth_start],
+                &rest[at_pos + 1..]
+            );
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Runs bounded loopback TCP checks against common local proxy ports (only invoked
+/// when Step 1 network reachability fails).
+pub fn probe_local_proxy_candidates(timeout_ms: u64) -> Vec<u16> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(50, 500));
+    let mut open_ports = Vec::new();
+    for &port in LOCAL_PROXY_CANDIDATE_PORTS {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            open_ports.push(port);
+        }
+    }
+    open_ports
+}
+
+fn classify_gee_rpc_diag_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("http 429")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || lower.contains("rate limit")
+    {
+        "QUOTA_EXCEEDED"
+    } else if lower.contains("not registered")
+        || lower.contains("not enabled")
+        || lower.contains("project not found")
+        || lower.contains("http 404")
+    {
+        "PROJECT_NOT_REGISTERED"
+    } else if lower.contains("http 403")
+        || lower.contains("permission")
+        || lower.contains("forbidden")
+        || lower.contains("iam")
+    {
+        "IAM_PERMISSION_DENIED"
+    } else {
+        "GEE_RPC_FAILED"
+    }
+}
+
+/// 3-step short-circuit GEE connection diagnostic:
+/// 1. `network_proxy`: probes GEE endpoint reachability via effective proxy (redacting any proxy credentials);
+///    on failure checks loopback proxy candidates (200 ms timeout) and short-circuits.
+/// 2. `credentials`: loads/validates credentials and resolves OAuth2 access token; short-circuits on failure.
+/// 3. `gee_rpc`: invokes `computeValue(1)` to verify project registration, IAM permissions, and quota.
+pub fn diagnose_gee_connection(
+    app_data_dir: &Path,
+    override_project_id: Option<&str>,
+    override_secret: Option<&str>,
+) -> Value {
+    diagnose_gee_connection_with_base(
+        app_data_dir,
+        "https://earthengine.googleapis.com",
+        override_project_id,
+        override_secret,
+        true,
+    )
+}
+
+fn diagnose_gee_connection_with_base(
+    app_data_dir: &Path,
+    api_base: &str,
+    override_project_id: Option<&str>,
+    override_secret: Option<&str>,
+    scan_local_proxies: bool,
+) -> Value {
+    let effective_proxy_redacted =
+        detect_effective_proxy_url(app_data_dir).map(|u| redact_proxy_url_credentials(&u));
+    let mut steps: Vec<Value> = Vec::with_capacity(3);
+
+    // Step 1: network_proxy
+    let t1 = std::time::Instant::now();
+    let client = match build_gee_http_client(app_data_dir, 12) {
+        Ok(c) => c,
+        Err(err) => {
+            steps.push(json!({
+                "step": "network_proxy",
+                "ok": false,
+                "latency_ms": t1.elapsed().as_millis() as u64,
+                "error_code": "HTTP_CLIENT_INIT_FAILED",
+                "detail": err,
+            }));
+            return json!({
+                "ok": false,
+                "failed_step": "network_proxy",
+                "error_code": "HTTP_CLIENT_INIT_FAILED",
+                "effective_proxy_redacted": effective_proxy_redacted,
+                "candidate_local_proxy_ports": [],
+                "steps": steps,
+                "message_zh": "初始化 GEE 网络客户端失败，请检查代理配置。",
+            });
+        }
+    };
+
+    let probe_url = format!("{}/", api_base.trim_end_matches('/'));
+    match client
+        .head(&probe_url)
+        .timeout(Duration::from_secs(12))
+        .send()
+    {
+        Ok(resp) => {
+            steps.push(json!({
+                "step": "network_proxy",
+                "ok": true,
+                "latency_ms": t1.elapsed().as_millis() as u64,
+                "http_status": resp.status().as_u16(),
+                "error_code": Value::Null,
+            }));
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            let lower = err_str.to_ascii_lowercase();
+            let code = if err.is_timeout() {
+                "NETWORK_TIMEOUT"
+            } else if lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("cert")
+            {
+                "TLS_CERTIFICATE_ERROR"
+            } else {
+                "NETWORK_UNREACHABLE"
+            };
+            let candidate_ports = if scan_local_proxies {
+                probe_local_proxy_candidates(200)
+            } else {
+                Vec::new()
+            };
+            let redacted_detail = redact_proxy_url_credentials(&err_str);
+            steps.push(json!({
+                "step": "network_proxy",
+                "ok": false,
+                "latency_ms": t1.elapsed().as_millis() as u64,
+                "error_code": code,
+                "detail": redacted_detail,
+            }));
+            let hint_zh = if !candidate_ports.is_empty() {
+                format!(
+                    "无法直连 Google Earth Engine（{code}）；检测到本机代理候选端口 {:?}，可在网络设置中启用对应代理后重试。",
+                    candidate_ports
+                )
+            } else {
+                format!("无法连接 Google Earth Engine（{code}），请检查网络或代理设置。")
+            };
+            return json!({
+                "ok": false,
+                "failed_step": "network_proxy",
+                "error_code": code,
+                "effective_proxy_redacted": effective_proxy_redacted,
+                "candidate_local_proxy_ports": candidate_ports,
+                "steps": steps,
+                "message_zh": hint_zh,
+            });
+        }
+    }
+
+    // Step 2: credentials
+    let t2 = std::time::Instant::now();
+    let override_mat = match override_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => match parse_credential_payload(sec, override_project_id) {
+            Ok(mat) => Some(mat),
+            Err(err) => {
+                steps.push(json!({
+                    "step": "credentials",
+                    "ok": false,
+                    "latency_ms": t2.elapsed().as_millis() as u64,
+                    "error_code": "INVALID_CREDENTIAL_PAYLOAD",
+                    "detail": err,
+                }));
+                return json!({
+                    "ok": false,
+                    "failed_step": "credentials",
+                    "error_code": "INVALID_CREDENTIAL_PAYLOAD",
+                    "effective_proxy_redacted": effective_proxy_redacted,
+                    "candidate_local_proxy_ports": [],
+                    "steps": steps,
+                    "message_zh": "GEE 凭据格式无效，请检查 Service Account JSON 或 OAuth 凭据内容。",
+                });
+            }
+        },
+        None => match load_saved_gee_credentials(app_data_dir) {
+            Ok(Some(mat)) => Some(mat),
+            Ok(None) => {
+                steps.push(json!({
+                    "step": "credentials",
+                    "ok": false,
+                    "latency_ms": t2.elapsed().as_millis() as u64,
+                    "error_code": "CREDENTIAL_MISSING",
+                    "detail": "GEE_ACCOUNT_NOT_CONFIGURED",
+                }));
+                return json!({
+                    "ok": false,
+                    "failed_step": "credentials",
+                    "error_code": "CREDENTIAL_MISSING",
+                    "effective_proxy_redacted": effective_proxy_redacted,
+                    "candidate_local_proxy_ports": [],
+                    "steps": steps,
+                    "message_zh": "尚未配置 Google Earth Engine 账号凭据。",
+                });
+            }
+            Err(err) => {
+                steps.push(json!({
+                    "step": "credentials",
+                    "ok": false,
+                    "latency_ms": t2.elapsed().as_millis() as u64,
+                    "error_code": "INVALID_CREDENTIAL_PAYLOAD",
+                    "detail": err,
+                }));
+                return json!({
+                    "ok": false,
+                    "failed_step": "credentials",
+                    "error_code": "INVALID_CREDENTIAL_PAYLOAD",
+                    "effective_proxy_redacted": effective_proxy_redacted,
+                    "candidate_local_proxy_ports": [],
+                    "steps": steps,
+                    "message_zh": "已保存的 GEE 凭据解析失败，请重新配置。",
+                });
+            }
+        },
+    };
+
+    let (project_id, access_token) =
+        match resolve_gee_access_token(app_data_dir, &client, override_mat.as_ref()) {
+            Ok(pair) => {
+                steps.push(json!({
+                    "step": "credentials",
+                    "ok": true,
+                    "latency_ms": t2.elapsed().as_millis() as u64,
+                    "project_id": pair.0,
+                    "error_code": Value::Null,
+                }));
+                pair
+            }
+            Err(err) => {
+                steps.push(json!({
+                    "step": "credentials",
+                    "ok": false,
+                    "latency_ms": t2.elapsed().as_millis() as u64,
+                    "error_code": "TOKEN_EXCHANGE_FAILED",
+                    "detail": redact_proxy_url_credentials(&err),
+                }));
+                return json!({
+                    "ok": false,
+                    "failed_step": "credentials",
+                    "error_code": "TOKEN_EXCHANGE_FAILED",
+                    "effective_proxy_redacted": effective_proxy_redacted,
+                    "candidate_local_proxy_ports": [],
+                    "steps": steps,
+                    "message_zh": "GEE 访问令牌签发或刷新失败，请检查密钥有效性与代理连通性。",
+                });
+            }
+        };
+
+    // Step 3: gee_rpc (`computeValue(1)`)
+    let t3 = std::time::Instant::now();
+    let mut eb = ExprBuilder::new();
+    let one = eb.constant(json!(1));
+    let rpc_url = format!(
+        "{}/v1/projects/{}/value:compute",
+        api_base.trim_end_matches('/'),
+        project_id
+    );
+    let rpc_res = client
+        .post(&rpc_url)
+        .bearer_auth(&access_token)
+        .header("x-goog-user-project", &project_id)
+        .json(&json!({ "expression": eb.build(&one) }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(|e| format!("GEE_RPC_TRANSPORT_ERROR: {e}"))
+        .and_then(|resp| {
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            if !(200..300).contains(&status) {
+                return Err(format!("GEE_API_ERROR (HTTP {status}): {text}"));
+            }
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("GEE_RPC_JSON_PARSE_FAILED: {e}"))?;
+            let val = parsed.get("result").unwrap_or(&parsed);
+            if val.as_i64() != Some(1) {
+                return Err(format!("GEE_VERIFY_UNEXPECTED_RESULT: {val}"));
+            }
+            Ok(())
+        });
+
+    match rpc_res {
+        Ok(()) => {
+            let rpc_ms = t3.elapsed().as_millis() as u64;
+            steps.push(json!({
+                "step": "gee_rpc",
+                "ok": true,
+                "latency_ms": rpc_ms,
+                "error_code": Value::Null,
+            }));
+            json!({
+                "ok": true,
+                "failed_step": Value::Null,
+                "error_code": Value::Null,
+                "project_id": project_id,
+                "effective_proxy_redacted": effective_proxy_redacted,
+                "candidate_local_proxy_ports": [],
+                "steps": steps,
+                "message_zh": format!(
+                    "GEE 三步连接诊断全部通过（项目 {}，computeValue 耗时 {} ms）。",
+                    project_id, rpc_ms
+                ),
+            })
+        }
+        Err(err) => {
+            let code = classify_gee_rpc_diag_error(&err);
+            steps.push(json!({
+                "step": "gee_rpc",
+                "ok": false,
+                "latency_ms": t3.elapsed().as_millis() as u64,
+                "error_code": code,
+                "detail": redact_proxy_url_credentials(&err),
+            }));
+            let msg = match code {
+                "PROJECT_NOT_REGISTERED" => {
+                    format!("GEE 项目 {project_id} 尚未注册或未启用 Earth Engine API。")
+                }
+                "IAM_PERMISSION_DENIED" => {
+                    format!("当前凭据缺少项目 {project_id} 的 Earth Engine IAM 权限。")
+                }
+                "QUOTA_EXCEEDED" => "GEE 项目配额或并发已达上限，请稍后重试。".to_owned(),
+                _ => format!("GEE computeValue RPC 探测失败（{code}）。"),
+            };
+            json!({
+                "ok": false,
+                "failed_step": "gee_rpc",
+                "error_code": code,
+                "project_id": project_id,
+                "effective_proxy_redacted": effective_proxy_redacted,
+                "candidate_local_proxy_ports": [],
+                "steps": steps,
+                "message_zh": msg,
+            })
+        }
+    }
+}
+
 pub(crate) fn is_static_dem_or_timeless_asset(
     asset_id: &str,
     profile: Option<&GeeDatasetProfile>,
@@ -6031,13 +6397,15 @@ pub fn execute_gee_chunked_download(
             if fs::symlink_metadata(&cand_path).is_ok() {
                 continue;
             }
-            match write_geotiff_f32_epsg4326(
+            match write_geotiff_f32_epsg4326_with_options(
                 &cand_path,
                 plan.full_width,
                 plan.full_height,
                 actual_bands as u16,
                 plan.bbox,
                 &stitched,
+                &band_names,
+                true,
             ) {
                 Ok(written) => {
                     final_out_path = Some(cand_path);
@@ -6188,6 +6556,152 @@ pub fn execute_gee_chunked_download(
     outcome
 }
 
+const GEE_PAYLOAD_LIMIT_BYTES_TOKEN: &str = "50331648";
+const MAX_CHUNK_SUBDIVIDE_DEPTH: u8 = 3;
+const MIN_SUBDIVIDE_CHUNK_PX: usize = 32;
+
+/// Detects GEE 48 MiB (`50331648` bytes) single-tile response size limit errors
+/// that can be resolved cleanly by recursive 2x2 spatial chunk subdivision.
+pub(crate) fn is_gee_payload_size_limit_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains(GEE_PAYLOAD_LIMIT_BYTES_TOKEN)
+        || lower.contains("total request size")
+        || lower.contains("must be less than or equal to 50331648")
+        || lower.contains("48 mb")
+        || lower.contains("48 mib")
+        || (lower.contains("exceeds")
+            && (lower.contains("request size")
+                || lower.contains("payload size")
+                || lower.contains("pixel grid")))
+}
+
+#[derive(Clone, Copy)]
+struct ChunkTileSpec {
+    cw: usize,
+    ch: usize,
+    tile_translate_x: f64,
+    tile_translate_y: f64,
+}
+
+fn fetch_and_decode_chunk_with_subdivision<F>(
+    spec: ChunkTileSpec,
+    scale_x_deg: f64,
+    scale_y_deg: f64,
+    depth: u8,
+    abort: &std::sync::atomic::AtomicBool,
+    fetch_tile: &F,
+) -> Result<DecodedNpyTile, String>
+where
+    F: Fn(ChunkTileSpec) -> Result<Vec<u8>, String>,
+{
+    use std::sync::atomic::Ordering;
+
+    match fetch_tile(spec) {
+        Ok(bytes) => {
+            let tile = decode_npy_tile(&bytes)?;
+            if tile.width != spec.cw || tile.height != spec.ch {
+                return Err(format!(
+                    "GEE_TILE_DIM_MISMATCH: 分块期望 {}×{}，实际 {}×{}",
+                    spec.cw, spec.ch, tile.width, tile.height
+                ));
+            }
+            Ok(tile)
+        }
+        Err(err)
+            if is_gee_payload_size_limit_error(&err)
+                && depth < MAX_CHUNK_SUBDIVIDE_DEPTH
+                && spec.cw >= MIN_SUBDIVIDE_CHUNK_PX
+                && spec.ch >= MIN_SUBDIVIDE_CHUNK_PX
+                && !abort.load(Ordering::Acquire) =>
+        {
+            let left_w = spec.cw / 2;
+            let right_w = spec.cw - left_w;
+            let top_h = spec.ch / 2;
+            let bottom_h = spec.ch - top_h;
+            let quadrants = [
+                (
+                    0usize,
+                    0usize,
+                    ChunkTileSpec {
+                        cw: left_w,
+                        ch: top_h,
+                        tile_translate_x: spec.tile_translate_x,
+                        tile_translate_y: spec.tile_translate_y,
+                    },
+                ),
+                (
+                    left_w,
+                    0usize,
+                    ChunkTileSpec {
+                        cw: right_w,
+                        ch: top_h,
+                        tile_translate_x: spec.tile_translate_x + (left_w as f64) * scale_x_deg,
+                        tile_translate_y: spec.tile_translate_y,
+                    },
+                ),
+                (
+                    0usize,
+                    top_h,
+                    ChunkTileSpec {
+                        cw: left_w,
+                        ch: bottom_h,
+                        tile_translate_x: spec.tile_translate_x,
+                        tile_translate_y: spec.tile_translate_y + (top_h as f64) * scale_y_deg,
+                    },
+                ),
+                (
+                    left_w,
+                    top_h,
+                    ChunkTileSpec {
+                        cw: right_w,
+                        ch: bottom_h,
+                        tile_translate_x: spec.tile_translate_x + (left_w as f64) * scale_x_deg,
+                        tile_translate_y: spec.tile_translate_y + (top_h as f64) * scale_y_deg,
+                    },
+                ),
+            ];
+
+            let mut band_names: Vec<String> = Vec::new();
+            let mut num_bands = 0usize;
+            let mut merged: Vec<f32> = Vec::new();
+            for (qx, qy, q_spec) in quadrants {
+                if abort.load(Ordering::Acquire) {
+                    return Err("GEE_CHUNK_ABORTED".to_owned());
+                }
+                let q_tile = fetch_and_decode_chunk_with_subdivision(
+                    q_spec,
+                    scale_x_deg,
+                    scale_y_deg,
+                    depth + 1,
+                    abort,
+                    fetch_tile,
+                )?;
+                if num_bands == 0 {
+                    num_bands = q_tile.band_names.len().max(1);
+                    band_names = q_tile.band_names.clone();
+                    merged = vec![f32::NAN; spec.cw * spec.ch * num_bands];
+                } else if q_tile.band_names.len() != num_bands {
+                    return Err("GEE_TILE_BAND_COUNT_MISMATCH: 递归子块波段数不一致".to_owned());
+                }
+                for row in 0..q_spec.ch {
+                    let src_start = row * q_spec.cw * num_bands;
+                    let src_end = src_start + q_spec.cw * num_bands;
+                    let dst_start = ((qy + row) * spec.cw + qx) * num_bands;
+                    let dst_end = dst_start + q_spec.cw * num_bands;
+                    merged[dst_start..dst_end].copy_from_slice(&q_tile.pixels[src_start..src_end]);
+                }
+            }
+            Ok(DecodedNpyTile {
+                width: spec.cw,
+                height: spec.ch,
+                band_names,
+                pixels: merged,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_and_stitch_gee_chunks(
     app_data_dir: &Path,
@@ -6279,80 +6793,83 @@ fn fetch_and_stitch_gee_chunks(
                         break;
                     };
                     active_workers.fetch_add(1, Ordering::AcqRel);
-                    let req_body = json!({
-                        "expression": expr,
-                        "fileFormat": "NPY",
-                        "grid": {
-                            "dimensions": { "width": job.cw, "height": job.ch },
-                            "affineTransform": {
-                                "scaleX": plan.scale_x_deg,
-                                "shearX": 0.0,
-                                "translateX": job.tile_translate_x,
-                                "shearY": 0.0,
-                                "scaleY": plan.scale_y_deg,
-                                "translateY": job.tile_translate_y,
-                            },
-                            "crsCode": "EPSG:4326",
-                        }
-                    });
-                    let mut attempt = 0u32;
-                    let mut last_429_err: Option<String> = None;
-                    let bytes_res = loop {
-                        let mut local_tracker = GeeCallTracker::new();
-                        let res = gee_post_bytes(
-                            client,
-                            project_id,
-                            access_token,
-                            compute_url,
-                            &req_body,
-                            &mut local_tracker,
-                        );
-                        if let Ok(mut guard) = shared_tracker.lock() {
-                            guard.merge_from(local_tracker);
-                        }
-                        match res {
-                            Ok(b) => break Ok(b),
-                            Err(err)
-                                if resilience::classify_gee_error(&err)
-                                    == resilience::GeeErrorClass::RateLimited429 =>
-                            {
-                                let next_wait = throttle_state
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut s| s.on_rate_limit(attempt, idx as u64));
-                                last_429_err = Some(err.clone());
-                                if let Some((delay_ms, _ev)) = next_wait {
-                                    attempt += 1;
-                                    std::thread::sleep(Duration::from_millis(delay_ms));
-                                    if abort.load(Ordering::Acquire) {
-                                        break Err(err);
+                    let root_spec = ChunkTileSpec {
+                        cw: job.cw,
+                        ch: job.ch,
+                        tile_translate_x: job.tile_translate_x,
+                        tile_translate_y: job.tile_translate_y,
+                    };
+                    let tile_res = fetch_and_decode_chunk_with_subdivision(
+                        root_spec,
+                        plan.scale_x_deg,
+                        plan.scale_y_deg,
+                        0,
+                        &abort,
+                        &|spec| {
+                            let req_body = json!({
+                                "expression": expr,
+                                "fileFormat": "NPY",
+                                "grid": {
+                                    "dimensions": { "width": spec.cw, "height": spec.ch },
+                                    "affineTransform": {
+                                        "scaleX": plan.scale_x_deg,
+                                        "shearX": 0.0,
+                                        "translateX": spec.tile_translate_x,
+                                        "shearY": 0.0,
+                                        "scaleY": plan.scale_y_deg,
+                                        "translateY": spec.tile_translate_y,
+                                    },
+                                    "crsCode": "EPSG:4326",
+                                }
+                            });
+                            let mut attempt = 0u32;
+                            let mut last_429_err: Option<String> = None;
+                            loop {
+                                let mut local_tracker = GeeCallTracker::new();
+                                let res = gee_post_bytes(
+                                    client,
+                                    project_id,
+                                    access_token,
+                                    compute_url,
+                                    &req_body,
+                                    &mut local_tracker,
+                                );
+                                if let Ok(mut guard) = shared_tracker.lock() {
+                                    guard.merge_from(local_tracker);
+                                }
+                                match res {
+                                    Ok(b) => return Ok(b),
+                                    Err(err)
+                                        if resilience::classify_gee_error(&err)
+                                            == resilience::GeeErrorClass::RateLimited429 =>
+                                    {
+                                        let next_wait = throttle_state
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut s| s.on_rate_limit(attempt, idx as u64));
+                                        last_429_err = Some(err.clone());
+                                        if let Some((delay_ms, _ev)) = next_wait {
+                                            attempt += 1;
+                                            std::thread::sleep(Duration::from_millis(delay_ms));
+                                            if abort.load(Ordering::Acquire) {
+                                                return Err(err);
+                                            }
+                                            continue;
+                                        }
+                                        return Err(err);
                                     }
-                                    continue;
+                                    Err(err) => {
+                                        if let Some(prev_429) = last_429_err.take() {
+                                            return Err(prev_429);
+                                        }
+                                        return Err(err);
+                                    }
                                 }
-                                break Err(err);
                             }
-                            Err(err) => {
-                                if let Some(prev_429) = last_429_err.take() {
-                                    break Err(prev_429);
-                                }
-                                break Err(err);
-                            }
-                        }
-                    };
+                        },
+                    );
                     active_workers.fetch_sub(1, Ordering::AcqRel);
-                    let bytes = match bytes_res {
-                        Ok(b) => b,
-                        Err(err) => {
-                            abort.store(true, Ordering::Release);
-                            if let Ok(mut slot) = first_error.lock() {
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                            }
-                            break;
-                        }
-                    };
-                    let tile = match decode_npy_tile(&bytes) {
+                    let tile = match tile_res {
                         Ok(t) => t,
                         Err(err) => {
                             abort.store(true, Ordering::Release);
@@ -6364,18 +6881,6 @@ fn fetch_and_stitch_gee_chunks(
                             break;
                         }
                     };
-                    if tile.width != job.cw || tile.height != job.ch {
-                        abort.store(true, Ordering::Release);
-                        if let Ok(mut slot) = first_error.lock() {
-                            if slot.is_none() {
-                                *slot = Some(format!(
-                                    "GEE_TILE_DIM_MISMATCH: 分块 ({},{}) 期望 {}×{}，实际 {}×{}",
-                                    job.cx, job.cy, job.cw, job.ch, tile.width, tile.height
-                                ));
-                            }
-                        }
-                        break;
-                    }
                     if let Ok(mut tiles_guard) = decoded_tiles.lock() {
                         tiles_guard[idx] = Some(tile);
                     }
@@ -7767,6 +8272,11 @@ pub fn dispatch_gee_geodata_query_scoped(
             let sec = p["secret"].as_str();
             verify_gee_account(app_data_dir, pid, sec)
         }
+        "gee_diagnose_connection" => {
+            let pid = p["project_id"].as_str();
+            let sec = p["secret"].as_str();
+            Ok(diagnose_gee_connection(app_data_dir, pid, sec))
+        }
         "gee_account_clear" => clear_gee_credentials(app_data_dir),
         "gee_catalog" | "gee_catalog_search" => {
             let q = p["query"].as_str().or(keyword).unwrap_or("");
@@ -8373,7 +8883,7 @@ mod tests {
         let raw = fs::read(&tif_path).unwrap();
         assert_eq!(&raw[0..4], b"II*\0");
         let entry_count = u16::from_le_bytes([raw[8], raw[9]]) as usize;
-        assert_eq!(entry_count, 14);
+        assert_eq!(entry_count, 15);
         // Verify strictly ascending TIFF tag IDs (required by TIFF 6.0 / GDAL)
         let mut prev_tag = 0u16;
         for i in 0..entry_count {
@@ -8385,7 +8895,7 @@ mod tests {
             );
             prev_tag = tag;
         }
-        assert_eq!(prev_tag, 34735); // GeoKeyDirectoryTag
+        assert_eq!(prev_tag, 42113); // GDAL_NODATA
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -11729,5 +12239,180 @@ mod tests {
             wire.starts_with("CONNECT oauth2.googleapis.com:443 HTTP/1.1"),
             "GEE OAuth2 proxy request must preserve hostname for remote DNS/split-routing, got: {wire}"
         );
+    }
+
+    #[test]
+    fn gee_diagnose_connection_redacts_proxy_and_runs_3_step_short_circuit_and_rpc() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(
+            redact_proxy_url_credentials("http://alice:supersecret@127.0.0.1:7890"),
+            "http://<redacted>@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url_credentials("socks5h://bob:pass@proxy.local:10808/path"),
+            "socks5h://<redacted>@proxy.local:10808/path"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gee rpc");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("HEAD ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
+                } else if req.contains("proj-denied") {
+                    let body =
+                        r#"{"error":{"code":403,"message":"Caller does not have IAM permission"}}"#;
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    let body = r#"{"result":1}"#;
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-diag-3step-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let base = format!("http://{addr}");
+
+        // Missing credentials short-circuits at step 2
+        let missing = diagnose_gee_connection_with_base(&tmp, &base, None, None, false);
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["failed_step"], "credentials");
+        assert_eq!(missing["error_code"], "CREDENTIAL_MISSING");
+        assert_eq!(missing["steps"].as_array().unwrap().len(), 2);
+
+        // IAM permission denied short-circuits at step 3
+        let denied = diagnose_gee_connection_with_base(
+            &tmp,
+            &base,
+            Some("proj-denied"),
+            Some("ya29.test-oauth-token"),
+            false,
+        );
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["failed_step"], "gee_rpc");
+        assert_eq!(denied["error_code"], "IAM_PERMISSION_DENIED");
+        assert_eq!(denied["steps"].as_array().unwrap().len(), 3);
+
+        // Full 3-step success
+        let ok = diagnose_gee_connection_with_base(
+            &tmp,
+            &base,
+            Some("proj-ok"),
+            Some("ya29.test-oauth-token"),
+            false,
+        );
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["project_id"], "proj-ok");
+        assert_eq!(ok["steps"].as_array().unwrap().len(), 3);
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gee_48mib_payload_limit_triggers_recursive_2x2_subdivision_and_stitches_exact_pixels() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        assert!(is_gee_payload_size_limit_error(
+            "GEE_API_ERROR (HTTP 400): Total request size (62914560 bytes) must be less than or equal to 50331648 bytes."
+        ));
+        assert!(!is_gee_payload_size_limit_error(
+            "GEE_API_ERROR (HTTP 403): Permission denied"
+        ));
+
+        let root_spec = ChunkTileSpec {
+            cw: 64,
+            ch: 64,
+            tile_translate_x: 117.0,
+            tile_translate_y: 32.0,
+        };
+        let scale_x = 0.01;
+        let scale_y = -0.01;
+        let calls = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+
+        let tile = fetch_and_decode_chunk_with_subdivision(
+            root_spec,
+            scale_x,
+            scale_y,
+            0,
+            &abort,
+            &|spec| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if spec.cw > 32 || spec.ch > 32 {
+                    return Err(
+                        "Total request size must be less than or equal to 50331648 bytes"
+                            .to_owned(),
+                    );
+                }
+                let mut pixels = Vec::with_capacity(spec.cw * spec.ch);
+                for r in 0..spec.ch {
+                    for c in 0..spec.cw {
+                        let gx = ((spec.tile_translate_x - 117.0) / scale_x).round() as usize + c;
+                        let gy = ((spec.tile_translate_y - 32.0) / scale_y).round() as usize + r;
+                        pixels.push((gy * 1000 + gx) as f32);
+                    }
+                }
+                Ok(build_synthetic_npy_v1(
+                    spec.cw,
+                    spec.ch,
+                    &[("NDVI", "<f4")],
+                    &pixels,
+                ))
+            },
+        )
+        .expect("recursive 2x2 subdivision must succeed");
+
+        assert_eq!(calls.load(Ordering::Relaxed), 5); // 1 rejected root + 4 quadrants
+        assert_eq!(tile.width, 64);
+        assert_eq!(tile.height, 64);
+        assert_eq!(tile.band_names, vec!["NDVI"]);
+        for gy in 0..64 {
+            for gx in 0..64 {
+                let actual = tile.pixels[gy * 64 + gx];
+                let expected = (gy * 1000 + gx) as f32;
+                assert_eq!(actual, expected, "mismatch at ({gx}, {gy})");
+            }
+        }
     }
 }

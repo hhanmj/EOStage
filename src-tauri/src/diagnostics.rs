@@ -124,6 +124,32 @@ pub struct DiagnosticsUploadOutcome {
     pub message_zh: String,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportDiagnosticsConnectivityItem {
+    pub id: String,
+    pub site: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub error_code: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportDiagnosticsBundle {
+    pub schema_version: u32,
+    pub generated_at: String,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub active_network_mode: String,
+    pub diagnostics_upload_enabled: bool,
+    pub connectivity_summary: Vec<SupportDiagnosticsConnectivityItem>,
+    pub recent_errors: Vec<SanitizedErrorReport>,
+}
+
 fn diagnostics_file_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(DIAGNOSTICS_DIR).join(DIAGNOSTICS_FILE)
 }
@@ -262,6 +288,28 @@ fn scrub_secrets_and_emails(input: &str) -> String {
     while i < chars.len() {
         let rem: String = chars[i..].iter().collect();
         let lower = rem.to_ascii_lowercase();
+
+        // Redact embedded URL credentials: scheme://user:pass@host -> scheme://<redacted>@host
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks5h://")
+        {
+            if let Some(scheme_end) = rem.find("://") {
+                let auth_start = scheme_end + 3;
+                let rest = &rem[auth_start..];
+                let authority_end = rest
+                    .find(['/', '?', '#', ' ', '\t', '\n', '\r', '"', '\''])
+                    .unwrap_or(rest.len());
+                let authority = &rest[..authority_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    out.push_str(&rem[..auth_start]);
+                    out.push_str("<redacted>@");
+                    i += auth_start + at_pos + 1;
+                    continue;
+                }
+            }
+        }
 
         // Redact Authorization headers: Bearer / Basic <token>
         if lower.starts_with("bearer ") || lower.starts_with("basic ") {
@@ -501,6 +549,66 @@ pub fn clear_diagnostics(app_data_dir: &Path) -> Result<DiagnosticsStateView, St
         }
     }
     Ok(diagnostics_state(app_data_dir))
+}
+
+/// Assemble a strictly scrubbed support diagnostics bundle (app version, OS/arch,
+/// active network mode, connectivity summary, and bounded recent errors) safe to
+/// copy or attach to a bug report with zero credentials, home paths, or AOI data.
+#[allow(dead_code)]
+pub fn build_support_diagnostics_bundle(
+    app_data_dir: &Path,
+    app_version: &str,
+    active_network_mode: &str,
+    connectivity_probes: &[SupportDiagnosticsConnectivityItem],
+) -> SupportDiagnosticsBundle {
+    let state = diagnostics_state(app_data_dir);
+    let recent_errors: Vec<SanitizedErrorReport> = list_diagnostics(app_data_dir)
+        .into_iter()
+        .take(MAX_LOCAL_REPORTS)
+        .map(|mut rec| {
+            rec.source = sanitize_diagnostic_text(&rec.source, MAX_SOURCE_LEN);
+            rec.sanitized_message =
+                sanitize_diagnostic_text(&rec.sanitized_message, MAX_MESSAGE_LEN);
+            rec.sanitized_stack = sanitize_diagnostic_text(&rec.sanitized_stack, MAX_STACK_LEN);
+            rec
+        })
+        .collect();
+
+    let connectivity_summary = connectivity_probes
+        .iter()
+        .map(|item| SupportDiagnosticsConnectivityItem {
+            id: sanitize_diagnostic_text(&item.id, 64),
+            site: sanitize_diagnostic_text(&item.site, 200),
+            ok: item.ok,
+            latency_ms: item.latency_ms,
+            http_status: item.http_status,
+            error_code: sanitize_diagnostic_text(&item.error_code, 64),
+        })
+        .collect();
+
+    let clean_mode = sanitize_diagnostic_text(active_network_mode, 64);
+    SupportDiagnosticsBundle {
+        schema_version: 1,
+        generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        app_version: truncate_chars(app_version.trim(), 48),
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        active_network_mode: if clean_mode.is_empty() {
+            "system".to_owned()
+        } else {
+            clean_mode
+        },
+        diagnostics_upload_enabled: state.enabled,
+        connectivity_summary,
+        recent_errors,
+    }
+}
+
+#[allow(dead_code)]
+pub fn serialize_support_diagnostics_bundle_json(
+    bundle: &SupportDiagnosticsBundle,
+) -> Result<String, String> {
+    serde_json::to_string_pretty(bundle).map_err(|err| format!("序列化诊断包失败: {err}"))
 }
 
 pub fn build_sanitized_report(
@@ -981,6 +1089,68 @@ mod tests {
                 "each batch body ({len} B) must stay <= {MAX_UPLOAD_BATCH_BYTES} B"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn support_diagnostics_bundle_combines_metadata_connectivity_and_scrubs_all_secrets() {
+        let dir = temp_dir("support-bundle");
+        let report = build_sanitized_report(
+            DiagnosticsRecordInput {
+                category: "backend_error".to_owned(),
+                error_code: Some("STAC_SERVER_ERROR".to_owned()),
+                http_status: Some(503),
+                source: Some("http://proxyuser:proxypass@127.0.0.1:7890/search".to_owned()),
+                message: "Request failed at /Users/alice/work with Bearer topSecretToken999 and sk-secret1234567890".to_owned(),
+                stack: Some("email alice@example.com query https://host.example/api?token=abc123".to_owned()),
+            },
+            "0.2.0",
+        );
+        append_local_diagnostic_report(&dir, report).unwrap();
+
+        let probes = vec![SupportDiagnosticsConnectivityItem {
+            id: "mpc".to_owned(),
+            site: "https://user:pass@planetarycomputer.microsoft.com/api?sig=supersecret"
+                .to_owned(),
+            ok: false,
+            latency_ms: 420,
+            http_status: Some(503),
+            error_code: "STAC_SERVER_ERROR".to_owned(),
+        }];
+
+        let bundle = build_support_diagnostics_bundle(
+            &dir,
+            "0.2.0",
+            "proxy:http://admin:s3cr3t@127.0.0.1:7890",
+            &probes,
+        );
+        let serialized = serialize_support_diagnostics_bundle_json(&bundle).unwrap();
+
+        assert_eq!(bundle.schema_version, 1);
+        assert_eq!(bundle.app_version, "0.2.0");
+        assert_eq!(bundle.os, std::env::consts::OS);
+        assert_eq!(bundle.arch, std::env::consts::ARCH);
+        assert_eq!(bundle.connectivity_summary.len(), 1);
+        assert_eq!(bundle.recent_errors.len(), 1);
+
+        for forbidden in [
+            "proxyuser",
+            "proxypass",
+            "topSecretToken999",
+            "sk-secret1234567890",
+            "alice",
+            "abc123",
+            "supersecret",
+            "s3cr3t",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "support diagnostics bundle leaked secret {forbidden}: {serialized}"
+            );
+        }
+        assert!(serialized.contains("<redacted>"));
+        assert!(serialized.contains("<HOME>"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

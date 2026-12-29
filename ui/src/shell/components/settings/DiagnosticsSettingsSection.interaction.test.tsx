@@ -136,3 +136,107 @@ test("DiagnosticsSettingsSection opt-in switch, JSON inspector, upload, and clea
   );
   assert.equal(cleared, true);
 });
+
+test("DiagnosticsSettingsSection copy and export scrubbed support bundle JSON", async () => {
+  let copiedText = "";
+  const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedText = text;
+      },
+    },
+  });
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      diagnosticsGetState: async () => ({
+        enabled: false,
+        total_count: 1,
+        pending_count: 1,
+      }),
+      diagnosticsList: async () => [
+        {
+          report_id: "diag-bundle-1",
+          created_at: "2026-12-29T00:00:00Z",
+          app_version: "0.2.0",
+          os: "macos",
+          arch: "aarch64",
+          category: "backend_error",
+          error_code: "STAC_SERVER_ERROR",
+          source: "http://alice:secretpass@127.0.0.1:7890/search",
+          sanitized_message: "Failed with Bearer secretToken123 at /Users/alice/work",
+          sanitized_stack: "sk-live1234567890xyz alice@example.com",
+          uploaded: false,
+        },
+      ],
+      probeProviderConnectivity: async () => [
+        {
+          id: "mpc",
+          site: "https://planetarycomputer.microsoft.com/?token=supersecret",
+          ok: true,
+          latency_ms: 145,
+          http_status: 200,
+          error_code: "",
+        },
+      ],
+    },
+  });
+
+  try {
+    const view = render(<DiagnosticsSettingsSection />);
+    await waitFor(() =>
+      assert.match(
+        view.getByTestId("diagnostics-local-count").textContent || "",
+        /本机缓存 1 条/
+      )
+    );
+
+    fireEvent.click(view.getByTestId("diagnostics-copy-bundle-btn"));
+    await waitFor(() =>
+      assert.match(
+        view.getByTestId("diagnostics-status-msg").textContent || "",
+        /已将脱敏诊断包/
+      )
+    );
+
+    const parsed = JSON.parse(copiedText) as {
+      schema_version: number;
+      app_version: string;
+      os: string;
+      arch: string;
+      connectivity_summary: Array<{ id: string; site: string; ok: boolean }>;
+      recent_errors: Array<{ report_id: string }>;
+    };
+    assert.equal(parsed.schema_version, 1);
+    assert.equal(parsed.app_version, "0.2.0");
+    assert.equal(parsed.os, "macos");
+    assert.equal(parsed.arch, "aarch64");
+    assert.equal(parsed.connectivity_summary.length, 1);
+    assert.equal(parsed.recent_errors.length, 1);
+    for (const leaked of [
+      "secretpass",
+      "secretToken123",
+      "sk-live1234567890xyz",
+      "alice@example.com",
+      "supersecret",
+      "/Users/alice",
+    ]) {
+      assert.equal(
+        copiedText.includes(leaked),
+        false,
+        `diagnostics bundle must not leak ${leaked}`,
+      );
+    }
+  } finally {
+    if (origClipboard) {
+      Object.defineProperty(navigator, "clipboard", origClipboard);
+    } else {
+      delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
+  }
+});

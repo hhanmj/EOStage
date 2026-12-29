@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { FileText, Loader2, Trash2, Upload, X } from "lucide-react";
+import { Copy, Download, FileText, Loader2, Trash2, Upload, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { probeProviderConnectivity } from "@/lib/bridge";
 import {
   clearDiagnosticReports,
   getDiagnosticsState,
@@ -11,6 +12,49 @@ import {
   type DiagnosticsState,
   type SanitizedDiagnosticRecord,
 } from "@/shell/api/diagnostics";
+
+interface ScrubbedConnectivityItem {
+  id: string;
+  site: string;
+  ok: boolean;
+  latency_ms: number;
+  http_status: number | null;
+  error_code: string;
+}
+
+interface SupportDiagnosticsBundlePayload {
+  schema_version: 1;
+  generated_at: string;
+  app_version: string;
+  os: string;
+  arch: string;
+  diagnostics_upload_enabled: boolean;
+  connectivity_summary: ScrubbedConnectivityItem[];
+  recent_errors: SanitizedDiagnosticRecord[];
+}
+
+function scrubSupportText(raw: string): string {
+  return raw
+    .replace(/(https?|socks5h?):\/\/[^/\s@"'`]+@/gi, "$1://<redacted>@")
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._+/=-]+/gi, "$1 <redacted>")
+    .replace(
+      /\b(api_key|apikey|access_token|refresh_token|session_token|token|password|secret|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[A-Za-z0-9._+/=-]+)/gi,
+      "$1$2<redacted>",
+    )
+    .replace(/\b(sk-ant-|sk-|eos_sess_|eos_|ghp_|gho_|aiza)[A-Za-z0-9_-]{8,}/gi, "<redacted_key>")
+    .replace(/(\/Users\/|\/home\/|[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/)[^/\s\\:"'),;]+/gi, "<HOME>")
+    .replace(/(\S)\?[A-Za-z0-9][^ \t\n\r"'<>)\],]*/g, "$1?<redacted>")
+    .replace(/[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<redacted_email>");
+}
+
+function sanitizeRecordForBundle(rec: SanitizedDiagnosticRecord): SanitizedDiagnosticRecord {
+  return {
+    ...rec,
+    source: scrubSupportText(rec.source || "desktop"),
+    sanitized_message: scrubSupportText(rec.sanitized_message || ""),
+    sanitized_stack: scrubSupportText(rec.sanitized_stack || ""),
+  };
+}
 
 export function DiagnosticsSettingsSection() {
   const { t } = useI18n();
@@ -22,6 +66,7 @@ export function DiagnosticsSettingsSection() {
   const [savingSwitch, setSavingSwitch] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [bundling, setBundling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
   const [records, setRecords] = useState<SanitizedDiagnosticRecord[]>([]);
@@ -119,6 +164,84 @@ export function DiagnosticsSettingsSection() {
     }
   };
 
+  const assembleSupportBundleJson = useCallback(async (): Promise<string> => {
+    const [rawRecords, probeOutcome] = await Promise.all([
+      listDiagnosticReports().catch(() => [] as SanitizedDiagnosticRecord[]),
+      probeProviderConnectivity().catch(() => null),
+    ]);
+    const recentErrors = rawRecords.slice(0, 50).map(sanitizeRecordForBundle);
+    const connectivitySummary: ScrubbedConnectivityItem[] =
+      probeOutcome && "ok" in probeOutcome && probeOutcome.ok && Array.isArray(probeOutcome.results)
+        ? probeOutcome.results.map((item) => ({
+            id: scrubSupportText(String(item.id ?? "")),
+            site: scrubSupportText(String(item.site ?? "")),
+            ok: Boolean(item.ok),
+            latency_ms: Number.isFinite(item.latency_ms) ? item.latency_ms : 0,
+            http_status: item.http_status ?? null,
+            error_code: scrubSupportText(String(item.error_code ?? "")),
+          }))
+        : [];
+    const firstRec = recentErrors[0];
+    const platformText =
+      typeof navigator !== "undefined" && typeof navigator.platform === "string"
+        ? navigator.platform
+        : "unknown";
+    const payload: SupportDiagnosticsBundlePayload = {
+      schema_version: 1,
+      generated_at: new Date().toISOString(),
+      app_version: firstRec?.app_version || "desktop",
+      os: firstRec?.os || scrubSupportText(platformText),
+      arch: firstRec?.arch || "unknown",
+      diagnostics_upload_enabled: state.enabled,
+      connectivity_summary: connectivitySummary,
+      recent_errors: recentErrors,
+    };
+    return JSON.stringify(payload, null, 2);
+  }, [state.enabled]);
+
+  const handleCopyBundle = async () => {
+    if (bundling) return;
+    setBundling(true);
+    setStatusMessage(null);
+    try {
+      const jsonText = await assembleSupportBundleJson();
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(jsonText);
+        setStatusMessage(t("settings.diagnostics.copyBundleSuccess"));
+      } else {
+        setStatusMessage(t("settings.diagnostics.copyBundleFailed"));
+      }
+    } catch {
+      setStatusMessage(t("settings.diagnostics.copyBundleFailed"));
+    } finally {
+      setBundling(false);
+    }
+  };
+
+  const handleExportBundle = async () => {
+    if (bundling) return;
+    setBundling(true);
+    setStatusMessage(null);
+    try {
+      const jsonText = await assembleSupportBundleJson();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `eostage-diagnostics-bundle-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setStatusMessage(t("settings.diagnostics.exportBundleSuccess"));
+    } catch {
+      setStatusMessage(t("settings.diagnostics.exportBundleFailed"));
+    } finally {
+      setBundling(false);
+    }
+  };
+
   return (
     <div className="eo-settings-section" data-testid="diagnostics-settings-section">
       <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.diagnostics.title")}</h3>
@@ -162,6 +285,26 @@ export function DiagnosticsSettingsSection() {
                 >
                   <FileText className="h-3.5 w-3.5" />
                   <span>{t("settings.diagnostics.viewRecords")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="diagnostics-copy-bundle-btn"
+                  disabled={bundling}
+                  onClick={() => void handleCopyBundle()}
+                  className="eo-settings-btn-secondary disabled:opacity-45"
+                >
+                  {bundling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{t("settings.diagnostics.copyBundle")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="diagnostics-export-bundle-btn"
+                  disabled={bundling}
+                  onClick={() => void handleExportBundle()}
+                  className="eo-settings-btn-secondary disabled:opacity-45"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{t("settings.diagnostics.exportBundle")}</span>
                 </button>
                 <button
                   type="button"

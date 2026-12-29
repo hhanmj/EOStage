@@ -12,6 +12,7 @@ pub mod compute_target;
 pub mod context_sanitize;
 pub mod control_plane_protocol;
 pub mod data_uri;
+pub mod error_prescriptions;
 pub mod eval_harness;
 pub mod executor;
 pub mod fact_verifier;
