@@ -11820,6 +11820,7 @@ export interface ModelUsageBreakdownRow {
   route: string;
   channel_id: string;
   model_id: string;
+  is_local?: boolean;
   run_count: number;
   model_calls: number;
   tool_calls: number;

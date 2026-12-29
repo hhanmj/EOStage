@@ -590,4 +590,149 @@ test("UsageAnalyticsDashboard & UsageShareCardModal: quiet scientific interactiv
       }
     }
   });
+
+  await t.test("6. SettingsModal restores last loaded window on switch failure without stale mismatch or redundant refetch", async () => {
+    const invokeWindows: Array<string | undefined> = [];
+    let failDayOnce = true;
+    (window as any).__TAURI_INTERNALS__ = { invoke: async () => ({}) };
+    registerTestDesktopShellBridge({
+      kind: "tauri",
+      application: {
+        async getUsageStatistics(timeWindow?: string) {
+          invokeWindows.push(timeWindow);
+          if (timeWindow === "day" && failDayOnce) {
+            failDayOnce = false;
+            throw new Error("simulated day window fetch failure");
+          }
+          const base = buildSampleStats();
+          return {
+            ok: true,
+            data_root: "/tmp/eostage",
+            sqlite_size_bytes: 4096,
+            workspace_count: 1,
+            session_count: 2,
+            completed_run_count: 8,
+            tool_call_count: 6,
+            download_selected_items: 3,
+            installed_plugins_count: 1,
+            custom_skills_count: 0,
+            ...base,
+            total_tokens: timeWindow === "day" ? 1200 : base.total_tokens,
+            time_window: timeWindow ?? "month",
+          };
+        },
+      },
+    } as any);
+
+    const { getByTestId } = render(
+      <SettingsModal open={true} initialCategory="usage_stats" onClose={() => {}} />,
+    );
+
+    await waitFor(() => {
+      assert.equal(getByTestId("usage-window-pill-month").getAttribute("aria-pressed"), "true");
+      assert.ok(getByTestId("usage-model-row-anthropic/claude-sonnet-4"));
+    });
+    assert.deepEqual(invokeWindows, ["month"]);
+
+    // Click "day" when the backend fails -> must revert active pill to "month" without re-fetching "month"
+    fireEvent.click(getByTestId("usage-window-pill-day"));
+    await waitFor(() => {
+      assert.deepEqual(invokeWindows, ["month", "day"]);
+      assert.equal(getByTestId("usage-window-pill-month").getAttribute("aria-pressed"), "true");
+      assert.equal(getByTestId("usage-window-pill-day").getAttribute("aria-pressed"), "false");
+    });
+    assert.equal(invokeWindows.filter((w) => w === "month").length, 1);
+
+    // Retrying "day" afterward succeeds and switches active pill to "day"
+    fireEvent.click(getByTestId("usage-window-pill-day"));
+    await waitFor(() => {
+      assert.equal(getByTestId("usage-window-pill-day").getAttribute("aria-pressed"), "true");
+      assert.equal(getByTestId("usage-window-pill-month").getAttribute("aria-pressed"), "false");
+    });
+    assert.deepEqual(invokeWindows, ["month", "day", "day"]);
+  });
+
+  await t.test("7. Local OpenAI-compatible models under protocol prefixes stay Unpriced while cloud routes remain priced", () => {
+    const baseRow = {
+      run_count: 2,
+      model_calls: 2,
+      tool_calls: 0,
+      prompt_tokens: 100_000,
+      input_new_tokens: 100_000,
+      completion_tokens: 20_000,
+      reasoning_tokens: 0,
+      cached_tokens: 0,
+      cache_creation_tokens: 0,
+      total_tokens: 120_000,
+    };
+
+    const loopbackRoute = ["http", "127.0.0.1:11434/v1/deepseek-r1"].join("://");
+    const localCases = [
+      {
+        ...baseRow,
+        route: "chat_completions/deepseek-r1:8b",
+        channel_id: "chat_completions",
+        model_id: "deepseek-r1:8b",
+      },
+      {
+        ...baseRow,
+        route: "chat_completions/qwen2.5:14b",
+        channel_id: "chat_completions",
+        model_id: "qwen2.5:14b",
+      },
+      {
+        ...baseRow,
+        route: "chat_completions/llama3:latest",
+        channel_id: "chat_completions",
+        model_id: "llama3:latest",
+      },
+      {
+        ...baseRow,
+        route: "chat_completions/deepseek-r1-distill-llama-8b",
+        channel_id: "chat_completions",
+        model_id: "deepseek-r1-distill-llama-8b",
+      },
+      {
+        ...baseRow,
+        route: "chat_completions/deepseek-r1",
+        channel_id: "custom-endpoint",
+        model_id: "deepseek-r1",
+        is_local: true,
+      },
+      {
+        ...baseRow,
+        route: "chat_completions/deepseek-r1",
+        channel_id: "ollama-local",
+        model_id: "deepseek-r1",
+      },
+      {
+        ...baseRow,
+        route: loopbackRoute,
+        channel_id: "chat_completions",
+        model_id: "deepseek-r1",
+      },
+    ];
+
+    for (const row of localCases) {
+      const est = estimateModelReferenceCost(row);
+      assert.equal(est.priced, false, `Expected Unpriced for ${row.route} (channel=${row.channel_id}, is_local=${String(row.is_local)})`);
+      assert.equal(est.costUsd, null);
+    }
+
+    const aggLocalOnly = estimateAggregateReferenceCost(localCases);
+    assert.equal(aggLocalOnly.allUnpriced, true);
+    assert.equal(aggLocalOnly.pricedCostUsd, null);
+    assert.equal(aggLocalOnly.unpricedModels, localCases.length);
+
+    // Cloud DeepSeek routed via chat_completions without local provenance stays priced
+    const cloudDeepSeek = estimateModelReferenceCost({
+      ...baseRow,
+      route: "chat_completions/deepseek-r1",
+      channel_id: "deepseek-cloud",
+      model_id: "deepseek-r1",
+      is_local: false,
+    });
+    assert.equal(cloudDeepSeek.priced, true);
+    assert.ok(cloudDeepSeek.costUsd !== null && cloudDeepSeek.costUsd > 0);
+  });
 });

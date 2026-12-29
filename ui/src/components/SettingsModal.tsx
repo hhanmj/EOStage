@@ -263,6 +263,8 @@ export function SettingsModal({
   );
   const [usageShareCardOpen, setUsageShareCardOpen] = useState(false);
   const usageRequestGenRef = useRef(0);
+  const lastLoadedWindowRef = useRef<UsageTimeWindow | null>(null);
+  const skipNextWindowFetchRef = useRef(false);
   const { spinClass: usageRefreshSpinClass } = useFullTurnSpin(usageStatsLoading);
   const showUsageStatsSkeleton = useDelayedFlag(usageStatsLoading && !usageStats);
 
@@ -272,18 +274,30 @@ export function SettingsModal({
       usageRequestGenRef.current = gen;
       setUsageStatsLoading(true);
       setUsageStatsError(false);
+      const rollbackWindowOnFailure = () => {
+        if (lastLoadedWindowRef.current && lastLoadedWindowRef.current !== targetWindow) {
+          skipNextWindowFetchRef.current = true;
+          setUsageTimeWindow(lastLoadedWindowRef.current);
+        }
+      };
       try {
         const res = await getApplicationUsageStatistics(targetWindow);
         if (usageRequestGenRef.current !== gen) return;
         if (res) {
+          lastLoadedWindowRef.current = res.time_window ?? targetWindow;
           setUsageStats(res);
           if (manual) {
             emitTopToast({ text: t("settings.usageStats.toastUpdated"), tone: "success" });
           }
+        } else {
+          setUsageStatsError(true);
+          rollbackWindowOnFailure();
+          emitTopToast({ text: t("settings.usageStats.toastRefreshFailed"), tone: "danger" });
         }
       } catch {
         if (usageRequestGenRef.current !== gen) return;
         setUsageStatsError(true);
+        rollbackWindowOnFailure();
         emitTopToast({ text: t("settings.usageStats.toastRefreshFailed"), tone: "danger" });
       } finally {
         if (usageRequestGenRef.current === gen) {
@@ -305,12 +319,18 @@ export function SettingsModal({
 
   useEffect(() => {
     if (open && activeCategory === "usage_stats") {
+      if (skipNextWindowFetchRef.current) {
+        skipNextWindowFetchRef.current = false;
+        return;
+      }
       void loadUsageStats(false, usageTimeWindow);
     }
   }, [open, activeCategory, usageTimeWindow, loadUsageStats]);
 
   useEffect(() => {
     if (!open || activeCategory !== "usage_stats") {
+      usageRequestGenRef.current += 1;
+      skipNextWindowFetchRef.current = false;
       setUsageShareCardOpen(false);
     }
   }, [open, activeCategory]);

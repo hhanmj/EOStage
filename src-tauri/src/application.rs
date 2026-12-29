@@ -14345,6 +14345,8 @@ pub struct ModelUsageBreakdownRow {
     pub route: String,
     pub channel_id: String,
     pub model_id: String,
+    #[serde(default)]
+    pub is_local: bool,
     pub run_count: u64,
     pub model_calls: u64,
     pub tool_calls: u64,
@@ -14851,6 +14853,171 @@ struct UsageTaskSeed {
     timestamp_raw: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct UsageChannelModelRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct UsageChannelRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    models: Vec<UsageChannelModelRecord>,
+}
+
+fn load_usage_channel_records(data_root: &std::path::Path) -> Vec<UsageChannelRecord> {
+    let path = data_root.join("agent").join("agent-channels.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<UsageChannelRecord>>(&bytes).unwrap_or_default()
+}
+
+fn is_local_channel_identifier(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "local" | "ollama" | "vllm" | "lmstudio" | "lm-studio" | "llamacpp" | "llama.cpp"
+    ) || [
+        "local-",
+        "local_",
+        "ollama-",
+        "ollama_",
+        "vllm-",
+        "vllm_",
+        "lmstudio-",
+        "lmstudio_",
+        "lm-studio-",
+        "lm-studio_",
+        "llamacpp-",
+        "llamacpp_",
+        "llama.cpp-",
+        "llama.cpp_",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_local_host_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return false;
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "host.docker.internal"
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn is_local_channel_record(ch: &UsageChannelRecord) -> bool {
+    is_local_channel_identifier(&ch.id) || is_local_host_url(&ch.base_url)
+}
+
+fn channel_matches_protocol_and_model(
+    ch: &UsageChannelRecord,
+    protocol: &str,
+    model_id: &str,
+) -> bool {
+    let ch_proto = ch.protocol.trim().to_ascii_lowercase();
+    if ch.model.trim().eq_ignore_ascii_case(model_id) && ch_proto == protocol {
+        return true;
+    }
+    ch.models.iter().any(|m| {
+        let effective_proto = m
+            .protocol
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ch_proto.clone());
+        m.id.trim().eq_ignore_ascii_case(model_id) && effective_proto == protocol
+    })
+}
+
+fn resolve_run_channel_provenance(
+    route_prefix: &str,
+    model_id: &str,
+    channels: &[UsageChannelRecord],
+) -> (String, bool) {
+    let prefix_trimmed = route_prefix.trim();
+    let prefix_lower = prefix_trimmed.to_ascii_lowercase();
+    if is_local_channel_identifier(prefix_trimmed)
+        || is_local_host_url(prefix_trimmed)
+        || is_local_host_url(model_id)
+    {
+        return (prefix_trimmed.to_string(), true);
+    }
+    if let Some(ch) = channels
+        .iter()
+        .find(|c| c.id.trim().eq_ignore_ascii_case(prefix_trimmed))
+    {
+        return (ch.id.clone(), is_local_channel_record(ch));
+    }
+    let is_protocol_prefix = matches!(
+        prefix_lower.as_str(),
+        "chat_completions" | "responses" | "anthropic_messages" | "google_gemini"
+    );
+    if is_protocol_prefix {
+        let matches: Vec<&UsageChannelRecord> = channels
+            .iter()
+            .filter(|c| channel_matches_protocol_and_model(c, &prefix_lower, model_id))
+            .collect();
+        if matches.len() == 1 {
+            let ch = matches[0];
+            return (ch.id.clone(), is_local_channel_record(ch));
+        }
+        if !matches.is_empty() && matches.iter().all(|c| is_local_channel_record(c)) {
+            return (prefix_trimmed.to_string(), true);
+        }
+    }
+    (prefix_trimmed.to_string(), false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_application_usage_statistics_from_inputs(
     data_root: &std::path::Path,
@@ -15002,6 +15169,7 @@ fn compute_application_usage_statistics_from_inputs(
     }
 
     let today_utc = now_utc.date_naive();
+    let channel_records = load_usage_channel_records(data_root);
 
     struct ParsedRun {
         session_id: String,
@@ -15009,6 +15177,7 @@ fn compute_application_usage_statistics_from_inputs(
         route: String,
         channel_id: String,
         model_id: String,
+        is_local: bool,
         dt: Option<chrono::DateTime<chrono::Utc>>,
         timestamp_iso: String,
         tokens: FiveWayTokens,
@@ -15034,10 +15203,12 @@ fn compute_application_usage_statistics_from_inputs(
         } else {
             rinfo.model_route.clone()
         };
-        let (channel_id, model_id) = match route.split_once('/') {
+        let (route_prefix, model_id) = match route.split_once('/') {
             Some((c, m)) => (c.to_string(), m.to_string()),
             None => ("default".to_string(), route.clone()),
         };
+        let (channel_id, is_local) =
+            resolve_run_channel_provenance(&route_prefix, &model_id, &channel_records);
 
         let mut trace_prompt = 0u64;
         let mut trace_completion = 0u64;
@@ -15199,6 +15370,7 @@ fn compute_application_usage_statistics_from_inputs(
             route,
             channel_id,
             model_id,
+            is_local,
             dt: run_dt,
             timestamp_iso,
             tokens,
@@ -15321,6 +15493,7 @@ fn compute_application_usage_statistics_from_inputs(
                 route: run.route.clone(),
                 channel_id: run.channel_id.clone(),
                 model_id: run.model_id.clone(),
+                is_local: run.is_local,
                 run_count: 0,
                 model_calls: 0,
                 tool_calls: 0,
@@ -15332,6 +15505,7 @@ fn compute_application_usage_statistics_from_inputs(
                 cache_creation_tokens: 0,
                 total_tokens: 0,
             });
+        row.is_local |= run.is_local;
         row.run_count = row.run_count.saturating_add(1);
         row.model_calls = row.model_calls.saturating_add(run.model_calls);
         row.tool_calls = row.tool_calls.saturating_add(run.tool_calls);
@@ -18962,6 +19136,137 @@ mod extension_hub_and_component_install_tests {
         );
         assert_eq!(day_stats.run_count, 0);
         assert_eq!(day_stats.total_tokens, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_statistics_resolves_local_channel_provenance_for_protocol_prefixed_routes() {
+        let local_ollama_url = ["http", "127.0.0.1:11434/v1"].join("://");
+        let cloud_deepseek_url = ["https", "api.deepseek.com/v1"].join("://");
+        assert!(is_local_host_url(
+            &["http", "localhost:11434/v1"].join("://")
+        ));
+        assert!(is_local_host_url(&local_ollama_url));
+        assert!(is_local_host_url(&["http", "[::1]:11434/v1"].join("://")));
+        assert!(is_local_host_url(
+            &["http", "192.168.1.42:11434/v1"].join("://")
+        ));
+        assert!(is_local_host_url(
+            &["http", "mac-studio.local:11434/v1"].join("://")
+        ));
+        assert!(!is_local_host_url(&cloud_deepseek_url));
+        assert!(!is_local_host_url(
+            &["https", "api.openai.com/v1"].join("://")
+        ));
+
+        let root = temp_test_root("usage-stats-local-provenance");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("agent-channels.json"),
+            serde_json::json!([
+                {
+                    "id": "ollama-local",
+                    "protocol": "chat_completions",
+                    "base_url": local_ollama_url,
+                    "model": "deepseek-r1:8b",
+                    "models": [
+                        { "id": "deepseek-r1:8b" },
+                        { "id": "deepseek-r1" }
+                    ]
+                },
+                {
+                    "id": "deepseek-cloud",
+                    "protocol": "chat_completions",
+                    "base_url": cloud_deepseek_url,
+                    "model": "deepseek-reasoner",
+                    "models": [
+                        { "id": "deepseek-reasoner" }
+                    ]
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let seeds = vec![
+            UsageRunSeed {
+                run_id: "r_local_tagged".to_string(),
+                session_id: "s1".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-r1:8b".to_string(),
+                started_at: "2026-12-29T14:00:00Z".to_string(),
+                db_prompt: 1000,
+                db_completion: 200,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+            UsageRunSeed {
+                run_id: "r_local_untagged".to_string(),
+                session_id: "s1".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-r1".to_string(),
+                started_at: "2026-12-29T14:10:00Z".to_string(),
+                db_prompt: 2000,
+                db_completion: 400,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+            UsageRunSeed {
+                run_id: "r_cloud".to_string(),
+                session_id: "s2".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-reasoner".to_string(),
+                started_at: "2026-12-29T14:20:00Z".to_string(),
+                db_prompt: 3000,
+                db_completion: 600,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+        ];
+
+        let stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Day,
+            0,
+            None,
+            seeds,
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        let tagged = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-r1:8b")
+            .expect("local tagged row");
+        assert_eq!(tagged.channel_id, "ollama-local");
+        assert!(tagged.is_local);
+
+        let untagged = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-r1")
+            .expect("local untagged row");
+        assert_eq!(untagged.channel_id, "ollama-local");
+        assert!(untagged.is_local);
+
+        let cloud = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-reasoner")
+            .expect("cloud row");
+        assert_eq!(cloud.channel_id, "deepseek-cloud");
+        assert!(!cloud.is_local);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

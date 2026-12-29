@@ -52,6 +52,7 @@ export interface ModelUsageBreakdownItem {
   route: string;
   channel_id: string;
   model_id: string;
+  is_local?: boolean;
   run_count: number;
   model_calls: number;
   tool_calls: number;
@@ -447,24 +448,74 @@ const UNPRICED_CHANNEL_PREFIXES = new Set([
   "guest",
 ]);
 
+const LOCAL_CHANNEL_SEPARATED_PREFIXES = [
+  "local-",
+  "local_",
+  "ollama-",
+  "ollama_",
+  "vllm-",
+  "vllm_",
+  "lmstudio-",
+  "lmstudio_",
+  "lm-studio-",
+  "lm-studio_",
+  "llamacpp-",
+  "llamacpp_",
+  "llama.cpp-",
+  "llama.cpp_",
+];
+
+const LOOPBACK_OR_LOCAL_HOST_PATTERN =
+  /(?:^|[/@])(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\]|host\.docker\.internal|[a-z0-9-]+\.local)(?:[:/]|$)/i;
+
+const LOCAL_MODEL_TAG_PATTERN =
+  /:(?:\d+(?:\.\d+)?[bm]|latest|fp16|bf16|fp32|int[48]|q[2-8]_[0-9a-z_]+|gguf|mlx|awq|gptq|exl2|instruct(?:-[a-z0-9._-]+)?|distill(?:-[a-z0-9._-]+)?)(?:$|-)/i;
+
+const LOCAL_MODEL_WEIGHT_PATTERN = /(?:\.gguf|-gguf|-mlx|-awq|-gptq|-exl2|-distill-)/i;
+
+function isUnpricedChannelName(rawChannel: string | undefined): boolean {
+  const channel = (rawChannel || "").trim().toLowerCase();
+  if (!channel) return false;
+  if (UNPRICED_CHANNEL_PREFIXES.has(channel)) return true;
+  return LOCAL_CHANNEL_SEPARATED_PREFIXES.some((prefix) => channel.startsWith(prefix));
+}
+
+export interface LookupReferenceModelRateOptions {
+  channelId?: string;
+  isLocal?: boolean;
+}
+
 export function lookupReferenceModelRate(
   route: string,
   modelId?: string,
+  options?: LookupReferenceModelRateOptions,
 ): ReferenceModelRate | null {
+  if (options?.isLocal === true) return null;
   const normalizedRoute = route.trim().toLowerCase();
   const slashIdx = normalizedRoute.indexOf("/");
-  const channel = slashIdx >= 0 ? normalizedRoute.slice(0, slashIdx) : "";
+  const routePrefix = slashIdx >= 0 ? normalizedRoute.slice(0, slashIdx) : "";
   const rawModel = (modelId?.trim() || (slashIdx >= 0 ? normalizedRoute.slice(slashIdx + 1) : normalizedRoute))
     .toLowerCase()
     .split("?")[0]
     .trim();
 
   if (!rawModel || rawModel === "auto" || rawModel === "default") return null;
-  if (UNPRICED_CHANNEL_PREFIXES.has(channel)) return null;
+  if (isUnpricedChannelName(routePrefix) || isUnpricedChannelName(options?.channelId)) return null;
+  if (
+    LOOPBACK_OR_LOCAL_HOST_PATTERN.test(normalizedRoute) ||
+    LOOPBACK_OR_LOCAL_HOST_PATTERN.test(rawModel)
+  ) {
+    return null;
+  }
   if (rawModel.includes(":free") || rawModel.endsWith("-free")) return null;
 
   // Strip nested provider prefixes like "openai/gpt-5.2" inside aggregator routes
   const bareModel = rawModel.includes("/") ? rawModel.slice(rawModel.lastIndexOf("/") + 1) : rawModel;
+  // Local quantized / Ollama / distilled model tags (e.g. deepseek-r1:8b, qwen2.5:14b,
+  // llama3:latest) must remain Unpriced even when routed under a protocol prefix.
+  if (LOCAL_MODEL_TAG_PATTERN.test(bareModel) || LOCAL_MODEL_WEIGHT_PATTERN.test(bareModel)) {
+    return null;
+  }
 
   for (const entry of REFERENCE_MODEL_RATES) {
     if (entry.match(bareModel)) {
@@ -481,7 +532,10 @@ export interface ModelCostEstimate {
 }
 
 export function estimateModelReferenceCost(row: ModelUsageBreakdownItem): ModelCostEstimate {
-  const rate = lookupReferenceModelRate(row.route, row.model_id);
+  const rate = lookupReferenceModelRate(row.route, row.model_id, {
+    channelId: row.channel_id,
+    isLocal: row.is_local,
+  });
   if (!rate) {
     return { priced: false, costUsd: null, rate: null };
   }
