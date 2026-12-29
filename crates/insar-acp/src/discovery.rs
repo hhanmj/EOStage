@@ -401,6 +401,11 @@ pub fn find_npm_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
     find_binary_in_dirs("npm", dirs)
 }
 
+/// Locates the `node` executable (`node.exe`/`node.cmd` on Windows) across `dirs`.
+pub fn find_node_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_binary_in_dirs("node", dirs)
+}
+
 pub fn discover_builtin_adapters(search_dirs: &[PathBuf]) -> Vec<DiscoveredAdapter> {
     builtin_adapters()
         .into_iter()
@@ -679,6 +684,35 @@ mod tests {
             vec!["claude-agent-acp.cmd"]
         );
         assert_eq!(binary_candidate_names("gemini", false), vec!["gemini"]);
+        assert_eq!(
+            binary_candidate_names("node", true),
+            vec!["node.exe", "node.cmd"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_node_and_npm_binaries_locate_executables_in_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        assert!(find_node_binary(std::slice::from_ref(&bin_dir)).is_none());
+        assert!(find_npm_binary(std::slice::from_ref(&bin_dir)).is_none());
+
+        for name in ["node", "npm"] {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            find_node_binary(std::slice::from_ref(&bin_dir)).unwrap(),
+            strip_verbatim_prefix(&bin_dir.join("node"))
+        );
+        assert_eq!(
+            find_npm_binary(std::slice::from_ref(&bin_dir)).unwrap(),
+            strip_verbatim_prefix(&bin_dir.join("npm"))
+        );
     }
 
     #[cfg(unix)]

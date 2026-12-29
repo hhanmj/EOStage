@@ -2482,6 +2482,13 @@ fn run_desktop_with_application_service(
                         }
                     },
                 ));
+            if let Some(acp_mgr) = app.try_state::<acp_host::AcpSessionManager>() {
+                if let Err(err) =
+                    acp_mgr.start_external_mcp_host(app.handle().clone(), &startup_data_dir)
+                {
+                    eprintln!("[EOStage][external-mcp] host loopback bridge unavailable: {err}");
+                }
+            }
             // WS1: leftover ephemeral sessions are swept off the startup path
             // so a previous run's scratch work never looks like history.
             if let Ok(gc_host) = app.state::<agent::AgentHostState>().host() {
@@ -3127,7 +3134,13 @@ fn run_desktop_with_application_service(
             let _ = win.hide();
         }
     }
-    app.run(|_, _| {});
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(acp_mgr) = app_handle.try_state::<acp_host::AcpSessionManager>() {
+                acp_mgr.shutdown_all();
+            }
+        }
+    });
     Ok(())
 }
 

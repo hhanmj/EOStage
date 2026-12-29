@@ -627,3 +627,48 @@ test("acpClient Slice A4-B wrappers strip unknown fields and map all 8 new comma
   u3();
   assert.equal(unlistens, 3);
 });
+
+test("acpDiscoverAdaptersWithRuntime handles object envelope and legacy array, and formatAcpShellError localizes ACP_NODE_RUNTIME_MISSING", async () => {
+  const {
+    acpDiscoverAdaptersWithRuntime,
+    formatAcpShellError,
+  } = await import("./acpClient.ts");
+
+  const objectInvoke: AcpInvoker = async <T>(cmd: string): Promise<T> => {
+    assert.equal(cmd, "acp_discover_adapters");
+    return {
+      adapters: [
+        {
+          adapterId: "gemini_cli",
+          displayName: "Gemini CLI",
+          status: "not_installed",
+          args: [],
+          installable: true,
+        },
+      ],
+      npmAvailable: false,
+      nodeAvailable: false,
+    } as T;
+  };
+
+  const withRuntime = await acpDiscoverAdaptersWithRuntime(objectInvoke);
+  assert.equal(withRuntime.npmAvailable, false);
+  assert.equal(withRuntime.nodeAvailable, false);
+  assert.equal(withRuntime.adapters.length, 1);
+
+  const adaptersOnly = await acpDiscoverAdapters(objectInvoke);
+  assert.equal(adaptersOnly.length, 1);
+  assert.equal(adaptersOnly[0].adapterId, "gemini_cli");
+
+  const localized = formatAcpShellError(
+    {
+      code: "ACP_NODE_RUNTIME_MISSING",
+      message_key: "acp.node_runtime_missing",
+      context: JSON.stringify({ detail: "ACP_NODE_RUNTIME_MISSING: npm was not found" }),
+    },
+    "fallback",
+  );
+  assert.ok(localized.includes("nodejs.org"));
+  assert.ok(localized.includes("conda install -c conda-forge nodejs"));
+  assert.equal(localized.includes("ACP_NODE_RUNTIME_MISSING:"), false);
+});

@@ -13,6 +13,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -29,13 +30,16 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { isTauriDesktopHost } from "@/lib/bridge.ts";
 import {
-  acpDiscoverAdapters,
+  acpDiscoverAdaptersWithRuntime,
   acpExternalMcpConfig,
   acpInstallAdapter,
   acpProbeAdapter,
   formatAcpShellError,
+  normalizeDiscoverAdaptersResult,
   onAcpInstallProgress,
   type AcpAdapterId,
+  type AcpDiscoverAdaptersResponse,
+  type AcpDiscoverAdaptersWireResult,
   type AcpDiscoveredAdapter,
   type AcpExternalMcpConfigResponse,
   type AcpHealthStatus,
@@ -63,7 +67,7 @@ import { emitTopToast } from "@/components/ui/TopCenterToast.tsx";
 
 export interface LocalAcpAgentsSectionProps {
   /** Optional injection overrides for deterministic interaction tests. */
-  discoverFn?: () => Promise<AcpDiscoveredAdapter[]>;
+  discoverFn?: () => Promise<AcpDiscoverAdaptersWireResult>;
   probeFn?: (req: {
     adapterId: AcpAdapterId;
     customExecutable?: string;
@@ -122,6 +126,8 @@ export function LocalAcpAgentsSection({
 
   const [config, setConfig] = useState<AcpSettingsConfig>(() => loadAcpSettingsConfig());
   const [discovered, setDiscovered] = useState<AcpDiscoveredAdapter[]>([]);
+  const [nodeRuntimeAvailable, setNodeRuntimeAvailable] = useState<boolean>(true);
+  const [hasScannedOnce, setHasScannedOnce] = useState<boolean>(false);
   const [probeMap, setProbeMap] = useState<Record<string, AcpProbeAdapterResponse>>({});
   const [scanning, setScanning] = useState(false);
   const [probingKey, setProbingKey] = useState<string | null>(null);
@@ -169,8 +175,12 @@ export function LocalAcpAgentsSection({
     if (!canInvoke) return;
     setScanning(true);
     try {
-      const list = discoverFn ? await discoverFn() : await acpDiscoverAdapters();
-      setDiscovered(Array.isArray(list) ? list : []);
+      const raw: AcpDiscoverAdaptersResponse = discoverFn
+        ? normalizeDiscoverAdaptersResult(await discoverFn())
+        : await acpDiscoverAdaptersWithRuntime();
+      setDiscovered(raw.adapters);
+      setNodeRuntimeAvailable(raw.npmAvailable && raw.nodeAvailable);
+      setHasScannedOnce(true);
       if (opts?.notify) {
         notifyAcpConfigChanged();
       }
@@ -568,6 +578,36 @@ export function LocalAcpAgentsSection({
         </button>
       </div>
 
+      {hasScannedOnce && !nodeRuntimeAvailable && (
+        <div
+          role="status"
+          data-testid="acp-node-missing-banner"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-sp-md border border-sp-line bg-sp-surface-muted p-3"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-sp-warning-text" />
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="text-[13px] font-semibold text-sp-text">
+                {t("settings.acp.nodeMissingTitle")}
+              </span>
+              <p className="text-xs text-sp-text-secondary">
+                {t("settings.acp.nodeMissingBody")}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="acp-node-missing-rescan-btn"
+            disabled={!canInvoke || scanning}
+            onClick={() => void runScan({ notify: true })}
+            className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={cn("h-3 w-3 shrink-0", scanning && "animate-spin")} />
+            <span>{scanning ? t("settings.acp.scanning") : t("settings.acp.rescan")}</span>
+          </button>
+        </div>
+      )}
+
       <div className="eo-settings-card">
         <div className="eo-settings-card-content">
           {ACP_ADAPTER_PRESETS.map((preset) => {
@@ -732,7 +772,8 @@ export function LocalAcpAgentsSection({
                           type="button"
                           data-testid={`acp-install-btn-${preset.id}`}
                           data-variant={effectiveStatus === "missing_adapter" ? "primary" : "secondary"}
-                          disabled={!canInvoke || installingId !== null}
+                          disabled={!canInvoke || installingId !== null || !nodeRuntimeAvailable}
+                          title={!nodeRuntimeAvailable ? t("settings.acp.nodeMissingInstallTooltip") : undefined}
                           aria-busy={isInstallingThis}
                           onClick={() => void handleInstall(preset.id, preset.displayName)}
                           className={cn(
@@ -775,6 +816,15 @@ export function LocalAcpAgentsSection({
                       </button>
                     </div>
                   </div>
+                )}
+
+                {effectiveStatus === "missing_adapter" && (
+                  <p
+                    data-testid={`acp-preinstall-hint-${preset.id}`}
+                    className="pt-1 text-xs text-sp-text-muted"
+                  >
+                    {t("settings.acp.preinstallManagedHint")}
+                  </p>
                 )}
 
                 {(isInstallingThis || installProgress) && showInstallCmd && (
@@ -1285,19 +1335,43 @@ export function LocalAcpAgentsSection({
                     )}
 
                     <div
+                      data-testid="external-mcp-status-badge"
+                      data-running={mcpConfig.hostBridgeRunning && mcpConfig.port > 0 ? "true" : "false"}
+                      className="flex items-center gap-2 text-xs text-sp-text-secondary"
+                    >
+                      <span
+                        className={cn(
+                          "h-2 w-2 shrink-0 rounded-full",
+                          mcpConfig.hostBridgeRunning && mcpConfig.port > 0
+                            ? "bg-sp-status-success"
+                            : "bg-sp-status-warning",
+                        )}
+                      />
+                      <span className="tabular-nums">
+                        {mcpConfig.hostBridgeRunning && mcpConfig.port > 0
+                          ? t("settings.acp.externalMcpHostReady", { port: mcpConfig.port })
+                          : t("settings.acp.externalMcpHostStandby")}
+                      </span>
+                    </div>
+
+                    <div
                       role="note"
                       data-testid="external-mcp-token-reminder"
                       className="space-y-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-3 text-xs text-sp-text-secondary"
                     >
-                      <p>
-                        {t("settings.acp.externalMcpTokenReminder", {
-                          env: mcpConfig.tokenEnvName,
-                        })}
-                      </p>
-                      {mcpConfig.usesPlaceholderPort && (
-                        <p className="text-sp-text-muted">
-                          {t("settings.acp.externalMcpPortReminder", { port: mcpConfig.port })}
-                        </p>
+                      {!mcpConfig.usesPlaceholderPort ? (
+                        <p>{t("settings.acp.externalMcpAutoDiscoveryNote")}</p>
+                      ) : (
+                        <>
+                          <p>
+                            {t("settings.acp.externalMcpTokenReminder", {
+                              env: mcpConfig.tokenEnvName,
+                            })}
+                          </p>
+                          <p className="text-sp-text-muted">
+                            {t("settings.acp.externalMcpPortReminder", { port: mcpConfig.port })}
+                          </p>
+                        </>
                       )}
                       {!mcpConfig.cliFound && (
                         <p className="text-sp-danger-text">

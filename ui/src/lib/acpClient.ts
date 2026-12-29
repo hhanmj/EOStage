@@ -51,6 +51,9 @@ export function formatAcpShellError(err: unknown, fallback: string): string {
 
     const rawMessage = typeof rec.message === "string" ? rec.message.trim() : "";
 
+    if (code === "ACP_NODE_RUNTIME_MISSING" && explained) {
+      return explained;
+    }
     if (explained && detail && detail !== explained) {
       return `${explained}: ${detail}`;
     }
@@ -112,6 +115,16 @@ export interface AcpDiscoveredAdapter {
   npmPackage?: string;
   installable?: boolean;
 }
+
+export interface AcpDiscoverAdaptersResponse {
+  adapters: AcpDiscoveredAdapter[];
+  npmAvailable: boolean;
+  nodeAvailable: boolean;
+}
+
+export type AcpDiscoverAdaptersWireResult =
+  | AcpDiscoverAdaptersResponse
+  | AcpDiscoveredAdapter[];
 
 export interface AcpInstallAdapterRequest {
   adapterId: AcpAdapterId;
@@ -322,6 +335,7 @@ export interface AcpExternalMcpConfigResponse {
   cliSource: string;
   port: number;
   usesPlaceholderPort: boolean;
+  hostBridgeRunning?: boolean;
   tokenEnvName: string;
   claudeDesktopJson: string;
   cursorJson: string;
@@ -478,10 +492,35 @@ const defaultListen: AcpEventListener = async <T>(
   return listen<T>(event, handler);
 };
 
+export function normalizeDiscoverAdaptersResult(
+  raw: AcpDiscoverAdaptersWireResult,
+): AcpDiscoverAdaptersResponse {
+  if (Array.isArray(raw)) {
+    return {
+      adapters: raw,
+      npmAvailable: true,
+      nodeAvailable: true,
+    };
+  }
+  return {
+    adapters: Array.isArray(raw?.adapters) ? raw.adapters : [],
+    npmAvailable: raw?.npmAvailable !== false,
+    nodeAvailable: raw?.nodeAvailable !== false,
+  };
+}
+
+export async function acpDiscoverAdaptersWithRuntime(
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpDiscoverAdaptersResponse> {
+  const raw = await invoker<AcpDiscoverAdaptersWireResult>("acp_discover_adapters");
+  return normalizeDiscoverAdaptersResult(raw);
+}
+
 export async function acpDiscoverAdapters(
   invoker: AcpInvoker = defaultInvoke,
 ): Promise<AcpDiscoveredAdapter[]> {
-  return invoker<AcpDiscoveredAdapter[]>("acp_discover_adapters");
+  const result = await acpDiscoverAdaptersWithRuntime(invoker);
+  return result.adapters;
 }
 
 export async function acpProbeAdapter(

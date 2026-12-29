@@ -336,21 +336,22 @@ test("[Slice A4-B] LocalAcpAgentsSection 1-click install streams progress, handl
   assert.equal(installAttempts, 2);
 });
 
-test("[Slice A4-B] External MCP Clients card collapses by default, switches all 5 tabs, and shows token placeholder reminder", async () => {
+test("[Slice A4-B] External MCP Clients card collapses by default, switches all 5 tabs, and shows zero-config live host bridge status", async () => {
   let configCalls = 0;
   const mockConfig: AcpExternalMcpConfigResponse = {
     serverName: "eostage-rs",
-    cliPath: "eostage-cli",
-    cliFound: false,
-    cliSource: "fallback_name",
-    port: 41234,
-    usesPlaceholderPort: true,
+    cliPath: "/Applications/EOStage.app/Contents/MacOS/EOStage",
+    cliFound: true,
+    cliSource: "bundled_current_exe",
+    port: 54321,
+    usesPlaceholderPort: false,
+    hostBridgeRunning: true,
     tokenEnvName: "EOSTAGE_MCP_TOKEN",
-    claudeDesktopJson: '{"mcpServers":{"eostage-rs":{"env":{"EOSTAGE_MCP_TOKEN":"<YOUR_EOSTAGE_MCP_TOKEN>"}}}}',
+    claudeDesktopJson: '{"mcpServers":{"eostage-rs":{"command":"/Applications/EOStage.app/Contents/MacOS/EOStage","args":["mcp-bridge"]}}}',
     cursorJson: '{"mcpServers":{"cursor":true}}',
-    codexCliToml: '[mcp_servers.eostage-rs]\ncommand = "eostage-cli"',
-    codexCliCommand: "codex mcp add eostage-rs --env EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>",
-    claudeCodeCommand: "claude mcp add eostage-rs -e EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>",
+    codexCliToml: '[mcp_servers.eostage-rs]\ncommand = "/Applications/EOStage.app/Contents/MacOS/EOStage"\nargs = ["mcp-bridge"]',
+    codexCliCommand: "codex mcp add eostage-rs -- /Applications/EOStage.app/Contents/MacOS/EOStage mcp-bridge",
+    claudeCodeCommand: "claude mcp add eostage-rs -- /Applications/EOStage.app/Contents/MacOS/EOStage mcp-bridge",
     geminiCliJson: '{"mcpServers":{"gemini":true}}',
     notes: [],
   };
@@ -374,12 +375,15 @@ test("[Slice A4-B] External MCP Clients card collapses by default, switches all 
   await waitFor(() => view.getByTestId("external-mcp-content-claude_desktop"));
   assert.equal(configCalls, 1);
 
-  assert.ok(
-    view.getByTestId("external-mcp-token-reminder").textContent?.includes("<YOUR_EOSTAGE_MCP_TOKEN>"),
-  );
-  assert.ok(
-    view.getByTestId("external-mcp-token-reminder").textContent?.includes("eostage-cli"),
-  );
+  const statusBadge = view.getByTestId("external-mcp-status-badge");
+  assert.equal(statusBadge.getAttribute("data-running"), "true");
+  assert.ok(statusBadge.textContent?.includes("127.0.0.1:54321"));
+
+  const reminderText = view.getByTestId("external-mcp-token-reminder").textContent ?? "";
+  assert.ok(reminderText.includes("mcp-bridge"));
+  assert.equal(reminderText.includes("<YOUR_EOSTAGE_MCP_TOKEN>"), false);
+  assert.equal(reminderText.includes("41234"), false);
+  assert.equal(reminderText.includes("未在可执行文件同级目录"), false);
 
   // Switch across all 5 client tabs
   fireEvent.click(view.getByTestId("external-mcp-tab-cursor"));
@@ -397,6 +401,62 @@ test("[Slice A4-B] External MCP Clients card collapses by default, switches all 
   assert.ok(
     view.getByTestId("external-mcp-content-claude_code").textContent?.includes("claude mcp add eostage-rs"),
   );
+});
+
+test("LocalAcpAgentsSection shows proactive Node.js/npm missing banner, disables 1-click install, and renders missing_adapter preinstall hint", async () => {
+  let scanCount = 0;
+  let npmAvailable = false;
+
+  const view = render(
+    <LocalAcpAgentsSection
+      forceDesktop
+      discoverFn={async () => {
+        scanCount += 1;
+        return {
+          adapters: [
+            {
+              adapterId: "codex_cli",
+              displayName: "Codex CLI",
+              status: "missing_adapter",
+              args: [],
+              installable: true,
+            },
+            {
+              adapterId: "gemini_cli",
+              displayName: "Gemini CLI",
+              status: "not_installed",
+              args: [],
+              installable: true,
+            },
+          ],
+          npmAvailable,
+          nodeAvailable: npmAvailable,
+        };
+      }}
+    />,
+  );
+
+  await waitFor(() => view.getByTestId("acp-node-missing-banner"));
+  const bannerText = view.getByTestId("acp-node-missing-banner").textContent ?? "";
+  assert.ok(bannerText.includes("nodejs.org"));
+  assert.ok(bannerText.includes("conda install -c conda-forge nodejs"));
+
+  // 1-click install buttons disabled while npm is missing, with localized tooltip
+  const codexInstallBtn = view.getByTestId("acp-install-btn-codex_cli") as HTMLButtonElement;
+  assert.equal(codexInstallBtn.disabled, true);
+  assert.ok((codexInstallBtn.getAttribute("title") ?? "").includes("Node.js"));
+
+  // Pre-install managed adapter hint shown for missing_adapter
+  assert.ok(view.getByTestId("acp-preinstall-hint-codex_cli").textContent?.includes("npx"));
+
+  // Clicking Rescan inside the banner re-scans and clears the banner once npm is installed
+  npmAvailable = true;
+  fireEvent.click(view.getByTestId("acp-node-missing-rescan-btn"));
+  await waitFor(() => {
+    assert.ok(scanCount >= 2);
+    assert.equal(view.queryByTestId("acp-node-missing-banner"), null);
+  });
+  assert.equal((view.getByTestId("acp-install-btn-codex_cli") as HTMLButtonElement).disabled, false);
 });
 
 test("[Carbon R1 P1-5] LocalAcpAgentsSection notifies workbench subscribers and clears stale cached probe results on install, rescan, and override save", async () => {

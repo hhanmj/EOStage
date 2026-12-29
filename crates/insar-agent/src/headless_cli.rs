@@ -151,13 +151,34 @@ pub enum CliCommand {
         workspace_root: Option<PathBuf>,
     },
     McpBridge {
-        port: u16,
+        port: Option<u16>,
         token_env: String,
     },
 }
 
 /// Default environment variable name carrying the per-session MCP bridge bearer token.
 pub const DEFAULT_MCP_BRIDGE_TOKEN_ENV: &str = "EOSTAGE_MCP_TOKEN";
+
+/// Optional environment variable overriding the `<app_data_dir>` root for
+/// `<app_data_dir>/v3/mcp_host_endpoint.json` discovery.
+pub const EOSTAGE_APP_DATA_DIR_ENV: &str = "EOSTAGE_APP_DATA_DIR";
+
+/// Filename of the host-managed loopback MCP endpoint descriptor under `v3/`.
+pub const MCP_HOST_ENDPOINT_FILENAME: &str = "mcp_host_endpoint.json";
+
+const MCP_HOST_ENDPOINT_MAX_BYTES: usize = 16 * 1024;
+const MCP_HOST_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const LEGACY_APP_DATA_DIR_NAMES: &[&str] = &["ScenePort", "InSAR Studio", "insar-studio"];
+
+/// Persisted loopback MCP host descriptor written atomically with user-only
+/// permissions (`0600` on Unix) by EOStage Desktop on startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpHostEndpointRecord {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+    pub updated_at: String,
+}
 
 /// Returns concise CLI usage text.
 pub fn cli_usage() -> &'static str {
@@ -173,7 +194,7 @@ Commands:\n\
   checkpoint rewind --workspace <dir> --to <checkpoint-id> [--session <id>] [--mode <conversation_and_files|conversation_only|files_only|fork_branch>] [--branch <name>] [--new-branch <name>] [--no-materialize] [--json]\n\
   serve-stdio [--auth-token-env <VAR>] [--workspace-root <dir>] [--targets <file>]\n\
   mcp-stdio [--workspace-root <dir>]\n\
-  mcp-bridge --port <1..65535> [--token-env <VAR>]\n\
+  mcp-bridge [--port <1..65535>] [--token-env <VAR>]\n\
 \n\
 Options:\n\
   -h, --help      Show this help message\n\
@@ -235,7 +256,7 @@ where
         "checkpoint" => parse_checkpoint_args(&items[1..]),
         "serve-stdio" => parse_serve_stdio_args(&items[1..]),
         "mcp-stdio" => parse_mcp_stdio_args(&items[1..]),
-        "mcp-bridge" => parse_mcp_bridge_args(&items[1..]),
+        "mcp-bridge" | "--mcp-bridge" => parse_mcp_bridge_args(&items[1..]),
         other => Err(CliParseError::new(format!(
             "unknown subcommand '{other}'; run 'eostage-cli --help' for usage"
         ))),
@@ -668,8 +689,6 @@ fn parse_mcp_bridge_args(args: &[String]) -> Result<CliCommand, CliParseError> {
         }
         i += 1;
     }
-    let port = port
-        .ok_or_else(|| CliParseError::new("missing required --port <1..65535> for 'mcp-bridge'"))?;
     Ok(CliCommand::McpBridge { port, token_env })
 }
 
@@ -3155,17 +3174,24 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
             }
         }
         CliCommand::McpBridge { port, token_env } => {
-            let token = match env::var(&token_env) {
-                Ok(v) if !v.trim().is_empty() => v,
-                _ => {
-                    let _ = writeln!(
-                        stderr,
-                        "error: bearer token environment variable '{token_env}' is missing or empty"
-                    );
-                    return EXIT_RUNTIME_ERROR;
-                }
+            let env_token = env::var(&token_env).ok().filter(|v| !v.trim().is_empty());
+            let (resolved_port, resolved_token) = match (port, env_token) {
+                (Some(explicit_port), Some(explicit_token)) => (explicit_port, explicit_token),
+                (explicit_port, _) => match discover_live_mcp_host_endpoint(explicit_port) {
+                    Ok(record) => (record.port, record.token),
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: {err}");
+                        return EXIT_RUNTIME_ERROR;
+                    }
+                },
             };
-            match run_mcp_bridge_loop_with_token(stdin, stdout, stderr, port, &token) {
+            match run_mcp_bridge_loop_with_token(
+                stdin,
+                stdout,
+                stderr,
+                resolved_port,
+                &resolved_token,
+            ) {
                 Ok(()) => EXIT_OK,
                 Err(err) => {
                     let _ = writeln!(stderr, "error: {err}");
@@ -3173,6 +3199,409 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 }
             }
         }
+    }
+}
+
+/// Formats the current UTC wall-clock time as an ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` string
+/// without adding any date/time crate dependency.
+pub fn format_utc_iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_iso8601(secs)
+}
+
+fn format_unix_secs_iso8601(total_secs: u64) -> String {
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Returns `<app_data_dir>/v3/mcp_host_endpoint.json`.
+pub fn mcp_host_endpoint_path_in_app_data_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("v3").join(MCP_HOST_ENDPOINT_FILENAME)
+}
+
+/// Pure candidate generator mirroring `insar-application-service`'s desktop
+/// app-data directory rules across macOS, Windows, and Linux.
+pub fn resolve_mcp_host_endpoint_candidates_from_env(
+    eostage_app_data_dir: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    is_windows: bool,
+    is_macos: bool,
+) -> Vec<PathBuf> {
+    if let Some(explicit) = eostage_app_data_dir {
+        return vec![mcp_host_endpoint_path_in_app_data_dir(&explicit)];
+    }
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if is_windows {
+        match (local_appdata, appdata) {
+            (Some(la), Some(ad)) => {
+                let same_profile_root = la.parent().is_some() && la.parent() == ad.parent();
+                bases.push(la);
+                if same_profile_root && !bases.contains(&ad) {
+                    bases.push(ad);
+                }
+            }
+            (Some(la), None) => bases.push(la),
+            (None, Some(ad)) => bases.push(ad),
+            (None, None) => {}
+        }
+    } else if let Some(la) = local_appdata {
+        // Unix parity with `insar_application_service::default_store_path` isolated profiles.
+        bases.push(la);
+    } else if is_macos {
+        if let Some(h) = home {
+            bases.push(h.join("Library").join("Application Support"));
+        }
+    } else if let Some(xdg) = xdg_data_home {
+        bases.push(xdg);
+    } else if let Some(h) = home {
+        bases.push(h.join(".local").join("share"));
+    }
+
+    if bases.is_empty() {
+        bases.push(env::temp_dir());
+    }
+
+    let mut candidates = Vec::new();
+    for base in &bases {
+        candidates.push(mcp_host_endpoint_path_in_app_data_dir(
+            &base.join("EOStage"),
+        ));
+    }
+    for base in &bases {
+        for legacy in LEGACY_APP_DATA_DIR_NAMES {
+            candidates.push(mcp_host_endpoint_path_in_app_data_dir(&base.join(legacy)));
+        }
+    }
+    candidates
+}
+
+/// Resolves ordered candidate paths for `<app_data_dir>/v3/mcp_host_endpoint.json`
+/// from the current process environment.
+pub fn resolve_mcp_host_endpoint_candidates() -> Vec<PathBuf> {
+    let non_empty = |key: &str| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    resolve_mcp_host_endpoint_candidates_from_env(
+        non_empty(EOSTAGE_APP_DATA_DIR_ENV),
+        non_empty("LOCALAPPDATA"),
+        non_empty("APPDATA"),
+        non_empty("XDG_DATA_HOME"),
+        non_empty("HOME"),
+        cfg!(target_os = "windows"),
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn validate_mcp_host_endpoint_record(record: &McpHostEndpointRecord) -> Result<(), String> {
+    if record.port == 0 {
+        return Err("MCP host endpoint port must be in 1..=65535".to_string());
+    }
+    if record.pid == 0 {
+        return Err("MCP host endpoint pid must be non-zero".to_string());
+    }
+    if record.token.trim().len() < 32 || record.token.chars().any(|c| c.is_control()) {
+        return Err("MCP host endpoint bearer token is invalid".to_string());
+    }
+    if record.updated_at.trim().is_empty() || record.updated_at.chars().any(|c| c.is_control()) {
+        return Err("MCP host endpoint updated_at timestamp is invalid".to_string());
+    }
+    Ok(())
+}
+
+/// Atomically writes `{ "port", "token", "pid", "updated_at" }` to `target` with
+/// user-only permissions (`0700` dir / `0600` file on Unix) and fail-closed
+/// symlink guards. Never includes the bearer token in error messages.
+pub fn write_mcp_host_endpoint_atomic(
+    target: &Path,
+    record: &McpHostEndpointRecord,
+) -> Result<(), String> {
+    validate_mcp_host_endpoint_record(record)?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "MCP host endpoint path has no parent directory".to_string())?;
+    ensure_no_symlink_ancestors(target, "mcp_host_endpoint")?;
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlinked MCP host endpoint '{}'",
+                target.display()
+            ));
+        }
+    }
+
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create MCP host endpoint directory: {e}"))?;
+    ensure_no_symlink_ancestors(target, "mcp_host_endpoint")?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to inspect MCP host endpoint directory: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("MCP host endpoint parent must be a real directory".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0700 permissions on MCP endpoint dir: {e}"))?;
+        let verified = fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to verify MCP endpoint dir permissions: {e}"))?;
+        if verified.permissions().mode() & 0o077 != 0 {
+            return Err("MCP endpoint dir permissions are too permissive".to_string());
+        }
+    }
+
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|e| format!("failed to serialize MCP host endpoint: {e}"))?;
+    let tmp = dir.join(format!(
+        ".{MCP_HOST_ENDPOINT_FILENAME}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let write_res = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        })
+    };
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write MCP host endpoint temp file: {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to set 0600 permissions on MCP host endpoint file: {e}"
+            ));
+        }
+        let verified = match fs::symlink_metadata(&tmp) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "failed to verify MCP host endpoint file permissions: {e}"
+                ));
+            }
+        };
+        if verified.permissions().mode() & 0o077 != 0 {
+            let _ = fs::remove_file(&tmp);
+            return Err("MCP host endpoint file permissions are too permissive".to_string());
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "refusing to replace symlinked MCP host endpoint '{}'",
+                target.display()
+            ));
+        }
+    }
+
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to commit MCP host endpoint file: {e}")
+    })
+}
+
+/// Removes `target` only when it is a regular non-symlink file owned by `(expected_pid, expected_port)`.
+pub fn remove_mcp_host_endpoint_if_owned(target: &Path, expected_pid: u32, expected_port: u16) {
+    let Ok(record) = read_verified_mcp_host_endpoint(target) else {
+        return;
+    };
+    if record.pid == expected_pid && record.port == expected_port {
+        let _ = fs::remove_file(target);
+    }
+}
+
+/// Reads and security-validates an endpoint file at `path` (non-symlink ancestors & leaf,
+/// bounded size, Unix `dev`/`ino` match + `0600` mode check, valid record schema).
+pub fn read_verified_mcp_host_endpoint(path: &Path) -> Result<McpHostEndpointRecord, String> {
+    ensure_no_symlink_ancestors(path, "mcp_host_endpoint")?;
+    let lmeta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "MCP host endpoint file unavailable at '{}': {e}",
+            path.display()
+        )
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read symlinked MCP host endpoint '{}'",
+            path.display()
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(format!(
+            "MCP host endpoint '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if lmeta.len() > MCP_HOST_ENDPOINT_MAX_BYTES as u64 {
+        return Err(format!(
+            "MCP host endpoint '{}' exceeds {} byte safety limit",
+            path.display(),
+            MCP_HOST_ENDPOINT_MAX_BYTES
+        ));
+    }
+
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open MCP host endpoint '{}': {e}", path.display()))?;
+    let fd_meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to inspect MCP host endpoint '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "MCP host endpoint '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != lmeta.dev() || fd_meta.ino() != lmeta.ino() {
+            return Err(format!(
+                "MCP host endpoint '{}' changed during open; failing closed",
+                path.display()
+            ));
+        }
+        if fd_meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "MCP host endpoint '{}' has insecure permissions (expected user-only 0600)",
+                path.display()
+            ));
+        }
+    }
+
+    let mut raw = Vec::new();
+    file.take((MCP_HOST_ENDPOINT_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read MCP host endpoint '{}': {e}", path.display()))?;
+    if raw.len() > MCP_HOST_ENDPOINT_MAX_BYTES {
+        return Err(format!(
+            "MCP host endpoint '{}' exceeds {} byte safety limit",
+            path.display(),
+            MCP_HOST_ENDPOINT_MAX_BYTES
+        ));
+    }
+
+    let record: McpHostEndpointRecord = serde_json::from_slice(&raw).map_err(|_| {
+        format!(
+            "MCP host endpoint '{}' contains invalid JSON",
+            path.display()
+        )
+    })?;
+    validate_mcp_host_endpoint_record(&record)?;
+    Ok(record)
+}
+
+fn probe_loopback_mcp_port(port: u16) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, MCP_HOST_ENDPOINT_PROBE_TIMEOUT)
+        .map(|_| ())
+        .map_err(|e| format!("loopback 127.0.0.1:{port} unreachable ({e})"))
+}
+
+/// Discovers and verifies the active EOStage Desktop loopback MCP endpoint from
+/// `<app_data_dir>/v3/mcp_host_endpoint.json`.
+pub fn discover_live_mcp_host_endpoint(
+    expected_port: Option<u16>,
+) -> Result<McpHostEndpointRecord, String> {
+    let candidates = resolve_mcp_host_endpoint_candidates();
+    discover_live_mcp_host_endpoint_in(&candidates, expected_port)
+}
+
+pub fn discover_live_mcp_host_endpoint_in(
+    candidates: &[PathBuf],
+    expected_port: Option<u16>,
+) -> Result<McpHostEndpointRecord, String> {
+    let mut last_detail: Option<String> = None;
+    let primary_display = candidates
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| MCP_HOST_ENDPOINT_FILENAME.to_string());
+
+    for cand in candidates {
+        if fs::symlink_metadata(cand).is_err() {
+            continue;
+        }
+        let record = match read_verified_mcp_host_endpoint(cand) {
+            Ok(r) => r,
+            Err(err) => {
+                last_detail = Some(err);
+                continue;
+            }
+        };
+        if let Some(port) = expected_port {
+            if record.port != port {
+                last_detail = Some(format!(
+                    "endpoint at '{}' is listening on port {}, which does not match requested --port {port}",
+                    cand.display(),
+                    record.port
+                ));
+                continue;
+            }
+        }
+        if let Err(err) = probe_loopback_mcp_port(record.port) {
+            last_detail = Some(format!(
+                "EOStage Desktop does not appear to be running (stale endpoint at '{}' for PID {}: {err})",
+                cand.display(),
+                record.pid
+            ));
+            continue;
+        }
+        return Ok(record);
+    }
+
+    if let Some(detail) = last_detail {
+        Err(format!(
+            "{detail}. Please launch EOStage Desktop and retry."
+        ))
+    } else if let Some(port) = expected_port {
+        Err(format!(
+            "EOStage Desktop is not currently running or bearer token env var is unset (no matching MCP endpoint for port {port} at '{primary_display}'). Launch EOStage Desktop or set {DEFAULT_MCP_BRIDGE_TOKEN_ENV}."
+        ))
+    } else {
+        Err(format!(
+            "EOStage Desktop is not currently running (MCP endpoint file not found at '{primary_display}'). Please launch EOStage Desktop first, or pass --port <PORT> with {DEFAULT_MCP_BRIDGE_TOKEN_ENV}."
+        ))
     }
 }
 
@@ -4009,11 +4438,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_mcp_bridge_args_enforces_port_and_rejects_cli_token() {
+    fn parse_mcp_bridge_args_supports_auto_discovery_explicit_port_and_rejects_cli_token() {
+        assert_eq!(
+            parse_cli_args(["mcp-bridge"]).unwrap(),
+            CliCommand::McpBridge {
+                port: None,
+                token_env: DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--mcp-bridge"]).unwrap(),
+            CliCommand::McpBridge {
+                port: None,
+                token_env: DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--mcp-bridge", "--port", "41234"]).unwrap(),
+            CliCommand::McpBridge {
+                port: Some(41234),
+                token_env: DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string(),
+            }
+        );
         assert_eq!(
             parse_cli_args(["mcp-bridge", "--port", "41234"]).unwrap(),
             CliCommand::McpBridge {
-                port: 41234,
+                port: Some(41234),
                 token_env: DEFAULT_MCP_BRIDGE_TOKEN_ENV.to_string(),
             }
         );
@@ -4027,7 +4477,7 @@ mod tests {
             ])
             .unwrap(),
             CliCommand::McpBridge {
-                port: 41234,
+                port: Some(41234),
                 token_env: "CUSTOM_MCP_TOKEN".to_string(),
             }
         );
@@ -4041,7 +4491,252 @@ mod tests {
         assert!(token_eq_err.to_string().contains("forbidden"));
 
         assert!(parse_cli_args(["mcp-bridge", "--port", "0"]).is_err());
-        assert!(parse_cli_args(["mcp-bridge"]).is_err());
+    }
+
+    #[test]
+    fn mcp_host_endpoint_write_read_permissions_symlink_and_owned_cleanup() {
+        let tmp = create_isolated_temp_dir("mcp_endpoint_rw").unwrap();
+        let endpoint_path = mcp_host_endpoint_path_in_app_data_dir(&tmp);
+        let secret_token = "a1b2c3d4".repeat(8);
+        let rec = McpHostEndpointRecord {
+            port: 54321,
+            token: secret_token.clone(),
+            pid: std::process::id(),
+            updated_at: format_utc_iso8601_now(),
+        };
+
+        // Zero side effects before rejection on invalid port or short token.
+        let mut bad = rec.clone();
+        bad.port = 0;
+        assert!(write_mcp_host_endpoint_atomic(&endpoint_path, &bad).is_err());
+        assert!(!endpoint_path.exists());
+
+        write_mcp_host_endpoint_atomic(&endpoint_path, &rec).expect("atomic write succeeds");
+        assert!(endpoint_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmode = fs::symlink_metadata(&endpoint_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(fmode, 0o600, "endpoint file must be 0600");
+            let dmode = fs::symlink_metadata(endpoint_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700, "endpoint parent dir must be 0700");
+        }
+
+        let loaded = read_verified_mcp_host_endpoint(&endpoint_path).expect("read verified");
+        assert_eq!(loaded, rec);
+
+        // Removing with mismatched PID or port must NOT delete another instance's endpoint.
+        remove_mcp_host_endpoint_if_owned(&endpoint_path, rec.pid.wrapping_add(1), rec.port);
+        assert!(endpoint_path.exists());
+        remove_mcp_host_endpoint_if_owned(&endpoint_path, rec.pid, rec.port.wrapping_add(1));
+        assert!(endpoint_path.exists());
+
+        // Overly permissive permissions fail closed on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = read_verified_mcp_host_endpoint(&endpoint_path).unwrap_err();
+            assert!(err.contains("insecure permissions"));
+            assert!(!err.contains(&secret_token));
+            fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Owned cleanup removes the file.
+        remove_mcp_host_endpoint_if_owned(&endpoint_path, rec.pid, rec.port);
+        assert!(!endpoint_path.exists());
+
+        // Symlinked target is rejected on both read and write.
+        #[cfg(unix)]
+        {
+            let target_real = tmp.join("real.json");
+            fs::write(&target_real, "{}").unwrap();
+            std::os::unix::fs::symlink(&target_real, &endpoint_path).unwrap();
+            assert!(write_mcp_host_endpoint_atomic(&endpoint_path, &rec).is_err());
+            assert!(read_verified_mcp_host_endpoint(&endpoint_path).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_host_endpoint_discovery_handles_missing_stale_and_live_loopback() {
+        use std::net::TcpListener;
+
+        let tmp = create_isolated_temp_dir("mcp_endpoint_discover").unwrap();
+        let endpoint_path = mcp_host_endpoint_path_in_app_data_dir(&tmp);
+        let secret_token = "f0e1d2c3".repeat(8);
+
+        // 1. Missing file -> actionable message without token leak.
+        let missing_err =
+            discover_live_mcp_host_endpoint_in(std::slice::from_ref(&endpoint_path), None)
+                .unwrap_err();
+        assert!(missing_err.contains("EOStage Desktop is not currently running"));
+        assert!(!missing_err.contains(&secret_token));
+
+        // 2. Stale/closed loopback port -> actionable message without token leak.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let stale_rec = McpHostEndpointRecord {
+            port: closed_port,
+            token: secret_token.clone(),
+            pid: 999_999,
+            updated_at: format_utc_iso8601_now(),
+        };
+        write_mcp_host_endpoint_atomic(&endpoint_path, &stale_rec).unwrap();
+        let stale_err =
+            discover_live_mcp_host_endpoint_in(std::slice::from_ref(&endpoint_path), None)
+                .unwrap_err();
+        assert!(stale_err.contains("launch EOStage Desktop"));
+        assert!(!stale_err.contains(&secret_token));
+
+        // 3. Live loopback listener -> discovery succeeds and returns matching record.
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let live_rec = McpHostEndpointRecord {
+            port: live_port,
+            token: secret_token.clone(),
+            pid: std::process::id(),
+            updated_at: format_utc_iso8601_now(),
+        };
+        write_mcp_host_endpoint_atomic(&endpoint_path, &live_rec).unwrap();
+        let found = discover_live_mcp_host_endpoint_in(std::slice::from_ref(&endpoint_path), None)
+            .expect("live discovery must succeed");
+        assert_eq!(found, live_rec);
+
+        // 4. Candidate path resolution respects explicit EOSTAGE_APP_DATA_DIR & platform defaults.
+        let explicit_cands = resolve_mcp_host_endpoint_candidates_from_env(
+            Some(PathBuf::from("/custom/eostage-data")),
+            Some(PathBuf::from("/ignored/local")),
+            None,
+            None,
+            Some(PathBuf::from("/ignored/home")),
+            false,
+            true,
+        );
+        assert_eq!(
+            explicit_cands,
+            vec![PathBuf::from(
+                "/custom/eostage-data/v3/mcp_host_endpoint.json"
+            )]
+        );
+        let win_cands = resolve_mcp_host_endpoint_candidates_from_env(
+            None,
+            Some(PathBuf::from(r"C:\Users\demo\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\demo\AppData\Roaming")),
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(
+            win_cands[0],
+            PathBuf::from(r"C:\Users\demo\AppData\Local")
+                .join("EOStage")
+                .join("v3")
+                .join("mcp_host_endpoint.json")
+        );
+        // Isolated Windows LOCALAPPDATA profile must NOT fall through to unrelated APPDATA.
+        let isolated_win_cands = resolve_mcp_host_endpoint_candidates_from_env(
+            None,
+            Some(PathBuf::from("/isolated/profile/local")),
+            Some(PathBuf::from("/real-user/AppData/Roaming")),
+            None,
+            None,
+            true,
+            false,
+        );
+        assert!(
+            isolated_win_cands
+                .iter()
+                .all(|p| !p.starts_with("/real-user/AppData/Roaming")),
+            "isolated Windows LOCALAPPDATA must not fall through to real APPDATA: {isolated_win_cands:?}"
+        );
+
+        drop(live_listener);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_bridge_explicit_port_and_token_env_bypasses_endpoint_file() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret_token = "99887766".repeat(8);
+        let custom_env = format!("EOSTAGE_TEST_EXPLICIT_MCP_TOK_{}", std::process::id());
+        let expected_auth = format!("authorization: bearer {secret_token}");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut seen_auth = false;
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                let lower = t.to_ascii_lowercase();
+                if lower == expected_auth {
+                    seen_auth = true;
+                }
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+            }
+            assert!(seen_auth);
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let resp_body = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        env::set_var(&custom_env, &secret_token);
+        let cmd = parse_cli_args([
+            "mcp-bridge",
+            "--port",
+            &port.to_string(),
+            "--token-env",
+            &custom_env,
+        ])
+        .unwrap();
+        let mut stdin = Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit_code = run_cli_with_io(cmd, &mut stdin, &mut stdout, &mut stderr);
+        env::remove_var(&custom_env);
+        server.join().unwrap();
+
+        assert_eq!(exit_code, EXIT_OK);
+        let out_str = String::from_utf8(stdout).unwrap();
+        let err_str = String::from_utf8(stderr).unwrap();
+        assert!(!out_str.contains(&secret_token));
+        assert!(!err_str.contains(&secret_token));
+        let parsed: Value = serde_json::from_str(out_str.trim()).unwrap();
+        assert_eq!(parsed["id"], json!(7));
+        assert_eq!(parsed["result"]["ok"], json!(true));
     }
 
     #[test]
