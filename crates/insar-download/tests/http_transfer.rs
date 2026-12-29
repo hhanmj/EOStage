@@ -184,9 +184,16 @@ fn admitted_body_stream_brackets_progress_with_activity_updates() {
     assert!(updates
         .iter()
         .any(|update| matches!(update, TransferUpdate::Progress(_))));
-    assert_eq!(
-        updates.last(),
-        Some(&TransferUpdate::BodyStopped { attempt: 1 })
+    assert!(
+        matches!(
+            updates.as_slice(),
+            [
+                ..,
+                TransferUpdate::BodyStopped { attempt: 1 },
+                TransferUpdate::EnterVerifying { attempt: 1 }
+            ]
+        ),
+        "expected BodyStopped followed by EnterVerifying at tail, got: {updates:?}"
     );
     assert_eq!(server.finish().len(), 1);
 }
