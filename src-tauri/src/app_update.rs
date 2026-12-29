@@ -3219,6 +3219,20 @@ thread_local! {
     static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+const INACTIVE_TEST_TRUSTED_KEYS: &[crate::app_update_trust::TrustedUpdateKey] = &[
+    crate::app_update_trust::TrustedUpdateKey {
+        key_id: crate::app_update_trust::KEY_ID_PRIMARY,
+        public_key_bytes: [0u8; crate::app_update_trust::ED25519_PUBLIC_KEY_LEN],
+        active: false,
+    },
+    crate::app_update_trust::TrustedUpdateKey {
+        key_id: crate::app_update_trust::KEY_ID_STANDBY,
+        public_key_bytes: [0u8; crate::app_update_trust::ED25519_PUBLIC_KEY_LEN],
+        active: false,
+    },
+];
+
 #[cfg(target_os = "macos")]
 struct ForceMacosDmgFallbackGuard(bool);
 
@@ -4107,6 +4121,7 @@ fn check_latest_release_from_url(
         false,
         &SystemProxyLookup::OsAndEnv,
         None,
+        INACTIVE_TEST_TRUSTED_KEYS,
     )
     .0
 }
@@ -4577,9 +4592,10 @@ fn check_latest_release_from_url_inner(
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let source_is_gitcode = infer_mirror_from_url(check_url) == "gitcode";
-    check_latest_release_json_endpoint_inner(
+    check_latest_release_json_endpoint_with_keys(
         application,
         current_version,
         check_url,
@@ -4590,34 +4606,7 @@ fn check_latest_release_from_url_inner(
         allow_loopback_proxy_in_test,
         system_proxy_lookup,
         user_cancelled,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_latest_release_json_endpoint_inner(
-    application: &AgentApplication,
-    current_version: &str,
-    check_url: &str,
-    endpoints: Option<&ReleaseDiscoveryEndpoints>,
-    source_is_gitcode: bool,
-    deadline: Instant,
-    allow_test_loopback: bool,
-    allow_loopback_proxy_in_test: bool,
-    system_proxy_lookup: &SystemProxyLookup,
-    user_cancelled: Option<&Arc<AtomicBool>>,
-) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
-    check_latest_release_json_endpoint_with_keys(
-        application,
-        current_version,
-        check_url,
-        endpoints,
-        source_is_gitcode,
-        deadline,
-        allow_test_loopback,
-        allow_loopback_proxy_in_test,
-        system_proxy_lookup,
-        user_cancelled,
-        crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        trusted_keys,
     )
 }
 
@@ -7285,7 +7274,7 @@ fn download_and_apply_app_update_inner_with_controls(
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
 ) -> Result<AppUpdateInstallResult, String> {
-    download_and_apply_app_update_with_source_and_controls(
+    download_and_apply_app_update_with_source_and_controls_inner(
         application,
         app_data_dir,
         current_version,
@@ -7297,9 +7286,12 @@ fn download_and_apply_app_update_inner_with_controls(
         max_bytes,
         system_proxy_lookup,
         stall_timeout,
+        INSTALLER_HEADER_TIMEOUT,
         attempt_id,
         user_cancelled,
         on_progress,
+        true,
+        INACTIVE_TEST_TRUSTED_KEYS,
     )
 }
 
@@ -7337,6 +7329,7 @@ fn download_and_apply_app_update_with_source_and_controls(
         user_cancelled,
         on_progress,
         true,
+        crate::app_update_trust::TRUSTED_ED25519_KEYS,
     )
 }
 
@@ -7376,6 +7369,7 @@ fn download_and_apply_app_update_with_source_controls_and_header_caps(
         user_cancelled,
         on_progress,
         true,
+        INACTIVE_TEST_TRUSTED_KEYS,
     )
 }
 
@@ -7397,6 +7391,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] allow_macos_dmg_fallback: bool,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {
@@ -7469,7 +7464,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
             let seq = next_verified_release_cache_seq();
             let (check_res, maybe_rec) = match metadata_source {
                 MetadataDiscoverySource::MultiChannel(endpoints) => {
-                    check_latest_release_multi_channel(
+                    check_latest_release_multi_channel_with_keys(
                         application,
                         current_version,
                         endpoints,
@@ -7478,6 +7473,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                         allow_loopback_proxy_in_test,
                         system_proxy_lookup,
                         user_cancel_ref,
+                        trusted_keys,
                     )
                 }
                 MetadataDiscoverySource::SingleUrl(metadata_url) => {
@@ -7490,6 +7486,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                         allow_loopback_proxy_in_test,
                         system_proxy_lookup,
                         user_cancel_ref,
+                        trusted_keys,
                     )
                 }
             };
@@ -7511,9 +7508,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
             maybe_rec.ok_or_else(|| {
                 if !check_res.has_update {
                     "UPDATE_NO_NEWER_RELEASE: 服务端未确认存在可安装的新版本".to_owned()
-                } else if signed_manifest_enforcement_enabled(
-                    crate::app_update_trust::TRUSTED_ED25519_KEYS,
-                ) {
+                } else if signed_manifest_enforcement_enabled(trusted_keys) {
                     "UPDATE_MISSING_SHA256: 官方发布未提供已签名 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
                 } else {
                     "UPDATE_MISSING_SHA256: 官方发布未提供有效 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
@@ -8355,6 +8350,7 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
                         user_cancelled,
                         on_progress,
                         false,
+                        trusted_keys,
                     );
                 }
             }
@@ -10447,6 +10443,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             &proxy_lookup,
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         );
         assert_eq!(check_res.status, "update_available");
         assert!(check_res.has_update);
@@ -10520,6 +10517,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             &SystemProxyLookup::Fixed(Some(working_proxy.clone())),
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         )
         .0;
         assert_eq!(manual_res.status, "offline_error");
@@ -10541,6 +10539,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             &SystemProxyLookup::Fixed(None),
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         )
         .0;
         assert_eq!(no_proxy_res.status, "offline_error");
@@ -10785,6 +10784,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         )
         .0;
         assert_eq!(redir_res.status, "offline_error");
@@ -12685,7 +12685,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             github_api_latest_url: format!("{base}/gh/api/latest"),
         };
 
-        let (result, verified) = check_latest_release_multi_channel(
+        let (result, verified) = check_latest_release_multi_channel_with_keys(
             &app,
             "0.1.2",
             &endpoints,
@@ -12694,6 +12694,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         );
         let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
         handle.join().unwrap();
@@ -12780,7 +12781,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             github_api_latest_url: format!("{base}/gh/api/latest"),
         };
 
-        let (result, verified) = check_latest_release_multi_channel(
+        let (result, verified) = check_latest_release_multi_channel_with_keys(
             &app,
             "0.1.2",
             &endpoints,
@@ -12789,6 +12790,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
+            INACTIVE_TEST_TRUSTED_KEYS,
         );
         let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
         handle.join().unwrap();
@@ -12863,7 +12865,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             expected_sha256: Some(expected_sha.clone()),
             launch_after_download: Some(false),
         };
-        let res = download_and_apply_app_update_with_source_and_controls(
+        let res = download_and_apply_app_update_with_source_and_controls_inner(
             &app,
             tmp.path(),
             "0.1.2",
@@ -12875,11 +12877,14 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             MAX_INSTALLER_BYTES,
             &SystemProxyLookup::Fixed(None),
             INSTALLER_STREAM_STALL_TIMEOUT,
+            INSTALLER_HEADER_TIMEOUT,
             Some("attempt-gc-fast".to_owned()),
             None,
             Some(Arc::new(move |ev| {
                 events_cb.lock().expect("lock events").push(ev);
             })),
+            true,
+            INACTIVE_TEST_TRUSTED_KEYS,
         )
         .expect("GitCode fast-path download must succeed");
         let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
@@ -12983,7 +12988,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 expected_sha256: Some(expected_sha.clone()),
                 launch_after_download: Some(false),
             };
-            let res = download_and_apply_app_update_with_source_and_controls(
+            let res = download_and_apply_app_update_with_source_and_controls_inner(
                 &app,
                 tmp.path(),
                 "0.1.2",
@@ -12995,11 +13000,14 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 MAX_INSTALLER_BYTES,
                 &SystemProxyLookup::Fixed(None),
                 INSTALLER_STREAM_STALL_TIMEOUT,
+                INSTALLER_HEADER_TIMEOUT,
                 Some(format!("attempt-{case_name}")),
                 None,
                 Some(Arc::new(move |ev| {
                     events_cb.lock().expect("lock events").push(ev);
                 })),
+                true,
+                INACTIVE_TEST_TRUSTED_KEYS,
             )
             .unwrap_or_else(|e| panic!("case {case_name}: failover to GitHub must succeed: {e}"));
             let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
@@ -13124,7 +13132,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             expected_sha256: Some(expected_sha),
             launch_after_download: Some(false),
         };
-        let err = download_and_apply_app_update_with_source_and_controls(
+        let err = download_and_apply_app_update_with_source_and_controls_inner(
             &app,
             tmp.path(),
             "0.1.2",
@@ -13136,9 +13144,12 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             MAX_INSTALLER_BYTES,
             &SystemProxyLookup::Fixed(None),
             Duration::from_secs(2),
+            INSTALLER_HEADER_TIMEOUT,
             Some("attempt-cancel".to_owned()),
             Some(user_cancelled),
             None,
+            true,
+            INACTIVE_TEST_TRUSTED_KEYS,
         )
         .expect_err("user cancellation must abort download");
         let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
@@ -13231,7 +13242,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 github_api_latest_url: format!("{base}/gh"),
             };
             let deadline = Instant::now() + Duration::from_secs(10);
-            let (gc, record) = check_latest_release_json_endpoint_inner(
+            let (gc, record) = check_latest_release_json_endpoint_with_keys(
                 &app,
                 "0.1.2",
                 &eps.gitcode_api_latest_url,
@@ -13242,12 +13253,13 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 false,
                 &SystemProxyLookup::Fixed(None),
                 None,
+                INACTIVE_TEST_TRUSTED_KEYS,
             );
             assert!(record.is_none() && gc.installer_sha256.is_none(), "{flag}");
             if matches!(flag, "draft" | "prerelease" | "release_status") {
                 assert!(!gc.has_update);
             }
-            let (_, verified) = check_latest_release_multi_channel(
+            let (_, verified) = check_latest_release_multi_channel_with_keys(
                 &app,
                 "0.1.2",
                 &eps,
@@ -13256,6 +13268,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 false,
                 &SystemProxyLookup::Fixed(None),
                 None,
+                INACTIVE_TEST_TRUSTED_KEYS,
             );
             assert_eq!(
                 verified.unwrap().asset.sha256.as_deref(),
@@ -13843,8 +13856,10 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         })
         .to_string();
 
+        let inactive_keys = INACTIVE_TEST_TRUSTED_KEYS;
+
         // Case 1: v0.1.5 publishes release-manifest.v1.json + .sig signed by a future key
-        // alongside SHA256SUMS.txt + latest-release.json. With inactive TRUSTED_ED25519_KEYS,
+        // alongside SHA256SUMS.txt + latest-release.json. With inactive trusted keys,
         // v0.1.4 skips Ed25519 verification and discovers v0.1.5 cleanly via SHA-256.
         let sums_1 = sums_body.clone();
         let latest_1 = latest_json.clone();
@@ -13903,7 +13918,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            inactive_keys,
         );
         assert_eq!(res_signed.status, "update_available", "{res_signed:?}");
         assert!(res_signed.has_update);
@@ -13962,7 +13977,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            inactive_keys,
         );
         assert_eq!(res_unsigned.status, "update_available", "{res_unsigned:?}");
         assert!(res_unsigned.has_update);
@@ -14032,7 +14047,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            inactive_keys,
         );
         assert_eq!(res_json.status, "update_available", "{res_json:?}");
         assert!(res_json.has_update);
