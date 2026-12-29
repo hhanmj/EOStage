@@ -42,8 +42,16 @@ test("StretchRangeControl supports Auto, Symmetric presets + numeric input, Asym
   fireEvent.click(view.getByTestId("stretch-test-preset-50"));
   assert.deepEqual(emitted[1], { mode: "symmetric", vabs: 50, vmin: -50, vmax: 50 });
 
-  fireEvent.change(view.getByTestId("stretch-test-vabs-input"), { target: { value: "35" } });
+  const vabsInput = view.getByTestId("stretch-test-vabs-input");
+  assert.ok(vabsInput.className.includes("dark:[color-scheme:dark]"));
+  assert.ok(vabsInput.className.includes("[&::-webkit-inner-spin-button]:appearance-none"));
+  fireEvent.change(vabsInput, { target: { value: "35" } });
   assert.deepEqual(emitted[2], { mode: "symmetric", vabs: 35, vmin: -35, vmax: 35 });
+
+  // Reset button label must NOT duplicate the segmented Auto tab label.
+  const autoTabText = view.getByTestId("stretch-test-mode-auto").textContent?.trim();
+  const resetBtnText = view.getByTestId("stretch-test-reset-btn").textContent?.trim();
+  assert.notEqual(resetBtnText, autoTabText, "reset button must show Reset/重置 instead of duplicating Auto");
 
   // Switch to Asymmetric mode.
   fireEvent.click(view.getByTestId("stretch-test-mode-asymmetric"));
@@ -58,6 +66,11 @@ test("StretchRangeControl supports Auto, Symmetric presets + numeric input, Asym
     }),
   );
   assert.ok(view.getByTestId("stretch-test-zero-badge"));
+  for (const tid of ["stretch-test-vmin-input", "stretch-test-vmax-input"]) {
+    const inp = view.getByTestId(tid);
+    assert.ok(inp.className.includes("dark:[color-scheme:dark]"));
+    assert.ok(inp.className.includes("[&::-webkit-inner-spin-button]:appearance-none"));
+  }
 
   // Invalid range vmin >= vmax shows alert and must NOT emit.
   const countBeforeInvalid = emitted.length;

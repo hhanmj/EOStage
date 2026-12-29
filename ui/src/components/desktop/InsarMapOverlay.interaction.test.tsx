@@ -1168,6 +1168,11 @@ test("Carbon R1 P2-1: QGIS export card displays asymmetric [vmin, vmax] range in
     fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
     await waitFor(() => assert.ok(view.getByTestId("insar-map-qgis-export-card")));
     const metaText = view.getByTestId("insar-map-qgis-export-meta").textContent ?? "";
+    assert.ok(metaText.includes("vik_r"), `expected colormap id vik_r, got: ${metaText}`);
+    assert.ok(
+      metaText.includes("量程") || metaText.includes("range") || metaText.includes("レンジ"),
+      `expected range/量程/レンジ label, got: ${metaText}`,
+    );
     assert.ok(metaText.includes("[-80.0, -10.0]"), `expected [-80.0, -10.0], got: ${metaText}`);
     assert.equal(metaText.includes("±-"), false, `must never render ±-, got: ${metaText}`);
   } finally {

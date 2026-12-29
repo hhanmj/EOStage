@@ -209,9 +209,9 @@ export function ColormapPickerPopover({
           aria-pressed={isReversed}
           onClick={handleToggleReverse}
           className={cn(
-            "inline-flex items-center gap-1 h-6 rounded-sp-sm border px-2 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors",
+            "inline-flex items-center gap-1 h-6 rounded-sp-sm border px-2 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-text/30",
             isReversed
-              ? "border-sp-accent bg-sp-accent/10 text-sp-accent font-medium"
+              ? "border-sp-text/30 bg-sp-card text-sp-text font-medium ring-1 ring-sp-line"
               : "border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
           )}
         >
@@ -248,9 +248,9 @@ export function ColormapPickerPopover({
                     data-active={isSelected}
                     onClick={() => handleSelectPreset(preset)}
                     className={cn(
-                      "w-full flex flex-col gap-1 rounded-sp-sm px-2 py-1.5 text-left cursor-pointer border transition-colors",
+                      "w-full flex flex-col gap-1 rounded-sp-sm px-2 py-1.5 text-left cursor-pointer border transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-text/30",
                       isSelected
-                        ? "border-sp-accent/60 bg-sp-surface text-sp-text"
+                        ? "border-sp-line bg-sp-surface ring-1 ring-sp-line text-sp-text"
                         : "border-transparent bg-transparent text-sp-text hover:bg-sp-hover",
                     )}
                   >
@@ -312,7 +312,7 @@ export function ColormapPickerPopover({
           setOpen((prev) => !prev);
         }}
         className={cn(
-          "inline-flex items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text hover:bg-sp-hover cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed max-w-full",
+          "inline-flex items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text hover:bg-sp-hover cursor-pointer transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-text/30 disabled:opacity-45 disabled:cursor-not-allowed max-w-full",
           compact ? "h-6 px-1.5 text-xs" : "h-7 px-2 text-xs",
         )}
       >

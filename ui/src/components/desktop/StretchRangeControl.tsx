@@ -209,7 +209,7 @@ export function StretchRangeControl({
             className="inline-flex items-center gap-1 h-6 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap disabled:opacity-45"
           >
             <RotateCcw className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-            <span>{t("panels.insarWorkbench.stretchAuto")}</span>
+            <span>{t("panels.insarWorkbench.stretchResetLabel")}</span>
           </button>
         )}
       </div>
@@ -287,7 +287,7 @@ export function StretchRangeControl({
                   applySymmetricValue(vabsDraft);
                 }
               }}
-              className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums focus:outline-none focus:ring-1 focus:ring-sp-accent"
+              className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums dark:[color-scheme:dark] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none focus:outline-none focus:ring-1 focus:ring-sp-accent"
             />
             <span className="text-sp-text-muted">{unit}</span>
           </label>
@@ -333,7 +333,7 @@ export function StretchRangeControl({
                     applyAsymmetricValues(vminDraft, vmaxDraft);
                   }
                 }}
-                className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums focus:outline-none focus:ring-1 focus:ring-sp-accent"
+                className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums dark:[color-scheme:dark] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none focus:outline-none focus:ring-1 focus:ring-sp-accent"
               />
             </label>
             <label className="inline-flex items-center gap-1 text-xs text-sp-text-secondary">
@@ -372,7 +372,7 @@ export function StretchRangeControl({
                     applyAsymmetricValues(vminDraft, vmaxDraft);
                   }
                 }}
-                className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums focus:outline-none focus:ring-1 focus:ring-sp-accent"
+                className="h-6 w-16 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 font-mono text-xs text-sp-text tabular-nums dark:[color-scheme:dark] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none focus:outline-none focus:ring-1 focus:ring-sp-accent"
               />
             </label>
             <span className="text-xs text-sp-text-muted">{unit}</span>

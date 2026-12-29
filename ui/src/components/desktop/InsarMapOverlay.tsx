@@ -1300,6 +1300,7 @@ export function InsarMapHudAndInspector({
                   return isAsymmetricExport
                     ? t("panels.hyp3.mapQgisExportMetaRange", {
                         count: qgisResult.included_layers.length,
+                        colormap: qgisResult.colormap_id || resolvedColormap,
                         vmin: qgisResult.deformation_v_min.toFixed(1),
                         vmax: qgisResult.deformation_v_max.toFixed(1),
                         unit: layer.unit || "mm/yr",
