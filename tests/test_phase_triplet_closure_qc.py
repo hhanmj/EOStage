@@ -12,6 +12,11 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+try:
+    import h5py
+except ImportError:  # pragma: no cover
+    h5py = None  # type: ignore[assignment]
+
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "src-tauri" / "src" / "insar_mintpy_worker.py"
 SPEC = importlib.util.spec_from_file_location("insar_mintpy_worker", WORKER_PATH)
@@ -175,6 +180,162 @@ class WrappedPhaseTripletClosureTests(unittest.TestCase):
         with self.assertRaises(WORKER.WorkerError) as cfg_ctx:
             WORKER.mode_phase_closure_qc({})
         self.assertEqual(cfg_ctx.exception.code, "PHASE_CLOSURE_INVALID_CONFIG")
+
+    def test_per_triplet_rereferencing_cancels_seed_offsets_with_disjoint_global_masks(self) -> None:
+        g = _grid(20, 20)  # 400 px: top 200 and bottom 200 disjoint coherence regions
+        coh_top = np.full((20, 20), 0.10, dtype=np.float32)
+        coh_top[:10, :] = 0.85
+        coh_bot = np.full((20, 20), 0.10, dtype=np.float32)
+        coh_bot[10:, :] = 0.85
+        coh_all = np.full((20, 20), 0.85, dtype=np.float32)
+
+        def mk(pid: str, d1: str, d2: str, val: float, coh: "np.ndarray") -> dict:
+            return {
+                "pair_id": pid,
+                "reference_date": d1,
+                "secondary_date": d2,
+                "grid": g,
+                "phase": np.full((20, 20), val, dtype=np.float64),
+                "coherence": coh,
+                "is_unwrapped": True,
+                "globally_referenced": False,
+            }
+
+        # Arbitrary non-2*pi per-pair seed constants + disjoint coherence (no global ref pixel)
+        pairs = [
+            mk("0_1", "20250101", "20250113", 0.20 + 1.13, coh_top),
+            mk("1_2", "20250113", "20250125", 0.35 - 0.61, coh_all),
+            mk("0_2", "20250101", "20250125", 0.55 - 1.25, coh_all),
+            mk("2_3", "20250125", "20250206", 0.40 + 0.88, coh_bot),
+            mk("1_3", "20250113", "20250206", 0.75 + 2.04, coh_bot),
+            mk("0_3", "20250101", "20250206", 0.95 - 0.91, coh_bot),
+        ]
+        res = WORKER.compute_wrapped_phase_triplet_closure_arrays(
+            pairs, is_unwrapped=True, rereference_unwrapped=True
+        )
+        self.assertGreaterEqual(res["triplets_evaluated"], 3)
+        self.assertFalse(res["exceeds_threshold"])
+        self.assertLess(res["phase_closure_median_rad"], 1e-5)
+
+    def test_pre_inversion_qc_degrades_gracefully_without_crashing_invert_network(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "mintpy"
+            (mintpy_dir / "inputs").mkdir(parents=True)
+            # Corrupt/non-HDF5 ifgramStack.h5 or missing datasets triggers WorkerError inside
+            # compute_ifgram_stack_phase_closure_qc; verify run_pre_inversion_phase_closure_qc
+            # degrades gracefully when fail_on_anomaly=False.
+            orig_fn = WORKER.compute_ifgram_stack_phase_closure_qc
+
+            def _fake_budget_err(_path: Path) -> dict:
+                raise WORKER.WorkerError("PHASE_CLOSURE_MEMORY_BUDGET_EXCEEDED", "synthetic budget")
+
+            (mintpy_dir / "inputs" / "ifgramStack.h5").write_bytes(b"placeholder")
+            WORKER.compute_ifgram_stack_phase_closure_qc = _fake_budget_err
+            try:
+                res = WORKER.run_pre_inversion_phase_closure_qc(
+                    mintpy_dir, fail_on_anomaly=False
+                )
+            finally:
+                WORKER.compute_ifgram_stack_phase_closure_qc = orig_fn
+
+            self.assertIsNotNone(res)
+            self.assertTrue(res["skipped"])
+            self.assertEqual(res["skip_code"], "PHASE_CLOSURE_MEMORY_BUDGET_EXCEEDED")
+            self.assertFalse(res["exceeds_threshold"])
+            self.assertTrue((mintpy_dir / ".eostage" / "phase_closure_qc.json").is_file())
+
+    def test_ifgram_stack_h5_partial_nan_ref_yx_and_corrected_unwrap_precedence(self) -> None:
+        import sys
+        import tempfile
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "ifgramStack.h5"
+            h, w = 20, 20
+            coh = np.full((3, h, w), 0.85, dtype=np.float32)
+            # Raw unwrapPhase has a huge error; corrected unwrapPhase_bridging_phaseClosure is clean
+            # (with arbitrary per-pair seed offsets + NaN at REF_Y=0, REF_X=0 on pair 0 ONLY!).
+            unw_raw = np.zeros((3, h, w), dtype=np.float32)
+            unw_raw[0, :, :] = 1.80  # corrupted raw
+            unw_corr = np.zeros((3, h, w), dtype=np.float32)
+            unw_corr[0, :, :] = 0.25 + 1.17
+            unw_corr[1, :, :] = 0.40 - 0.83
+            unw_corr[2, :, :] = 0.65 + 2.09
+            unw_corr[0, 0, 0] = np.nan  # REF_Y/REF_X is NaN on edge 0 only!
+            dates_arr = np.array(
+                [
+                    [b"20250101", b"20250113"],
+                    [b"20250113", b"20250125"],
+                    [b"20250101", b"20250125"],
+                ]
+            )
+            drop_arr = np.array([True, True, True])
+            attrs = {
+                "EPSG": "4326",
+                "X_FIRST": "100.0",
+                "Y_FIRST": "30.0",
+                "X_STEP": "0.001",
+                "Y_STEP": "-0.001",
+                "REF_Y": "0",
+                "REF_X": "0",
+            }
+
+            if h5py is not None:
+                with h5py.File(h5_path, "w") as h5:
+                    for k, v in attrs.items():
+                        h5.attrs[k] = v
+                    h5.create_dataset("date", data=dates_arr)
+                    h5.create_dataset("dropIfgram", data=drop_arr)
+                    h5.create_dataset("unwrapPhase", data=unw_raw)
+                    h5.create_dataset("unwrapPhase_bridging_phaseClosure", data=unw_corr)
+                    h5.create_dataset("coherence", data=coh)
+                res = WORKER.compute_ifgram_stack_phase_closure_qc(h5_path)
+            else:
+                h5_path.write_bytes(b"fake-h5")
+                datasets = {
+                    "date": dates_arr,
+                    "dropIfgram": drop_arr,
+                    "unwrapPhase": unw_raw,
+                    "unwrapPhase_bridging_phaseClosure": unw_corr,
+                    "coherence": coh,
+                }
+
+                class _FakeH5File:
+                    def __init__(self, _p: Path, _m: str = "r") -> None:
+                        self.attrs = attrs
+
+                    def __enter__(self) -> "_FakeH5File":
+                        return self
+
+                    def __exit__(self, *_a: object) -> None:
+                        return None
+
+                    def __contains__(self, key: str) -> bool:
+                        return key in datasets
+
+                    def __getitem__(self, key: str) -> "np.ndarray":
+                        return datasets[key]
+
+                fake_mod = types.ModuleType("h5py")
+                fake_mod.File = _FakeH5File  # type: ignore[attr-defined]
+                prev = sys.modules.get("h5py")
+                sys.modules["h5py"] = fake_mod
+                try:
+                    res = WORKER.compute_ifgram_stack_phase_closure_qc(h5_path)
+                finally:
+                    if prev is None:
+                        sys.modules.pop("h5py", None)
+                    else:
+                        sys.modules["h5py"] = prev
+
+            self.assertEqual(res["unwrap_dataset"], "unwrapPhase_bridging_phaseClosure")
+            self.assertEqual(res["triplets_evaluated"], 1)
+            self.assertEqual(res["spatial_stride"], 1)
+            self.assertFalse(res["exceeds_threshold"])
+            self.assertLess(res["phase_closure_median_rad"], 1e-5)
+            self.assertEqual(res["bad_pair_rankings"], [])
 
 
 if __name__ == "__main__":

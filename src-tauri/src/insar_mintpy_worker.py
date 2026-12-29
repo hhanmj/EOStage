@@ -3574,6 +3574,9 @@ PHASE_CLOSURE_WARN_RAD = 0.50
 PHASE_CLOSURE_UNWRAPPED_2PI_RATIO_WARN = 0.05
 PHASE_CLOSURE_MAX_WORST_TRIPLETS = 16
 PHASE_CLOSURE_MAX_CACHE_BYTES = 256 * 1024 * 1024
+PHASE_CLOSURE_MAX_SAMPLED_PIXELS = 2_000_000
+PHASE_CLOSURE_MAX_STRIP_BYTES = 8 * 1024 * 1024
+PHASE_CLOSURE_LRU_MAX_PAIRS = 6
 PHASE_CLOSURE_UNWRAP_PRECEDENCE = (
     "unwrapPhase_bridging_phaseClosure",
     "unwrapPhase_phaseClosure",
@@ -3637,13 +3640,15 @@ def compute_wrapped_phase_triplet_closure_arrays(
     min_valid_pixels: int = PHASE_CLOSURE_MIN_VALID_PIXELS,
     closure_warn_rad: float = PHASE_CLOSURE_WARN_RAD,
     is_unwrapped: bool = False,
+    rereference_unwrapped: bool = False,
 ) -> dict[str, Any]:
     """Compute pixel-level wrapped phase triplet closure C_abc = wrap(phi_ab + phi_bc - phi_ac).
 
     Strictly enforces matching CRS, affine geotransform, and grid shape across all pairs,
     masks valid pixels with coherence > coherence_threshold (default 0.3), requires
-    valid_pixels > min_valid_pixels (default 100), and ranks bad pairs by their frequency
-    in high-closure triplets.
+    valid_pixels > min_valid_pixels (default 100), optionally applies deterministic
+    per-triplet spatial re-referencing for independently unwrapped pairs, and ranks bad
+    pairs by their frequency in high-closure triplets.
     """
     import numpy as np
 
@@ -3668,7 +3673,7 @@ def compute_wrapped_phase_triplet_closure_arrays(
     ref_h, ref_w, ref_crs, _ = ref_grid
     edge_map: dict[tuple[str, str], tuple[int, float]] = {}
     epoch_set: set[str] = set()
-    normalized_arrays: list[tuple[str, Any, Any, bool]] = []
+    normalized_arrays: list[tuple[str, Any, Any, bool, bool]] = []
 
     for idx, p in enumerate(pairs):
         pair_id = str(p.get("pair_id") or f"pair_{idx}")
@@ -3708,7 +3713,8 @@ def compute_wrapped_phase_triplet_closure_arrays(
         epoch_set.add(key[0])
         epoch_set.add(key[1])
         pair_unwrapped = bool(p.get("is_unwrapped", is_unwrapped))
-        normalized_arrays.append((pair_id, phase_arr, coh_arr, pair_unwrapped))
+        globally_ref = bool(p.get("globally_referenced", False))
+        normalized_arrays.append((pair_id, phase_arr, coh_arr, pair_unwrapped, globally_ref))
 
     epochs = sorted(epoch_set)
     triplets_found = 0
@@ -3726,7 +3732,7 @@ def compute_wrapped_phase_triplet_closure_arrays(
             if ab_entry is None:
                 continue
             idx_ab, sign_ab = ab_entry
-            pid_ab, ph_ab, coh_ab, unw_ab = normalized_arrays[idx_ab]
+            pid_ab, ph_ab, coh_ab, unw_ab, gref_ab = normalized_arrays[idx_ab]
             for k in range(j + 1, len(epochs)):
                 bc_entry = edge_map.get((epochs[j], epochs[k]))
                 ac_entry = edge_map.get((epochs[i], epochs[k]))
@@ -3734,8 +3740,8 @@ def compute_wrapped_phase_triplet_closure_arrays(
                     continue
                 idx_bc, sign_bc = bc_entry
                 idx_ac, sign_ac = ac_entry
-                pid_bc, ph_bc, coh_bc, unw_bc = normalized_arrays[idx_bc]
-                pid_ac, ph_ac, coh_ac, unw_ac = normalized_arrays[idx_ac]
+                pid_bc, ph_bc, coh_bc, unw_bc, gref_bc = normalized_arrays[idx_bc]
+                pid_ac, ph_ac, coh_ac, unw_ac, gref_ac = normalized_arrays[idx_ac]
 
                 triplets_found += 1
                 coh_thr_ab = np.float32(coherence_threshold) if coh_ab.dtype == np.float32 else coherence_threshold
@@ -3758,11 +3764,24 @@ def compute_wrapped_phase_triplet_closure_arrays(
                     max_skipped_valid_pixels = max(max_skipped_valid_pixels, valid_pixels)
                     continue
 
-                raw_diff = (
-                    sign_ab * ph_ab[valid_mask]
-                    + sign_bc * ph_bc[valid_mask]
-                    - sign_ac * ph_ac[valid_mask]
+                ph_ab_v = ph_ab[valid_mask]
+                ph_bc_v = ph_bc[valid_mask]
+                ph_ac_v = ph_ac[valid_mask]
+                all_unwrapped = unw_ab and unw_bc and unw_ac
+                need_triplet_reref = all_unwrapped and rereference_unwrapped and not (
+                    gref_ab and gref_bc and gref_ac
                 )
+                if need_triplet_reref:
+                    min_coh = np.minimum(
+                        np.minimum(coh_ab[valid_mask], coh_bc[valid_mask]),
+                        coh_ac[valid_mask],
+                    )
+                    ref_pos = int(np.argmax(min_coh))
+                    ph_ab_v = ph_ab_v - ph_ab_v[ref_pos]
+                    ph_bc_v = ph_bc_v - ph_bc_v[ref_pos]
+                    ph_ac_v = ph_ac_v - ph_ac_v[ref_pos]
+
+                raw_diff = sign_ab * ph_ab_v + sign_bc * ph_bc_v - sign_ac * ph_ac_v
                 wrapped = np.arctan2(np.sin(raw_diff), np.cos(raw_diff))
                 abs_wrapped = np.abs(wrapped)
                 median_abs_closure = float(np.median(abs_wrapped))
@@ -3942,6 +3961,25 @@ def _extract_ifgram_ref_yx(h5: Any, height: int, width: int) -> tuple[int, int] 
     return None
 
 
+def _read_strided_h5_layer(ds: Any, idx: int, height: int, width: int, stride: int) -> Any:
+    """Read one 2D interferogram slice from HDF5 in bounded row strips with optional stride."""
+    import numpy as np
+
+    out_h = (height + stride - 1) // stride
+    out_w = (width + stride - 1) // stride
+    out = np.empty((out_h, out_w), dtype=np.float32)
+    row_bytes = max(1, width * 4)
+    raw_block_rows = max(stride, (PHASE_CLOSURE_MAX_STRIP_BYTES // row_bytes // stride) * stride)
+    out_row = 0
+    for r0 in range(0, height, raw_block_rows):
+        r1 = min(height, r0 + raw_block_rows)
+        strip = np.asarray(ds[idx, r0:r1:stride, ::stride], dtype=np.float32)
+        n_rows = strip.shape[0]
+        out[out_row : out_row + n_rows, :] = strip
+        out_row += n_rows
+    return out
+
+
 def compute_ifgram_stack_phase_closure_qc(
     ifgram_stack_path: Path,
     *,
@@ -3951,9 +3989,14 @@ def compute_ifgram_stack_phase_closure_qc(
 ) -> dict[str, Any]:
     """Compute pre-inversion wrapped phase triplet closure QC from MintPy `ifgramStack.h5`.
 
-    Prefers corrected unwrap datasets when present, subtracts `REF_Y`/`REF_X` when valid,
-    and loads only triangle-participating edges under a strict aggregate memory budget.
+    Prefers corrected unwrap datasets when present, streams HDF5 pairs in bounded row strips
+    with an LRU pair cache (never preloading the whole stack), validates `REF_Y`/`REF_X`
+    strictly across all 3 edges (falling back to deterministic per-triplet re-referencing when
+    `REF_Y`/`REF_X` is unset, NaN, or low-coherence on any edge), and handles standard full-frame
+    40 m / 80 m HyP3 and NISAR stacks without exceeding memory budgets.
     """
+    from collections import OrderedDict
+
     import h5py
     import numpy as np
 
@@ -3977,7 +4020,7 @@ def compute_ifgram_stack_phase_closure_qc(
                 f"ifgramStack.h5 {unw_ds_name}/coherence shape mismatch: {unw_ds.shape} vs {coh_ds.shape}",
             )
         num_ifgs, height, width = int(unw_ds.shape[0]), int(unw_ds.shape[1]), int(unw_ds.shape[2])
-        grid = _extract_ifgram_stack_grid_spec(h5, height, width)
+        _extract_ifgram_stack_grid_spec(h5, height, width)
         ref_yx = _extract_ifgram_ref_yx(h5, height, width)
         dates_raw = h5["date"][:]
         if getattr(dates_raw, "ndim", 0) != 2 or dates_raw.shape[0] < num_ifgs or dates_raw.shape[1] < 2:
@@ -3995,7 +4038,7 @@ def compute_ifgram_stack_phase_closure_qc(
         else:
             drop_flags = np.ones(num_ifgs, dtype=bool)
 
-        edge_to_idx: dict[tuple[str, str], tuple[int, str, str]] = {}
+        edge_to_info: dict[tuple[str, str], tuple[int, str, str, float]] = {}
         epoch_set: set[str] = set()
         for idx in range(num_ifgs):
             if not bool(drop_flags[idx]):
@@ -4004,29 +4047,32 @@ def compute_ifgram_stack_phase_closure_qc(
             d2 = attr_to_str(dates_raw[idx][1]).strip()
             if not d1 or not d2 or d1 == d2:
                 continue
-            edge = (d1, d2) if d1 < d2 else (d2, d1)
-            if edge in edge_to_idx:
+            if d1 < d2:
+                edge = (d1, d2)
+                sign = 1.0
+            else:
+                edge = (d2, d1)
+                sign = -1.0
+            if edge in edge_to_info:
                 continue
-            edge_to_idx[edge] = (idx, d1, d2)
+            edge_to_info[edge] = (idx, f"{d1}_{d2}", d1, sign)
             epoch_set.add(edge[0])
             epoch_set.add(edge[1])
 
         epochs = sorted(epoch_set)
-        active_edges: set[tuple[str, str]] = set()
+        triangles: list[tuple[str, str, str, tuple[str, str], tuple[str, str], tuple[str, str]]] = []
         for i in range(len(epochs)):
             for j in range(i + 1, len(epochs)):
                 e_ab = (epochs[i], epochs[j])
-                if e_ab not in edge_to_idx:
+                if e_ab not in edge_to_info:
                     continue
                 for k in range(j + 1, len(epochs)):
                     e_bc = (epochs[j], epochs[k])
                     e_ac = (epochs[i], epochs[k])
-                    if e_bc in edge_to_idx and e_ac in edge_to_idx:
-                        active_edges.add(e_ab)
-                        active_edges.add(e_bc)
-                        active_edges.add(e_ac)
+                    if e_bc in edge_to_info and e_ac in edge_to_info:
+                        triangles.append((epochs[i], epochs[j], epochs[k], e_ab, e_bc, e_ac))
 
-        if not active_edges:
+        if not triangles:
             report = compute_wrapped_phase_triplet_closure_arrays(
                 [],
                 coherence_threshold=coherence_threshold,
@@ -4035,45 +4081,187 @@ def compute_ifgram_stack_phase_closure_qc(
                 is_unwrapped=True,
             )
             report["unwrap_dataset"] = unw_ds_name
+            report["spatial_stride"] = 1
             return report
 
-        # Enforce aggregate memory budget across active triangle-participating pairs (8 bytes/px for float32 phase + coh).
-        per_pair_bytes = height * width * 8
-        est_total_bytes = per_pair_bytes * len(active_edges)
-        if est_total_bytes > PHASE_CLOSURE_MAX_CACHE_BYTES:
-            raise WorkerError(
-                "PHASE_CLOSURE_MEMORY_BUDGET_EXCEEDED",
-                f"Active triangle edges ({len(active_edges)}) require {est_total_bytes} bytes, exceeding {PHASE_CLOSURE_MAX_CACHE_BYTES} byte budget.",
-            )
+        total_px = height * width
+        stride = (
+            1
+            if total_px <= PHASE_CLOSURE_MAX_SAMPLED_PIXELS
+            else max(1, int(math.ceil(math.sqrt(float(total_px) / float(PHASE_CLOSURE_MAX_SAMPLED_PIXELS)))))
+        )
+        coh_thr_f32 = np.float32(coherence_threshold)
 
-        pairs: list[dict[str, Any]] = []
-        for edge in sorted(active_edges):
-            idx, d1, d2 = edge_to_idx[edge]
-            ph = np.asarray(unw_ds[idx, :, :], dtype=np.float32)
-            coh = np.asarray(coh_ds[idx, :, :], dtype=np.float32)
+        # Bounded LRU cache: holds at most PHASE_CLOSURE_LRU_MAX_PAIRS strided pairs in RAM.
+        pair_cache: OrderedDict[tuple[str, str], tuple[Any, Any, float | None]] = OrderedDict()
+
+        def _load_edge(edge: tuple[str, str]) -> tuple[Any, Any, float | None]:
+            if edge in pair_cache:
+                pair_cache.move_to_end(edge)
+                return pair_cache[edge]
+            idx, _pid, _d1, _sign = edge_to_info[edge]
+            ph = _read_strided_h5_layer(unw_ds, idx, height, width, stride)
+            coh = _read_strided_h5_layer(coh_ds, idx, height, width, stride)
+            global_ref_val: float | None = None
             if ref_yx is not None:
-                ref_val = float(ph[ref_yx[0], ref_yx[1]])
-                if math.isfinite(ref_val):
-                    ph = ph - np.float32(ref_val)
-            pairs.append(
+                rv = float(unw_ds[idx, ref_yx[0], ref_yx[1]])
+                rc = float(coh_ds[idx, ref_yx[0], ref_yx[1]])
+                if math.isfinite(rv) and math.isfinite(rc) and np.float32(rc) > coh_thr_f32:
+                    global_ref_val = rv
+            pair_cache[edge] = (ph, coh, global_ref_val)
+            while len(pair_cache) > PHASE_CLOSURE_LRU_MAX_PAIRS:
+                pair_cache.popitem(last=False)
+            return ph, coh, global_ref_val
+
+        triplets_found = len(triangles)
+        triplets_skipped_low_pixels = 0
+        max_skipped_valid_pixels = 0
+        unwrapped_2pi_anomaly_triplets = 0
+        evaluated: list[dict[str, Any]] = []
+        pair_total_triplets: dict[str, int] = {}
+        pair_high_triplets: dict[str, tuple[int, float]] = {}
+        two_pi = 2.0 * math.pi
+
+        for ea, eb, ec, e_ab, e_bc, e_ac in triangles:
+            _, pid_ab, _, sign_ab = edge_to_info[e_ab]
+            _, pid_bc, _, sign_bc = edge_to_info[e_bc]
+            _, pid_ac, _, sign_ac = edge_to_info[e_ac]
+            ph_ab, coh_ab, gref_ab = _load_edge(e_ab)
+            ph_bc, coh_bc, gref_bc = _load_edge(e_bc)
+            ph_ac, coh_ac, gref_ac = _load_edge(e_ac)
+
+            valid_mask = (
+                np.isfinite(ph_ab)
+                & np.isfinite(ph_bc)
+                & np.isfinite(ph_ac)
+                & np.isfinite(coh_ab)
+                & np.isfinite(coh_bc)
+                & np.isfinite(coh_ac)
+                & (coh_ab > coh_thr_f32)
+                & (coh_bc > coh_thr_f32)
+                & (coh_ac > coh_thr_f32)
+            )
+            valid_pixels = int(np.count_nonzero(valid_mask))
+            if valid_pixels <= min_valid_pixels:
+                triplets_skipped_low_pixels += 1
+                max_skipped_valid_pixels = max(max_skipped_valid_pixels, valid_pixels)
+                continue
+
+            ph_ab_v = ph_ab[valid_mask].astype(np.float64, copy=False)
+            ph_bc_v = ph_bc[valid_mask].astype(np.float64, copy=False)
+            ph_ac_v = ph_ac[valid_mask].astype(np.float64, copy=False)
+
+            if gref_ab is not None and gref_bc is not None and gref_ac is not None:
+                ph_ab_v = ph_ab_v - gref_ab
+                ph_bc_v = ph_bc_v - gref_bc
+                ph_ac_v = ph_ac_v - gref_ac
+            else:
+                # Deterministic per-triplet spatial re-referencing fallback when REF_Y/REF_X
+                # is unset, NaN, or low-coherence on any edge of this triplet.
+                min_coh = np.minimum(
+                    np.minimum(coh_ab[valid_mask], coh_bc[valid_mask]),
+                    coh_ac[valid_mask],
+                )
+                ref_pos = int(np.argmax(min_coh))
+                ph_ab_v = ph_ab_v - ph_ab_v[ref_pos]
+                ph_bc_v = ph_bc_v - ph_bc_v[ref_pos]
+                ph_ac_v = ph_ac_v - ph_ac_v[ref_pos]
+
+            raw_diff = sign_ab * ph_ab_v + sign_bc * ph_bc_v - sign_ac * ph_ac_v
+            wrapped = np.arctan2(np.sin(raw_diff), np.cos(raw_diff))
+            abs_wrapped = np.abs(wrapped)
+            median_abs_closure = float(np.median(abs_wrapped))
+            rms_closure = float(np.sqrt(np.mean(wrapped * wrapped)))
+            unw_median = float(np.median(np.abs(raw_diff)))
+            cycles = np.abs(np.rint((raw_diff - wrapped) / two_pi))
+            unw_2pi_ratio = float(np.count_nonzero(cycles >= 1.0)) / float(valid_pixels)
+            has_2pi_anomaly = unw_2pi_ratio > PHASE_CLOSURE_UNWRAPPED_2PI_RATIO_WARN
+            if has_2pi_anomaly:
+                unwrapped_2pi_anomaly_triplets += 1
+
+            exceeds = (median_abs_closure > closure_warn_rad) or has_2pi_anomaly
+            triplet_pairs = [pid_ab, pid_bc, pid_ac]
+            eff_severity = max(median_abs_closure, unw_median) if has_2pi_anomaly else median_abs_closure
+            for pid in triplet_pairs:
+                pair_total_triplets[pid] = pair_total_triplets.get(pid, 0) + 1
+                if exceeds:
+                    prev_cnt, prev_max = pair_high_triplets.get(pid, (0, 0.0))
+                    pair_high_triplets[pid] = (prev_cnt + 1, max(prev_max, eff_severity))
+
+            evaluated.append(
                 {
-                    "pair_id": f"{d1}_{d2}",
-                    "reference_date": d1,
-                    "secondary_date": d2,
-                    "grid": grid,
-                    "phase": ph,
-                    "coherence": coh,
-                    "is_unwrapped": True,
+                    "epochs": [ea, eb, ec],
+                    "pairs": triplet_pairs,
+                    "median_abs_closure_rad": round(median_abs_closure, 6),
+                    "rms_closure_rad": round(rms_closure, 6),
+                    "valid_pixels": valid_pixels,
+                    "exceeds_threshold": exceeds,
+                    "unwrapped_closure_median_rad": round(unw_median, 6),
+                    "unwrapped_2pi_error_ratio": round(unw_2pi_ratio, 6),
                 }
             )
-    report = compute_wrapped_phase_triplet_closure_arrays(
-        pairs,
-        coherence_threshold=coherence_threshold,
-        min_valid_pixels=min_valid_pixels,
-        closure_warn_rad=closure_warn_rad,
-        is_unwrapped=True,
+
+    triplets_evaluated = len(evaluated)
+    phase_closure_median = (
+        round(float(np.median([t["median_abs_closure_rad"] for t in evaluated])), 6)
+        if evaluated
+        else None
     )
-    report["unwrap_dataset"] = unw_ds_name
+    max_triplet_median = (
+        round(max(t["median_abs_closure_rad"] for t in evaluated), 6) if evaluated else None
+    )
+    evaluated.sort(
+        key=lambda t: (
+            not t["exceeds_threshold"],
+            -t["median_abs_closure_rad"],
+            -float(t.get("unwrapped_2pi_error_ratio") or 0.0),
+            t["epochs"],
+        )
+    )
+    exceeds_any = any(t["exceeds_threshold"] for t in evaluated)
+    reported_valid_pixels = (
+        int(evaluated[0]["valid_pixels"]) if evaluated else int(max_skipped_valid_pixels)
+    )
+    worst_triplets = evaluated[:PHASE_CLOSURE_MAX_WORST_TRIPLETS]
+
+    bad_pair_rankings: list[dict[str, Any]] = []
+    for pid, (high_cnt, max_rad) in pair_high_triplets.items():
+        total_cnt = max(1, pair_total_triplets.get(pid, high_cnt))
+        bad_pair_rankings.append(
+            {
+                "pair_id": pid,
+                "high_closure_triplet_count": high_cnt,
+                "total_triplet_count": total_cnt,
+                "high_closure_fraction": round(float(high_cnt) / float(total_cnt), 6),
+                "max_triplet_closure_rad": round(float(max_rad), 6),
+            }
+        )
+    bad_pair_rankings.sort(
+        key=lambda r: (
+            -r["high_closure_triplet_count"],
+            -r["high_closure_fraction"],
+            -r["max_triplet_closure_rad"],
+            r["pair_id"],
+        )
+    )
+
+    report: dict[str, Any] = {
+        "coherence_threshold": float(coherence_threshold),
+        "min_valid_pixels": int(min_valid_pixels),
+        "closure_threshold_rad": float(closure_warn_rad),
+        "triplets_found": triplets_found,
+        "triplets_evaluated": triplets_evaluated,
+        "triplets_skipped_low_pixels": triplets_skipped_low_pixels,
+        "phase_closure_median_rad": phase_closure_median,
+        "max_triplet_closure_median_rad": max_triplet_median,
+        "phase_closure_valid_pixels": reported_valid_pixels,
+        "unwrapped_2pi_anomaly_triplets": unwrapped_2pi_anomaly_triplets,
+        "exceeds_threshold": exceeds_any,
+        "worst_triplets": worst_triplets,
+        "bad_pair_rankings": bad_pair_rankings,
+        "unwrap_dataset": unw_ds_name,
+        "spatial_stride": stride,
+    }
     if ref_yx is not None:
         report["reference_yx"] = [ref_yx[0], ref_yx[1]]
     return report
@@ -4084,11 +4272,32 @@ def run_pre_inversion_phase_closure_qc(
     *,
     fail_on_anomaly: bool = False,
 ) -> dict[str, Any] | None:
-    """Run wrapped phase triplet closure QC before MintPy `invert_network` and persist JSON atomically."""
+    """Run wrapped phase triplet closure QC before MintPy `invert_network` and persist JSON atomically.
+
+    When `fail_on_anomaly` is False, non-fatal QC failures degrade gracefully into a structured
+    skipped report rather than aborting `invert_network`.
+    """
     ifgram_path = mintpy_dir / "inputs" / "ifgramStack.h5"
     if ifgram_path.is_symlink() or not ifgram_path.is_file():
         return None
-    report = compute_ifgram_stack_phase_closure_qc(ifgram_path)
+    try:
+        report = compute_ifgram_stack_phase_closure_qc(ifgram_path)
+    except WorkerError as we:
+        if fail_on_anomaly:
+            raise
+        report = {
+            "skipped": True,
+            "skip_code": we.code,
+            "skip_reason": we.message,
+            "triplets_found": 0,
+            "triplets_evaluated": 0,
+            "phase_closure_median_rad": None,
+            "max_triplet_closure_median_rad": None,
+            "phase_closure_valid_pixels": 0,
+            "exceeds_threshold": False,
+            "worst_triplets": [],
+            "bad_pair_rankings": [],
+        }
     meta_dir = mintpy_dir / ".eostage"
     if meta_dir.is_symlink():
         raise WorkerError(

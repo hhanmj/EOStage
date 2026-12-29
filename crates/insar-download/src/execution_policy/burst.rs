@@ -383,14 +383,17 @@ pub(super) fn evaluate_burst_resolver_cutover_eligibility(
 /// Pairs with `|delta_t_burst| >= 5.0 ms` exhibit burst desynchronization and must
 /// be flagged before interferometric processing (`PHY-SAR-005`).
 pub const S1_TOPS_BURST_SYNC_THRESHOLD_MS: f64 = 5.0;
-const S1_REPEAT_CYCLE_HARMONIC_S: f64 = 6.0 * 86_400.0;
+/// Sentinel-1 nodal orbital period (12 solar days / 175 revolutions ~= 5924.5714 s).
+pub const S1_NODAL_ORBIT_PERIOD_S: f64 = (12.0 * 86_400.0) / 175.0;
+/// Maximum temporal gap (in seconds) within one continuous Sentinel-1 orbital overpass
+/// on the same relative orbit (well below one ~98.7 min revolution).
+pub const S1_SAME_OVERPASS_GAP_S: f64 = 1_800.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BurstTimingSource {
     AzimuthAnxTime,
     UtcMinusAscendingNode,
-    UtcRepeatCycleResidual,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -495,7 +498,56 @@ fn metadata_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+fn extract_umm_additional_attribute<'a>(
+    item: &'a SnapshotItem,
+    attr_name: &str,
+) -> Option<&'a str> {
+    let attrs = item
+        .metadata
+        .get("native_metadata")
+        .and_then(Value::as_object)
+        .and_then(|native| native.get("raw_authority"))
+        .and_then(Value::as_object)
+        .and_then(|raw| raw.get("umm"))
+        .and_then(Value::as_object)
+        .and_then(|umm| umm.get("AdditionalAttributes"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            item.metadata
+                .get("umm")
+                .and_then(Value::as_object)
+                .and_then(|umm| umm.get("AdditionalAttributes"))
+                .and_then(Value::as_array)
+        })?;
+    for entry in attrs {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(attr_name) {
+            continue;
+        }
+        if let Some(val) = obj
+            .get("Values")
+            .and_then(Value::as_array)
+            .and_then(|vals| vals.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Extracts TOPS burst timing metadata from a frozen ASF Burst / SAFE `SnapshotItem`.
+///
+/// Inspects explicit burst fields and CMR/UMM `AdditionalAttributes`
+/// (`/native_metadata/raw_authority/umm/AdditionalAttributes`: `AZIMUTH_ANX_TIME`,
+/// `AZIMUTH_TIME`, `ASC_NODE_TIME`, `BURST_ID_RELATIVE`, `SUBSWATH_NAME`, `PATH_NUMBER`).
 pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingMetadata> {
     let burst_obj = item.metadata.get("burst").and_then(Value::as_object);
     let native_burst = item
@@ -511,12 +563,8 @@ pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingM
         .and_then(|native| native.get("scope"))
         .and_then(Value::as_object);
 
-    let burst_start_utc = item
-        .acquisition_datetime
-        .as_deref()
-        .or_else(|| metadata_text(item, "burst_start_utc"))
+    let burst_start_utc = extract_umm_additional_attribute(item, "AZIMUTH_TIME")
         .or_else(|| metadata_text(item, "azimuth_time"))
-        .or_else(|| metadata_text(item, "sensing_start"))
         .or_else(|| {
             burst_obj
                 .and_then(|b| b.get("azimuth_time").or_else(|| b.get("burst_start_utc")))
@@ -527,6 +575,9 @@ pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingM
                 .and_then(|b| b.get("azimuth_time").or_else(|| b.get("burst_start_utc")))
                 .and_then(Value::as_str)
         })
+        .or_else(|| metadata_text(item, "burst_start_utc"))
+        .or_else(|| metadata_text(item, "sensing_start"))
+        .or(item.acquisition_datetime.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -534,6 +585,11 @@ pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingM
     let acquisition_date = burst_start_utc
         .as_deref()
         .and_then(normalize_acquisition_date_str)
+        .or_else(|| {
+            item.acquisition_datetime
+                .as_deref()
+                .and_then(normalize_acquisition_date_str)
+        })
         .or_else(|| {
             metadata_text(item, "acquisition_date").and_then(normalize_acquisition_date_str)
         })?;
@@ -558,6 +614,11 @@ pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingM
                         .or_else(|| b.get("burst_anx_time_s")),
                 )
             })
+        })
+        .or_else(|| {
+            extract_umm_additional_attribute(item, "AZIMUTH_ANX_TIME")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
         });
 
     let ascending_node_utc = metadata_text(item, "ascending_node_utc")
@@ -578,31 +639,39 @@ pub fn extract_burst_timing_metadata(item: &SnapshotItem) -> Option<BurstTimingM
                 })
                 .and_then(Value::as_str)
         })
+        .or_else(|| extract_umm_additional_attribute(item, "ASC_NODE_TIME"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let relative_orbit = metadata_u32(item.metadata.get("relative_orbit"))
         .or_else(|| metadata_u32(item.metadata.get("path")))
-        .or_else(|| native_scope.and_then(|s| metadata_u32(s.get("path"))));
-
-    let subswath = metadata_text(item, "beam_swath")
+        .or_else(|| native_scope.and_then(|s| metadata_u32(s.get("path"))))
         .or_else(|| {
-            burst_obj
-                .and_then(|b| b.get("subswath"))
-                .and_then(Value::as_str)
-        })
+            extract_umm_additional_attribute(item, "PATH_NUMBER")
+                .and_then(|s| s.parse::<u32>().ok())
+        });
+
+    let subswath = burst_obj
+        .and_then(|b| b.get("subswath"))
+        .and_then(Value::as_str)
         .or_else(|| {
             native_burst
                 .and_then(|b| b.get("subswath"))
                 .and_then(Value::as_str)
         })
+        .or_else(|| extract_umm_additional_attribute(item, "SUBSWATH_NAME"))
+        .or_else(|| metadata_text(item, "beam_swath"))
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty());
 
     let relative_burst_id = burst_obj
         .and_then(|b| metadata_i64(b.get("relative_burst_id")))
-        .or_else(|| native_burst.and_then(|b| metadata_i64(b.get("relative_id"))));
+        .or_else(|| native_burst.and_then(|b| metadata_i64(b.get("relative_id"))))
+        .or_else(|| {
+            extract_umm_additional_attribute(item, "BURST_ID_RELATIVE")
+                .and_then(|s| s.parse::<i64>().ok())
+        });
 
     let scene_id = metadata_text(item, "scene_id")
         .or_else(|| metadata_text(item, "product_id"))
@@ -657,52 +726,50 @@ fn derived_anx_seconds(meta: &BurstTimingMetadata) -> Option<(f64, BurstTimingSo
 
 /// Computes pair-level TOPS burst azimuth timing synchronization delta `delta_t_burst` (ms).
 ///
-/// Prefers explicit SAFE/ASF `azimuth_anx_time_s`, falls back to `(burst_start_utc -
-/// ascending_node_utc)`, and finally falls back to the signed residual modulo the
-/// Sentinel-1 6-day/12-day repeat harmonic when only UTC timestamps are available.
+/// Evaluates only co-located bursts (`relative_burst_id` present and matching) with
+/// authoritative ANX timing (`azimuth_anx_time_s`, or `azimuth_time - ascending_node_utc`
+/// fallback), wrapping ANX differences around the Sentinel-1 nodal orbital period
+/// (`~5924.57 s`) so equatorial bursts straddling ANX do not falsely explode. Returns
+/// `None` when burst identity or authoritative ANX timing is unavailable.
 pub fn compute_tops_burst_sync_delta(
     reference: &BurstTimingMetadata,
     secondary: &BurstTimingMetadata,
 ) -> Option<BurstSyncPairAssessment> {
-    // Fail closed if explicit ANX time was provided as NaN/Inf rather than silently falling back.
+    // Only co-located bursts with an explicit relative_burst_id are eligible for 5.0 ms TOPS sync.
+    let (Some(ref_bid), Some(sec_bid)) = (reference.relative_burst_id, secondary.relative_burst_id)
+    else {
+        return None;
+    };
+    if ref_bid != sec_bid {
+        return None;
+    }
+    // Fail closed if explicit ANX time was provided as NaN/Inf.
     if reference.azimuth_anx_time_s.is_some_and(|v| !v.is_finite())
         || secondary.azimuth_anx_time_s.is_some_and(|v| !v.is_finite())
     {
         return None;
     }
-    let (delta_ms, timing_source) = match (
+    let (Some((ref_anx, ref_src)), Some((sec_anx, sec_src))) = (
         derived_anx_seconds(reference),
         derived_anx_seconds(secondary),
-    ) {
-        (Some((ref_anx, ref_src)), Some((sec_anx, sec_src))) => {
-            let source = if ref_src == BurstTimingSource::AzimuthAnxTime
-                && sec_src == BurstTimingSource::AzimuthAnxTime
-            {
-                BurstTimingSource::AzimuthAnxTime
-            } else {
-                BurstTimingSource::UtcMinusAscendingNode
-            };
-            ((sec_anx - ref_anx) * 1_000.0, source)
-        }
-        _ => {
-            let ref_utc = reference
-                .burst_start_utc
-                .as_deref()
-                .and_then(parse_utc_timestamp)?;
-            let sec_utc = secondary
-                .burst_start_utc
-                .as_deref()
-                .and_then(parse_utc_timestamp)?;
-            let dt_s = duration_seconds_exact(sec_utc, ref_utc)?;
-            let wrapped_s = (dt_s + 0.5 * S1_REPEAT_CYCLE_HARMONIC_S)
-                .rem_euclid(S1_REPEAT_CYCLE_HARMONIC_S)
-                - 0.5 * S1_REPEAT_CYCLE_HARMONIC_S;
-            (
-                wrapped_s * 1_000.0,
-                BurstTimingSource::UtcRepeatCycleResidual,
-            )
-        }
+    ) else {
+        return None;
     };
+    let timing_source = if ref_src == BurstTimingSource::AzimuthAnxTime
+        && sec_src == BurstTimingSource::AzimuthAnxTime
+    {
+        BurstTimingSource::AzimuthAnxTime
+    } else {
+        BurstTimingSource::UtcMinusAscendingNode
+    };
+
+    // Wrap ANX difference around half a Sentinel-1 nodal orbital period (~5924.57 s)
+    // so equatorial bursts straddling the Ascending Node Crossing evaluate accurately.
+    let half_orbit = 0.5 * S1_NODAL_ORBIT_PERIOD_S;
+    let raw_delta_s = sec_anx - ref_anx;
+    let wrapped_delta_s =
+        (raw_delta_s + half_orbit).rem_euclid(S1_NODAL_ORBIT_PERIOD_S) - half_orbit;
+    let delta_ms = wrapped_delta_s * 1_000.0;
 
     if !delta_ms.is_finite() {
         return None;
@@ -734,7 +801,7 @@ pub fn compute_tops_burst_sync_delta(
             .subswath
             .clone()
             .or_else(|| secondary.subswath.clone()),
-        relative_burst_id: reference.relative_burst_id.or(secondary.relative_burst_id),
+        relative_burst_id: Some(ref_bid),
         burst_start_delta_ms: delta_ms,
         abs_delta_ms,
         threshold_ms,
@@ -770,38 +837,86 @@ fn burst_entry_precedes(candidate: &BurstTimingMetadata, existing: &BurstTimingM
 
 /// Evaluates pair-level TOPS burst azimuth timing synchronization across a Sentinel-1 stack.
 ///
-/// Groups bursts by `(relative_orbit, subswath, relative_burst_id)`, deduplicates same-day
-/// acquisitions (keeping the earliest entry per date), and evaluates consecutive pairs plus
-/// reference-anchor pairs in bounded `O(N)` time so both step shifts and cumulative timing
-/// drift are surfaced before download.
+/// Groups co-located bursts by `(relative_orbit, subswath, relative_burst_id)`, clusters
+/// acquisitions within `<= 1800 s` into one overpass (preventing UTC-midnight splitting),
+/// and evaluates consecutive pairs plus reference-anchor pairs in bounded `O(N)` time so
+/// both step shifts and cumulative timing drift are surfaced before download.
 pub fn evaluate_burst_stack_sync(items: &[BurstTimingMetadata]) -> Vec<BurstSyncPairAssessment> {
-    type GroupKey = (Option<u32>, Option<String>, Option<i64>);
-    let mut grouped: BTreeMap<GroupKey, BTreeMap<String, &BurstTimingMetadata>> = BTreeMap::new();
+    type GroupKey = (Option<u32>, Option<String>, i64);
+    let mut grouped: BTreeMap<GroupKey, Vec<&BurstTimingMetadata>> = BTreeMap::new();
 
     for item in items {
-        let Some(norm_date) = normalize_acquisition_date_str(&item.acquisition_date) else {
+        let Some(rel_burst_id) = item.relative_burst_id else {
             continue;
         };
+        if normalize_acquisition_date_str(&item.acquisition_date).is_none() {
+            continue;
+        }
         let norm_sw = item
             .subswath
             .as_ref()
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
-        let key: GroupKey = (item.relative_orbit, norm_sw, item.relative_burst_id);
-        let date_map = grouped.entry(key).or_default();
-        date_map
-            .entry(norm_date)
-            .and_modify(|existing| {
-                if burst_entry_precedes(item, existing) {
-                    *existing = item;
-                }
-            })
-            .or_insert(item);
+        let key: GroupKey = (item.relative_orbit, norm_sw, rel_burst_id);
+        grouped.entry(key).or_default().push(item);
     }
 
     let mut assessments = Vec::new();
-    for (_key, by_date) in grouped {
-        let ordered: Vec<&BurstTimingMetadata> = by_date.into_values().collect();
+    for (_key, group_items) in grouped {
+        // Cluster acquisitions by <= S1_SAME_OVERPASS_GAP_S when full UTC timestamps exist,
+        // falling back to calendar date for date-only metadata.
+        let mut with_ts: Vec<(DateTime<Utc>, &BurstTimingMetadata)> = Vec::new();
+        let mut date_only: BTreeMap<String, &BurstTimingMetadata> = BTreeMap::new();
+        for item in group_items {
+            if let Some(ts) = item
+                .burst_start_utc
+                .as_deref()
+                .and_then(parse_utc_timestamp)
+            {
+                with_ts.push((ts, item));
+            } else if let Some(d) = normalize_acquisition_date_str(&item.acquisition_date) {
+                date_only
+                    .entry(d)
+                    .and_modify(|existing| {
+                        if burst_entry_precedes(item, existing) {
+                            *existing = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+        }
+        with_ts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.scene_id.cmp(&b.1.scene_id)));
+
+        let mut pass_reps: Vec<(String, &BurstTimingMetadata)> = Vec::new();
+        let mut pass_covered_dates: BTreeSet<String> = BTreeSet::new();
+        let mut cur_pass_start: Option<DateTime<Utc>> = None;
+        for (ts, item) in with_ts {
+            let d_str = ts.format("%Y-%m-%d").to_string();
+            let same_pass = cur_pass_start.is_some_and(|start| {
+                duration_seconds_exact(ts, start).is_some_and(|dt| dt <= S1_SAME_OVERPASS_GAP_S)
+            });
+            if same_pass {
+                pass_covered_dates.insert(d_str);
+                if let Some((_, rep)) = pass_reps.last_mut() {
+                    if burst_entry_precedes(item, rep) {
+                        *rep = item;
+                    }
+                }
+            } else {
+                cur_pass_start = Some(ts);
+                pass_covered_dates.insert(d_str.clone());
+                pass_reps.push((d_str, item));
+            }
+        }
+        for (d_str, item) in date_only {
+            if !pass_covered_dates.contains(&d_str) {
+                pass_reps.push((d_str, item));
+            }
+        }
+        pass_reps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.scene_id.cmp(&b.1.scene_id)));
+
+        let ordered: Vec<&BurstTimingMetadata> =
+            pass_reps.into_iter().map(|(_, item)| item).collect();
         if ordered.len() < 2 {
             continue;
         }
@@ -867,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn tops_burst_sync_derives_from_utc_minus_anx_and_repeat_cycle_residual() {
+    fn tops_burst_sync_derives_from_utc_minus_anx_wraps_equator_and_omits_raw_utc() {
         let a = BurstTimingMetadata {
             scene_id: "S1A_20250101".to_owned(),
             acquisition_date: "2025-01-01".to_owned(),
@@ -893,19 +1008,34 @@ mod tests {
         assert!(!res.synchronized);
         assert!((res.abs_delta_ms - 6.5).abs() < 1e-3);
 
-        // Repeat-cycle residual fallback when ascending_node_utc is absent
-        let mut a_utc = a;
-        let mut b_utc = b;
+        // Without authoritative ANX or ascending_node_utc, raw UTC modulo MUST NOT emit a fake delta.
+        let mut a_utc = a.clone();
+        let mut b_utc = b.clone();
         a_utc.ascending_node_utc = None;
         b_utc.ascending_node_utc = None;
-        b_utc.burst_start_utc = Some("2025-01-13T06:12:45.102Z".to_owned());
-        let res_utc = compute_tops_burst_sync_delta(&a_utc, &b_utc).expect("utc residual");
-        assert_eq!(
-            res_utc.timing_source,
-            BurstTimingSource::UtcRepeatCycleResidual
-        );
-        assert!(res_utc.synchronized);
-        assert!((res_utc.abs_delta_ms - 2.0).abs() < 1e-3);
+        b_utc.burst_start_utc = Some("2025-01-13T06:12:45.550Z".to_owned());
+        assert!(compute_tops_burst_sync_delta(&a_utc, &b_utc).is_none());
+
+        // Full-scene SLC lacking relative_burst_id MUST NOT be evaluated with the 5 ms burst rule.
+        let mut full_a = timing_anx("S1A_SLC_1", "2025-01-01", 395.3167);
+        let mut full_b = timing_anx("S1A_SLC_2", "2025-01-13", 395.3250);
+        full_a.relative_burst_id = None;
+        full_b.relative_burst_id = None;
+        assert!(compute_tops_burst_sync_delta(&full_a, &full_b).is_none());
+
+        // Equatorial ANX wrap-around: 5924.570 s vs 0.001 s wraps to ~+2.43 ms (< 5 ms), not 5,924,569 ms.
+        let eq_a = timing_anx("S1A_EQ_1", "2025-01-01", S1_NODAL_ORBIT_PERIOD_S - 0.0014);
+        let eq_b = timing_anx("S1A_EQ_2", "2025-01-13", 0.0010);
+        let eq_res = compute_tops_burst_sync_delta(&eq_a, &eq_b).expect("equatorial wrap");
+        assert!(eq_res.synchronized);
+        assert!((eq_res.burst_start_delta_ms - 2.4).abs() < 1e-3);
+
+        // Midnight-straddling overpass (23:59:50Z and 00:00:15Z) clusters into 1 overpass -> 0 pairs.
+        let mut m1 = timing_anx("S1A_MID_1", "2025-01-01", 1200.000);
+        m1.burst_start_utc = Some("2025-01-01T23:59:50Z".to_owned());
+        let mut m2 = timing_anx("S1A_MID_2", "2025-01-02", 1200.009);
+        m2.burst_start_utc = Some("2025-01-02T00:00:15Z".to_owned());
+        assert!(evaluate_burst_stack_sync(&[m1, m2]).is_empty());
     }
 
     #[test]

@@ -10,7 +10,8 @@ pub use burst::{
     build_burst_frozen_asset_access, compute_tops_burst_sync_delta, evaluate_burst_stack_sync,
     extract_burst_timing_metadata, BurstSyncPairAssessment, BurstTimingMetadata, BurstTimingSource,
     ASF_BURST_ASSET_EXECUTION_POLICY_ID, ASF_BURST_COLLECTION_PROFILE_ID,
-    EARTHDATA_BURST_CREDENTIAL_PROFILE, S1_TOPS_BURST_SYNC_THRESHOLD_MS,
+    EARTHDATA_BURST_CREDENTIAL_PROFILE, S1_NODAL_ORBIT_PERIOD_S, S1_SAME_OVERPASS_GAP_S,
+    S1_TOPS_BURST_SYNC_THRESHOLD_MS,
 };
 use insar_core::{
     stable_asset_key, AssetAccessScheme, AssetExecutionAuthority, AssetExecutionPolicy, AssetRole,

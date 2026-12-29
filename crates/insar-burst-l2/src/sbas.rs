@@ -2462,15 +2462,7 @@ pub fn run_local_sbas_stack(
         cancelled: false,
         warnings: all_warnings,
     };
-    if let Some(ref pc_qc) = phase_closure_qc {
-        check_cancel(cancel)?;
-        let pc_bytes = serde_json::to_vec_pretty(pc_qc)
-            .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
-        write_atomic_synced_file(
-            &req.output_dir.join(SBAS_PHASE_CLOSURE_QC_FILENAME),
-            &pc_bytes,
-        )?;
-    }
+    publish_or_clear_phase_closure_qc(&req.output_dir, phase_closure_qc.as_ref(), cancel)?;
     let pruned = prune_and_publish_qc(
         &ifg_root,
         &expected_slugs,
@@ -2614,11 +2606,63 @@ fn wrap_phase_rad(angle: f64) -> f64 {
     angle.sin().atan2(angle.cos())
 }
 
+/// Atomically publishes `phase_closure_qc.json` when closed-loop QC was computed,
+/// or removes any stale regular non-symlink `phase_closure_qc.json` left by an earlier
+/// run when the current stack has no closed loops (`phase_closure_qc == None`).
+fn publish_or_clear_phase_closure_qc(
+    output_dir: &Path,
+    phase_closure_qc: Option<&PhaseClosureQcReport>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), BurstL2Error> {
+    let pc_path = output_dir.join(SBAS_PHASE_CLOSURE_QC_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&pc_path) {
+        if meta.file_type().is_symlink() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "refusing to write or remove symlinked phase closure QC file: {}",
+                pc_path.display()
+            )));
+        }
+    }
+    check_cancel(cancel)?;
+    if let Some(pc_qc) = phase_closure_qc {
+        let pc_bytes = serde_json::to_vec_pretty(pc_qc)
+            .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
+        write_atomic_synced_file(&pc_path, &pc_bytes)?;
+    } else if let Ok(meta) = fs::symlink_metadata(&pc_path) {
+        if meta.is_file() {
+            fs::remove_file(&pc_path).map_err(|e| {
+                BurstL2Error::io(
+                    format!("remove stale phase closure QC '{}'", pc_path.display()),
+                    e,
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Computes pixel-level wrapped phase triplet closure `C_abc = wrap(phi_ab + phi_bc - phi_ac)`
 /// strictly on matching CRS/transform/grid, masking pixels with `coherence > 0.3` and requiring
 /// `valid_pixels > 100`. Ranks worst triplets and identifies the most likely corrupted pair(s).
 pub fn compute_wrapped_phase_triplet_closure(
     pairs: &[PhaseClosurePairInput<'_>],
+) -> Result<PhaseClosureQcReport, BurstL2Error> {
+    compute_wrapped_phase_triplet_closure_internal(pairs, false)
+}
+
+/// Computes wrapped phase triplet closure with deterministic per-triplet spatial re-referencing
+/// on independently unwrapped pairs (selecting the highest min-coherence valid pixel per triplet
+/// so pair-specific unwrapping seed constants cancel even when no global pixel is coherent
+/// across the entire stack).
+pub fn compute_wrapped_phase_triplet_closure_rereferenced(
+    pairs: &[PhaseClosurePairInput<'_>],
+) -> Result<PhaseClosureQcReport, BurstL2Error> {
+    compute_wrapped_phase_triplet_closure_internal(pairs, true)
+}
+
+fn compute_wrapped_phase_triplet_closure_internal(
+    pairs: &[PhaseClosurePairInput<'_>],
+    per_triplet_rereference_unwrapped: bool,
 ) -> Result<PhaseClosureQcReport, BurstL2Error> {
     if pairs.is_empty() {
         return Ok(PhaseClosureQcReport {
@@ -2734,6 +2778,47 @@ pub fn compute_wrapped_phase_triplet_closure(
                 let mut sq_sum = 0.0f64;
                 let mut int_cycle_errs = 0usize;
 
+                // When independently unwrapped pairs lack a shared global reference pixel,
+                // deterministically re-reference all 3 edges to the triplet's highest
+                // min-coherence finite pixel so per-pair unwrap seed constants cancel cleanly.
+                let triplet_ref_phases = if all_unwrapped && per_triplet_rereference_unwrapped {
+                    let mut best_px: Option<(usize, f32)> = None;
+                    for px in 0..pixel_count {
+                        let c_ab = p_ab.coherence[px];
+                        let c_bc = p_bc.coherence[px];
+                        let c_ac = p_ac.coherence[px];
+                        if !c_ab.is_finite()
+                            || !c_bc.is_finite()
+                            || !c_ac.is_finite()
+                            || c_ab <= PHASE_CLOSURE_COHERENCE_MIN
+                            || c_bc <= PHASE_CLOSURE_COHERENCE_MIN
+                            || c_ac <= PHASE_CLOSURE_COHERENCE_MIN
+                        {
+                            continue;
+                        }
+                        let ph_ab = p_ab.phase[px];
+                        let ph_bc = p_bc.phase[px];
+                        let ph_ac = p_ac.phase[px];
+                        if !ph_ab.is_finite() || !ph_bc.is_finite() || !ph_ac.is_finite() {
+                            continue;
+                        }
+                        let min_coh = c_ab.min(c_bc).min(c_ac);
+                        if best_px.is_none_or(|(_, best)| min_coh > best) {
+                            best_px = Some((px, min_coh));
+                        }
+                    }
+                    best_px.map(|(px, _)| {
+                        (
+                            f64::from(p_ab.phase[px]),
+                            f64::from(p_bc.phase[px]),
+                            f64::from(p_ac.phase[px]),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let (ref_ab, ref_bc, ref_ac) = triplet_ref_phases.unwrap_or((0.0, 0.0, 0.0));
+
                 for px in 0..pixel_count {
                     let c_ab = p_ab.coherence[px];
                     let c_bc = p_bc.coherence[px];
@@ -2753,8 +2838,9 @@ pub fn compute_wrapped_phase_triplet_closure(
                     if !ph_ab.is_finite() || !ph_bc.is_finite() || !ph_ac.is_finite() {
                         continue;
                     }
-                    let raw_diff = sign_ab * f64::from(ph_ab) + sign_bc * f64::from(ph_bc)
-                        - sign_ac * f64::from(ph_ac);
+                    let raw_diff = sign_ab * (f64::from(ph_ab) - ref_ab)
+                        + sign_bc * (f64::from(ph_bc) - ref_bc)
+                        - sign_ac * (f64::from(ph_ac) - ref_ac);
                     let wrapped = wrap_phase_rad(raw_diff);
                     abs_closures.push(wrapped.abs());
                     sq_sum += wrapped * wrapped;
@@ -3359,7 +3445,7 @@ pub fn compute_sbas_dir_phase_closure_qc(
             best_ref_px = Some((px, min_coh));
         }
     }
-    if let Some((ref_px, _)) = best_ref_px {
+    let has_global_ref = if let Some((ref_px, _)) = best_ref_px {
         for entry in &mut loaded {
             let ref_phase = entry.phase[ref_px];
             for val in &mut entry.phase {
@@ -3368,7 +3454,10 @@ pub fn compute_sbas_dir_phase_closure_qc(
                 }
             }
         }
-    }
+        true
+    } else {
+        false
+    };
 
     let borrowed: Vec<PhaseClosurePairInput<'_>> = loaded
         .iter()
@@ -3382,7 +3471,9 @@ pub fn compute_sbas_dir_phase_closure_qc(
             is_unwrapped: true,
         })
         .collect();
-    compute_wrapped_phase_triplet_closure(&borrowed).map(Some)
+    // When no single global pixel is coherent across all pairs simultaneously,
+    // fall back to deterministic per-triplet spatial re-referencing.
+    compute_wrapped_phase_triplet_closure_internal(&borrowed, !has_global_ref).map(Some)
 }
 
 #[cfg(test)]
@@ -4317,5 +4408,153 @@ Unwrapping type: rust_costantini_mcf\n";
             },
         ]);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn wrapped_phase_triplet_closure_per_triplet_rereferencing_handles_disjoint_masks_and_seed_offsets(
+    ) {
+        // 4-epoch network with NO global coherent pixel across all 6 pairs (disjoint masks:
+        // top half coherent for triangle (0,1,2) & (0,1,3); bottom half coherent for (1,2,3) & (0,2,3))
+        // AND arbitrary non-2*pi per-pair unwrapping seed constants.
+        let grid = test_phase_grid(20, 20); // 400 pixels; top 200 and bottom 200 each > 100
+        let n = grid.width * grid.height;
+        let mut coh_top = vec![0.10f32; n];
+        for c in coh_top.iter_mut().take(200) {
+            *c = 0.85;
+        }
+        let mut coh_bot = vec![0.10f32; n];
+        for c in coh_bot.iter_mut().skip(200) {
+            *c = 0.85;
+        }
+        let coh_all = vec![0.85f32; n];
+
+        // True consistent unwrapped phases + arbitrary per-pair seed constants:
+        // Without per-triplet re-referencing, seed_01 + seed_12 - seed_02 = +1.77 rad would false-alarm!
+        let p01 = vec![0.20f32 + 1.13f32; n];
+        let p12 = vec![0.35f32 - 0.61f32; n];
+        let p02 = vec![0.55f32 - 1.25f32; n];
+        let p23 = vec![0.40f32 + 0.88f32; n];
+        let p13 = vec![0.75f32 + 2.04f32; n];
+        let p03 = vec![0.95f32 - 0.91f32; n];
+
+        let pairs_clean = [
+            PhaseClosurePairInput {
+                pair_id: "0_1".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250113".to_string(),
+                grid: grid.clone(),
+                phase: &p01,
+                coherence: &coh_top,
+                is_unwrapped: true,
+            },
+            PhaseClosurePairInput {
+                pair_id: "1_2".to_string(),
+                reference_date: "20250113".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: grid.clone(),
+                phase: &p12,
+                coherence: &coh_all,
+                is_unwrapped: true,
+            },
+            PhaseClosurePairInput {
+                pair_id: "0_2".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: grid.clone(),
+                phase: &p02,
+                coherence: &coh_all,
+                is_unwrapped: true,
+            },
+            PhaseClosurePairInput {
+                pair_id: "2_3".to_string(),
+                reference_date: "20250125".to_string(),
+                secondary_date: "20250206".to_string(),
+                grid: grid.clone(),
+                phase: &p23,
+                coherence: &coh_bot,
+                is_unwrapped: true,
+            },
+            PhaseClosurePairInput {
+                pair_id: "1_3".to_string(),
+                reference_date: "20250113".to_string(),
+                secondary_date: "20250206".to_string(),
+                grid: grid.clone(),
+                phase: &p13,
+                coherence: &coh_bot,
+                is_unwrapped: true,
+            },
+            PhaseClosurePairInput {
+                pair_id: "0_3".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250206".to_string(),
+                grid: grid.clone(),
+                phase: &p03,
+                coherence: &coh_bot,
+                is_unwrapped: true,
+            },
+        ];
+
+        // Global coherent pixel does not exist (coh_top and coh_bot are disjoint).
+        let clean = compute_wrapped_phase_triplet_closure_rereferenced(&pairs_clean)
+            .expect("per-triplet re-referenced closure");
+        assert!(clean.triplets_evaluated >= 3);
+        assert!(
+            !clean.exceeds_threshold,
+            "pair-specific seed offsets must cancel under per-triplet re-referencing: {clean:?}"
+        );
+        assert!(clean.phase_closure_median_rad.unwrap() < 1e-5);
+
+        // Now inject a spatially varying +1.4 rad non-closure patch (120 of 200 top pixels) in 0_1
+        // while keeping pixel 0 (highest coherence 0.99 reference pixel) uncorrupted.
+        let mut p01_corrupt = p01.clone();
+        let mut coh_top_anchor = coh_top.clone();
+        coh_top_anchor[0] = 0.99;
+        for v in p01_corrupt.iter_mut().take(190).skip(70) {
+            *v += 1.40;
+        }
+        let mut pairs_bad = pairs_clean;
+        pairs_bad[0].phase = &p01_corrupt;
+        pairs_bad[0].coherence = &coh_top_anchor;
+        let bad = compute_wrapped_phase_triplet_closure_rereferenced(&pairs_bad)
+            .expect("corrupted re-referenced closure");
+        assert!(bad.exceeds_threshold);
+        assert!(bad.max_triplet_closure_median_rad.unwrap() > 1.0);
+        assert!(bad.bad_pair_rankings.iter().any(|r| r.pair_id == "0_1"));
+    }
+
+    #[test]
+    fn publish_or_clear_phase_closure_qc_removes_stale_file_on_loop_free_rerun() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_stale_pc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pc_path = base.join(SBAS_PHASE_CLOSURE_QC_FILENAME);
+        let dummy_qc = PhaseClosureQcReport {
+            coherence_threshold: 0.3,
+            min_valid_pixels: 100,
+            closure_threshold_rad: 0.5,
+            triplets_found: 1,
+            triplets_evaluated: 1,
+            triplets_skipped_low_pixels: 0,
+            phase_closure_median_rad: Some(0.95),
+            max_triplet_closure_median_rad: Some(0.95),
+            phase_closure_valid_pixels: 250,
+            unwrapped_2pi_anomaly_triplets: 0,
+            exceeds_threshold: true,
+            worst_triplets: Vec::new(),
+            bad_pair_rankings: Vec::new(),
+        };
+        publish_or_clear_phase_closure_qc(&base, Some(&dummy_qc), None).unwrap();
+        assert!(pc_path.is_file());
+
+        // Loop-free re-run passes None -> stale phase_closure_qc.json must be removed.
+        publish_or_clear_phase_closure_qc(&base, None, None).unwrap();
+        assert!(!pc_path.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

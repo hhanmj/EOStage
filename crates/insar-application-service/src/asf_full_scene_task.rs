@@ -12,7 +12,7 @@ use insar_core::{
 };
 use insar_download::{
     evaluate_burst_stack_sync, extract_burst_timing_metadata, BurstSyncPairAssessment,
-    BurstTimingMetadata,
+    BurstTimingMetadata, BurstTimingSource, S1_SAME_OVERPASS_GAP_S,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -687,13 +687,14 @@ pub struct S1StackPreflightReport {
     pub warnings: Vec<String>,
 }
 
-fn parse_s1_acquisition_date(raw: &str) -> Option<NaiveDate> {
+fn parse_s1_acquisition_timestamp(raw: &str) -> (Option<DateTime<Utc>>, Option<NaiveDate>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return (None, None);
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc).date_naive());
+        let utc = dt.with_timezone(&Utc);
+        return (Some(utc), Some(utc.date_naive()));
     }
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
@@ -702,20 +703,115 @@ fn parse_s1_acquisition_date(raw: &str) -> Option<NaiveDate> {
         "%Y%m%dT%H%M%SZ",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(ndt.date());
+            let utc = DateTime::from_naive_utc_and_offset(ndt, Utc);
+            return (Some(utc), Some(utc.date_naive()));
         }
     }
     if let Some(prefix) = trimmed.get(..10) {
         if let Ok(date) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
-            return Some(date);
+            return (None, Some(date));
         }
     }
     if let Some(prefix) = trimmed.get(..8) {
         if let Ok(date) = NaiveDate::parse_from_str(prefix, "%Y%m%d") {
-            return Some(date);
+            return (None, Some(date));
         }
     }
-    None
+    (None, None)
+}
+
+fn duration_seconds_utc(later: DateTime<Utc>, earlier: DateTime<Utc>) -> Option<f64> {
+    let delta = later.signed_duration_since(earlier);
+    if let Some(nanos) = delta.num_nanoseconds() {
+        return Some((nanos as f64) * 1e-9);
+    }
+    delta
+        .num_microseconds()
+        .map(|micros| (micros as f64) * 1e-6)
+}
+
+struct TrackOverpassCluster<'a> {
+    anchor_date: NaiveDate,
+    start_ts: Option<DateTime<Utc>>,
+    covered_dates: HashSet<NaiveDate>,
+    slices: Vec<&'a S1StackPreflightCandidate>,
+}
+
+type TrackCandidateEntry<'a> = (
+    &'a S1StackPreflightCandidate,
+    Option<DateTime<Utc>>,
+    NaiveDate,
+);
+
+/// Clusters granules on the same relative orbit into unique orbital overpasses.
+///
+/// Granules with full UTC timestamps separated by `<= S1_SAME_OVERPASS_GAP_S` (30 min,
+/// well below one 98.7 min revolution) belong to the same overpass anchored to the pass
+/// start date, preventing UTC-midnight overpasses (`23:59:50Z` + `00:00:15Z`) from being
+/// falsely split into two unique dates.
+fn cluster_track_overpasses<'a>(
+    entries: &[TrackCandidateEntry<'a>],
+) -> Vec<TrackOverpassCluster<'a>> {
+    let mut with_ts: Vec<(DateTime<Utc>, &'a S1StackPreflightCandidate)> = Vec::new();
+    let mut date_only: BTreeMap<NaiveDate, Vec<&'a S1StackPreflightCandidate>> = BTreeMap::new();
+    for &(cand, ts_opt, date) in entries {
+        if let Some(ts) = ts_opt {
+            with_ts.push((ts, cand));
+        } else {
+            date_only.entry(date).or_default().push(cand);
+        }
+    }
+    with_ts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.scene_id.cmp(&b.1.scene_id)));
+
+    let mut clusters: Vec<TrackOverpassCluster<'a>> = Vec::new();
+    for (ts, cand) in with_ts {
+        let d = ts.date_naive();
+        let belongs_to_last = clusters.last().is_some_and(|c| {
+            c.start_ts.is_some_and(|start| {
+                duration_seconds_utc(ts, start).is_some_and(|dt| dt <= S1_SAME_OVERPASS_GAP_S)
+            })
+        });
+        if belongs_to_last {
+            if let Some(last) = clusters.last_mut() {
+                last.covered_dates.insert(d);
+                last.slices.push(cand);
+            }
+        } else {
+            let mut covered_dates = HashSet::new();
+            covered_dates.insert(d);
+            clusters.push(TrackOverpassCluster {
+                anchor_date: d,
+                start_ts: Some(ts),
+                covered_dates,
+                slices: vec![cand],
+            });
+        }
+    }
+
+    for (date, slices) in date_only {
+        if let Some(existing) = clusters
+            .iter_mut()
+            .find(|c| c.covered_dates.contains(&date))
+        {
+            existing.slices.extend(slices);
+        } else {
+            let mut covered_dates = HashSet::new();
+            covered_dates.insert(date);
+            clusters.push(TrackOverpassCluster {
+                anchor_date: date,
+                start_ts: None,
+                covered_dates,
+                slices,
+            });
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        a.anchor_date
+            .cmp(&b.anchor_date)
+            .then_with(|| a.start_ts.cmp(&b.start_ts))
+    });
+    clusters
 }
 
 fn map_pass_direction(raw: Option<&str>) -> Option<PassDirection> {
@@ -729,16 +825,16 @@ fn map_pass_direction(raw: Option<&str>) -> Option<PassDirection> {
     }
 }
 
-/// Evaluates Sentinel-1 pre-download stack eligibility by deduplicating same-day
-/// multi-slice granules per `(relative_orbit, acquisition_date)`, ranking candidate
-/// tracks by descending `unique_dates` (tie-breaking by AOI coverage and temporal span),
-/// computing pair-level TOPS burst azimuth synchronization deltas, and feeding
-/// `burst_start_delta_ms` directly into `PHY-SAR-005`.
+/// Evaluates Sentinel-1 pre-download stack eligibility by clustering same-overpass
+/// multi-slice granules per `relative_orbit` (`<= 30 min` temporal gap, midnight-safe),
+/// ranking candidate tracks by descending `unique_dates` (tie-breaking by AOI coverage
+/// and temporal span), computing pair-level TOPS burst azimuth synchronization deltas
+/// from authoritative ANX timing, and feeding `burst_start_delta_ms` into `PHY-SAR-005`.
 pub fn evaluate_s1_stack_preflight(
     candidates: &[S1StackPreflightCandidate],
 ) -> S1StackPreflightReport {
     let mut warnings = Vec::new();
-    let mut by_track: BTreeMap<u32, Vec<(&S1StackPreflightCandidate, NaiveDate)>> = BTreeMap::new();
+    let mut by_track: BTreeMap<u32, Vec<TrackCandidateEntry<'_>>> = BTreeMap::new();
 
     for cand in candidates {
         if cand.relative_orbit == 0 {
@@ -748,7 +844,8 @@ pub fn evaluate_s1_stack_preflight(
             ));
             continue;
         }
-        let Some(date) = parse_s1_acquisition_date(&cand.acquisition_datetime) else {
+        let (ts_opt, Some(date)) = parse_s1_acquisition_timestamp(&cand.acquisition_datetime)
+        else {
             warnings.push(format!(
                 "Skipped Sentinel-1 candidate '{}' with unparseable acquisition_datetime '{}'.",
                 cand.scene_id, cand.acquisition_datetime
@@ -758,17 +855,16 @@ pub fn evaluate_s1_stack_preflight(
         by_track
             .entry(cand.relative_orbit)
             .or_default()
-            .push((cand, date));
+            .push((cand, ts_opt, date));
     }
 
     let mut track_rankings: Vec<S1TrackRanking> = Vec::with_capacity(by_track.len());
     for (&relative_orbit, entries) in &by_track {
-        let mut by_date: BTreeMap<NaiveDate, Vec<&S1StackPreflightCandidate>> = BTreeMap::new();
+        let clusters = cluster_track_overpasses(entries);
         let mut estimated_download_bytes = 0u64;
         let mut pass_direction: Option<String> = None;
 
-        for (cand, date) in entries {
-            by_date.entry(*date).or_default().push(*cand);
+        for (cand, _, _) in entries {
             estimated_download_bytes =
                 estimated_download_bytes.saturating_add(cand.file_size_bytes);
             if pass_direction.is_none() {
@@ -780,16 +876,16 @@ pub fn evaluate_s1_stack_preflight(
             }
         }
 
-        let unique_dates_count = by_date.len();
+        let unique_dates_count = clusters.len();
         let raw_granule_count = entries.len();
         let deduplicated_same_day_slices = raw_granule_count.saturating_sub(unique_dates_count);
 
         let mut daily_cov_sum = 0.0f64;
         let mut daily_cov_count = 0usize;
-        for day_slices in by_date.values() {
+        for cluster in &clusters {
             let mut slice_cov_sum = 0.0f64;
             let mut has_cov = false;
-            for slice in day_slices {
+            for slice in &cluster.slices {
                 if let Some(cov) = slice.aoi_coverage_ratio.filter(|v| v.is_finite()) {
                     slice_cov_sum += cov.clamp(0.0, 1.0);
                     has_cov = true;
@@ -806,12 +902,12 @@ pub fn evaluate_s1_stack_preflight(
             0.0
         };
 
-        let unique_dates: Vec<String> = by_date
-            .keys()
-            .map(|d| d.format("%Y-%m-%d").to_string())
+        let unique_dates: Vec<String> = clusters
+            .iter()
+            .map(|c| c.anchor_date.format("%Y-%m-%d").to_string())
             .collect();
-        let earliest = by_date.keys().next().copied();
-        let latest = by_date.keys().next_back().copied();
+        let earliest = clusters.first().map(|c| c.anchor_date);
+        let latest = clusters.last().map(|c| c.anchor_date);
         let temporal_span_days = match (earliest, latest) {
             (Some(lo), Some(hi)) => hi.signed_duration_since(lo).num_days().max(0) as f64,
             _ => 0.0,
@@ -874,7 +970,7 @@ pub fn evaluate_s1_stack_preflight(
 
     let timing_inputs: Vec<BurstTimingMetadata> = selected_entries
         .iter()
-        .map(|(cand, date)| BurstTimingMetadata {
+        .map(|(cand, _, date)| BurstTimingMetadata {
             scene_id: cand.scene_id.clone(),
             acquisition_date: date.format("%Y-%m-%d").to_string(),
             relative_orbit: Some(cand.relative_orbit),
@@ -899,12 +995,12 @@ pub fn evaluate_s1_stack_preflight(
     let pass_dir = map_pass_direction(best_track.pass_direction.as_deref());
     let common_pol = selected_entries
         .iter()
-        .find_map(|(c, _)| c.polarization.clone());
+        .find_map(|(c, _, _)| c.polarization.clone());
     // Always preserve per-candidate pass_direction and polarization so PHY-SAR-001/004
     // are never masked when pair-level burst sync assessments are present.
     let mut sar_scenes: Vec<SarSceneMeta> = selected_entries
         .iter()
-        .map(|(cand, _)| SarSceneMeta {
+        .map(|(cand, _, _)| SarSceneMeta {
             scene_id: cand.scene_id.clone(),
             pass_direction: map_pass_direction(cand.pass_direction.as_deref()),
             relative_orbit: Some(cand.relative_orbit),
@@ -917,12 +1013,12 @@ pub fn evaluate_s1_stack_preflight(
         })
         .collect();
     for assessment in &burst_sync_assessments {
-        // Gate hard PHY-SAR-005 blocking to ANX-derived burst timing or burst-identified
-        // granules so full-scene SLC UTC slice jitter does not trigger false hard blocks.
-        let is_authoritative_burst_timing = assessment.timing_source
-            != insar_download::BurstTimingSource::UtcRepeatCycleResidual
-            || assessment.relative_burst_id.is_some()
-            || assessment.subswath.is_some();
+        // Strictly require co-located burst identity AND authoritative ANX timing.
+        let is_authoritative_burst_timing = assessment.relative_burst_id.is_some()
+            && matches!(
+                assessment.timing_source,
+                BurstTimingSource::AzimuthAnxTime | BurstTimingSource::UtcMinusAscendingNode
+            );
         if is_authoritative_burst_timing {
             sar_scenes.push(SarSceneMeta {
                 scene_id: format!(
@@ -1448,5 +1544,172 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule_id == "PHY-SAR-004"));
+    }
+
+    #[test]
+    fn s1_preflight_extracts_real_recorded_cmr_azimuth_anx_time_and_passes_sub_ms_stack() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../insar-provider/tests/fixtures/asf/burst/sentinel-1-bursts-recorded-2026-10-20.json",
+        );
+        let raw_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path).expect("read recorded ASF burst fixture"),
+        )
+        .expect("parse recorded ASF burst fixture");
+        let items = raw_json
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("items array");
+
+        // Build frozen SnapshotItems preserving /native_metadata/raw_authority/umm/AdditionalAttributes
+        // for VV epochs of burst 055_116132_IW1 (real UTC drifts 340..478 ms while true |d_ANX| < 1 ms).
+        let mut snapshots = Vec::new();
+        for entry in items {
+            let Some(umm) = entry.get("umm").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(meta) = entry.get("meta").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(attrs) = umm.get("AdditionalAttributes").and_then(Value::as_array) else {
+                continue;
+            };
+            let attr_val = |name: &str| -> Option<String> {
+                attrs.iter().find_map(|a| {
+                    let obj = a.as_object()?;
+                    if obj.get("Name").and_then(Value::as_str)? == name {
+                        obj.get("Values")?
+                            .as_array()?
+                            .first()?
+                            .as_str()
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if attr_val("BURST_ID_FULL").as_deref() != Some("055_116132_IW1")
+                || attr_val("POLARIZATION").as_deref() != Some("VV")
+            {
+                continue;
+            }
+            let native_id = meta
+                .get("native-id")
+                .and_then(Value::as_str)
+                .expect("native-id")
+                .to_owned();
+            let begin_dt = umm
+                .get("TemporalExtent")
+                .and_then(|t| t.get("RangeDateTime"))
+                .and_then(|r| r.get("BeginningDateTime"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut metadata = Map::new();
+            metadata.insert("scene_id".to_owned(), Value::String(native_id.clone()));
+            metadata.insert(
+                "flight_direction".to_owned(),
+                Value::String(attr_val("ASCENDING_DESCENDING").unwrap_or_default()),
+            );
+            metadata.insert("polarization".to_owned(), Value::String("VV".to_owned()));
+            metadata.insert(
+                "native_metadata".to_owned(),
+                serde_json::json!({
+                    "raw_authority": {
+                        "meta": meta,
+                        "umm": umm,
+                    }
+                }),
+            );
+            snapshots.push(SnapshotItem {
+                item_id: native_id.clone(),
+                provider_id: "asf.catalog".to_owned(),
+                display_name: native_id,
+                acquisition_datetime: begin_dt,
+                footprint_geojson: None,
+                metadata,
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            });
+        }
+
+        assert_eq!(snapshots.len(), 4, "expected 4 VV dates for 055_116132_IW1");
+        let report = evaluate_s1_snapshot_stack_preflight(&snapshots);
+        assert!(report.eligible, "real synchronized burst stack must pass");
+        assert_eq!(report.selected_track, Some(55));
+        assert_eq!(report.unique_dates_count, 4);
+        assert!(report.burst_sync_warnings.is_empty());
+        assert!(report.physics_guard_report.passed);
+        assert!(!report.burst_sync_assessments.is_empty());
+        let max_dt = report
+            .max_burst_start_delta_ms
+            .expect("measured ANX delta from CMR UMM AdditionalAttributes");
+        assert!(
+            max_dt < 1.0,
+            "expected true |d_ANX| < 1.0 ms (not raw UTC 340+ ms), got {max_dt}"
+        );
+    }
+
+    #[test]
+    fn s1_preflight_clusters_utc_midnight_overpass_and_never_false_blocks_full_scene_slc() {
+        // Single overpass straddling UTC midnight (23:59:50Z and 00:00:15Z -> 25 s apart):
+        // must count as 1 unique acquisition pass, NOT 2!
+        let single_midnight_pass = vec![
+            s1_candidate(
+                "S1A_MID_SLICE1",
+                128,
+                "2025-01-01T23:59:50Z",
+                None,
+                0.55,
+                100_000,
+            ),
+            s1_candidate(
+                "S1A_MID_SLICE2",
+                128,
+                "2025-01-02T00:00:15Z",
+                None,
+                0.50,
+                100_000,
+            ),
+        ];
+        let single_report = evaluate_s1_stack_preflight(&single_midnight_pass);
+        assert!(!single_report.eligible);
+        assert_eq!(single_report.unique_dates_count, 1);
+        assert_eq!(
+            single_report.track_rankings[0].deduplicated_same_day_slices,
+            1
+        );
+        assert_eq!(
+            single_report.track_rankings[0].unique_dates,
+            vec!["2025-01-01".to_owned()]
+        );
+
+        // Full-scene SLC stack with beam_swath="IW", no relative_burst_id, no ANX time,
+        // and realistic 1.5 s UTC slice jitter across two midnight-crossing passes 12 days apart:
+        // must count as 2 unique dates (not 4) and MUST NOT false-block via PHY-SAR-005!
+        let mk_full_slc = |id: &str, dt: &str| S1StackPreflightCandidate {
+            scene_id: id.to_owned(),
+            relative_orbit: 128,
+            acquisition_datetime: dt.to_owned(),
+            pass_direction: Some("DESCENDING".to_owned()),
+            polarization: Some("VV".to_owned()),
+            subswath: Some("IW".to_owned()),
+            relative_burst_id: None,
+            azimuth_anx_time_s: None,
+            ascending_node_utc: None,
+            aoi_coverage_ratio: Some(0.55),
+            file_size_bytes: 4_000_000_000,
+        };
+        let full_slc_report = evaluate_s1_stack_preflight(&[
+            mk_full_slc("S1A_P1_S1", "2025-01-01T23:59:50.100Z"),
+            mk_full_slc("S1A_P1_S2", "2025-01-02T00:00:15.100Z"),
+            mk_full_slc("S1A_P2_S1", "2025-01-13T23:59:51.600Z"),
+            mk_full_slc("S1A_P2_S2", "2025-01-14T00:00:16.600Z"),
+        ]);
+        assert!(full_slc_report.eligible);
+        assert_eq!(full_slc_report.unique_dates_count, 2);
+        assert!(full_slc_report.burst_sync_assessments.is_empty());
+        assert!(full_slc_report.max_burst_start_delta_ms.is_none());
+        assert!(full_slc_report.burst_sync_warnings.is_empty());
+        assert!(full_slc_report.physics_guard_report.passed);
     }
 }

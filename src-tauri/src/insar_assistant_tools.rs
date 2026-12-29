@@ -2763,6 +2763,13 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                     let proj_root = Path::new(&insp.manifest.root_dir);
                     if is_safe_dir(proj_root) {
                         let mut local_pc_candidates = vec![
+                            proj_root
+                                .join("03_Ifg_Stacks")
+                                .join("local_sbas_stack")
+                                .join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
+                            proj_root
+                                .join("03_Ifg_Stacks")
+                                .join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
                             proj_root.join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
                             proj_root
                                 .join("02_Interferograms")
@@ -2771,7 +2778,12 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                                 .join("03_SBAS")
                                 .join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
                         ];
-                        for parent_rel in ["02_Interferograms", "03_SBAS", "03_SBAS_Stacks"] {
+                        for parent_rel in [
+                            "03_Ifg_Stacks",
+                            "02_Interferograms",
+                            "03_SBAS",
+                            "03_SBAS_Stacks",
+                        ] {
                             let parent_dir = proj_root.join(parent_rel);
                             if is_safe_dir(&parent_dir) {
                                 if let Ok(entries) = fs::read_dir(&parent_dir) {
@@ -7011,6 +7023,66 @@ mod tests {
         );
         assert_eq!(res["ok"], true);
         assert!(res["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"));
+
+        // 5. Canonical local SBAS directory `03_Ifg_Stacks/local_sbas_stack/phase_closure_qc.json`
+        // is discovered by insar_project_inspect_qc even when linked_mintpy_workspace_dir is None.
+        let sbas_proj_dir = base.join("local_sbas_only_proj");
+        fs::create_dir_all(sbas_proj_dir.join("03_Ifg_Stacks/local_sbas_stack")).unwrap();
+        fs::write(
+            sbas_proj_dir.join("03_Ifg_Stacks/local_sbas_stack/phase_closure_qc.json"),
+            serde_json::to_vec_pretty(&json!({
+                "phase_closure_median_rad": 0.85,
+                "max_triplet_closure_median_rad": 1.12,
+                "phase_closure_valid_pixels": 280,
+                "triplets_evaluated": 2,
+                "worst_triplets": [
+                    {
+                        "epochs": ["20250101", "20250113", "20250125"],
+                        "pairs": ["20250101_20250113", "20250113_20250125", "20250101_20250125"],
+                        "median_abs_closure_rad": 1.12,
+                        "valid_pixels": 280,
+                        "exceeds_threshold": true
+                    }
+                ],
+                "bad_pair_rankings": [
+                    {
+                        "pair_id": "20250101_20250113",
+                        "high_closure_triplet_count": 2,
+                        "total_triplet_count": 2,
+                        "high_closure_fraction": 1.0,
+                        "max_triplet_closure_rad": 1.12
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sbas_proj = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "LocalSbasCanonicalDir".to_owned(),
+                root_dir: sbas_proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let sbas_res = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": sbas_proj.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(sbas_res["ok"], true);
+        assert!(sbas_res["findings"]
             .as_array()
             .unwrap()
             .iter()
