@@ -2508,15 +2508,29 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                         {!compact &&
                           !isGacosWebform &&
                           !isIndependentOrbit &&
+                          !isBurstTask &&
                           item.status === "completed" &&
                           typeof item.destination === "string" &&
                           item.destination.trim().length > 0 &&
-                          /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(item.destination.trim()) &&
-                          !/\.SAFE\.zip$/i.test(item.destination.trim()) &&
-                          !/^S1[ABCD]_IW_/i.test(item.destination.trim().split(/[\\/]/).pop() || "") && (() => {
+                          (() => {
+                            const destPath = item.destination!.trim();
+                            const fileName = destPath.split(/[\\/]/).pop() || "";
+                            const isSupportedExt =
+                              /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(
+                                destPath,
+                              );
+                            // Exclude slant-range complex Sentinel-1 SLC / Burst radar TIFFs
+                            // and .SAFE.zip archives that have no geographic CRS/bounds for direct map preview.
+                            const isNonGeoSarProduct =
+                              /\.SAFE\.zip$/i.test(destPath) ||
+                              /^S1[ABCD]_IW_/i.test(fileName) ||
+                              /^S1[ABCD]?_\d+_IW\d_/i.test(fileName) ||
+                              /-BURST\b/i.test(destPath) ||
+                              /_BURST(?:\.|_|$)/i.test(fileName) ||
+                              /_SLC_/i.test(fileName);
+                            if (!isSupportedExt || isNonGeoSarProduct) return null;
                             const loadKey = item.item_id || item.scene_id;
                             const isLoadingToMap = loadingMapItemKey === loadKey;
-                            const destPath = item.destination!.trim();
                             return (
                               <button
                                 type="button"

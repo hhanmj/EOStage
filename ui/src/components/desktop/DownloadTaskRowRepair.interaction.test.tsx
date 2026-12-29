@@ -2367,3 +2367,170 @@ test("DownloadTaskRow renders real total size instead of 总量未知 for runnin
   );
   nisarView.unmount();
 });
+
+test("DownloadTaskRow hides Load-to-Map button on S1 Burst/SLC complex TIFFs while keeping it for DEM and vectors", async () => {
+  const burstTask: ApplicationTask = {
+    task_id: "burst-no-map-btn",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    status: "completed",
+    done_bytes: 150_000_000,
+    total_bytes: 150_000_000,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const nonBurstSlcTask: ApplicationTask = {
+    task_id: "slc-no-map-btn",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SENTINEL-1",
+    status: "completed",
+    done_bytes: 200_000_000,
+    total_bytes: 200_000_000,
+    items_count: 2,
+    completed_items_count: 2,
+  };
+  const demTask: ApplicationTask = {
+    task_id: "dem-with-map-btn",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "OpenTopography",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 12_000_000,
+    total_bytes: 12_000_000,
+    items_count: 2,
+    completed_items_count: 2,
+  };
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { task_id: string }) => {
+        const itemsByTask: Record<string, Array<{ id: string; name: string; dest: string }>> = {
+          "burst-no-map-btn": [
+            {
+              id: "burst-tiff-0",
+              name: "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST",
+              dest: "/downloads/T062_DESC/0.tiff",
+            },
+          ],
+          "slc-no-map-btn": [
+            {
+              id: "slc-burst-name",
+              name: "S1_083951_IW3_20261201T120000_VV_ABCD_BURST",
+              dest: "/downloads/S1_083951_IW3_20261201T120000_VV_ABCD_BURST.tiff",
+            },
+            {
+              id: "slc-dash-burst",
+              name: "SOME_SCENE_SLC_ITEM",
+              dest: "/downloads/S1A_20261201_SLC_VV.tiff",
+            },
+          ],
+          "dem-with-map-btn": [
+            {
+              id: "dem-tif-1",
+              name: "COP30_N31_E117",
+              dest: "/downloads/COP30_N31_E117.tif",
+            },
+            {
+              id: "vec-geojson-1",
+              name: "study_area",
+              dest: "/downloads/study_area.geojson",
+            },
+          ],
+        };
+        const rows = itemsByTask[req.task_id] ?? [];
+        return {
+          ok: true,
+          page: {
+            task_id: req.task_id,
+            revision: 1,
+            page_index: 0,
+            page_size: 100,
+            total_count: rows.length,
+            source_total_bytes: rows.length * 10_000_000,
+            network_bytes_received: rows.length * 10_000_000,
+            items: rows.map((row, ordinal) => ({
+              ordinal,
+              item: {
+                item_id: row.id,
+                provider_id: "asf.catalog",
+                display_name: row.name,
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 10_000_000,
+              total_bytes: 10_000_000,
+              source_total_bytes: 10_000_000,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: row.dest,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+            })),
+          },
+        };
+      },
+    } as never,
+  });
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={burstTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(burstView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(burstView.queryAllByLabelText("S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST").length > 0);
+  });
+  assert.equal(burstView.queryByTestId("scene-load-to-map-btn"), null);
+  burstView.unmount();
+
+  const slcView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={nonBurstSlcTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(slcView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(slcView.queryAllByLabelText("SOME_SCENE_SLC_ITEM").length > 0);
+  });
+  assert.equal(slcView.queryAllByTestId("scene-load-to-map-btn").length, 0);
+  slcView.unmount();
+
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={demTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(demView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.equal(
+      demView.queryAllByTestId("scene-load-to-map-btn").length,
+      2,
+      `Expected 2 Load-to-Map buttons for DEM .tif + GeoJSON, got text: ${demView.container.textContent}`,
+    );
+  });
+  demView.unmount();
+});
