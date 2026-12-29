@@ -2324,6 +2324,8 @@ struct BuiltinSkillManifestEntry {
     #[serde(default)]
     name_zh: String,
     #[serde(default)]
+    discipline: String,
+    #[serde(default)]
     slash_command: String,
     #[serde(default)]
     files: Vec<BuiltinSkillManifestFile>,
@@ -2488,19 +2490,22 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         .unwrap_or_default();
     // Deduplicate skills deterministically with strict precedence:
     // custom (2) > plugin (1, sorted by plugin.id ascending) > builtin (0).
-    // Iterating the BTreeMap emits exactly one authoritative entry per skill_id
-    // in stable byte-identical order to maximize prompt-cache hit rate.
-    let mut resolved_skills: std::collections::BTreeMap<String, (u8, String)> =
+    // Group resolved entries by L1 domain category in fixed rank order with a
+    // bounded character budget to preserve prompt-cache stability.
+    const AVAILABLE_SKILLS_MAX_CHARS: usize = 8192;
+    const AVAILABLE_SKILL_DESC_MAX_CHARS: usize = 160;
+    let mut resolved_skills: std::collections::BTreeMap<String, (u8, (u8, &'static str), String)> =
         std::collections::BTreeMap::new();
     for skill in builtin_skill_entries() {
         if disabled_skills.contains(&skill.id) {
             continue;
         }
+        let category = l1_skill_category(&skill.discipline);
         let line = format!(
             "- `{}` ({}, {})\n",
             skill.id, skill.name_zh, skill.slash_command
         );
-        resolved_skills.insert(skill.id.clone(), (0, line));
+        resolved_skills.insert(skill.id.clone(), (0, category, line));
     }
     if let Some(data_dir) = app_data_dir {
         if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
@@ -2522,18 +2527,20 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
                         // matching resolve_skill_dir_and_source.
                         if resolved_skills
                             .get(&skill.id)
-                            .is_some_and(|(prio, _)| *prio >= 1)
+                            .is_some_and(|(prio, _, _)| *prio >= 1)
                         {
                             continue;
                         }
                         let safe_name = insar_agent::history::outbound_text(skill.name.trim());
-                        let safe_desc =
-                            insar_agent::history::outbound_text(skill.description.trim());
+                        let safe_desc = truncate_skill_summary(
+                            &insar_agent::history::outbound_text(skill.description.trim()),
+                            AVAILABLE_SKILL_DESC_MAX_CHARS,
+                        );
                         let line = format!(
                             "- `{}` ({}, resolved_source=plugin:{}): {}\n",
                             skill.id, safe_name, plugin.id, safe_desc
                         );
-                        resolved_skills.insert(skill.id, (1, line));
+                        resolved_skills.insert(skill.id, (1, l1_skill_category("plugin"), line));
                     }
                 }
             }
@@ -2546,21 +2553,105 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
             }
             let safe_name = insar_agent::history::outbound_text(custom.name.trim());
             let safe_slash = insar_agent::history::outbound_text(custom.slash_command.trim());
-            let safe_desc = insar_agent::history::outbound_text(custom.description.trim());
+            let safe_desc = truncate_skill_summary(
+                &insar_agent::history::outbound_text(custom.description.trim()),
+                AVAILABLE_SKILL_DESC_MAX_CHARS,
+            );
             let line = format!(
                 "- `{}` ({}, {}, resolved_source=custom): {}\n",
                 custom.id, safe_name, safe_slash, safe_desc
             );
-            resolved_skills.insert(custom.id, (2, line));
+            resolved_skills.insert(custom.id, (2, l1_skill_category("custom"), line));
         }
     }
-    prompt.push_str("<available_skills>\n");
-    prompt.push_str("需要专业遥感/InSAR/GIS/灾害规程时先调用 `skill_read(skill_id)`：\n");
-    for (_, (_, line)) in resolved_skills {
-        prompt.push_str(&line);
-    }
-    prompt.push_str("</available_skills>");
+    prompt.push_str(&render_grouped_available_skills(
+        &resolved_skills,
+        AVAILABLE_SKILLS_MAX_CHARS,
+    ));
     prompt
+}
+
+fn l1_skill_category(discipline: &str) -> (u8, &'static str) {
+    match discipline.trim() {
+        "insar-sar" => (0, "SAR & Remote Sensing"),
+        "gis-spatial" => (1, "GIS & Spatial Analysis"),
+        "earth-env" => (2, "Earth & Environmental Science"),
+        "skill-engineering" => (3, "Workflow & Skill Engineering"),
+        "plugin" => (4, "Plugin Skills"),
+        "custom" => (5, "Custom Skills"),
+        _ => (6, "Other Skills"),
+    }
+}
+
+fn truncate_skill_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+fn render_grouped_available_skills(
+    resolved_skills: &std::collections::BTreeMap<String, (u8, (u8, &'static str), String)>,
+    max_chars: usize,
+) -> String {
+    let mut grouped: std::collections::BTreeMap<(u8, &'static str), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for (_, category, line) in resolved_skills.values() {
+        grouped.entry(*category).or_default().push(line.as_str());
+    }
+    let total_skills = resolved_skills.len();
+    let mut body =
+        String::from("需要专业遥感/InSAR/GIS/灾害规程时先调用 `skill_read(skill_id)`：\n");
+    let mut body_chars = body.chars().count();
+    let mut emitted = 0usize;
+    let footer_reserve = 96usize;
+    let mut truncated = false;
+
+    for ((_, heading), lines) in grouped {
+        let heading_line = format!("### {heading}\n");
+        let heading_chars = heading_line.chars().count();
+        let mut heading_written = false;
+        for line in lines {
+            let line_chars = line.chars().count();
+            let extra = if heading_written {
+                line_chars
+            } else {
+                heading_chars + line_chars
+            };
+            let needs_reserve = emitted + 1 < total_skills;
+            let limit = if needs_reserve {
+                max_chars.saturating_sub(footer_reserve)
+            } else {
+                max_chars
+            };
+            if emitted > 0 && body_chars + extra > limit {
+                truncated = true;
+                break;
+            }
+            if !heading_written {
+                body.push_str(&heading_line);
+                body_chars += heading_chars;
+                heading_written = true;
+            }
+            body.push_str(line);
+            body_chars += line_chars;
+            emitted += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    let omitted = total_skills.saturating_sub(emitted);
+    if omitted > 0 {
+        body.push_str(&format!(
+            "- ... ({omitted} more skills omitted by char budget; call skill_read(skill_id) by id)\n"
+        ));
+    }
+    format!("<available_skills>\n{body}</available_skills>")
 }
 
 fn is_safe_skill_id(id: &str) -> bool {
@@ -12050,7 +12141,7 @@ data: [DONE]
         assert!(prompt.contains("Disaster Response Playbooks"));
 
         let manifest_skills = builtin_skill_entries();
-        assert_eq!(manifest_skills.len(), 29);
+        assert_eq!(manifest_skills.len(), 35);
         for skill in &manifest_skills {
             assert!(
                 prompt.contains(&format!("`{}`", skill.id)),
@@ -13086,7 +13177,7 @@ data: [DONE]
     #[test]
     fn six_textbook_skills_pass_outbound_nested_value_without_collapsing() {
         let entries = builtin_skill_entries();
-        assert_eq!(entries.len(), 29, "expected all 29 public builtin skills");
+        assert_eq!(entries.len(), 35, "expected all 35 public builtin skills");
         for entry in &entries {
             let skill_id = entry.id.as_str();
             let res = execute_skill_read(None, &json!({ "skill_id": skill_id }));
@@ -13498,6 +13589,71 @@ data: [DONE]
         assert!(sar_after[0].contains("resolved_source=plugin:a-plugin-first"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn available_skills_groups_by_l1_category_and_enforces_char_budget() {
+        let prompt = build_desktop_extension_system_prompt(None);
+        let catalog_slice = prompt
+            .split("<available_skills>")
+            .nth(1)
+            .and_then(|s| s.split("</available_skills>").next())
+            .expect("available_skills block");
+
+        let pos_sar = catalog_slice
+            .find("### SAR & Remote Sensing\n")
+            .expect("SAR & Remote Sensing L1 category header");
+        let pos_gis = catalog_slice
+            .find("### GIS & Spatial Analysis\n")
+            .expect("GIS & Spatial Analysis L1 category header");
+        let pos_earth = catalog_slice
+            .find("### Earth & Environmental Science\n")
+            .expect("Earth & Environmental Science L1 category header");
+        let pos_eng = catalog_slice
+            .find("### Workflow & Skill Engineering\n")
+            .expect("Workflow & Skill Engineering L1 category header");
+        assert!(
+            pos_sar < pos_gis && pos_gis < pos_earth && pos_earth < pos_eng,
+            "L1 categories must appear in deterministic canonical order"
+        );
+        assert!(
+            !catalog_slice.contains("more skills omitted"),
+            "all built-in skills should fit comfortably inside the default char budget"
+        );
+
+        let mut synthetic = std::collections::BTreeMap::new();
+        for idx in 0..12 {
+            let id = format!("demo-skill-{idx:02}");
+            let disc = match idx % 3 {
+                0 => "insar-sar",
+                1 => "gis-spatial",
+                _ => "earth-env",
+            };
+            let line = format!(
+                "- `{id}` (Demo Skill {idx:02}, /{id}): {}\n",
+                "x".repeat(40)
+            );
+            synthetic.insert(id, (0u8, l1_skill_category(disc), line));
+        }
+        let bounded = render_grouped_available_skills(&synthetic, 420);
+        let inner = bounded
+            .strip_prefix("<available_skills>\n")
+            .and_then(|s| s.strip_suffix("</available_skills>"))
+            .expect("wrapped in <available_skills>");
+        assert!(
+            inner.chars().count() <= 420,
+            "bounded catalog exceeded max_chars: {}",
+            inner.chars().count()
+        );
+        assert!(
+            inner.contains("more skills omitted by char budget"),
+            "bounded catalog must report omitted skills: {inner}"
+        );
+        assert_eq!(
+            bounded,
+            render_grouped_available_skills(&synthetic, 420),
+            "grouped catalog rendering must be deterministic"
+        );
     }
 
     #[test]

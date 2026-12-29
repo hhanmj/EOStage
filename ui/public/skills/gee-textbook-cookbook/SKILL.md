@@ -75,6 +75,12 @@ Deliver structured GEE outputs containing:
 2. Client/server safety checks (`maxPixels`, `tileScale`, chunking/export route, EECU guardrail notes).
 3. Data-layer provenance ledger and verification result (preflight sample stats, accuracy/Olofsson CI if classifying, or verified output file/task status).
 
+## Known Limitations
+
+- GEE server-side computations are subject to user memory limits, per-request timeouts, and EECU quotas; large continental analyses must be exported asynchronously rather than computed interactively via `getInfo()`.
+- Cloud-masking heuristics (`Cloud Score+`, `SCL`, `QA_PIXEL`) can misclassify bright snow, salt flats, or urban roofs as cloud and require visual QA against RGB quicklooks.
+- GEE default `EPSG:4326` scale projections and implicit nearest-neighbor reprojection can distort pixel areas unless explicit `crs` and `scale` parameters are specified on every reduction and export.
+
 ## Boundaries
 
 - **Auth prerequisites**: Any Earth Engine computation needs Earth Engine OAuth credentials and a Cloud project; the methodology guidance alone needs no credentials.
