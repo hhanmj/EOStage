@@ -8323,7 +8323,7 @@ fn single_plan_stages_working_aoi_set_before_search_start_without_stale_aoi() {
     f.host
         .send(
             &f.session,
-            "检索四川省 2026 年 9 月的 Sentinel-1 数据",
+            "检索四川省 2026 年 9 月的 Sentinel-1 SLC 数据",
             SendContext::default(),
         )
         .unwrap();
@@ -21209,4 +21209,423 @@ fn local_status_fast_path_end_to_end_uses_real_payloads_and_seals_runs() {
             .unwrap();
         assert_eq!(status, "completed", "run {rid} must be sealed");
     }
+}
+
+#[test]
+fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direct() {
+    // Case A0: In auto_approve mode, if the model skips ask_user_question and guesses
+    // SLC + 6-month dates on an ambiguous broad query, the HOST refuses with
+    // clarification_required instead of silently executing the search.
+    let f_gate = fixture("item240-wuhan-host-gate", vec![]);
+    f_gate
+        .host
+        .permission_mode_set_session(&f_gate.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f_gate.fake.next_search_batch.lock().unwrap() = Some("batch-never".into());
+    f_gate.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "s-guess",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "猜测默认 SLC",
+                "input": {
+                    "resource_id": "science.sentinel-1.standard.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {"processing_levels": ["SLC"]}
+                }
+            }]}),
+        ),
+        raw_turn("请先确认您的研究目的与光学路线。"),
+    ]);
+    let _gate_run = f_gate
+        .host
+        .send(
+            &f_gate.session,
+            "检索武汉市的可用sar数据和光学数据",
+            with_aoi(),
+        )
+        .unwrap();
+    f_gate.wait_for("conclusion");
+    let refused_tool = f_gate
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("clarification_required"))
+        .cloned()
+        .expect("host must refuse unclarified ambiguous search in auto_approve");
+    assert!(refused_tool.content.contains("plan_refused"));
+    assert!(refused_tool.content.contains("missing_axes="));
+
+    // Case A: Ambiguous Wuhan SAR + Optical in auto_approve mode emits waiting
+    // question_card with typed description_zh and resumes cleanly after answer.
+    let f = fixture("item240-wuhan-ambiguous", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-wuhan",
+            "ask_user_question",
+            json!({
+                "title_zh": "武汉 SAR 与光学检索澄清",
+                "questions": [
+                    {
+                        "id": "purpose",
+                        "header_zh": "研究目的",
+                        "question_zh": "本次检索主要用于哪类分析？",
+                        "options": [
+                            {
+                                "label_zh": "InSAR 形变干涉",
+                                "value": "insar_deformation",
+                                "recommended": true,
+                                "description_zh": "需要复数相位：Sentinel-1 SLC、SLC-Burst、NISAR RSLC 或 ALOS-2 L1.1"
+                            },
+                            {
+                                "label_zh": "地表水体与洪涝变化",
+                                "value": "surface_water_backscatter",
+                                "description_zh": "可用 Sentinel-1 GRD（仅幅度无相位，不可用于 InSAR 干涉）或光学"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "optical_route",
+                        "header_zh": "光学路线",
+                        "question_zh": "光学数据优先采用哪条获取路线？",
+                        "options": [
+                            {
+                                "label_zh": "Sentinel-2 L2A",
+                                "value": "sentinel-2-l2a",
+                                "recommended": true,
+                                "description_zh": "10m 地表反射率，MPC 与 Earth Search STAC 镜像可免账号检索"
+                            },
+                            {
+                                "label_zh": "Landsat C2 L2 整景下载",
+                                "value": "landsat-c2-l2-download",
+                                "description_zh": "30m 含热红外；USGS M2M 需账号，MPC 与 Earth Search 镜像免 USGS 账号"
+                            },
+                            {
+                                "label_zh": "GEE 云端 L8 / L9 与 S2 SR",
+                                "value": "gee-cloud-optical",
+                                "description_zh": "云端分析，无需下载原始整包"
+                            }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        raw_turn("已收到您的选择，准备按所选路线继续检索。"),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "检索武汉市的可用sar数据和光学数据",
+            SendContext::default(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "waiting question_card missing");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    check("AgentQuestionCardPayload", &q_card.payload);
+    assert!(
+        q_card.payload["questions"][0]["options"][1]["description_zh"]
+            .as_str()
+            .unwrap()
+            .contains("不可用于 InSAR")
+    );
+    assert!(
+        q_card.payload["questions"][1]["options"][1]["description_zh"]
+            .as_str()
+            .unwrap()
+            .contains("USGS M2M")
+    );
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    let ans = f
+        .host
+        .question_answer(
+            &qid,
+            json!([
+                {"question_id": "purpose", "values": ["insar_deformation"], "labels_zh": ["InSAR 形变干涉"]},
+                {"question_id": "optical_route", "values": ["sentinel-2-l2a"], "labels_zh": ["Sentinel-2 L2A"]}
+            ]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(ans["ok"], true);
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    // Case B: Defaulted search with model-guessed Sentinel-1 SLC + Sentinel-2 L2A + 6m dates
+    // STILL injects assumptions_hint deterministically (never silently empty).
+    let f_def = fixture("item240-default-slc-s2", vec![]);
+    *f_def.fake.next_search_batch.lock().unwrap() = Some("batch-default".into());
+    f_def.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "s-def",
+            "propose_plan",
+            json!({"steps": [
+                {
+                    "tool_id": "search_start",
+                    "label_zh": "检索默认 SLC",
+                    "input": {
+                        "resource_id": "science.sentinel-1.standard.v1",
+                        "aoi": {"ref": "context_aoi"},
+                        "aoi_name": "武汉市",
+                        "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                        "filters": {"processing_levels": ["SLC"]}
+                    }
+                },
+                {
+                    "tool_id": "search_start",
+                    "label_zh": "检索默认 S2",
+                    "input": {
+                        "resource_id": "science.sentinel-2.l2a.v1",
+                        "aoi": {"ref": "context_aoi"},
+                        "aoi_name": "武汉市",
+                        "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                        "filters": {}
+                    }
+                }
+            ]}),
+        ),
+        text_turn(json!({"text": "已完成默认检索。", "claims": []})),
+    ]);
+    let _def_run = f_def
+        .host
+        .send(
+            &f_def.session,
+            "按默认直接搜武汉市sar数据和光学数据",
+            with_aoi(),
+        )
+        .unwrap();
+    events_of(&f_def, "conclusion", 1);
+    let def_tool_msg = f_def
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("assumptions_hint"))
+        .map(|m| m.content.clone())
+        .expect("defaulted SLC+S2 search must pass assumptions_hint back to model");
+    assert!(def_tool_msg.contains("proceed_with_assumptions"));
+    assert!(def_tool_msg.contains("GRD"));
+    assert!(def_tool_msg.contains("不含热红外"));
+    assert!(def_tool_msg.contains("2026-06-29T00:00:00Z"));
+
+    // Case C: Explicit "武汉市2025年Sentinel-1 SLC升轨" runs cleanly with zero clarification overhead.
+    let f_dir = fixture("item240-explicit-slc", vec![]);
+    *f_dir.fake.next_search_batch.lock().unwrap() = Some("batch-slc".into());
+    f_dir.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "s-slc",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "检索武汉 SLC 升轨",
+                "input": {
+                    "resource_id": "science.sentinel-1.standard.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"},
+                    "filters": {"processing_levels": ["SLC"], "flight_direction": "ASCENDING"}
+                }
+            }]}),
+        ),
+        text_turn(json!({"text": "已完成 SLC 升轨检索。", "claims": []})),
+    ]);
+    let _dir_run = f_dir
+        .host
+        .send(
+            &f_dir.session,
+            "检索武汉市2025年Sentinel-1 SLC升轨",
+            with_aoi(),
+        )
+        .unwrap();
+    events_of(&f_dir, "conclusion", 1);
+    let any_assumptions_hint = f_dir
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .any(|m| m.role == "tool" && m.content.contains("assumptions_hint"));
+    assert!(
+        !any_assumptions_hint,
+        "explicit SLC ascending query must incur zero clarification overhead"
+    );
+
+    // Case D: User dismisses/skips ask_user_question (dismissed = true) -> subsequent
+    // search_start proceeds with defaults AND mandatorily injects assumptions_hint!
+    let f_dis = fixture("item240-dismissed-assumptions", vec![]);
+    *f_dis.fake.next_search_batch.lock().unwrap() = Some("batch-landsat".into());
+    f_dis.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-skip",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择光学获取路线：",
+                "options": [
+                    {"label_zh": "Sentinel-2 L2A", "value": "sentinel-2-l2a", "recommended": true},
+                    {"label_zh": "Landsat C2 L2", "value": "landsat-c2-l2-download"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "s-landsat",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "默认检索 Landsat C2",
+                "input": {
+                    "resource_id": "science.landsat.c2-l2.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {}
+                }
+            }]}),
+        ),
+        text_turn(json!({"text": "已按默认执行检索。", "claims": []})),
+    ]);
+    let dis_run = f_dis
+        .host
+        .send(
+            &f_dis.session,
+            "检索武汉市的可用sar数据和光学数据",
+            with_aoi(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_skip = loop {
+        let page = f_dis.host.stream_poll(&f_dis.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(dis_run)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting skip question_card missing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let skip_qid = q_skip.payload["question_id"].as_str().unwrap().to_owned();
+    let skip_res = f_dis
+        .host
+        .question_answer(&skip_qid, json!([]), true)
+        .unwrap();
+    assert_eq!(skip_res["status"], "dismissed");
+    events_of(&f_dis, "conclusion", 1);
+    let dis_tool_msg = f_dis
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("assumptions_hint"))
+        .map(|m| m.content.clone())
+        .expect("dismissed question must STILL inject assumptions_hint for defaulted search");
+    assert!(dis_tool_msg.contains("proceed_with_assumptions"));
+    assert!(dis_tool_msg.contains("USGS M2M"));
+    assert!(dis_tool_msg.contains("GEE"));
+}
+
+#[test]
+fn answering_only_orbit_or_time_does_not_bypass_sar_product_level_gate() {
+    let f = fixture("item240-orbit-only-does-not-bypass", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-never".into());
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-orbit",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择轨道方向：",
+                "options": [
+                    {"label_zh": "升轨", "value": "ASCENDING", "recommended": true},
+                    {"label_zh": "降轨", "value": "DESCENDING"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "s-guess-after-orbit",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "猜测默认 SLC",
+                "input": {
+                    "resource_id": "science.sentinel-1.standard.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {"processing_levels": ["SLC"], "flight_direction": "ASCENDING"}
+                }
+            }]}),
+        ),
+        raw_turn("请先确认要检索 SLC 还是 GRD 产品级别。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "帮我查武汉可用 SAR 数据", with_aoi())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_orbit = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting orbit question_card missing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_orbit.payload["question_id"].as_str().unwrap().to_owned();
+    f.host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["ASCENDING"], "labels_zh": ["升轨"]}]),
+            false,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let refused_tool = f
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("clarification_required"))
+        .map(|m| m.content.clone())
+        .expect("orbit-only answer must NOT suppress sar_product_level gate");
+    assert!(refused_tool.contains("sar_product_level"));
 }

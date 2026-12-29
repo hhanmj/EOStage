@@ -58,6 +58,7 @@ export const panels: Messages["panels"] = {
     aoiCopyLabelMulti: "AOI {polygons} 面 {vertices} 点  {bbox}",
     globalViewUnrestricted: "全球表示 / 制限なし",
     legendAoiBoundary: "AOI 境界",
+    legendBoundaryBboxFallback: "境界外接矩形プレビュー（オンライン輪郭を取得できません）",
     legendDemExtent: "DEM ダウンロード範囲",
     legendXyzTileCoverageExtent: "タイル対象範囲",
     ascending: "上昇軌道",

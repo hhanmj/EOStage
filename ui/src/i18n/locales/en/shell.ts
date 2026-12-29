@@ -527,7 +527,7 @@ export const shell: Messages["shell"] = {
     downloadPopoverTitle: "Download Center",
     downloadPopoverActiveCount: "{active} active / {total}",
     downloadPopoverTotalCount: "{total} total",
-    downloadPopoverSubtitle: "Live transfer summary; open side drawer or full Download Center",
+    downloadPopoverSubtitle: "Live transfers and download queue",
     downloadPopoverSideDrawer: "Side drawer",
     downloadPopoverEmpty: "No active downloads",
     enterDownloadCenter: "Open Download Center",

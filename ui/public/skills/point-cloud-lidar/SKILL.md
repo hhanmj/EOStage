@@ -185,6 +185,12 @@ handed to anyone else.
 - **Deliverables:** validated cloud or derived DTM/DSM/CHM, pipeline parameters, CRS and vertical datum, density and class report, QA graphics, accuracy metrics, and limitations. The verified vertical datum, the geoid model and transformation applied, and any per-tile offsets are written into the output metadata or a sidecar, not only into the answer text.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying format, quality, or processing rules and record the checked date.
 
+## Known Limitations
+
+- Automated ground classification filters (SMRF, PMF) can misclassify low dense shrubland, steep rocky cliff faces, bridges, or large flat roofs without site-specific slope and window tuning.
+- Comparing LiDAR point clouds across epochs or against InSAR/DEM products requires matching both horizontal epoch/datum and vertical geoid/ellipsoid reference; unaligned datums introduce decimeter-to-meter systematic bias.
+- High-density LAZ/COPC clouds over broad areas can exhaust desktop memory unless processed via streaming PDAL pipelines or tiled spatial chunks.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; PDAL pipelines and point-cloud analysis run locally on this machine.

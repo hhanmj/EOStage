@@ -47,6 +47,12 @@ Consult `references/vertical-datum-protocol.md` for the standard product-to-datu
 2. Readiness state of `runtime/gis` and the matched geoid grid file ($N$).
 3. Coverage verification against the target SAR/AOI footprint and output target (via `propose_plan` or confirmed local path).
 
+## Known Limitations
+
+- Accurate orthometric-to-ellipsoidal conversion (`h = H + N`) requires the matching local PROJ geoid grid (`EGM96` or `EGM2008`); missing grids fail closed rather than substituting zero undulation.
+- Source DEMs with mislabelled or missing vertical datum metadata cannot be disambiguated from pixel values alone and require checking the original product specification.
+- Converting vertical datum does not repair horizontal datum shifts, DSM canopy/building offsets (e.g., non-bare-earth SRTM/COP30), or DEM void artifacts.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; geoid grids are part of the local GIS runtime and the conversion runs offline.

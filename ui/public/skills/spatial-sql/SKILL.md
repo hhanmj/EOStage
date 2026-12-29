@@ -44,6 +44,12 @@ correctness and performance. Do not create a full GIS project for a bounded
 query review. Preserve source data; an optimization must not silently change
 the metric, feature population or authoritative geometry.
 
+## Known Limitations
+
+- Spatial predicates and distance calculations on geographic `geometry` (`EPSG:4326`) return degrees rather than meters and produce wrong buffers unless cast to `geography` or transformed to a local projected CRS.
+- Invalid geometries (self-intersecting rings, unclosed polygons, or antimeridian-crossing polygons) can silently drop matches or throw topology exceptions during `ST_Intersection` and `ST_Intersects`.
+- DuckDB Spatial and PostGIS differ in spatial index internals, function signatures, and spherical/geodesic support; query plans should be verified with `EXPLAIN` on the target engine.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for local DuckDB Spatial; PostGIS work uses the database connection credentials the user configures.

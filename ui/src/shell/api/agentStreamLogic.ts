@@ -762,11 +762,18 @@ export function classifyStreamEvents(
         const normalizeOptions = (raw: unknown): AgentQuestionOption[] =>
           (Array.isArray(raw) ? raw : [])
             .filter((o: unknown): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-            .map((o) => ({
-              label_zh: String(o.label_zh || o.value || ""),
-              value: String(o.value || o.label_zh || ""),
-              ...(typeof o.recommended === "boolean" ? { recommended: o.recommended } : {}),
-            }))
+            .map((o) => {
+              const trimmedDesc =
+                [o.description_zh, o.note_zh, o.note]
+                  .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+                  ?.trim() ?? "";
+              return {
+                label_zh: String(o.label_zh || o.value || ""),
+                value: String(o.value || o.label_zh || ""),
+                ...(typeof o.recommended === "boolean" ? { recommended: o.recommended } : {}),
+                ...(trimmedDesc ? { description_zh: trimmedDesc } : {}),
+              };
+            })
             .filter((o) => o.label_zh.length > 0 || o.value.length > 0);
 
         const options = normalizeOptions(payload.options);
