@@ -23,6 +23,7 @@ import {
   setBlendMode,
   setVisibility,
   syncInsarOverlayToMapLayerRegistry,
+  upsertInsarOverlayInMapLayerRegistry,
   truncateWorkspaceFromSeq,
   updateLayer,
 } from "./mapLayerRegistry.ts";
@@ -1102,6 +1103,81 @@ describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
     );
     assert.equal(
       selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-vel:removed"],
+      undefined,
+    );
+  });
+
+  it("upsertInsarOverlayInMapLayerRegistry creates, updates in place, and removes cleanly", () => {
+    resetMapLayerRegistryForTest();
+    const created = upsertInsarOverlayInMapLayerRegistry("manual", {
+      id: "insar-vel:mexico:11112222",
+      title: "Mexico City Velocity",
+      subtitle: "MintPy · mm/yr",
+      insarProjectId: "mexico",
+      productKind: "los_velocity",
+      workspaceDir: "/tmp/ws-mexico",
+      boundsWgs84: [-99.4, 19.2, -98.8, 19.7],
+      unit: "mm/yr",
+      visible: true,
+      opacity: 0.85,
+      sourceKind: "hyp3",
+      referenceLat: 19.4,
+      referenceLon: -99.1,
+      colormap: "roma",
+      stretchMode: "auto",
+      p98AbsMmYr: 45,
+      managedByInsarMapBinding: true,
+    });
+    assert.equal(created.sourceKind, "insar_deck");
+    assert.equal(created.renderKind, "deck_layer");
+    assert.equal(created.swipeEligible, false);
+    if (created.sourceKind === "insar_deck") {
+      assert.equal(created.colormapId, "roma");
+      assert.equal(created.stretchVmin, -45);
+      assert.equal(created.stretchVmax, 45);
+      assert.deepEqual(created.referenceLatLon, [19.4, -99.1]);
+      assert.equal(created.mintpyWorkspaceDir, "/tmp/ws-mexico");
+    }
+    assert.equal(created.metadata?.managedByInsarMapBinding, true);
+
+    const groups = selectRegistryGroupedLayers(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].key, "insar_deck");
+    assert.equal(groups[0].layers[0].id, "insar-vel:mexico:11112222");
+
+    // Upserting the same ID updates in place without duplicating entries.
+    const updated = upsertInsarOverlayInMapLayerRegistry("manual", {
+      id: "insar-vel:mexico:11112222",
+      title: "Mexico City Velocity (Updated)",
+      colormap: "vik_r",
+      stretchMode: "asymmetric",
+      vminMmYr: -120,
+      vmaxMmYr: 20,
+      p98AbsMmYr: 120,
+      opacity: 0.65,
+      visible: false,
+    });
+    assert.equal(updated.id, "insar-vel:mexico:11112222");
+    assert.equal(updated.title, "Mexico City Velocity (Updated)");
+    assert.equal(updated.visible, false);
+    assert.equal(updated.opacity, 0.65);
+    if (updated.sourceKind === "insar_deck") {
+      assert.equal(updated.colormapId, "vik_r");
+      assert.equal(updated.stretchMode, "asymmetric");
+      assert.equal(updated.stretchVmin, -120);
+      assert.equal(updated.stretchVmax, 20);
+    }
+    assert.equal(
+      selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length,
+      1,
+    );
+
+    // Symmetrical removal clears the registry record cleanly.
+    assert.equal(removeLayer("manual", "insar-vel:mexico:11112222"), true);
+    assert.equal(
+      selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+        "insar-vel:mexico:11112222"
+      ],
       undefined,
     );
   });

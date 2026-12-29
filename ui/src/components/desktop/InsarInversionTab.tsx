@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Copy,
   Download,
   FileCode2,
   FolderOpen,
@@ -589,6 +590,7 @@ export function InsarInversionTab({
     output_path: string;
     size_bytes: number;
   } | null>(null);
+  const [pickedGacosDir, setPickedGacosDir] = useState<string | null>(null);
 
   const probedOnceRef = useRef<boolean>(false);
   const wasPageActiveRef = useRef<boolean>(false);
@@ -2341,6 +2343,39 @@ export function InsarInversionTab({
     }
   };
 
+  const handleOpenGacosDir = async () => {
+    const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+    if (!baseDir) return;
+    const sep = baseDir.includes("\\") ? "\\" : "/";
+    const gacosDir = `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`;
+    try {
+      await hyp3OpenOutputDir(deployment, null, gacosDir);
+    } catch {
+      // Fall back to opening the workspace root when ./GACOS does not exist yet.
+      await handleOpenWorkspaceDir();
+    }
+  };
+
+  const handlePickGacosDir = async () => {
+    const picked = await pickDirectory(t("panels.hyp3.inversionPickGacosDir"));
+    if (!picked?.ok || !picked.path) return;
+    setPickedGacosDir(picked.path);
+    emitTopToast({
+      tone: "neutral",
+      text: t("panels.hyp3.inversionGacosPickedHint", { path: picked.path }),
+    });
+  };
+
+  const handleCopyMintpyInstallCmd = async () => {
+    const cmd = "conda create -n mintpy -c conda-forge mintpy";
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionMintpyCopyCmdDone") });
+    } catch {
+      // Clipboard blocked in non-secure context.
+    }
+  };
+
   const handleExportCfg = () => {
     if (!activeStack) return;
     const hyp3Unwrap: Hyp3MintpyUnwrapErrorMethod =
@@ -3431,16 +3466,49 @@ export function InsarInversionTab({
                   {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
                   {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
                 </p>
-                {tropoMethod === "gacos" && onOpenGacosRequest && (
-                  <button
-                    type="button"
-                    data-testid="insar-open-gacos-request-btn"
-                    onClick={onOpenGacosRequest}
-                    className="eo-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    {t("panels.hyp3.inversionOpenGacosRequest")}
-                  </button>
+                {tropoMethod === "gacos" && (
+                  <div className="space-y-1.5" data-testid="insar-gacos-actions">
+                    {onOpenGacosRequest && (
+                      <button
+                        type="button"
+                        data-testid="insar-open-gacos-request-btn"
+                        onClick={onOpenGacosRequest}
+                        className="eo-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        {t("panels.hyp3.inversionOpenGacosRequest")}
+                      </button>
+                    )}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="insar-pick-gacos-dir-btn"
+                        onClick={() => void handlePickGacosDir()}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
+                      >
+                        <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span className="truncate">{t("panels.hyp3.inversionPickGacosDir")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="insar-open-gacos-dir-btn"
+                        disabled={!(workspaceResult?.workspace_dir || activePipelineWs)}
+                        onClick={() => void handleOpenGacosDir()}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap disabled:opacity-45"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span className="truncate">{t("panels.hyp3.inversionOpenGacosDir")}</span>
+                      </button>
+                    </div>
+                    {pickedGacosDir && (
+                      <p
+                        data-testid="insar-picked-gacos-dir-hint"
+                        className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 text-xs text-sp-text-secondary break-all"
+                      >
+                        {t("panels.hyp3.inversionGacosPickedHint", { path: pickedGacosDir })}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -3485,9 +3553,27 @@ export function InsarInversionTab({
               {!probingEnv && !hasMintpy && (
                 <div
                   data-testid="insar-mintpy-blocking-hint"
-                  className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-relaxed"
+                  className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-relaxed space-y-1.5"
                 >
-                  {t("panels.hyp3.inversionRuntimeBlockingHint")}
+                  <p>{t("panels.hyp3.inversionRuntimeBlockingHint")}</p>
+                  <p className="text-sp-text-secondary">
+                    {t("panels.hyp3.inversionMintpyQuickSetupHint")}
+                  </p>
+                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1">
+                    <code className="font-mono text-xs text-sp-text truncate">
+                      conda create -n mintpy -c conda-forge mintpy
+                    </code>
+                    <button
+                      type="button"
+                      data-testid="insar-copy-mintpy-cmd-btn"
+                      onClick={() => void handleCopyMintpyInstallCmd()}
+                      title={t("panels.hyp3.inversionMintpyCopyCmdBtn")}
+                      aria-label={t("panels.hyp3.inversionMintpyCopyCmdBtn")}
+                      className="eo-settings-btn-secondary h-6 px-2 text-xs shrink-0"
+                    >
+                      <Copy className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    </button>
+                  </div>
                 </div>
               )}
               <div className="flex items-center gap-2">
@@ -3880,6 +3966,27 @@ export function InsarInversionTab({
               onPreviewExportOnMap={onPreviewExportOnMap}
               onReturnToStep04={() => selectSubStep("04")}
               mapActive={active && pageActive && currentStep === "05"}
+              velocityColormap={velocityColormap}
+              velocityMinSpatialCoh={velocityMinSpatialCoh}
+              velocityVabsOverride={velocityVabsOverride}
+              velocityStretchMode={velocityStretchMode}
+              velocityVminOverride={velocityVminOverride}
+              velocityVmaxOverride={velocityVmaxOverride}
+              onChangeVelocityDisplay={(patch) => {
+                void workbenchControllerRef?.current?.updateVelocityDisplay(
+                  patch,
+                  activePipelineWs,
+                );
+              }}
+              condaEnvPath={effectiveCondaPrefix}
+              stackId={activeStack?.stack_id ?? null}
+              stackName={activeStack?.name ?? null}
+              sourceKind={activeStack?.source_kind ?? "hyp3"}
+              deformationTifPath={
+                lastExportInfo?.format === "geotiff"
+                  ? lastExportInfo.output_path
+                  : null
+              }
               onPushToMap={
                 onPushToMap
                   ? () => {
@@ -3894,6 +4001,10 @@ export function InsarInversionTab({
                         deramp: corrDeramp,
                         troposphere: tropoMethod,
                         topographicResidual: corrTopoRes,
+                        deformationTifPath:
+                          lastExportInfo?.format === "geotiff"
+                            ? lastExportInfo.output_path
+                            : null,
                       });
                       if (layer) {
                         onPushToMap(layer);

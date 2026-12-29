@@ -1,7 +1,28 @@
-import { useState } from "react";
-import { ArrowRight, FolderOpen, Layers, Map as MapIcon, Share2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Bot,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  Layers,
+  Loader2,
+  Map as MapIcon,
+  Share2,
+  X,
+} from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { revealLocalFile } from "@/lib/bridge";
+import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
+import {
+  canExportInsarQgisBundle,
+  exportInsarQgisBundle,
+  type MintpyGeotiffExporter,
+} from "@/lib/insarQgisExportActions";
+import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
+import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import {
   buildBaselineNetworkFromIfgStack,
   buildBaselineNetworkFromSbasPlan,
@@ -117,6 +138,18 @@ export interface InsarSyncedViewportProps {
   onInterpretResults?: () => void;
   onPushToMap?: () => void;
   trackedJobs?: readonly Hyp3TrackedJob[];
+  /** Optional QGIS bundle export provenance & dependency hooks. */
+  condaEnvPath?: string | null;
+  deformationTifPath?: string | null;
+  coherenceTifPath?: string | null;
+  qgisInvoker?: QgisInteropInvoker;
+  mintpyExporter?: MintpyGeotiffExporter;
+  onRevealExportPath?: (
+    path: string,
+  ) =>
+    | Promise<{ ok: boolean; error?: string | null } | void>
+    | { ok: boolean; error?: string | null }
+    | void;
 }
 
 /**
@@ -159,13 +192,35 @@ export function InsarSyncedViewport({
   onOpenClassicStep,
   onInterpretResults,
   onPushToMap,
+  condaEnvPath = null,
+  deformationTifPath = null,
+  coherenceTifPath = null,
+  qgisInvoker,
+  mintpyExporter,
+  onRevealExportPath,
 }: InsarSyncedViewportProps) {
   const { t } = useI18n();
   const [l1View, setL1View] = useState<"map" | "baseline">("map");
   const [burstPreviewLayer, setBurstPreviewLayer] = useState<InsarBurstColorbarMode>("phase");
   const [logDrawerExpanded, setLogDrawerExpanded] = useState(false);
+  const [qgisPending, setQgisPending] = useState(false);
+  const [qgisError, setQgisError] = useState<string | null>(null);
+  const [qgisResult, setQgisResult] = useState<QgisExportResponse | null>(null);
+  const showQgisSpinner = useDelayedFlag(qgisPending, 300, 300);
+  const qgisGenRef = useRef(0);
 
   const effectiveWorkspace = linkedWorkspaceDir?.trim() || workspaceDir?.trim() || null;
+
+  useEffect(() => {
+    qgisGenRef.current += 1;
+    setQgisPending(false);
+    setQgisError(null);
+    setQgisResult(null);
+    return () => {
+      qgisGenRef.current += 1;
+    };
+  }, [effectiveWorkspace]);
+
   const latestRunWithPreview = [...runs]
     .reverse()
     .find((r) => isSafePngDataUrl(r.preview_png_data_url));
@@ -175,6 +230,127 @@ export function InsarSyncedViewport({
   const effectiveStats: InsarViewportVelocityStats | null =
     overviewStats ??
     (latestRunWithPreview ? latestRunWithPreview.metrics : null);
+
+  const viewportQgisLayer = useMemo<InsarMapOverlayLayer | null>(() => {
+    if (!hasResults || !effectiveWorkspace) return null;
+    const effMode: InsarStretchMode =
+      velocityStretchMode === "asymmetric"
+        ? "asymmetric"
+        : velocityStretchMode === "symmetric" || velocityVabsOverride !== null
+          ? "symmetric"
+          : effectiveStats?.stretch_mode === "asymmetric"
+            ? "asymmetric"
+            : effectiveStats?.stretch_mode === "symmetric"
+              ? "symmetric"
+              : "auto";
+    const effP98 =
+      effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr ?? 20;
+    const title = linkedStack?.name?.trim() || "InSAR LOS Velocity";
+    return {
+      id: `insar-viewport:${linkedStack?.stack_id || title}`,
+      stackId: linkedStack?.stack_id ?? null,
+      title,
+      workspaceDir: effectiveWorkspace,
+      condaEnvPath,
+      deformationTifPath,
+      coherenceTifPath,
+      pngDataUrl: velocityPreviewSrc || "",
+      boundsWgs84: { west: 0, south: 0, east: 1, north: 1 },
+      nativeCrsEpsg: linkedStack?.crs_epsg ?? null,
+      overlayCrs: "native",
+      alignmentMode: "native_bounds",
+      alignmentError: null,
+      visible: true,
+      opacity: 0.85,
+      unit: "mm/yr",
+      colormap: normalizeVelocityColormap(velocityColormap),
+      minSpatialCoh: velocityMinSpatialCoh,
+      vabsOverrideMmYr: velocityVabsOverride,
+      stretchMode: effMode,
+      vminMmYr: velocityVminOverride ?? effectiveStats?.display_vmin_mm_yr ?? null,
+      vmaxMmYr: velocityVmaxOverride ?? effectiveStats?.display_vmax_mm_yr ?? null,
+      p98AbsMmYr: effP98 > 0 ? effP98 : 20,
+      minMmYr: effectiveStats?.min_mm_yr ?? null,
+      maxMmYr: effectiveStats?.max_mm_yr ?? null,
+      meanMmYr: effectiveStats?.mean_mm_yr ?? null,
+      validPixelCount:
+        effectiveStats?.full_valid_pixels ?? effectiveStats?.valid_sampled_pixels ?? null,
+      referenceLat: null,
+      referenceLon: null,
+      referenceDate: null,
+      dates: [],
+      provenance: {
+        stackName: title,
+        sourceKind: linkedStack?.source_kind || "hyp3",
+        engine: "MintPy",
+        engineVersion: null,
+        gdalVersion: null,
+        algorithm: "SBAS",
+        deramp: null,
+        troposphere: null,
+        topographicResidual: null,
+        activeVelocityFile: null,
+        timeseriesBaseSha8: null,
+        createdAt: new Date().toISOString(),
+      },
+    };
+  }, [
+    coherenceTifPath,
+    condaEnvPath,
+    deformationTifPath,
+    effectiveStats,
+    effectiveWorkspace,
+    hasResults,
+    linkedStack,
+    velocityColormap,
+    velocityMinSpatialCoh,
+    velocityPreviewSrc,
+    velocityStretchMode,
+    velocityVabsOverride,
+    velocityVmaxOverride,
+    velocityVminOverride,
+  ]);
+  const canExportQgis = Boolean(
+    viewportQgisLayer && canExportInsarQgisBundle(viewportQgisLayer),
+  );
+
+  const handleExportQgis = async () => {
+    if (!viewportQgisLayer || qgisPending || !canExportQgis) return;
+    const gen = ++qgisGenRef.current;
+    setQgisError(null);
+    setQgisPending(true);
+    try {
+      const res = await exportInsarQgisBundle({
+        layer: viewportQgisLayer,
+        invoker: qgisInvoker,
+        mintpyExporter,
+      });
+      if (qgisGenRef.current === gen) {
+        setQgisResult(res);
+      }
+    } catch (err) {
+      if (qgisGenRef.current === gen) {
+        setQgisError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (qgisGenRef.current === gen) {
+        setQgisPending(false);
+      }
+    }
+  };
+
+  const handleRevealQgisExport = async (targetPath: string) => {
+    try {
+      const res = onRevealExportPath
+        ? await onRevealExportPath(targetPath)
+        : await revealLocalFile(targetPath);
+      if (res && typeof res === "object" && "ok" in res && !res.ok) {
+        setQgisError(res.error || t("panels.hyp3.mapQgisExportErrorPrefix"));
+      }
+    } catch (err) {
+      setQgisError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const renderMainCanvas = () => {
     if (compareMode && selectedCompareRunIds.length >= 2) {
@@ -771,7 +947,38 @@ export function InsarSyncedViewport({
               </p>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {hasResults && onInterpretResults && (
+              <button
+                type="button"
+                data-testid="insar-viewport-ai-diagnose-btn"
+                onClick={() => onInterpretResults()}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+              >
+                <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{t("panels.hyp3.viewportAiDiagnoseBtn")}</span>
+              </button>
+            )}
+            {hasResults && canExportQgis && (
+              <button
+                type="button"
+                data-testid="insar-viewport-qgis-export-btn"
+                disabled={qgisPending}
+                onClick={() => void handleExportQgis()}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45"
+              >
+                {showQgisSpinner ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                )}
+                <span>
+                  {qgisPending
+                    ? t("panels.hyp3.mapQgisExportingBtn")
+                    : t("panels.hyp3.mapQgisExportBtn")}
+                </span>
+              </button>
+            )}
             {onPushToMap && hasResults && (
               <button
                 type="button"
@@ -798,20 +1005,105 @@ export function InsarSyncedViewport({
           </div>
         </div>
 
+        {qgisError && (
+          <div
+            role="alert"
+            data-testid="insar-viewport-qgis-error"
+            className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+          >
+            <div className="flex items-start gap-1.5 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span className="break-words">
+                {t("panels.hyp3.mapQgisExportErrorPrefix")}: {qgisError}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-viewport-qgis-retry-btn"
+              onClick={() => void handleExportQgis()}
+              className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+            >
+              {t("panels.hyp3.mapActionRetryBtn")}
+            </button>
+          </div>
+        )}
+
+        {qgisResult && (
+          <div
+            data-testid="insar-viewport-qgis-export-card"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-1.5 text-xs"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <CheckCircle2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+              <span className="font-medium text-sp-text shrink-0">
+                {t("panels.hyp3.mapQgisExportTitle")}
+              </span>
+              <span
+                title={qgisResult.qgz_path}
+                className="font-mono text-sp-text-muted truncate"
+              >
+                {qgisResult.qgz_path.split(/[\\/]/).pop() || qgisResult.qgz_path}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="insar-viewport-qgis-reveal-btn"
+                onClick={() => void handleRevealQgisExport(qgisResult.qgz_path)}
+                className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                <FolderOpen className="h-3 w-3 shrink-0" />
+                <span>{t("panels.hyp3.mapQgisExportRevealBtn")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="insar-viewport-qgis-card-dismiss-btn"
+                onClick={() => setQgisResult(null)}
+                aria-label={t("panels.map.close")}
+                className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {velocityPreviewSrc && (
           <div
             data-testid="insar-viewport-velocity-preview"
             className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-card p-2.5"
           >
-            <img
-              src={velocityPreviewSrc}
-              data-testid="insar-viewport-velocity-preview-img"
-              alt={t("panels.hyp3.inversionResultTitle")}
-              className={cn(
-                "w-full object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas",
-                logDrawerExpanded ? "max-h-[195px]" : "max-h-[260px]",
-              )}
-            />
+            <div
+              role="button"
+              tabIndex={0}
+              data-testid="insar-viewport-velocity-preview-trigger"
+              onClick={() => onOpenClassicStep("05")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onOpenClassicStep("05");
+                }
+              }}
+              aria-label={t("panels.hyp3.viewportPreviewClickHint")}
+              className="group relative cursor-pointer rounded-sp-sm border border-sp-divider bg-sp-canvas overflow-hidden focus:outline-none focus:ring-2 focus:ring-sp-accent/50"
+            >
+              <img
+                src={velocityPreviewSrc}
+                data-testid="insar-viewport-velocity-preview-img"
+                alt={t("panels.hyp3.inversionResultTitle")}
+                className={cn(
+                  "w-full object-contain transition-opacity group-hover:opacity-95",
+                  logDrawerExpanded ? "max-h-[195px]" : "max-h-[260px]",
+                )}
+              />
+              <span
+                data-testid="insar-viewport-preview-click-hint"
+                className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface/90 px-2 py-0.5 text-xs font-medium text-sp-text backdrop-blur-sm shadow-xs"
+              >
+                <span>{t("panels.hyp3.viewportPreviewClickHint")}</span>
+                <ArrowRight className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+              </span>
+            </div>
             <InsarVelocityColorbar
               vabs={effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr}
               colormap={velocityColormap}
