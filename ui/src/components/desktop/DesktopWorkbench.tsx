@@ -2067,7 +2067,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     searchingRef.current = next;
     setSearchingState(next);
   }, []);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchError, setSearchErrorState] = useState<string | null>(null);
+  const [searchErrorCode, setSearchErrorCode] = useState<string | null>(null);
+  const setSearchError = useCallback((next: string | null, code?: string | null) => {
+    setSearchErrorState(next);
+    setSearchErrorCode(next ? (code ?? null) : null);
+  }, []);
   const [failoverBanner, setFailoverBanner] = useState<{
     datasetKey: string;
     message: string;
@@ -8130,9 +8135,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               } else {
                 // Search errors render once in the right-hand results EmptyState card (avoid triple echo).
+                const openGeodataErrCode =
+                  typeof res?.error_code === "string" && res.error_code.trim()
+                    ? res.error_code.trim()
+                    : typeof res?.code === "string" &&
+                        res.code.trim() &&
+                        res.code.trim() !== "V3_OPEN_GEODATA_QUERY_FAILED"
+                      ? res.code.trim()
+                      : null;
                 setInlineToolResult(null);
                 setTaskOutcomeNotice(null);
-                setSearchError(errMsg);
+                setSearchError(errMsg, openGeodataErrCode);
               }
             }
             finishSearchBusy();
@@ -16225,6 +16238,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFrameChange={setFrame}
               searching={searching}
               searchError={searchError}
+              searchErrorCode={searchErrorCode}
               onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}

@@ -266,6 +266,7 @@ export interface ManualWorkbenchProps {
   onFrameChange: (f: string) => void;
   searching: boolean;
   searchError?: string | null;
+  searchErrorCode?: string | null;
   onTriggerSearch: () => void;
   onRefreshSearch?: () => void;
   activeSourceView?: SourceView | null;
@@ -461,6 +462,7 @@ export function ManualWorkbench({
   onFrameChange,
   searching,
   searchError,
+  searchErrorCode,
   onTriggerSearch,
   onRefreshSearch,
   activeSourceView,
@@ -624,10 +626,16 @@ export function ManualWorkbench({
         .join(" "),
     [localizedSourceFailureReason, searchError, activeSourceView?.last_error, inlineToolResult],
   );
-  const searchFailureCodes = useMemo(
-    () => (activeSourceView?.last_error?.code ? [activeSourceView.last_error.code] : null),
-    [activeSourceView?.last_error],
-  );
+  const searchFailureCodes = useMemo(() => {
+    const codes: string[] = [];
+    if (activeSourceView?.last_error?.code) {
+      codes.push(activeSourceView.last_error.code);
+    }
+    if (searchErrorCode && !codes.includes(searchErrorCode)) {
+      codes.push(searchErrorCode);
+    }
+    return codes.length > 0 ? codes : null;
+  }, [activeSourceView?.last_error, searchErrorCode]);
   const {
     canSwitchToSystemProxyAndRetry,
     switchingProxy: switchingSearchProxy,
@@ -653,6 +661,8 @@ export function ManualWorkbench({
     message: combinedSearchFailureMessage,
   });
   const canCheckNetworkProxySettings =
+    !isSearching &&
+    !searching &&
     !canSwitchToSystemProxyAndRetry &&
     Boolean(onOpenNetworkProxySettings) &&
     isNetworkTransportFailure({

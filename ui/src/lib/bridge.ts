@@ -12507,9 +12507,20 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
         const record = error && typeof error === "object"
           ? error as Record<string, unknown>
           : null;
+        const rawContext =
+          typeof record?.context === "string"
+            ? record.context
+            : typeof record?.error === "string"
+              ? record.error
+              : typeof error === "string"
+                ? error
+                : "";
+        const extractedSubCode =
+          rawContext.trim().match(/^([A-Z][A-Z0-9_]{3,})\s*:/)?.[1] ?? null;
         return {
           ok: false,
           code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_QUERY_FAILED",
+          ...(extractedSubCode ? { error_code: extractedSubCode } : {}),
           error: formatBridgeErrorValue(error),
         };
       }
