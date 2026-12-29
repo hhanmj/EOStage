@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// How the Agent should proceed for a retrieval request before calling `search_start`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1093,6 +1094,56 @@ fn describe_sar_selection(
                     .to_owned(),
             ),
         )
+    } else if resource_id == "science.nisar.s.ssar.rslc.v1" {
+        (
+            "NISAR S 波段 RSLC（保留复数相位）".to_owned(),
+            Some(
+                "经 ISRO Bhoonidhi 渠道获取（不支持 frame_coverage 筛选）；若仅需水体与强度变化可改选 Sentinel-1 GRD。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.alos-2.palsar-2.scansar-l1.1.v1" {
+        (
+            "ALOS-2 PALSAR-2 ScanSAR L1.1（L 波段，保留复数相位）".to_owned(),
+            Some(
+                "L 波段植被区相干性优于 C 波段（需 Earthdata 账号）；若仅需水体与强度变化可改选轻量的 Sentinel-1 GRD。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.alos.palsar.v1" {
+        if processing_levels.is_empty() {
+            (
+                "ALOS-1 PALSAR（未限定 processing_levels，可能混合 L1.1 与幅度产品）".to_owned(),
+                Some(
+                    "ALOS-1 PALSAR 中仅 L1.1 保留复数相位可用于 InSAR；L1.5、RTC_LOW_RES、RTC_HI_RES、KMZ 为幅度或地理编码产品，不可用于干涉。"
+                        .to_owned(),
+                ),
+            )
+        } else {
+            (
+                format!("ALOS-1 PALSAR（{}）", processing_levels.join("、")),
+                Some(
+                    "若包含 L1.1 则保留复数相位可用于 InSAR；若仅需水体与强度变化可改选 Sentinel-1 GRD。"
+                        .to_owned(),
+                ),
+            )
+        }
+    } else if resource_id == "science.opera.disp-s1.v1" {
+        (
+            "OPERA DISP-S1（已解算 InSAR 位移产品）".to_owned(),
+            Some(
+                "该产品已直接提供解算后的地表位移结果，无需自行执行干涉解算；如需原始复数相位请改选 Sentinel-1 SLC。"
+                    .to_owned(),
+            ),
+        )
+    } else if resource_id == "science.comet.licsar.v1" {
+        (
+            "COMET LiCSAR（预生成 Sentinel-1 干涉图与速度产品）".to_owned(),
+            Some(
+                "该产品为预生成干涉与速度成果；如需自行控制基线或解缠参数请改选 Sentinel-1 SLC 或 SLC-Burst。"
+                    .to_owned(),
+            ),
+        )
     } else if resource_id == "science.sentinel-1.standard.v1" && processing_levels.is_empty() {
         (
             "未限定 processing_levels（混合 SLC 与 GRD）".to_owned(),
@@ -1101,7 +1152,7 @@ fn describe_sar_selection(
                     .to_owned(),
             ),
         )
-    } else {
+    } else if resource_id == "science.sentinel-1.standard.v1" {
         (
             "Sentinel-1 SLC（保留复数相位）".to_owned(),
             Some(
@@ -1109,7 +1160,182 @@ fn describe_sar_selection(
                     .to_owned(),
             ),
         )
+    } else {
+        let label = if processing_levels.is_empty() {
+            format!("{resource_id}（SAR 产品，未限定 processing_levels）")
+        } else {
+            format!("{resource_id}（{}）", processing_levels.join("、"))
+        };
+        (
+            label,
+            Some(
+                "请核对该 SAR 数据源的产品级别是否保留复数相位；仅幅度产品不可用于 InSAR 干涉。"
+                    .to_owned(),
+            ),
+        )
     }
+}
+
+/// Determine which scientific decision axes (`purpose`, `sar_product_level`,
+/// `optical_sensor_route`, `time_window`) a question card payload actually covers.
+/// Pure administrative boundary cards and unrelated orbit/polarization questions
+/// return an empty set so they never suppress checks on missing fork axes.
+pub fn resolved_axes_from_question_payload(payload: &Value) -> BTreeSet<String> {
+    let mut axes = BTreeSet::new();
+    let is_admin_only_options = |opts: &[Value]| -> bool {
+        !opts.is_empty()
+            && opts.iter().all(|opt| {
+                let val = opt
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                val.starts_with("datav:")
+                    || val.starts_with("nominatim:")
+                    || val.starts_with("relation:")
+            })
+    };
+    let collect_from_item =
+        |id: &str, header: &str, prompt: &str, opts: &[Value], out: &mut BTreeSet<String>| {
+            if is_admin_only_options(opts) {
+                return;
+            }
+            let id_l = id.trim().to_ascii_lowercase();
+            let mut haystack = format!("{id_l} {header} {prompt}").to_ascii_lowercase();
+            for opt in opts {
+                for field in ["value", "label_zh", "description_zh"] {
+                    if let Some(s) = opt.get(field).and_then(Value::as_str) {
+                        haystack.push(' ');
+                        haystack.push_str(&s.to_ascii_lowercase());
+                    }
+                }
+            }
+            if id_l == "purpose"
+                || contains_any(
+                    &haystack,
+                    &[
+                        "研究目的",
+                        "主要用途",
+                        "分析目的",
+                        "insar_deformation",
+                        "surface_water_backscatter",
+                        "optical_monitoring",
+                        "multi_sensor_inventory",
+                        "insar 形变",
+                        "地表形变",
+                        "洪涝",
+                        "水体提取",
+                        "后向散射",
+                    ],
+                )
+            {
+                out.insert("purpose".to_owned());
+            }
+            if matches!(
+                id_l.as_str(),
+                "sar_product_level" | "product_level" | "sar_level"
+            ) || contains_any(
+                &haystack,
+                &[
+                    "slc",
+                    "grd",
+                    "burst",
+                    "rslc",
+                    "gslc",
+                    "gunw",
+                    "l1.1",
+                    "l1.5",
+                    "rtc",
+                    "产品级别",
+                    "产品类型",
+                    "产品等级",
+                    "processing_level",
+                ],
+            ) {
+                out.insert("sar_product_level".to_owned());
+            }
+            if matches!(
+                id_l.as_str(),
+                "optical_sensor_route" | "optical_route" | "optical_source" | "optical_sensor"
+            ) || contains_any(
+                &haystack,
+                &[
+                    "sentinel-2",
+                    "sentinel2",
+                    "哨兵2",
+                    "哨兵-2",
+                    "哨兵二号",
+                    "landsat",
+                    "陆地卫星",
+                    "hls",
+                    "modis",
+                    "ecostress",
+                    "gee",
+                    "光学路线",
+                    "光学源",
+                    "光学传感器",
+                    "获取路线",
+                    "光学产品",
+                ],
+            ) || contains_s2_token(&haystack)
+            {
+                out.insert("optical_sensor_route".to_owned());
+            }
+            if matches!(id_l.as_str(), "time_window" | "time_range" | "window")
+                || contains_any(
+                    &haystack,
+                    &[
+                        "时间窗",
+                        "时间范围",
+                        "时段",
+                        "年份",
+                        "起止时间",
+                        "起止日期",
+                        "最近 3 个月",
+                        "最近 6 个月",
+                        "最近 1 年",
+                        "time_window",
+                        "time_range",
+                    ],
+                )
+            {
+                out.insert("time_window".to_owned());
+            }
+        };
+
+    if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
+        if !questions.is_empty() {
+            for q in questions {
+                let id = q.get("id").and_then(Value::as_str).unwrap_or("");
+                let header = q.get("header_zh").and_then(Value::as_str).unwrap_or("");
+                let prompt = q.get("question_zh").and_then(Value::as_str).unwrap_or("");
+                let opts = q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                collect_from_item(id, header, prompt, opts, &mut axes);
+            }
+            return axes;
+        }
+    }
+    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+    let header = payload
+        .get("title_zh")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prompt = payload
+        .get("question_zh")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let opts = payload
+        .get("options")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    collect_from_item(id, header, prompt, opts, &mut axes);
+    axes
 }
 
 /// Deterministic clarity check on raw user retrieval text.
@@ -1236,6 +1462,39 @@ pub fn assess_search_plan_step(
     user_text: &str,
     question_state: RetrievalQuestionState,
 ) -> ClarificationAssessment {
+    let default_axes: BTreeSet<String> = if question_state == RetrievalQuestionState::Answered {
+        [
+            "purpose",
+            "sar_product_level",
+            "optical_sensor_route",
+            "time_window",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    assess_search_plan_step_with_axes(
+        resource_id,
+        filters,
+        time_range,
+        user_text,
+        question_state,
+        &default_axes,
+    )
+}
+
+/// Same as [`assess_search_plan_step`], but checks each missing axis against the
+/// exact set of scientific axes resolved by answered question cards in this run.
+pub fn assess_search_plan_step_with_axes(
+    resource_id: &str,
+    filters: &Value,
+    time_range: &Value,
+    user_text: &str,
+    question_state: RetrievalQuestionState,
+    resolved_axes: &BTreeSet<String>,
+) -> ClarificationAssessment {
     // Non-imagery auxiliary resources (DEM, orbit, atmospheric, ionospheric)
     // never belong to SAR/optical product-level clarification.
     if !resource_id.is_empty() && !resource_id.starts_with("science.") {
@@ -1249,8 +1508,17 @@ pub fn assess_search_plan_step(
         };
     }
 
+    let axis_resolved = |axis_id: &str| -> bool {
+        question_state == RetrievalQuestionState::Answered && resolved_axes.contains(axis_id)
+    };
+    let sar_level_resolved = axis_resolved("sar_product_level");
+    let optical_route_resolved = axis_resolved("optical_sensor_route");
+    let time_resolved = axis_resolved("time_window");
+    let purpose_resolved = axis_resolved("purpose");
+
     let lower = user_text.trim().to_ascii_lowercase();
     let wants_default = user_requests_defaults(&lower);
+    let dismissed = question_state == RetrievalQuestionState::Dismissed;
     let base = assess_retrieval_clarity(user_text);
     let base_missing_ids: Vec<&str> = base
         .missing_axes
@@ -1265,6 +1533,8 @@ pub fn assess_search_plan_step(
     let is_sar = resource_id.contains("sentinel-1")
         || resource_id.contains("nisar")
         || resource_id.contains("alos")
+        || resource_id == "science.opera.disp-s1.v1"
+        || resource_id == "science.comet.licsar.v1"
         || resource_id == "science.gee.s1-grd.v1";
     let is_optical = resource_id.contains("sentinel-2")
         || resource_id.contains("landsat")
@@ -1286,11 +1556,13 @@ pub fn assess_search_plan_step(
     let mut alternatives = Vec::new();
     let mut missing_axes = Vec::new();
 
-    if ((is_sar && base_missing_sar_level) || (is_optical && base_missing_optical_route))
+    let needs_purpose = ((is_sar && base_missing_sar_level && !sar_level_resolved)
+        || (is_optical && base_missing_optical_route && !optical_route_resolved))
         && base_missing_purpose
-        && question_state == RetrievalQuestionState::Unasked
-        && !wants_default
-    {
+        && !purpose_resolved
+        && !dismissed
+        && !wants_default;
+    if needs_purpose {
         missing_axes.push(purpose_axis());
     }
 
@@ -1316,14 +1588,14 @@ pub fn assess_search_plan_step(
     if is_sar {
         let is_s1_standard = resource_id == "science.sentinel-1.standard.v1";
         let mixed_s1 = is_s1_standard && processing_levels.is_empty();
-        if base_missing_sar_level || mixed_s1 {
+        if (base_missing_sar_level && !sar_level_resolved) || mixed_s1 {
             let (assumed_label, limitation) =
                 describe_sar_selection(resource_id, &processing_levels);
             let (a, alt) =
                 build_default_sar_assumptions_and_alternatives(&assumed_label, limitation);
             proposed_assumptions.extend(a);
             alternatives.extend(alt);
-            if question_state == RetrievalQuestionState::Unasked && !wants_default {
+            if !sar_level_resolved && !dismissed && !wants_default {
                 missing_axes.push(sar_product_level_axis());
             }
         } else if selects_grd && !explicitly_wants_amplitude {
@@ -1347,17 +1619,13 @@ pub fn assess_search_plan_step(
     }
 
     if is_optical
-        && (base_missing_optical_route
-            || (resource_id == "science.landsat.c2-l2.v1"
-                && question_state != RetrievalQuestionState::Answered))
+        && !optical_route_resolved
+        && (base_missing_optical_route || resource_id == "science.landsat.c2-l2.v1")
     {
         let (a, alt) = build_optical_assumptions_and_alternatives(resource_id);
         proposed_assumptions.extend(a);
         alternatives.extend(alt);
-        if base_missing_optical_route
-            && question_state == RetrievalQuestionState::Unasked
-            && !wants_default
-        {
+        if base_missing_optical_route && !optical_route_resolved && !dismissed && !wants_default {
             missing_axes.push(optical_sensor_route_axis());
         }
     }
@@ -1374,10 +1642,10 @@ pub fn assess_search_plan_step(
             reason_zh: "检索未传 time_range".to_owned(),
             limitation_zh: Some("结果可能跨越多年度，建议按研究时段缩小范围。".to_owned()),
         });
-        if question_state == RetrievalQuestionState::Unasked && !wants_default {
+        if !time_resolved && !dismissed && !wants_default {
             missing_axes.push(time_window_axis());
         }
-    } else if base_missing_time {
+    } else if base_missing_time && !time_resolved {
         let start = time_range
             .get("start")
             .and_then(Value::as_str)
@@ -1393,35 +1661,17 @@ pub fn assess_search_plan_step(
             reason_zh: "用户未指定具体年份或起止日期，已采用默认推断时间窗".to_owned(),
             limitation_zh: Some("如关注特定历史事件或长时序形变，请指定具体起止日期。".to_owned()),
         });
-        if question_state == RetrievalQuestionState::Unasked && !wants_default {
+        if !dismissed && !wants_default {
             missing_axes.push(time_window_axis());
         }
     }
 
-    let level = match question_state {
-        RetrievalQuestionState::Answered => {
-            if proposed_assumptions.is_empty() {
-                ClarificationLevel::Proceed
-            } else {
-                ClarificationLevel::ProceedWithAssumptions
-            }
-        }
-        RetrievalQuestionState::Dismissed => {
-            if proposed_assumptions.is_empty() {
-                ClarificationLevel::Proceed
-            } else {
-                ClarificationLevel::ProceedWithAssumptions
-            }
-        }
-        RetrievalQuestionState::Unasked => {
-            if !wants_default && !missing_axes.is_empty() {
-                ClarificationLevel::AskBeforeSearch
-            } else if !proposed_assumptions.is_empty() {
-                ClarificationLevel::ProceedWithAssumptions
-            } else {
-                ClarificationLevel::Proceed
-            }
-        }
+    let level = if !dismissed && !wants_default && !missing_axes.is_empty() {
+        ClarificationLevel::AskBeforeSearch
+    } else if !proposed_assumptions.is_empty() {
+        ClarificationLevel::ProceedWithAssumptions
+    } else {
+        ClarificationLevel::Proceed
     };
     let hint = format_assumptions_hint_zh(&proposed_assumptions, &alternatives);
 
@@ -1642,5 +1892,128 @@ mod tests {
         assert!(gee_l9
             .product_level_note_zh
             .contains("不可直接传给 search_start"));
+    }
+
+    #[test]
+    fn non_s1_sar_resources_never_mislabel_as_sentinel1_slc() {
+        let alos2 = assess_search_plan_step(
+            "science.alos-2.palsar-2.scansar-l1.1.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "按默认直接搜武汉市sar数据",
+            RetrievalQuestionState::Unasked,
+        );
+        let alos2_val = &alos2.proposed_assumptions[0].assumed_value;
+        assert!(
+            alos2_val.contains("ALOS-2 PALSAR-2 ScanSAR L1.1"),
+            "{alos2_val}"
+        );
+        assert!(!alos2_val.contains("Sentinel-1 SLC"), "{alos2_val}");
+
+        let nisar_s = assess_search_plan_step(
+            "science.nisar.s.ssar.rslc.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "按默认直接搜武汉市sar数据",
+            RetrievalQuestionState::Dismissed,
+        );
+        let nisar_s_val = &nisar_s.proposed_assumptions[0].assumed_value;
+        assert!(nisar_s_val.contains("NISAR S 波段 RSLC"), "{nisar_s_val}");
+        assert!(!nisar_s_val.contains("Sentinel-1 SLC"), "{nisar_s_val}");
+
+        let alos1 = assess_search_plan_step(
+            "science.alos.palsar.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "按默认直接搜武汉市sar数据",
+            RetrievalQuestionState::Dismissed,
+        );
+        let alos1_val = &alos1.proposed_assumptions[0].assumed_value;
+        assert!(alos1_val.contains("ALOS-1 PALSAR"), "{alos1_val}");
+        assert!(!alos1_val.contains("Sentinel-1 SLC"), "{alos1_val}");
+
+        let opera = assess_search_plan_step(
+            "science.opera.disp-s1.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "按默认直接搜武汉市sar数据",
+            RetrievalQuestionState::Dismissed,
+        );
+        let opera_val = &opera.proposed_assumptions[0].assumed_value;
+        assert!(opera_val.contains("OPERA DISP-S1"), "{opera_val}");
+        assert!(!opera_val.contains("Sentinel-1 SLC"), "{opera_val}");
+
+        let (other_val, _) = describe_sar_selection("science.custom-sar.experimental.v1", &[]);
+        assert!(
+            other_val.contains("science.custom-sar.experimental.v1"),
+            "{other_val}"
+        );
+        assert!(!other_val.contains("Sentinel-1 SLC"), "{other_val}");
+    }
+
+    #[test]
+    fn resolved_axes_tracking_keeps_unanswered_scientific_forks_gated() {
+        let orbit_only = resolved_axes_from_question_payload(&json!({
+            "question_zh": "请选择轨道方向：",
+            "options": [
+                {"label_zh": "升轨", "value": "ASCENDING"},
+                {"label_zh": "降轨", "value": "DESCENDING"}
+            ]
+        }));
+        assert!(orbit_only.is_empty(), "{orbit_only:?}");
+
+        let time_only = resolved_axes_from_question_payload(&json!({
+            "id": "time_window",
+            "question_zh": "请选择时间范围：",
+            "options": [
+                {"label_zh": "最近 3 个月", "value": "recent_3m"},
+                {"label_zh": "最近 1 年", "value": "recent_1y"}
+            ]
+        }));
+        assert!(time_only.contains("time_window"));
+        assert!(!time_only.contains("sar_product_level"));
+
+        // Answering only time_window must NOT suppress missing sar_product_level!
+        let still_missing = assess_search_plan_step_with_axes(
+            "science.sentinel-1.standard.v1",
+            &json!({"processing_levels": ["SLC"]}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "帮我查武汉可用 SAR 数据",
+            RetrievalQuestionState::Answered,
+            &time_only,
+        );
+        assert_eq!(still_missing.level, ClarificationLevel::AskBeforeSearch);
+        assert!(still_missing
+            .missing_axes
+            .iter()
+            .any(|a| a.axis_id == "sar_product_level"));
+
+        // Answering sar_product_level allows SAR search while still blocking optical!
+        let mut sar_only = BTreeSet::new();
+        sar_only.insert("sar_product_level".to_owned());
+        sar_only.insert("time_window".to_owned());
+        let sar_ok = assess_search_plan_step_with_axes(
+            "science.sentinel-1.standard.v1",
+            &json!({"processing_levels": ["SLC"]}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "检索武汉市的可用sar数据和光学数据",
+            RetrievalQuestionState::Answered,
+            &sar_only,
+        );
+        assert_eq!(sar_ok.level, ClarificationLevel::Proceed);
+
+        let opt_blocked = assess_search_plan_step_with_axes(
+            "science.sentinel-2.l2a.v1",
+            &json!({}),
+            &json!({"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"}),
+            "检索武汉市的可用sar数据和光学数据",
+            RetrievalQuestionState::Answered,
+            &sar_only,
+        );
+        assert_eq!(opt_blocked.level, ClarificationLevel::AskBeforeSearch);
+        assert!(opt_blocked
+            .missing_axes
+            .iter()
+            .any(|a| a.axis_id == "optical_sensor_route"));
     }
 }

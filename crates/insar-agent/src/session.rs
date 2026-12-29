@@ -712,6 +712,7 @@ struct RunState<S> {
     pending_admin_candidates: std::collections::HashMap<String, String>,
     pending_admin_overflow: bool,
     retrieval_question_state: insar_core::decision_axes::RetrievalQuestionState,
+    resolved_retrieval_axes: BTreeSet<String>,
     goal_manifest: Option<goal_manifest::GoalManifest>,
     web_tainted: bool,
     source_ledger: crate::web::SourceLedger,
@@ -8256,6 +8257,7 @@ struct TurnDispatcherInner<S, M> {
     pending_admin_candidates: Mutex<std::collections::HashMap<String, String>>,
     pending_admin_overflow: Mutex<bool>,
     retrieval_question_state: insar_core::decision_axes::RetrievalQuestionState,
+    resolved_retrieval_axes: BTreeSet<String>,
     goal_manifest: Mutex<Option<goal_manifest::GoalManifest>>,
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
@@ -8912,6 +8914,7 @@ where
                     &verified_codes,
                     &verified_names,
                     self.retrieval_question_state,
+                    &self.resolved_retrieval_axes,
                     &mut breaker,
                     writer,
                 )
@@ -15685,6 +15688,7 @@ where
             pending_admin_candidates: admin_verification.pending,
             pending_admin_overflow: admin_verification.pending_overflow,
             retrieval_question_state: insar_core::decision_axes::RetrievalQuestionState::Unasked,
+            resolved_retrieval_axes: BTreeSet::new(),
             goal_manifest: None,
             web_tainted,
             source_ledger: crate::web::SourceLedger::new(),
@@ -15821,6 +15825,7 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             retrieval_question_state,
+            resolved_retrieval_axes,
             goal_manifest,
             web_tainted,
             source_ledger,
@@ -15890,6 +15895,7 @@ where
                 pending_admin_candidates: Mutex::new(pending_admin_candidates),
                 pending_admin_overflow: Mutex::new(pending_admin_overflow),
                 retrieval_question_state,
+                resolved_retrieval_axes,
                 goal_manifest: Mutex::new(goal_manifest),
                 read_call_cache: Mutex::new(HashMap::new()),
                 active_toolsets: Arc::clone(&active_toolsets),
@@ -16321,6 +16327,7 @@ where
         let pending_admin_candidates = std::mem::take(&mut *lock(&inner.pending_admin_candidates));
         let pending_admin_overflow = *lock(&inner.pending_admin_overflow);
         let retrieval_question_state = inner.retrieval_question_state;
+        let resolved_retrieval_axes = inner.resolved_retrieval_axes.clone();
         let goal_manifest = lock(&inner.goal_manifest).take();
         let web_tainted = inner.web_tainted.load(Ordering::Acquire);
         let source_ledger = std::mem::take(&mut *lock(&inner.source_ledger));
@@ -16356,6 +16363,7 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             retrieval_question_state,
+            resolved_retrieval_axes,
             goal_manifest,
             web_tainted,
             source_ledger,
@@ -16776,6 +16784,7 @@ where
         verified_admin_codes: &std::collections::HashSet<String>,
         verified_admin_names: &std::collections::HashMap<String, String>,
         retrieval_question_state: insar_core::decision_axes::RetrievalQuestionState,
+        resolved_retrieval_axes: &BTreeSet<String>,
         circuit_breaker: &mut SearchCircuitBreaker,
         writer: &mut RunWriter,
     ) -> Result<ProposedPlan, PlanRefusal> {
@@ -17199,12 +17208,13 @@ where
                     .unwrap_or("");
                 let base_clarity =
                     insar_core::decision_axes::assess_retrieval_clarity(&local.user_text);
-                let assessment = insar_core::decision_axes::assess_search_plan_step(
+                let assessment = insar_core::decision_axes::assess_search_plan_step_with_axes(
                     rid,
                     input.get("filters").unwrap_or(&Value::Null),
                     input.get("time_range").unwrap_or(&Value::Null),
                     &local.user_text,
                     retrieval_question_state,
+                    resolved_retrieval_axes,
                 );
                 let has_scientific_fork_missing = assessment.missing_axes.iter().any(|a| {
                     matches!(
@@ -19546,17 +19556,28 @@ where
         let r_id = parked.state.run_id.clone();
         let s_epoch = parked.state.session_epoch;
         let s_trunc = Arc::clone(&parked.state.truncated);
-        let next_retrieval_state = if is_retrieval_clarification_question(&payload) {
-            if dismissed {
+        let newly_resolved_axes = if dismissed {
+            BTreeSet::new()
+        } else {
+            insar_core::decision_axes::resolved_axes_from_question_payload(&payload)
+        };
+        let next_retrieval_state = if dismissed {
+            if is_retrieval_clarification_question(&payload) {
                 Some(insar_core::decision_axes::RetrievalQuestionState::Dismissed)
             } else {
-                Some(insar_core::decision_axes::RetrievalQuestionState::Answered)
+                None
             }
+        } else if !newly_resolved_axes.is_empty() {
+            Some(insar_core::decision_axes::RetrievalQuestionState::Answered)
         } else {
             None
         };
         self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
             let mut parked = parked;
+            parked
+                .state
+                .resolved_retrieval_axes
+                .extend(newly_resolved_axes);
             if let Some(next_state) = next_retrieval_state {
                 parked.state.retrieval_question_state = next_state;
             }

@@ -21480,3 +21480,81 @@ fn graded_clarification_gate_wuhan_ambiguous_auto_approve_and_defaults_and_direc
     assert!(dis_tool_msg.contains("USGS M2M"));
     assert!(dis_tool_msg.contains("GEE"));
 }
+
+#[test]
+fn answering_only_orbit_or_time_does_not_bypass_sar_product_level_gate() {
+    let f = fixture("item240-orbit-only-does-not-bypass", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-never".into());
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-orbit",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择轨道方向：",
+                "options": [
+                    {"label_zh": "升轨", "value": "ASCENDING", "recommended": true},
+                    {"label_zh": "降轨", "value": "DESCENDING"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "s-guess-after-orbit",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "label_zh": "猜测默认 SLC",
+                "input": {
+                    "resource_id": "science.sentinel-1.standard.v1",
+                    "aoi": {"ref": "context_aoi"},
+                    "aoi_name": "武汉市",
+                    "time_range": {"start": "2026-06-29T00:00:00Z", "end": "2026-12-29T00:00:00Z"},
+                    "filters": {"processing_levels": ["SLC"], "flight_direction": "ASCENDING"}
+                }
+            }]}),
+        ),
+        raw_turn("请先确认要检索 SLC 还是 GRD 产品级别。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "帮我查武汉可用 SAR 数据", with_aoi())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_orbit = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting orbit question_card missing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_orbit.payload["question_id"].as_str().unwrap().to_owned();
+    f.host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["ASCENDING"], "labels_zh": ["升轨"]}]),
+            false,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let refused_tool = f
+        .replay
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|msgs| msgs.iter())
+        .find(|m| m.role == "tool" && m.content.contains("clarification_required"))
+        .map(|m| m.content.clone())
+        .expect("orbit-only answer must NOT suppress sar_product_level gate");
+    assert!(refused_tool.contains("sar_product_level"));
+}
