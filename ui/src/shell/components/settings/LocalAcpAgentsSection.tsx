@@ -10,14 +10,16 @@
  * - Zero hand-drawn `<svg>` (lucide-react icons only)
  */
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   Loader2,
+  Plug,
   Plus,
   RefreshCw,
   Terminal,
@@ -28,12 +30,20 @@ import { useI18n } from "@/i18n";
 import { isTauriDesktopHost } from "@/lib/bridge.ts";
 import {
   acpDiscoverAdapters,
+  acpExternalMcpConfig,
+  acpInstallAdapter,
   acpProbeAdapter,
   formatAcpShellError,
+  onAcpInstallProgress,
   type AcpAdapterId,
   type AcpDiscoveredAdapter,
+  type AcpExternalMcpConfigResponse,
   type AcpHealthStatus,
+  type AcpInstallAdapterRequest,
+  type AcpInstallAdapterResponse,
+  type AcpInstallProgressEvent,
   type AcpProbeAdapterResponse,
+  type AcpUnlistenFn,
 } from "@/lib/acpClient.ts";
 import {
   ACP_ADAPTER_PRESETS,
@@ -58,8 +68,29 @@ export interface LocalAcpAgentsSectionProps {
     customArgs?: string[];
     timeoutMs?: number;
   }) => Promise<AcpProbeAdapterResponse>;
+  installFn?: (req: AcpInstallAdapterRequest) => Promise<AcpInstallAdapterResponse>;
+  subscribeInstallProgressFn?: (
+    handler: (ev: AcpInstallProgressEvent) => void,
+    options?: { adapterId?: AcpAdapterId },
+  ) => Promise<AcpUnlistenFn>;
+  externalMcpConfigFn?: (params?: { port?: number }) => Promise<AcpExternalMcpConfigResponse>;
   forceDesktop?: boolean;
 }
+
+type ExternalMcpClientTabId =
+  | "claude_desktop"
+  | "cursor"
+  | "gemini_cli"
+  | "codex_cli"
+  | "claude_code";
+
+const EXTERNAL_MCP_CLIENT_TABS: readonly { id: ExternalMcpClientTabId; label: string }[] = [
+  { id: "claude_desktop", label: "Claude Desktop" },
+  { id: "cursor", label: "Cursor" },
+  { id: "gemini_cli", label: "Gemini CLI" },
+  { id: "codex_cli", label: "Codex" },
+  { id: "claude_code", label: "Claude Code" },
+] as const;
 
 function statusDotClass(status: AcpHealthStatus): string {
   switch (status) {
@@ -79,6 +110,9 @@ function statusDotClass(status: AcpHealthStatus): string {
 export function LocalAcpAgentsSection({
   discoverFn,
   probeFn,
+  installFn,
+  subscribeInstallProgressFn,
+  externalMcpConfigFn,
   forceDesktop = false,
 }: LocalAcpAgentsSectionProps = {}) {
   const { t } = useI18n();
@@ -89,6 +123,13 @@ export function LocalAcpAgentsSection({
   const [probeMap, setProbeMap] = useState<Record<string, AcpProbeAdapterResponse>>({});
   const [scanning, setScanning] = useState(false);
   const [probingKey, setProbingKey] = useState<string | null>(null);
+  const [installingId, setInstallingId] = useState<BuiltinAcpAdapterId | null>(null);
+  const [installProgressById, setInstallProgressById] = useState<
+    Record<string, AcpInstallProgressEvent>
+  >({});
+  const [installErrorById, setInstallErrorById] = useState<Record<string, string | null>>({});
+  const installUnlistenRef = useRef<AcpUnlistenFn | null>(null);
+  const mountedRef = useRef(true);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -100,6 +141,27 @@ export function LocalAcpAgentsSection({
   const [customExe, setCustomExe] = useState("");
   const [customArgs, setCustomArgs] = useState("");
   const [customError, setCustomError] = useState<string | null>(null);
+
+  const [mcpExpanded, setMcpExpanded] = useState(false);
+  const [mcpTab, setMcpTab] = useState<ExternalMcpClientTabId>("claude_desktop");
+  const [mcpConfig, setMcpConfig] = useState<AcpExternalMcpConfigResponse | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (installUnlistenRef.current) {
+        try {
+          installUnlistenRef.current();
+        } catch {
+          /* ignore listener cleanup error */
+        }
+        installUnlistenRef.current = null;
+      }
+    };
+  }, []);
 
   const runScan = useCallback(async () => {
     if (!canInvoke) return;
@@ -202,6 +264,129 @@ export function LocalAcpAgentsSection({
       /* Clipboard may be unavailable in headless tests */
     }
   }, []);
+
+  const handleInstall = useCallback(
+    async (adapterId: BuiltinAcpAdapterId, displayName: string) => {
+      if (!canInvoke || installingId !== null) return;
+      setInstallingId(adapterId);
+      setInstallErrorById((prev) => ({ ...prev, [adapterId]: null }));
+      setInstallProgressById((prev) => ({
+        ...prev,
+        [adapterId]: {
+          adapterId,
+          packageName: "",
+          stage: "starting",
+          line: t("settings.acp.installStageStarting"),
+        },
+      }));
+
+      let unlisten: AcpUnlistenFn | null = null;
+      try {
+        const subFn = subscribeInstallProgressFn
+          ? (handler: (ev: AcpInstallProgressEvent) => void) =>
+              subscribeInstallProgressFn(handler, { adapterId })
+          : (handler: (ev: AcpInstallProgressEvent) => void) =>
+              onAcpInstallProgress(handler, { adapterId });
+        unlisten = await subFn((ev) => {
+          if (!mountedRef.current) return;
+          setInstallProgressById((prev) => ({ ...prev, [adapterId]: ev }));
+        });
+        installUnlistenRef.current = unlisten;
+
+        const req: AcpInstallAdapterRequest = { adapterId };
+        const res = installFn ? await installFn(req) : await acpInstallAdapter(req);
+        if (!mountedRef.current) return;
+        if (Array.isArray(res.adapters) && res.adapters.length > 0) {
+          setDiscovered(res.adapters);
+        }
+        setInstallProgressById((prev) => ({
+          ...prev,
+          [adapterId]: {
+            adapterId,
+            packageName: res.packageName,
+            stage: "completed",
+            line: t("settings.acp.installSuccessToast", { name: displayName }),
+            progressPct: 100,
+          },
+        }));
+        emitTopToast({
+          text: t("settings.acp.installSuccessToast", { name: displayName }),
+          tone: "success",
+        });
+        void runScan();
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const message = formatAcpShellError(err, t("settings.acp.installStageFailed"));
+        setInstallErrorById((prev) => ({ ...prev, [adapterId]: message }));
+        emitTopToast({
+          text: t("settings.acp.installFailedToast", { error: message }),
+          tone: "danger",
+        });
+      } finally {
+        if (unlisten) {
+          try {
+            unlisten();
+          } catch {
+            /* ignore cleanup errors */
+          }
+          if (installUnlistenRef.current === unlisten) {
+            installUnlistenRef.current = null;
+          }
+        }
+        if (mountedRef.current) {
+          setInstallingId(null);
+        }
+      }
+    },
+    [canInvoke, installFn, installingId, runScan, subscribeInstallProgressFn, t],
+  );
+
+  const loadExternalMcpConfig = useCallback(async () => {
+    if (!canInvoke && !externalMcpConfigFn) return;
+    setMcpLoading(true);
+    setMcpError(null);
+    try {
+      const res = externalMcpConfigFn
+        ? await externalMcpConfigFn()
+        : await acpExternalMcpConfig();
+      if (!mountedRef.current) return;
+      setMcpConfig(res);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setMcpError(formatAcpShellError(err, t("settings.acp.externalMcpLoadFailed")));
+    } finally {
+      if (mountedRef.current) {
+        setMcpLoading(false);
+      }
+    }
+  }, [canInvoke, externalMcpConfigFn, t]);
+
+  const handleToggleMcpCard = useCallback(() => {
+    setMcpExpanded((prev) => {
+      const next = !prev;
+      if (next && !mcpConfig && !mcpLoading) {
+        void loadExternalMcpConfig();
+      }
+      return next;
+    });
+  }, [loadExternalMcpConfig, mcpConfig, mcpLoading]);
+
+  const renderInstallStageLabel = (stage: string): string => {
+    switch (stage) {
+      case "starting":
+        return t("settings.acp.installStageStarting");
+      case "installing":
+        return t("settings.acp.installStageInstalling");
+      case "fallback_user_prefix":
+        return t("settings.acp.installStageFallback");
+      case "completed":
+        return t("settings.acp.installStageCompleted");
+      case "failed":
+        return t("settings.acp.installStageFailed");
+      default:
+        return stage;
+    }
+  };
 
   const handleSaveOverride = useCallback(
     (adapterId: BuiltinAcpAdapterId) => {
@@ -384,6 +569,10 @@ export function LocalAcpAgentsSection({
               entry?.executableOverride || probe?.resolvedExecutable || found?.executable;
             const showInstallCmd =
               effectiveStatus === "missing_adapter" || effectiveStatus === "not_installed";
+            const canOneClickInstall = showInstallCmd && found?.installable !== false;
+            const isInstallingThis = installingId === preset.id;
+            const installProgress = installProgressById[preset.id];
+            const installError = installErrorById[preset.id];
 
             return (
               <div
@@ -421,6 +610,29 @@ export function LocalAcpAgentsSection({
                           <code className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text">
                             {preset.installCommand}
                           </code>
+                          {canOneClickInstall && (
+                            <button
+                              type="button"
+                              data-testid={`acp-install-btn-${preset.id}`}
+                              disabled={!canInvoke || installingId !== null}
+                              aria-busy={isInstallingThis}
+                              onClick={() => void handleInstall(preset.id, preset.displayName)}
+                              className="eo-settings-btn-primary h-7 px-2 disabled:opacity-50"
+                            >
+                              {isInstallingThis ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>
+                                {isInstallingThis
+                                  ? t("settings.acp.installing")
+                                  : installError
+                                    ? t("settings.acp.installRetry")
+                                    : t("settings.acp.installAction")}
+                              </span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             data-testid={`acp-copy-cmd-${preset.id}`}
@@ -439,6 +651,37 @@ export function LocalAcpAgentsSection({
                             </span>
                           </button>
                         </div>
+                      )}
+                      {(isInstallingThis || installProgress) && showInstallCmd && (
+                        <div
+                          data-testid={`acp-install-progress-${preset.id}`}
+                          className="mt-1 flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs text-sp-text-secondary">
+                            <span className="font-semibold">
+                              {renderInstallStageLabel(installProgress?.stage ?? "starting")}
+                            </span>
+                            {typeof installProgress?.progressPct === "number" && (
+                              <span className="tabular-nums text-sp-text-muted">
+                                {installProgress.progressPct}%
+                              </span>
+                            )}
+                          </div>
+                          {installProgress?.line && (
+                            <code className="break-all font-mono text-xs text-sp-text">
+                              {installProgress.line}
+                            </code>
+                          )}
+                        </div>
+                      )}
+                      {installError && showInstallCmd && (
+                        <p
+                          data-testid={`acp-install-error-${preset.id}`}
+                          role="alert"
+                          className="pt-1 text-xs text-sp-danger-text"
+                        >
+                          {installError}
+                        </p>
                       )}
                     </div>
                   </div>
@@ -795,6 +1038,241 @@ export function LocalAcpAgentsSection({
               </div>
             )}
           </div>
+        </div>
+      </div>
+
+      <div className="eo-settings-card" data-testid="external-mcp-clients-card">
+        <div className="eo-settings-card-content">
+          <div className="eo-settings-card-row eo-settings-card-row-static">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-start gap-3">
+                <Plug className="mt-1 h-4 w-4 shrink-0 text-sp-text-muted" />
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <span className="text-[14px] font-semibold text-sp-text">
+                    {t("settings.acp.externalMcpTitle")}
+                  </span>
+                  <span className="text-xs text-sp-text-muted">
+                    {t("settings.acp.externalMcpDescription")}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="external-mcp-toggle-btn"
+                aria-expanded={mcpExpanded}
+                onClick={handleToggleMcpCard}
+                className="eo-settings-btn-secondary"
+              >
+                <span>
+                  {mcpExpanded
+                    ? t("settings.acp.externalMcpCollapse")
+                    : t("settings.acp.externalMcpExpand")}
+                </span>
+                {mcpExpanded ? (
+                  <ChevronUp className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {mcpExpanded && (
+            <div
+              data-testid="external-mcp-panel"
+              className="eo-settings-card-row eo-settings-card-row-static space-y-3 border-t border-sp-divider"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="tablist"
+                  aria-label={t("settings.acp.externalMcpTitle")}
+                  className="flex flex-wrap items-center gap-1"
+                >
+                  {EXTERNAL_MCP_CLIENT_TABS.map((tab) => {
+                    const active = mcpTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`external-mcp-tab-${tab.id}`}
+                        onClick={() => setMcpTab(tab.id)}
+                        className={cn(
+                          "inline-flex h-8 cursor-pointer items-center rounded-sp-sm border px-3 text-[13px] transition-colors",
+                          active
+                            ? "border-sp-accent bg-sp-surface-muted font-semibold text-sp-text"
+                            : "border-sp-line bg-sp-card text-sp-text-secondary hover:bg-sp-hover",
+                        )}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  data-testid="external-mcp-refresh-btn"
+                  disabled={mcpLoading}
+                  onClick={() => void loadExternalMcpConfig()}
+                  className="eo-settings-btn-secondary h-8 disabled:opacity-50"
+                >
+                  <RefreshCw className={cn("h-3 w-3 shrink-0", mcpLoading && "animate-spin")} />
+                  <span>{t("settings.acp.externalMcpRefresh")}</span>
+                </button>
+              </div>
+
+              {mcpLoading && !mcpConfig && (
+                <div className="flex items-center gap-2 text-xs text-sp-text-muted">
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  <span>{t("settings.acp.externalMcpLoading")}</span>
+                </div>
+              )}
+
+              {mcpError && (
+                <p role="alert" className="text-xs text-sp-danger-text">
+                  {mcpError}
+                </p>
+              )}
+
+              {mcpConfig && (() => {
+                const snippetInfo: {
+                  title: string;
+                  primaryCode: string;
+                  primaryKey: string;
+                  secondaryLabel?: string;
+                  secondaryCode?: string;
+                  secondaryKey?: string;
+                } = (() => {
+                  switch (mcpTab) {
+                    case "claude_desktop":
+                      return {
+                        title: "claude_desktop_config.json",
+                        primaryCode: mcpConfig.claudeDesktopJson,
+                        primaryKey: "mcp:claude_desktop",
+                      };
+                    case "cursor":
+                      return {
+                        title: ".cursor/mcp.json",
+                        primaryCode: mcpConfig.cursorJson,
+                        primaryKey: "mcp:cursor",
+                      };
+                    case "gemini_cli":
+                      return {
+                        title: "~/.gemini/settings.json",
+                        primaryCode: mcpConfig.geminiCliJson,
+                        primaryKey: "mcp:gemini_cli",
+                      };
+                    case "codex_cli":
+                      return {
+                        title: "~/.codex/config.toml",
+                        primaryCode: mcpConfig.codexCliToml,
+                        primaryKey: "mcp:codex_cli_toml",
+                        secondaryLabel: t("settings.acp.externalMcpCliCommand"),
+                        secondaryCode: mcpConfig.codexCliCommand,
+                        secondaryKey: "mcp:codex_cli_cmd",
+                      };
+                    case "claude_code":
+                      return {
+                        title: t("settings.acp.externalMcpCliCommand"),
+                        primaryCode: mcpConfig.claudeCodeCommand,
+                        primaryKey: "mcp:claude_code",
+                      };
+                  }
+                })();
+
+                return (
+                  <div className="space-y-3" data-testid={`external-mcp-content-${mcpTab}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <code className="font-mono text-xs text-sp-text-secondary">
+                        {snippetInfo.title}
+                      </code>
+                      <button
+                        type="button"
+                        data-testid={`external-mcp-copy-${mcpTab}`}
+                        onClick={() =>
+                          void handleCopyCommand(snippetInfo.primaryKey, snippetInfo.primaryCode)
+                        }
+                        className="eo-settings-btn-secondary h-7 px-2"
+                      >
+                        {copiedKey === snippetInfo.primaryKey ? (
+                          <Check className="h-3 w-3 shrink-0 text-sp-success-text" />
+                        ) : (
+                          <Copy className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          {copiedKey === snippetInfo.primaryKey
+                            ? t("settings.acp.copied")
+                            : t("settings.acp.externalMcpCopySnippet")}
+                        </span>
+                      </button>
+                    </div>
+
+                    <pre className="overflow-x-auto rounded-sp-sm border border-sp-line bg-sp-surface-muted p-3 font-mono text-xs text-sp-text">
+                      <code>{snippetInfo.primaryCode}</code>
+                    </pre>
+
+                    {snippetInfo.secondaryCode && snippetInfo.secondaryKey && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs text-sp-text-secondary">
+                            {snippetInfo.secondaryLabel}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="external-mcp-copy-codex_cli_cmd"
+                            onClick={() =>
+                              void handleCopyCommand(
+                                snippetInfo.secondaryKey!,
+                                snippetInfo.secondaryCode!,
+                              )
+                            }
+                            className="eo-settings-btn-secondary h-7 px-2"
+                          >
+                            {copiedKey === snippetInfo.secondaryKey ? (
+                              <Check className="h-3 w-3 shrink-0 text-sp-success-text" />
+                            ) : (
+                              <Copy className="h-3 w-3 shrink-0" />
+                            )}
+                            <span>
+                              {copiedKey === snippetInfo.secondaryKey
+                                ? t("settings.acp.copied")
+                                : t("settings.acp.externalMcpCopySnippet")}
+                            </span>
+                          </button>
+                        </div>
+                        <pre className="overflow-x-auto rounded-sp-sm border border-sp-line bg-sp-surface-muted p-3 font-mono text-xs text-sp-text">
+                          <code>{snippetInfo.secondaryCode}</code>
+                        </pre>
+                      </div>
+                    )}
+
+                    <div
+                      role="note"
+                      data-testid="external-mcp-token-reminder"
+                      className="space-y-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-3 text-xs text-sp-text-secondary"
+                    >
+                      <p>
+                        {t("settings.acp.externalMcpTokenReminder", {
+                          env: mcpConfig.tokenEnvName,
+                        })}
+                      </p>
+                      {mcpConfig.usesPlaceholderPort && (
+                        <p className="text-sp-text-muted">
+                          {t("settings.acp.externalMcpPortReminder", { port: mcpConfig.port })}
+                        </p>
+                      )}
+                      {!mcpConfig.cliFound && (
+                        <p className="text-sp-danger-text">
+                          {t("settings.acp.externalMcpCliMissing")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </div>
       </div>
     </div>

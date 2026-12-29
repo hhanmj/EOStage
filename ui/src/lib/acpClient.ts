@@ -2,10 +2,8 @@
  * Lightweight Tauri IPC client and read-only TypeScript contract for EOStage's
  * local ACP Host (`src-tauri/src/acp_host.rs`).
  *
- * Strictly 1:1 aligned with the 7 `acp_*` Tauri commands and the session-scoped
- * streaming/permission/map/AOI/search events (`acp:session-update`,
- * `acp:permission-request`, `acp:map-layer-load`, `acp:aoi-changed`,
- * `acp:search-updated`).
+ * Strictly 1:1 aligned with all 15 `acp_*` Tauri commands and the session-scoped
+ * streaming/permission/install/models/question/map/AOI/search events.
  */
 
 import { explainErrorCode } from "../shell/api/errorExplanations.ts";
@@ -14,6 +12,9 @@ export type AcpUnlistenFn = () => void;
 
 export const ACP_EVENT_SESSION_UPDATE = "acp:session-update" as const;
 export const ACP_EVENT_PERMISSION_REQUEST = "acp:permission-request" as const;
+export const ACP_EVENT_INSTALL_PROGRESS = "acp:install-progress" as const;
+export const ACP_EVENT_MODELS_CHANGED = "acp:models-changed" as const;
+export const ACP_EVENT_QUESTION = "acp:question" as const;
 export const ACP_EVENT_MAP_LAYER_LOAD = "acp:map-layer-load" as const;
 export const ACP_EVENT_AOI_CHANGED = "acp:aoi-changed" as const;
 export const ACP_EVENT_SEARCH_UPDATED = "acp:search-updated" as const;
@@ -108,6 +109,46 @@ export interface AcpDiscoveredAdapter {
   args: string[];
   shimPath?: string;
   detail?: string;
+  npmPackage?: string;
+  installable?: boolean;
+}
+
+export interface AcpInstallAdapterRequest {
+  adapterId: AcpAdapterId;
+  packageName?: string;
+  timeoutMs?: number;
+}
+
+export interface AcpInstallAdapterResponse {
+  adapterId: AcpAdapterId;
+  packageName: string;
+  usedUserPrefix: boolean;
+  prefixDir?: string;
+  exitCode: number;
+  elapsedMs: number;
+  stdoutTail: string;
+  stderrTail: string;
+  adapters: AcpDiscoveredAdapter[];
+}
+
+export interface AcpInstallProgressEvent {
+  adapterId: AcpAdapterId;
+  packageName: string;
+  stage:
+    | "starting"
+    | "installing"
+    | "fallback_user_prefix"
+    | "completed"
+    | "failed"
+    | string;
+  line: string;
+  progressPct?: number;
+}
+
+export interface AcpModelInfo {
+  modelId: string;
+  name?: string;
+  description?: string;
 }
 
 export interface AcpProbeAdapterRequest {
@@ -134,6 +175,7 @@ export interface AcpProbeAdapterResponse {
 export interface AcpSessionStartRequest {
   adapterId: AcpAdapterId;
   workspaceRoot: string;
+  workspaceId?: string;
   permissionMode?: AcpPermissionMode;
   customExecutable?: string;
   customArgs?: string[];
@@ -149,6 +191,145 @@ export interface AcpSessionStartResponse {
   mcpInjected: boolean;
   mcpTransport?: string;
   mcpPort?: number;
+  currentModelId?: string;
+  availableModels?: AcpModelInfo[];
+  supportsLoadSession?: boolean;
+  historySessionId?: string;
+}
+
+export interface AcpSessionSetModelRequest {
+  sessionId: string;
+  modelId: string;
+}
+
+export interface AcpSessionSetModelResponse {
+  sessionId: string;
+  currentModelId?: string;
+  availableModels: AcpModelInfo[];
+}
+
+export interface AcpModelsChangedEvent {
+  sessionId: string;
+  agentSessionId: string;
+  currentModelId?: string;
+  availableModels: AcpModelInfo[];
+}
+
+export interface AcpQuestionOptionDto {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface AcpQuestionItemDto {
+  id: string;
+  header?: string;
+  question: string;
+  multiSelect: boolean;
+  allowFreeText: boolean;
+  options: AcpQuestionOptionDto[];
+}
+
+export interface AcpQuestionEvent {
+  sessionId: string;
+  agentSessionId: string;
+  requestId: string;
+  source: "request" | "notification" | string;
+  expectsResponse: boolean;
+  title?: string;
+  prompt: string;
+  multiSelect: boolean;
+  allowFreeText: boolean;
+  options: AcpQuestionOptionDto[];
+  questions: AcpQuestionItemDto[];
+}
+
+export interface AcpQuestionAnswerDto {
+  questionId: string;
+  selectedOptionIds?: string[];
+  freeText?: string;
+}
+
+export interface AcpRespondQuestionRequest {
+  sessionId: string;
+  requestId: string;
+  cancelled?: boolean;
+  selectedOptionIds?: string[];
+  freeText?: string;
+  answers?: AcpQuestionAnswerDto[];
+}
+
+export type AcpHistoryEventKind =
+  | "user"
+  | "assistant"
+  | "thought"
+  | "tool"
+  | "permission"
+  | "question"
+  | "conclusion";
+
+export interface AcpHistoryEvent {
+  seq: number;
+  timestampMs: number;
+  kind: AcpHistoryEventKind;
+  text: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AcpHistorySessionMetadata {
+  id: string;
+  adapterId: AcpAdapterId;
+  adapterLabel: string;
+  modelId?: string;
+  title: string;
+  workspaceId?: string;
+  workspaceRoot?: string;
+  remoteAgentSessionId?: string;
+  supportsLoadSession: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+  turnCount: number;
+}
+
+export interface AcpHistorySessionRecord {
+  schemaVersion: number;
+  metadata: AcpHistorySessionMetadata;
+  events: AcpHistoryEvent[];
+}
+
+export type AcpResumeMode = "resumed" | "read_only_transcript";
+
+export interface AcpSessionResumeRequest {
+  historySessionId: string;
+  permissionMode?: AcpPermissionMode;
+  customExecutable?: string;
+  customArgs?: string[];
+  injectBuiltinMcp?: boolean;
+}
+
+export interface AcpSessionResumeResponse {
+  mode: AcpResumeMode;
+  newSessionRequired: boolean;
+  reason?: string;
+  session?: AcpSessionStartResponse;
+  history: AcpHistorySessionRecord;
+}
+
+export interface AcpExternalMcpConfigResponse {
+  serverName: string;
+  cliPath: string;
+  cliFound: boolean;
+  cliSource: string;
+  port: number;
+  usesPlaceholderPort: boolean;
+  tokenEnvName: string;
+  claudeDesktopJson: string;
+  cursorJson: string;
+  codexCliToml: string;
+  codexCliCommand: string;
+  claudeCodeCommand: string;
+  geminiCliJson: string;
+  notes: string[];
 }
 
 export interface AcpSessionPromptRequest {
@@ -343,6 +524,164 @@ export async function acpSessionClose(
   invoker: AcpInvoker = defaultInvoke,
 ): Promise<void> {
   await invoker<void>("acp_session_close", { request });
+}
+
+export async function acpInstallAdapter(
+  request: AcpInstallAdapterRequest,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpInstallAdapterResponse> {
+  const payload: AcpInstallAdapterRequest = {
+    adapterId: request.adapterId,
+    ...(request.packageName !== undefined ? { packageName: request.packageName } : {}),
+    ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+  };
+  return invoker<AcpInstallAdapterResponse>("acp_install_adapter", { request: payload });
+}
+
+export async function acpSessionSetModel(
+  request: AcpSessionSetModelRequest,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpSessionSetModelResponse> {
+  const payload: AcpSessionSetModelRequest = {
+    sessionId: request.sessionId,
+    modelId: request.modelId,
+  };
+  return invoker<AcpSessionSetModelResponse>("acp_session_set_model", { request: payload });
+}
+
+export async function acpRespondQuestion(
+  request: AcpRespondQuestionRequest,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<void> {
+  const payload: AcpRespondQuestionRequest = {
+    sessionId: request.sessionId,
+    requestId: request.requestId,
+    ...(request.cancelled !== undefined ? { cancelled: request.cancelled } : {}),
+    ...(request.selectedOptionIds !== undefined
+      ? { selectedOptionIds: [...request.selectedOptionIds] }
+      : {}),
+    ...(request.freeText !== undefined ? { freeText: request.freeText } : {}),
+    ...(request.answers !== undefined
+      ? {
+          answers: request.answers.map((ans) => ({
+            questionId: ans.questionId,
+            ...(ans.selectedOptionIds !== undefined
+              ? { selectedOptionIds: [...ans.selectedOptionIds] }
+              : {}),
+            ...(ans.freeText !== undefined ? { freeText: ans.freeText } : {}),
+          })),
+        }
+      : {}),
+  };
+  await invoker<void>("acp_respond_question", { request: payload });
+}
+
+export async function acpHistoryList(
+  params?: { workspaceId?: string; limit?: number },
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpHistorySessionMetadata[]> {
+  const args: Record<string, unknown> = {};
+  if (params?.workspaceId !== undefined) {
+    args.workspaceId = params.workspaceId;
+  }
+  if (params?.limit !== undefined) {
+    args.limit = params.limit;
+  }
+  return invoker<AcpHistorySessionMetadata[]>(
+    "acp_history_list",
+    Object.keys(args).length > 0 ? args : undefined,
+  );
+}
+
+export async function acpHistoryLoad(
+  sessionId: string,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpHistorySessionRecord> {
+  return invoker<AcpHistorySessionRecord>("acp_history_load", { sessionId });
+}
+
+export async function acpHistoryDelete(
+  sessionId: string,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<void> {
+  await invoker<void>("acp_history_delete", { sessionId });
+}
+
+export async function acpSessionResume(
+  request: AcpSessionResumeRequest,
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpSessionResumeResponse> {
+  const payload: AcpSessionResumeRequest = {
+    historySessionId: request.historySessionId,
+    ...(request.permissionMode !== undefined ? { permissionMode: request.permissionMode } : {}),
+    ...(request.customExecutable !== undefined
+      ? { customExecutable: request.customExecutable }
+      : {}),
+    ...(request.customArgs !== undefined ? { customArgs: [...request.customArgs] } : {}),
+    ...(request.injectBuiltinMcp !== undefined
+      ? { injectBuiltinMcp: request.injectBuiltinMcp }
+      : {}),
+  };
+  return invoker<AcpSessionResumeResponse>("acp_session_resume", { request: payload });
+}
+
+export async function acpExternalMcpConfig(
+  params?: { port?: number },
+  invoker: AcpInvoker = defaultInvoke,
+): Promise<AcpExternalMcpConfigResponse> {
+  const args = params?.port !== undefined ? { port: params.port } : undefined;
+  return invoker<AcpExternalMcpConfigResponse>("acp_external_mcp_config", args);
+}
+
+/**
+ * Subscribe to `acp:install-progress` events, optionally filtered to a single `adapterId`.
+ */
+export async function onAcpInstallProgress(
+  handler: (event: AcpInstallProgressEvent) => void,
+  options?: { adapterId?: AcpAdapterId; listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  const listenFn = options?.listener ?? defaultListen;
+  const targetAdapterId = options?.adapterId;
+  return listenFn<AcpInstallProgressEvent>(ACP_EVENT_INSTALL_PROGRESS, (ev) => {
+    if (targetAdapterId && ev.payload.adapterId !== targetAdapterId) {
+      return;
+    }
+    handler(ev.payload);
+  });
+}
+
+/**
+ * Subscribe to `acp:models-changed` events, optionally filtered to a single `sessionId`.
+ */
+export async function onAcpModelsChanged(
+  handler: (event: AcpModelsChangedEvent) => void,
+  options?: { sessionId?: string; listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  const listenFn = options?.listener ?? defaultListen;
+  const targetSessionId = options?.sessionId;
+  return listenFn<AcpModelsChangedEvent>(ACP_EVENT_MODELS_CHANGED, (ev) => {
+    if (targetSessionId && ev.payload.sessionId !== targetSessionId) {
+      return;
+    }
+    handler(ev.payload);
+  });
+}
+
+/**
+ * Subscribe to `acp:question` events, optionally filtered to a single `sessionId`.
+ */
+export async function onAcpQuestion(
+  handler: (event: AcpQuestionEvent) => void,
+  options?: { sessionId?: string; listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  const listenFn = options?.listener ?? defaultListen;
+  const targetSessionId = options?.sessionId;
+  return listenFn<AcpQuestionEvent>(ACP_EVENT_QUESTION, (ev) => {
+    if (targetSessionId && ev.payload.sessionId !== targetSessionId) {
+      return;
+    }
+    handler(ev.payload);
+  });
 }
 
 /**

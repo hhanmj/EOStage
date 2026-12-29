@@ -29,10 +29,12 @@ import {
 import {
   EOSTAGE_MCP_SERVER_NAME,
   buildAcpPermissionResolutionProgressEvent,
+  describeAcpReadOnlyReasonKey,
   dispatchAcpAoiChanged,
   dispatchAcpMapLayerLoad,
   dispatchAcpSearchUpdated,
   finalizeAcpTurnEvents,
+  hydrateAcpHistoryRecordToEvents,
   isAcpPermissionPlanId,
   mergeAcpStreamEvents,
   normalizeAcpPermissionRequestToConfirmCard,
@@ -40,6 +42,7 @@ import {
   parseAcpPermissionPlanId,
   resolveAcpPermissionOptionId,
   resolveAcpToolMeta,
+  validateAcpQuestionSubmission,
   type AcpStreamNormalizationState,
 } from "./acpEventBridge.ts";
 import { projectConfirmCard } from "./agentConversationLogic.ts";
@@ -873,4 +876,122 @@ test("[Codex PR248 P2] resolveAcpRewindPolicy forbids mid-thread UI-only diverge
   assert.ok(wbContent.includes("isAcpAdapterReadyToSend(selectedAcpAdapter)"));
   assert.ok(wbContent.includes('resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread"'));
   assert.ok(wbContent.includes("await closeActiveAcpSession();"));
+});
+
+test("[Slice A4-B] validateAcpQuestionSubmission mirrors backend validation rules", () => {
+  const singleEvent = {
+    sessionId: "s1",
+    agentSessionId: "a1",
+    requestId: "q1",
+    source: "request",
+    expectsResponse: true,
+    prompt: "Pick one",
+    multiSelect: false,
+    allowFreeText: false,
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+    questions: [],
+  };
+
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: [], freeText: "" } }),
+    { ok: false, code: "empty_answer", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: ["a", "b"], freeText: "" } }),
+    { ok: false, code: "too_many_options", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: [], freeText: "nope" } }),
+    { ok: false, code: "free_text_disallowed", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: ["bogus"], freeText: "" } }),
+    { ok: false, code: "unknown_option", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(
+      { ...singleEvent, allowFreeText: true },
+      { single: { selectedOptionIds: [], freeText: "x".repeat(8 * 1024 + 1) } },
+    ),
+    { ok: false, code: "free_text_too_long", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(
+      { ...singleEvent, multiSelect: true, allowFreeText: true },
+      { single: { selectedOptionIds: ["a", "b"], freeText: "note" } },
+    ),
+    { ok: true, selectedOptionIds: ["a", "b"], freeText: "note", answers: [] },
+  );
+});
+
+test("[Slice A4-B] hydrateAcpHistoryRecordToEvents upgrades trailing assistant turn and maps read-only reasons", () => {
+  const { events, nextSeq } = hydrateAcpHistoryRecordToEvents({
+    schemaVersion: 1,
+    metadata: {
+      id: "acph-demo",
+      adapterId: "gemini_cli",
+      adapterLabel: "Gemini CLI",
+      modelId: "gemini-2.5-pro",
+      title: "Demo",
+      supportsLoadSession: true,
+      createdAtMs: 1000,
+      updatedAtMs: 2000,
+      turnCount: 1,
+    },
+    events: [
+      { seq: 1, timestampMs: 1001, kind: "user", text: "Search scenes" },
+      { seq: 2, timestampMs: 1002, kind: "thought", text: "Planning query" },
+      { seq: 3, timestampMs: 1003, kind: "tool", text: "eostage_search", metadata: { toolCallId: "tc-9", status: "completed" } },
+      { seq: 4, timestampMs: 1004, kind: "assistant", text: "Found 5 scenes." },
+      { seq: 5, timestampMs: 1005, kind: "conclusion", text: "end_turn" },
+    ],
+  });
+
+  assert.equal(events.length, 4);
+  assert.equal(events[0].kind, "message");
+  assert.equal(events[1].kind, "thinking");
+  assert.equal(events[2].kind, "tool_round");
+  assert.equal(events[3].kind, "conclusion");
+  assert.equal((events[3].payload as Record<string, unknown>).text, "Found 5 scenes.");
+  assert.ok(nextSeq >= 5);
+
+  assert.equal(describeAcpReadOnlyReasonKey("adapter_no_load_session"), "agent.acp.readOnlyReasonNoLoad");
+  assert.equal(describeAcpReadOnlyReasonKey("missing_remote_session_id"), "agent.acp.readOnlyReasonMissingSession");
+  assert.equal(describeAcpReadOnlyReasonKey("workspace_unavailable: gone"), "agent.acp.readOnlyReasonWorkspaceMissing");
+  assert.equal(describeAcpReadOnlyReasonKey("adapter_unavailable: missing"), "agent.acp.readOnlyReasonAdapterMissing");
+  assert.equal(describeAcpReadOnlyReasonKey("something_else"), "agent.acp.readOnlyReasonGeneric");
+});
+
+test("[Slice A4-B] New ACP UI components use zero native radio inputs, zero hand-drawn SVGs, and symmetric trilingual i18n", () => {
+  for (const rel of [
+    "components/desktop/agent/AcpQuestionCard.tsx",
+    "components/desktop/AcpSessionControlsBar.tsx",
+    "shell/components/settings/LocalAcpAgentsSection.tsx",
+  ]) {
+    const content = fs.readFileSync(path.resolve(uiSrcDir, rel), "utf8");
+    const codeOnly = content
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    assert.equal(/type\s*=\s*["']radio["']/.test(codeOnly), false, `${rel} must not use native radio inputs`);
+    assert.equal(/<svg\b/i.test(codeOnly), false, `${rel} must not contain hand-drawn SVGs`);
+  }
+
+  // Symmetric trilingual keys in settings.acp and agent.acp
+  const zhSettingsKeys = Object.keys(MESSAGES["zh-CN"].settings.acp).sort();
+  const zhAgentKeys = Object.keys(MESSAGES["zh-CN"].agent.acp).sort();
+  for (const locale of ["en", "ja"] as const) {
+    assert.deepEqual(
+      Object.keys(MESSAGES[locale].settings.acp).sort(),
+      zhSettingsKeys,
+      `settings.acp key mismatch in ${locale}`,
+    );
+    assert.deepEqual(
+      Object.keys(MESSAGES[locale].agent.acp).sort(),
+      zhAgentKeys,
+      `agent.acp key mismatch in ${locale}`,
+    );
+  }
 });

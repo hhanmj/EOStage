@@ -361,21 +361,35 @@ import {
   saveSessionModelSelection,
 } from "@/shell/api/agentModelSelectionMemory";
 import {
+  acpHistoryDelete,
+  acpHistoryList,
   acpRespondPermission,
+  acpRespondQuestion,
   acpSessionCancel,
   acpSessionClose,
   acpSessionPrompt,
+  acpSessionResume,
+  acpSessionSetModel,
   acpSessionStart,
   acpDiscoverAdapters,
   formatAcpShellError,
   onAcpAoiChanged,
   onAcpMapLayerLoad,
+  onAcpModelsChanged,
   onAcpPermissionRequest,
+  onAcpQuestion,
   onAcpSearchUpdated,
   onAcpSessionUpdate,
+  type AcpAdapterId,
+  type AcpHistorySessionMetadata,
+  type AcpModelInfo,
   type AcpPermissionOption,
+  type AcpQuestionEvent,
   type AcpUnlistenFn,
 } from "@/lib/acpClient";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
+import { AcpSessionControlsBar } from "./AcpSessionControlsBar";
+import { AcpQuestionCard, type AcpQuestionSubmission } from "./agent/AcpQuestionCard";
 import {
   acpAdapterKey,
   buildAcpPickerAdapters,
@@ -401,6 +415,7 @@ import {
   dispatchAcpMapLayerLoad,
   dispatchAcpSearchUpdated,
   finalizeAcpTurnEvents,
+  hydrateAcpHistoryRecordToEvents,
   isAcpPermissionPlanId,
   mergeAcpStreamEvents,
   normalizeAcpPermissionRequestToConfirmCard,
@@ -3660,6 +3675,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [selectedAcpAdapter, setSelectedAcpAdapter] = useState<AcpPickerAdapterItem | null>(null);
   const [sessionTrackMeta, setSessionTrackMeta] = useState<AgentExecutionTrack>("native_harness");
   const [sessionTrackAdapterKey, setSessionTrackAdapterKey] = useState<string | null>(null);
+  const [acpModels, setAcpModels] = useState<{
+    currentModelId: string | null;
+    availableModels: AcpModelInfo[];
+    switching: boolean;
+  }>({ currentModelId: null, availableModels: [], switching: false });
+  const [acpQuestions, setAcpQuestions] = useState<
+    Array<{
+      event: AcpQuestionEvent;
+      status: "pending" | "answered" | "cancelled";
+      summaryText?: string;
+      submitting?: boolean;
+      errorMessage?: string | null;
+    }>
+  >([]);
+  const [acpHistoryItems, setAcpHistoryItems] = useState<AcpHistorySessionMetadata[]>([]);
+  const [acpHistoryLoading, setAcpHistoryLoading] = useState(false);
+  const [acpResumingHistoryId, setAcpResumingHistoryId] = useState<string | null>(null);
+  const [acpDeletingHistoryId, setAcpDeletingHistoryId] = useState<string | null>(null);
+  const [acpReadOnlyNotice, setAcpReadOnlyNotice] = useState<{
+    reason?: string;
+    adapterId: AcpAdapterId;
+    adapterLabel: string;
+  } | null>(null);
   const activeAcpSessionIdRef = useRef<string | null>(null);
   const activeAcpUnlistenersRef = useRef<AcpUnlistenFn[]>([]);
   const activeAcpSeqRef = useRef<number>(1);
@@ -3682,6 +3720,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const sid = activeAcpSessionIdRef.current;
     activeAcpSessionIdRef.current = null;
     activeAcpNormStateRef.current = null;
+    setAcpModels({ currentModelId: null, availableModels: [], switching: false });
+    setAcpQuestions([]);
+    setAcpReadOnlyNotice(null);
     if (sid) {
       try {
         await acpSessionClose({ sessionId: sid });
@@ -3898,6 +3939,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+
+  const refreshAcpHistory = useCallback(async () => {
+    if (isFixtureMode || !isRealDesktop) return;
+    setAcpHistoryLoading(true);
+    try {
+      const list = await acpHistoryList({
+        ...(activeWorkspaceV2Id ? { workspaceId: activeWorkspaceV2Id } : {}),
+        limit: 50,
+      });
+      setAcpHistoryItems(Array.isArray(list) ? list : []);
+    } catch {
+      /* Keep existing list on transient refresh failure */
+    } finally {
+      setAcpHistoryLoading(false);
+    }
+  }, [activeWorkspaceV2Id, isFixtureMode, isRealDesktop]);
+
+  useEffect(() => {
+    if (isFixtureMode || !isRealDesktop) return;
+    void refreshAcpHistory();
+  }, [isFixtureMode, isRealDesktop, refreshAcpHistory]);
   const activeWorkspaceRootDir = resolveWorkspaceRootDir(
     activeWorkspaceV2?.workspace.root_dir,
     activeWorkspaceV2?.workspace.scratch_root
@@ -6525,11 +6587,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, [activeRunId, liveDeltaStore]);
 
   const effectiveChannelReadiness = useMemo(
-    () =>
-      isAcpAdapterReadyToSend(selectedAcpAdapter)
+    () => {
+      if (acpReadOnlyNotice) {
+        return {
+          ready: false,
+          disabled: true,
+          reason_zh: t("agent.acp.readOnlyComposerBlocked"),
+        };
+      }
+      return isAcpAdapterReadyToSend(selectedAcpAdapter)
         ? { ready: true, disabled: false, reason_zh: "" }
-        : channelReadiness,
-    [channelReadiness, selectedAcpAdapter]
+        : channelReadiness;
+    },
+    [acpReadOnlyNotice, channelReadiness, selectedAcpAdapter, t]
   );
 
   const trackSwitchNotice = useMemo(
@@ -6546,6 +6616,421 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }),
     [events.length, selectedAcpAdapter, sessionTrackAdapterKey, sessionTrackMeta]
   );
+
+  const attachAcpSessionListeners = useCallback(
+    async (boundAcpSessId: string, boundUiSessId: string) => {
+      const isBoundAcpSessionActive = () =>
+        activeAcpSessionIdRef.current === boundAcpSessId &&
+        activeSessionIdRef.current === boundUiSessId;
+
+      const unsubs = await Promise.all([
+        onAcpSessionUpdate(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            const normState = activeAcpNormStateRef.current;
+            if (!normState) return;
+            const mapped = normalizeAcpSessionUpdate(ev, normState);
+            if (mapped.length === 0) return;
+            setEvents((prev) => {
+              const next = mergeAcpStreamEvents(prev, mapped, normState);
+              eventsRef.current = next;
+              return next;
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpPermissionRequest(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            const runId = activeAcpNormStateRef.current?.runId ?? `acp-run-${Date.now().toString(36)}`;
+            const seq = activeAcpSeqRef.current++;
+            const cardEvent = normalizeAcpPermissionRequestToConfirmCard(ev, runId, seq);
+            setEvents((prev) => {
+              const next = [...prev, cardEvent];
+              eventsRef.current = next;
+              return next;
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpModelsChanged(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            setAcpModels((prev) => ({
+              currentModelId: ev.currentModelId ?? prev.currentModelId,
+              availableModels:
+                Array.isArray(ev.availableModels) && ev.availableModels.length > 0
+                  ? ev.availableModels
+                  : prev.availableModels,
+              switching: false,
+            }));
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpQuestion(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            setAcpQuestions((prev) => {
+              if (prev.some((q) => q.event.requestId === ev.requestId)) return prev;
+              return [
+                ...prev,
+                {
+                  event: ev,
+                  status: ev.expectsResponse ? "pending" : "answered",
+                  summaryText: ev.expectsResponse ? undefined : ev.prompt,
+                  submitting: false,
+                  errorMessage: null,
+                },
+              ];
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpAoiChanged(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            dispatchAcpAoiChanged(ev, {
+              onOpenMap: () => openSplitPanel("map"),
+              onUpdateAoi: (bounds, displayName, geometry) => {
+                onUpdateWorkbenchAoi?.(
+                  bounds,
+                  displayName,
+                  geometry ?? null,
+                  activeSessionIdRef.current || null
+                );
+              },
+              onSyncWorkingAoi: () => void onSyncWorkingAoi?.(),
+              onFocusBounds: (bounds) => triggerFocusBounds(bounds),
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpSearchUpdated(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            dispatchAcpSearchUpdated(ev, {
+              onOpenMap: () => openSplitPanel("map"),
+              onSearchUpdated: (payload) => {
+                if (onAgentSessionBatchSettled) {
+                  void onAgentSessionBatchSettled({
+                    sessionId: activeSessionIdRef.current || null,
+                    batchId: payload.batch_id,
+                    resourceId: null,
+                    loadedCount: payload.total_items,
+                    totalCount: payload.total_items,
+                    selectThisBatch: true,
+                  });
+                } else if (onAgentSearchSettled) {
+                  onAgentSearchSettled({ resourceId: null });
+                }
+              },
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+        onAcpMapLayerLoad(
+          (ev) => {
+            if (!isBoundAcpSessionActive()) return;
+            dispatchAcpMapLayerLoad(ev, {
+              onOpenMap: () => openSplitPanel("map"),
+              onFocusBounds: (bounds) => triggerFocusBounds(bounds),
+              onMapLayerLoad: (payload) => {
+                const targetWorkspace: MapWorkspaceId = `agent:${boundUiSessId}`;
+                const layer = payload.layer;
+                const rawBbox = layer.bbox;
+                const validBbox: [number, number, number, number] | undefined =
+                  Array.isArray(rawBbox) &&
+                  rawBbox.length >= 4 &&
+                  rawBbox.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n))
+                    ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
+                    : undefined;
+                const isVector = layer.layerKind === "vector";
+                const handleFallbackOrError = (reason?: string) => {
+                  if (!isVector) {
+                    setActionError(
+                      reason?.trim() || t("errors.bridgeText.localGisRasterPreviewMissing")
+                    );
+                    return;
+                  }
+                  registerLayer(
+                    targetWorkspace,
+                    {
+                      id: layer.layerId,
+                      title: layer.title,
+                      sourceKind: "local_file",
+                      localSubkind: "local_vector",
+                      localPath: layer.sourcePath || null,
+                      renderKind: "vector_geojson",
+                      renderSpec: {
+                        renderKind: "vector_geojson",
+                        data: { type: "FeatureCollection", features: [] },
+                      },
+                      bbox: validBbox ?? null,
+                      visible: true,
+                      opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
+                      provenance: {
+                        localPath: layer.sourcePath,
+                        toolName: "eostage_load_map_layer",
+                      },
+                    },
+                    { autoZoom: Boolean(layer.flyTo), placeOnTop: true }
+                  );
+                };
+                if (
+                  layer.sourcePath &&
+                  typeof getDesktopShellBridge().application.inspectLocalGisFile === "function"
+                ) {
+                  void inspectLocalGisFile(layer.sourcePath, { renderPreview: true })
+                    .then((inspected) => {
+                      if (!isBoundAcpSessionActive()) return;
+                      const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
+                      if (pushed.ok) {
+                        const layerPatch: { title?: string; opacity?: number } = {};
+                        if (layer.title && layer.title.trim() && layer.title.trim() !== pushed.layer.title) {
+                          layerPatch.title = layer.title.trim();
+                        }
+                        if (typeof layer.opacity === "number" && Number.isFinite(layer.opacity)) {
+                          layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
+                        }
+                        if (Object.keys(layerPatch).length > 0) {
+                          updateGeeMapLayer(pushed.layer.id, layerPatch, targetWorkspace);
+                        }
+                        if (layer.flyTo && !validBbox && pushed.layer.bbox) {
+                          const [west, south, east, north] = pushed.layer.bbox;
+                          triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+                        }
+                      } else {
+                        handleFallbackOrError(pushed.error);
+                      }
+                    })
+                    .catch((err) => {
+                      if (!isBoundAcpSessionActive()) return;
+                      handleFallbackOrError(
+                        explainActionError(err, t("errors.bridgeText.localGisReadFailed"))
+                      );
+                    });
+                } else {
+                  handleFallbackOrError(t("errors.bridgeText.localGisBridgeUnavailable"));
+                }
+              },
+            });
+          },
+          { sessionId: boundAcpSessId }
+        ),
+      ]);
+      activeAcpUnlistenersRef.current = unsubs;
+    },
+    [
+      onAgentSearchSettled,
+      onAgentSessionBatchSettled,
+      onSyncWorkingAoi,
+      onUpdateWorkbenchAoi,
+      openSplitPanel,
+      registerLayer,
+      t,
+      triggerFocusBounds,
+      updateGeeMapLayer,
+    ]
+  );
+
+  const handleAcpSetModel = useCallback(
+    async (modelId: string) => {
+      const sid = activeAcpSessionIdRef.current;
+      if (!sid) return;
+      setAcpModels((prev) => ({ ...prev, switching: true }));
+      try {
+        const res = await acpSessionSetModel({ sessionId: sid, modelId });
+        if (activeAcpSessionIdRef.current !== sid) return;
+        setAcpModels((prev) => ({
+          currentModelId: res.currentModelId ?? modelId,
+          availableModels:
+            Array.isArray(res.availableModels) && res.availableModels.length > 0
+              ? res.availableModels
+              : prev.availableModels,
+          switching: false,
+        }));
+      } catch (err) {
+        if (activeAcpSessionIdRef.current !== sid) return;
+        setAcpModels((prev) => ({ ...prev, switching: false }));
+        emitTopToast({
+          text: formatAcpShellError(err, t("agent.acp.subModelSwitchFailed")),
+          tone: "danger",
+        });
+      }
+    },
+    [t]
+  );
+
+  const handleAcpRespondQuestion = useCallback(
+    async (requestId: string, submission: AcpQuestionSubmission) => {
+      const sid = activeAcpSessionIdRef.current;
+      if (!sid) return;
+      setAcpQuestions((prev) =>
+        prev.map((q) =>
+          q.event.requestId === requestId ? { ...q, submitting: true, errorMessage: null } : q
+        )
+      );
+      try {
+        await acpRespondQuestion({
+          sessionId: sid,
+          requestId,
+          cancelled: submission.cancelled,
+          ...(submission.selectedOptionIds.length > 0
+            ? { selectedOptionIds: submission.selectedOptionIds }
+            : {}),
+          ...(submission.freeText !== undefined ? { freeText: submission.freeText } : {}),
+          ...(submission.answers.length > 0 ? { answers: submission.answers } : {}),
+        });
+        if (activeAcpSessionIdRef.current !== sid) return;
+        const summary = submission.cancelled
+          ? t("agent.acp.questionCancelled")
+          : submission.freeText ||
+            (submission.selectedOptionIds.length > 0
+              ? submission.selectedOptionIds.join(", ")
+              : t("agent.acp.questionAnswered"));
+        setAcpQuestions((prev) =>
+          prev.map((q) =>
+            q.event.requestId === requestId
+              ? { ...q, status: submission.cancelled ? "cancelled" : "answered", summaryText: summary, submitting: false, errorMessage: null }
+              : q
+          )
+        );
+      } catch (err) {
+        if (activeAcpSessionIdRef.current !== sid) return;
+        setAcpQuestions((prev) =>
+          prev.map((q) =>
+            q.event.requestId === requestId
+              ? { ...q, submitting: false, errorMessage: formatAcpShellError(err, t("agent.acp.questionRespondFailed")) }
+              : q
+          )
+        );
+      }
+    },
+    [t]
+  );
+
+  const handleAcpResumeHistory = useCallback(
+    async (historySessionId: string) => {
+      if (isFixtureMode || !isRealDesktop) return;
+      setAcpResumingHistoryId(historySessionId);
+      setActionError(null);
+      try {
+        await closeActiveAcpSession();
+        const res = await acpSessionResume({
+          historySessionId,
+          permissionMode:
+            displayedPermissionViewValue?.effective === "auto_approve"
+              ? "auto_approve"
+              : "confirm_changes",
+          injectBuiltinMcp: true,
+        });
+        const hydrated = hydrateAcpHistoryRecordToEvents(res.history);
+        const matchedAdapter =
+          acpAdapters.find((a) => a.adapterId === res.history.metadata.adapterId) ?? null;
+        if (matchedAdapter) {
+          setSelectedAcpAdapter(matchedAdapter);
+        }
+        setSessionTrackMeta("acp_local");
+        setSessionTrackAdapterKey(
+          matchedAdapter
+            ? acpAdapterKey(matchedAdapter.adapterId, matchedAdapter.customId)
+            : res.history.metadata.adapterId
+        );
+        eventsRef.current = hydrated.events;
+        setEvents(hydrated.events);
+        activeAcpSeqRef.current = hydrated.nextSeq;
+
+        if (res.mode === "resumed" && res.session) {
+          const boundAcpSessId = res.session.sessionId;
+          const boundUiSessId = `acp-ui-${boundAcpSessId}`;
+          activeAcpSessionIdRef.current = boundAcpSessId;
+          activeSessionIdRef.current = boundUiSessId;
+          setActiveSessionId(boundUiSessId);
+          setAcpReadOnlyNotice(null);
+          setAcpModels({
+            currentModelId: res.session.currentModelId ?? res.history.metadata.modelId ?? null,
+            availableModels: Array.isArray(res.session.availableModels)
+              ? res.session.availableModels
+              : [],
+            switching: false,
+          });
+          saveSessionExecutionTrack(boundUiSessId, {
+            execution_track: "acp_local",
+            acp_adapter_id: res.history.metadata.adapterId,
+            acp_display_name: res.history.metadata.adapterLabel,
+          });
+          await attachAcpSessionListeners(boundAcpSessId, boundUiSessId);
+        } else {
+          const readonlyUiId = `acp-ui-ro-${historySessionId}`;
+          activeAcpSessionIdRef.current = null;
+          activeSessionIdRef.current = readonlyUiId;
+          setActiveSessionId(readonlyUiId);
+          setAcpModels({ currentModelId: null, availableModels: [], switching: false });
+          setAcpReadOnlyNotice({
+            reason: res.reason,
+            adapterId: res.history.metadata.adapterId,
+            adapterLabel: res.history.metadata.adapterLabel,
+          });
+        }
+        void refreshAcpHistory();
+      } catch (err) {
+        emitTopToast({
+          text: formatAcpShellError(err, t("agent.acp.historyResumeFailed")),
+          tone: "danger",
+        });
+      } finally {
+        setAcpResumingHistoryId(null);
+      }
+    },
+    [
+      acpAdapters,
+      attachAcpSessionListeners,
+      closeActiveAcpSession,
+      displayedPermissionViewValue?.effective,
+      isFixtureMode,
+      isRealDesktop,
+      refreshAcpHistory,
+      t,
+    ]
+  );
+
+  const handleAcpDeleteHistory = useCallback(
+    async (historySessionId: string) => {
+      if (isFixtureMode || !isRealDesktop) return;
+      setAcpDeletingHistoryId(historySessionId);
+      try {
+        await acpHistoryDelete(historySessionId);
+        setAcpHistoryItems((prev) => prev.filter((item) => item.id !== historySessionId));
+        if (activeSessionIdRef.current === `acp-ui-ro-${historySessionId}`) {
+          setAcpReadOnlyNotice(null);
+          activeSessionIdRef.current = "";
+          setActiveSessionId("");
+          setEvents([]);
+        }
+      } catch (err) {
+        emitTopToast({
+          text: formatAcpShellError(err, t("agent.acp.historyDeleteFailed")),
+          tone: "danger",
+        });
+      } finally {
+        setAcpDeletingHistoryId(null);
+      }
+    },
+    [isFixtureMode, isRealDesktop, t]
+  );
+
+  const handleAcpStartNewFromReadOnly = useCallback(() => {
+    const notice = acpReadOnlyNotice;
+    void closeActiveAcpSession();
+    activeSessionIdRef.current = "";
+    setActiveSessionId("");
+    setEvents([]);
+    eventsRef.current = [];
+    if (notice) {
+      const matched = acpAdapters.find((a) => a.adapterId === notice.adapterId) ?? null;
+      if (matched) setSelectedAcpAdapter(matched);
+    }
+  }, [acpAdapters, acpReadOnlyNotice, closeActiveAcpSession]);
 
   const handleAcpAdapterSelect = useCallback(
     (adapter: AcpPickerAdapterItem | null) => {
@@ -6653,6 +7138,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           const startResp = await acpSessionStart({
             adapterId: selectedAcpAdapter.adapterId,
             workspaceRoot: activeWorkspaceRootDir,
+            ...(activeWorkspaceV2Id ? { workspaceId: activeWorkspaceV2Id } : {}),
             permissionMode:
               displayedPermissionViewValue?.effective === "auto_approve"
                 ? "auto_approve"
@@ -6667,6 +7153,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
           activeSessionIdRef.current = uiSessId;
           setActiveSessionId(uiSessId);
           setEvents([]);
+          setAcpReadOnlyNotice(null);
+          setAcpQuestions([]);
+          setAcpModels({
+            currentModelId: startResp.currentModelId ?? null,
+            availableModels: Array.isArray(startResp.availableModels)
+              ? startResp.availableModels
+              : [],
+            switching: false,
+          });
           setSessionTrackMeta("acp_local");
           setSessionTrackAdapterKey(nextAdapterKey);
           saveSessionExecutionTrack(uiSessId, {
@@ -6676,177 +7171,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
             acp_display_name: selectedAcpAdapter.displayName,
           });
 
-          const boundAcpSessId = acpSessId;
-          const boundUiSessId = uiSessId;
-          const isBoundAcpSessionActive = () =>
-            activeAcpSessionIdRef.current === boundAcpSessId &&
-            activeSessionIdRef.current === boundUiSessId;
-
-          const unsubs = await Promise.all([
-            onAcpSessionUpdate(
-              (ev) => {
-                if (!isBoundAcpSessionActive()) return;
-                const normState = activeAcpNormStateRef.current;
-                if (!normState) return;
-                const mapped = normalizeAcpSessionUpdate(ev, normState);
-                if (mapped.length === 0) return;
-                setEvents((prev) => {
-                  const next = mergeAcpStreamEvents(prev, mapped, normState);
-                  eventsRef.current = next;
-                  return next;
-                });
-              },
-              { sessionId: boundAcpSessId }
-            ),
-            onAcpPermissionRequest(
-              (ev) => {
-                if (!isBoundAcpSessionActive()) return;
-                const runId = activeAcpNormStateRef.current?.runId ?? `acp-run-${Date.now().toString(36)}`;
-                const seq = activeAcpSeqRef.current++;
-                const cardEvent = normalizeAcpPermissionRequestToConfirmCard(ev, runId, seq);
-                setEvents((prev) => {
-                  const next = [...prev, cardEvent];
-                  eventsRef.current = next;
-                  return next;
-                });
-              },
-              { sessionId: boundAcpSessId }
-            ),
-            onAcpAoiChanged(
-              (ev) => {
-                if (!isBoundAcpSessionActive()) return;
-                dispatchAcpAoiChanged(ev, {
-                  onOpenMap: () => openSplitPanel("map"),
-                  onUpdateAoi: (bounds, displayName, geometry) => {
-                    onUpdateWorkbenchAoi?.(
-                      bounds,
-                      displayName,
-                      geometry ?? null,
-                      activeSessionIdRef.current || null
-                    );
-                  },
-                  onSyncWorkingAoi: () => void onSyncWorkingAoi?.(),
-                  onFocusBounds: (bounds) => triggerFocusBounds(bounds),
-                });
-              },
-              { sessionId: boundAcpSessId }
-            ),
-            onAcpSearchUpdated(
-              (ev) => {
-                if (!isBoundAcpSessionActive()) return;
-                dispatchAcpSearchUpdated(ev, {
-                  onOpenMap: () => openSplitPanel("map"),
-                  onSearchUpdated: (payload) => {
-                    if (onAgentSessionBatchSettled) {
-                      void onAgentSessionBatchSettled({
-                        sessionId: activeSessionIdRef.current || null,
-                        batchId: payload.batch_id,
-                        resourceId: null,
-                        loadedCount: payload.total_items,
-                        totalCount: payload.total_items,
-                        selectThisBatch: true,
-                      });
-                    } else if (onAgentSearchSettled) {
-                      onAgentSearchSettled({ resourceId: null });
-                    }
-                  },
-                });
-              },
-              { sessionId: boundAcpSessId }
-            ),
-            onAcpMapLayerLoad(
-              (ev) => {
-                if (!isBoundAcpSessionActive()) return;
-                dispatchAcpMapLayerLoad(ev, {
-                  onOpenMap: () => openSplitPanel("map"),
-                  onFocusBounds: (bounds) => triggerFocusBounds(bounds),
-                  onMapLayerLoad: (payload) => {
-                    const targetWorkspace: MapWorkspaceId = `agent:${boundUiSessId}`;
-                    const layer = payload.layer;
-                    const rawBbox = layer.bbox;
-                    const validBbox:
-                      | [number, number, number, number]
-                      | undefined =
-                      Array.isArray(rawBbox) &&
-                      rawBbox.length >= 4 &&
-                      rawBbox.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n))
-                        ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
-                        : undefined;
-                    const isVector = layer.layerKind === "vector";
-                    const handleFallbackOrError = (reason?: string) => {
-                      if (!isVector) {
-                        setActionError(
-                          reason?.trim() || t("errors.bridgeText.localGisRasterPreviewMissing")
-                        );
-                        return;
-                      }
-                      registerLayer(
-                        targetWorkspace,
-                        {
-                          id: layer.layerId,
-                          title: layer.title,
-                          sourceKind: "local_file",
-                          localSubkind: "local_vector",
-                          localPath: layer.sourcePath || null,
-                          renderKind: "vector_geojson",
-                          renderSpec: {
-                            renderKind: "vector_geojson",
-                            data: { type: "FeatureCollection", features: [] },
-                          },
-                          bbox: validBbox ?? null,
-                          visible: true,
-                          opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
-                          provenance: {
-                            localPath: layer.sourcePath,
-                            toolName: "eostage_load_map_layer",
-                          },
-                        },
-                        { autoZoom: Boolean(layer.flyTo), placeOnTop: true }
-                      );
-                    };
-                    if (
-                      layer.sourcePath &&
-                      typeof getDesktopShellBridge().application.inspectLocalGisFile === "function"
-                    ) {
-                      void inspectLocalGisFile(layer.sourcePath, { renderPreview: true })
-                        .then((inspected) => {
-                          if (!isBoundAcpSessionActive()) return;
-                          const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
-                          if (pushed.ok) {
-                            const layerPatch: { title?: string; opacity?: number } = {};
-                            if (layer.title && layer.title.trim() && layer.title.trim() !== pushed.layer.title) {
-                              layerPatch.title = layer.title.trim();
-                            }
-                            if (typeof layer.opacity === "number" && Number.isFinite(layer.opacity)) {
-                              layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
-                            }
-                            if (Object.keys(layerPatch).length > 0) {
-                              updateGeeMapLayer(pushed.layer.id, layerPatch, targetWorkspace);
-                            }
-                            if (layer.flyTo && !validBbox && pushed.layer.bbox) {
-                              const [west, south, east, north] = pushed.layer.bbox;
-                              triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
-                            }
-                          } else {
-                            handleFallbackOrError(pushed.error);
-                          }
-                        })
-                        .catch((err) => {
-                          if (!isBoundAcpSessionActive()) return;
-                          handleFallbackOrError(
-                            explainActionError(err, t("errors.bridgeText.localGisReadFailed"))
-                          );
-                        });
-                    } else {
-                      handleFallbackOrError(t("errors.bridgeText.localGisBridgeUnavailable"));
-                    }
-                  },
-                });
-              },
-              { sessionId: boundAcpSessId }
-            ),
-          ]);
-          activeAcpUnlistenersRef.current = unsubs;
+          await attachAcpSessionListeners(acpSessId, uiSessId);
+          void refreshAcpHistory();
         }
 
         if (!acpSessId) return;
@@ -9278,7 +9604,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   </div>
                 </div>
 
-                <div className="w-full" data-testid="agent-home-composer-shell">
+                <div className="w-full flex flex-col gap-2" data-testid="agent-home-composer-shell">
+                  {!isFixtureMode && isRealDesktop && (Boolean(selectedAcpAdapter) || acpHistoryItems.length > 0) && (
+                    <AcpSessionControlsBar
+                      showHistoryTrigger={Boolean(selectedAcpAdapter) || acpHistoryItems.length > 0}
+                      availableModels={acpModels.availableModels}
+                      currentModelId={acpModels.currentModelId}
+                      switchingModel={acpModels.switching}
+                      onSelectModel={handleAcpSetModel}
+                      historyItems={acpHistoryItems}
+                      historyLoading={acpHistoryLoading}
+                      resumingHistoryId={acpResumingHistoryId}
+                      deletingHistoryId={acpDeletingHistoryId}
+                      onRefreshHistory={() => void refreshAcpHistory()}
+                      onResumeHistory={handleAcpResumeHistory}
+                      onDeleteHistory={handleAcpDeleteHistory}
+                      readOnlyNotice={acpReadOnlyNotice}
+                      onStartNewAcpSession={handleAcpStartNewFromReadOnly}
+                    />
+                  )}
                   <AgentComposer
                     eyebrow={
                       pendingWorkbenchHandoff && workbenchHandoffLabel ? (
@@ -10746,6 +11090,45 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   data-testid="agent-active-composer-shell"
                 >
                   {renderTrackIsolationBanner()}
+                  {acpQuestions.length > 0 && (
+                    <div className="flex flex-col gap-2" data-testid="acp-questions-container">
+                      {acpQuestions.map((q) => (
+                        <AcpQuestionCard
+                          key={q.event.requestId}
+                          event={q.event}
+                          status={q.status}
+                          summaryText={q.summaryText}
+                          submitting={q.submitting}
+                          errorMessage={q.errorMessage}
+                          onSubmit={(submission) =>
+                            handleAcpRespondQuestion(q.event.requestId, submission)
+                          }
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {!isFixtureMode &&
+                    isRealDesktop &&
+                    (Boolean(selectedAcpAdapter) ||
+                      isSyntheticAcpUiSessionId(activeSessionId) ||
+                      Boolean(acpReadOnlyNotice)) && (
+                      <AcpSessionControlsBar
+                        showHistoryTrigger
+                        availableModels={acpModels.availableModels}
+                        currentModelId={acpModels.currentModelId}
+                        switchingModel={acpModels.switching}
+                        onSelectModel={handleAcpSetModel}
+                        historyItems={acpHistoryItems}
+                        historyLoading={acpHistoryLoading}
+                        resumingHistoryId={acpResumingHistoryId}
+                        deletingHistoryId={acpDeletingHistoryId}
+                        onRefreshHistory={() => void refreshAcpHistory()}
+                        onResumeHistory={handleAcpResumeHistory}
+                        onDeleteHistory={handleAcpDeleteHistory}
+                        readOnlyNotice={acpReadOnlyNotice}
+                        onStartNewAcpSession={handleAcpStartNewFromReadOnly}
+                      />
+                    )}
                   <AgentComposer
                     compact
                     focusNonce={composerFocusNonce}

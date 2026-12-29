@@ -373,3 +373,257 @@ test("onAcpAoiChanged and onAcpSearchUpdated enforce session_id isolation and ma
   unsubSearch();
   assert.equal(unlistenCount, 2);
 });
+
+test("acpClient Slice A4-B wrappers strip unknown fields and map all 8 new commands + 3 events", async () => {
+  const {
+    ACP_EVENT_INSTALL_PROGRESS,
+    ACP_EVENT_MODELS_CHANGED,
+    ACP_EVENT_QUESTION,
+    acpExternalMcpConfig,
+    acpHistoryDelete,
+    acpHistoryList,
+    acpHistoryLoad,
+    acpInstallAdapter,
+    acpRespondQuestion,
+    acpSessionResume,
+    acpSessionSetModel,
+    onAcpInstallProgress,
+    onAcpModelsChanged,
+    onAcpQuestion,
+  } = await import("./acpClient.ts");
+
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  const fakeInvoke: AcpInvoker = async <T>(
+    cmd: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    calls.push({ cmd, args });
+    if (cmd === "acp_install_adapter") {
+      return {
+        adapterId: "codex_cli",
+        packageName: "@agentclientprotocol/codex-acp",
+        usedUserPrefix: false,
+        exitCode: 0,
+        elapsedMs: 1200,
+        stdoutTail: "ok",
+        stderrTail: "",
+        adapters: [],
+      } as T;
+    }
+    if (cmd === "acp_session_set_model") {
+      return {
+        sessionId: "acp-sess-1",
+        currentModelId: "gemini-2.5-pro",
+        availableModels: [{ modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      } as T;
+    }
+    if (cmd === "acp_history_list") {
+      return [] as T;
+    }
+    if (cmd === "acp_history_load") {
+      return {
+        schemaVersion: 1,
+        metadata: {
+          id: "acph-1",
+          adapterId: "gemini_cli",
+          adapterLabel: "Gemini CLI",
+          title: "Test",
+          supportsLoadSession: true,
+          createdAtMs: 1,
+          updatedAtMs: 2,
+          turnCount: 1,
+        },
+        events: [],
+      } as T;
+    }
+    if (cmd === "acp_session_resume") {
+      return {
+        mode: "read_only_transcript",
+        newSessionRequired: true,
+        reason: "adapter_no_load_session",
+        history: {
+          schemaVersion: 1,
+          metadata: {
+            id: "acph-1",
+            adapterId: "gemini_cli",
+            adapterLabel: "Gemini CLI",
+            title: "Test",
+            supportsLoadSession: false,
+            createdAtMs: 1,
+            updatedAtMs: 2,
+            turnCount: 1,
+          },
+          events: [],
+        },
+      } as T;
+    }
+    if (cmd === "acp_external_mcp_config") {
+      return {
+        serverName: "eostage-rs",
+        cliPath: "eostage-cli",
+        cliFound: true,
+        cliSource: "search_dirs",
+        port: 41234,
+        usesPlaceholderPort: true,
+        tokenEnvName: "EOSTAGE_MCP_TOKEN",
+        claudeDesktopJson: "{}",
+        cursorJson: "{}",
+        codexCliToml: "",
+        codexCliCommand: "",
+        claudeCodeCommand: "",
+        geminiCliJson: "{}",
+        notes: [],
+      } as T;
+    }
+    return undefined as T;
+  };
+
+  // Inject rogue extra fields to confirm deny_unknown_fields protection.
+  await acpInstallAdapter(
+    { adapterId: "codex_cli", extraField: "nope" } as unknown as Parameters<
+      typeof acpInstallAdapter
+    >[0],
+    fakeInvoke,
+  );
+  await acpSessionSetModel(
+    { sessionId: "acp-sess-1", modelId: "gemini-2.5-pro", bogus: 123 } as unknown as Parameters<
+      typeof acpSessionSetModel
+    >[0],
+    fakeInvoke,
+  );
+  await acpRespondQuestion(
+    {
+      sessionId: "acp-sess-1",
+      requestId: "q-1",
+      answers: [
+        { questionId: "item-1", selectedOptionIds: ["a"], extraAns: true } as unknown as {
+          questionId: string;
+          selectedOptionIds: string[];
+        },
+      ],
+      unknownRoot: true,
+    } as unknown as Parameters<typeof acpRespondQuestion>[0],
+    fakeInvoke,
+  );
+  await acpHistoryList({ workspaceId: "ws-1", limit: 25 }, fakeInvoke);
+  await acpHistoryLoad("acph-1", fakeInvoke);
+  await acpHistoryDelete("acph-1", fakeInvoke);
+  await acpSessionResume(
+    { historySessionId: "acph-1", injectBuiltinMcp: true, rogue: "x" } as unknown as Parameters<
+      typeof acpSessionResume
+    >[0],
+    fakeInvoke,
+  );
+  await acpExternalMcpConfig({ port: 51234 }, fakeInvoke);
+
+  assert.deepEqual(
+    calls.map((c) => c.cmd),
+    [
+      "acp_install_adapter",
+      "acp_session_set_model",
+      "acp_respond_question",
+      "acp_history_list",
+      "acp_history_load",
+      "acp_history_delete",
+      "acp_session_resume",
+      "acp_external_mcp_config",
+    ],
+  );
+  assert.deepEqual(Object.keys((calls[0].args?.request as Record<string, unknown>) ?? {}), [
+    "adapterId",
+  ]);
+  assert.deepEqual(Object.keys((calls[1].args?.request as Record<string, unknown>) ?? {}), [
+    "sessionId",
+    "modelId",
+  ]);
+  const qReq = calls[2].args?.request as Record<string, unknown>;
+  assert.equal("unknownRoot" in qReq, false);
+  const qAns = (qReq.answers as Array<Record<string, unknown>>)[0];
+  assert.equal("extraAns" in qAns, false);
+  assert.deepEqual(calls[3].args, { workspaceId: "ws-1", limit: 25 });
+  assert.deepEqual(calls[4].args, { sessionId: "acph-1" });
+  assert.deepEqual(calls[5].args, { sessionId: "acph-1" });
+  assert.equal("rogue" in ((calls[6].args?.request as Record<string, unknown>) ?? {}), false);
+  assert.deepEqual(calls[7].args, { port: 51234 });
+
+  // Event listeners filter by adapterId / sessionId and clean up properly.
+  const handlers = new Map<string, (ev: { payload: unknown }) => void>();
+  let unlistens = 0;
+  const fakeListen = async <T>(
+    event: string,
+    handler: (ev: { payload: T }) => void,
+  ) => {
+    handlers.set(event, handler as (ev: { payload: unknown }) => void);
+    return () => {
+      unlistens += 1;
+      handlers.delete(event);
+    };
+  };
+
+  const progress: string[] = [];
+  const models: string[] = [];
+  const questions: string[] = [];
+
+  const u1 = await onAcpInstallProgress((e) => progress.push(e.line), {
+    adapterId: "codex_cli",
+    listener: fakeListen,
+  });
+  const u2 = await onAcpModelsChanged((e) => models.push(e.currentModelId ?? ""), {
+    sessionId: "s-1",
+    listener: fakeListen,
+  });
+  const u3 = await onAcpQuestion((e) => questions.push(e.requestId), {
+    sessionId: "s-1",
+    listener: fakeListen,
+  });
+
+  handlers.get(ACP_EVENT_INSTALL_PROGRESS)!({
+    payload: { adapterId: "gemini_cli", packageName: "p", stage: "installing", line: "skip" },
+  });
+  handlers.get(ACP_EVENT_INSTALL_PROGRESS)!({
+    payload: { adapterId: "codex_cli", packageName: "p", stage: "installing", line: "keep" },
+  });
+  handlers.get(ACP_EVENT_MODELS_CHANGED)!({
+    payload: { sessionId: "s-2", agentSessionId: "a", currentModelId: "skip", availableModels: [] },
+  });
+  handlers.get(ACP_EVENT_MODELS_CHANGED)!({
+    payload: { sessionId: "s-1", agentSessionId: "a", currentModelId: "keep-m", availableModels: [] },
+  });
+  handlers.get(ACP_EVENT_QUESTION)!({
+    payload: {
+      sessionId: "s-2",
+      agentSessionId: "a",
+      requestId: "skip-q",
+      source: "request",
+      expectsResponse: true,
+      prompt: "?",
+      multiSelect: false,
+      allowFreeText: false,
+      options: [],
+      questions: [],
+    },
+  });
+  handlers.get(ACP_EVENT_QUESTION)!({
+    payload: {
+      sessionId: "s-1",
+      agentSessionId: "a",
+      requestId: "keep-q",
+      source: "request",
+      expectsResponse: true,
+      prompt: "?",
+      multiSelect: false,
+      allowFreeText: false,
+      options: [],
+      questions: [],
+    },
+  });
+
+  assert.deepEqual(progress, ["keep"]);
+  assert.deepEqual(models, ["keep-m"]);
+  assert.deepEqual(questions, ["keep-q"]);
+
+  u1();
+  u2();
+  u3();
+  assert.equal(unlistens, 3);
+});
