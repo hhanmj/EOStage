@@ -357,6 +357,19 @@ pub fn binary_candidate_names(name: &str, is_windows: bool) -> Vec<String> {
     }
 }
 
+fn is_executable_bit_set(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 fn is_valid_executable_candidate(cand: &Path) -> bool {
     let Ok(canon) = std::fs::canonicalize(cand) else {
         return false;
@@ -364,17 +377,7 @@ fn is_valid_executable_candidate(cand: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(&canon) else {
         return false;
     };
-    if !meta.is_file() || is_world_writable(cand) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    true
+    meta.is_file() && !is_world_writable(cand) && is_executable_bit_set(&meta)
 }
 
 pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
