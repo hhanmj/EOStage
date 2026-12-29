@@ -192,3 +192,59 @@ test("formatBridgeErrorValue localizes TIANDITU_TOKEN_REQUIRED across zh-CN, en,
   assert.equal(jaText, ja.bridgeText.tiandituTokenRequired);
   assert.doesNotMatch(jaText, /V3_OPEN_GEODATA_QUERY_FAILED|TIANDITU_TOKEN_REQUIRED/);
 });
+
+test("formatBridgeErrorValue localizes LICSAR_* errors across zh-CN, en, and ja without raw codes or CJK leak", () => {
+  const cases = [
+    {
+      code: "LICSAR_JASMIN_UNAVAILABLE",
+      context:
+        "LICSAR_JASMIN_UNAVAILABLE: JASMIN LiCSAR 上游请求失败（共 2 次失败，示例: HTTP 503 Service Unavailable）。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试",
+      expectedSuffix: " (HTTP 503)",
+    },
+    {
+      code: "LICSAR_UPSTREAM_TIMEOUT",
+      context:
+        "LICSAR_UPSTREAM_TIMEOUT: JASMIN LiCSAR 上游请求失败（共 2 次失败，示例: operation timed out）。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试",
+      expectedSuffix: "",
+    },
+    {
+      code: "LICSAR_TRACK_DISCOVERY_FAILED",
+      context:
+        "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 (HTTP 502)",
+      expectedSuffix: " (HTTP 502)",
+    },
+  ] as const;
+
+  mount("zh-CN");
+  for (const c of cases) {
+    const wrapped = { code: "V3_OPEN_GEODATA_QUERY_FAILED", context: c.context };
+    const zhText = formatBridgeErrorValue(wrapped);
+    assert.equal(
+      zhText,
+      `${(MESSAGES["zh-CN"].errors.bridge as Record<string, string>)[c.code]}${c.expectedSuffix}`,
+    );
+    assert.doesNotMatch(zhText, /LICSAR_/);
+  }
+
+  act(() => setLocale?.("en"));
+  for (const c of cases) {
+    const wrapped = { code: "V3_OPEN_GEODATA_QUERY_FAILED", context: c.context };
+    const enText = formatBridgeErrorValue(wrapped);
+    assert.equal(
+      enText,
+      `${(en.bridge as Record<string, string>)[c.code]}${c.expectedSuffix}`,
+    );
+    assert.doesNotMatch(enText, /[\u4e00-\u9fff]|LICSAR_/);
+  }
+
+  act(() => setLocale?.("ja"));
+  for (const c of cases) {
+    const wrapped = { code: "V3_OPEN_GEODATA_QUERY_FAILED", context: c.context };
+    const jaText = formatBridgeErrorValue(wrapped);
+    assert.equal(
+      jaText,
+      `${(ja.bridge as Record<string, string>)[c.code]}${c.expectedSuffix}`,
+    );
+    assert.doesNotMatch(jaText, /LICSAR_/);
+  }
+});

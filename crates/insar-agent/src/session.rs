@@ -5444,6 +5444,7 @@ fn is_allowlisted_open_geodata_agent_dataset(dataset: &str) -> bool {
             | "bhoonidhi_eos04_sm"
             | "opera_rtc_s1"
             | "mpc_s1_rtc"
+            | "comet_licsar"
             | "gem_active_faults"
     )
 }
@@ -5876,7 +5877,8 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                     | "ecostress_l2t"
                     | "dlr_enmap"
                     | "enmap"
-                    | "enmap_l2a" => matches!(tool_name.as_str(), "search" | "download"),
+                    | "enmap_l2a"
+                    | "comet_licsar" => matches!(tool_name.as_str(), "search" | "download"),
                     "datav_bound"
                     | "overpass_osm"
                     | "xyz_satellite_tiles"
@@ -21330,6 +21332,31 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+
+        // comet_licsar is allowlisted for search (no side effect) and download (side effect),
+        // and rejects unsupported operations like crop pre-approval.
+        assert!(is_allowlisted_open_geodata_agent_dataset("comet_licsar"));
+        assert!(!open_geodata_query_has_side_effect(&json!({
+            "dataset": "comet_licsar",
+            "tool_name": "search",
+            "product_type": "unwrapped",
+            "bbox": [116.8, 31.4, 117.7, 32.2]
+        })));
+        assert!(open_geodata_query_has_side_effect(&json!({
+            "dataset": "comet_licsar",
+            "tool_name": "download",
+            "product_type": "unwrapped",
+            "bbox": [116.8, 31.4, 117.7, 32.2]
+        })));
+        assert!(validate_extension_tool_args_before_approval(
+            "open_geodata_query",
+            &json!({
+                "dataset": "comet_licsar",
+                "tool_name": "crop",
+                "bbox": [116.8, 31.4, 117.7, 32.2]
+            })
+        )
+        .is_some());
     }
 
     #[test]

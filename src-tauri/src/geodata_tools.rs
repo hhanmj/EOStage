@@ -1940,6 +1940,20 @@ fn resolve_geodata_proxy_setting_for_url(
     target_url: &reqwest::Url,
     honor_loopback: bool,
 ) -> Result<(bool, bool, Option<String>), String> {
+    resolve_geodata_proxy_setting_for_url_and_channel(
+        app_data_dir,
+        target_url,
+        None,
+        honor_loopback,
+    )
+}
+
+fn resolve_geodata_proxy_setting_for_url_and_channel(
+    app_data_dir: &Path,
+    target_url: &reqwest::Url,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    honor_loopback: bool,
+) -> Result<(bool, bool, Option<String>), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
     let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
@@ -1950,7 +1964,8 @@ fn resolve_geodata_proxy_setting_for_url(
         return Ok((true, true, None));
     }
 
-    let channel = insar_core::NetworkSourceChannel::from_url(target_url);
+    let channel =
+        explicit_channel.or_else(|| insar_core::NetworkSourceChannel::from_url(target_url));
     let effective_mode = effective_mode_for_geodata(&parsed, channel);
     if let Some(proxy_url) = validated_manual_proxy_from_parsed(&parsed, effective_mode)? {
         return Ok((false, false, Some(proxy_url)));
@@ -17366,6 +17381,32 @@ fn build_ssrf_guarded_hop_client_with_resolver<F>(
 where
     F: Fn(&str, u16, Duration) -> Option<Vec<std::net::SocketAddr>>,
 {
+    build_ssrf_guarded_hop_client_with_resolver_and_channel(
+        app_data_dir,
+        parsed_url,
+        None,
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        cookie_jar,
+        resolver_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ssrf_guarded_hop_client_with_resolver_and_channel<F>(
+    app_data_dir: &Path,
+    parsed_url: &reqwest::Url,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+    resolver_fn: F,
+) -> Result<GuardedHopClient, String>
+where
+    F: Fn(&str, u16, Duration) -> Option<Vec<std::net::SocketAddr>>,
+{
     let url_str = parsed_url.as_str();
     let is_loopback_test =
         allow_debug_loopback && is_configured_debug_loopback_url(app_data_dir, url_str);
@@ -17419,7 +17460,12 @@ where
         builder = builder.cookie_provider(jar);
     }
     let (loopback_tls_bypass, _force_direct, effective_proxy_opt) =
-        resolve_geodata_proxy_setting_for_url(app_data_dir, parsed_url, is_loopback_test)?;
+        resolve_geodata_proxy_setting_for_url_and_channel(
+            app_data_dir,
+            parsed_url,
+            explicit_channel,
+            is_loopback_test,
+        )?;
     if loopback_tls_bypass {
         builder = builder.tls_built_in_root_certs(false);
     }
@@ -17517,6 +17563,35 @@ fn execute_ssrf_guarded_request_with_headers(
     timeout_secs: u64,
     context_tag: &str,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_ssrf_guarded_request_with_headers_and_channel(
+        app_data_dir,
+        method,
+        raw_url,
+        None,
+        bearer_token,
+        range_header,
+        custom_headers,
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ssrf_guarded_request_with_headers_and_channel(
+    app_data_dir: &Path,
+    method: reqwest::Method,
+    raw_url: &str,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    bearer_token: Option<&str>,
+    range_header: Option<&str>,
+    custom_headers: Option<&[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    context_tag: &str,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = raw_url.trim().to_owned();
     let initial_host = reqwest::Url::parse(&current_url)
         .ok()
@@ -17531,13 +17606,15 @@ fn execute_ssrf_guarded_request_with_headers(
             let safe_err = redact_tile_url_secrets(&e.to_string());
             format!("{context_tag}_INVALID_URL ({safe_url}): {safe_err}")
         })?;
-        let hop = build_ssrf_guarded_hop_client(
+        let hop = build_ssrf_guarded_hop_client_with_resolver_and_channel(
             app_data_dir,
             &parsed,
+            explicit_channel,
             host_allowlist_fn,
             allow_debug_loopback,
             timeout_secs,
             None,
+            resolve_geodata_host_bounded,
         )?;
         let mut rb = hop.client.request(method.clone(), parsed.clone());
         if let Some(tok) = bearer_token {
@@ -17599,6 +17676,30 @@ pub(crate) fn execute_ssrf_guarded_get(
         None,
         host_allowlist_fn,
         allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ssrf_guarded_get_for_channel(
+    app_data_dir: &Path,
+    raw_url: &str,
+    explicit_channel: insar_core::NetworkSourceChannel,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    timeout_secs: u64,
+    context_tag: &str,
+) -> Result<reqwest::blocking::Response, String> {
+    execute_ssrf_guarded_request_with_headers_and_channel(
+        app_data_dir,
+        reqwest::Method::GET,
+        raw_url,
+        Some(explicit_channel),
+        None,
+        None,
+        None,
+        host_allowlist_fn,
+        false,
         timeout_secs,
         context_tag,
     )
@@ -25360,18 +25461,20 @@ pub fn execute_open_geodata_query_with_progress(
                     "items": items,
                 }))
             } else {
+                let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
                 let start_dt_opt = req
                     .start_date
                     .as_deref()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .or(kw_start_date.as_deref());
-                let end_dt = req
+                let explicit_end_opt = req
                     .end_date
                     .as_deref()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .or(kw_end_date.as_deref())
-                    .or(kw_start_date.as_deref())
-                    .unwrap_or("2026-12-31");
+                    .or(kw_start_date.as_deref());
+                let has_date_filter = start_dt_opt.is_some() || explicit_end_opt.is_some();
+                let end_dt = explicit_end_opt.unwrap_or("2026-12-31");
                 comet_licsar::execute_comet_licsar_query(
                     app_data_dir,
                     req,
@@ -25379,10 +25482,12 @@ pub fn execute_open_geodata_query_with_progress(
                         bbox,
                         req_track,
                         req_frame: req_frame.as_deref(),
+                        req_orbit,
                         explicit_product_type: req.product_type.as_deref(),
                         kw_sub_product: kw_sub_product.as_deref(),
                         start_date: start_dt_opt,
                         end_date: end_dt,
+                        has_date_filter,
                         should_download,
                         has_explicit_out_dir,
                         out_dir: &out_dir,

@@ -234,6 +234,19 @@ test("GEM-15 routes to gee, FABDEM & Active Faults route to public_data, and tra
     }),
     false,
   );
+  assert.equal(
+    isNetworkTransportFailure({ codes: ["LICSAR_JASMIN_UNAVAILABLE"] }),
+    true,
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+      channelId: "comet_licsar",
+      codes: ["LICSAR_JASMIN_UNAVAILABLE"],
+    }),
+    true,
+  );
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {

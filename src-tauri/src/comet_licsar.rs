@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::{
     atomic_replace_verified_file, attach_raster_preview_fields, bbox_cache_tag,
-    current_geodata_cancel_flag, discover_native_gis_engine, execute_ssrf_guarded_get,
+    current_geodata_cancel_flag, discover_native_gis_engine, execute_ssrf_guarded_get_for_channel,
     existing_valid_science_file_bytes, fetch_allowlisted_preview_data_url, file_dev_ino,
     filter_open_geodata_items_by_aoi, is_geodata_cancelled, is_trusted_builtin_geodata_host,
     is_trusted_stac_host, make_unique_tmp_path, open_file_readonly_nofollow,
@@ -25,6 +25,8 @@ pub(crate) const JASMIN_PRODUCTS_PUBLIC_BASE: &str =
 
 const MAX_FETCH_WORKERS: usize = 6;
 const MAX_CANDIDATE_TRACKS: usize = 6;
+const MAX_CANDIDATE_FRAMES_PER_TRACK: usize = 12;
+const LICSAR_LAT_BAND_MARGIN_DEG: f64 = 6.0;
 const MAX_FRAMES_PER_TRACK: usize = 3;
 const MAX_SEARCH_SCENES: usize = 12;
 const MAX_SEARCH_PAIRS_PER_FRAME: usize = 4;
@@ -195,13 +197,39 @@ pub(crate) struct LicsarQueryParams<'a> {
     pub(crate) bbox: [f64; 4],
     pub(crate) req_track: Option<u32>,
     pub(crate) req_frame: Option<&'a str>,
+    pub(crate) req_orbit: Option<&'a str>,
     pub(crate) explicit_product_type: Option<&'a str>,
     pub(crate) kw_sub_product: Option<&'a str>,
     pub(crate) start_date: Option<&'a str>,
     pub(crate) end_date: &'a str,
+    pub(crate) has_date_filter: bool,
     pub(crate) should_download: bool,
     pub(crate) has_explicit_out_dir: bool,
     pub(crate) out_dir: &'a Path,
+}
+
+fn extract_requested_frame_id(tag: &str) -> Option<&str> {
+    let stripped = tag.trim().strip_prefix("LiCSAR_").unwrap_or(tag.trim());
+    let mut parts = stripped.split('_');
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let valid_p0 = p0.len() == 4
+        && p0[..3].bytes().all(|b| b.is_ascii_digit())
+        && matches!(p0.as_bytes()[3], b'A' | b'D');
+    let valid_p1 = !p1.is_empty() && p1.bytes().all(|b| b.is_ascii_digit());
+    let valid_p2 = !p2.is_empty() && p2.bytes().all(|b| b.is_ascii_digit());
+    if valid_p0 && valid_p1 && valid_p2 {
+        let len = p0.len() + 1 + p1.len() + 1 + p2.len();
+        stripped.get(..len)
+    } else {
+        None
+    }
+}
+
+fn is_http_path_fallback_error(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    upper.contains("(HTTP 404") || upper.contains("(HTTP 403")
 }
 
 pub(crate) fn licsar_frame_matches(frame_id: &str, req_frame: &str) -> bool {
@@ -255,36 +283,63 @@ where
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_track_frame_candidates(
     track: i32,
     track_html: &str,
+    min_lat: f64,
+    max_lat: f64,
     cy: f64,
     requested_item_tag: Option<&str>,
     req_frame: Option<&str>,
+    req_orbit: Option<&str>,
 ) -> Vec<(f64, String)> {
-    let prefix = format!("{track:03}");
+    let asc_prefix = format!("{track:03}A_");
+    let desc_prefix = format!("{track:03}D_");
+    let lat_lo = min_lat - LICSAR_LAT_BAND_MARGIN_DEG;
+    let lat_hi = max_lat + LICSAR_LAT_BAND_MARGIN_DEG;
+    let requested_fid = requested_item_tag.and_then(extract_requested_frame_id);
     let mut frame_candidates: Vec<(f64, String)> = Vec::new();
     for part in track_html.split("href=\"") {
         if let Some(end_q) = part.find('"') {
             let link = part[..end_q].trim_end_matches('/');
-            if link.starts_with(&prefix)
-                && link.len() >= 15
-                && (link.contains('A') || link.contains('D'))
+            let is_asc = link.starts_with(&asc_prefix);
+            let is_desc = link.starts_with(&desc_prefix);
+            if link.len() < 15
+                || (!is_asc && !is_desc)
+                || !link.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
-                let exact_requested_frame =
-                    requested_item_tag.is_some_and(|tag| tag.contains(link));
-                let approx_lat_diff = if exact_requested_frame {
-                    -1.0
-                } else {
-                    link.split('_')
-                        .nth(1)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
-                        .unwrap_or(90.0)
+                continue;
+            }
+            if req_orbit == Some("ASCENDING") && !is_asc {
+                continue;
+            }
+            if req_orbit == Some("DESCENDING") && !is_desc {
+                continue;
+            }
+            let exact_requested_frame = requested_fid
+                .is_some_and(|fid| fid.eq_ignore_ascii_case(link))
+                || requested_item_tag.is_some_and(|tag| tag.contains(link));
+            let center_lat_opt = link
+                .split('_')
+                .nth(1)
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|colat100| 90.0 - colat100 / 100.0);
+            if !exact_requested_frame {
+                let Some(center_lat) = center_lat_opt else {
+                    continue;
                 };
-                if !frame_candidates.iter().any(|(_, f)| f == link) {
-                    frame_candidates.push((approx_lat_diff, link.to_owned()));
+                if center_lat < lat_lo || center_lat > lat_hi {
+                    continue;
                 }
+            }
+            let approx_lat_diff = if exact_requested_frame {
+                -1.0
+            } else {
+                center_lat_opt.map(|lat| (lat - cy).abs()).unwrap_or(90.0)
+            };
+            if !frame_candidates.iter().any(|(_, f)| f == link) {
+                frame_candidates.push((approx_lat_diff, link.to_owned()));
             }
         }
     }
@@ -292,6 +347,7 @@ fn parse_track_frame_candidates(
     if let Some(f_filter) = req_frame {
         frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
     }
+    frame_candidates.truncate(MAX_CANDIDATE_FRAMES_PER_TRACK);
     frame_candidates
 }
 
@@ -353,6 +409,7 @@ fn parse_interferogram_pairs(
     requested_item_tag: Option<&str>,
     start_ymd: Option<&str>,
     end_ymd: &str,
+    has_date_filter: bool,
     max_pairs: usize,
 ) -> Vec<String> {
     let mut pairs: Vec<String> = Vec::new();
@@ -387,7 +444,8 @@ fn parse_interferogram_pairs(
         })
         .cloned()
         .collect();
-    let source_pool = if !filtered_by_date.is_empty() {
+    // Never silently fall back to out-of-range historical pairs when a date window was requested.
+    let source_pool = if has_date_filter {
         &filtered_by_date
     } else {
         &pairs
@@ -409,7 +467,7 @@ fn fetch_ifg_index_with_fallback(
     match fetch_text_retry(&primary_url) {
         Ok(html) => Ok((html, primary_url)),
         Err(primary_err) => {
-            if is_cancelled_error(&primary_err) {
+            if is_cancelled_error(&primary_err) || !is_http_path_fallback_error(&primary_err) {
                 return Err(primary_err);
             }
             let fallback_url =
@@ -526,17 +584,22 @@ pub(crate) fn collect_licsar_verified_scenes(
     bbox: [f64; 4],
     cy: f64,
     req_frame: Option<&str>,
+    req_orbit: Option<&str>,
     requested_item_tag: Option<&str>,
     product_kind: LicsarProductKind,
     start_ymd: Option<&str>,
     end_ymd: &str,
     end_dt: &str,
+    has_date_filter: bool,
     exact_aoi: Option<&insar_provider::catalog::PreparedCatalogueAoi>,
     max_scenes: usize,
     max_pairs_per_frame: usize,
+    skip_previews: bool,
     fetch_text_retry: &(dyn Fn(&str) -> Result<String, String> + Sync),
     fetch_preview_data_url: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> LicsarCollectOutput {
+    let min_lat = bbox[1].min(bbox[3]);
+    let max_lat = bbox[1].max(bbox[3]);
     let tracks: Vec<i32> = candidate_tracks
         .iter()
         .copied()
@@ -553,7 +616,16 @@ pub(crate) fn collect_licsar_verified_scenes(
         run_bounded(&tracks, MAX_FETCH_WORKERS, |_, &track| {
             let track_url = format!("{JASMIN_PRODUCTS_BASE}/{track}/");
             fetch_text_retry(&track_url).map(|html| {
-                parse_track_frame_candidates(track, &html, cy, requested_item_tag, req_frame)
+                parse_track_frame_candidates(
+                    track,
+                    &html,
+                    min_lat,
+                    max_lat,
+                    cy,
+                    requested_item_tag,
+                    req_frame,
+                    req_orbit,
+                )
             })
         });
 
@@ -650,7 +722,9 @@ pub(crate) fn collect_licsar_verified_scenes(
                 }
             })
             .collect();
-        attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+        if !skip_previews {
+            attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+        }
         return LicsarCollectOutput {
             scenes,
             primary_endpoint,
@@ -686,6 +760,7 @@ pub(crate) fn collect_licsar_verified_scenes(
             requested_item_tag,
             start_ymd,
             end_ymd,
+            has_date_filter,
             max_pairs_per_frame,
         );
         if candidate_pairs.is_empty() {
@@ -729,7 +804,7 @@ pub(crate) fn collect_licsar_verified_scenes(
         for p in pair_html.split("href=\"") {
             if let Some(eq) = p.find('"') {
                 let fn_entry = &p[..eq];
-                if !fn_entry.contains('/') {
+                if !fn_entry.contains(['/', '\\', '?', '#']) && !fn_entry.contains("..") {
                     if fn_entry.ends_with(".tif") {
                         tifs.push(fn_entry.to_owned());
                     } else if fn_entry.ends_with(".png") {
@@ -753,11 +828,7 @@ pub(crate) fn collect_licsar_verified_scenes(
             if scenes.len() >= max_scenes {
                 break;
             }
-            let item_id = if product_kind == LicsarProductKind::All {
-                format!("LiCSAR_{}_{}_{}", frame.frame_id, job.pair, prod.id_suffix)
-            } else {
-                format!("LiCSAR_{}_{}", frame.frame_id, job.pair)
-            };
+            let item_id = format!("LiCSAR_{}_{}_{}", frame.frame_id, job.pair, prod.id_suffix);
             let browse_png_url = select_browse_png(&pngs, prod.png_prefs)
                 .map(|f| format!("{}{f}", job.pair_dir))
                 .unwrap_or_else(|| frame.meta_mli_png.clone());
@@ -803,8 +874,10 @@ pub(crate) fn collect_licsar_verified_scenes(
         }
     }
 
-    // Stage 5: Fetch browse quicklook previews concurrently (bounded).
-    attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+    // Stage 5: Fetch browse quicklook previews concurrently (bounded) for search only.
+    if !skip_previews {
+        attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+    }
 
     LicsarCollectOutput {
         scenes,
@@ -859,13 +932,11 @@ fn fetch_text_with_retry(
         if is_geodata_cancelled(cancel_flag) {
             return Err("COMET_LICSAR_HTML: CANCELLED".to_owned());
         }
-        match execute_ssrf_guarded_get(
+        match execute_ssrf_guarded_get_for_channel(
             app_data_dir,
             url,
-            None,
-            None,
+            insar_core::NetworkSourceChannel::CometLicsar,
             Some(is_trusted_builtin_geodata_host),
-            false,
             LICSAR_REQUEST_TIMEOUT_SECS,
             "COMET_LICSAR_HTML",
         ) {
@@ -898,6 +969,49 @@ fn scene_matches_requested_tag(vs: &VerifiedLicsarScene, tag: &str) -> bool {
     false
 }
 
+fn resolve_empty_tracks_result(
+    cmr_error: Option<&str>,
+    cmr_url: &str,
+    product_kind: LicsarProductKind,
+    should_download: bool,
+) -> Result<Value, String> {
+    if let Some(err) = cmr_error {
+        if is_cancelled_error(err) {
+            return Err(format!("COMET_LICSAR_CANCELLED: {err}"));
+        }
+        if is_timeout_error(err) {
+            return Err(format!(
+                "LICSAR_UPSTREAM_TIMEOUT: ASF CMR 轨道检索超时（{}）。请检查网络或代理设置后重试",
+                concise_error_sample(err)
+            ));
+        }
+        return Err(format!(
+            "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 ({})",
+            concise_error_sample(err)
+        ));
+    }
+    if should_download {
+        return Err(
+            "LICSAR_NO_INTERSECTING_FRAMES: 当前 AOI 未检索到覆盖的 Sentinel-1 相对轨道与 LiCSAR Frame"
+                .to_owned(),
+        );
+    }
+    Ok(json!({
+        "ok": true,
+        "dataset": "comet_licsar",
+        "product_kind": product_kind.canonical_key(),
+        "candidate_tracks": [],
+        "live_query_endpoint": cmr_url,
+        "count": 0,
+        "already_exists": false,
+        "target_item_id": Value::Null,
+        "downloaded_file": Value::Null,
+        "downloaded_path": Value::Null,
+        "downloaded_bytes": 0,
+        "items": []
+    }))
+}
+
 pub(crate) fn execute_comet_licsar_query(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
@@ -927,6 +1041,9 @@ pub(crate) fn execute_comet_licsar_query(
     // 1. Discover real Sentinel-1 relative orbit tracks intersecting the AOI via NASA ASF CMR.
     let mut candidate_tracks: Vec<i32> = Vec::new();
     let mut cmr_error: Option<String> = None;
+    let cmr_url = format!(
+        "https://cmr.earthdata.nasa.gov/search/granules.umm_json?short_name=SENTINEL-1A_SLC&bounding_box={min_lon},{min_lat},{max_lon},{max_lat}&page_size=40"
+    );
     if let Some(explicit_t) = params.req_track {
         candidate_tracks.push(explicit_t as i32);
     } else {
@@ -948,16 +1065,11 @@ pub(crate) fn execute_comet_licsar_query(
                 }
             }
         }
-        let cmr_url = format!(
-            "https://cmr.earthdata.nasa.gov/search/granules.umm_json?short_name=SENTINEL-1A_SLC&bounding_box={min_lon},{min_lat},{max_lon},{max_lat}&page_size=40"
-        );
-        match execute_ssrf_guarded_get(
+        match execute_ssrf_guarded_get_for_channel(
             app_data_dir,
             &cmr_url,
-            None,
-            None,
+            insar_core::NetworkSourceChannel::CometLicsar,
             Some(is_trusted_stac_host),
-            false,
             LICSAR_REQUEST_TIMEOUT_SECS,
             "COMET_CMR",
         ) {
@@ -996,24 +1108,11 @@ pub(crate) fn execute_comet_licsar_query(
         }
     }
     if candidate_tracks.is_empty() {
-        if let Some(ref err) = cmr_error {
-            if is_cancelled_error(err) {
-                return Err(format!("COMET_LICSAR_CANCELLED: {err}"));
-            }
-            if is_timeout_error(err) {
-                return Err(format!(
-                    "LICSAR_UPSTREAM_TIMEOUT: ASF CMR 轨道检索超时（{}）。请检查网络或代理设置后重试",
-                    concise_error_sample(err)
-                ));
-            }
-            return Err(format!(
-                "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 ({})",
-                concise_error_sample(err)
-            ));
-        }
-        return Err(
-            "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 (PATH_NUMBER)"
-                .to_owned(),
+        return resolve_empty_tracks_result(
+            cmr_error.as_deref(),
+            &cmr_url,
+            product_kind,
+            params.should_download,
         );
     }
 
@@ -1047,19 +1146,30 @@ pub(crate) fn execute_comet_licsar_query(
         })
     };
 
+    let effective_req_frame = if params.should_download {
+        requested_item_tag
+            .and_then(extract_requested_frame_id)
+            .or(params.req_frame)
+    } else {
+        params.req_frame
+    };
+
     let collect_out = collect_licsar_verified_scenes(
         &candidate_tracks,
         bbox,
         cy,
-        params.req_frame,
+        effective_req_frame,
+        params.req_orbit,
         requested_item_tag,
         product_kind,
         start_ymd.as_deref(),
         &end_ymd,
         params.end_date,
+        params.has_date_filter,
         exact_aoi.as_ref(),
         max_scenes,
         max_pairs_per_frame,
+        params.should_download,
         &fetch_text,
         &fetch_preview,
     );
@@ -1168,7 +1278,11 @@ pub(crate) fn execute_comet_licsar_query(
             downloaded_bytes = existing_len;
             downloaded_file = Some(out_file.to_string_lossy().to_string());
         } else {
-            let raw_dl_file = params.out_dir.join(format!("{safe_frame}.licsar_raw.tif"));
+            let raw_dl_file = make_unique_tmp_path(
+                params.out_dir,
+                &format!("{safe_frame}_{safe_tif_fn}"),
+                "licsar_raw.tif",
+            );
             let done = crate::direct_download_bridge::download_direct_validated(
                 crate::direct_download_bridge::DirectBridgeParams {
                     app_data_dir,
@@ -1419,13 +1533,16 @@ mod tests {
             19.0,
             None,
             None,
+            None,
             LicsarProductKind::Coherence,
             None,
             "20240630",
             "2024-06-30",
+            false,
             Some(&prepared),
             6,
             4,
+            false,
             &fetch_text,
             &|_| None,
         );
@@ -1486,13 +1603,16 @@ mod tests {
                 31.8,
                 None,
                 None,
+                None,
                 kind,
                 Some("20240101"),
                 "20241231",
                 "2024-12-31",
+                true,
                 None,
                 12,
                 4,
+                false,
                 &fetch_text,
                 &|_| None,
             );
@@ -1503,6 +1623,21 @@ mod tests {
                 "expected suffix {expected_suffix}, got {}",
                 out.scenes[0].tif_url
             );
+            match kind {
+                LicsarProductKind::Coherence => {
+                    assert!(out.scenes[0].item_id.ends_with("_cc"));
+                }
+                LicsarProductKind::Unwrapped => {
+                    assert!(out.scenes[0].item_id.ends_with("_unw"));
+                }
+                LicsarProductKind::Wrapped => {
+                    assert!(out.scenes[0].item_id.ends_with("_pha"));
+                }
+                LicsarProductKind::Dem => {
+                    assert_eq!(out.scenes[0].item_id, "LiCSAR_142A_05897_131313");
+                }
+                LicsarProductKind::All => {}
+            }
         }
 
         let all_out = collect_licsar_verified_scenes(
@@ -1511,13 +1646,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::All,
             Some("20240101"),
             "20241231",
             "2024-12-31",
+            true,
             None,
             12,
             4,
+            false,
             &fetch_text,
             &|_| None,
         );
@@ -1574,13 +1712,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Unwrapped,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_fast_ok,
             &|_| None,
         );
@@ -1614,13 +1755,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Unwrapped,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_fallback,
             &|_| None,
         );
@@ -1641,13 +1785,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Coherence,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_http_503,
             &|_| None,
         );
@@ -1671,13 +1818,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Unwrapped,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_timeout,
             &|_| None,
         );
@@ -1714,13 +1864,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Coherence,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_partial,
             &|_| None,
         );
@@ -1735,13 +1888,16 @@ mod tests {
             31.8,
             None,
             None,
+            None,
             LicsarProductKind::Coherence,
             None,
             "20241231",
             "2024-12-31",
+            false,
             None,
             12,
             4,
+            false,
             &fetch_empty,
             &|_| None,
         );
@@ -1758,5 +1914,250 @@ mod tests {
             assert_eq!(ri, i);
             assert_eq!(rv, i * 2);
         }
+    }
+
+    #[test]
+    fn empty_cmr_tracks_returns_zero_scene_success_on_search_and_error_on_download_or_cmr_failure()
+    {
+        let url = "https://cmr.earthdata.nasa.gov/search/granules.umm_json";
+        let ok = resolve_empty_tracks_result(None, url, LicsarProductKind::Coherence, false)
+            .expect("open ocean search must return 0-scene success");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["count"], 0);
+        assert_eq!(ok["items"].as_array().map(Vec::len), Some(0));
+
+        let dl_err = resolve_empty_tracks_result(None, url, LicsarProductKind::Coherence, true)
+            .expect_err("download with zero tracks must fail explicitly");
+        assert!(dl_err.starts_with("LICSAR_NO_INTERSECTING_FRAMES:"));
+
+        let to_err = resolve_empty_tracks_result(
+            Some("operation timed out"),
+            url,
+            LicsarProductKind::Unwrapped,
+            false,
+        )
+        .expect_err("CMR timeout must surface LICSAR_UPSTREAM_TIMEOUT");
+        assert!(to_err.starts_with("LICSAR_UPSTREAM_TIMEOUT:"));
+
+        let fail_err = resolve_empty_tracks_result(
+            Some("HTTP 503 Service Unavailable"),
+            url,
+            LicsarProductKind::Coherence,
+            false,
+        )
+        .expect_err("CMR 503 must surface LICSAR_TRACK_DISCOVERY_FAILED");
+        assert!(fail_err.starts_with("LICSAR_TRACK_DISCOVERY_FAILED:"));
+    }
+
+    #[test]
+    fn explicit_comet_licsar_channel_routes_cmr_through_licsar_proxy_setting() {
+        let dir = std::env::temp_dir().join(format!(
+            "licsar_cmr_proxy_route_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"global_mode":"direct","proxy_url":"http://127.0.0.1:7899","source_overrides":{"earthdata":"follow_global","comet_licsar":"manual"}}"#,
+        )
+        .unwrap();
+        let cmr_url =
+            reqwest::Url::parse("https://cmr.earthdata.nasa.gov/search/granules.umm_json").unwrap();
+        let (_, _, default_proxy) =
+            super::super::resolve_geodata_proxy_setting_for_url(&dir, &cmr_url, false).unwrap();
+        assert_eq!(
+            default_proxy, None,
+            "default URL routing uses Earthdata=Direct"
+        );
+        let (_, _, explicit_proxy) =
+            super::super::resolve_geodata_proxy_setting_for_url_and_channel(
+                &dir,
+                &cmr_url,
+                Some(insar_core::NetworkSourceChannel::CometLicsar),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            explicit_proxy.as_deref(),
+            Some("http://127.0.0.1:7899"),
+            "CometLicsar channel override must govern Step-1 CMR discovery"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn honors_orbit_direction_and_never_falls_back_from_empty_date_window() {
+        let html = concat!(
+            "<a href=\"040A_05800_131313/\">a</a>",
+            "<a href=\"040D_05800_131313/\">d</a>",
+            "<a href=\"040A_01500_131313/\">arctic</a>",
+            "<a href=\"040A_14500_131313/\">antarctic</a>",
+            "<a href=\"040A_05800_../\">bad</a>",
+            "<a href=\"040A_05800_131313?x=1/\">query</a>",
+            "<a href=\"040A_05800_131313#frag/\">frag</a>"
+        );
+        let asc =
+            parse_track_frame_candidates(40, html, 31.4, 32.2, 31.8, None, None, Some("ASCENDING"));
+        assert_eq!(asc.len(), 1);
+        assert_eq!(asc[0].1, "040A_05800_131313");
+
+        let desc = parse_track_frame_candidates(
+            40,
+            html,
+            31.4,
+            32.2,
+            31.8,
+            None,
+            None,
+            Some("DESCENDING"),
+        );
+        assert_eq!(desc.len(), 1);
+        assert_eq!(desc[0].1, "040D_05800_131313");
+
+        let ifg_html = "<a href=\"20230501_20230513/\">old</a>";
+        let empty_filtered =
+            parse_interferogram_pairs(ifg_html, None, Some("20260101"), "20260301", true, 4);
+        assert!(
+            empty_filtered.is_empty(),
+            "empty date-window match must never fall back to 2023 pair"
+        );
+        let unfiltered = parse_interferogram_pairs(ifg_html, None, None, "20261231", false, 4);
+        assert_eq!(unfiltered, vec!["20230501_20230513"]);
+    }
+
+    #[test]
+    fn timeout_does_not_cascade_to_public_fallback_and_dem_target_download_skips_previews() {
+        let public_calls = AtomicUsize::new(0);
+        let timeout_fetch = |url: &str| -> Result<String, String> {
+            if url.contains("LiCSAR_products.public") {
+                public_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(format!(
+                "{url} (error sending request: operation timed out)"
+            ))
+        };
+        let err = fetch_ifg_index_with_fallback(142, "142A_05897_131313", &timeout_fetch)
+            .expect_err("timeout must propagate without cascading");
+        assert_eq!(public_calls.load(Ordering::Relaxed), 0);
+        assert!(is_timeout_error(&err));
+
+        // Targeted DEM fallback download in `all` mode must succeed even when sibling frame has pairs,
+        // and skip Stage-5 quicklook previews.
+        let preview_calls = AtomicUsize::new(0);
+        let fetch_mixed = |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products/142/") {
+                return Ok(
+                    "<a href=\"142A_05897_131313/\">a</a><a href=\"142A_05898_131313/\">b</a>"
+                        .to_owned(),
+                );
+            }
+            if url.ends_with("-poly.txt") {
+                return Ok(
+                    "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
+                );
+            }
+            if url.contains("142A_05897_131313") && url.ends_with("/interferograms/") {
+                return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
+            }
+            if url.contains("142A_05897_131313") && url.ends_with("/20240507_20240519/") {
+                return Ok(SAMPLE_PAIR_HTML.to_owned());
+            }
+            if url.contains("142A_05898_131313") && url.ends_with("/interferograms/") {
+                return Ok("<html></html>".to_owned());
+            }
+            Err(format!("unexpected URL: {url}"))
+        };
+        let target_tag = "LiCSAR_142A_05898_131313";
+        let target_fid = extract_requested_frame_id(target_tag);
+        assert_eq!(target_fid, Some("142A_05898_131313"));
+        let out = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            target_fid,
+            None,
+            Some(target_tag),
+            LicsarProductKind::All,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            3,
+            2,
+            true,
+            &fetch_mixed,
+            &|_| {
+                preview_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(preview_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(out.scenes.len(), 1);
+        assert_eq!(out.scenes[0].item_id, "LiCSAR_142A_05898_131313");
+        assert_eq!(out.scenes[0].product_type, "GEOCODED_HGT_GEOTIFF");
+
+        // Stage 4 must ignore hrefs with query/fragment/backslash/parent-dir traversal.
+        let evil_pair = concat!(
+            "<a href=\"20240507_20240519.geo.cc.tif?evil=1\">q</a>",
+            "<a href=\"20240507_20240519.geo.cc.tif#frag\">f</a>",
+            "<a href=\"..\\20240507_20240519.geo.cc.tif\">bs</a>",
+            "<a href=\"20240507_20240519.geo.unw.tif\">ok</a>"
+        );
+        let evil_fetch = |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products/142/") {
+                return Ok("<a href=\"142A_05897_131313/\">a</a>".to_owned());
+            }
+            if url.ends_with("-poly.txt") {
+                return Ok(
+                    "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
+                );
+            }
+            if url.ends_with("/interferograms/") {
+                return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
+            }
+            if url.ends_with("/20240507_20240519/") {
+                return Ok(evil_pair.to_owned());
+            }
+            Err(format!("unexpected URL: {url}"))
+        };
+        let sanitized = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            None,
+            None,
+            None,
+            LicsarProductKind::All,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            12,
+            4,
+            true,
+            &evil_fetch,
+            &|_| None,
+        );
+        assert_eq!(sanitized.scenes.len(), 1);
+        assert!(sanitized.scenes[0].tif_url.ends_with(".geo.unw.tif"));
+
+        // Unique raw intermediate paths prevent concurrent overwrites on same frame.
+        let p1 = make_unique_tmp_path(
+            Path::new("/tmp"),
+            "142A_05897_131313_cc.tif",
+            "licsar_raw.tif",
+        );
+        let p2 = make_unique_tmp_path(
+            Path::new("/tmp"),
+            "142A_05897_131313_unw.tif",
+            "licsar_raw.tif",
+        );
+        assert_ne!(p1, p2);
     }
 }

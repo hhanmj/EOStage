@@ -507,7 +507,7 @@ impl Default for ChannelProxyPolicies {
             dem: ProviderNetworkPolicy::direct(),
             gacos: ProviderNetworkPolicy::direct(),
             mpc: ProviderNetworkPolicy::direct(),
-            comet_licsar: ProviderNetworkPolicy::direct(),
+            comet_licsar: ProviderNetworkPolicy::system(),
             fallback: ProviderNetworkPolicy::direct(),
         }
     }
@@ -988,6 +988,10 @@ mod tests {
                 "channel {proxy_ch:?} must default to system proxy"
             );
         }
+        assert_eq!(
+            ChannelProxyPolicies::default().comet_licsar,
+            ProviderNetworkPolicy::system()
+        );
         for ch in [
             NetworkSourceChannel::Earthdata,
             NetworkSourceChannel::Cdse,

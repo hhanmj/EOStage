@@ -1365,7 +1365,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if open_geodata_active {
             tools.push(ToolDescription {
                 name: "open_geodata_query".into(),
-                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
+                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、COMET-LiCSAR 全球干涉图与相干图（comet_licsar）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1373,7 +1373,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "dataset": {
                             "type": "string",
-                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
+                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | comet_licsar | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
                         },
                         "bbox": {
                             "type": "array",
@@ -1391,6 +1391,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "keyword": { "type": "string", "description": "可选：检索筛选关键词，或用于 xyz_satellite_tiles 指定内置图源与导出规约（如 arcgis_satellite:15:mosaic:gtiff 或 wayback_3692:15:nomosaic:pmtiles）与 esri_wayback_scan_start 扫描模式（fast | fine）" },
                         "code": { "type": "string", "description": "可选：Wayback 历史版本 ID（esri_wayback_probe_zoom）或扫描任务 scan_id（esri_wayback_scan_status 与 esri_wayback_scan_cancel）" },
                         "dem_product": { "type": "string", "description": "可选：子产品或模式（如 gfs | goes19 | buildings | places | cop30）" },
+                        "product_type": {
+                            "type": "string",
+                            "enum": ["coherence", "unwrapped", "wrapped", "dem", "all"],
+                            "description": "可选：COMET-LiCSAR 子产物类型（coherence 相干图 / unwrapped 解缠相位 / wrapped 滤波缠绕相位 / dem 帧级高程 DEM / all 全部）"
+                        },
                         "osm_tag": { "type": "string", "description": "可选：下载指定条目 item_id" },
                         "year": { "type": "integer", "description": "可选：缩放层级整数（用于 esri_wayback_scan_start 或 xyz_satellite_tiles）" },
                         "zooms": {
@@ -5092,6 +5097,7 @@ fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
             | "bhoonidhi_eos04_sm"
             | "opera_rtc_s1"
             | "mpc_s1_rtc"
+            | "comet_licsar"
             | "gem_active_faults"
     )
 }
@@ -12425,6 +12431,21 @@ data: [DONE]
         assert!(og.description.contains("opera_rtc_s1"));
         assert!(og.description.contains("mpc_s1_rtc"));
         assert!(og.description.contains("gem_active_faults"));
+        assert!(og.description.contains("comet_licsar"));
+        assert_eq!(
+            og.parameters["properties"]["product_type"]["enum"],
+            json!(["coherence", "unwrapped", "wrapped", "dem", "all"])
+        );
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "comet_licsar",
+                "tool_name": "search",
+                "product_type": "unwrapped",
+                "bbox": [116.8, 31.4, 117.7, 32.2]
+            }),
+        )
+        .expect("comet_licsar search with structured product_type must pass allowlist");
 
         // Unsupported crop and invalid filters on gem_active_faults via outer entrypoint must reject with zero disk side effects
         for bad_gem in [
