@@ -14,6 +14,14 @@ export type InsarWorkbenchViewMode = "workbench" | "classic_steps";
 
 const CREATE_PROJECT_OPTION_VALUE = "__create_new_project__";
 
+export interface InsarWorkbenchBackgroundJobStatus {
+  activeCount: number;
+  unreadSucceeded: number;
+  unreadFailed: number;
+  authPaused: boolean;
+  onOpenJobs: () => void;
+}
+
 export interface InsarWorkbenchTopbarProps {
   assetExplorerOpen: boolean;
   onToggleAssetExplorer: () => void;
@@ -36,6 +44,21 @@ export interface InsarWorkbenchTopbarProps {
   onToggleAssistant: () => void;
   onOpenAccountSettings: () => void;
   onOpenRuntimeSettings?: () => void;
+  backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
+}
+
+function sopRecipeSortOrder(recipeId: InsarSopRecipeId): number {
+  if (recipeId === "sop_03_hyp3_mintpy_sbas") return 0;
+  if (recipeId === "sop_01_local_dinsar") return 1;
+  if (recipeId === "sop_02_local_sbas") return 2;
+  return 3;
+}
+
+function sopRecipeTierKey(recipeId: InsarSopRecipeId): MessageKey {
+  if (recipeId === "sop_03_hyp3_mintpy_sbas") return "panels.hyp3.sopTierRecommendedHyp3";
+  if (recipeId === "sop_01_local_dinsar") return "panels.hyp3.sopTierExperimentalLocalPair";
+  if (recipeId === "sop_02_local_sbas") return "panels.hyp3.sopTierExperimentalLocalSbas";
+  return "panels.hyp3.sopTierAdvancedExternal";
 }
 
 function l2EngineLabelKey(engine: InsarL2EngineKind, isPlanned: boolean): MessageKey {
@@ -75,6 +98,7 @@ export function InsarWorkbenchTopbar({
   onToggleAssistant,
   onOpenAccountSettings,
   onOpenRuntimeSettings,
+  backgroundJobStatus = null,
 }: InsarWorkbenchTopbarProps) {
   const { t } = useI18n();
 
@@ -91,10 +115,13 @@ export function InsarWorkbenchTopbar({
     },
   ];
 
-  const recipeOptions: SpSelectOption[] = availableRecipes.map((recipe) => ({
-    value: recipe.recipe_id,
-    label: t(recipe.label_key as MessageKey),
-  }));
+  const recipeOptions: SpSelectOption[] = [...availableRecipes]
+    .sort((a, b) => sopRecipeSortOrder(a.recipe_id) - sopRecipeSortOrder(b.recipe_id))
+    .map((recipe) => ({
+      value: recipe.recipe_id,
+      label: t(recipe.label_key as MessageKey),
+      description: t(sopRecipeTierKey(recipe.recipe_id)),
+    }));
 
   const isLocalRustExecutableRecipe =
     activeRecipeId === "sop_01_local_dinsar" || activeRecipeId === "sop_02_local_sbas";
@@ -129,6 +156,13 @@ export function InsarWorkbenchTopbar({
             <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
           )}
         </button>
+
+        <span
+          data-testid="insar-header-beta-badge"
+          className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide leading-none text-sp-accent"
+        >
+          {t("panels.hyp3.betaBadge")}
+        </span>
 
         <div className="w-[152px] min-w-[120px] shrink">
           <SpSelect
@@ -186,8 +220,55 @@ export function InsarWorkbenchTopbar({
         )}
       </div>
 
-      {/* Row 2 / Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
+      {/* Row 2 / Right Cluster: Live HyP3 Status + 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
       <div className="flex flex-nowrap items-center gap-2 shrink-0 max-w-full">
+        {backgroundJobStatus &&
+          (backgroundJobStatus.authPaused ||
+            backgroundJobStatus.unreadFailed > 0 ||
+            backgroundJobStatus.unreadSucceeded > 0 ||
+            backgroundJobStatus.activeCount > 0) && (
+            <button
+              type="button"
+              data-testid="insar-bg-hyp3-status-pill"
+              onClick={backgroundJobStatus.onOpenJobs}
+              title={t("panels.hyp3.bgJobsViewAction")}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors",
+                backgroundJobStatus.authPaused || backgroundJobStatus.unreadFailed > 0
+                  ? "border-sp-danger-text/30 bg-sp-danger-bg text-sp-danger-text hover:opacity-90"
+                  : backgroundJobStatus.unreadSucceeded > 0
+                    ? "border-sp-success-text/30 bg-sp-success-bg text-sp-success-text hover:opacity-90"
+                    : "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:opacity-90",
+              )}
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full shrink-0",
+                  backgroundJobStatus.authPaused || backgroundJobStatus.unreadFailed > 0
+                    ? "bg-sp-danger-text"
+                    : backgroundJobStatus.unreadSucceeded > 0
+                      ? "bg-sp-success-text"
+                      : "bg-sp-accent animate-pulse",
+                )}
+                aria-hidden="true"
+              />
+              <span className="tabular-nums">
+                {backgroundJobStatus.authPaused
+                  ? t("panels.hyp3.bgJobsPollingPaused401")
+                  : backgroundJobStatus.unreadFailed > 0
+                    ? t("panels.hyp3.bgJobsFailedPill", {
+                        count: String(backgroundJobStatus.unreadFailed),
+                      })
+                    : backgroundJobStatus.unreadSucceeded > 0
+                      ? t("panels.hyp3.bgJobsCompletedPill", {
+                          count: String(backgroundJobStatus.unreadSucceeded),
+                        })
+                      : t("panels.hyp3.bgJobsRunningPill", {
+                          count: String(backgroundJobStatus.activeCount),
+                        })}
+              </span>
+            </button>
+          )}
         <div
           role="tablist"
           data-testid="insar-workbench-mode-switch"

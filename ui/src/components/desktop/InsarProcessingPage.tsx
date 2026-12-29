@@ -11,6 +11,7 @@ import {
   FlaskConical,
   FolderOpen,
   Info,
+  Layers,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -119,6 +120,7 @@ import {
   sanitizeInsarLiveContextText,
   type InsarRecentErrorInput,
 } from "@/lib/insarLiveContext";
+import { useHyp3BackgroundMonitor } from "@/lib/useHyp3BackgroundMonitor";
 import { countCompletedInsarSteps } from "@/lib/insarPipelineFormatting";
 import { INSAR_PIPELINE_DISPLAY_STAGE_COUNT } from "@/lib/insarPipelineStages";
 
@@ -211,9 +213,14 @@ export function InsarProcessingPage({
   initialViewMode = "classic_steps",
 }: InsarProcessingPageProps) {
   const { t } = useI18n();
-  const [viewMode, setViewMode] = useState<InsarWorkbenchViewMode>(initialViewMode);
+  const [viewMode, setViewMode] = useState<InsarWorkbenchViewMode>(() =>
+    focusTabRequest?.tab ? "classic_steps" : initialViewMode
+  );
   const [activeModule, setActiveModule] = useState<InsarModuleKey>(() =>
     resolveModuleFromFocus(focusTabRequest)
+  );
+  const lastHandledFocusNonceRef = useRef<number | null>(
+    focusTabRequest?.tab ? focusTabRequest.nonce : null
   );
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [step03RightPaneOpen, setStep03RightPaneOpen] = useState(true);
@@ -418,11 +425,13 @@ export function InsarProcessingPage({
   }, [active, inspectExternalGisOverride, refreshEntryStackCount]);
 
   useEffect(() => {
-    if (focusTabRequest?.tab) {
-      setActiveModule(resolveModuleFromFocus(focusTabRequest));
-      if (focusTabRequest.batchName) {
-        setSelectedInversionBatch(focusTabRequest.batchName);
-      }
+    if (!focusTabRequest?.tab) return;
+    if (lastHandledFocusNonceRef.current === focusTabRequest.nonce) return;
+    lastHandledFocusNonceRef.current = focusTabRequest.nonce;
+    setViewMode("classic_steps");
+    setActiveModule(resolveModuleFromFocus(focusTabRequest));
+    if (focusTabRequest.batchName) {
+      setSelectedInversionBatch(focusTabRequest.batchName);
     }
   }, [
     focusTabRequest?.nonce,
@@ -482,6 +491,8 @@ export function InsarProcessingPage({
   }, [defaultJobType, scenes.length]);
 
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
+  const [hyp3StateInitialized, setHyp3StateInitialized] = useState(false);
+  const [jobsPanelPollingActive, setJobsPanelPollingActive] = useState(false);
   const [prefs, setPrefs] = useState<Hyp3Prefs>({
     deployment: "basic",
     default_output_dir: null,
@@ -628,12 +639,81 @@ export function InsarProcessingPage({
         setPrefs(snap.prefs);
         setDeployment(snap.prefs.deployment);
         setLocalJobs(snap.jobs);
+        setHyp3StateInitialized(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setHyp3StateInitialized(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [loadAccount]);
+
+  const handleBackgroundJobTransitions = useCallback(
+    (summary: { succeededCount: number; failedCount: number }) => {
+      if (summary.succeededCount > 0) {
+        emitTopToast({
+          tone: "success",
+          text: t("panels.hyp3.bgJobsCompletedToast", {
+            count: String(summary.succeededCount),
+          }),
+        });
+      }
+      if (summary.failedCount > 0) {
+        emitTopToast({
+          tone: "danger",
+          text: t("panels.hyp3.bgJobsFailedToast", {
+            count: String(summary.failedCount),
+          }),
+        });
+      }
+    },
+    [t],
+  );
+
+  const bgHyp3Status = useHyp3BackgroundMonitor({
+    jobs: localJobs,
+    initialized: hyp3StateInitialized,
+    deployment,
+    readiness,
+    paused: jobsPanelPollingActive,
+    onJobsSynced: setLocalJobs,
+    onAccountSynced: (acc) => {
+      if (acc) setAccountCosts(acc);
+    },
+    onJobTransitions: handleBackgroundJobTransitions,
+  });
+
+  const handleOpenJobsFromStatusPill = useCallback(() => {
+    bgHyp3Status.clearUnread();
+    setActiveModule("02");
+    setViewMode("classic_steps");
+  }, [bgHyp3Status.clearUnread]);
+
+  useEffect(() => {
+    if (active && viewMode === "classic_steps" && activeModule === "02") {
+      bgHyp3Status.clearUnread();
+    }
+  }, [active, viewMode, activeModule, bgHyp3Status.clearUnread]);
+
+  const backgroundJobStatus = useMemo(
+    () => ({
+      activeCount: bgHyp3Status.activeCount,
+      unreadSucceeded: bgHyp3Status.unreadSucceeded,
+      unreadFailed: bgHyp3Status.unreadFailed,
+      authPaused: bgHyp3Status.authPaused,
+      onOpenJobs: handleOpenJobsFromStatusPill,
+    }),
+    [
+      bgHyp3Status.activeCount,
+      bgHyp3Status.unreadSucceeded,
+      bgHyp3Status.unreadFailed,
+      bgHyp3Status.authPaused,
+      handleOpenJobsFromStatusPill,
+    ],
+  );
 
   // One effect owns automatic account refresh; loadAccount coalesces only
   // same-deployment overlap and latest-request-wins prevents stale responses.
@@ -1906,8 +1986,63 @@ export function InsarProcessingPage({
       data-testid="insar-processing-page"
       className="flex flex-1 min-w-0 h-full overflow-hidden bg-sp-surface text-sp-text"
     >
-      {/* Main Column: Standardized Workbench OR Classic 01-05 Stepper */}
+      {/* Main Column: Shared Beta Notice + Workbench OR Classic 01-05 Stepper */}
+      <div className="flex flex-1 min-w-0 flex-col h-full overflow-hidden">
+        {!betaBannerDismissed && (
+          <div
+            data-testid="insar-beta-banner"
+            role="status"
+            className="shrink-0 border-b border-sp-line bg-sp-surface-muted/80 px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-sp-text-secondary"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <FlaskConical className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
+              <span className="truncate" title={t("panels.hyp3.betaBannerNotice")}>
+                {t("panels.hyp3.betaBannerNotice")}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-beta-banner-dismiss-btn"
+              onClick={() => setBetaBannerDismissed(true)}
+              aria-label={t("panels.hyp3.betaBannerDismiss")}
+              title={t("panels.hyp3.betaBannerDismiss")}
+              className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+        {viewMode === "workbench" && scenes.length > 0 && (
+          <div
+            data-testid="insar-workbench-staged-banner"
+            role="status"
+            className="shrink-0 border-b border-sp-line bg-sp-accent/5 px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-sp-text"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Layers className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
+              <span className="truncate font-medium">
+                {t("panels.hyp3.workbenchStagedScenesBanner", {
+                  count: String(scenes.length),
+                })}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-workbench-open-pairing-btn"
+              onClick={() => {
+                setActiveModule("01");
+                setViewMode("classic_steps");
+              }}
+              className="eo-settings-btn-primary h-6 px-2.5 text-xs whitespace-nowrap shrink-0"
+            >
+              {t("panels.hyp3.workbenchOpenPairingBtn")}
+            </button>
+          </div>
+        )}
+
       {viewMode === "workbench" && (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <InsarStandardWorkbenchView
           active={active && viewMode === "workbench"}
           onSwitchToClassicStep={(step) => {
@@ -1922,6 +2057,7 @@ export function InsarProcessingPage({
           onToggleAssistant={() => setAssistantOpenDocked(!assistantOpen)}
           onOpenAccountSettings={onOpenAccountSettings}
           onOpenRuntimeSettings={onOpenRuntimeSettings}
+          backgroundJobStatus={backgroundJobStatus}
           scenes={scenes}
           pairingNetwork={baselineNetwork}
           availableStacks={entryStacks}
@@ -1934,6 +2070,7 @@ export function InsarProcessingPage({
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
               onDownloadCompleted={handlePanelDownloadCompleted}
+              onPollingActiveChange={setJobsPanelPollingActive}
               onDiagnoseFailedJob={(tracked) =>
                 triggerAssistantScenario(
                   "failed_job",
@@ -2109,11 +2246,12 @@ export function InsarProcessingPage({
           }
           onPushLocalBurstToMap={onPushToMap}
         />
+        </div>
       )}
 
       <div
         className={cn(
-          "relative flex-1 min-w-0 flex-col overflow-hidden bg-sp-surface",
+          "relative flex-1 min-w-0 min-h-0 flex-col overflow-hidden bg-sp-surface",
           viewMode === "classic_steps" ? "flex" : "hidden"
         )}
       >
@@ -2145,11 +2283,58 @@ export function InsarProcessingPage({
               {stepHeaderTitle}
             </h1>
             <span
-              data-testid="insar-header-beta-badge"
+              data-testid={viewMode === "classic_steps" ? "insar-header-beta-badge" : undefined}
               className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide leading-none text-sp-accent"
             >
               {t("panels.hyp3.betaBadge")}
             </span>
+            {activeModule !== "02" &&
+              (bgHyp3Status.authPaused ||
+                bgHyp3Status.unreadFailed > 0 ||
+                bgHyp3Status.unreadSucceeded > 0 ||
+                bgHyp3Status.activeCount > 0) && (
+                <button
+                  type="button"
+                  data-testid={viewMode === "classic_steps" ? "insar-bg-hyp3-status-pill" : undefined}
+                  onClick={handleOpenJobsFromStatusPill}
+                  title={t("panels.hyp3.bgJobsViewAction")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1.5 rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors",
+                    bgHyp3Status.authPaused || bgHyp3Status.unreadFailed > 0
+                      ? "border-sp-danger-text/30 bg-sp-danger-bg text-sp-danger-text hover:opacity-90"
+                      : bgHyp3Status.unreadSucceeded > 0
+                        ? "border-sp-success-text/30 bg-sp-success-bg text-sp-success-text hover:opacity-90"
+                        : "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:opacity-90",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full shrink-0",
+                      bgHyp3Status.authPaused || bgHyp3Status.unreadFailed > 0
+                        ? "bg-sp-danger-text"
+                        : bgHyp3Status.unreadSucceeded > 0
+                          ? "bg-sp-success-text"
+                          : "bg-sp-accent animate-pulse",
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span className="tabular-nums">
+                    {bgHyp3Status.authPaused
+                      ? t("panels.hyp3.bgJobsPollingPaused401")
+                      : bgHyp3Status.unreadFailed > 0
+                        ? t("panels.hyp3.bgJobsFailedPill", {
+                            count: String(bgHyp3Status.unreadFailed),
+                          })
+                        : bgHyp3Status.unreadSucceeded > 0
+                          ? t("panels.hyp3.bgJobsCompletedPill", {
+                              count: String(bgHyp3Status.unreadSucceeded),
+                            })
+                          : t("panels.hyp3.bgJobsRunningPill", {
+                              count: String(bgHyp3Status.activeCount),
+                            })}
+                  </span>
+                </button>
+              )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -2284,30 +2469,6 @@ export function InsarProcessingPage({
 
           </div>
         </header>
-        {!betaBannerDismissed && (
-          <div
-            data-testid="insar-beta-banner"
-            role="status"
-            className="shrink-0 border-b border-sp-line bg-sp-surface-muted/80 px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-sp-text-secondary"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <FlaskConical className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
-              <span className="truncate" title={t("panels.hyp3.betaBannerNotice")}>
-                {t("panels.hyp3.betaBannerNotice")}
-              </span>
-            </div>
-            <button
-              type="button"
-              data-testid="insar-beta-banner-dismiss-btn"
-              onClick={() => setBetaBannerDismissed(true)}
-              aria-label={t("panels.hyp3.betaBannerDismiss")}
-              title={t("panels.hyp3.betaBannerDismiss")}
-              className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
-            >
-              <X className="h-3 w-3" strokeWidth={1.75} />
-            </button>
-          </div>
-        )}
 
         <div
           data-testid="insar-inversion-canvas"
@@ -2361,6 +2522,7 @@ export function InsarProcessingPage({
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
               onDownloadCompleted={handlePanelDownloadCompleted}
+              onPollingActiveChange={setJobsPanelPollingActive}
               onDiagnoseFailedJob={(tracked) =>
                 triggerAssistantScenario(
                   "failed_job",
@@ -3581,6 +3743,7 @@ export function InsarProcessingPage({
           </footer>
           </div>
           ))}
+      </div>
       </div>
 
       <InsarAssistantDrawer

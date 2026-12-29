@@ -37,7 +37,10 @@ import {
 } from "@/shell/api/insarProject";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
-import { InsarWorkbenchTopbar } from "./InsarWorkbenchTopbar";
+import {
+  InsarWorkbenchTopbar,
+  type InsarWorkbenchBackgroundJobStatus,
+} from "./InsarWorkbenchTopbar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
@@ -129,6 +132,7 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestPrepareWorkspace?: (stackId: string) => void;
   onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
+  backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
 }
 
 const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
@@ -194,6 +198,7 @@ export function InsarStandardWorkbenchView({
   onRequestPrepareWorkspace,
   onRequestPushToMap,
   onPushLocalBurstToMap,
+  backgroundJobStatus = null,
 }: InsarStandardWorkbenchViewProps) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
@@ -1651,6 +1656,7 @@ export function InsarStandardWorkbenchView({
         onToggleAssistant={onToggleAssistant}
         onOpenAccountSettings={onOpenAccountSettings}
         onOpenRuntimeSettings={onOpenRuntimeSettings}
+        backgroundJobStatus={backgroundJobStatus}
       />
 
       {/* L1 -> L2 -> L3 Flat Segmented Pipeline Strip */}

@@ -59,6 +59,8 @@ export interface Hyp3JobsPanelProps {
   onAccountChange?: (account: Hyp3AccountAndCosts | null) => void;
   /** Open the docked InSAR Assistant to diagnose a failed HyP3 job. */
   onDiagnoseFailedJob?: (job: Hyp3TrackedJob) => void;
+  /** Reports whether this panel's foreground 15s remote polling interval is currently active. */
+  onPollingActiveChange?: (polling: boolean) => void;
 }
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
@@ -73,6 +75,7 @@ export function Hyp3JobsPanel({
   onJobsChange,
   onAccountChange,
   onDiagnoseFailedJob,
+  onPollingActiveChange,
 }: Hyp3JobsPanelProps) {
   const { t } = useI18n();
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
@@ -216,16 +219,26 @@ export function Hyp3JobsPanel({
     [activeDownloads]
   );
 
+  const isRemotePollingActive =
+    active && readiness === "ready" && hasNonTerminalJobs && !unauthorizedStopped;
+
+  useEffect(() => {
+    onPollingActiveChange?.(isRemotePollingActive);
+    return () => {
+      onPollingActiveChange?.(false);
+    };
+  }, [isRemotePollingActive, onPollingActiveChange]);
+
   // 15s smart remote polling ONLY while mounted/active, Earthdata ready, non-terminal jobs exist, and not 401
   useEffect(() => {
-    if (!active || readiness !== "ready" || !hasNonTerminalJobs || unauthorizedStopped) {
+    if (!isRemotePollingActive) {
       return;
     }
     const timer = window.setInterval(() => {
       void handleSync(activeDeployment);
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [active, handleSync, hasNonTerminalJobs, activeDeployment, readiness, unauthorizedStopped]);
+  }, [isRemotePollingActive, handleSync, activeDeployment]);
 
   // Fast 1s local state refresh ONLY while a file download is actively streaming
   useEffect(() => {
