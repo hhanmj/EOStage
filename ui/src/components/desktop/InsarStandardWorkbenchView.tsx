@@ -94,6 +94,16 @@ export interface InsarStandardWorkbenchViewProps {
   velocityStretchMode?: "auto" | "symmetric" | "asymmetric";
   velocityVminOverride?: number | null;
   velocityVmaxOverride?: number | null;
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: "auto" | "symmetric" | "asymmetric";
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
+  condaEnvPath?: string | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  activeVelocityFile?: string | null;
+  deformationTifPath?: string | null;
   onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
@@ -156,6 +166,16 @@ export function InsarStandardWorkbenchView({
   velocityStretchMode = "auto",
   velocityVminOverride = null,
   velocityVmaxOverride = null,
+  requestedVelocityColormap,
+  requestedVelocityStretchMode,
+  requestedVelocityVabsOverride,
+  requestedVelocityVminOverride,
+  requestedVelocityVmaxOverride,
+  condaEnvPath = null,
+  referenceLat = null,
+  referenceLon = null,
+  activeVelocityFile = null,
+  deformationTifPath = null,
   onChangeVelocityDisplay,
   logsTail,
   logsByStep,
@@ -1871,6 +1891,16 @@ export function InsarStandardWorkbenchView({
             velocityStretchMode={velocityStretchMode}
             velocityVminOverride={velocityVminOverride}
             velocityVmaxOverride={velocityVmaxOverride}
+            requestedVelocityColormap={requestedVelocityColormap}
+            requestedVelocityStretchMode={requestedVelocityStretchMode}
+            requestedVelocityVabsOverride={requestedVelocityVabsOverride}
+            requestedVelocityVminOverride={requestedVelocityVminOverride}
+            requestedVelocityVmaxOverride={requestedVelocityVmaxOverride}
+            condaEnvPath={condaEnvPath}
+            referenceLat={referenceLat}
+            referenceLon={referenceLon}
+            activeVelocityFile={activeVelocityFile}
+            deformationTifPath={deformationTifPath}
             onChangeVelocityDisplay={onChangeVelocityDisplay}
             logs={
               isSop01Local

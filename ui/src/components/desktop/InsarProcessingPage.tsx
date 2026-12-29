@@ -253,12 +253,16 @@ export function InsarProcessingPage({
   const pendingVelocityDisplayPatchRef = useRef<
     Parameters<InsarInversionWorkbenchController["updateVelocityDisplay"]>[0]
   >({});
+  const [pendingVelocityDisplayPatch, setPendingVelocityDisplayPatch] = useState<
+    Parameters<InsarInversionWorkbenchController["updateVelocityDisplay"]>[0]
+  >({});
   const clearPendingVelocityDisplay = useCallback(() => {
     if (velocityDisplayDebounceRef.current !== null) {
       clearTimeout(velocityDisplayDebounceRef.current);
       velocityDisplayDebounceRef.current = null;
     }
     pendingVelocityDisplayPatchRef.current = {};
+    setPendingVelocityDisplayPatch({});
   }, []);
   useEffect(() => {
     return () => {
@@ -1957,11 +1961,46 @@ export function InsarProcessingPage({
           velocityStretchMode={inversionRuntime?.velocityStretchMode ?? "auto"}
           velocityVminOverride={inversionRuntime?.velocityVminOverride ?? null}
           velocityVmaxOverride={inversionRuntime?.velocityVmaxOverride ?? null}
+          requestedVelocityColormap={
+            pendingVelocityDisplayPatch.colormap ??
+            inversionRuntime?.requestedVelocityColormap ??
+            inversionRuntime?.velocityColormap
+          }
+          requestedVelocityStretchMode={
+            pendingVelocityDisplayPatch.stretchMode ??
+            (pendingVelocityDisplayPatch.vabsOverrideMmYr !== undefined
+              ? pendingVelocityDisplayPatch.vabsOverrideMmYr === null
+                ? "auto"
+                : "symmetric"
+              : inversionRuntime?.requestedVelocityStretchMode ??
+                inversionRuntime?.velocityStretchMode)
+          }
+          requestedVelocityVabsOverride={
+            pendingVelocityDisplayPatch.vabsOverrideMmYr !== undefined
+              ? pendingVelocityDisplayPatch.vabsOverrideMmYr
+              : inversionRuntime?.requestedVelocityVabsOverride
+          }
+          requestedVelocityVminOverride={
+            pendingVelocityDisplayPatch.vminOverrideMmYr !== undefined
+              ? pendingVelocityDisplayPatch.vminOverrideMmYr
+              : inversionRuntime?.requestedVelocityVminOverride
+          }
+          requestedVelocityVmaxOverride={
+            pendingVelocityDisplayPatch.vmaxOverrideMmYr !== undefined
+              ? pendingVelocityDisplayPatch.vmaxOverrideMmYr
+              : inversionRuntime?.requestedVelocityVmaxOverride
+          }
+          condaEnvPath={inversionRuntime?.condaEnvPath ?? null}
+          referenceLat={inversionRuntime?.referenceLat ?? null}
+          referenceLon={inversionRuntime?.referenceLon ?? null}
+          activeVelocityFile={inversionRuntime?.activeVelocityFile ?? null}
+          deformationTifPath={inversionRuntime?.deformationTifPath ?? null}
           onChangeVelocityDisplay={(patch) => {
             pendingVelocityDisplayPatchRef.current = {
               ...pendingVelocityDisplayPatchRef.current,
               ...patch,
             };
+            setPendingVelocityDisplayPatch((prev) => ({ ...prev, ...patch }));
             if (velocityDisplayDebounceRef.current !== null) {
               clearTimeout(velocityDisplayDebounceRef.current);
             }
@@ -1975,10 +2014,12 @@ export function InsarProcessingPage({
                 activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null;
               if (currentProjId !== targetProjId || currentWs !== targetWs) {
                 pendingVelocityDisplayPatchRef.current = {};
+                setPendingVelocityDisplayPatch({});
                 return;
               }
               const merged = pendingVelocityDisplayPatchRef.current;
               pendingVelocityDisplayPatchRef.current = {};
+              setPendingVelocityDisplayPatch({});
               void workbenchControllerRef.current?.updateVelocityDisplay(merged, targetWs);
             }, 250);
           }}

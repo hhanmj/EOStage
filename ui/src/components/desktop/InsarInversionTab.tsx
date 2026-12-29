@@ -159,6 +159,18 @@ export interface InsarInversionRuntimeSummary {
   velocityStretchMode?: InsarStretchMode;
   velocityVminOverride?: number | null;
   velocityVmaxOverride?: number | null;
+  /** Latest user-requested display settings (updated before debounce/worker redraw). */
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: InsarStretchMode;
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
+  /** Real QGIS export provenance fields forwarded into InsarSyncedViewport. */
+  condaEnvPath?: string | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  activeVelocityFile?: string | null;
+  deformationTifPath?: string | null;
   logsTail?: string[];
   logsByStep?: Array<{ step: string; line: string }>;
   runId?: string | null;
@@ -421,7 +433,38 @@ export function InsarInversionTab({
   const [velocityStretchMode, setVelocityStretchMode] = useState<InsarStretchMode>("auto");
   const [velocityVminOverride, setVelocityVminOverride] = useState<number | null>(null);
   const [velocityVmaxOverride, setVelocityVmaxOverride] = useState<number | null>(null);
+  const [requestedDisplayState, setRequestedDisplayState] = useState<{
+    colormap: InsarVelocityColormap;
+    minSpatialCoh: number;
+    vabsOverrideMmYr: number | null;
+    stretchMode: InsarStretchMode;
+    vminOverrideMmYr: number | null;
+    vmaxOverrideMmYr: number | null;
+  }>({
+    colormap: "roma",
+    minSpatialCoh: 0.4,
+    vabsOverrideMmYr: null,
+    stretchMode: "auto",
+    vminOverrideMmYr: null,
+    vmaxOverrideMmYr: null,
+  });
   const velocityDisplayGenRef = useRef<number>(0);
+  const step05DisplayDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingStep05DisplayPatchRef = useRef<{
+    colormap?: InsarVelocityColormap;
+    minSpatialCoh?: number;
+    vabsOverrideMmYr?: number | null;
+    stretchMode?: InsarStretchMode;
+    vminOverrideMmYr?: number | null;
+    vmaxOverrideMmYr?: number | null;
+  }>({});
+  const clearStep05DisplayDebounce = useCallback(() => {
+    if (step05DisplayDebounceRef.current !== null) {
+      clearTimeout(step05DisplayDebounceRef.current);
+      step05DisplayDebounceRef.current = null;
+    }
+    pendingStep05DisplayPatchRef.current = {};
+  }, []);
   const requestedVelocityDisplayRef = useRef<{
     colormap: InsarVelocityColormap;
     minSpatialCoh: number;
@@ -590,7 +633,6 @@ export function InsarInversionTab({
     output_path: string;
     size_bytes: number;
   } | null>(null);
-  const [pickedGacosDir, setPickedGacosDir] = useState<string | null>(null);
 
   const probedOnceRef = useRef<boolean>(false);
   const wasPageActiveRef = useRef<boolean>(false);
@@ -923,6 +965,17 @@ export function InsarInversionTab({
         overviewData?.stats?.display_vmax_mm_yr !== undefined
           ? (overviewData.stats.display_vmax_mm_yr ?? null)
           : velocityVmaxOverride,
+      requestedVelocityColormap: requestedDisplayState.colormap,
+      requestedVelocityStretchMode: requestedDisplayState.stretchMode,
+      requestedVelocityVabsOverride: requestedDisplayState.vabsOverrideMmYr,
+      requestedVelocityVminOverride: requestedDisplayState.vminOverrideMmYr,
+      requestedVelocityVmaxOverride: requestedDisplayState.vmaxOverrideMmYr,
+      condaEnvPath: effectiveCondaPrefix,
+      referenceLat: overviewData?.reference_lat ?? null,
+      referenceLon: overviewData?.reference_lon ?? null,
+      activeVelocityFile: overviewData?.provenance?.active_velocity_file ?? null,
+      deformationTifPath:
+        lastExportInfo?.format === "geotiff" ? lastExportInfo.output_path : null,
       logsTail: pipelineStatus?.logs_tail ?? [],
       logsByStep: pipelineStatus?.logs_by_step ?? [],
       runId: pipelineStatus?.run_id ?? null,
@@ -954,6 +1007,9 @@ export function InsarInversionTab({
     velocityStretchMode,
     velocityVminOverride,
     velocityVmaxOverride,
+    requestedDisplayState,
+    effectiveCondaPrefix,
+    lastExportInfo,
     pipelineStatus?.mintpy_dir,
     pipelineStatus?.stages,
     pipelineStatus?.state,
@@ -1705,6 +1761,211 @@ export function InsarInversionTab({
   };
 
   useEffect(() => {
+    return () => {
+      clearStep05DisplayDebounce();
+    };
+  }, [clearStep05DisplayDebounce, activePipelineWs]);
+
+  const executeVelocityDisplayUpdate = useCallback(
+    async (
+      patch: {
+        colormap?: InsarVelocityColormap;
+        minSpatialCoh?: number;
+        vabsOverrideMmYr?: number | null;
+        stretchMode?: InsarStretchMode;
+        vminOverrideMmYr?: number | null;
+        vmaxOverrideMmYr?: number | null;
+      },
+      workspaceDirOverride?: string | null,
+    ) => {
+      const overrideTrimmed = workspaceDirOverride?.trim() ?? "";
+      const activeTrimmed = activeWorkspaceRef.current.trim();
+      if (overrideTrimmed && activeTrimmed && overrideTrimmed !== activeTrimmed) {
+        return;
+      }
+      const baseReq = requestedVelocityDisplayRef.current;
+      const nextColormap =
+        patch.colormap !== undefined
+          ? normalizeVelocityColormap(patch.colormap)
+          : baseReq.colormap;
+      const nextMinCoh =
+        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+      const nextStretchMode: InsarStretchMode =
+        patch.stretchMode !== undefined
+          ? patch.stretchMode
+          : patch.vabsOverrideMmYr !== undefined
+            ? patch.vabsOverrideMmYr === null
+              ? "auto"
+              : "symmetric"
+            : baseReq.stretchMode;
+      const nextVabsOverride =
+        patch.vabsOverrideMmYr !== undefined
+          ? patch.vabsOverrideMmYr
+          : nextStretchMode === "auto" || nextStretchMode === "asymmetric"
+            ? null
+            : baseReq.vabsOverrideMmYr;
+      const nextVminOverride =
+        patch.vminOverrideMmYr !== undefined
+          ? patch.vminOverrideMmYr
+          : nextStretchMode === "asymmetric"
+            ? baseReq.vminOverrideMmYr
+            : null;
+      const nextVmaxOverride =
+        patch.vmaxOverrideMmYr !== undefined
+          ? patch.vmaxOverrideMmYr
+          : nextStretchMode === "asymmetric"
+            ? baseReq.vmaxOverrideMmYr
+            : null;
+      const nextReq = {
+        colormap: nextColormap,
+        minSpatialCoh: nextMinCoh,
+        vabsOverrideMmYr: nextVabsOverride,
+        stretchMode: nextStretchMode,
+        vminOverrideMmYr: nextVminOverride,
+        vmaxOverrideMmYr: nextVmaxOverride,
+      };
+      requestedVelocityDisplayRef.current = nextReq;
+      setRequestedDisplayState(nextReq);
+      const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
+      if (!trimmed) {
+        setVelocityColormap(nextColormap);
+        setVelocityMinSpatialCoh(nextMinCoh);
+        setVelocityVabsOverride(nextVabsOverride);
+        setVelocityStretchMode(nextStretchMode);
+        setVelocityVminOverride(nextVminOverride);
+        setVelocityVmaxOverride(nextVmaxOverride);
+        return;
+      }
+      // Keep rendered colorbar strictly locked to the returned PNG while
+      // requestedDisplayState exposes the user's latest choice immediately for QGIS export.
+      const hGen = hydrateGenRef.current;
+      const gen = ++velocityDisplayGenRef.current;
+      try {
+        const ov = (await insarMintpyQueryResult({
+          workspace_dir: trimmed,
+          conda_env_path: effectiveCondaPrefix,
+          colormap: nextColormap,
+          min_spatial_coh: nextMinCoh,
+          vabs_override_mm_yr: nextVabsOverride,
+          stretch_mode: nextStretchMode,
+          vmin_override_mm_yr: nextStretchMode === "asymmetric" ? nextVminOverride : null,
+          vmax_override_mm_yr: nextStretchMode === "asymmetric" ? nextVmaxOverride : null,
+        })) as MintpyOverviewData;
+        if (
+          !mountedRef.current ||
+          velocityDisplayGenRef.current !== gen ||
+          hydrateGenRef.current !== hGen ||
+          activeWorkspaceRef.current !== trimmed
+        ) {
+          return;
+        }
+        setVelocityColormap(normalizeVelocityColormap(ov.colormap ?? nextColormap));
+        setVelocityMinSpatialCoh(ov.stats?.applied_min_spatial_coh ?? nextMinCoh);
+        setVelocityVabsOverride(
+          ov.stats?.vabs_override_mm_yr !== undefined
+            ? (ov.stats.vabs_override_mm_yr ?? null)
+            : nextVabsOverride,
+        );
+        setVelocityStretchMode(
+          ov.stats?.stretch_mode === "asymmetric"
+            ? "asymmetric"
+            : ov.stats?.stretch_mode === "symmetric"
+              ? "symmetric"
+              : ov.stats?.stretch_mode === "auto"
+                ? "auto"
+                : nextStretchMode,
+        );
+        setVelocityVminOverride(
+          ov.stats?.display_vmin_mm_yr !== undefined
+            ? (ov.stats.display_vmin_mm_yr ?? null)
+            : nextVminOverride,
+        );
+        setVelocityVmaxOverride(
+          ov.stats?.display_vmax_mm_yr !== undefined
+            ? (ov.stats.display_vmax_mm_yr ?? null)
+            : nextVmaxOverride,
+        );
+        setOverviewData(ov);
+      } catch {
+        // Keep previous rendered preview & colorbar strictly in lockstep on error.
+      }
+    },
+    [activePipelineWs, effectiveCondaPrefix],
+  );
+
+  const handleStep05VelocityDisplayChange = useCallback(
+    (patch: {
+      colormap?: InsarVelocityColormap;
+      minSpatialCoh?: number;
+      vabsOverrideMmYr?: number | null;
+      stretchMode?: InsarStretchMode;
+      vminOverrideMmYr?: number | null;
+      vmaxOverrideMmYr?: number | null;
+    }) => {
+      const baseReq = {
+        ...requestedVelocityDisplayRef.current,
+        ...pendingStep05DisplayPatchRef.current,
+      };
+      const nextColormap =
+        patch.colormap !== undefined
+          ? normalizeVelocityColormap(patch.colormap)
+          : baseReq.colormap;
+      const nextMinCoh =
+        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+      const nextStretchMode: InsarStretchMode =
+        patch.stretchMode !== undefined
+          ? patch.stretchMode
+          : patch.vabsOverrideMmYr !== undefined
+            ? patch.vabsOverrideMmYr === null
+              ? "auto"
+              : "symmetric"
+            : baseReq.stretchMode;
+      const nextVabsOverride =
+        patch.vabsOverrideMmYr !== undefined
+          ? patch.vabsOverrideMmYr
+          : nextStretchMode === "auto" || nextStretchMode === "asymmetric"
+            ? null
+            : baseReq.vabsOverrideMmYr;
+      const nextVminOverride =
+        patch.vminOverrideMmYr !== undefined
+          ? patch.vminOverrideMmYr
+          : nextStretchMode === "asymmetric"
+            ? baseReq.vminOverrideMmYr
+            : null;
+      const nextVmaxOverride =
+        patch.vmaxOverrideMmYr !== undefined
+          ? patch.vmaxOverrideMmYr
+          : nextStretchMode === "asymmetric"
+            ? baseReq.vmaxOverrideMmYr
+            : null;
+      const optimistic = {
+        colormap: nextColormap,
+        minSpatialCoh: nextMinCoh,
+        vabsOverrideMmYr: nextVabsOverride,
+        stretchMode: nextStretchMode,
+        vminOverrideMmYr: nextVminOverride,
+        vmaxOverrideMmYr: nextVmaxOverride,
+      };
+      setRequestedDisplayState(optimistic);
+      pendingStep05DisplayPatchRef.current = {
+        ...pendingStep05DisplayPatchRef.current,
+        ...patch,
+      };
+      if (step05DisplayDebounceRef.current !== null) {
+        clearTimeout(step05DisplayDebounceRef.current);
+      }
+      const targetWs = activePipelineWs.trim();
+      step05DisplayDebounceRef.current = setTimeout(() => {
+        step05DisplayDebounceRef.current = null;
+        const merged = pendingStep05DisplayPatchRef.current;
+        pendingStep05DisplayPatchRef.current = {};
+        void executeVelocityDisplayUpdate(merged, targetWs);
+      }, 250);
+    },
+    [activePipelineWs, executeVelocityDisplayUpdate],
+  );
+
+  useEffect(() => {
     if (!workbenchControllerRef) return;
     workbenchControllerRef.current = {
       runPipeline: handleRunMintpyPipeline,
@@ -1716,14 +1977,17 @@ export function InsarInversionTab({
         setApplyingCorrections(false);
         const trimmed = wsDir?.trim() ?? "";
         activeWorkspaceRef.current = trimmed;
-        requestedVelocityDisplayRef.current = {
-          colormap: "roma",
+        const resetDisplay = {
+          colormap: "roma" as InsarVelocityColormap,
           minSpatialCoh: 0.4,
           vabsOverrideMmYr: null,
-          stretchMode: "auto",
+          stretchMode: "auto" as InsarStretchMode,
           vminOverrideMmYr: null,
           vmaxOverrideMmYr: null,
         };
+        clearStep05DisplayDebounce();
+        requestedVelocityDisplayRef.current = resetDisplay;
+        setRequestedDisplayState(resetDisplay);
         setVelocityColormap("roma");
         setVelocityMinSpatialCoh(0.4);
         setVelocityVabsOverride(null);
@@ -1956,118 +2220,7 @@ export function InsarInversionTab({
           onPushToMap(overlay);
         }
       },
-      updateVelocityDisplay: async (patch, workspaceDirOverride) => {
-        const overrideTrimmed = workspaceDirOverride?.trim() ?? "";
-        const activeTrimmed = activeWorkspaceRef.current.trim();
-        if (overrideTrimmed && activeTrimmed && overrideTrimmed !== activeTrimmed) {
-          return;
-        }
-        const baseReq = requestedVelocityDisplayRef.current;
-        const nextColormap =
-          patch.colormap !== undefined
-            ? normalizeVelocityColormap(patch.colormap)
-            : baseReq.colormap;
-        const nextMinCoh =
-          patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
-        const nextStretchMode: InsarStretchMode =
-          patch.stretchMode !== undefined
-            ? patch.stretchMode
-            : patch.vabsOverrideMmYr !== undefined
-              ? patch.vabsOverrideMmYr === null
-                ? "auto"
-                : "symmetric"
-              : baseReq.stretchMode;
-        const nextVabsOverride =
-          patch.vabsOverrideMmYr !== undefined
-            ? patch.vabsOverrideMmYr
-            : nextStretchMode === "auto" || nextStretchMode === "asymmetric"
-              ? null
-              : baseReq.vabsOverrideMmYr;
-        const nextVminOverride =
-          patch.vminOverrideMmYr !== undefined
-            ? patch.vminOverrideMmYr
-            : nextStretchMode === "asymmetric"
-              ? baseReq.vminOverrideMmYr
-              : null;
-        const nextVmaxOverride =
-          patch.vmaxOverrideMmYr !== undefined
-            ? patch.vmaxOverrideMmYr
-            : nextStretchMode === "asymmetric"
-              ? baseReq.vmaxOverrideMmYr
-              : null;
-        requestedVelocityDisplayRef.current = {
-          colormap: nextColormap,
-          minSpatialCoh: nextMinCoh,
-          vabsOverrideMmYr: nextVabsOverride,
-          stretchMode: nextStretchMode,
-          vminOverrideMmYr: nextVminOverride,
-          vmaxOverrideMmYr: nextVmaxOverride,
-        };
-        const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
-        if (!trimmed) {
-          setVelocityColormap(nextColormap);
-          setVelocityMinSpatialCoh(nextMinCoh);
-          setVelocityVabsOverride(nextVabsOverride);
-          setVelocityStretchMode(nextStretchMode);
-          setVelocityVminOverride(nextVminOverride);
-          setVelocityVmaxOverride(nextVmaxOverride);
-          return;
-        }
-        // Carbon Major-1 / Codex M3 + R2-1 + R2-m2: merge rapid clicks against
-        // requestedVelocityDisplayRef, NEVER mutate rendered legend before PNG returns,
-        // and interlock workspace + hydrateGen + displayGen after await.
-        const hGen = hydrateGenRef.current;
-        const gen = ++velocityDisplayGenRef.current;
-        try {
-          const ov = (await insarMintpyQueryResult({
-            workspace_dir: trimmed,
-            conda_env_path: effectiveCondaPrefix,
-            colormap: nextColormap,
-            min_spatial_coh: nextMinCoh,
-            vabs_override_mm_yr: nextVabsOverride,
-            stretch_mode: nextStretchMode,
-            vmin_override_mm_yr: nextStretchMode === "asymmetric" ? nextVminOverride : null,
-            vmax_override_mm_yr: nextStretchMode === "asymmetric" ? nextVmaxOverride : null,
-          })) as MintpyOverviewData;
-          if (
-            !mountedRef.current ||
-            velocityDisplayGenRef.current !== gen ||
-            hydrateGenRef.current !== hGen ||
-            activeWorkspaceRef.current !== trimmed
-          ) {
-            return;
-          }
-          setVelocityColormap(normalizeVelocityColormap(ov.colormap ?? nextColormap));
-          setVelocityMinSpatialCoh(ov.stats?.applied_min_spatial_coh ?? nextMinCoh);
-          setVelocityVabsOverride(
-            ov.stats?.vabs_override_mm_yr !== undefined
-              ? (ov.stats.vabs_override_mm_yr ?? null)
-              : nextVabsOverride,
-          );
-          setVelocityStretchMode(
-            ov.stats?.stretch_mode === "asymmetric"
-              ? "asymmetric"
-              : ov.stats?.stretch_mode === "symmetric"
-                ? "symmetric"
-                : ov.stats?.stretch_mode === "auto"
-                  ? "auto"
-                  : nextStretchMode,
-          );
-          setVelocityVminOverride(
-            ov.stats?.display_vmin_mm_yr !== undefined
-              ? (ov.stats.display_vmin_mm_yr ?? null)
-              : nextVminOverride,
-          );
-          setVelocityVmaxOverride(
-            ov.stats?.display_vmax_mm_yr !== undefined
-              ? (ov.stats.display_vmax_mm_yr ?? null)
-              : nextVmaxOverride,
-          );
-          setOverviewData(ov);
-        } catch {
-          // Keep previous rendered preview & colorbar strictly in lockstep on error.
-        }
-      },
+      updateVelocityDisplay: executeVelocityDisplayUpdate,
       importLocalDir: async () => {
         await handleBrowseLocalManifestDir();
       },
@@ -2352,18 +2505,25 @@ export function InsarInversionTab({
       await hyp3OpenOutputDir(deployment, null, gacosDir);
     } catch {
       // Fall back to opening the workspace root when ./GACOS does not exist yet.
+      emitTopToast({
+        tone: "neutral",
+        text: t("panels.hyp3.inversionGacosFallbackToast"),
+      });
       await handleOpenWorkspaceDir();
     }
   };
 
-  const handlePickGacosDir = async () => {
-    const picked = await pickDirectory(t("panels.hyp3.inversionPickGacosDir"));
-    if (!picked?.ok || !picked.path) return;
-    setPickedGacosDir(picked.path);
-    emitTopToast({
-      tone: "neutral",
-      text: t("panels.hyp3.inversionGacosPickedHint", { path: picked.path }),
-    });
+  const handleCopyGacosPath = async () => {
+    const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+    if (!baseDir) return;
+    const sep = baseDir.includes("\\") ? "\\" : "/";
+    const gacosDir = `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`;
+    try {
+      await navigator.clipboard?.writeText(gacosDir);
+      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionGacosCopyPathDone") });
+    } catch {
+      // Clipboard blocked in non-secure context.
+    }
   };
 
   const handleCopyMintpyInstallCmd = async () => {
@@ -3466,50 +3626,66 @@ export function InsarInversionTab({
                   {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
                   {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
                 </p>
-                {tropoMethod === "gacos" && (
-                  <div className="space-y-1.5" data-testid="insar-gacos-actions">
-                    {onOpenGacosRequest && (
-                      <button
-                        type="button"
-                        data-testid="insar-open-gacos-request-btn"
-                        onClick={onOpenGacosRequest}
-                        className="eo-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        {t("panels.hyp3.inversionOpenGacosRequest")}
-                      </button>
-                    )}
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        data-testid="insar-pick-gacos-dir-btn"
-                        onClick={() => void handlePickGacosDir()}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
-                      >
-                        <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                        <span className="truncate">{t("panels.hyp3.inversionPickGacosDir")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="insar-open-gacos-dir-btn"
-                        disabled={!(workspaceResult?.workspace_dir || activePipelineWs)}
-                        onClick={() => void handleOpenGacosDir()}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap disabled:opacity-45"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                        <span className="truncate">{t("panels.hyp3.inversionOpenGacosDir")}</span>
-                      </button>
+                {tropoMethod === "gacos" && (() => {
+                  const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+                  const sep = baseDir && baseDir.includes("\\") ? "\\" : "/";
+                  const expectedGacosPath = baseDir
+                    ? `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`
+                    : "<workspace>/GACOS";
+                  return (
+                    <div className="space-y-1.5" data-testid="insar-gacos-actions">
+                      <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1">
+                        <div className="text-xs text-sp-text-muted">
+                          {t("panels.hyp3.inversionGacosDirLabel")}
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <code
+                            data-testid="insar-gacos-expected-path"
+                            title={expectedGacosPath}
+                            className="font-mono text-xs text-sp-text truncate"
+                          >
+                            {expectedGacosPath}
+                          </code>
+                          {baseDir && (
+                            <button
+                              type="button"
+                              data-testid="insar-copy-gacos-path-btn"
+                              onClick={() => void handleCopyGacosPath()}
+                              title={t("panels.hyp3.inversionGacosCopyPathBtn")}
+                              aria-label={t("panels.hyp3.inversionGacosCopyPathBtn")}
+                              className="eo-settings-btn-secondary h-6 px-1.5 text-xs shrink-0"
+                            >
+                              <Copy className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="insar-open-gacos-dir-btn"
+                          disabled={!baseDir}
+                          onClick={() => void handleOpenGacosDir()}
+                          className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap disabled:opacity-45"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                          <span className="truncate">{t("panels.hyp3.inversionOpenGacosDir")}</span>
+                        </button>
+                        {onOpenGacosRequest && (
+                          <button
+                            type="button"
+                            data-testid="insar-open-gacos-request-btn"
+                            onClick={onOpenGacosRequest}
+                            className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                            <span className="truncate">{t("panels.hyp3.inversionOpenGacosRequest")}</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    {pickedGacosDir && (
-                      <p
-                        data-testid="insar-picked-gacos-dir-hint"
-                        className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 text-xs text-sp-text-secondary break-all"
-                      >
-                        {t("panels.hyp3.inversionGacosPickedHint", { path: pickedGacosDir })}
-                      </p>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               <div className="space-y-1">
@@ -3972,12 +4148,12 @@ export function InsarInversionTab({
               velocityStretchMode={velocityStretchMode}
               velocityVminOverride={velocityVminOverride}
               velocityVmaxOverride={velocityVmaxOverride}
-              onChangeVelocityDisplay={(patch) => {
-                void workbenchControllerRef?.current?.updateVelocityDisplay(
-                  patch,
-                  activePipelineWs,
-                );
-              }}
+              requestedVelocityColormap={requestedDisplayState.colormap}
+              requestedVelocityStretchMode={requestedDisplayState.stretchMode}
+              requestedVelocityVabsOverride={requestedDisplayState.vabsOverrideMmYr}
+              requestedVelocityVminOverride={requestedDisplayState.vminOverrideMmYr}
+              requestedVelocityVmaxOverride={requestedDisplayState.vmaxOverrideMmYr}
+              onChangeVelocityDisplay={handleStep05VelocityDisplayChange}
               condaEnvPath={effectiveCondaPrefix}
               stackId={activeStack?.stack_id ?? null}
               stackName={activeStack?.name ?? null}

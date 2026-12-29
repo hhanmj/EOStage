@@ -225,6 +225,12 @@ export interface InsarMintpyResultPanelProps {
     vminOverrideMmYr?: number | null;
     vmaxOverrideMmYr?: number | null;
   }) => void;
+  /** Optional requested display parameters (latest user intent for QGIS export before worker redraw). */
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: InsarStretchMode;
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
   /** Optional QGIS bundle export provenance & dependency hooks. */
   condaEnvPath?: string | null;
   stackId?: string | null;
@@ -289,6 +295,11 @@ export function InsarMintpyResultPanel({
   velocityStretchMode,
   velocityVminOverride = null,
   velocityVmaxOverride = null,
+  requestedVelocityColormap,
+  requestedVelocityStretchMode,
+  requestedVelocityVabsOverride,
+  requestedVelocityVminOverride,
+  requestedVelocityVmaxOverride,
   onChangeVelocityDisplay,
   condaEnvPath = null,
   stackId = null,
@@ -640,6 +651,35 @@ export function InsarMintpyResultPanel({
           ? "symmetric"
           : "auto");
   const activePolarity = getColormapPolarityInfo(activeColormap);
+  const exportColormap = normalizeVelocityColormap(
+    requestedVelocityColormap ?? activeColormap,
+  );
+  const exportStretchMode: InsarStretchMode =
+    requestedVelocityStretchMode ?? activeStretchMode;
+  const exportVabsOverride =
+    exportStretchMode === "symmetric"
+      ? (requestedVelocityVabsOverride !== undefined
+          ? requestedVelocityVabsOverride
+          : velocityVabsOverride)
+      : null;
+  const exportVminOverride =
+    exportStretchMode === "asymmetric"
+      ? (requestedVelocityVminOverride !== undefined
+          ? requestedVelocityVminOverride
+          : velocityVminOverride)
+      : null;
+  const exportVmaxOverride =
+    exportStretchMode === "asymmetric"
+      ? (requestedVelocityVmaxOverride !== undefined
+          ? requestedVelocityVmaxOverride
+          : velocityVmaxOverride)
+      : null;
+  const exportAutoP98 =
+    overview.stats?.p98_abs_mm_yr != null &&
+    Number.isFinite(overview.stats.p98_abs_mm_yr) &&
+    overview.stats.p98_abs_mm_yr > 0
+      ? overview.stats.p98_abs_mm_yr
+      : p98Abs;
   const qgisLayer = useMemo(() => {
     const base = buildInsarMapOverlayFromResult({
       overview,
@@ -657,17 +697,17 @@ export function InsarMintpyResultPanel({
     if (base) {
       return {
         ...base,
-        colormap: activeColormap,
-        stretchMode: activeStretchMode,
-        vabsOverrideMmYr: velocityVabsOverride ?? base.vabsOverrideMmYr,
+        colormap: exportColormap,
+        stretchMode: exportStretchMode,
+        p98AbsMmYr: exportStretchMode === "auto" ? exportAutoP98 : base.p98AbsMmYr,
+        vabsOverrideMmYr:
+          exportStretchMode === "symmetric"
+            ? (exportVabsOverride ?? base.vabsOverrideMmYr)
+            : null,
         vminMmYr:
-          activeStretchMode === "asymmetric"
-            ? (velocityVminOverride ?? base.vminMmYr)
-            : base.vminMmYr,
+          exportStretchMode === "asymmetric" ? exportVminOverride : null,
         vmaxMmYr:
-          activeStretchMode === "asymmetric"
-            ? (velocityVmaxOverride ?? base.vmaxMmYr)
-            : base.vmaxMmYr,
+          exportStretchMode === "asymmetric" ? exportVmaxOverride : null,
         deformationTifPath: deformationTifPath ?? base.deformationTifPath,
         coherenceTifPath: coherenceTifPath ?? base.coherenceTifPath,
       };
@@ -690,13 +730,13 @@ export function InsarMintpyResultPanel({
       visible: true,
       opacity: 0.85,
       unit: overview.unit || "mm/yr",
-      colormap: activeColormap,
+      colormap: exportColormap,
       minSpatialCoh: velocityMinSpatialCoh,
-      vabsOverrideMmYr: velocityVabsOverride,
-      stretchMode: activeStretchMode,
-      vminMmYr: velocityVminOverride ?? overview.stats?.display_vmin_mm_yr ?? null,
-      vmaxMmYr: velocityVmaxOverride ?? overview.stats?.display_vmax_mm_yr ?? null,
-      p98AbsMmYr: p98Abs,
+      vabsOverrideMmYr: exportStretchMode === "symmetric" ? exportVabsOverride : null,
+      stretchMode: exportStretchMode,
+      vminMmYr: exportStretchMode === "asymmetric" ? exportVminOverride : null,
+      vmaxMmYr: exportStretchMode === "asymmetric" ? exportVmaxOverride : null,
+      p98AbsMmYr: exportStretchMode === "auto" ? exportAutoP98 : p98Abs,
       minMmYr: overview.stats?.min_mm_yr ?? null,
       maxMmYr: overview.stats?.max_mm_yr ?? null,
       meanMmYr: overview.stats?.mean_mm_yr ?? null,
@@ -724,12 +764,16 @@ export function InsarMintpyResultPanel({
       },
     };
   }, [
-    activeColormap,
-    activeStretchMode,
     coherenceTifPath,
     condaEnvPath,
     deformationTifPath,
     deramp,
+    exportAutoP98,
+    exportColormap,
+    exportStretchMode,
+    exportVabsOverride,
+    exportVmaxOverride,
+    exportVminOverride,
     overview,
     p98Abs,
     sourceKind,
@@ -737,10 +781,8 @@ export function InsarMintpyResultPanel({
     stackName,
     topographicResidual,
     troposphere,
+    validPixelCount,
     velocityMinSpatialCoh,
-    velocityVabsOverride,
-    velocityVmaxOverride,
-    velocityVminOverride,
     workspaceDir,
   ]);
   const canExportQgis = Boolean(qgisLayer && canExportInsarQgisBundle(qgisLayer));

@@ -4945,6 +4945,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       insarMapGenTrackerRef.current.resetOverlay();
       insarMapDisplayGenRef.current += 1;
       cancelInsarMapDisplayDebounce();
+      const prevActiveId = insarMapOverlayActiveIdRef.current;
+      const wasRegistered = insarMapOverlayRegisteredRef.current;
+      if (wasRegistered && prevActiveId && prevActiveId !== layer.id) {
+        removeRegistryLayer("manual", prevActiveId);
+      }
       insarMapOverlayActiveIdRef.current = layer.id;
       insarMapOverlayRegisteredRef.current = true;
       requestedMapDisplayRef.current = {
@@ -5174,6 +5179,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             syncInsarOverlayToMapLayerRegistry("manual", {
               ...mergedRefOverlay,
               colormap: normalizeVelocityColormap(mergedRefOverlay.colormap),
+              referenceLat: mergedRefOverlay.referenceLat,
+              referenceLon: mergedRefOverlay.referenceLon,
             });
           }
         }

@@ -190,3 +190,136 @@ test("InsarSyncedViewport renders 1-click QGIS export, AI diagnose action, and c
   });
   assert.equal(qgisCalls, 2);
 });
+
+test("P1-2: Step 05 Symmetric -> Auto clears stale vabsOverrideMmYr and exports p98_abs_mm_yr", async () => {
+  cleanup();
+  const qgisRequests: QgisExportRequest[] = [];
+  const staleSymmetricOverview: MintpyOverviewData = {
+    ...SAMPLE_OVERVIEW,
+    colormap: "roma",
+    stats: {
+      ...SAMPLE_OVERVIEW.stats,
+      p98_abs_mm_yr: 60,
+      display_vabs_mm_yr: 50,
+      vabs_override_mm_yr: 50,
+      stretch_mode: "symmetric",
+    },
+  };
+
+  const { getByTestId, findByTestId } = render(
+    <I18nProvider>
+      <InsarMintpyResultPanel
+        workspaceDir="/tmp/ws_auto"
+        overview={staleSymmetricOverview}
+        pixelData={null}
+        correctionsReport={null}
+        weatherReport={null}
+        queryingPixel={false}
+        applyingCorrections={false}
+        checkingWeather={false}
+        exportingFormat={null}
+        deramp="linear"
+        troposphere="height_correlation"
+        topographicResidual={true}
+        tempCohThreshold="0.60"
+        referenceLalo="auto"
+        referenceDate="auto"
+        fitModel="linear"
+        onChangeDeramp={() => {}}
+        onChangeTroposphere={() => {}}
+        onChangeTopographicResidual={() => {}}
+        onChangeTempCohThreshold={() => {}}
+        onChangeReferenceLalo={() => {}}
+        onChangeReferenceDate={() => {}}
+        onChangeFitModel={() => {}}
+        onPickPixel={() => {}}
+        onApplyCorrections={() => {}}
+        onCheckWeather={() => {}}
+        onExportFormat={() => {}}
+        velocityColormap="roma"
+        velocityStretchMode="auto"
+        velocityVabsOverride={null}
+        requestedVelocityColormap="vik_r"
+        requestedVelocityStretchMode="auto"
+        requestedVelocityVabsOverride={null}
+        deformationTifPath="/tmp/ws_auto/exports/velocity.tif"
+        qgisInvoker={async (_cmd, args) => {
+          const req = (args as { request: QgisExportRequest }).request;
+          qgisRequests.push(req);
+          return makeFakeQgisResponse(req);
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(getByTestId("insar-result-qgis-export-btn"));
+  await findByTestId("insar-result-qgis-export-card");
+
+  assert.equal(qgisRequests.length, 1);
+  assert.equal(qgisRequests[0].colormap_id, "vik_r");
+  assert.equal(qgisRequests[0].deformation_v_max, 60);
+});
+
+test("P1-2: InsarSyncedViewport QGIS export forwards condaEnvPath, referenceLatLon, and latest requested display params", async () => {
+  cleanup();
+  const exporterCalls: Array<Record<string, unknown>> = [];
+  const qgisRequests: QgisExportRequest[] = [];
+
+  const { getByTestId, findByTestId } = render(
+    <I18nProvider>
+      <InsarSyncedViewport
+        activeNodeId="l3_mintpy_inversion"
+        compareMode={false}
+        runs={[]}
+        selectedCompareRunIds={[]}
+        scenes={[]}
+        pairingNetwork={null}
+        linkedStack={null}
+        jobsPanelNode={null}
+        hasResults={true}
+        resultMeta="EPSG:32614 · 3 epochs"
+        overviewPreviewDataUrl="data:image/png;base64,iVBORw0KGgo="
+        overviewStats={{
+          min_mm_yr: -70,
+          max_mm_yr: 15,
+          p98_abs_mm_yr: 50,
+          display_vabs_mm_yr: 50,
+          stretch_mode: "auto",
+          valid_sampled_pixels: 3000,
+        }}
+        velocityColormap="roma"
+        velocityStretchMode="auto"
+        requestedVelocityColormap="berlin_r"
+        requestedVelocityStretchMode="asymmetric"
+        requestedVelocityVminOverride={-65}
+        requestedVelocityVmaxOverride={15}
+        condaEnvPath="/opt/miniforge3/envs/mintpy"
+        referenceLat={19.4326}
+        referenceLon={-99.1332}
+        logs={[]}
+        workspaceDir="/tmp/ws_vp_env"
+        onOpenClassicStep={() => {}}
+        mintpyExporter={async (req) => {
+          exporterCalls.push(req as unknown as Record<string, unknown>);
+          return { output_path: "/tmp/ws_vp_env/exports/velocity.tif" };
+        }}
+        qgisInvoker={async (_cmd, args) => {
+          const req = (args as { request: QgisExportRequest }).request;
+          qgisRequests.push(req);
+          return makeFakeQgisResponse(req);
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(getByTestId("insar-viewport-qgis-export-btn"));
+  await findByTestId("insar-viewport-qgis-export-card");
+
+  assert.equal(exporterCalls.length, 1);
+  assert.equal(exporterCalls[0].conda_env_path, "/opt/miniforge3/envs/mintpy");
+  assert.equal(qgisRequests.length, 1);
+  assert.equal(qgisRequests[0].colormap_id, "berlin_r");
+  assert.equal(qgisRequests[0].deformation_v_min, -65);
+  assert.equal(qgisRequests[0].deformation_v_max, 15);
+  assert.deepEqual(qgisRequests[0].reference_lat_lon, [19.4326, -99.1332]);
+});

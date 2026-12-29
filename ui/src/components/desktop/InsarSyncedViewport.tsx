@@ -140,8 +140,16 @@ export interface InsarSyncedViewportProps {
   trackedJobs?: readonly Hyp3TrackedJob[];
   /** Optional QGIS bundle export provenance & dependency hooks. */
   condaEnvPath?: string | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  activeVelocityFile?: string | null;
   deformationTifPath?: string | null;
   coherenceTifPath?: string | null;
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: InsarStretchMode;
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
   qgisInvoker?: QgisInteropInvoker;
   mintpyExporter?: MintpyGeotiffExporter;
   onRevealExportPath?: (
@@ -193,8 +201,16 @@ export function InsarSyncedViewport({
   onInterpretResults,
   onPushToMap,
   condaEnvPath = null,
+  referenceLat = null,
+  referenceLon = null,
+  activeVelocityFile = null,
   deformationTifPath = null,
   coherenceTifPath = null,
+  requestedVelocityColormap,
+  requestedVelocityStretchMode,
+  requestedVelocityVabsOverride,
+  requestedVelocityVminOverride,
+  requestedVelocityVmaxOverride,
   qgisInvoker,
   mintpyExporter,
   onRevealExportPath,
@@ -233,18 +249,45 @@ export function InsarSyncedViewport({
 
   const viewportQgisLayer = useMemo<InsarMapOverlayLayer | null>(() => {
     if (!hasResults || !effectiveWorkspace) return null;
+    const effColormap = normalizeVelocityColormap(
+      requestedVelocityColormap ?? velocityColormap,
+    );
     const effMode: InsarStretchMode =
-      velocityStretchMode === "asymmetric"
-        ? "asymmetric"
-        : velocityStretchMode === "symmetric" || velocityVabsOverride !== null
-          ? "symmetric"
-          : effectiveStats?.stretch_mode === "asymmetric"
-            ? "asymmetric"
-            : effectiveStats?.stretch_mode === "symmetric"
-              ? "symmetric"
-              : "auto";
-    const effP98 =
-      effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr ?? 20;
+      requestedVelocityStretchMode !== undefined
+        ? requestedVelocityStretchMode
+        : velocityStretchMode === "asymmetric"
+          ? "asymmetric"
+          : velocityStretchMode === "symmetric" || velocityVabsOverride !== null
+            ? "symmetric"
+            : effectiveStats?.stretch_mode === "asymmetric"
+              ? "asymmetric"
+              : effectiveStats?.stretch_mode === "symmetric"
+                ? "symmetric"
+                : "auto";
+    const effAutoP98 =
+      effectiveStats?.p98_abs_mm_yr != null &&
+      Number.isFinite(effectiveStats.p98_abs_mm_yr) &&
+      effectiveStats.p98_abs_mm_yr > 0
+        ? effectiveStats.p98_abs_mm_yr
+        : 20;
+    const effVabs =
+      effMode === "symmetric"
+        ? (requestedVelocityVabsOverride !== undefined
+            ? requestedVelocityVabsOverride
+            : velocityVabsOverride)
+        : null;
+    const effVmin =
+      effMode === "asymmetric"
+        ? (requestedVelocityVminOverride !== undefined
+            ? requestedVelocityVminOverride
+            : (velocityVminOverride ?? effectiveStats?.display_vmin_mm_yr ?? null))
+        : null;
+    const effVmax =
+      effMode === "asymmetric"
+        ? (requestedVelocityVmaxOverride !== undefined
+            ? requestedVelocityVmaxOverride
+            : (velocityVmaxOverride ?? effectiveStats?.display_vmax_mm_yr ?? null))
+        : null;
     const title = linkedStack?.name?.trim() || "InSAR LOS Velocity";
     return {
       id: `insar-viewport:${linkedStack?.stack_id || title}`,
@@ -263,20 +306,20 @@ export function InsarSyncedViewport({
       visible: true,
       opacity: 0.85,
       unit: "mm/yr",
-      colormap: normalizeVelocityColormap(velocityColormap),
+      colormap: effColormap,
       minSpatialCoh: velocityMinSpatialCoh,
-      vabsOverrideMmYr: velocityVabsOverride,
+      vabsOverrideMmYr: effVabs,
       stretchMode: effMode,
-      vminMmYr: velocityVminOverride ?? effectiveStats?.display_vmin_mm_yr ?? null,
-      vmaxMmYr: velocityVmaxOverride ?? effectiveStats?.display_vmax_mm_yr ?? null,
-      p98AbsMmYr: effP98 > 0 ? effP98 : 20,
+      vminMmYr: effVmin,
+      vmaxMmYr: effVmax,
+      p98AbsMmYr: effMode === "auto" ? effAutoP98 : (effVabs ?? effAutoP98),
       minMmYr: effectiveStats?.min_mm_yr ?? null,
       maxMmYr: effectiveStats?.max_mm_yr ?? null,
       meanMmYr: effectiveStats?.mean_mm_yr ?? null,
       validPixelCount:
         effectiveStats?.full_valid_pixels ?? effectiveStats?.valid_sampled_pixels ?? null,
-      referenceLat: null,
-      referenceLon: null,
+      referenceLat,
+      referenceLon,
       referenceDate: null,
       dates: [],
       provenance: {
@@ -289,12 +332,13 @@ export function InsarSyncedViewport({
         deramp: null,
         troposphere: null,
         topographicResidual: null,
-        activeVelocityFile: null,
+        activeVelocityFile,
         timeseriesBaseSha8: null,
         createdAt: new Date().toISOString(),
       },
     };
   }, [
+    activeVelocityFile,
     coherenceTifPath,
     condaEnvPath,
     deformationTifPath,
@@ -302,6 +346,13 @@ export function InsarSyncedViewport({
     effectiveWorkspace,
     hasResults,
     linkedStack,
+    referenceLat,
+    referenceLon,
+    requestedVelocityColormap,
+    requestedVelocityStretchMode,
+    requestedVelocityVabsOverride,
+    requestedVelocityVmaxOverride,
+    requestedVelocityVminOverride,
     velocityColormap,
     velocityMinSpatialCoh,
     velocityPreviewSrc,

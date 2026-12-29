@@ -360,7 +360,6 @@ export function selectRegistryGroupedLayers(
 
 /** True when the record is a raster product eligible for Multiply blending. */
 export function isRegistryRasterLayer(layer: MapLayerRecord): boolean {
-  if (layer.sourceKind === "insar_deck") return true;
   return layer.renderKind === "raster_tiles" || layer.renderKind === "raster_image";
 }
 
@@ -519,6 +518,7 @@ export function updateLayer(
       stretchVmin,
       stretchVmax,
       colormapSymmetricMaxMmYr,
+      referenceLatLon,
       ...basePatch
     } = patch;
     const nextLayer: MapLayerRecord = {
@@ -541,6 +541,7 @@ export function updateLayer(
             ...(stretchVmin !== undefined ? { stretchVmin } : {}),
             ...(stretchVmax !== undefined ? { stretchVmax } : {}),
             ...(colormapSymmetricMaxMmYr !== undefined ? { colormapSymmetricMaxMmYr } : {}),
+            ...(referenceLatLon !== undefined ? { referenceLatLon } : {}),
           }
         : {}),
     };
@@ -563,6 +564,8 @@ export interface InsarRegistryDisplaySyncInput {
   p98AbsMmYr?: number | null;
   vminMmYr?: number | null;
   vmaxMmYr?: number | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
 }
 
 export interface InsarRegistryUpsertInput extends InsarRegistryDisplaySyncInput {
@@ -672,12 +675,21 @@ export function syncInsarOverlayToMapLayerRegistry(
         }
       : existing.legend;
 
+  const referenceLatLon: [number, number] | undefined =
+    layer.referenceLat != null &&
+    layer.referenceLon != null &&
+    Number.isFinite(layer.referenceLat) &&
+    Number.isFinite(layer.referenceLon)
+      ? [layer.referenceLat, layer.referenceLon]
+      : undefined;
+
   return updateLayer(key, normalizedId, {
     colormapId,
     stretchMode,
     stretchVmin,
     stretchVmax,
     ...(symMax !== undefined ? { colormapSymmetricMaxMmYr: symMax } : {}),
+    ...(referenceLatLon !== undefined ? { referenceLatLon } : {}),
     legend: nextLegend,
     style: {
       ...(stretchVmin !== null ? { visMin: stretchVmin } : {}),

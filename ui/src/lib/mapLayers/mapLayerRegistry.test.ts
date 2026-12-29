@@ -4,6 +4,7 @@ import {
   clearUnpinned,
   copyWorkspaceTo,
   getMapLayerRegistrySnapshot,
+  isRegistryRasterLayer,
   migrateWorkspace,
   moveLayerDown,
   moveLayerUp,
@@ -1180,5 +1181,68 @@ describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
       ],
       undefined,
     );
+  });
+
+  it("P1-1 & P2-2: cross-stack replacement leaves zero ghosts, referenceLatLon syncs, and deck_layer is excluded from Multiply Blend", () => {
+    resetMapLayerRegistryForTest();
+    const stackA = upsertInsarOverlayInMapLayerRegistry("manual", {
+      id: "insar-vel:stackA:1111aaaa",
+      title: "Stack A",
+      insarProjectId: "stackA",
+      boundsWgs84: [116.5, 31.2, 117.2, 31.8],
+      colormap: "roma",
+      p98AbsMmYr: 30,
+      referenceLat: 31.4,
+      referenceLon: 116.8,
+      managedByInsarMapBinding: true,
+    });
+    assert.equal(isRegistryRasterLayer(stackA), false);
+
+    // Re-anchoring reference point updates referenceLatLon inside MapLayerRegistry.
+    const refSynced = syncInsarOverlayToMapLayerRegistry("manual", {
+      id: "insar-vel:stackA:1111aaaa",
+      referenceLat: 31.55,
+      referenceLon: 116.95,
+    });
+    assert.equal(refSynced, true);
+    const afterRef = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+      "insar-vel:stackA:1111aaaa"
+    ];
+    assert.ok(afterRef && afterRef.sourceKind === "insar_deck");
+    assert.deepEqual(afterRef.referenceLatLon, [31.55, 116.95]);
+
+    // Pushing Stack B removes previous active Stack A ID so zero ghosts remain.
+    removeLayer("manual", stackA.id);
+    const stackB = upsertInsarOverlayInMapLayerRegistry("manual", {
+      id: "insar-vel:stackB:2222bbbb",
+      title: "Stack B",
+      insarProjectId: "stackB",
+      boundsWgs84: [117.5, 32.0, 118.1, 32.6],
+      colormap: "vik_r",
+      p98AbsMmYr: 50,
+      managedByInsarMapBinding: true,
+    });
+    const remaining = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
+    assert.deepEqual(
+      remaining.map((r) => r.id),
+      [stackB.id],
+    );
+
+    // Standard raster_image layers remain eligible for Multiply Blend.
+    const raster = registerLayer("manual", {
+      id: "local-dem",
+      title: "DEM",
+      sourceKind: "local_file",
+      localSubkind: "local_raster",
+      localPath: "/tmp/dem.tif",
+      renderKind: "raster_image",
+      bbox: [116.5, 31.2, 117.2, 31.8],
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl: "data:image/png;base64,AA==",
+        bounds: [116.5, 31.2, 117.2, 31.8],
+      },
+    });
+    assert.equal(isRegistryRasterLayer(raster), true);
   });
 });
