@@ -839,7 +839,15 @@ export function AgentConfirmCard({
                     {truncateMiddle(row.dir, 40)}
                   </span>
                 ) : (
-                  <span className="text-xs text-sp-text-muted">{t(approved ? "agent.unknown" : "agent.confirm.notSelected")}</span>
+                  <span className="text-xs text-sp-text-muted">
+                    {t(
+                      isLocalExport
+                        ? "agent.confirm.useDefault"
+                        : approved
+                          ? "agent.unknown"
+                          : "agent.confirm.notSelected"
+                    )}
+                  </span>
                 )}
                 {row.sourceLabel && (
                   <span className="rounded-full bg-sp-surface-muted text-sp-text-secondary border border-sp-line px-2 text-xs">
@@ -1009,7 +1017,10 @@ export function AgentConfirmCard({
         </span>
 
         <div className="flex items-center gap-2 ml-auto">
-          {!isAuto && !isAcpPermission && (!isLocalExport || isSpatialVectorExport) && onViewOnMap && (
+          {!isAuto &&
+            !isAcpPermission &&
+            (!isLocalExport || (isSpatialVectorExport && Boolean(localExportMeta?.hasGeometry))) &&
+            onViewOnMap && (
             <button
               type="button"
               onClick={onViewOnMap}

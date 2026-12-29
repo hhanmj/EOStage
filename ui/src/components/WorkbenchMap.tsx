@@ -4860,13 +4860,6 @@ function WorkbenchMapComponent({
         });
       }
     }
-    if (adminPreviewGeometry) {
-      externalVectors.push({
-        id: "admin-boundary-preview",
-        geojson: adminPreviewGeometry,
-        opacity: 0.9,
-      });
-    }
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
     );
@@ -5241,7 +5234,7 @@ function WorkbenchMapComponent({
     globeMode, displayAoi, admittedSceneEntries, visibleScenes,
     swotSelectedSceneId, swotHoveredSceneId,
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
-    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
+    adminPreviewGeometry, adminPreviewIsBboxFallback, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,

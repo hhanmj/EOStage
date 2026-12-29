@@ -1480,9 +1480,43 @@ function terminalReplyText(item: StreamItem): string | null {
     : null;
 }
 
+export interface ParkedPauseInterval {
+  startMs: number;
+  endMs: number | null;
+}
+
 export interface ParkedClockEntry {
   pausedAccumMs: number;
   pauseStartedAtMs: number | null;
+  intervals?: ParkedPauseInterval[];
+}
+
+/**
+ * Compute closed pause duration overlapping `[segStartMs, segEndMs]` (or `[segStartMs, +Infinity)`
+ * when `segEndMs === null` to exclude only already-closed pauses while active).
+ */
+export function computePausedOverlapMs(
+  intervals: readonly ParkedPauseInterval[] | undefined,
+  segStartMs: number | null,
+  segEndMs: number | null
+): number {
+  if (!intervals || intervals.length === 0 || segStartMs === null || !Number.isFinite(segStartMs)) {
+    return 0;
+  }
+  const hasEnd = segEndMs !== null && Number.isFinite(segEndMs);
+  let total = 0;
+  for (const iv of intervals) {
+    if (!Number.isFinite(iv.startMs)) continue;
+    // Skip still-open interval when calculating accumulated closed pause time.
+    if (iv.endMs === null && !hasEnd) continue;
+    const ivEnd = iv.endMs !== null ? iv.endMs : (segEndMs as number);
+    const start = Math.max(iv.startMs, segStartMs);
+    const end = hasEnd ? Math.min(ivEnd, segEndMs as number) : ivEnd;
+    if (end > start) {
+      total += end - start;
+    }
+  }
+  return total;
 }
 
 /**
@@ -1522,9 +1556,18 @@ export function reconcileParkedClockLedger(
 
     const closeAtMs = hasTerminalEnd ? terminalEndMs : hasFrozen ? frozenMs : nowMs;
     const delta = Math.max(0, closeAtMs - entry.pauseStartedAtMs);
+    const prevIntervals = entry.intervals ?? [];
+    const closedIntervals =
+      prevIntervals.length > 0 && prevIntervals[prevIntervals.length - 1].endMs === null
+        ? [
+            ...prevIntervals.slice(0, -1),
+            { startMs: prevIntervals[prevIntervals.length - 1].startMs, endMs: closeAtMs },
+          ]
+        : [...prevIntervals, { startMs: entry.pauseStartedAtMs, endMs: closeAtMs }];
     ensureNext()[rid] = {
       pausedAccumMs: entry.pausedAccumMs + delta,
       pauseStartedAtMs: null,
+      intervals: closedIntervals,
     };
   }
 
@@ -1537,19 +1580,29 @@ export function reconcileParkedClockLedger(
       typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
     if (!hasTerminalEnd && !hasFrozen) {
       const base = next ?? prev;
-      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
+      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null, intervals: [] };
+      const curIntervals = cur.intervals ?? [];
       if (activeRunParked) {
         if (cur.pauseStartedAtMs === null) {
           ensureNext()[activeRunId] = {
             pausedAccumMs: cur.pausedAccumMs,
             pauseStartedAtMs: nowMs,
+            intervals: [...curIntervals, { startMs: nowMs, endMs: null }],
           };
         }
       } else if (cur.pauseStartedAtMs !== null) {
         const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
+        const closedIntervals =
+          curIntervals.length > 0 && curIntervals[curIntervals.length - 1].endMs === null
+            ? [
+                ...curIntervals.slice(0, -1),
+                { startMs: curIntervals[curIntervals.length - 1].startMs, endMs: nowMs },
+              ]
+            : [...curIntervals, { startMs: cur.pauseStartedAtMs, endMs: nowMs }];
         ensureNext()[activeRunId] = {
           pausedAccumMs: cur.pausedAccumMs + delta,
           pauseStartedAtMs: null,
+          intervals: closedIntervals,
         };
       }
     }
@@ -6181,10 +6234,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       let pausedAccumMs = 0;
       let pauseStartedAtMs: number | null = null;
       let frozenAtMs: number | null = null;
+      const turnPauseIntervals: ParkedPauseInterval[] = [];
       for (const rid of turnRunIds) {
         const p = parkedClockByRun[rid];
         if (p) {
           pausedAccumMs += p.pausedAccumMs;
+          if (Array.isArray(p.intervals) && p.intervals.length > 0) {
+            for (const iv of p.intervals) {
+              if (iv.endMs !== null) {
+                turnPauseIntervals.push(iv);
+              }
+            }
+          }
           if (p.pauseStartedAtMs !== null) {
             const runRow = runs.find((r) => r.run_id === rid);
             const runEndMs = runRow?.ended_at ? Date.parse(runRow.ended_at) : NaN;
@@ -6200,6 +6261,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     ? runMaxEndMs
                     : cancellingRunFrozenAt[rid] ?? Date.now();
               pausedAccumMs += Math.max(0, closeAtMs - p.pauseStartedAtMs);
+              turnPauseIntervals.push({ startMs: p.pauseStartedAtMs, endMs: closeAtMs });
             } else {
               pauseStartedAtMs =
                 pauseStartedAtMs === null
@@ -6404,19 +6466,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             }
           }
-          // Only fall back to pre-question turn start for the FIRST (pre-question) segment;
-          // continuation segments after an answered question MUST keep their own segment clock
-          // so pre-question wait/work time never leaks in or clamps elapsed time to 0.
-          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion && segIdx === 0) {
+          // Only fall back to pre-question turn start when this segment precedes
+          // the first question card; continuation segments after any question MUST
+          // keep their own segment clock so pre-question wait/work time never leaks in.
+          const segIsBeforeFirstQuestion = !hasQuestionInTurn || segFirstIdx < questionIndices[0];
+          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion && segIsBeforeFirstQuestion) {
             segStartedAtMs = startedAtMs;
           }
         }
 
-        const segIsContinuation = hasQuestionInTurn && segIdx > 0 && segIsAfterLastQuestion;
+        const segIsContinuation = hasQuestionInTurn && segFirstIdx > questionIndices[0];
         const segIsInlineOnlyContinuation =
-          hasQuestionInTurn &&
-          segIdx > 0 &&
-          segIsAfterLastQuestion &&
+          segIsContinuation &&
           segToolStepCount === 0 &&
           segIndices.every((sIdx) => classifiedItems[sIdx].kind === "thinking");
 
@@ -6429,9 +6490,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const segIsCancelling = hasQuestionInTurn
           ? segIsAfterLastQuestion && isTurnCancelling
           : isTurnCancelling;
+        const segClosedPauseOverlapMs =
+          segStartedAtMs !== null
+            ? computePausedOverlapMs(turnPauseIntervals, segStartedAtMs, segLatestEndMs)
+            : 0;
         const segWallClockMs =
           segStartedAtMs !== null && segLatestEndMs !== null && segLatestEndMs > segStartedAtMs
-            ? segLatestEndMs - segStartedAtMs
+            ? Math.max(0, segLatestEndMs - segStartedAtMs - segClosedPauseOverlapMs)
             : 0;
         const segDurationMs = !hasQuestionInTurn
           ? durationMs
@@ -6474,8 +6539,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
 
-        const segPausedAccumMs =
-          segIsAfterLastQuestion && !segIsContinuation ? pausedAccumMs : 0;
+        const segPausedAccumMs = !segIsAfterLastQuestion
+          ? 0
+          : segIsContinuation
+            ? computePausedOverlapMs(turnPauseIntervals, segStartedAtMs, null)
+            : pausedAccumMs;
         const segPauseStartedAtMs =
           segIsAfterLastQuestion && segIsPaused ? pauseStartedAtMs : null;
         const segFrozenAtMs =
@@ -10739,7 +10807,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           const canShowMapForConfirm =
                             !isLocalExportCard ||
                             (localExportInfo?.exportKind === "export_spatial_vector" &&
-                              Boolean(confirmFocus.itemIds.length > 0 || confirmFocus.batchId));
+                              Boolean(
+                                localExportInfo?.hasGeometry ||
+                                  confirmFocus.itemIds.length > 0 ||
+                                  confirmFocus.batchId
+                              ));
 
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">

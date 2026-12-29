@@ -46,12 +46,13 @@ export function normalizeBoundaryResolveTarget(
   if (!seed) return null;
 
   const provHint = (previewProvider ?? "").trim().toLowerCase();
+  const hasOsmPrefix = (s: string) =>
+    s.startsWith("nominatim:") ||
+    s.startsWith("relation:") ||
+    s.startsWith("way:") ||
+    s.startsWith("node:");
   const isNominatim =
-    provHint === "nominatim" ||
-    code.startsWith("nominatim:") ||
-    code.startsWith("relation:") ||
-    seed.startsWith("nominatim:") ||
-    seed.startsWith("relation:");
+    provHint === "nominatim" || hasOsmPrefix(code) || hasOsmPrefix(seed);
   const isDatav =
     !isNominatim &&
     (provHint === "datav" ||

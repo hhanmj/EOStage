@@ -4120,11 +4120,25 @@ fn card_snapshot(
             ))
         }
         Some(tool @ ("export_local_table" | "write_local_document" | "export_spatial_vector")) => {
+            let use_working_aoi = input.get("use_working_aoi") == Some(&json!(true));
+            let has_batch_id = input
+                .get("batch_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_features = input
+                .get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+            let has_geometry = tool == "export_spatial_vector"
+                && (use_working_aoi || has_batch_id || has_features);
             let snapshot = json!({
                 "source": "local_files",
                 "export_kind": tool,
                 "filename": input.get("filename").cloned().unwrap_or(Value::Null),
                 "format": input.get("format").cloned().unwrap_or(Value::Null),
+                "batch_id": input.get("batch_id").cloned().unwrap_or(Value::Null),
+                "use_working_aoi": use_working_aoi,
+                "has_geometry": has_geometry,
                 "range": {
                     "aoi_name": Value::Null,
                     "area_km2": Value::Null,
@@ -4133,7 +4147,7 @@ fn card_snapshot(
                 },
                 "estimated_bytes": Value::Null,
                 "output_dir": input.get("output_dir"),
-                "result_count": if input.get("use_working_aoi") == Some(&json!(true)) {
+                "result_count": if use_working_aoi {
                     json!(1)
                 } else {
                     input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
@@ -4854,7 +4868,11 @@ fn extract_boundary_preview_item(obj: &serde_json::Map<String, Value>) -> Option
     let admin_code = pick(&["admin_code", "code", "adcode", "provider_object_id"]);
     let provider = pick(&["provider"]).or_else(|| {
         admin_code.as_deref().and_then(|c| {
-            if c.starts_with("nominatim:") || c.starts_with("relation:") {
+            if c.starts_with("nominatim:")
+                || c.starts_with("relation:")
+                || c.starts_with("way:")
+                || c.starts_with("node:")
+            {
                 Some("nominatim".to_owned())
             } else if c.starts_with("datav:")
                 || (c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))
@@ -22255,6 +22273,15 @@ mod ws1_contract_tests {
         let nom = extract_boundary_preview_item(nom_item.as_object().unwrap()).unwrap();
         assert_eq!(nom.provider.as_deref(), Some("nominatim"));
         assert_eq!(nom.admin_code.as_deref(), Some("nominatim:relation:12345"));
+
+        for osm_code in ["way:98765", "node:54321", "relation:111"] {
+            let item = json!({
+                "admin_code": osm_code,
+                "bbox": [114.0, 30.0, 115.0, 31.0]
+            });
+            let parsed = extract_boundary_preview_item(item.as_object().unwrap()).unwrap();
+            assert_eq!(parsed.provider.as_deref(), Some("nominatim"), "{osm_code}");
+        }
     }
 
     #[test]
@@ -22284,6 +22311,21 @@ mod ws1_contract_tests {
         assert_eq!(snap["export_kind"], "write_local_document");
         assert_eq!(snap["filename"], "issue-report.md");
         assert_eq!(snap["format"], "md");
+        assert_eq!(snap["has_geometry"], json!(false));
+
+        let vec_step = json!({
+            "tool_id": "export_spatial_vector",
+            "input": {
+                "filename": "wuhan-aoi",
+                "format": "geojson",
+                "use_working_aoi": true,
+                "output_dir": "/tmp/exports"
+            }
+        });
+        let (vec_snap, vec_source, _) = card_snapshot(&store, &vec_step, None).expect("vec snap");
+        assert_eq!(vec_source, "local_files");
+        assert_eq!(vec_snap["export_kind"], "export_spatial_vector");
+        assert_eq!(vec_snap["has_geometry"], json!(true));
         let _ = fs::remove_dir_all(&root);
     }
 }

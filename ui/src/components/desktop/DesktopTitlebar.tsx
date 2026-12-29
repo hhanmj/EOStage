@@ -374,11 +374,20 @@ export function DesktopTitlebar({
     [downloadTasks]
   );
 
+  const derivedActiveDownloadCount = useMemo(
+    () =>
+      groupedDownloadTasks.filter((group) => {
+        const status = effectiveGroupStatus(group);
+        return status === "running" || status === "queued";
+      }).length,
+    [groupedDownloadTasks]
+  );
+
   const resolvedActiveDownloadCount = useMemo(() => {
     if (groupedDownloadTasks.length === 0) return 0;
     const safeProp = Number.isFinite(activeDownloadCount) ? Math.max(0, Math.floor(activeDownloadCount)) : 0;
-    return Math.min(safeProp, groupedDownloadTasks.length);
-  }, [activeDownloadCount, groupedDownloadTasks.length]);
+    return Math.min(safeProp, derivedActiveDownloadCount);
+  }, [activeDownloadCount, derivedActiveDownloadCount, groupedDownloadTasks.length]);
 
   const previewTasks = useMemo(() => {
     const priority = (s: ApplicationTask["status"]) =>

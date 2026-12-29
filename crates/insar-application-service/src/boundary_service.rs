@@ -608,6 +608,11 @@ impl BoundaryService {
                 .strip_prefix("datav:")
                 .map(str::trim)
                 .unwrap_or(raw_object_id)
+        } else if provider == "nominatim" {
+            raw_object_id
+                .strip_prefix("nominatim:")
+                .map(str::trim)
+                .unwrap_or(raw_object_id)
         } else {
             raw_object_id
         };
@@ -2090,5 +2095,15 @@ mod route_tests {
             provider_object_id: "datav:".to_owned(),
         };
         assert!(service.resolve(&empty_req, None).is_err());
+
+        // P2-2: Nominatim prefix stripping symmetry check (fails cleanly on stubbed global lookup only if unstripped or unreachable; empty stripped ID must fail immediately as identity invalid)
+        let empty_nom_req = super::AdminBoundaryResolveRequest {
+            provider: "nominatim".to_owned(),
+            provider_object_id: "nominatim:".to_owned(),
+        };
+        let err = service
+            .resolve(&empty_nom_req, None)
+            .expect_err("empty stripped nominatim id must be rejected");
+        assert!(matches!(err, super::ApplicationServiceError::Provider(_)));
     }
 }

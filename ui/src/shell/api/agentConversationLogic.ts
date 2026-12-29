@@ -60,11 +60,12 @@ export interface LocalFileExportMeta {
   exportKind: string | null;
   filename: string | null;
   format: string | null;
+  hasGeometry: boolean;
 }
 
 export function extractLocalFileExportMeta(snapshot: unknown): LocalFileExportMeta {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return { exportKind: null, filename: null, format: null };
+    return { exportKind: null, filename: null, format: null, hasGeometry: false };
   }
   const rec = snapshot as Record<string, unknown>;
   const nonEmpty = (val: unknown): string | null =>
@@ -84,7 +85,12 @@ export function extractLocalFileExportMeta(snapshot: unknown): LocalFileExportMe
       }
     }
   }
-  return { exportKind, filename, format };
+  const hasGeometry = Boolean(
+    rec.has_geometry === true ||
+      (exportKind === "export_spatial_vector" &&
+        (rec.use_working_aoi === true || nonEmpty(rec.batch_id) !== null))
+  );
+  return { exportKind, filename, format, hasGeometry };
 }
 
 function formatLocalTime(isoStr: string | null | undefined): string | null {

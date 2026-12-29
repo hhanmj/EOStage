@@ -63,7 +63,7 @@ const hooks = registerHooks({
   },
 });
 
-const { DesktopAgentWorkbench, reconcileParkedClockLedger } = await import(
+const { DesktopAgentWorkbench, reconcileParkedClockLedger, computePausedOverlapMs } = await import(
   "../DesktopAgentWorkbench"
 );
 hooks.deregister();
@@ -524,10 +524,11 @@ test("纯函数回归：挂起运行被取消或被新消息替换时必须结�
       nowMs: t0 + 5_000,
     }
   );
-  assert.deepEqual(parked["run-old"], {
-    pausedAccumMs: 0,
-    pauseStartedAtMs: t0 + 5_000,
-  });
+  assert.equal(parked["run-old"].pausedAccumMs, 0);
+  assert.equal(parked["run-old"].pauseStartedAtMs, t0 + 5_000);
+  assert.deepEqual(parked["run-old"].intervals, [
+    { startMs: t0 + 5_000, endMs: null },
+  ]);
 
   // 场景 1：挂起 120s 后被取消，activeRunId 变为 null
   const afterCancel = reconcileParkedClockLedger(parked, {
@@ -536,10 +537,11 @@ test("纯函数回归：挂起运行被取消或被新消息替换时必须结�
     nowMs: t0 + 125_000,
     terminalEndMsByRun: new Map([["run-old", t0 + 125_000]]),
   });
-  assert.deepEqual(afterCancel["run-old"], {
-    pausedAccumMs: 120_000,
-    pauseStartedAtMs: null,
-  });
+  assert.equal(afterCancel["run-old"].pausedAccumMs, 120_000);
+  assert.equal(afterCancel["run-old"].pauseStartedAtMs, null);
+  assert.deepEqual(afterCancel["run-old"].intervals, [
+    { startMs: t0 + 5_000, endMs: t0 + 125_000 },
+  ]);
   const workMsAfterCancel = 125_000 - afterCancel["run-old"].pausedAccumMs;
   assert.equal(workMsAfterCancel, 5_000);
 
@@ -549,12 +551,52 @@ test("纯函数回归：挂起运行被取消或被新消息替换时必须结�
     activeRunParked: false,
     nowMs: t0 + 125_000,
   });
-  assert.deepEqual(afterSupersede["run-old"], {
-    pausedAccumMs: 120_000,
-    pauseStartedAtMs: null,
-  });
+  assert.equal(afterSupersede["run-old"].pausedAccumMs, 120_000);
+  assert.equal(afterSupersede["run-old"].pauseStartedAtMs, null);
+  assert.deepEqual(afterSupersede["run-old"].intervals, [
+    { startMs: t0 + 5_000, endMs: t0 + 125_000 },
+  ]);
   const workMsAfterSupersede = 125_000 - afterSupersede["run-old"].pausedAccumMs;
   assert.equal(workMsAfterSupersede, 5_000);
+});
+
+test("P1-3: continuation segment pause overlap subtracts only pauses inside the continuation segment", () => {
+  let ledger = reconcileParkedClockLedger(
+    {},
+    { activeRunId: "run-1", activeRunParked: true, nowMs: 2_000 }
+  );
+  ledger = reconcileParkedClockLedger(ledger, {
+    activeRunId: "run-1",
+    activeRunParked: false,
+    nowMs: 22_000,
+  });
+  assert.equal(ledger["run-1"].pausedAccumMs, 20_000);
+
+  // Confirm card pause inside continuation [25_000, 70_000]
+  ledger = reconcileParkedClockLedger(ledger, {
+    activeRunId: "run-1",
+    activeRunParked: true,
+    nowMs: 25_000,
+  });
+  ledger = reconcileParkedClockLedger(ledger, {
+    activeRunId: "run-1",
+    activeRunParked: false,
+    nowMs: 70_000,
+  });
+  assert.equal(ledger["run-1"].pausedAccumMs, 65_000);
+
+  // Continuation [22_000, 72_000] subtracts ONLY 45_000ms (confirm wait), never the 20_000ms question wait
+  const overlap = computePausedOverlapMs(ledger["run-1"].intervals, 22_000, 72_000);
+  assert.equal(overlap, 45_000);
+  assert.equal(72_000 - 22_000 - overlap, 5_000);
+
+  // Live mode (segEndMs === null) excludes still-open pause interval from closed accum
+  const openLedger = reconcileParkedClockLedger(ledger, {
+    activeRunId: "run-1",
+    activeRunParked: true,
+    nowMs: 75_000,
+  });
+  assert.equal(computePausedOverlapMs(openLedger["run-1"].intervals, 22_000, null), 45_000);
 });
 
 test("工作台回归：工作 5s 后挂起 120s 再被取消，完成态工作时长保持约 5s 而非 125s", async () => {

@@ -754,19 +754,34 @@ function syncExternalVectors(
   for (const id of nextIds) activeIds.add(id);
 }
 
+const dashedExtraLineIdsByMap = new WeakMap<MapLibreMap, Set<string>>();
+
+function getDashedExtraLineIds(map: MapLibreMap): Set<string> {
+  let set = dashedExtraLineIdsByMap.get(map);
+  if (!set) {
+    set = new Set<string>();
+    dashedExtraLineIdsByMap.set(map, set);
+  }
+  return set;
+}
+
 function syncExtraVectorLayers(
   map: MapLibreMap,
   layers: readonly GlobeExtraVectorLayer[],
   activeIds: Set<string>,
 ) {
   const nextIds = new Set<string>();
-  const anchor = map.getLayer(ANCHOR_VECTOR_TOP)
+  const defaultAnchor = map.getLayer(ANCHOR_VECTOR_TOP)
     ? ANCHOR_VECTOR_TOP
     : map.getLayer("globe-aoi-fill")
       ? "globe-aoi-fill"
       : undefined;
+  const aoiAnchor = map.getLayer(ANCHOR_CATALOG_FOOTPRINTS)
+    ? ANCHOR_CATALOG_FOOTPRINTS
+    : defaultAnchor;
 
   for (const layer of layers) {
+    const anchor = layer.id === "admin-boundary-preview" ? aoiAnchor : defaultAnchor;
     const sourceId = `globe-extra-${layer.id}`;
     const fillId = `${sourceId}-fill`;
     const casingId = `${sourceId}-casing`;
@@ -829,6 +844,10 @@ function syncExtraVectorLayers(
     } else if (map.getLayer(casingId)) {
       map.removeLayer(casingId);
     }
+    const dashedLineIds = getDashedExtraLineIds(map);
+    const nextDash =
+      Array.isArray(layer.dashArray) && layer.dashArray.length > 0 ? layer.dashArray : null;
+    const wantsDash = nextDash !== null;
     if (!map.getLayer(lineId)) {
       map.addLayer(
         {
@@ -843,20 +862,51 @@ function syncExtraVectorLayers(
             "line-color": layer.strokeColor,
             "line-width": layer.lineWidth ?? 2,
             "line-opacity": opacity,
-            ...(layer.dashArray ? { "line-dasharray": layer.dashArray } : {}),
+            ...(nextDash ? { "line-dasharray": nextDash } : {}),
           },
         },
         anchor,
       );
+      if (wantsDash) dashedLineIds.add(lineId);
+      else dashedLineIds.delete(lineId);
     } else {
-      map.setPaintProperty(lineId, "line-color", layer.strokeColor);
-      map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
-      map.setPaintProperty(lineId, "line-opacity", opacity);
+      const hadDash = dashedLineIds.has(lineId);
+      if (hadDash !== wantsDash) {
+        map.removeLayer(lineId);
+        map.addLayer(
+          {
+            id: lineId,
+            type: "line",
+            source: sourceId,
+            layout: {
+              "line-join": "round",
+              "line-cap": "round",
+            },
+            paint: {
+              "line-color": layer.strokeColor,
+              "line-width": layer.lineWidth ?? 2,
+              "line-opacity": opacity,
+              ...(nextDash ? { "line-dasharray": nextDash } : {}),
+            },
+          },
+          anchor,
+        );
+        if (wantsDash) dashedLineIds.add(lineId);
+        else dashedLineIds.delete(lineId);
+      } else {
+        map.setPaintProperty(lineId, "line-color", layer.strokeColor);
+        map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
+        map.setPaintProperty(lineId, "line-opacity", opacity);
+        if (nextDash) {
+          map.setPaintProperty(lineId, "line-dasharray", nextDash);
+        }
+      }
     }
   }
 
   for (const staleId of Array.from(activeIds)) {
     if (nextIds.has(staleId)) continue;
+    getDashedExtraLineIds(map).delete(`${staleId}-line`);
     for (const lid of [`${staleId}-line`, `${staleId}-casing`, `${staleId}-fill`]) {
       if (map.getLayer(lid)) map.removeLayer(lid);
     }

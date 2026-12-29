@@ -5,6 +5,7 @@ import "../../test-utils/setup-dom";
 import test from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
+import { waitFor } from "@testing-library/react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import { I18nProvider } from "@/i18n";
 import { DesktopTitlebar } from "./DesktopTitlebar";
@@ -18,6 +19,11 @@ import {
   AOI_BBOX_FALLBACK_STYLE,
   normalizeBoundaryResolveTarget,
 } from "@/lib/spatial/aoiStyle";
+import {
+  approveOutputDirArg,
+  projectOutputDirRow,
+  validateLocalOutputDir,
+} from "@/shell/api/confirmCardOutputDir";
 import {
   classifyPlanKind,
   extractLocalFileExportMeta,
@@ -75,7 +81,28 @@ test("Bug #1: DesktopTitlebar never shows active badge count greater than downlo
   );
   assert.ok(
     clampedView.getByTestId("titlebar-download-trigger").textContent?.includes("1"),
-    "Expected active badge clamped to downloadTasks length"
+    "Expected active badge clamped to downloadTasks active count"
+  );
+  clampedView.unmount();
+
+  const completedTask: ApplicationTask = {
+    ...oneTask,
+    task_id: "task-done",
+    status: "completed",
+  } as unknown as ApplicationTask;
+  const completedOnlyView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={1}
+        downloadTasks={[completedTask]}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>
+  );
+  const doneTrigger = completedOnlyView.getByTestId("titlebar-download-trigger");
+  assert.ok(
+    !doneTrigger.getAttribute("title")?.includes("1 项进行中"),
+    `Expected idle tooltip when all tasks are completed, got: ${doneTrigger.getAttribute("title")}`
   );
 });
 
@@ -95,6 +122,14 @@ test("Bug #2: normalizeBoundaryResolveTarget strips both datav: and nominatim: p
   assert.deepEqual(normalizeBoundaryResolveTarget("nominatim:relation:12345", "nominatim"), {
     provider: "nominatim",
     providerObjectId: "relation:12345",
+  });
+  assert.deepEqual(normalizeBoundaryResolveTarget("way:98765"), {
+    provider: "nominatim",
+    providerObjectId: "way:98765",
+  });
+  assert.deepEqual(normalizeBoundaryResolveTarget("node:54321"), {
+    provider: "nominatim",
+    providerObjectId: "node:54321",
   });
   assert.deepEqual(
     normalizeBoundaryResolveTarget("datav:540600", "datav", "540600"),
@@ -147,7 +182,7 @@ test("Bug #3: post-question continuation header suppresses 0s/+0.0s flash and de
   }
 });
 
-test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing and WorkbenchMap legend reflects resolved preview", () => {
+test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing, removes purple duplicate, and toggles dashArray cleanly", async () => {
   assert.equal(AOI_BOUNDARY_SSOT.fillOpacity, 0);
   assert.equal(AOI_BOUNDARY_SSOT.casingColor, "#0f172a");
   assert.equal(AOI_BOUNDARY_SSOT.casingWidth, 5);
@@ -171,7 +206,7 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing 
     ],
   };
 
-  const resolvedView = render(
+  const makeMap = (fallback: boolean) => (
     <I18nProvider>
       <WorkbenchMap
         declutter
@@ -181,7 +216,7 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing 
         aoiBbox={null}
         aoiGeometry={null}
         adminPreviewGeometry={previewPolygon}
-        adminPreviewIsBboxFallback={false}
+        adminPreviewIsBboxFallback={fallback}
         scenes={[]}
         selectedSceneId={null}
         onSceneSelect={() => {}}
@@ -200,41 +235,48 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing 
       />
     </I18nProvider>
   );
-  const resolvedLegend = resolvedView.getByTestId("map-dock-legend");
-  assert.ok(resolvedLegend.textContent?.includes("AOI 真实边界"));
-  resolvedView.unmount();
 
-  const fallbackView = render(
-    <I18nProvider>
-      <WorkbenchMap
-        declutter
-        chrome="panel"
-        strictWorkspaceAoi
-        bbox={null}
-        aoiBbox={null}
-        aoiGeometry={null}
-        adminPreviewGeometry={previewPolygon}
-        adminPreviewIsBboxFallback={true}
-        scenes={[]}
-        selectedSceneId={null}
-        onSceneSelect={() => {}}
-        drawMode="rect"
-        drawActive={false}
-        onDrawModeChange={() => {}}
-        onDrawActiveChange={() => {}}
-        onClearLayers={() => {}}
-        onRectDraw={() => {}}
-        onPolygonDraw={() => {}}
-        onPointDraw={() => {}}
-        layerKey="cartoLight"
-        tiandituToken=""
-        onLayerChange={() => {}}
-        globeRuntimeLoader={async () => globe.runtime}
-      />
-    </I18nProvider>
-  );
-  const fallbackLegend = fallbackView.getByTestId("map-dock-legend");
+  // Start with dashed fallback preview, then switch to solid resolved polygon
+  const view = render(makeMap(true));
+  const fallbackLegend = view.getByTestId("map-dock-legend");
   assert.ok(fallbackLegend.textContent?.includes("边界外包框预览（在线轮廓暂不可用）"));
+
+  await waitFor(() => {
+    assert.ok(globe.layers.has("globe-extra-admin-boundary-preview-line"));
+  });
+  assert.equal(
+    globe.layers.has("globe-external-vector:admin-boundary-preview"),
+    false,
+    "admin-boundary-preview must NOT be duplicated into purple externalVectors"
+  );
+  assert.ok(
+    Array.isArray(
+      globe.layers.get("globe-extra-admin-boundary-preview-line")?.paint?.["line-dasharray"]
+    ),
+    "fallback bbox line must carry line-dasharray"
+  );
+
+  view.rerender(makeMap(false));
+  const resolvedLegend = view.getByTestId("map-dock-legend");
+  assert.ok(resolvedLegend.textContent?.includes("AOI 真实边界"));
+  await waitFor(() => {
+    const lineLayer = globe.layers.get("globe-extra-admin-boundary-preview-line");
+    assert.ok(lineLayer);
+    assert.equal(lineLayer.paint?.["line-color"], "#ffffff");
+    assert.equal(lineLayer.paint?.["line-dasharray"], undefined);
+  });
+  assert.equal(
+    globe.layers.has("globe-external-vector:admin-boundary-preview"),
+    false,
+    "resolved admin-boundary-preview must NOT carry purple externalVectors layer"
+  );
+  const fillOpacity =
+    globe.state.paints.get("globe-extra-admin-boundary-preview-fill:fill-opacity") ??
+    globe.layers.get("globe-extra-admin-boundary-preview-fill")?.paint?.["fill-opacity"];
+  assert.equal(fillOpacity, 0, "resolved preview interior must stay hollow");
+  const casingLayer = globe.layers.get("globe-extra-admin-boundary-preview-casing");
+  assert.equal(casingLayer?.paint?.["line-color"], "#0f172a");
+  assert.equal(casingLayer?.paint?.["line-width"], 5);
 });
 
 test("Bug #5: local file export plans and confirm cards never masquerade as download queue", () => {
@@ -291,7 +333,17 @@ test("Bug #5: local file export plans and confirm cards never masquerade as down
     exportKind: null,
     filename: "issue-report.md",
     format: "md",
+    hasGeometry: false,
   });
+
+  // P1-2: local export output_dir editing works end-to-end on both POSIX and Windows
+  const localRow = projectOutputDirRow(legacySnapshot, null);
+  assert.equal(localRow.editable, true);
+  assert.equal(localRow.approveBlocked, false);
+  assert.equal(validateLocalOutputDir("/Users/demo/exports"), null);
+  assert.equal(validateLocalOutputDir("D:\\EOStage\\Exports"), null);
+  assert.equal(approveOutputDirArg(legacySnapshot, "/Users/demo/exports"), "/Users/demo/exports");
+  assert.equal(approveOutputDirArg(legacySnapshot, "D:\\EOStage\\Exports"), "D:\\EOStage\\Exports");
 
   const confirmItem: StreamConfirmCardItem = {
     kind: "confirm_card",
@@ -321,4 +373,37 @@ test("Bug #5: local file export plans and confirm cards never masquerade as down
   assert.equal(confirmView.queryByText("在地图上查看"), null);
   assert.equal(confirmView.queryByText("未知"), null);
   assert.equal(confirmView.queryByText("加入后可在下载中心暂停或取消。"), null);
+  confirmView.unmount();
+
+  // P2-3: export_spatial_vector shows map button ONLY when snapshot carries geometry
+  const vecNoGeom = {
+    ...legacySnapshot,
+    export_kind: "export_spatial_vector",
+    has_geometry: false,
+  };
+  const vecNoGeomView = render(
+    <I18nProvider>
+      <AgentConfirmCard
+        item={{ ...confirmItem, snapshot: vecNoGeom as unknown as StreamConfirmCardItem["snapshot"] }}
+        onViewOnMap={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.equal(vecNoGeomView.queryByText("在地图上查看"), null);
+  vecNoGeomView.unmount();
+
+  const vecWithGeom = {
+    ...legacySnapshot,
+    export_kind: "export_spatial_vector",
+    has_geometry: true,
+  };
+  const vecWithGeomView = render(
+    <I18nProvider>
+      <AgentConfirmCard
+        item={{ ...confirmItem, snapshot: vecWithGeom as unknown as StreamConfirmCardItem["snapshot"] }}
+        onViewOnMap={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(vecWithGeomView.getByText("在地图上查看"));
 });
