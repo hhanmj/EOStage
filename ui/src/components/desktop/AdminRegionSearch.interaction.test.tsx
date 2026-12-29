@@ -1174,3 +1174,243 @@ test("AdminBoundaryModal formats search/resolve errors truthfully and maps BOUND
   });
   assert.equal(modal2.textContent?.includes(projectedUnavailable), false);
 });
+
+test("clicking a candidate before 400ms debounce expires cancels pending search and completes slow apply", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    const option = view.getByRole("option");
+    assert.deepEqual(searchCalls, ["朝阳"]);
+
+    // Edit query while candidates are visible, then click candidate BEFORE 400ms debounce expires
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(200); });
+    fireEvent.click(option);
+
+    // Advance past 400ms debounce while resolveGeometry is still pending
+    await act(async () => { t.mock.timers.tick(500); });
+    assert.deepEqual(searchCalls, ["朝阳"], "pending debounced search must be cancelled on candidate selection");
+
+    // Resolve geometry after the debounce window has elapsed
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1);
+    assert.deepEqual(applied[0].geometry, newGeometry);
+    assert.equal(applied[0].label, "朝阳区, 北京市");
+    assert.equal(view.getByTestId("aoi").textContent, "朝阳区, 北京市");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("adding a candidate to merge basket before 400ms debounce expires cancels pending search and keeps resolved item", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const view = render(
+      <Harness
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    assert.deepEqual(searchCalls, ["朝阳"]);
+
+    // Edit query while candidates are visible, then click + merge button BEFORE 400ms debounce expires
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(200); });
+    const addMergeBtn = view.getByRole("button", { name: /加入合并 朝阳区/ });
+    fireEvent.click(addMergeBtn);
+
+    // Advance past 400ms debounce while resolveGeometry is still pending
+    await act(async () => { t.mock.timers.tick(500); });
+    assert.deepEqual(searchCalls, ["朝阳"], "pending debounced search must be cancelled when adding to merge basket");
+
+    // Resolve geometry after debounce window -> candidate must be added to merge basket
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    const basket = view.getByTestId("aoi-merge-basket");
+    assert.ok(basket.textContent?.includes("多区域合并 (1)"));
+    assert.ok(basket.textContent?.includes("朝阳区, 北京市"));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("typing a subsequent query after clicking a candidate still invalidates the stale in-flight resolve", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const beijing: AdminBoundary = {
+      ...candidate,
+      label: "北京市",
+      display_name: "北京市",
+      provider_object_id: "relation:2",
+    };
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok(query.includes("北京") ? [beijing] : [candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    const option = view.getByRole("option");
+
+    // Click candidate while a pre-selection debounce is pending
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(100); });
+    fireEvent.click(option);
+
+    // Now type a subsequent query AFTER clicking the candidate
+    await act(async () => { t.mock.timers.tick(100); });
+    fireEvent.change(input, { target: { value: "北京市" } });
+
+    // Stale resolve completes -> must be discarded
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    assert.deepEqual(applied, []);
+    assert.equal(view.getByTestId("aoi").textContent, "武汉市");
+
+    // Subsequent query's 400ms debounce fires normally and shows new candidate
+    await act(async () => { t.mock.timers.tick(400); });
+    assert.deepEqual(searchCalls, ["朝阳", "北京市"]);
+    assert.ok(view.getByRole("option").textContent?.includes("北京市"));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("AdminBoundaryModal cancels pending 300ms debounced search on candidate select/confirm and invalidates stale confirm on subsequent typing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const hefeiCandidate: AdminBoundary = {
+      label: "合肥市",
+      display_name: "合肥市, 安徽省",
+      admin_level: "city",
+      provider: "datav",
+      provider_object_id: "340100",
+      bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+    };
+    const searchCalls: string[] = [];
+    const slowResolve1 = deferred<AdminBoundary | ApiError>();
+    const slowResolve2 = deferred<AdminBoundary | ApiError>();
+    let resolveIdx = 0;
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([hefeiCandidate]);
+          },
+          resolve: () => {
+            resolveIdx += 1;
+            return resolveIdx === 1 ? slowResolve1.promise : slowResolve2.promise;
+          },
+        }}
+      />,
+    );
+
+    // Open modal and search 合肥
+    fireEvent.click(view.getByTestId("aoi-search-icon"));
+    const modal = view.getByTestId("admin-boundary-modal");
+    const modalInput = modal.querySelector("input") as HTMLInputElement;
+    fireEvent.change(modalInput, { target: { value: "合肥" } });
+    fireEvent.keyDown(modalInput, { key: "Enter" });
+    await act(async () => {});
+    assert.deepEqual(searchCalls, ["合肥"]);
+
+    // Edit query while candidates are visible, then select candidate BEFORE 300ms debounce expires
+    fireEvent.change(modalInput, { target: { value: "合肥市" } });
+    await act(async () => { t.mock.timers.tick(150); });
+    const candidateBtn = view.getByTestId("admin-modal-candidate-item");
+    fireEvent.click(candidateBtn);
+
+    // Advance past 300ms debounce -> pending search must be cancelled and selection preserved
+    await act(async () => { t.mock.timers.tick(400); });
+    assert.deepEqual(searchCalls, ["合肥"]);
+    const confirmBtn = Array.from(modal.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("设为工作区 AOI"),
+    ) as HTMLButtonElement;
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn.disabled, false);
+
+    // Confirm and resolve geometry -> AOI is replaced
+    fireEvent.click(confirmBtn);
+    await act(async () => {
+      slowResolve1.resolve({ ...hefeiCandidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].label, "合肥市, 安徽省");
+    assert.deepEqual(applied[0].geometry, newGeometry);
+
+    // Reopen modal, start confirm, then type a subsequent query -> stale confirm is discarded
+    fireEvent.click(view.getByTestId("aoi-search-icon"));
+    const modal2 = view.getByTestId("admin-boundary-modal");
+    const modalInput2 = modal2.querySelector("input") as HTMLInputElement;
+    fireEvent.change(modalInput2, { target: { value: "合肥" } });
+    fireEvent.keyDown(modalInput2, { key: "Enter" });
+    await act(async () => {});
+    fireEvent.click(view.getByTestId("admin-modal-candidate-item"));
+    const confirmBtn2 = Array.from(modal2.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("设为工作区 AOI"),
+    ) as HTMLButtonElement;
+    fireEvent.click(confirmBtn2);
+    fireEvent.change(modalInput2, { target: { value: "武汉" } });
+    await act(async () => {
+      slowResolve2.resolve({ ...hefeiCandidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1, "stale modal confirm after subsequent typing must be discarded");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
