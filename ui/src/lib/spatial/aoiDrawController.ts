@@ -9,6 +9,8 @@ import {
 import type { MapLibreProjectionType } from "./globeProtocol.ts";
 import {
   computeGeodesicAreaSqKm,
+  densifyParallelRectRing,
+  prepareAoiGeometryForProjection,
   prepareGlobeGeometry,
 } from "./maplibreGeometry.ts";
 import {
@@ -512,7 +514,7 @@ export class AoiDrawStateMachine {
    * Builds a single RFC 7946 `FeatureCollection` backing the unified `"aoi"`
    * GeoJSON source and its native fill / line / vertex / midpoint layers.
    */
-  toGeoJson(): FeatureCollection {
+  toGeoJson(projection: MapLibreProjectionType = "mercator"): FeatureCollection {
     const features: Feature[] = [];
 
     if (this.mode === "draw_rect" && this.rectStart && this.rectCurrent) {
@@ -522,12 +524,16 @@ export class AoiDrawStateMachine {
       const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
       const rectGeom: Geometry = {
         type: "Polygon",
-        coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+        coordinates: [
+          projection === "globe"
+            ? densifyParallelRectRing(west, south, east, north)
+            : [[west, south], [east, south], [east, north], [west, north], [west, south]],
+        ],
       };
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: true },
-        geometry: prepareGlobeGeometry(rectGeom),
+        geometry: rectGeom,
       });
     } else if (this.mode === "draw_poly" && this.polyVertices.length > 0) {
       const chain = this.hover ? [...this.polyVertices, this.hover] : this.polyVertices;
@@ -535,17 +541,20 @@ export class AoiDrawStateMachine {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-line", sketch: true },
-          geometry: prepareGlobeGeometry({ type: "LineString", coordinates: chain }),
+          geometry: prepareAoiGeometryForProjection({ type: "LineString", coordinates: chain }, projection),
         });
       }
       if (this.polyVertices.length >= 3) {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-fill", sketch: true },
-          geometry: prepareGlobeGeometry({
-            type: "Polygon",
-            coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
-          }),
+          geometry: prepareAoiGeometryForProjection(
+            {
+              type: "Polygon",
+              coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
+            },
+            projection,
+          ),
         });
       }
       for (let i = 0; i < this.polyVertices.length; i += 1) {
@@ -559,7 +568,10 @@ export class AoiDrawStateMachine {
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: false },
-        geometry: prepareGlobeGeometry({ type: "Polygon", coordinates: [this.activePolygon] }),
+        geometry: prepareAoiGeometryForProjection(
+          { type: "Polygon", coordinates: [this.activePolygon] },
+          projection,
+        ),
       });
       if (this.mode === "edit_vertex") {
         const open = openRingFromClosed(this.activePolygon);
@@ -681,7 +693,7 @@ export function attachAoiDrawController(
 
   const syncVisuals = () => {
     if (!options.isStyleReady()) return;
-    syncAoiLayers(map, machine.toGeoJson());
+    syncAoiLayers(map, machine.toGeoJson(projection));
     options.callbacks.onAreaChange?.(machine.getAreaSqKm());
   };
 
@@ -887,6 +899,7 @@ export function attachAoiDrawController(
     },
     setProjection(next: MapLibreProjectionType) {
       projection = next;
+      syncVisuals();
     },
     focusBbox(bbox: Bbox, geojson?: unknown) {
       const isMercator = projection === "mercator";

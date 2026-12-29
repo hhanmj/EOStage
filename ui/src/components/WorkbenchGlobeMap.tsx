@@ -23,6 +23,7 @@ import {
   type MapLibreProjectionType,
 } from "@/lib/spatial/globeProtocol";
 import { GLOBE_ZOOM_CONFIG } from "@/lib/spatial/globeCamera";
+import { prepareAoiCollectionForProjection } from "@/lib/spatial/maplibreGeometry";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import {
@@ -229,7 +230,7 @@ function syncCollection(
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
   if (isAoi) {
-    const casingOpacity = 0.85 * effectiveLineOpacity;
+    const casingOpacity = 0.88 * effectiveLineOpacity;
     if (!map.getLayer(casingId)) {
       map.addLayer({
         id: casingId,
@@ -241,7 +242,7 @@ function syncCollection(
           "line-cap": "round",
         },
         paint: {
-          "line-color": "#ffffff",
+          "line-color": "#0f172a",
           "line-width": 5,
           "line-opacity": casingOpacity,
         },
@@ -1421,11 +1422,11 @@ export function WorkbenchGlobeMap({
         map,
         "globe-aoi",
         "globe-aoi-fill",
-        cur.aoi,
+        prepareAoiCollectionForProjection(cur.aoi, projectionRef.current),
         {
-          fill: "#eab308",
+          fill: "#0f172a",
           fillOpacity: 0,
-          line: "#facc15",
+          line: "#ffffff",
           width: 2.5,
           lineOpacity: aoiOpacity,
         },
@@ -2073,6 +2074,12 @@ export function WorkbenchGlobeMap({
     pendingZoomTargetRef.current = null;
     const map = mapRef.current;
     if (map && styleReadyRef.current) {
+      const aoiSource = map.getSource("globe-aoi");
+      if (aoiSource?.type === "geojson") {
+        (aoiSource as GeoJSONSource).setData(
+          prepareAoiCollectionForProjection(layersRef.current.aoi, projection) as never,
+        );
+      }
       for (const img of layersRef.current.images) {
         if (img.tileUrlTemplate || !img.url) continue;
         const sourceId = rasterSourceId(img);

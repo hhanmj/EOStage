@@ -4044,6 +4044,12 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
 
 fn application_error_base(error: insar_application_service::ApplicationServiceError) -> ShellError {
     let code = error.code();
+    if let Some((found, supported)) = error.newer_schema_versions() {
+        return ShellError::application_service_with_context(
+            code,
+            format!("found={found};supported={supported}"),
+        );
+    }
     if let insar_application_service::ApplicationServiceError::DemRangeLimitExceeded {
         width,
         height,

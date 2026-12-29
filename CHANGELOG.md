@@ -3,11 +3,14 @@
 ## [0.1.5] - 2026-12-28
 
 ## 概要
-EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜像切换计时与回滚覆盖问题，并为 Sentinel-1 `SLC-BURST` 补齐多轨混选防护、可选 ASF 邻近 Burst 实时查询及全栈配套数据覆盖保障。本次更新同时升级了智能体模型选择器的双卡片切换布局，并提升了卫星底图研究区描边与瓦片覆盖范围的可读性。
+EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜像切换计时、行政区搜索与中文输入法问题、分景明细刷新竞态与下载任务卡片切换闪烁，并为 Sentinel-1 `SLC-BURST` 补齐多轨混选防护、可选 ASF 邻近 Burst 实时查询及全栈配套数据覆盖保障。本次更新同时将研究区边界升级为高对比度纯白线配深炭灰描边、修正 2D/3D 矩形几何投影、解耦下载网络槽与磁盘校验尾阶段，并统一简洁的任务卡片标题。
 
 ## 问题修复
 - **自动更新代理超时与镜像回退体验修复：** 在代理环境下对响应头阶段施加有界超时，在 GitHub 与 GitCode 镜像切换时重置故障转移计时器，收紧发布页链接白名单并在更新弹窗中提供可复制的发布页链接与更诚实的可重试错误提示；同时补充冷启动新版本提醒弹窗（支持查看更新、跳过此版或关闭提示）。
-- **下载目录记忆回滚防护：** 为上次确认下载目录的持久化回滚增加代次围栏，避免迟到的异步回滚写入覆盖用户最新选择的目录。
+- **行政区搜索离线优先、输入法防护与存储降级提示：** 检索中国地名（如「合肥」）时优先使用内置离线地名库而不依赖本地数据库启动；补充中文输入法组词态（IME `isComposing`）防护避免发送未上屏拼音；透传边界服务与存储降级错误上下文并补齐三语提示，同时为桌面端补齐 `dialog:allow-message` 权限。
+- **2D/3D 矩形几何投影修复：** 2D 平面（Mercator）模式下不再对矩形与多边形执行大圆测地加密以保持直线经纬边界；3D 地球（Globe）模式下对矩形东西向边界沿等纬线（平行圈）加密，消除高纬度大范围矩形的异常弧形畸变。
+- **分景明细刷新竞态修复：** 当下载分景完成导致后端任务版本单调前移时，接受更高版本快照并忽略过期旧响应，消除「分景明细刷新失败 [重试]」误报红条。
+- **下载任务创建零闪烁交接与目录回滚防护：** 在真实任务进入列表前保留已标记任务 ID 的占位卡片并在同一渲染帧原子切换（附带 10 秒安全兜底），消除任务卡片先消失再出现的闪烁与高度跳变；同时为上次确认下载目录的持久化回滚增加代次围栏，避免迟到的异步回滚覆盖用户最新选择。
 - **地图左下角图例防裁切：** 调整左下角图例容器贴合文案宽度，避免较宽的中文图例标签被截断。
 
 ## 新功能
@@ -16,17 +19,22 @@ EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜�
 - **配套 DEM / GACOS / 精密轨道覆盖最终重构 `.SAFE` 并集范围：** 扩展配套 DEM、GACOS 与精密轨道规划包络以完整覆盖最终重构 `.SAFE` 栈（含 ASF 自动补全的 ESD 邻近 Burst）的空间与时间并集，并在跨反日界线场景下于最小包裹经度空间展开后拆分为合法的 `[-180, 180]` 请求窗口。
 
 ## 体验优化
+- **下载网络槽与磁盘校验尾阶段解耦：** 在分段与单流下载完成网络传输、进入合并/校验/哈希/落盘阶段时立即释放网络并发槽并提前拉起下一景请求，显著缓解多景批量下载尾部速度骤降为 0 的停顿（任务仍严格等待全部校验完成后再标记完成）。
+- **统一简洁的任务卡片标题：** 全面移除所有任务类型标题中的冗余 `(N个产品)` 后缀（同时自动清理历史任务已落盘的旧后缀），并去重标题与右侧产品类型徽章之间的重复词条。
+- **高对比度纯白研究区描边与统一青色瓦片范围显示：** 将研究区边界升级为纯白主线（`#ffffff`）配深炭灰底衬描边（`#0f172a`）并同步更新图层管理器与左下角图例色点，兼顾浅色与深色底图可读性；同时统一 XYZ 瓦片覆盖范围的青色线框样式并配套精简紧凑的图例标签（`瓦片覆盖范围`）。
 - **智能体模型选择器双卡片布局升级：** 重构模型选择器为顶部对齐的双卡片渠道切换布局，消除切换时的高度跳动；宽屏下支持悬停与点击展开渠道列表、新增「返回」操作，并配备清晰可见的 6px 滚动条。
-- **卫星底图 AOI 白色描边与统一青色瓦片范围显示：** 为研究区边界增加白色描边以提升卫星影像底图上的可见度，统一 XYZ 瓦片覆盖范围的青色线框样式并配套精简紧凑的图例标签（`瓦片覆盖范围`）。
 
 ---
 
 ## Summary
-EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror failover timing, and download-directory rollback races, while adding Sentinel-1 `SLC-BURST` multi-track subfolder isolation, opt-in live ASF adjacent-burst lookup, and full-union companion planning envelopes. It also introduces a zero-jump dual-card assistant model picker and sharper map AOI/tile-extent visuals over satellite basemaps.
+EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror failover timing, administrative boundary search and IME handling, download detail refresh races, and optimistic task-card handoff flicker, while adding Sentinel-1 `SLC-BURST` multi-track subfolder isolation, opt-in live ASF adjacent-burst lookup, and full-union companion planning envelopes. It also upgrades AOI outlines to pure white with deep charcoal casing, fixes 2D/3D rectangle geometry, decouples network transfer slots from disk verification tails, unifies task card titles, and introduces a zero-jump dual-card assistant model picker.
 
 ## Bug Fixes
 - **Auto-updater proxy timeout and mirror failover:** Bounded response-header timeouts under proxies, reset failover timers when switching between GitHub and GitCode mirrors, enforced a strict release URL allowlist with copyable manual Release links, delivered honest retryable error messages, and added a cold-start update notification toast (with view, skip, and dismiss actions).
-- **Download directory persistence rollback fence:** Added an epoch fence to last-download-directory rollback writes so late asynchronous failures cannot overwrite a newer user selection.
+- **Offline-first boundary search, IME guard, and store-downgrade clarity:** Consulted the bundled China gazetteer before opening the local task store so domestic city searches work independently of store initialization, guarded `onChange` queries during IME composition, preserved diagnostic context with trilingual messages for boundary provider and newer-schema database errors, and added `dialog:allow-message` ACL permission.
+- **2D/3D rectangle geometry fix:** Skipped great-circle geodesic densification in 2D Mercator mode so rectangles and polygons keep straight edges, and densified east-west rectangle edges along constant-latitude parallels in 3D globe mode to prevent bowing distortion.
+- **Scene detail refresh race fix:** Accepted monotonic forward revisions when a burst or scene completes mid-flight and silently ignored strictly older responses, eliminating spurious scene-detail refresh failure banners.
+- **Zero-flicker download card handoff and directory rollback fence:** Held `createdTaskId`-stamped placeholder cards until reconciliation atomically swaps in the real task row (with a 10-second safety fallback), aligned compact placeholder sizing, and added an epoch fence to last-download-directory rollback writes so late failures cannot overwrite newer selections.
 - **Bottom-left map legend label clipping:** Tightened the bottom-left legend container to hug content so wide localized legend labels are no longer clipped.
 
 ## New Features
@@ -35,8 +43,10 @@ EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror
 - **Full-union companion DEM / GACOS / Orbit planning envelopes:** Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial and temporal union of the final reconstructed `.SAFE` stack (including ASF-added ESD neighbors) and wrapped antimeridian AOIs cleanly back into valid `[-180, 180]` capability windows.
 
 ## Improvements
+- **Decoupled download network slots from disk verification:** Released the active network transfer slot as soon as bytes finish and an item enters the merge/verify/hash/promote tail phase (with bounded verifying accounting) so queued scenes start immediately while task completion still waits for verification to finish.
+- **Unified deduplicated task card titles:** Removed redundant `(N products)` suffixes across all task types (and stripped legacy persisted suffixes on render) and deduplicated trailing product tokens that duplicate the adjacent product pill.
+- **High-contrast white AOI outline with dark casing and unified cyan XYZ tile extent:** Upgraded AOI outlines to pure white (`#ffffff`) over deep charcoal casing (`#0f172a`) with matching layer-manager and legend swatches, unified the cyan XYZ tile coverage extent styling, and paired it with a compact, tight legend label (`Tile coverage extent`).
 - **Dual-card assistant model picker layout:** Reworked the model picker into a top-aligned dual-card provider switching layout with zero-jump height stability, hover/click expansion on wide screens, a Back control, and a visible 6px scrollbar.
-- **AOI white casing and unified cyan XYZ tile extent:** Added white casing beneath study-area outlines for clarity over satellite basemaps, unified the cyan XYZ tile coverage extent styling, and paired it with a compact, tight legend label (`Tile coverage extent`).
 
 [完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.4...v0.1.5)
 

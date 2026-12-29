@@ -4326,6 +4326,9 @@ impl ProductionDownloadWorker {
                     );
                 }
             }
+            TransferUpdate::EnterVerifying { .. } => {
+                crate::scheduler::notify_current_item_verifying();
+            }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
                     .transfer_activity

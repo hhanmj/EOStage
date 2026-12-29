@@ -640,7 +640,9 @@ impl DirectTransferFacade {
                         });
                         pending_delta = 0;
                     }
-                    TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
+                    TransferUpdate::BodyStopped { .. }
+                    | TransferUpdate::EnterVerifying { .. }
+                    | TransferUpdate::StallReconnect { .. } => {}
                 },
             );
             if pending_delta > 0 {

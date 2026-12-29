@@ -1489,6 +1489,13 @@ export function taskDataChannelLabel(provider: string | null | undefined): strin
 /**
  * 将底层原始数据集代号（如 COP30、bhoonidhi_sband_products、内部点号 ID）规范化为人类可读名称。
  */
+const LEGACY_PRODUCT_COUNT_SUFFIX_RE =
+  /\s*\(\d+\s*(?:个产品|products?|個のプロダクト)\)$/i;
+
+export function stripLegacyProductCountSuffix(rawTitle: string): string {
+  return rawTitle.replace(LEGACY_PRODUCT_COUNT_SUFFIX_RE, "").trim();
+}
+
 export function normalizeTaskDisplayName(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
@@ -1505,7 +1512,7 @@ export function normalizeTaskDisplayName(
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
   }
-  const rawName = (task?.name || "").trim();
+  const rawName = stripLegacyProductCountSuffix((task?.name || "").trim());
   const fallbackDs = (task?.dataset || "").trim();
   const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
   if (!rawName || (task?.category === "dem_convert" && rawName === "SAR 影像")) {

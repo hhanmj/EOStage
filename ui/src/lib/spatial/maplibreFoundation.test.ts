@@ -10,8 +10,12 @@ import {
   computeGeodesicAreaSqKm,
   computeSphericalCentroid,
   densifyGeodesicSegment,
+  densifyParallelRectRing,
   formatGeodesicArea,
   greatCircleAngleDeg,
+  isAxisAlignedRectRing,
+  prepareAoiCollectionForProjection,
+  prepareAoiGeometryForProjection,
   prepareGlobeGeometry,
 } from "./maplibreGeometry.ts";
 import {
@@ -96,6 +100,38 @@ test("prepareGlobeGeometry densifies edges >5 deg and splits antimeridian-crossi
       assert.ok(lon! >= -180 && lon! <= 180, `lon out of RFC 7946 bounds: ${lon}`);
     }
   }
+});
+
+test("prepareAoiGeometryForProjection keeps straight edges in 2D mercator and constant parallels on 3D globe", () => {
+  const rect = {
+    type: "Polygon" as const,
+    coordinates: [[[0, 45], [30, 45], [30, 60], [0, 60], [0, 45]]],
+  };
+  assert.equal(isAxisAlignedRectRing(rect.coordinates[0]!), true);
+  assert.deepEqual(prepareAoiGeometryForProjection(rect, "mercator"), rect);
+
+  const globeRect = prepareAoiGeometryForProjection(rect, "globe", 5);
+  assert.equal(globeRect.type, "Polygon");
+  if (globeRect.type !== "Polygon") throw new Error("expected Polygon");
+  const ring = globeRect.coordinates[0]!;
+  assert.ok(ring.length > 5, "globe rectangle edges must be densified");
+  // Every vertex along north/south edges stays strictly on lat=60 or lat=45 (no great-circle bowing).
+  const southEdge = ring.filter((p) => Math.abs(Number(p[1]) - 45) < 1e-9);
+  const northEdge = ring.filter((p) => Math.abs(Number(p[1]) - 60) < 1e-9);
+  assert.ok(southEdge.length >= 6, `expected parallel south edge, got ${southEdge.length}`);
+  assert.ok(northEdge.length >= 6, `expected parallel north edge, got ${northEdge.length}`);
+  assert.equal(ring.length - 1, 18, "30x15 rect at 5deg step must yield 18 perimeter segments");
+  for (const [, lat] of ring) {
+    assert.ok(lat! >= 45 - 1e-9 && lat! <= 60 + 1e-9, `unexpected great-circle bowing lat=${lat}`);
+  }
+  const direct = densifyParallelRectRing(0, 45, 30, 60, 5);
+  assert.deepEqual(ring, direct);
+
+  const col = prepareAoiCollectionForProjection(
+    { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: rect }] },
+    "mercator",
+  );
+  assert.deepEqual(col.features[0]?.geometry, rect);
 });
 
 test("geodesic area, spherical centroid, and bbox span handle equator, high-lat, and dateline", () => {

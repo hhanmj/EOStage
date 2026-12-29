@@ -1424,18 +1424,98 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
     assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
   });
 
-  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  // Strictly older revision 1 returned when expecting revision 3 is silently ignored without flashing an error banner or rendering stale data.
   mode = "wrong_rev";
   view.rerender(
     <I18nProvider>
       <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
     </I18nProvider>,
   );
-  await waitFor(() => {
-    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
-    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
-    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
   });
+  assert.equal(view.queryByTestId("scene-page-refresh-error"), null);
+  assert.equal(view.queryByText("STALE_REV_SCENE"), null);
+  assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
+});
+
+test("DownloadTaskRow accepts monotonic forward page.revision === revision + 1 without flashing refresh error", async () => {
+  const baseTask: ApplicationTask = {
+    task_id: "task-forward-rev",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    output_dir: "/tmp/s1-forward-rev",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+    done_bytes: 100,
+    total_bytes: 1_000,
+    scene_items: [],
+  };
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => ({
+        ok: true,
+        page: {
+          task_id: "task-forward-rev",
+          revision: 2,
+          page_index: 0,
+          page_size: 100,
+          total_count: 1,
+          source_total_bytes: 1_000,
+          network_bytes_received: 500,
+          items: [
+            {
+              ordinal: 0,
+              item: {
+                item_id: "burst-forward-1",
+                provider_id: "asf.catalog",
+                display_name: "BURST_FORWARD_REV2",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 500,
+              total_bytes: 500,
+              source_total_bytes: 500,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: "/tmp/s1-forward-rev/BURST_FORWARD_REV2.tiff",
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("BURST_FORWARD_REV2") !== null);
+  });
+  assert.equal(view.queryByTestId("scene-page-refresh-error"), null);
 });
 
 test("TaskDetailView keyed switch avoids cross-task flash and terminal refresh failure surfaces error + retry", async () => {

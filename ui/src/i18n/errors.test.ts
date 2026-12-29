@@ -55,11 +55,26 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(guest_free_disabled, "管理员暂时关闭了免费模型访问");
   assert.equal(guest_free_unconfigured, "免费模型访问尚未完成服务端配置");
   assert.equal(guest_vision_unavailable, "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试");
-  const { ASF_QUERY_INVALID, ...bridge } = zh.bridge;
+  const {
+    ASF_QUERY_INVALID,
+    V3_STORE_SCHEMA_NEWER,
+    BOUNDARY_PROVIDER_UNAVAILABLE,
+    BOUNDARY_PROVIDER_HTTP_ERROR,
+    BOUNDARY_PROVIDER_RATE_LIMITED,
+    BOUNDARY_PROVIDER_NON_DATA_RESPONSE,
+    BOUNDARY_PROVIDER_CONFIGURATION_INVALID,
+    ...bridge
+  } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
   assert.equal(ASF_QUERY_INVALID, "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。");
+  assert.ok(V3_STORE_SCHEMA_NEWER.includes("更高版本的 EOStage"));
+  assert.ok(BOUNDARY_PROVIDER_UNAVAILABLE.length > 0);
+  assert.ok(BOUNDARY_PROVIDER_HTTP_ERROR.length > 0);
+  assert.ok(BOUNDARY_PROVIDER_RATE_LIMITED.length > 0);
+  assert.ok(BOUNDARY_PROVIDER_NON_DATA_RESPONSE.length > 0);
+  assert.ok(BOUNDARY_PROVIDER_CONFIGURATION_INVALID.length > 0);
   assert.equal(Object.keys(zh.explanations).length, 35);
-  assert.equal(Object.keys(zh.bridge).length, 258);
+  assert.equal(Object.keys(zh.bridge).length, 264);
 });
 
 test("zh-CN explainErrorCode, formatErrorWithCode and explainActionError match previous output for every code", () => {

@@ -589,6 +589,7 @@ pub enum TransferUpdate {
     BodyStarted { attempt: u32, bytes_completed: u64 },
     Progress(TransferProgress),
     BodyStopped { attempt: u32 },
+    EnterVerifying { attempt: u32 },
     StallReconnect { attempt: u32 },
     ThroughputStalled { attempt: u32, bytes_completed: u64 },
 }
@@ -6796,6 +6797,7 @@ impl HttpTransfer {
             }
             promotion_sha256.finalize_hex()
         } else {
+            progress(TransferUpdate::EnterVerifying { attempt });
             verify_and_hash_part(
                 &part_path(&request.destination),
                 checksum,
@@ -8163,6 +8165,7 @@ impl HttpTransfer {
         }
 
         if !did_preallocate {
+            progress(TransferUpdate::EnterVerifying { attempt });
             merge_segment_temp_files_sequential(
                 &request.destination,
                 &snapshot.segments,
@@ -8170,6 +8173,8 @@ impl HttpTransfer {
                 cancelled,
             )
             .map_err(AttemptError::file)?;
+        } else {
+            progress(TransferUpdate::EnterVerifying { attempt });
         }
 
         let promotion_sha256 = verify_and_hash_part(

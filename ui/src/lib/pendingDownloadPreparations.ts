@@ -20,6 +20,9 @@ export type TaskOutputRef = { task_id: string; revision: number };
 /** Threshold (ms) after which a still-spinning `preparing` card exposes a manual dismiss escape hatch. */
 export const PREPARATION_MANUAL_DISMISS_AFTER_MS = 15_000;
 
+/** Bounded safety fallback (ms) for removing a `createdTaskId`-stamped placeholder if the task is filtered/archived. */
+export const PREPARATION_HANDOFF_TIMEOUT_MS = 10_000;
+
 export interface DesktopPendingDownloadPreparation {
   id: string;
   title: string;
@@ -30,6 +33,7 @@ export interface DesktopPendingDownloadPreparation {
   status: "preparing" | "failed";
   createdAtMs?: number;
   createdTaskId?: string | null;
+  createdTaskStampedAtMs?: number | null;
   sourceBatchId?: string | null;
   baselineTaskIds?: readonly string[];
   resourceId?: string | null;
@@ -183,12 +187,35 @@ export function shouldReconcilePendingPreparation(
  * task claiming so a single newly arrived task can never clear multiple
  * concurrent preparation cards targeting the same `(outputRoot, dataset)`.
  */
+export function stampPendingPreparationCreatedTask(
+  preparations: readonly DesktopPendingDownloadPreparation[],
+  prepId: string,
+  taskId: string,
+  stampedAtMs = Date.now(),
+): DesktopPendingDownloadPreparation[] {
+  const cleanTaskId = taskId.trim();
+  if (!cleanTaskId) return preparations as DesktopPendingDownloadPreparation[];
+  let changed = false;
+  const next = preparations.map((item) => {
+    if (item.id !== prepId) return item;
+    changed = true;
+    return {
+      ...item,
+      phase: "committing" as const,
+      createdTaskId: cleanTaskId,
+      createdTaskStampedAtMs: stampedAtMs,
+    };
+  });
+  return changed ? next : (preparations as DesktopPendingDownloadPreparation[]);
+}
+
 export function reconcilePendingPreparations(
   preparations: readonly DesktopPendingDownloadPreparation[],
   tasks: readonly ApplicationTask[],
   externallyClaimedTaskIds?: ReadonlySet<string>,
+  nowMs = Date.now(),
 ): DesktopPendingDownloadPreparation[] {
-  if (preparations.length === 0 || tasks.length === 0) {
+  if (preparations.length === 0) {
     return preparations as DesktopPendingDownloadPreparation[];
   }
   const preparingItems = preparations.filter((item) => item.status === "preparing");
@@ -203,31 +230,39 @@ export function reconcilePendingPreparations(
   for (const prep of preparingItems) {
     const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
     if (!explicitTaskId) continue;
-    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+    const matchedTaskId =
+      tasks.length > 0 ? findReconcilableTaskId(prep, tasks, claimedTaskIds) : null;
     if (matchedTaskId) {
       claimedTaskIds.add(matchedTaskId);
       newlyClaimedTaskIds.push(matchedTaskId);
+      reconciledPrepIds.add(prep.id);
+    } else if (
+      typeof prep.createdTaskStampedAtMs === "number" &&
+      nowMs - prep.createdTaskStampedAtMs >= PREPARATION_HANDOFF_TIMEOUT_MS
+    ) {
       reconciledPrepIds.add(prep.id);
     }
   }
 
-  const heuristicItems = preparingItems
-    .filter((prep) => {
-      const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
-      return !explicitTaskId && !reconciledPrepIds.has(prep.id);
-    })
-    .slice()
-    .sort(
-      (a, b) =>
-        (a.createdAtMs ?? Number.POSITIVE_INFINITY) - (b.createdAtMs ?? Number.POSITIVE_INFINITY),
-    );
+  if (tasks.length > 0) {
+    const heuristicItems = preparingItems
+      .filter((prep) => {
+        const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+        return !explicitTaskId && !reconciledPrepIds.has(prep.id);
+      })
+      .slice()
+      .sort(
+        (a, b) =>
+          (a.createdAtMs ?? Number.POSITIVE_INFINITY) - (b.createdAtMs ?? Number.POSITIVE_INFINITY),
+      );
 
-  for (const prep of heuristicItems) {
-    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
-    if (matchedTaskId) {
-      claimedTaskIds.add(matchedTaskId);
-      newlyClaimedTaskIds.push(matchedTaskId);
-      reconciledPrepIds.add(prep.id);
+    for (const prep of heuristicItems) {
+      const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+      if (matchedTaskId) {
+        claimedTaskIds.add(matchedTaskId);
+        newlyClaimedTaskIds.push(matchedTaskId);
+        reconciledPrepIds.add(prep.id);
+      }
     }
   }
 
@@ -372,7 +407,10 @@ export function runDedicatedDownloadPreparation(
         return false;
       }
       options.setPendingPreparations((prev) =>
-        prev.filter((item) => item.id !== options.prepId),
+        prev.filter((item) => {
+          if (item.id !== options.prepId) return true;
+          return typeof item.createdTaskId === "string" && item.createdTaskId.trim().length > 0;
+        }),
       );
       options.onSuccess();
       return true;
@@ -402,7 +440,12 @@ export function runDedicatedDownloadPreparation(
     } finally {
       if (!prepSettledAsFailed && options.isMounted()) {
         options.setPendingPreparations((prev) =>
-          prev.filter((item) => !(item.id === options.prepId && item.status === "preparing")),
+          prev.filter((item) => {
+            if (item.id !== options.prepId || item.status !== "preparing") return true;
+            // Preserve placeholders stamped with createdTaskId so reconciliation
+            // hands off atomically when the real task row mounts (zero flicker).
+            return typeof item.createdTaskId === "string" && item.createdTaskId.trim().length > 0;
+          }),
         );
       }
       if (options.isMounted()) {

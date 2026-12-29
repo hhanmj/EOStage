@@ -221,6 +221,40 @@ impl BoundaryService {
         }
     }
 
+    pub(crate) fn try_local_gazetteer_search(
+        &self,
+        request: &AdminBoundarySearchRequest,
+    ) -> Result<Option<AdminBoundarySearchResult>, ApplicationServiceError> {
+        let query = request.query.trim();
+        let province = request.province.trim();
+        let city = request.city.trim();
+        let district = request.district.trim();
+        if query.is_empty()
+            || !is_national(province)
+            || !is_unrestricted(city)
+            || !is_unrestricted(district)
+        {
+            return Ok(None);
+        }
+        if resolve_free_text_admin_alias(query).is_some()
+            || china_province_for_text(query).is_some()
+        {
+            return Ok(None);
+        }
+        let limit = request.limit.unwrap_or(8).clamp(1, MAX_RESULTS);
+        let matches = search_china_gazetteer(query, limit)?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AdminBoundarySearchResult {
+            ok: true,
+            query: request.query.clone(),
+            provider: "datav".to_owned(),
+            warning: None,
+            results: matches,
+        }))
+    }
+
     pub(crate) fn search(
         &self,
         request: &AdminBoundarySearchRequest,

@@ -3153,7 +3153,7 @@ function WorkbenchMapComponent({
         swipeEligible: false,
         status: "ready",
         capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: translateNow("panels.map.customAoi"), color: "#facc15" }] },
+        legend: { items: [{ label: translateNow("panels.map.customAoi"), color: "#ffffff", borderColor: "#0f172a" }] },
         source: { bbox: aoiBbox },
       });
     }
@@ -3744,7 +3744,7 @@ function WorkbenchMapComponent({
     if (aoiOverlayRendered) {
       items.push({
         key: "aoi",
-        dot: <span className="w-2 h-2 rounded-full bg-[#eab308] ring-1 ring-amber-700/60 shrink-0" />,
+        dot: <span className="w-2 h-2 rounded-full bg-white ring-1 ring-[#0f172a] shrink-0" />,
         label: t("panels.map.legendAoiBoundary"),
       });
     }
@@ -5492,8 +5492,8 @@ function WorkbenchMapComponent({
             </span>
             {geodataOverlayToggleChip}
             {aoiOverlayRendered && (
-              <span className="hidden shrink-0 items-center gap-1 text-amber-700 md:inline-flex dark:text-amber-300">
-                <span className="h-2 w-2 rounded-full bg-[#eab308]" />
+              <span className="hidden shrink-0 items-center gap-1 text-sp-text md:inline-flex">
+                <span className="h-2 w-2 rounded-full bg-white ring-1 ring-[#0f172a]" />
                 {t("panels.map.legendAoiBoundary")}
               </span>
             )}

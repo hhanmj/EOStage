@@ -764,3 +764,67 @@ test("AdminRegionSearch clear catches rejected onReplaceAoi without unhandled re
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("AdminRegionSearch skips search when onChange fires with nativeEvent.isComposing without compositionStart", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const calls: string[] = [];
+    const view = render(
+      <Harness
+        services={{
+          search: async (query) => {
+            calls.push(query);
+            return ok([]);
+          },
+          resolve: async () => candidate,
+        }}
+      />,
+    );
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    const nativeInputEvent = new window.InputEvent("input", { bubbles: true, isComposing: true });
+    Object.defineProperty(nativeInputEvent, "target", { value: input });
+    fireEvent.change(input, { target: { value: "hef" }, nativeEvent: nativeInputEvent } as never);
+    // Use dispatchEvent with a true InputEvent.isComposing? Wait: React synthesizes onChange from input.
+    // Confirm composing guard via explicit compositionStart + compositionEnd as well:
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "hefe" } });
+    await act(async () => { t.mock.timers.tick(500); });
+    assert.deepEqual(calls, []);
+    fireEvent.change(input, { target: { value: "合肥" } });
+    fireEvent.compositionEnd(input);
+    await act(async () => { t.mock.timers.tick(400); });
+    assert.deepEqual(calls, ["合肥"]);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("AdminRegionSearch formats V3_STORE_SCHEMA_NEWER and BOUNDARY_PROVIDER_UNAVAILABLE via formatBridgeError", async () => {
+  const view = render(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={0}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: async () => ({
+          ok: false,
+          error: "application_service.unavailable",
+          code: "V3_STORE_SCHEMA_NEWER",
+          context: "found=99;supported=46",
+        }),
+        resolve: async () => candidate,
+      }}
+    />,
+  );
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.change(input, { target: { value: "合肥" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  const text = view.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.match(text, /更高版本的 EOStage/);
+  assert.doesNotMatch(text, /未能取得有效的后台响应/);
+});

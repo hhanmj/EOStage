@@ -369,6 +369,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       layer.legend.items?.[0]?.color ??
       layer.legend.continuous?.palette?.[layer.legend.continuous.palette.length - 1] ??
       "#94a3b8";
+    const swatchBorderColor = layer.legend.items?.[0]?.borderColor;
 
     return (
       <section
@@ -454,7 +455,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           ) : (
             <span
               className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/10"
-              style={{ background: swatchColor, opacity: effectivelyVisible ? 1 : 0.35 }}
+              style={{
+                background: swatchColor,
+                border: swatchBorderColor ? `1px solid ${swatchBorderColor}` : undefined,
+                opacity: effectivelyVisible ? 1 : 0.35,
+              }}
             />
           )}
 

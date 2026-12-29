@@ -132,12 +132,12 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
       assert.ok(casingLayer, `${label}: globe-aoi-fill-casing must exist`);
       assert.ok(outlineLayer, `${label}: globe-aoi-fill-outline must exist`);
 
-      assert.equal(casingLayer.paint["line-color"], "#ffffff");
+      assert.equal(casingLayer.paint["line-color"], "#0f172a");
       assert.equal(casingLayer.paint["line-width"], 5);
       assert.equal(casingLayer.layout["line-join"], "round");
       assert.equal(casingLayer.layout["line-cap"], "round");
 
-      assert.equal(outlineLayer.paint["line-color"], "#facc15");
+      assert.equal(outlineLayer.paint["line-color"], "#ffffff");
       assert.equal(outlineLayer.paint["line-width"], 2.5);
       assert.equal(outlineLayer.layout["line-join"], "round");
       assert.equal(outlineLayer.layout["line-cap"], "round");
@@ -149,7 +149,7 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
         globe.state.paints.get("globe-aoi-fill-outline:line-opacity") ??
         outlineLayer.paint["line-opacity"];
       assert.ok(
-        Math.abs(Number(casingOpacity) - 0.85 * expectedOpacity) < 1e-6,
+        Math.abs(Number(casingOpacity) - 0.88 * expectedOpacity) < 1e-6,
         `${label}: casing opacity ${casingOpacity} must scale with ${expectedOpacity}`,
       );
       assert.ok(

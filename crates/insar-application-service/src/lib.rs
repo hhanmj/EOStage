@@ -2907,6 +2907,13 @@ pub enum ApplicationServiceError {
 }
 
 impl ApplicationServiceError {
+    pub fn newer_schema_versions(&self) -> Option<(i64, i64)> {
+        match self {
+            Self::Store(StoreError::NewerSchema { found, supported }) => Some((*found, *supported)),
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Gacos(error) => error.code(),

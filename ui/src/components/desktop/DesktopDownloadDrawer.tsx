@@ -1242,7 +1242,7 @@ export function DesktopDownloadDrawer({
                       <div
                         key={prep.id}
                         data-download-preparation-card={prep.id}
-                        className="rounded-card border border-sp-line bg-sp-card px-4 py-3 space-y-2"
+                        className="rounded-card border border-sp-line bg-sp-card px-3 py-2 space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0 flex-1">

@@ -3,7 +3,7 @@ import { AlertTriangle, Bookmark, History, Layers, Loader2, Plus, RotateCcw, Sea
 import { useI18n, type t as I18nTranslateFn } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "@/lib/bridge";
-import { searchAdminBoundaries, resolveAdminBoundary, normalizeMergedAoiGeometry } from "@/lib/bridge";
+import { formatBridgeError, searchAdminBoundaries, resolveAdminBoundary, normalizeMergedAoiGeometry } from "@/lib/bridge";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AdminBoundaryModal } from "./AdminBoundaryModal";
@@ -228,7 +228,11 @@ export function AdminRegionSearch({
         : [];
       setCandidates(filtered);
       if (searchEpoch === errorEpochRef.current) {
-        setError(result.ok ? null : result.error || t("mapWorkbench.admin.inlineSearchFailed"));
+        setError(
+          result.ok
+            ? null
+            : formatBridgeError(result) || t("mapWorkbench.admin.inlineSearchFailed"),
+        );
       }
       setLoading(false);
     });
@@ -663,9 +667,17 @@ export function AdminRegionSearch({
               setHistoryList(getAoiSearchHistory());
             }}
             onChange={(event) => {
-              setDraft(event.target.value);
+              const nextValue = event.target.value;
+              const isComposing =
+                composing.current
+                || Boolean((event.nativeEvent as { isComposing?: boolean } | undefined)?.isComposing);
+              setDraft(nextValue);
               if (historyOpen) setHistoryOpen(false);
-              scheduleSearch(event.target.value);
+              if (isComposing) {
+                if (timer.current) clearTimeout(timer.current);
+                return;
+              }
+              scheduleSearch(nextValue);
             }}
             onCompositionStart={() => {
               composing.current = true;

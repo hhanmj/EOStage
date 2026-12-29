@@ -1305,3 +1305,53 @@ test("reconcilePendingPreparations isolates explicit and heuristic overlap acros
     "externallyClaimedTaskIds must prevent heuristic card from claiming task-s2-1",
   );
 });
+
+test("reconcilePendingPreparations holds createdTaskId placeholder until task arrives or safety timeout fires", async () => {
+  const { stampPendingPreparationCreatedTask, PREPARATION_HANDOFF_TIMEOUT_MS } = await import(
+    "../../lib/pendingDownloadPreparations"
+  );
+  const prep = {
+    id: "prep-handoff-1",
+    title: "Sentinel-1",
+    count: 2,
+    outputRoot: "/tmp/out-handoff",
+    status: "preparing" as const,
+    createdAtMs: 1_000,
+    baselineTaskIds: [],
+  };
+  const stamped = stampPendingPreparationCreatedTask([prep], prep.id, "task-handoff-1", 2_000);
+  assert.equal(stamped[0]?.createdTaskId, "task-handoff-1");
+  assert.equal(stamped[0]?.phase, "committing");
+  assert.equal(stamped[0]?.createdTaskStampedAtMs, 2_000);
+
+  // While the real task is not in c1Tasks yet and within timeout, keep placeholder mounted (zero blank gap).
+  const held = reconcilePendingPreparations(stamped, [], undefined, 2_500);
+  assert.equal(held.length, 1);
+
+  // Once the real task arrives in c1Tasks, reconcile removes the placeholder atomically.
+  const arrivedTask = {
+    task_id: "task-handoff-1",
+    revision: 1,
+    category: "scene_download" as const,
+    name: "Sentinel-1",
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    output_dir: "/tmp/out-handoff",
+    status: "queued" as const,
+    done_bytes: 0,
+    total_bytes: 100,
+    created_at: "2026-12-29T00:00:00Z",
+    updated_at: "2026-12-29T00:00:00Z",
+  };
+  const cleared = reconcilePendingPreparations(held, [arrivedTask as never], undefined, 2_600);
+  assert.equal(cleared.length, 0);
+
+  // Bounded safety timeout clears stamped placeholder if the created task is filtered/archived.
+  const timedOut = reconcilePendingPreparations(
+    stamped,
+    [],
+    undefined,
+    2_000 + PREPARATION_HANDOFF_TIMEOUT_MS,
+  );
+  assert.equal(timedOut.length, 0);
+});
