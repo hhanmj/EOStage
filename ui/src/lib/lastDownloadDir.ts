@@ -440,8 +440,10 @@ export function rollbackLastDownloadDirIfEpoch(
       const ancestor = optimisticChain[ancestorIdx];
       const restoreDir = nonTemporaryOutputDir(ancestor.dir);
       optimisticChain.length = ancestorIdx + 1;
-      // Never keep the rolled-back directory as a validated fallback if restoring fails.
+      // Never keep the rolled-back directory as a validated fallback if restoring fails,
+      // and fence any late persistence resolution for the rolled-back write epoch.
       lastValidatedDir = "";
+      lastValidatedEpoch = Math.max(lastValidatedEpoch, hydrationEpoch);
       const restored = rememberLastDownloadDirInternal(restoreDir, persistDesktop, {
         preserveOptimisticChain: true,
       });
@@ -459,6 +461,7 @@ export function rollbackLastDownloadDirIfEpoch(
       !rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(cleanRootPrev))
     ) {
       lastValidatedDir = "";
+      lastValidatedEpoch = Math.max(lastValidatedEpoch, hydrationEpoch);
       rememberLastDownloadDirInternal(cleanRootPrev, persistDesktop, {
         preserveOptimisticChain: false,
       });
@@ -476,8 +479,10 @@ export function rollbackLastDownloadDirIfEpoch(
     cleanPrev &&
     !rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(cleanPrev))
   ) {
-    // Never keep the rolled-back directory as a validated fallback if restoring previousDir fails.
+    // Never keep the rolled-back directory as a validated fallback if restoring previousDir fails,
+    // and fence any late persistence resolution for the rolled-back write epoch.
     lastValidatedDir = "";
+    lastValidatedEpoch = Math.max(lastValidatedEpoch, hydrationEpoch);
     rememberLastDownloadDirInternal(cleanPrev, persistDesktop, {
       preserveOptimisticChain: false,
     });

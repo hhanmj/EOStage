@@ -141,12 +141,12 @@ fn gacos_sentinel1_source_batch(batch: &FrozenSearchBatch) -> bool {
         })
 }
 
-fn gacos_scenes_from_source_batch(
-    batch: &FrozenSearchBatch,
+fn gacos_scenes_from_candidates(
+    candidates: &[&insar_core::SnapshotItem],
 ) -> Result<Vec<Value>, ApplicationServiceError> {
-    batch
-        .candidates
+    candidates
         .iter()
+        .copied()
         .map(|candidate| {
             let scene_id = gacos_snapshot_scene_id(candidate)
                 .ok_or_else(|| invalid("GACOS Sentinel-1 source candidate is missing scene_id"))?;
@@ -959,7 +959,11 @@ impl ApplicationService {
         let envelope = super::wrapped_aoi_envelope(&authoritative.geometry)
             .ok_or_else(|| invalid("GACOS AOI cannot derive request windows"))?;
         super::validate_capability_windows(&envelope.request_windows)?;
-        let processing_windows = envelope
+        let mut effective_west = envelope.display_west;
+        let mut effective_east = envelope.display_east;
+        let mut effective_south = envelope.south;
+        let mut effective_north = envelope.north;
+        let mut processing_windows = envelope
             .request_windows
             .iter()
             .map(super::capability_window_value)
@@ -1059,10 +1063,102 @@ impl ApplicationService {
         } else {
             None
         };
+        let mut extra_scene_bboxes: Vec<[f64; 4]> = Vec::new();
+        let mut effective_selected_id_set = selected_id_set.clone();
         let (scenes, source_scope_all, source_batch_candidate_count) = if let Some(source_batch) =
             source_batch.as_ref()
         {
-            let source_scenes = gacos_scenes_from_source_batch(source_batch)?;
+            let mut validated_extra_scenes: Vec<(String, Value, Option<[f64; 4]>, String)> =
+                Vec::new();
+            let mut seen_extra_ids: BTreeSet<String> = BTreeSet::new();
+            let explicit_extra_iter = object
+                .get("extra_scenes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            let marked_esd_iter = object
+                .get("scenes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|scene| {
+                    scene
+                        .get(insar_core::S1_ESD_ASF_NEIGHBOR_KEY)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                });
+            for raw_extra in explicit_extra_iter.chain(marked_esd_iter) {
+                let extra_obj = raw_extra
+                    .as_object()
+                    .ok_or_else(|| invalid("GACOS extra_scenes entries must be JSON objects"))?;
+                let scene_id = extra_obj
+                    .get("scene_id")
+                    .or_else(|| extra_obj.get("product_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| invalid("GACOS extra ESD scene requires a non-empty scene_id"))?
+                    .to_owned();
+                if !scene_id.starts_with("S1") || !scene_id.ends_with("-BURST") {
+                    return Err(invalid(
+                        "GACOS extra_scenes only accepts valid Sentinel-1 Burst ESD neighbors",
+                    ));
+                }
+                let anchor_id = extra_obj
+                    .get("anchor_source_item_id")
+                    .or_else(|| extra_obj.get(insar_core::S1_ESD_ANCHOR_SOURCE_ITEM_ID_KEY))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        invalid("GACOS extra ESD scene requires a non-empty anchor_source_item_id")
+                    })?
+                    .to_owned();
+                let acq_dt = extra_obj
+                    .get("acquisition_datetime")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let date_only = extra_obj
+                    .get("date")
+                    .or_else(|| extra_obj.get("acquisition_date"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                if acq_dt.is_none() && date_only.is_none() {
+                    return Err(invalid(
+                        "GACOS extra ESD scene requires acquisition_datetime or date",
+                    ));
+                }
+                if !seen_extra_ids.insert(scene_id.clone()) {
+                    continue;
+                }
+                let mut normalized = Map::new();
+                normalized.insert("scene_id".to_owned(), Value::String(scene_id.clone()));
+                if let Some(dt) = acq_dt {
+                    normalized.insert(
+                        "acquisition_datetime".to_owned(),
+                        Value::String(dt.to_owned()),
+                    );
+                } else if let Some(d) = date_only {
+                    normalized.insert("date".to_owned(), Value::String(d.to_owned()));
+                }
+                let extra_bbox = extra_obj
+                    .get("footprint_geojson")
+                    .and_then(crate::unified_tasks::extract_geojson_value_bbox)
+                    .or_else(|| {
+                        extra_obj
+                            .get("bbox")
+                            .and_then(crate::unified_tasks::extract_bbox_value)
+                    });
+                validated_extra_scenes.push((
+                    scene_id,
+                    Value::Object(normalized),
+                    extra_bbox,
+                    anchor_id,
+                ));
+            }
+
             let requested_scope = object
                 .get("import_scope")
                 .and_then(Value::as_str)
@@ -1090,9 +1186,99 @@ impl ApplicationService {
                 ));
             }
             if scope == "all" {
-                (source_scenes, true, Some(source_batch.candidates.len()))
+                let predicate: Option<crate::BatchSelectionPredicate> = object
+                    .get("predicate")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        let mut normalized = v.clone();
+                        if let Some(map) = normalized.as_object_mut() {
+                            map.remove("version");
+                        }
+                        serde_json::from_value(normalized)
+                            .map_err(|_| invalid("GACOS predicate is invalid"))
+                    })
+                    .transpose()?;
+                let excluded_set: BTreeSet<String> = object
+                    .get("excluded_item_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let filtered_candidates: Vec<&insar_core::SnapshotItem> = source_batch
+                    .candidates
+                    .iter()
+                    .filter(|candidate| {
+                        if let Some(pred) = predicate.as_ref() {
+                            if !crate::unified_tasks::matches_selection_predicate(candidate, pred) {
+                                return false;
+                            }
+                        }
+                        if excluded_set.contains(&candidate.item_id) {
+                            return false;
+                        }
+                        if let Some(sid) = gacos_snapshot_scene_id(candidate) {
+                            if excluded_set.contains(&sid) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+                for cand in &filtered_candidates {
+                    if let Some(b) = crate::unified_tasks::extract_snapshot_item_bbox(cand) {
+                        extra_scene_bboxes.push(b);
+                    }
+                }
+                let active_anchor_ids: BTreeSet<String> = filtered_candidates
+                    .iter()
+                    .flat_map(|c| {
+                        let mut ids = vec![c.item_id.clone()];
+                        if let Some(sid) = gacos_snapshot_scene_id(c) {
+                            ids.push(sid);
+                        }
+                        ids
+                    })
+                    .collect();
+                let mut merged_scenes = gacos_scenes_from_candidates(&filtered_candidates)?;
+                let mut existing_ids: BTreeSet<String> = merged_scenes
+                    .iter()
+                    .filter_map(|s| {
+                        s.get("scene_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect();
+                for (eid, escene, ebbox, anchor_id) in validated_extra_scenes {
+                    if !active_anchor_ids.contains(&anchor_id) {
+                        return Err(invalid(
+                            "GACOS extra ESD scene anchor_source_item_id is not present in the active matched batch selection",
+                        ));
+                    }
+                    if let Some(b) = ebbox {
+                        extra_scene_bboxes.push(b);
+                    }
+                    if existing_ids.insert(eid) {
+                        merged_scenes.push(escene);
+                    }
+                }
+                (merged_scenes, true, Some(source_batch.candidates.len()))
             } else {
-                let selected_scenes = source_scenes
+                let all_batch_candidates: Vec<&insar_core::SnapshotItem> =
+                    source_batch.candidates.iter().collect();
+                let source_scenes = gacos_scenes_from_candidates(&all_batch_candidates)?;
+                let batch_bbox_by_id: BTreeMap<String, [f64; 4]> = source_batch
+                    .candidates
+                    .iter()
+                    .filter_map(|c| {
+                        let sid = gacos_snapshot_scene_id(c)?;
+                        let b = crate::unified_tasks::extract_snapshot_item_bbox(c)?;
+                        Some((sid, b))
+                    })
+                    .collect();
+                let mut selected_scenes = source_scenes
                     .into_iter()
                     .filter(|scene| {
                         scene
@@ -1101,7 +1287,53 @@ impl ApplicationService {
                             .is_some_and(|id| selected_id_set.contains(id))
                     })
                     .collect::<Vec<_>>();
-                if selected_scenes.len() != selected_ids.len() {
+                for scene in &selected_scenes {
+                    if let Some(sid) = scene.get("scene_id").and_then(Value::as_str) {
+                        if let Some(&b) = batch_bbox_by_id.get(sid) {
+                            extra_scene_bboxes.push(b);
+                        }
+                    }
+                }
+                let active_anchor_ids: BTreeSet<String> = source_batch
+                    .candidates
+                    .iter()
+                    .filter(|c| {
+                        selected_id_set.contains(&c.item_id)
+                            || gacos_snapshot_scene_id(c)
+                                .as_deref()
+                                .is_some_and(|sid| selected_id_set.contains(sid))
+                    })
+                    .flat_map(|c| {
+                        let mut ids = vec![c.item_id.clone()];
+                        if let Some(sid) = gacos_snapshot_scene_id(c) {
+                            ids.push(sid);
+                        }
+                        ids
+                    })
+                    .collect();
+                let mut matched_ids: BTreeSet<String> = selected_scenes
+                    .iter()
+                    .filter_map(|s| {
+                        s.get("scene_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect();
+                for (eid, escene, ebbox, anchor_id) in validated_extra_scenes {
+                    if !active_anchor_ids.contains(&anchor_id) {
+                        return Err(invalid(
+                            "GACOS extra ESD scene anchor_source_item_id is not present in the selected source batch items",
+                        ));
+                    }
+                    if matched_ids.insert(eid.clone()) {
+                        effective_selected_id_set.insert(eid);
+                        selected_scenes.push(escene);
+                        if let Some(b) = ebbox {
+                            extra_scene_bboxes.push(b);
+                        }
+                    }
+                }
+                if !selected_id_set.is_subset(&matched_ids) {
                     return Err(invalid(
                         "GACOS selected_scene_ids are not all present in the frozen source batch",
                     ));
@@ -1121,6 +1353,30 @@ impl ApplicationService {
                 None,
             )
         };
+        if object.get("expand_aoi_to_scenes").and_then(Value::as_bool) == Some(true)
+            && !extra_scene_bboxes.is_empty()
+        {
+            for [w, s, e, n] in &extra_scene_bboxes {
+                let (next_west, next_east) =
+                    expand_longitude_interval_with_scene(effective_west, effective_east, *w, *e);
+                effective_west = next_west;
+                effective_east = next_east;
+                effective_south = effective_south.min(*s);
+                effective_north = effective_north.max(*n);
+            }
+            let expanded_windows = super::buffered_capability_windows(
+                effective_west,
+                effective_east,
+                effective_south,
+                effective_north,
+                0.0,
+            )?;
+            super::validate_capability_windows(&expanded_windows)?;
+            processing_windows = expanded_windows
+                .iter()
+                .map(super::capability_window_value)
+                .collect::<Vec<_>>();
+        }
         let scene_ids = scenes
             .iter()
             .map(|scene| {
@@ -1143,13 +1399,13 @@ impl ApplicationService {
             source_kind == "online_selected"
         };
         if requires_exact_selected_snapshot
-            && (selected_id_set.is_empty() || scene_id_set != selected_id_set)
+            && (effective_selected_id_set.is_empty() || scene_id_set != effective_selected_id_set)
         {
             return Err(invalid(
                 "GACOS online_selected scenes must exactly match the non-empty selected_scene_ids snapshot",
             ));
         }
-        let selected_scenes = if selected_id_set.is_empty() {
+        let selected_scenes = if effective_selected_id_set.is_empty() {
             scenes
         } else {
             scenes
@@ -1158,7 +1414,7 @@ impl ApplicationService {
                     scene
                         .get("scene_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| selected_id_set.contains(id))
+                        .is_some_and(|id| effective_selected_id_set.contains(id))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1203,10 +1459,10 @@ impl ApplicationService {
             .and_then(Value::as_f64)
             .unwrap_or(0.05);
         let request_windows = super::buffered_capability_windows(
-            envelope.display_west,
-            envelope.display_east,
-            envelope.south,
-            envelope.north,
+            effective_west,
+            effective_east,
+            effective_south,
+            effective_north,
             buffer_degrees,
         )?
         .iter()
@@ -1594,6 +1850,34 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
     Ok(json!({"type": "MultiPolygon", "coordinates": polygons}))
 }
 
+fn expand_longitude_interval_with_scene(
+    west: f64,
+    east: f64,
+    scene_west: f64,
+    scene_east: f64,
+) -> (f64, f64) {
+    let unwrapped_scene_east = if scene_west <= scene_east {
+        scene_east
+    } else {
+        scene_east + 360.0
+    };
+    let current_center = (west + east) * 0.5;
+    let scene_center = (scene_west + unwrapped_scene_east) * 0.5;
+    let base_k = ((current_center - scene_center) / 360.0).round() as i32;
+    let mut best = (west, east, f64::INFINITY, i32::MAX);
+    for k in [base_k - 1, base_k, base_k + 1] {
+        let shift = f64::from(k) * 360.0;
+        let cand_west = west.min(scene_west + shift);
+        let cand_east = east.max(unwrapped_scene_east + shift);
+        let width = cand_east - cand_west;
+        let abs_k = k.abs();
+        if width < best.2 || ((width - best.2).abs() < 1e-12 && abs_k < best.3) {
+            best = (cand_west, cand_east, width, abs_k);
+        }
+    }
+    (best.0, best.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService};
@@ -1860,7 +2144,8 @@ mod tests {
 
         let valid_burst = make_batch("asf.catalog", "SLC-BURST", "SLC-BURST");
         assert!(super::gacos_sentinel1_source_batch(&valid_burst));
-        let burst_scenes = super::gacos_scenes_from_source_batch(&valid_burst)
+        let burst_refs: Vec<&_> = valid_burst.candidates.iter().collect();
+        let burst_scenes = super::gacos_scenes_from_candidates(&burst_refs)
             .expect("SLC-BURST scenes should extract cleanly");
         let (burst_times, duplicates, conflicts) =
             super::merged_gacos_scene_times(&burst_scenes, None)
@@ -1892,5 +2177,22 @@ mod tests {
 
         let wrong_provider = make_batch("asf.nasa.earthdata", "SENTINEL-1", "SENTINEL-1");
         assert!(!super::gacos_sentinel1_source_batch(&wrong_provider));
+    }
+
+    #[test]
+    fn expand_longitude_interval_preserves_minimal_wrapped_span() {
+        // New Zealand (166..185) + west-side scene (165..172) + east-side scene (-179..-174)
+        let (w1, e1) = super::expand_longitude_interval_with_scene(166.0, 185.0, 165.0, 172.0);
+        assert_eq!((w1, e1), (165.0, 185.0));
+        let (w2, e2) = super::expand_longitude_interval_with_scene(w1, e1, -179.0, -174.0);
+        assert_eq!((w2, e2), (165.0, 186.0));
+
+        // Non-crossing AOI near +180 expanded by scene across antimeridian in [-180, 0]
+        let (w3, e3) = super::expand_longitude_interval_with_scene(175.0, 179.0, -179.5, -177.0);
+        assert_eq!((w3, e3), (175.0, 183.0));
+
+        // Ordinary non-crossing AOI + scene stays unwrapped in place
+        let (w4, e4) = super::expand_longitude_interval_with_scene(108.0, 116.0, 107.0, 117.0);
+        assert_eq!((w4, e4), (107.0, 117.0));
     }
 }

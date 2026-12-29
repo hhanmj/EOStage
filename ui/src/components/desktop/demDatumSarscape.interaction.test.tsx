@@ -942,6 +942,25 @@ test("10. Codex P1: scene_coverage bbox mismatch returns DEM_AOI_BBOX_STALE erro
   assert.equal(outcome.code, "DEM_AOI_BBOX_STALE");
   assert.ok(outcome.error && outcome.error.includes("不一致"));
   assert.equal(createdTasks.length, 0, "must never silently create a DEM task for the wrong study AOI");
+
+  // Carbon R2 P0-1: When allowExplicitBboxOverride is enabled (expanded S1 Burst .SAFE union bbox),
+  // startDemDownloadBbox must bypass DEM_AOI_BBOX_STALE and forward explicit_bbox [west, south, east, north].
+  const overrideOutcome = await startCompanionDemForExplicitBbox(
+    sceneCoverageBbox,
+    "E:/EOStage/dem-out",
+    {
+      convertToWgs84Ellipsoid: true,
+      exportSarscape: false,
+      allowExplicitBboxOverride: true,
+    },
+    startDemDownloadBbox,
+  );
+  assert.equal(overrideOutcome.ok, true);
+  assert.equal(createdTasks.length, 1);
+  assert.deepEqual(
+    (createdTasks[0] as { explicit_bbox?: number[] }).explicit_bbox,
+    [116.5, 31.2, 117.8, 32.5],
+  );
 });
 
 test("11. Major-1 & MiddleTruncateText: TaskDetailView sums DEM deliverables, avoids unknown channel, and labels raw-only DEM tasks", async () => {

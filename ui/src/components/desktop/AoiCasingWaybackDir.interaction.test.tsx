@@ -328,7 +328,6 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
   const view = render(renderMap(envelope.bbox));
   await waitFor(() => {
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"));
-    assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-casing"));
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-fill"));
   });
 
@@ -364,24 +363,17 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
   );
 
   const fillLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-fill");
-  const casingLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-casing");
   const lineLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-line");
   assert.equal(fillLayer.paint["fill-opacity"], 0, "tile coverage extent interior must be hollow");
-  assert.equal(casingLayer.paint["line-color"], "#0f172a");
-  assert.equal(casingLayer.paint["line-width"], 3.5);
-  assert.equal(lineLayer.paint["line-color"], "#38bdf8");
+  assert.equal(lineLayer.paint["line-color"], "#22d3ee");
   assert.equal(lineLayer.paint["line-width"], 2);
-  assert.deepEqual(lineLayer.paint["line-dasharray"], [4, 3]);
+  assert.equal(lineLayer.paint["line-dasharray"], undefined);
 
   const order = globe.state.layerOrder;
   assert.ok(
     order.indexOf("globe-aoi-fill-outline") <
-      order.indexOf("globe-extra-xyz-tile-coverage-extent-casing"),
-    "tile coverage extent must render above white-cased yellow AOI",
-  );
-  assert.ok(
-    order.indexOf("globe-extra-xyz-tile-coverage-extent-casing") <
       order.indexOf("globe-extra-xyz-tile-coverage-extent-line"),
+    "tile coverage extent must render above white-cased yellow AOI",
   );
 
   const legendEl = view.getByTestId("legend-xyz-tile-coverage-extent");

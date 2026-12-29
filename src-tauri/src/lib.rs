@@ -57,6 +57,7 @@ pub mod qgis_interop;
 mod remote_compute_agent_tools;
 mod remote_compute_commands;
 mod remote_pullback_bridge;
+pub mod s1_burst_esd;
 pub mod terrain_shading;
 mod transfer_engine_commands;
 pub mod ui_smoke;
@@ -2875,6 +2876,7 @@ fn run_desktop_with_application_service(
             commands::application_create_task_from_historical_source_batch,
             commands::application_create_burst_asset_task,
             commands::application_plan_s1_burst_safe,
+            s1_burst_esd::lookup_s1_burst_esd_neighbors,
             commands::application_plan_local_s1_burst_safe,
             commands::application_reconstruct_local_s1_burst_safe,
             commands::application_append_burst_asset_task,

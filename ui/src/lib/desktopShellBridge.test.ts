@@ -3322,3 +3322,178 @@ test("Tauri MCP App commands route through dependencies.invoke and unavailable o
   await assert.rejects(() => unavailable.application.mcpReadUiResource!("eo-viz", "ui://eo-viz/chart"));
   assert.equal(await unavailable.application.mcpAppUnmount!("tok-1"), false);
 });
+
+test("Tauri unified.previewAllMatchTask preserves companion_union_bbox, companion_dates, s1_burst_items, and orbit_directions", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command, args) => {
+      calls.push({ command, args });
+      return {
+        batch_id: "batch-multipage-s1",
+        revision: 3,
+        batch_total_count: 65,
+        matched_count: 15,
+        excluded_count: 2,
+        skipped_active_count: 1,
+        rejected_count: 0,
+        admissible_count: 14,
+        known_bytes: 12345678,
+        unknown_size_count: 0,
+        membership_digest: "sha256-digest-p2",
+        orbit_directions: ["descending", ""],
+        track_summaries: [
+          {
+            relative_orbit: 157,
+            pass_direction: "DESCENDING",
+            count: 15,
+            admissible_count: 14,
+          },
+        ],
+        companion_union_bbox: [105.0, 25.0, 105.8, 25.9],
+        companion_dates: ["2025-06-15", "2025-06-27", "   "],
+        s1_burst_items: [
+          {
+            item_id: "ASF::SLC-BURST::S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+            scene_id: "S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+            acquisition_datetime: "2025-06-15T11:00:00Z",
+            relative_orbit: 157,
+            pass_direction: "DESCENDING",
+            polarization: "VV",
+            subswath: "IW1",
+            platform: "Sentinel-1A",
+            bbox: [105.0, 25.0, 105.8, 25.9],
+          },
+          {
+            // Malformed entry missing item_id should be filtered out safely
+            item_id: "",
+            scene_id: "S1A_INVALID-BURST",
+          },
+        ],
+      };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  const preview = await bridge.application.unified!.previewAllMatchTask({
+    batch_id: "batch-multipage-s1",
+    expected_revision: 3,
+    predicate: { version: 1, relative_orbit: 157, orbit_direction: "descending" },
+    excluded_item_ids: ["excl-1", "excl-2"],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.command, "application_preview_all_match_task");
+  assert.equal(preview.selection_digest, "sha256-digest-p2");
+  assert.deepEqual(preview.orbit_directions, ["descending"]);
+  assert.deepEqual(preview.companion_union_bbox, [105.0, 25.0, 105.8, 25.9]);
+  assert.deepEqual(preview.companion_dates, ["2025-06-15", "2025-06-27"]);
+  assert.deepEqual(preview.s1_burst_items, [
+    {
+      item_id: "ASF::SLC-BURST::S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+      scene_id: "S1A_135050_IW1_20250615T110000_VV_E764-BURST",
+      acquisition_datetime: "2025-06-15T11:00:00Z",
+      relative_orbit: 157,
+      pass_direction: "DESCENDING",
+      polarization: "VV",
+      subswath: "IW1",
+      platform: "Sentinel-1A",
+      bbox: [105.0, 25.0, 105.8, 25.9],
+    },
+  ]);
+});
+
+test("createTask and createAllMatchTask strip lookup-only direction and acquisition_date from extra_s1_esd_bursts", async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      calls.push({ command, args });
+      return {
+        task_id: "task-esd-1",
+        revision: 1,
+        status: "queued",
+        created: true,
+      };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  const rawNeighbor = {
+    product_id: "S1A_052652_IW2_20240115T012348_VV_ABCD-BURST",
+    anchor_source_item_id: "S1A_052651_IW2_20240115T012345_VV_ABCD-BURST",
+    parent_scene_id: "S1A_IW_SLC__1SDV_20240115T012330_20240115T012358_052110_064C6D_2222",
+    direction: "+1",
+    acquisition_date: "2024-01-15",
+    platform: "S1A",
+    acquisition_datetime: "2024-01-15T01:23:48Z",
+    relative_orbit: 84,
+    pass_direction: "ASCENDING",
+    subswath: "IW2",
+    polarization: "VV",
+    relative_burst_id: 52652,
+    absolute_burst_id: 999002,
+    full_burst_id: "084_052652_IW2",
+    burst_index: 1,
+    tiff_url: "https://datapool.asf.alaska.edu/BURST/burst.tiff",
+    tiff_file_name: "burst.tiff",
+    tiff_size_bytes: 2048,
+    xml_url: "https://datapool.asf.alaska.edu/BURST/burst.xml",
+    xml_file_name: "burst.xml",
+    xml_size_bytes: 512,
+    bbox: [110.0, 29.0, 110.5, 29.5] as [number, number, number, number],
+  };
+
+  await bridge.application.unified!.createTask("batch-1", 1, ["item-1"], {
+    output_root: "/tmp/out",
+    layout: "direct",
+    concurrency: 2,
+    reconstruct_safe: true,
+    extra_s1_esd_bursts: [rawNeighbor],
+  });
+  await bridge.application.unified!.createAllMatchTask({
+    batch_id: "batch-1",
+    expected_revision: 1,
+    predicate: { version: 1, relative_orbit: 84 },
+    excluded_item_ids: [],
+    expected_selection_digest: "digest-1",
+    expected_admissible_count: 1,
+    output_root: "/tmp/out",
+    layout: "direct",
+    concurrency: 2,
+    reconstruct_safe: true,
+    extra_s1_esd_bursts: [rawNeighbor],
+  });
+
+  assert.equal(calls.length, 2);
+  const selectedOptions = calls[0]?.args?.options as Record<string, unknown>;
+  const selectedExtra = (selectedOptions.extra_s1_esd_bursts as Record<string, unknown>[])[0]!;
+  assert.equal("direction" in selectedExtra, false);
+  assert.equal("acquisition_date" in selectedExtra, false);
+  assert.equal(selectedExtra.product_id, rawNeighbor.product_id);
+  assert.equal(selectedExtra.anchor_source_item_id, rawNeighbor.anchor_source_item_id);
+  assert.equal(selectedExtra.acquisition_datetime, rawNeighbor.acquisition_datetime);
+  assert.deepEqual(selectedExtra.bbox, rawNeighbor.bbox);
+
+  const allMatchReq = calls[1]?.args?.request as Record<string, unknown>;
+  const allMatchOptions = allMatchReq.options as Record<string, unknown>;
+  const allMatchExtra = (allMatchOptions.extra_s1_esd_bursts as Record<string, unknown>[])[0]!;
+  assert.equal("direction" in allMatchExtra, false);
+  assert.equal("acquisition_date" in allMatchExtra, false);
+  assert.equal(allMatchExtra.product_id, rawNeighbor.product_id);
+  assert.equal(allMatchExtra.anchor_source_item_id, rawNeighbor.anchor_source_item_id);
+  assert.equal(allMatchExtra.tiff_url, rawNeighbor.tiff_url);
+  assert.equal(allMatchExtra.xml_url, rawNeighbor.xml_url);
+});

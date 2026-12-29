@@ -286,6 +286,30 @@ export interface SearchStartParams {
   filters?: Record<string, unknown>;
 }
 
+export interface ExtraS1EsdBurstInput {
+  product_id: string;
+  anchor_source_item_id: string;
+  parent_scene_id?: string | null;
+  platform?: string | null;
+  acquisition_datetime?: string | null;
+  relative_orbit?: number | null;
+  pass_direction?: string | null;
+  subswath?: string | null;
+  polarization?: string | null;
+  relative_burst_id?: number | null;
+  absolute_burst_id?: number | null;
+  full_burst_id?: string | null;
+  burst_index?: number | null;
+  tiff_url: string;
+  tiff_file_name: string;
+  tiff_size_bytes: number;
+  xml_url: string;
+  xml_file_name: string;
+  xml_size_bytes?: number | null;
+  footprint_geojson?: Record<string, unknown> | null;
+  bbox?: [number, number, number, number] | null;
+}
+
 export interface CreateTaskOptions {
   output_root?: string;
   layout?: DownloadLayout;
@@ -304,6 +328,10 @@ export interface CreateTaskOptions {
   reconstruct_safe?: boolean;
   /** Optional strict ESD >= 2 burst-per-subswath enforcement. */
   enforce_esd_min_bursts?: boolean;
+  /** Sentinel-1 multi-track isolation: save raw bursts & .SAFE under per-track subdirectories (e.g. T084_ASC/). */
+  group_by_track_subdir?: boolean;
+  /** On-demand ASF-fetched adjacent Sentinel-1 bursts appended to the same batch task for ESD coregistration. */
+  extra_s1_esd_bursts?: ExtraS1EsdBurstInput[];
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -325,6 +353,25 @@ export interface BatchAllMatchPreviewRequest {
   excluded_item_ids?: string[];
 }
 
+export interface BatchAllMatchTrackSummary {
+  relative_orbit: number;
+  pass_direction?: string | null;
+  count: number;
+  admissible_count: number;
+}
+
+export interface BatchAllMatchBurstSummary {
+  item_id: string;
+  scene_id: string;
+  acquisition_datetime?: string | null;
+  relative_orbit?: number | null;
+  pass_direction?: string | null;
+  polarization?: string | null;
+  subswath?: string | null;
+  platform?: string | null;
+  bbox?: [number, number, number, number] | null;
+}
+
 export interface BatchAllMatchPreview {
   batch_id: string;
   revision: number;
@@ -337,6 +384,11 @@ export interface BatchAllMatchPreview {
   known_bytes: number;
   unknown_size_count: number;
   selection_digest: string;
+  orbit_directions?: string[];
+  track_summaries?: BatchAllMatchTrackSummary[];
+  companion_union_bbox?: [number, number, number, number] | null;
+  companion_dates?: string[];
+  s1_burst_items?: BatchAllMatchBurstSummary[];
 }
 
 export interface BatchAllMatchCreateTaskRequest {
@@ -353,6 +405,8 @@ export interface BatchAllMatchCreateTaskRequest {
   reacquire_requested?: boolean;
   reconstruct_safe?: boolean;
   enforce_esd_min_bursts?: boolean;
+  group_by_track_subdir?: boolean;
+  extra_s1_esd_bursts?: ExtraS1EsdBurstInput[];
 }
 
 export interface BatchAllMatchTaskOutcome {
@@ -506,6 +560,8 @@ export interface ExistingDownloadPrecheckOptions {
   searchBatchId?: string | null;
   selectedIds?: string[];
   allMatching?: boolean;
+  groupByTrackSubdir?: boolean;
+  predicate?: BatchSelectionPredicate | null;
 }
 
 export interface ExistingDownloadPrecheckResult {

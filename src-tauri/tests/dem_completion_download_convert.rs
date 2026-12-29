@@ -99,6 +99,7 @@ fn online_download_and_convert_native_outputs() {
             created_at: "2026-09-07T00:00:00Z".into(),
             convert_to_wgs84_ellipsoid: None,
             export_sarscape: None,
+            explicit_bbox: None,
         })
         .unwrap();
     let started = Instant::now();

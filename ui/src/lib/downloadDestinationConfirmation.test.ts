@@ -450,3 +450,57 @@ test("freezing 450 scenes with GeoJSON polygons completes without recursive clon
     `expected 450-scene draft creation under 150ms, got ${elapsedMs.toFixed(2)}ms`,
   );
 });
+
+test("all_matching confirm with single-track allMatchPredicate keeps all_matching scope instead of downgrading to checked", () => {
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "batch-multipage-burst",
+    sourceBatchRevision: 0,
+    selectionScope: "all_matching",
+    selectedProductIds: ["S1A_052600_IW2_20240115T012345_VV_A000-BURST"],
+    selectedProductCount: 65,
+    allMatchPreview: {
+      batch_id: "batch-multipage-burst",
+      revision: 0,
+      batch_total_count: 65,
+      matched_count: 25,
+      excluded_count: 0,
+      skipped_active_count: 0,
+      rejected_count: 0,
+      admissible_count: 25,
+      known_bytes: 25_000_000,
+      unknown_size_count: 0,
+      selection_digest: "digest-track-157",
+      track_summaries: [
+        { relative_orbit: 84, pass_direction: "ASCENDING", count: 40, admissible_count: 40 },
+        { relative_orbit: 157, pass_direction: "DESCENDING", count: 25, admissible_count: 25 },
+      ],
+    },
+    acquisition: {
+      kind: "burst",
+      frozenParameters: { reconstruct_safe: true },
+    },
+    destinationPrefill: "/data/bursts",
+    layout: "direct",
+    taskPolicy: "manual",
+    concurrency: 2,
+  });
+
+  const reviewing = beginDownloadDestinationConfirmation(draft);
+  const submitting = downloadDestinationConfirmationReducer(reviewing, {
+    type: "confirm",
+    allMatchPredicate: {
+      version: 1,
+      relative_orbit: 157,
+      orbit_direction: "descending",
+    },
+  });
+
+  assert.equal(submitting.status, "submitting");
+  assert.equal(submitting.confirmedDraft?.selectionScope, "all_matching");
+  assert.equal(submitting.confirmedDraft?.selectedProductCount, 25);
+  assert.deepEqual(submitting.confirmedDraft?.allMatchPredicate, {
+    version: 1,
+    relative_orbit: 157,
+    orbit_direction: "descending",
+  });
+});
