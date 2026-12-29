@@ -807,15 +807,14 @@ fn parse_spatial_aoi_bbox(raw: &str) -> Option<[f64; 4]> {
             arr[2].as_f64()?,
             arr[3].as_f64()?,
         ]
-    } else if let Some(obj) = val.as_object() {
+    } else {
+        let obj = val.as_object()?;
         [
             obj.get("west")?.as_f64()?,
             obj.get("south")?.as_f64()?,
             obj.get("east")?.as_f64()?,
             obj.get("north")?.as_f64()?,
         ]
-    } else {
-        return None;
     };
     if !coords.iter().all(|v| v.is_finite()) {
         return None;

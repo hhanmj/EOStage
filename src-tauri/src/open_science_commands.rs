@@ -29,6 +29,7 @@ const DEFAULT_OPEN_SCIENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300)
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FILENAME_BYTES: usize = 180;
+const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
 static PARTIAL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +642,129 @@ fn build_hop_client(
     Ok((client, None))
 }
 
+fn split_filename_stem_ext(filename: &str) -> (&str, &str) {
+    match filename.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 => (&filename[..dot_idx], &filename[dot_idx..]),
+        _ => (filename, ""),
+    }
+}
+
+fn build_disambiguated_filename(base_filename: &str, attempt: u32) -> String {
+    if attempt <= 1 {
+        return base_filename.to_owned();
+    }
+    let (stem, ext) = split_filename_stem_ext(base_filename);
+    let suffix = format!("_{attempt}");
+    let max_stem_bytes = MAX_FILENAME_BYTES
+        .saturating_sub(ext.len())
+        .saturating_sub(suffix.len())
+        .max(1);
+    let truncated_stem = if stem.len() > max_stem_bytes {
+        let mut end = max_stem_bytes;
+        while end > 0 && !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            "f"
+        } else {
+            &stem[..end]
+        }
+    } else {
+        stem
+    };
+    format!("{truncated_stem}{suffix}{ext}")
+}
+
+fn copy_partial_into_new_file(partial_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)?;
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut src = fs::File::open(partial_path)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    drop(dst);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(dest_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn publish_partial_file_without_clobber(
+    dest_dir: &Path,
+    partial_path: &Path,
+    base_filename: &str,
+) -> Result<(PathBuf, String), ShellError> {
+    for attempt in 1..=MAX_COLLISION_ATTEMPTS {
+        let candidate_name = build_disambiguated_filename(base_filename, attempt);
+        let candidate_path = dest_dir.join(&candidate_name);
+
+        if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(open_science_err(
+                    "OPEN_SCIENCE_SYMLINK_REJECTED",
+                    "open_science.invalid_request",
+                    "destination file path must not be a symlink or directory",
+                ));
+            }
+            continue;
+        }
+
+        match fs::hard_link(partial_path, &candidate_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(partial_path);
+                return Ok((candidate_path, candidate_name));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(open_science_err(
+                            "OPEN_SCIENCE_SYMLINK_REJECTED",
+                            "open_science.invalid_request",
+                            "destination file path must not be a symlink or directory",
+                        ));
+                    }
+                }
+                continue;
+            }
+            Err(_) => match copy_partial_into_new_file(partial_path, &candidate_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(partial_path);
+                    return Ok((candidate_path, candidate_name));
+                }
+                Err(copy_err) if copy_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
+                        if meta.file_type().is_symlink() || meta.is_dir() {
+                            return Err(open_science_err(
+                                "OPEN_SCIENCE_SYMLINK_REJECTED",
+                                "open_science.invalid_request",
+                                "destination file path must not be a symlink or directory",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                Err(copy_err) => {
+                    return Err(open_science_err(
+                        "OPEN_SCIENCE_IO_ERROR",
+                        "open_science.invalid_request",
+                        format!("failed to publish downloaded file into place: {copy_err}"),
+                    ));
+                }
+            },
+        }
+    }
+    Err(open_science_err(
+        "OPEN_SCIENCE_IO_ERROR",
+        "open_science.invalid_request",
+        format!("too many existing files colliding with '{base_filename}'"),
+    ))
+}
+
 fn download_open_science_file_core(
     request: &OpenScienceDownloadFileRequest,
     workspace_id: &str,
@@ -911,6 +1035,19 @@ fn download_open_science_file_core(
         }
     };
 
+    if let Some(expected_sz) = request.expected_size_bytes {
+        if expected_sz > 0 && bytes_written != expected_sz {
+            let _ = fs::remove_file(&partial_path);
+            return Err(open_science_err(
+                "OPEN_SCIENCE_SIZE_MISMATCH",
+                "open_science.invalid_request",
+                format!(
+                    "download size mismatch: expected {expected_sz} bytes, got {bytes_written} bytes"
+                ),
+            ));
+        }
+    }
+
     let checksum_status = match &expected_checksum {
         Some(ExpectedChecksum::Sha256(expected)) => {
             if !computed_sha256.eq_ignore_ascii_case(expected) {
@@ -938,32 +1075,21 @@ fn download_open_science_file_core(
         None => "unverified".to_owned(),
     };
 
-    // Re-verify final destination is not a symlink right before atomic rename.
-    if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            let _ = fs::remove_file(&partial_path);
-            return Err(open_science_err(
-                "OPEN_SCIENCE_SYMLINK_REJECTED",
-                "open_science.invalid_request",
-                "destination file path must not be a symlink or directory",
-            ));
-        }
-    }
-    if let Err(err) = fs::rename(&partial_path, &final_path) {
-        let _ = fs::remove_file(&partial_path);
-        return Err(open_science_err(
-            "OPEN_SCIENCE_IO_ERROR",
-            "open_science.invalid_request",
-            format!("failed to move downloaded file into place: {err}"),
-        ));
-    }
+    let (published_path, published_filename) =
+        match publish_partial_file_without_clobber(&dest_dir, &partial_path, &filename) {
+            Ok(published) => published,
+            Err(err) => {
+                let _ = fs::remove_file(&partial_path);
+                return Err(err);
+            }
+        };
 
-    let display_saved_path = crate::local_file_actions::windows_display_path(&final_path);
+    let display_saved_path = crate::local_file_actions::windows_display_path(&published_path);
     Ok(OpenScienceDownloadFileResult {
         workspace_id: workspace_id.to_owned(),
         saved_path: display_saved_path.to_string_lossy().into_owned(),
-        relative_path: format!("downloads/open_science/{filename}"),
-        filename,
+        relative_path: format!("downloads/open_science/{published_filename}"),
+        filename: published_filename,
         bytes_written,
         checksum_status,
         computed_sha256,
@@ -1605,5 +1731,221 @@ mod tests {
             build_hop_client(&public_url, manual_private, Duration::from_secs(5), false)
                 .expect_err("Manual private proxy must be rejected by IP-pinned CONNECT guard");
         assert_eq!(err_manual.code, "OPEN_SCIENCE_BLOCKED_URL");
+    }
+
+    #[test]
+    fn colliding_filenames_across_datasets_preserve_existing_files_without_overwrite() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let spawn_http_once = |body: &'static [u8]| {
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(&response);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/velocity.tif"), handle)
+        };
+
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-os-collide-{}-{}",
+            std::process::id(),
+            PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&ws).unwrap();
+
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            total_timeout: Duration::from_secs(10),
+            allow_loopback: true,
+        };
+
+        let payload_a: &'static [u8] = b"DATASET-A-VELOCITY-ORIGINAL-BYTES";
+        let payload_b: &'static [u8] = b"DATASET-B-VELOCITY-DIFFERENT-BYTES-2";
+        let payload_c: &'static [u8] = b"DATASET-C-VELOCITY-THIRD-COPY";
+
+        let (url_a, h_a) = spawn_http_once(payload_a);
+        let res_a = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: url_a,
+                filename: "velocity.tif".into(),
+                checksum: None,
+                expected_size_bytes: Some(payload_a.len() as u64),
+                workspace_id: None,
+                dataset_id: Some("10.5281/zenodo.1001".into()),
+            },
+            "ws-collide",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .unwrap();
+        h_a.join().unwrap();
+        assert_eq!(res_a.filename, "velocity.tif");
+        assert_eq!(res_a.relative_path, "downloads/open_science/velocity.tif");
+
+        let (url_b, h_b) = spawn_http_once(payload_b);
+        let res_b = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: url_b,
+                filename: "velocity.tif".into(),
+                checksum: None,
+                expected_size_bytes: Some(payload_b.len() as u64),
+                workspace_id: None,
+                dataset_id: Some("10.5281/zenodo.2002".into()),
+            },
+            "ws-collide",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .unwrap();
+        h_b.join().unwrap();
+        assert_eq!(res_b.filename, "velocity_2.tif");
+        assert_eq!(res_b.relative_path, "downloads/open_science/velocity_2.tif");
+        assert_ne!(res_a.saved_path, res_b.saved_path);
+
+        let (url_c, h_c) = spawn_http_once(payload_c);
+        let res_c = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: url_c,
+                filename: "velocity.tif".into(),
+                checksum: None,
+                expected_size_bytes: Some(payload_c.len() as u64),
+                workspace_id: None,
+                dataset_id: None,
+            },
+            "ws-collide",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .unwrap();
+        h_c.join().unwrap();
+        assert_eq!(res_c.filename, "velocity_3.tif");
+        assert_eq!(res_c.relative_path, "downloads/open_science/velocity_3.tif");
+
+        // All three files must remain intact with their exact original contents.
+        assert_eq!(fs::read(&res_a.saved_path).unwrap(), payload_a);
+        assert_eq!(fs::read(&res_b.saved_path).unwrap(), payload_b);
+        assert_eq!(fs::read(&res_c.saved_path).unwrap(), payload_c);
+
+        let leftovers: Vec<_> = fs::read_dir(ws.join("downloads/open_science"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover .partial files: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn expected_size_mismatch_rejects_truncated_download_without_publishing_or_leaking_partial() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let spawn_http_once = |body: &'static [u8]| {
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(&response);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/truncated.tif"), handle)
+        };
+
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-os-size-{}-{}",
+            std::process::id(),
+            PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&ws).unwrap();
+
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            total_timeout: Duration::from_secs(10),
+            allow_loopback: true,
+        };
+
+        // Cleanly-ended response with fewer bytes than expected_size_bytes and no checksum.
+        let truncated_body: &'static [u8] = b"0123456789";
+        let (url_short, h_short) = spawn_http_once(truncated_body);
+        let err_short = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: url_short,
+                filename: "truncated.tif".into(),
+                checksum: None,
+                expected_size_bytes: Some(64),
+                workspace_id: None,
+                dataset_id: Some("10.5281/zenodo.3003".into()),
+            },
+            "ws-size",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .expect_err("truncated download must be rejected when expected_size_bytes mismatches");
+        h_short.join().unwrap();
+        assert_eq!(err_short.code, "OPEN_SCIENCE_SIZE_MISMATCH");
+        assert!(!ws.join("downloads/open_science/truncated.tif").exists());
+
+        // Cleanly-ended response with more bytes than expected_size_bytes and no checksum.
+        let oversized_body: &'static [u8] = b"0123456789ABCDEFGHIJ";
+        let (url_long, h_long) = spawn_http_once(oversized_body);
+        let err_long = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: url_long,
+                filename: "oversized.tif".into(),
+                checksum: None,
+                expected_size_bytes: Some(10),
+                workspace_id: None,
+                dataset_id: None,
+            },
+            "ws-size",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .expect_err("oversized download must be rejected when expected_size_bytes mismatches");
+        h_long.join().unwrap();
+        assert_eq!(err_long.code, "OPEN_SCIENCE_SIZE_MISMATCH");
+        assert!(!ws.join("downloads/open_science/oversized.tif").exists());
+
+        let leftovers: Vec<_> = fs::read_dir(ws.join("downloads/open_science"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover .partial files: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
