@@ -5,7 +5,7 @@ import React, { useState } from "react";
 import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { AdminRegionSearch } from "./AdminRegionSearch";
-import type { AdminBoundary, AdminBoundaryResult, Bbox, Json, NormalizedAoiGeometryResult } from "../../lib/bridge";
+import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "../../lib/bridge";
 import { clearAoiSearchHistory, saveAoiSearchHistory } from "../../lib/aoiBookmarksAndMerge";
 import { setCurrentLocale } from "../../i18n";
 
@@ -36,7 +36,7 @@ function deferred<T>() {
 function Harness({ services, onApplied, replaceError }: {
   services: {
     search: (query: string, limit: number) => Promise<AdminBoundaryResult>;
-    resolve: (value: AdminBoundary) => Promise<AdminBoundary>;
+    resolve: (value: AdminBoundary) => Promise<AdminBoundary | ApiError>;
     normalize?: (geojson: Json, fallbackGeometry?: Record<string, unknown> | null) => Promise<NormalizedAoiGeometryResult>;
   };
   onApplied?: (geometry: Record<string, unknown> | null, label: string) => void;
@@ -763,5 +763,176 @@ test("AdminRegionSearch clear catches rejected onReplaceAoi without unhandled re
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("AdminRegionSearch surfaces real formatted backend errors on apply, preview, and merge-basket instead of invalidPolygonHint", async () => {
+  const hefeiCandidate: AdminBoundary = {
+    label: "合肥市",
+    display_name: "合肥市, 安徽省",
+    admin_level: "city",
+    provider: "datav",
+    provider_object_id: "340100",
+    bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+  };
+  const invalidPolygonHint = "该候选项不含有效行政区多边形边界，请选择省/市/县级行政区";
+
+  // 1. STORE_SCHEMA_NEWER on apply, preview, and merge basket surfaces upgrade guidance, NOT invalidPolygonHint
+  let resolveCount = 0;
+  const schemaView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => {
+          resolveCount += 1;
+          return {
+            ok: false,
+            code: "STORE_SCHEMA_NEWER",
+            error: "Store schema v47 is newer than supported v46",
+          };
+        },
+      }}
+    />,
+  );
+  const schemaInput = schemaView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(schemaInput);
+  fireEvent.change(schemaInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(schemaInput, { key: "Enter" });
+  const schemaOption = await schemaView.findByRole("option");
+
+  // Click apply directly -> real formatted STORE_SCHEMA_NEWER message, single resolve call
+  fireEvent.click(schemaOption);
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const applyBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(applyBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER message, got: ${applyBannerText}`);
+  assert.equal(applyBannerText.includes(invalidPolygonHint), false);
+  assert.equal(resolveCount, 1);
+
+  // Hover preview -> real formatted STORE_SCHEMA_NEWER message (not generic previewFailed)
+  fireEvent.click(schemaView.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") === null));
+  fireEvent.mouseEnter(schemaOption);
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const previewBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(previewBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER on preview, got: ${previewBannerText}`);
+
+  // Merge basket + -> real formatted STORE_SCHEMA_NEWER message (not generic invalidBoundary)
+  fireEvent.click(schemaView.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") === null));
+  fireEvent.click(schemaView.getByRole("button", { name: /加入合并 合肥市/ }));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const basketBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(basketBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER on basket, got: ${basketBannerText}`);
+  cleanup();
+
+  // 2. BOUNDARY_PROVIDER_UNAVAILABLE surfaces network/proxy guidance, NOT invalidPolygonHint
+  const providerView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => ({
+          ok: false,
+          code: "BOUNDARY_PROVIDER_UNAVAILABLE",
+          error: "DataV connection timed out",
+        }),
+      }}
+    />,
+  );
+  const providerInput = providerView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(providerInput);
+  fireEvent.change(providerInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(providerInput, { key: "Enter" });
+  fireEvent.click(await providerView.findByRole("option"));
+  await waitFor(() => assert.ok(providerView.queryByTestId("aoi-admin-error-banner") !== null));
+  const providerBannerText = providerView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(
+    providerBannerText.includes("边界服务暂时不可用"),
+    `expected BOUNDARY_PROVIDER_UNAVAILABLE message, got: ${providerBannerText}`,
+  );
+  assert.equal(providerBannerText.includes(invalidPolygonHint), false);
+  cleanup();
+
+  // 3. Thrown IPC exception surfaces formatted error, NOT invalidPolygonHint
+  const thrownView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => {
+          throw new Error("网络连接超时，请检查代理配置");
+        },
+      }}
+    />,
+  );
+  const thrownInput = thrownView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(thrownInput);
+  fireEvent.change(thrownInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(thrownInput, { key: "Enter" });
+  fireEvent.click(await thrownView.findByRole("option"));
+  await waitFor(() => assert.ok(thrownView.queryByTestId("aoi-admin-error-banner") !== null));
+  const thrownBannerText = thrownView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(
+    thrownBannerText.includes("网络连接超时"),
+    `expected thrown error message, got: ${thrownBannerText}`,
+  );
+  assert.equal(thrownBannerText.includes(invalidPolygonHint), false);
+});
+
+test("AdminRegionSearch still shows invalidPolygonHint when resolve genuinely returns point-only, null geometry, or BOUNDARY_GEOMETRY_UNAVAILABLE", async () => {
+  const poiCandidate: AdminBoundary = {
+    label: "某兴趣点",
+    display_name: "某兴趣点, 合肥市",
+    admin_level: "poi",
+    provider: "nominatim",
+    provider_object_id: "relation:99999",
+    bbox: { west: 117.2, south: 31.8, east: 117.3, north: 31.9, crs: "EPSG:4326" },
+  };
+  const invalidPolygonHint = "该候选项不含有效行政区多边形边界，请选择省/市/县级行政区";
+
+  const cases: Array<{ name: string; response: AdminBoundary | ApiError }> = [
+    {
+      name: "point-only geometry",
+      response: {
+        ...poiCandidate,
+        geometry: { type: "Point", coordinates: [117.227, 31.82] },
+      },
+    },
+    {
+      name: "null geometry",
+      response: {
+        ...poiCandidate,
+        geometry: null,
+      },
+    },
+    {
+      name: "BOUNDARY_GEOMETRY_UNAVAILABLE backend response",
+      response: {
+        ok: false,
+        code: "BOUNDARY_GEOMETRY_UNAVAILABLE",
+        error: "应用服务暂时不可用",
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const view = render(
+      <Harness
+        services={{
+          search: async () => ok([poiCandidate]),
+          resolve: async () => item.response,
+        }}
+      />,
+    );
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "某兴趣点" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(await view.findByRole("option"));
+    await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+    const bannerText = view.getByTestId("aoi-admin-error-banner").textContent || "";
+    assert.ok(
+      bannerText.includes(invalidPolygonHint),
+      `case ${item.name}: expected invalidPolygonHint, got: ${bannerText}`,
+    );
+    cleanup();
   }
 });

@@ -39,6 +39,11 @@ type BoundaryServices = {
   normalize?: (geojson: Json, fallbackGeometry?: Record<string, unknown> | null) => Promise<NormalizedAoiGeometryResult>;
 };
 
+type ResolveGeometryResult =
+  | { ok: true; geometry: Record<string, unknown> }
+  | { ok: false; kind: "no_polygon" }
+  | { ok: false; kind: "error"; message: string };
+
 const defaultBoundaryServices: BoundaryServices = {
   search: (query, limit) => searchAdminBoundaries(query, "", "", "", limit),
   resolve: resolveAdminBoundary,
@@ -125,7 +130,7 @@ export function AdminRegionSearch({
   const [mergeBasket, setMergeBasket] = useState<MergeableRegionItem[]>([]);
 
   const queryCache = useRef(new Map<string, AdminBoundaryResult>());
-  const geometryCache = useRef(new Map<string, Promise<Record<string, unknown> | null>>());
+  const geometryCache = useRef(new Map<string, Promise<ResolveGeometryResult>>());
   const searchGate = useMemo(createLatestResultGate, []);
   const previewGate = useMemo(createLatestResultGate, []);
   const composing = useRef(false);
@@ -244,42 +249,68 @@ export function AdminRegionSearch({
     else timer.current = setTimeout(() => void runSearch(value), 400);
   }, [runSearch]);
 
-  const resolveGeometry = useCallback((candidate: AdminBoundary, forceRefresh = false) => {
+  const resolveGeometry = useCallback((candidate: AdminBoundary, forceRefresh = false): Promise<ResolveGeometryResult> => {
     const key = `${candidate.provider || ""}:${candidate.provider_object_id || candidate.boundary_id || candidate.label}`;
     if (forceRefresh) {
       geometryCache.current.delete(key);
     }
     const cached = geometryCache.current.get(key);
     if (cached) return cached;
-    const request = (async () => {
+    let request: Promise<ResolveGeometryResult> | undefined;
+    const evictIfCurrent = () => {
+      if (request && geometryCache.current.get(key) === request) {
+        geometryCache.current.delete(key);
+      }
+    };
+    request = (async (): Promise<ResolveGeometryResult> => {
       const inline = canonicalAdministrativeAoiGeometry(candidate.geometry ?? candidate.geojson);
-      if (inline) return inline;
+      if (inline) return { ok: true, geometry: inline };
       const resolved = await services.resolve(candidate);
-      if ("ok" in resolved) {
-        geometryCache.current.delete(key);
-        return null;
+      if (resolved && typeof resolved === "object" && "ok" in resolved && !resolved.ok) {
+        evictIfCurrent();
+        if (resolved.code === "BOUNDARY_GEOMETRY_UNAVAILABLE") {
+          return { ok: false, kind: "no_polygon" };
+        }
+        return {
+          ok: false,
+          kind: "error",
+          message: formatBridgeErrorValue(resolved) || resolved.error || t("mapWorkbench.admin.resolveFailed"),
+        };
       }
-      const geom = canonicalAdministrativeAoiGeometry(resolved.geometry ?? resolved.geojson);
+      const boundary = resolved as AdminBoundary | null | undefined;
+      const geom = canonicalAdministrativeAoiGeometry(boundary?.geometry ?? boundary?.geojson);
       if (!geom) {
-        geometryCache.current.delete(key);
+        evictIfCurrent();
+        return { ok: false, kind: "no_polygon" };
       }
-      return geom;
-    })().catch(() => {
-      geometryCache.current.delete(key);
-      return null;
+      return { ok: true, geometry: geom };
+    })().catch((reason): ResolveGeometryResult => {
+      evictIfCurrent();
+      return {
+        ok: false,
+        kind: "error",
+        message:
+          formatBridgeErrorValue(reason)
+          || (reason instanceof Error ? reason.message : "")
+          || t("mapWorkbench.admin.resolveFailed"),
+      };
     });
     geometryCache.current.set(key, request);
     return request;
-  }, [services]);
+  }, [services, t]);
 
   const preview = useCallback(async (candidate: AdminBoundary) => {
     const previewEpoch = errorEpochRef.current;
     setError(null);
-    await previewGate.run(() => resolveGeometry(candidate), (geometry) => {
+    await previewGate.run(() => resolveGeometry(candidate), (result) => {
       if (!mounted.current) return;
-      onPreviewGeometry(geometry);
-      if (!geometry && previewEpoch === errorEpochRef.current) {
-        setError(t("mapWorkbench.admin.previewFailed"));
+      onPreviewGeometry(result.ok ? result.geometry : null);
+      if (!result.ok && previewEpoch === errorEpochRef.current) {
+        setError(
+          result.kind === "error"
+            ? result.message
+            : t("mapWorkbench.admin.previewFailed"),
+        );
       }
     });
   }, [onPreviewGeometry, previewGate, resolveGeometry, t]);
@@ -299,17 +330,19 @@ export function AdminRegionSearch({
     const applyVersion = ++applyVersionRef.current;
     const applyOwner = ++applyingOwnerRef.current;
     try {
-      let geometry = await resolveGeometry(candidate);
-      if (!geometry) {
-        geometry = await resolveGeometry(candidate, true);
-      }
+      const result = await resolveGeometry(candidate);
       if (!mounted.current || applyVersion !== applyVersionRef.current) return;
-      if (!geometry) {
+      if (!result.ok) {
         if (startEpoch === errorEpochRef.current) {
-          setError(t("mapWorkbench.admin.invalidPolygonHint"));
+          setError(
+            result.kind === "error"
+              ? result.message
+              : t("mapWorkbench.admin.invalidPolygonHint"),
+          );
         }
         return;
       }
+      const geometry = result.geometry;
       const previous = currentSnapshot.current;
       const displayName = candidate.display_name || candidate.label;
       await onReplaceAoi(geometry, displayName, [
@@ -363,14 +396,19 @@ export function AdminRegionSearch({
   const addCandidateToMergeBasket = useCallback(async (candidate: AdminBoundary) => {
     const basketEpoch = errorEpochRef.current;
     setError(null);
-    const geometry = await resolveGeometry(candidate);
+    const result = await resolveGeometry(candidate);
     if (!mounted.current) return;
-    if (!geometry) {
+    if (!result.ok) {
       if (basketEpoch === errorEpochRef.current) {
-        setError(t("mapWorkbench.admin.invalidBoundary"));
+        setError(
+          result.kind === "error"
+            ? result.message
+            : t("mapWorkbench.admin.invalidBoundary"),
+        );
       }
       return;
     }
+    const geometry = result.geometry;
     const id = `${candidate.provider || ""}:${candidate.provider_object_id || candidate.boundary_id || candidate.label}`;
     const label = candidate.display_name || candidate.label;
     const auth = resolveAdminBoundaryAuthority(candidate);
