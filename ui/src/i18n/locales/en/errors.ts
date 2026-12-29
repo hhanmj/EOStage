@@ -121,6 +121,7 @@ export const errors: Messages["errors"] = {
     CATALOGUE_QUERY_INVALID: "The search conditions are invalid. Check the time range, AOI and dataset filters, then try again.",
     CATALOGUE_FILTER_INVALID: "The filters are invalid. Check the filters this dataset supports, then try again.",
     LICSAR_JASMIN_UNAVAILABLE: "Unable to reach the COMET-LiCSAR (JASMIN) upstream catalogue. Check the system or manual proxy setting for COMET-LiCSAR in Settings and try again.",
+    LICSAR_UPSTREAM_NOT_FOUND: "The COMET-LiCSAR (JASMIN) upstream archive has no published directory or matching products for the requested track, frame, or date range. Adjust the study area, track, or date range and try again.",
     LICSAR_UPSTREAM_TIMEOUT: "COMET-LiCSAR (JASMIN / CMR) search timed out. Check the system or manual proxy setting for COMET-LiCSAR in Settings and try again.",
     LICSAR_TRACK_DISCOVERY_FAILED: "Unable to discover Sentinel-1 relative orbit tracks for this AOI from NASA ASF CMR. Check your network or proxy settings and try again.",
     CATALOGUE_FILTER_UNSUPPORTED: "This dataset does not support the selected filters. Adjust the filters and try again.",

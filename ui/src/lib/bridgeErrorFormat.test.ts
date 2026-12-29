@@ -766,3 +766,32 @@ test("TIANDITU_TOKEN_REQUIRED, XYZ_*, and Wayback errors preserve guidance clean
     assert.match(wrapped, /测试说明文本/);
   }
 });
+
+test("LICSAR_UPSTREAM_NOT_FOUND wrapped in V3_OPEN_GEODATA_QUERY_FAILED never blames proxy settings in zh-CN, en, or ja", () => {
+  const wrapped = {
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context:
+      "LICSAR_UPSTREAM_NOT_FOUND: JASMIN LiCSAR 上游目录或产品不存在（HTTP 404，共 1 次失败，示例: HTTP 404 Not Found）。该轨道/Frame 可能尚未在 JASMIN 公开归档中发布或目录结构已迁移",
+  };
+  try {
+    setCurrentLocale("zh-CN");
+    const zhMsg = formatBridgeError(wrapped);
+    assert.match(zhMsg, /COMET-LiCSAR \(JASMIN\)/);
+    assert.match(zhMsg, /\(HTTP 404\)$/);
+    assert.doesNotMatch(zhMsg, /代理|LICSAR_UPSTREAM_NOT_FOUND|V3_OPEN_GEODATA_QUERY_FAILED/);
+
+    setCurrentLocale("en");
+    const enMsg = formatBridgeError(wrapped);
+    assert.match(enMsg, /COMET-LiCSAR \(JASMIN\)/);
+    assert.match(enMsg, /\(HTTP 404\)$/);
+    assert.doesNotMatch(enMsg, /proxy|[\u4e00-\u9fff]|LICSAR_UPSTREAM_NOT_FOUND/i);
+
+    setCurrentLocale("ja");
+    const jaMsg = formatBridgeError(wrapped);
+    assert.match(jaMsg, /COMET-LiCSAR \(JASMIN\)/);
+    assert.match(jaMsg, /\(HTTP 404\)$/);
+    assert.doesNotMatch(jaMsg, /プロキシ|proxy|LICSAR_UPSTREAM_NOT_FOUND/i);
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
+});

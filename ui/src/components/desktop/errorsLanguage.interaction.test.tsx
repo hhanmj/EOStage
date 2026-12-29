@@ -202,6 +202,12 @@ test("formatBridgeErrorValue localizes LICSAR_* errors across zh-CN, en, and ja 
       expectedSuffix: " (HTTP 503)",
     },
     {
+      code: "LICSAR_UPSTREAM_NOT_FOUND",
+      context:
+        "LICSAR_UPSTREAM_NOT_FOUND: JASMIN LiCSAR 上游目录或产品不存在（HTTP 404，共 1 次失败，示例: HTTP 404 Not Found）。该轨道/Frame 可能尚未在 JASMIN 公开归档中发布",
+      expectedSuffix: " (HTTP 404)",
+    },
+    {
       code: "LICSAR_UPSTREAM_TIMEOUT",
       context:
         "LICSAR_UPSTREAM_TIMEOUT: JASMIN LiCSAR 上游请求失败（共 2 次失败，示例: operation timed out）。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试",

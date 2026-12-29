@@ -355,6 +355,51 @@ test("P1-1: localized zh-CN, en, and ja LICSAR & openGeodataNetworkProxy message
     }),
     false,
   );
+
+  // All-404 LICSAR_UPSTREAM_NOT_FOUND must never be treated as a transport failure or trigger proxy-retry prompts.
+  assert.equal(
+    isNetworkTransportFailure({ codes: ["LICSAR_UPSTREAM_NOT_FOUND"], message: null }),
+    false,
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+      channelId: "comet_licsar",
+      codes: ["LICSAR_UPSTREAM_NOT_FOUND"],
+      message: null,
+    }),
+    false,
+  );
+  for (const [locale, text] of [
+    ["zh-CN", zhCnErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+    ["en", enErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+    ["ja", jaErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+  ] as const) {
+    for (const msg of [text, `${text} (HTTP 404)`]) {
+      assert.equal(
+        isNetworkTransportFailure({ codes: ["LICSAR_UPSTREAM_NOT_FOUND"], message: msg }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND with code must return false`,
+      );
+      assert.equal(
+        isNetworkTransportFailure({ codes: null, message: msg }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND without code must return false`,
+      );
+      assert.equal(
+        shouldOfferSwitchToSystemProxyRetry({
+          globalMode: defaults.global_mode,
+          sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+          channelId: "comet_licsar",
+          codes: ["LICSAR_UPSTREAM_NOT_FOUND"],
+          message: msg,
+        }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND must not offer proxy-retry prompt`,
+      );
+    }
+  }
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {

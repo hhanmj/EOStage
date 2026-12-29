@@ -163,11 +163,19 @@ fn concise_error_sample(raw: &str) -> String {
 }
 
 fn is_not_found_error(err: &str) -> bool {
-    let upper = err.to_ascii_uppercase();
+    let terminal_err = err
+        .split_once("; fallback failed: ")
+        .map_or(err, |(_, fb)| fb);
+    let upper = terminal_err.to_ascii_uppercase();
     upper.contains("(HTTP 404")
         && !upper.contains("(HTTP 5")
         && !upper.contains("(HTTP 403")
-        && !is_timeout_error(err)
+        && !upper.contains("(HTTP 407")
+        && !upper.contains("(HTTP 429")
+        && !upper.contains("COMET_LICSAR_HTML_REQUEST_FAILED")
+        && !upper.contains("SSRF_REJECTED")
+        && !upper.contains("UNEXPECTED_CONTENT_TYPE")
+        && !is_timeout_error(terminal_err)
 }
 
 pub(crate) fn classify_licsar_fetch_error(failures: &FetchFailureSummary) -> String {
@@ -178,7 +186,7 @@ pub(crate) fn classify_licsar_fetch_error(failures: &FetchFailureSummary) -> Str
     };
     if failures.total_failures > 0 && failures.not_found_count == failures.total_failures {
         return format!(
-            "LICSAR_JASMIN_UNAVAILABLE: JASMIN LiCSAR 上游目录或产品不存在（HTTP 404，共 {} 次失败，示例: {sample}）。该轨道/Frame 可能尚未在 JASMIN 公开归档中发布或目录结构已迁移，请稍后重试或切换其他区域/时间窗口",
+            "LICSAR_UPSTREAM_NOT_FOUND: JASMIN LiCSAR 上游目录或产品不存在（HTTP 404，共 {} 次失败，示例: {sample}）。该轨道/Frame 可能尚未在 JASMIN 公开归档中发布或目录结构已迁移，请稍后重试或切换其他区域/时间窗口",
             failures.total_failures
         );
     }
@@ -199,6 +207,7 @@ pub(crate) struct VerifiedLicsarScene {
     pub(crate) item_id: String,
     pub(crate) track: i32,
     pub(crate) frame_id: String,
+    pub(crate) base_url: &'static str,
     pub(crate) pair: Option<String>,
     pub(crate) datetime_iso: String,
     pub(crate) frame_bbox: [f64; 4],
@@ -545,6 +554,10 @@ fn select_pair_products(tifs: &[String], kind: LicsarProductKind) -> Vec<Selecte
             });
         }
     };
+    // Intentionally exclude `.geo.unw.png` from georeferenced quicklook draping: JASMIN's
+    // `.geo.unw.png` is an opaque white-margin matplotlib figure with large English titles and
+    // colorbars that overlap map city labels when draped onto the scene bbox. `.geo.diff_pha.png`,
+    // `.geo.cc.png`, and frame `.geo.mli.png` are clean borderless georeferenced rasters.
     match kind {
         LicsarProductKind::Coherence => {
             push_if_found(
@@ -552,7 +565,7 @@ fn select_pair_products(tifs: &[String], kind: LicsarProductKind) -> Vec<Selecte
                 ".geo.cc.tif",
                 "GEOCODED_COHERENCE_GEOTIFF",
                 "cc",
-                &[".geo.cc.png", ".geo.diff_pha.png", ".geo.unw.png"],
+                &[".geo.cc.png", ".geo.diff_pha.png"],
             );
         }
         LicsarProductKind::Unwrapped => {
@@ -561,7 +574,7 @@ fn select_pair_products(tifs: &[String], kind: LicsarProductKind) -> Vec<Selecte
                 ".geo.unw.tif",
                 "GEOCODED_UNW_GEOTIFF",
                 "unw",
-                &[".geo.unw.png", ".geo.diff_pha.png", ".geo.cc.png"],
+                &[".geo.diff_pha.png", ".geo.cc.png"],
             );
         }
         LicsarProductKind::Wrapped => {
@@ -570,7 +583,7 @@ fn select_pair_products(tifs: &[String], kind: LicsarProductKind) -> Vec<Selecte
                 ".geo.diff_pha.tif",
                 "GEOCODED_WRAPPED_PHA_GEOTIFF",
                 "pha",
-                &[".geo.diff_pha.png", ".geo.cc.png", ".geo.unw.png"],
+                &[".geo.diff_pha.png", ".geo.cc.png"],
             );
         }
         LicsarProductKind::All => {
@@ -579,21 +592,21 @@ fn select_pair_products(tifs: &[String], kind: LicsarProductKind) -> Vec<Selecte
                 ".geo.cc.tif",
                 "GEOCODED_COHERENCE_GEOTIFF",
                 "cc",
-                &[".geo.cc.png", ".geo.diff_pha.png", ".geo.unw.png"],
+                &[".geo.cc.png", ".geo.diff_pha.png"],
             );
             push_if_found(
                 &mut out,
                 ".geo.unw.tif",
                 "GEOCODED_UNW_GEOTIFF",
                 "unw",
-                &[".geo.unw.png", ".geo.diff_pha.png", ".geo.cc.png"],
+                &[".geo.diff_pha.png", ".geo.cc.png"],
             );
             push_if_found(
                 &mut out,
                 ".geo.diff_pha.tif",
                 "GEOCODED_WRAPPED_PHA_GEOTIFF",
                 "pha",
-                &[".geo.diff_pha.png", ".geo.cc.png", ".geo.unw.png"],
+                &[".geo.diff_pha.png", ".geo.cc.png"],
             );
         }
         LicsarProductKind::Dem => {}
@@ -607,7 +620,9 @@ fn select_browse_png(pngs: &[String], prefs: &[&str]) -> Option<String> {
             return Some(found.clone());
         }
     }
-    pngs.first().cloned()
+    // Never fall back to matplotlib-annotated `.geo.unw.png`; returning None lets the caller
+    // fall back to the borderless frame-level `.geo.mli.png` raster.
+    pngs.iter().find(|f| !f.ends_with(".geo.unw.png")).cloned()
 }
 
 struct AcceptedFrame {
@@ -647,10 +662,11 @@ pub(crate) fn collect_licsar_verified_scenes(
         .take(MAX_CANDIDATE_TRACKS)
         .collect();
     let mut failures = FetchFailureSummary::default();
-    let primary_endpoint = tracks
+    let mut primary_endpoint = tracks
         .first()
         .map(|t| format!("{JASMIN_PRODUCTS_PUBLIC_BASE}/{t}/"))
         .unwrap_or_default();
+    let mut first_winning_track: Option<(&'static str, i32)> = None;
 
     // Stage 1: Fetch track directory listings concurrently (LiCSAR_products.public primary, LiCSAR_products fallback).
     type TrackFramesOutcome = Result<(&'static str, Vec<(f64, String)>), String>;
@@ -689,6 +705,9 @@ pub(crate) fn collect_licsar_verified_scenes(
                 continue;
             }
         };
+        if first_winning_track.is_none() {
+            first_winning_track = Some((track_base, track));
+        }
         let mut accepted_for_track = 0usize;
         let mut cursor = 0usize;
         while cursor < candidates.len()
@@ -734,6 +753,9 @@ pub(crate) fn collect_licsar_verified_scenes(
     }
 
     if accepted_frames.is_empty() {
+        if let Some((winning_base, winning_track)) = first_winning_track {
+            primary_endpoint = format!("{winning_base}/{winning_track}/");
+        }
         return LicsarCollectOutput {
             scenes: Vec::new(),
             primary_endpoint,
@@ -755,6 +777,7 @@ pub(crate) fn collect_licsar_verified_scenes(
                     item_id: format!("LiCSAR_{}", frame.frame_id),
                     track: frame.track,
                     frame_id: frame.frame_id,
+                    base_url: frame.base_url,
                     pair: None,
                     datetime_iso: format!("{end_dt}T00:00:00Z"),
                     frame_bbox: frame.frame_bbox,
@@ -768,6 +791,11 @@ pub(crate) fn collect_licsar_verified_scenes(
             .collect();
         if !skip_previews {
             attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+        }
+        if let Some(first_scene) = scenes.first() {
+            primary_endpoint = format!("{}/{}/", first_scene.base_url, first_scene.track);
+        } else if let Some((winning_base, winning_track)) = first_winning_track {
+            primary_endpoint = format!("{winning_base}/{winning_track}/");
         }
         return LicsarCollectOutput {
             scenes,
@@ -892,6 +920,7 @@ pub(crate) fn collect_licsar_verified_scenes(
                 item_id,
                 track: frame.track,
                 frame_id: frame.frame_id.clone(),
+                base_url: frame.base_url,
                 pair: Some(job.pair.clone()),
                 datetime_iso: sec_dt.clone(),
                 frame_bbox: frame.frame_bbox,
@@ -918,6 +947,7 @@ pub(crate) fn collect_licsar_verified_scenes(
                 item_id: format!("LiCSAR_{}", frame.frame_id),
                 track: frame.track,
                 frame_id: frame.frame_id.clone(),
+                base_url: frame.base_url,
                 pair: None,
                 datetime_iso: format!("{end_dt}T00:00:00Z"),
                 frame_bbox: frame.frame_bbox,
@@ -933,6 +963,11 @@ pub(crate) fn collect_licsar_verified_scenes(
     // Stage 5: Fetch browse quicklook previews concurrently (bounded) for search only.
     if !skip_previews {
         attach_previews_parallel(&mut scenes, fetch_preview_data_url);
+    }
+    if let Some(first_scene) = scenes.first() {
+        primary_endpoint = format!("{}/{}/", first_scene.base_url, first_scene.track);
+    } else if let Some((winning_base, winning_track)) = first_winning_track {
+        primary_endpoint = format!("{winning_base}/{winning_track}/");
     }
 
     LicsarCollectOutput {
@@ -953,8 +988,8 @@ fn attach_previews_parallel(
         .iter()
         .map(|s| {
             let fallback = format!(
-                "{JASMIN_PRODUCTS_PUBLIC_BASE}/{}/{}/metadata/{}.geo.mli.png",
-                s.track, s.frame_id, s.frame_id
+                "{}/{}/{}/metadata/{}.geo.mli.png",
+                s.base_url, s.track, s.frame_id, s.frame_id
             );
             let primary = s.browse_png_url.clone().unwrap_or_else(|| fallback.clone());
             (primary, fallback)
@@ -1953,11 +1988,212 @@ mod tests {
         assert_eq!(out_404.failures.not_found_count, 1);
         let msg_404 = classify_licsar_fetch_error(&out_404.failures);
         assert!(
-            msg_404.starts_with("LICSAR_JASMIN_UNAVAILABLE:"),
+            msg_404.starts_with("LICSAR_UPSTREAM_NOT_FOUND:"),
             "{msg_404}"
         );
         assert!(msg_404.contains("HTTP 404"), "{msg_404}");
         assert!(!msg_404.contains("代理"), "{msg_404}");
+    }
+
+    #[test]
+    fn is_not_found_error_parses_terminal_fallback_error_accurately() {
+        // primary = HTTP 404 + fallback = transport / 429 / 407 -> NOT a 404 (must classify as LICSAR_JASMIN_UNAVAILABLE)
+        for fb_suffix in [
+            "(COMET_LICSAR_HTML_REQUEST_FAILED: Connection reset by peer)",
+            "(HTTP 429 Too Many Requests)",
+            "(HTTP 407 Proxy Authentication Required)",
+        ] {
+            let mut summary = FetchFailureSummary::default();
+            let combined = format!(
+                "primary failed: {JASMIN_PRODUCTS_PUBLIC_BASE}/128/ (HTTP 404 Not Found); fallback failed: {JASMIN_PRODUCTS_BASE}/128/ {fb_suffix}"
+            );
+            summary.record(&combined);
+            assert_eq!(summary.total_failures, 1, "fb={fb_suffix}");
+            assert_eq!(summary.not_found_count, 0, "fb={fb_suffix}");
+            let msg = classify_licsar_fetch_error(&summary);
+            assert!(msg.starts_with("LICSAR_JASMIN_UNAVAILABLE:"), "{msg}");
+        }
+
+        // primary = HTTP 403 + fallback = HTTP 404 -> terminal error is pure 404 (LICSAR_UPSTREAM_NOT_FOUND)
+        let mut summary_403_404 = FetchFailureSummary::default();
+        let combined_403_404 = format!(
+            "primary failed: {JASMIN_PRODUCTS_PUBLIC_BASE}/128/ (HTTP 403 Forbidden); fallback failed: {JASMIN_PRODUCTS_BASE}/128/ (HTTP 404 Not Found)"
+        );
+        summary_403_404.record(&combined_403_404);
+        assert_eq!(summary_403_404.total_failures, 1);
+        assert_eq!(summary_403_404.not_found_count, 1);
+        let msg_403_404 = classify_licsar_fetch_error(&summary_403_404);
+        assert!(
+            msg_403_404.starts_with("LICSAR_UPSTREAM_NOT_FOUND:"),
+            "{msg_403_404}"
+        );
+    }
+
+    #[test]
+    fn legacy_only_frame_propagates_winning_base_to_stage5_fallback_and_primary_endpoint() {
+        let fetch_legacy_only = |url: &str| -> Result<String, String> {
+            if url.contains("/LiCSAR_products.public/") {
+                return Err(format!("{url} (HTTP 404 Not Found)"));
+            }
+            if url.ends_with("/LiCSAR_products/142/") {
+                return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
+            }
+            if url.contains("/LiCSAR_products/") && url.ends_with("-poly.txt") {
+                return Ok(
+                    "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
+                );
+            }
+            if url.contains("/LiCSAR_products/") && url.ends_with("/interferograms/") {
+                return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
+            }
+            if url.contains("/LiCSAR_products/") && url.ends_with("/20240507_20240519/") {
+                return Ok(SAMPLE_PAIR_HTML.to_owned());
+            }
+            Err(format!("unexpected URL: {url}"))
+        };
+        let preview_requests = Mutex::new(Vec::<String>::new());
+        let fetch_preview = |url: &str| -> Option<String> {
+            if let Ok(mut guard) = preview_requests.lock() {
+                guard.push(url.to_owned());
+            }
+            if url
+                == format!(
+                    "{JASMIN_PRODUCTS_BASE}/142/142A_05897_131313/metadata/142A_05897_131313.geo.mli.png"
+                )
+            {
+                Some("data:image/png;base64,LEGACY_MLI".to_owned())
+            } else {
+                None
+            }
+        };
+
+        let out = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            None,
+            None,
+            None,
+            LicsarProductKind::Unwrapped,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            12,
+            4,
+            false,
+            &fetch_legacy_only,
+            &fetch_preview,
+        );
+        assert_eq!(out.scenes.len(), 1);
+        assert_eq!(out.primary_endpoint, format!("{JASMIN_PRODUCTS_BASE}/142/"));
+        assert_eq!(
+            out.scenes[0].preview_data_url.as_deref(),
+            Some("data:image/png;base64,LEGACY_MLI")
+        );
+        let reqs = preview_requests.into_inner().unwrap();
+        assert!(
+            reqs.iter().any(|u| u.ends_with(
+                "/LiCSAR_products/142/142A_05897_131313/metadata/142A_05897_131313.geo.mli.png"
+            )),
+            "expected legacy metadata .geo.mli.png fallback in {reqs:?}"
+        );
+        assert!(
+            reqs.iter().all(|u| !u.contains("/LiCSAR_products.public/")),
+            "must not request LiCSAR_products.public for legacy-only frame: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn quicklook_selection_never_drapes_matplotlib_geo_unw_png() {
+        let fetch_unw_pair = |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products.public/142/") {
+                return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
+            }
+            if url.ends_with("-poly.txt") {
+                return Ok(
+                    "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
+                );
+            }
+            if url.ends_with("/interferograms/") {
+                return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
+            }
+            if url.ends_with("/20240507_20240519/") {
+                return Ok(SAMPLE_PAIR_HTML.to_owned());
+            }
+            Err(format!("unexpected URL: {url}"))
+        };
+        let out = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            None,
+            None,
+            None,
+            LicsarProductKind::Unwrapped,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            12,
+            4,
+            true,
+            &fetch_unw_pair,
+            &|_| None,
+        );
+        assert_eq!(out.scenes.len(), 1);
+        let browse = out.scenes[0].browse_png_url.as_deref().unwrap_or("");
+        assert!(
+            browse.ends_with(".geo.diff_pha.png"),
+            "expected borderless .geo.diff_pha.png quicklook, got {browse}"
+        );
+        assert!(!browse.ends_with(".geo.unw.png"), "{browse}");
+
+        // When only .geo.unw.png exists in the pair directory, fall back to borderless frame .geo.mli.png.
+        let fetch_unw_only_png = |url: &str| -> Result<String, String> {
+            if url.ends_with("/20240507_20240519/") {
+                return Ok(concat!(
+                    "<a href=\"20240507_20240519.geo.unw.tif\">unw</a>",
+                    "<a href=\"20240507_20240519.geo.unw.png\">unw.png</a>"
+                )
+                .to_owned());
+            }
+            fetch_unw_pair(url)
+        };
+        let fallback_out = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            None,
+            None,
+            None,
+            LicsarProductKind::Unwrapped,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            12,
+            4,
+            true,
+            &fetch_unw_only_png,
+            &|_| None,
+        );
+        assert_eq!(fallback_out.scenes.len(), 1);
+        let fallback_browse = fallback_out.scenes[0]
+            .browse_png_url
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            fallback_browse.ends_with("/metadata/142A_05897_131313.geo.mli.png"),
+            "expected borderless .geo.mli.png fallback, got {fallback_browse}"
+        );
+        assert!(
+            !fallback_browse.ends_with(".geo.unw.png"),
+            "{fallback_browse}"
+        );
     }
 
     #[test]

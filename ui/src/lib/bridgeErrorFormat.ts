@@ -128,7 +128,7 @@ function sanitizeOpenGeodataContext(raw: string): string {
     return t("errors.bridgeText.tiandituTokenRequired");
   }
   const licsarMatch = trimmed.match(
-    /^(LICSAR_JASMIN_UNAVAILABLE|LICSAR_UPSTREAM_TIMEOUT|LICSAR_TRACK_DISCOVERY_FAILED)\b/,
+    /^(LICSAR_JASMIN_UNAVAILABLE|LICSAR_UPSTREAM_NOT_FOUND|LICSAR_UPSTREAM_TIMEOUT|LICSAR_TRACK_DISCOVERY_FAILED)\b/,
   );
   if (licsarMatch) {
     const localized = lookupErrorText("bridge", licsarMatch[1]);

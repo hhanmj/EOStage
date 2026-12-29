@@ -106,6 +106,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     V3_STORE_SCHEMA_NEWER,
     STORE_SCHEMA_NEWER,
     LICSAR_JASMIN_UNAVAILABLE,
+    LICSAR_UPSTREAM_NOT_FOUND,
     LICSAR_UPSTREAM_TIMEOUT,
     LICSAR_TRACK_DISCOVERY_FAILED,
     ...bridge
@@ -124,10 +125,12 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.ok(V3_STORE_SCHEMA_NEWER.trim().length > 0);
   assert.equal(STORE_SCHEMA_NEWER, V3_STORE_SCHEMA_NEWER);
   assert.ok(LICSAR_JASMIN_UNAVAILABLE.includes("COMET-LiCSAR"));
+  assert.ok(LICSAR_UPSTREAM_NOT_FOUND.includes("COMET-LiCSAR"));
+  assert.ok(!LICSAR_UPSTREAM_NOT_FOUND.includes("代理"));
   assert.ok(LICSAR_UPSTREAM_TIMEOUT.includes("COMET-LiCSAR"));
   assert.ok(LICSAR_TRACK_DISCOVERY_FAILED.includes("CMR"));
   assert.equal(Object.keys(zh.explanations).length, 46);
-  assert.equal(Object.keys(zh.bridge).length, 272);
+  assert.equal(Object.keys(zh.bridge).length, 273);
 });
 
 test("zh-CN explainErrorCode, formatErrorWithCode and explainActionError match previous output for every code", () => {

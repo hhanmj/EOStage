@@ -121,6 +121,7 @@ export const errors: Messages["errors"] = {
     CATALOGUE_QUERY_INVALID: "検索条件が無効です。期間、AOI、データセットのフィルターを確認して再試行してください。",
     CATALOGUE_FILTER_INVALID: "フィルター条件が無効です。データセットが対応するフィルターを確認して再試行してください。",
     LICSAR_JASMIN_UNAVAILABLE: "COMET-LiCSAR (JASMIN) 上流カタログに接続できません。設定で COMET-LiCSAR のシステムプロキシまたは手動プロキシ設定を確認して再試行してください。",
+    LICSAR_UPSTREAM_NOT_FOUND: "COMET-LiCSAR (JASMIN) 上流アーカイブに、指定された軌道・フレームまたは期間の公開ディレクトリ・プロダクトが見つかりませんでした。対象領域、軌道番号、または期間を調整して再試行してください。",
     LICSAR_UPSTREAM_TIMEOUT: "COMET-LiCSAR (JASMIN / CMR) の検索がタイムアウトしました。設定で COMET-LiCSAR のシステムプロキシまたは手動プロキシ設定を確認して再試行してください。",
     LICSAR_TRACK_DISCOVERY_FAILED: "NASA ASF CMR からこの AOI に対応する Sentinel-1 相対軌道番号を取得できませんでした。ネットワークまたはプロキシ設定を確認して再試行してください。",
     CATALOGUE_FILTER_UNSUPPORTED: "このデータセットは選択したフィルターに対応していません。フィルターを調整して再試行してください。",
