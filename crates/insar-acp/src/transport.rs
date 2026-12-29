@@ -16,8 +16,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
 use crate::protocol::{
-    JsonRpcId, JsonRpcMessage, RequestPermissionResponse, SessionUpdateNotification,
-    JSON_RPC_INVALID_REQUEST, JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_VERSION,
+    is_question_request_method, JsonRpcId, JsonRpcMessage, QuestionResponse,
+    RequestPermissionResponse, SessionUpdateNotification, JSON_RPC_INVALID_REQUEST,
+    JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_VERSION,
 };
 use crate::{AcpError, AcpResult};
 
@@ -541,7 +542,9 @@ async fn stdout_loop(
                                     "Invalid Request",
                                 ),
                             );
-                        } else if m != "session/request_permission" {
+                        } else if m != "session/request_permission"
+                            && !is_question_request_method(m)
+                        {
                             spawn_reply(
                                 &stdin,
                                 JsonRpcMessage::response_err(
@@ -559,9 +562,13 @@ async fn stdout_loop(
                             if let Err(TrySendError::Full(_) | TrySendError::Closed(_)) =
                                 inbound_tx.try_send(req)
                             {
-                                let cancelled =
+                                let cancelled = if is_question_request_method(m) {
+                                    serde_json::to_value(QuestionResponse::cancelled())
+                                        .unwrap_or(Value::Null)
+                                } else {
                                     serde_json::to_value(RequestPermissionResponse::cancelled())
-                                        .unwrap_or(Value::Null);
+                                        .unwrap_or(Value::Null)
+                                };
                                 spawn_reply(
                                     &stdin,
                                     JsonRpcMessage::response_ok(id.clone(), cancelled),

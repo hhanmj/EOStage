@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod acp_history;
 pub mod acp_host;
 pub mod acp_mcp_bridge;
 mod agent;
@@ -2955,11 +2956,19 @@ fn run_desktop_with_application_service(
             code_runner_commands::code_runner_rollback,
             acp_host::acp_discover_adapters,
             acp_host::acp_probe_adapter,
+            acp_host::acp_install_adapter,
             acp_host::acp_session_start,
             acp_host::acp_session_prompt,
             acp_host::acp_session_cancel,
+            acp_host::acp_session_set_model,
             acp_host::acp_respond_permission,
+            acp_host::acp_respond_question,
             acp_host::acp_session_close,
+            acp_host::acp_history_list,
+            acp_host::acp_history_load,
+            acp_host::acp_history_delete,
+            acp_host::acp_session_resume,
+            acp_host::acp_external_mcp_config,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

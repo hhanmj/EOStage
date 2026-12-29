@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod client;
 pub mod discovery;
+pub mod installer;
 pub mod permission_bridge;
 pub mod process;
 pub mod protocol;
@@ -16,6 +17,7 @@ use thiserror::Error;
 pub use adapters::*;
 pub use client::*;
 pub use discovery::*;
+pub use installer::*;
 pub use permission_bridge::*;
 pub use process::*;
 pub use protocol::*;

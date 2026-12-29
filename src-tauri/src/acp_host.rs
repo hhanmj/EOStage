@@ -15,18 +15,23 @@ use insar_acp::adapters::{
 };
 use insar_acp::client::{validate_session_cwd, AcpClient};
 use insar_acp::discovery::{
-    build_deterministic_search_dirs, discover_builtin_adapters, join_search_dirs_as_path,
-    probe_adapter_with_fallback, probe_discovered_adapter, resolve_windows_cmd_launch,
-    AcpHealthStatus,
+    build_deterministic_search_dirs, discover_builtin_adapters, find_binary_in_dirs,
+    join_search_dirs_as_path, probe_adapter_with_fallback, probe_discovered_adapter,
+    resolve_windows_cmd_launch, AcpHealthStatus,
+};
+use insar_acp::installer::{
+    clamp_install_timeout, install_builtin_adapter, InstallOptions, InstallProgressEvent,
 };
 use insar_acp::permission_bridge::{
     evaluate_permission, validate_selected_option, PendingPermissionGuard, PermissionDecision,
     PermissionEvaluationContext, PermissionMode,
 };
-use insar_acp::process::AcpProcessSpec;
+use insar_acp::process::{AcpKillHandle, AcpProcessSpec};
 use insar_acp::protocol::{
-    McpServerConfig, NameValue, PermissionOptionKind, RequestPermissionParams,
-    RequestPermissionResponse, SessionUpdate,
+    is_question_request_method, AcpModelInfo, ContentBlock, McpServerConfig, NameValue,
+    PermissionOptionKind, QuestionAnswerItem, QuestionItem, QuestionOption, QuestionRequestParams,
+    QuestionResponse, RequestPermissionParams, RequestPermissionResponse, SessionModelState,
+    SessionUpdate,
 };
 use insar_agent::data_uri::DataURI;
 use insar_agent::session::StoreAccess;
@@ -37,6 +42,10 @@ use tauri::Manager;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
+use crate::acp_history::{
+    AcpHistoryEventKind, AcpHistorySessionMetadata, AcpHistorySessionRecord, AcpHistoryStore,
+    NewAcpHistorySession,
+};
 use crate::acp_mcp_bridge::{
     McpConfirmOutcome, McpConfirmRequest, McpHostBackend, McpLoopbackServer, TauriMcpHostBackend,
     MCP_CONFIRM_TIMEOUT, MCP_SERVER_NAME,
@@ -48,12 +57,18 @@ use crate::error::ShellError;
 pub const ACP_PROTOCOL_VERSION: &str = "1";
 pub const ACP_EVENT_SESSION_UPDATE: &str = "acp:session-update";
 pub const ACP_EVENT_PERMISSION_REQUEST: &str = "acp:permission-request";
+pub const ACP_EVENT_INSTALL_PROGRESS: &str = "acp:install-progress";
+pub const ACP_EVENT_MODELS_CHANGED: &str = "acp:models-changed";
+pub const ACP_EVENT_QUESTION: &str = "acp:question";
+pub const EXTERNAL_MCP_PLACEHOLDER_PORT: u16 = 41_234;
+pub const EXTERNAL_MCP_TOKEN_PLACEHOLDER: &str = "<YOUR_EOSTAGE_MCP_TOKEN>";
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 12_000;
 const MAX_PROBE_TIMEOUT_MS: u64 = 60_000;
 const LOOPBACK_IPV4: &str = "127.0.0.1";
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static PERM_SEQ: AtomicU64 = AtomicU64::new(1);
+static QUESTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // Public DTOs (1:1 aligned with ui/src/lib/acpClient.ts)
@@ -72,6 +87,35 @@ pub struct AcpDiscoveredAdapterDto {
     pub shim_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npm_package: Option<String>,
+    #[serde(default)]
+    pub installable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpInstallAdapterRequest {
+    pub adapter_id: AcpAdapterId,
+    #[serde(default)]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpInstallAdapterResponse {
+    pub adapter_id: AcpAdapterId,
+    pub package_name: String,
+    pub used_user_prefix: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_dir: Option<String>,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub adapters: Vec<AcpDiscoveredAdapterDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +158,8 @@ pub struct AcpSessionStartRequest {
     pub adapter_id: AcpAdapterId,
     pub workspace_root: String,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default)]
     pub custom_executable: Option<String>,
@@ -140,6 +186,160 @@ pub struct AcpSessionStartResponse {
     pub mcp_transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AcpModelInfo>,
+    #[serde(default)]
+    pub supports_load_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpSessionSetModelRequest {
+    pub session_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSetModelResponse {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AcpModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModelsChangedEvent {
+    pub session_id: String,
+    pub agent_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AcpModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpQuestionOptionDto {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpQuestionItemDto {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    pub multi_select: bool,
+    pub allow_free_text: bool,
+    pub options: Vec<AcpQuestionOptionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpQuestionEvent {
+    pub session_id: String,
+    pub agent_session_id: String,
+    pub request_id: String,
+    /// `"request"` for inbound JSON-RPC requests expecting a response, or
+    /// `"notification"` for one-way `session/update` notifications.
+    pub source: String,
+    pub expects_response: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub prompt: String,
+    pub multi_select: bool,
+    pub allow_free_text: bool,
+    pub options: Vec<AcpQuestionOptionDto>,
+    #[serde(default)]
+    pub questions: Vec<AcpQuestionItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpQuestionAnswerDto {
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub free_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpRespondQuestionRequest {
+    pub session_id: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub free_text: Option<String>,
+    #[serde(default)]
+    pub answers: Vec<AcpQuestionAnswerDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpResumeMode {
+    Resumed,
+    ReadOnlyTranscript,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpSessionResumeRequest {
+    pub history_session_id: String,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub custom_executable: Option<String>,
+    #[serde(default)]
+    pub custom_args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub inject_builtin_mcp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionResumeResponse {
+    pub mode: AcpResumeMode,
+    pub new_session_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<AcpSessionStartResponse>,
+    pub history: AcpHistorySessionRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpExternalMcpConfigResponse {
+    pub server_name: String,
+    pub cli_path: String,
+    pub cli_found: bool,
+    pub cli_source: String,
+    pub port: u16,
+    pub uses_placeholder_port: bool,
+    pub token_env_name: String,
+    pub claude_desktop_json: String,
+    pub cursor_json: String,
+    pub codex_cli_toml: String,
+    pub codex_cli_command: String,
+    pub claude_code_command: String,
+    pub gemini_cli_json: String,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +433,9 @@ pub struct AcpPermissionRequestEvent {
 pub trait AcpEventSink: Send + Sync {
     fn emit_session_update(&self, event: AcpSessionUpdateEvent);
     fn emit_permission_request(&self, event: AcpPermissionRequestEvent);
+    fn emit_install_progress(&self, _event: InstallProgressEvent) {}
+    fn emit_models_changed(&self, _event: AcpModelsChangedEvent) {}
+    fn emit_question(&self, _event: AcpQuestionEvent) {}
 }
 
 struct TauriAcpEventSink {
@@ -251,11 +454,116 @@ impl AcpEventSink for TauriAcpEventSink {
             crate::emit_host_event(&self.app, ACP_EVENT_PERMISSION_REQUEST, payload);
         }
     }
+
+    fn emit_install_progress(&self, event: InstallProgressEvent) {
+        if let Ok(payload) = serde_json::to_value(&event) {
+            crate::emit_host_event(&self.app, ACP_EVENT_INSTALL_PROGRESS, payload);
+        }
+    }
+
+    fn emit_models_changed(&self, event: AcpModelsChangedEvent) {
+        if let Ok(payload) = serde_json::to_value(&event) {
+            crate::emit_host_event(&self.app, ACP_EVENT_MODELS_CHANGED, payload);
+        }
+    }
+
+    fn emit_question(&self, event: AcpQuestionEvent) {
+        if let Ok(payload) = serde_json::to_value(&event) {
+            crate::emit_host_event(&self.app, ACP_EVENT_QUESTION, payload);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Session State & Pending Permission Bridge
+// Session State & Pending Permission / Question Bridges
 // ---------------------------------------------------------------------------
+
+const MAX_QUESTION_FREE_TEXT_BYTES: usize = 8 * 1024;
+
+struct PendingQuestionGuard {
+    tx: Option<tokio::sync::oneshot::Sender<QuestionResponse>>,
+    params: QuestionRequestParams,
+}
+
+impl PendingQuestionGuard {
+    fn new(
+        params: QuestionRequestParams,
+    ) -> (Self, tokio::sync::oneshot::Receiver<QuestionResponse>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                tx: Some(tx),
+                params,
+            },
+            rx,
+        )
+    }
+
+    fn resolve(mut self, response: QuestionResponse) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(response);
+        }
+    }
+}
+
+impl Drop for PendingQuestionGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(QuestionResponse::cancelled());
+        }
+    }
+}
+
+struct PromptCleanupGuard {
+    session: Arc<AcpActiveSession>,
+}
+
+impl Drop for PromptCleanupGuard {
+    fn drop(&mut self) {
+        self.session.cancel_pending_interactions();
+    }
+}
+
+#[derive(Default)]
+struct StreamHistoryBuffer {
+    kind: Option<AcpHistoryEventKind>,
+    text: String,
+}
+
+impl StreamHistoryBuffer {
+    fn push(
+        &mut self,
+        store: Option<&AcpHistoryStore>,
+        history_id: &str,
+        kind: AcpHistoryEventKind,
+        chunk: &str,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.kind != Some(kind) {
+            self.flush(store, history_id);
+            self.kind = Some(kind);
+        }
+        self.text.push_str(chunk);
+        if self.text.len() >= 16 * 1024 {
+            self.flush(store, history_id);
+        }
+    }
+
+    fn flush(&mut self, store: Option<&AcpHistoryStore>, history_id: &str) {
+        if let (Some(kind), false) = (self.kind.take(), self.text.is_empty()) {
+            let text = std::mem::take(&mut self.text);
+            if let Some(s) = store {
+                if let Err(e) = s.append_event(history_id, kind, &text, None) {
+                    eprintln!("[EOStage][acp-history] append failed: {e}");
+                }
+            }
+        } else {
+            self.text.clear();
+        }
+    }
+}
 
 enum PendingPermissionEntry {
     Acp {
@@ -267,28 +575,114 @@ enum PendingPermissionEntry {
     },
 }
 
+const UPDATE_FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ResumeHistoryReservation {
+    set: Arc<StdMutex<std::collections::HashSet<String>>>,
+    history_session_id: String,
+}
+
+impl Drop for ResumeHistoryReservation {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.history_session_id);
+    }
+}
+
 struct AcpActiveSession {
     session_id: String,
+    history_session_id: String,
     agent_session_id: String,
     client: Arc<AcpClient>,
     mcp_server: StdMutex<Option<McpLoopbackServer>>,
     closed: Arc<AtomicBool>,
     pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>>,
+    pending_questions: Arc<StdMutex<HashMap<String, PendingQuestionGuard>>>,
+    model_lock: AsyncMutex<()>,
+    model_state: Arc<StdMutex<SessionModelState>>,
+    stream_buf: Arc<StdMutex<StreamHistoryBuffer>>,
+    update_flush_tx: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    history_store: Option<Arc<AcpHistoryStore>>,
     update_task: StdMutex<Option<JoinHandle<()>>>,
     inbound_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
 impl AcpActiveSession {
+    fn flush_stream_history(&self) {
+        let mut buf = self
+            .stream_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.flush(self.history_store.as_deref(), &self.history_session_id);
+    }
+
+    /// Waits for `update_task` to drain every `session/update` already queued
+    /// before the `session/prompt` response and flush `stream_buf` to history.
+    /// Deadlock-free if `update_task` has exited or been aborted.
+    async fn await_update_flush_barrier(&self) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self.update_flush_tx.send(ack_tx).is_ok() {
+            let _ = tokio::time::timeout(UPDATE_FLUSH_BARRIER_TIMEOUT, ack_rx).await;
+        }
+        // Idempotent fallback if update_task exited before handling the barrier.
+        self.flush_stream_history();
+    }
+
+    /// Cancels all pending `ask_user` / `request_permission` / MCP confirm
+    /// waiters and flushes any buffered streaming history chunks without
+    /// marking the session closed.
+    fn cancel_pending_interactions(&self) {
+        let drained_perms: Vec<PendingPermissionEntry> = {
+            let mut map = self
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let drained_questions: Vec<PendingQuestionGuard> = {
+            let mut map = self
+                .pending_questions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        self.flush_stream_history();
+        for entry in drained_perms {
+            match entry {
+                PendingPermissionEntry::Acp { guard, .. } => {
+                    guard.resolve(RequestPermissionResponse::cancelled());
+                }
+                PendingPermissionEntry::Mcp { tx } => {
+                    let _ = tx.send(McpConfirmOutcome::Rejected {
+                        reason: "ACP turn cancelled".to_string(),
+                    });
+                }
+            }
+        }
+        for q in drained_questions {
+            q.resolve(QuestionResponse::cancelled());
+        }
+    }
+
     fn abort_background_tasks(&self) {
         // Atomically mark session closed under the pending_permissions lock BEFORE
         // draining or tearing down so late MCP/ACP callbacks immediately reject
         // without inserting into pending_permissions or emitting ghost UI events.
-        let drained: Vec<PendingPermissionEntry> = {
+        let drained_perms: Vec<PendingPermissionEntry> = {
             let mut map = self
                 .pending_permissions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.closed.store(true, Ordering::Release);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let drained_questions: Vec<PendingQuestionGuard> = {
+            let mut map = self
+                .pending_questions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.drain().map(|(_, v)| v).collect()
         };
 
@@ -308,7 +702,8 @@ impl AcpActiveSession {
         {
             h.abort();
         }
-        for entry in drained {
+        self.flush_stream_history();
+        for entry in drained_perms {
             match entry {
                 PendingPermissionEntry::Acp { guard, .. } => {
                     guard.resolve(RequestPermissionResponse::cancelled());
@@ -319,6 +714,9 @@ impl AcpActiveSession {
                     });
                 }
             }
+        }
+        for q in drained_questions {
+            q.resolve(QuestionResponse::cancelled());
         }
         if let Some(mut srv) = self
             .mcp_server
@@ -339,6 +737,15 @@ pub struct AcpSessionManager {
     /// Caches winning `(program, args)` from `probe_adapter` (preserving e.g. Gemini CLI
     /// `legacy_args` fallback across `probe_adapter` -> `start_session`).
     probed_launches: StdMutex<HashMap<AcpAdapterId, (PathBuf, Vec<String>)>>,
+    /// Optional persistent conversation history store (`<app_data_dir>/v3/acp_history/`).
+    history_store: StdMutex<Option<Arc<AcpHistoryStore>>>,
+    /// Tracks `history_session_id`s currently being resumed so concurrent
+    /// `acp_session_resume` calls cannot both pass the check before registration.
+    resuming_history_ids: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// Serializes adapter installation so parallel `npm install -g` runs cannot collide.
+    install_lock: AsyncMutex<()>,
+    /// Tracks active installer process-tree kill handle for synchronous app teardown.
+    active_install_kill: Arc<StdMutex<Option<AcpKillHandle>>>,
 }
 
 impl Default for AcpSessionManager {
@@ -353,7 +760,38 @@ impl AcpSessionManager {
             sessions: AsyncMutex::new(HashMap::new()),
             sync_registry: StdMutex::new(HashMap::new()),
             probed_launches: StdMutex::new(HashMap::new()),
+            history_store: StdMutex::new(None),
+            resuming_history_ids: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            install_lock: AsyncMutex::new(()),
+            active_install_kill: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    pub fn set_history_store(&self, store: Arc<AcpHistoryStore>) {
+        *self
+            .history_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    pub fn history_store(&self) -> Option<Arc<AcpHistoryStore>> {
+        self.history_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn ensure_history_store_from_app(
+        &self,
+        app: &tauri::AppHandle,
+    ) -> Option<Arc<AcpHistoryStore>> {
+        if let Some(existing) = self.history_store() {
+            return Some(existing);
+        }
+        let dir = app.path().app_data_dir().ok()?;
+        let store = Arc::new(AcpHistoryStore::from_app_data_dir(&dir));
+        self.set_history_store(Arc::clone(&store));
+        Some(store)
     }
 
     pub fn discover_adapters(&self) -> Vec<AcpDiscoveredAdapterDto> {
@@ -362,11 +800,12 @@ impl AcpSessionManager {
         discover_builtin_adapters(&search_dirs)
             .into_iter()
             .map(|d| {
-                let display_name = specs
-                    .iter()
-                    .find(|s| s.id == d.adapter_id)
+                let spec = specs.iter().find(|s| s.id == d.adapter_id);
+                let display_name = spec
                     .map(|s| s.display_name.to_string())
                     .unwrap_or_else(|| format!("{:?}", d.adapter_id));
+                let npm_package = spec.and_then(|s| s.npm_package.map(str::to_owned));
+                let installable = npm_package.is_some();
                 AcpDiscoveredAdapterDto {
                     adapter_id: d.adapter_id,
                     display_name,
@@ -375,9 +814,64 @@ impl AcpSessionManager {
                     args: d.args,
                     shim_path: d.shim_path.map(|p| display_clean_path(&p)),
                     detail: d.detail,
+                    npm_package,
+                    installable,
                 }
             })
             .collect()
+    }
+
+    pub async fn install_adapter(
+        &self,
+        req: AcpInstallAdapterRequest,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> Result<AcpInstallAdapterResponse, String> {
+        let _install_guard = self.install_lock.lock().await;
+        let search_dirs = current_search_dirs();
+        let path_override = join_search_dirs_as_path(&search_dirs);
+        let mut options = InstallOptions::with_search_dirs(search_dirs, path_override);
+        options.requested_package = req.package_name;
+        options.timeout = clamp_install_timeout(req.timeout_ms);
+        options.kill_handle_slot = Some(Arc::clone(&self.active_install_kill));
+
+        let result = install_builtin_adapter(req.adapter_id, &options, |ev| {
+            sink.emit_install_progress(ev);
+        })
+        .await
+        .map_err(|e| format!("ACP adapter install failed: {e}"))?;
+
+        if result.exit_code != 0 {
+            let detail = if !result.stderr_tail.trim().is_empty() {
+                result.stderr_tail.trim()
+            } else if !result.stdout_tail.trim().is_empty() {
+                result.stdout_tail.trim()
+            } else {
+                "npm exited with non-zero status"
+            };
+            return Err(format!(
+                "npm install for '{}' exited with code {}: {detail}",
+                result.package_name, result.exit_code
+            ));
+        }
+
+        // Invalidate cached probe launch so subsequent start/probe uses newly installed binary.
+        self.probed_launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&req.adapter_id);
+
+        let adapters = self.discover_adapters();
+        Ok(AcpInstallAdapterResponse {
+            adapter_id: result.adapter_id,
+            package_name: result.package_name,
+            used_user_prefix: result.used_user_prefix,
+            prefix_dir: result.prefix_dir.map(|p| display_clean_path(&p)),
+            exit_code: result.exit_code,
+            elapsed_ms: result.elapsed_ms,
+            stdout_tail: result.stdout_tail,
+            stderr_tail: result.stderr_tail,
+            adapters,
+        })
     }
 
     pub async fn probe_adapter(
@@ -405,6 +899,7 @@ impl AcpSessionManager {
                 fallback_cli_names: &[],
                 default_args: &[],
                 legacy_args: &[],
+                npm_package: None,
                 install_hint: "",
             };
             let discovered = insar_acp::discovery::DiscoveredAdapter {
@@ -545,7 +1040,7 @@ impl AcpSessionManager {
         proc_spec.cwd = Some(validated_ws.clone());
         proc_spec.path_override = join_search_dirs_as_path(&search_dirs);
 
-        let (mut client, mut update_rx, mut inbound_rx) = AcpClient::spawn(&proc_spec)
+        let (mut client, update_rx, inbound_rx) = AcpClient::spawn(&proc_spec)
             .map_err(|e| format!("failed to spawn ACP agent process: {e}"))?;
 
         let init_resp = match client.initialize(ACP_PROTOCOL_VERSION).await {
@@ -557,9 +1052,18 @@ impl AcpSessionManager {
         };
 
         let session_id = format!("acp-sess-{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
+        let history_session_id = format!(
+            "acph-{}-{}",
+            crate::acp_history::now_unix_ms(),
+            SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let closed_flag = Arc::new(AtomicBool::new(false));
         let pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>> =
             Arc::new(StdMutex::new(HashMap::new()));
+        let pending_questions: Arc<StdMutex<HashMap<String, PendingQuestionGuard>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let history_store = self.history_store();
+        let stream_buf = Arc::new(StdMutex::new(StreamHistoryBuffer::default()));
 
         // Start per-session loopback MCP server & build McpServerConfig injection
         let mut mcp_server_opt: Option<McpLoopbackServer> = None;
@@ -672,142 +1176,62 @@ impl AcpSessionManager {
         };
 
         let agent_session_id = session_new_resp.session_id.clone();
+        let initial_models = session_new_resp.normalized_models().unwrap_or_default();
+        let supports_load_session = init_resp.agent_capabilities.load_session;
+        let model_state = Arc::new(StdMutex::new(initial_models.clone()));
+        let adapter_label = adapter_display_label(req.adapter_id);
+
+        if let Some(store) = history_store.as_deref() {
+            let _ = store.create_session(NewAcpHistorySession {
+                id: history_session_id.clone(),
+                adapter_id: req.adapter_id,
+                adapter_label,
+                model_id: initial_models.current_model_id.clone(),
+                title: None,
+                workspace_id: req.workspace_id.clone(),
+                workspace_root: Some(validated_cwd_str.clone()),
+                remote_agent_session_id: Some(agent_session_id.clone()),
+                supports_load_session,
+            });
+        }
+
         let client_arc = Arc::new(client);
+        let (update_flush_tx, update_flush_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        // Background task 1: forward session/update -> acp:session-update
-        let sid_upd = session_id.clone();
-        let agent_sid_upd = agent_session_id.clone();
-        let sink_upd = Arc::clone(&sink);
-        let update_task = tokio::spawn(async move {
-            while let Some(notif) = update_rx.recv().await {
-                if notif.session_id != agent_sid_upd {
-                    continue;
-                }
-                sink_upd.emit_session_update(AcpSessionUpdateEvent {
-                    session_id: sid_upd.clone(),
-                    agent_session_id: agent_sid_upd.clone(),
-                    update: notif.update,
-                });
-            }
-        });
-
-        // Background task 2: handle inbound session/request_permission
-        let sid_perm = session_id.clone();
-        let ws_perm = validated_ws.clone();
-        let zone_r_perm = zone_r_roots;
-        let mode_perm = req.permission_mode;
-        let client_perm = Arc::clone(&client_arc);
-        let pending_perm = Arc::clone(&pending_permissions);
-        let closed_perm = Arc::clone(&closed_flag);
-        let sink_perm = Arc::clone(&sink);
-        let inbound_task = tokio::spawn(async move {
-            while let Some(inbound) = inbound_rx.recv().await {
-                if inbound.method != "session/request_permission" {
-                    continue;
-                }
-                let params: RequestPermissionParams = match serde_json::from_value(inbound.params) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        let _ = client_perm
-                            .respond_permission(inbound.id, &RequestPermissionResponse::cancelled())
-                            .await;
-                        continue;
-                    }
-                };
-                let ctx = PermissionEvaluationContext {
-                    workspace_root: ws_perm.clone(),
-                    zone_r_roots: zone_r_perm.clone(),
-                    estimated_bytes: None,
-                };
-                match evaluate_permission(mode_perm, &params, &ctx) {
-                    PermissionDecision::AutoAllow { response } => {
-                        let _ = client_perm.respond_permission(inbound.id, &response).await;
-                    }
-                    PermissionDecision::RequireConfirmCard { card } => {
-                        let req_id = format!(
-                            "acp-perm-{}-{}",
-                            sid_perm,
-                            PERM_SEQ.fetch_add(1, Ordering::Relaxed)
-                        );
-                        let (guard, rx) = PendingPermissionGuard::new();
-                        let risk_level = if !card.downgrade_reasons.is_empty()
-                            || matches!(card.kind.as_str(), "execute" | "delete")
-                        {
-                            "high".to_string()
-                        } else {
-                            "medium".to_string()
-                        };
-                        let summary = if !card.downgrade_reasons.is_empty() {
-                            card.downgrade_reasons.join("; ")
-                        } else if !card.locations.is_empty() {
-                            format!("{} ({})", card.kind, card.locations.join(", "))
-                        } else {
-                            card.kind.clone()
-                        };
-                        let tool_name = params.tool_call.title.clone();
-                        let parameters_preview = params.tool_call.raw_input.clone();
-                        let options_dto: Vec<AcpPermissionOptionDto> = params
-                            .options
-                            .iter()
-                            .map(|o| AcpPermissionOptionDto {
-                                option_id: o.option_id.clone(),
-                                name: o.name.clone(),
-                                kind: o.kind.as_wire_str().to_string(),
-                            })
-                            .collect();
-
-                        {
-                            let mut map = pending_perm
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if closed_perm.load(Ordering::Acquire) {
-                                guard.resolve(RequestPermissionResponse::cancelled());
-                                continue;
-                            }
-                            map.insert(
-                                req_id.clone(),
-                                PendingPermissionEntry::Acp {
-                                    guard,
-                                    params: Box::new(params),
-                                },
-                            );
-                        }
-
-                        sink_perm.emit_permission_request(AcpPermissionRequestEvent {
-                            session_id: sid_perm.clone(),
-                            request_id: req_id.clone(),
-                            source: "acp".to_string(),
-                            title: card.title,
-                            risk_level,
-                            summary,
-                            tool_name,
-                            parameters_preview,
-                            options: options_dto,
-                            input_sha256: Some(card.input_sha256),
-                            estimated_bytes: None,
-                        });
-
-                        let client_reply = Arc::clone(&client_perm);
-                        let rpc_id = inbound.id;
-                        tokio::spawn(async move {
-                            let response = match rx.await {
-                                Ok(resp) => resp,
-                                Err(_) => RequestPermissionResponse::cancelled(),
-                            };
-                            let _ = client_reply.respond_permission(rpc_id, &response).await;
-                        });
-                    }
-                }
-            }
+        let (update_task, inbound_task) = spawn_session_background_tasks(SessionTaskContext {
+            session_id: session_id.clone(),
+            history_session_id: history_session_id.clone(),
+            agent_session_id: agent_session_id.clone(),
+            workspace_root: validated_ws.clone(),
+            zone_r_roots,
+            permission_mode: req.permission_mode,
+            client: Arc::clone(&client_arc),
+            pending_permissions: Arc::clone(&pending_permissions),
+            pending_questions: Arc::clone(&pending_questions),
+            closed: Arc::clone(&closed_flag),
+            model_state: Arc::clone(&model_state),
+            stream_buf: Arc::clone(&stream_buf),
+            history_store: history_store.clone(),
+            sink,
+            update_rx,
+            update_flush_rx,
+            inbound_rx,
         });
 
         let active = Arc::new(AcpActiveSession {
             session_id: session_id.clone(),
+            history_session_id: history_session_id.clone(),
             agent_session_id: agent_session_id.clone(),
             client: client_arc,
             mcp_server: StdMutex::new(mcp_server_opt),
             closed: closed_flag,
             pending_permissions,
+            pending_questions,
+            model_lock: AsyncMutex::new(()),
+            model_state,
+            stream_buf,
+            update_flush_tx,
+            history_store: history_store.clone(),
             update_task: StdMutex::new(Some(update_task)),
             inbound_task: StdMutex::new(Some(inbound_task)),
         });
@@ -833,6 +1257,10 @@ impl AcpSessionManager {
             mcp_injected: req.inject_builtin_mcp,
             mcp_transport,
             mcp_port,
+            current_model_id: initial_models.current_model_id,
+            available_models: initial_models.available_models,
+            supports_load_session,
+            history_session_id: history_store.map(|_| history_session_id),
         })
     }
 
@@ -846,15 +1274,464 @@ impl AcpSessionManager {
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
 
+        // Flush any buffered chunks from a previous turn before recording the new user prompt.
+        session.flush_stream_history();
+        if let Some(store) = session.history_store.as_deref() {
+            let _ = store.append_event(
+                &session.history_session_id,
+                AcpHistoryEventKind::User,
+                &req.text,
+                None,
+            );
+        }
+
+        // Ensures pending questions/permissions are drained and stream_buf is flushed
+        // on Ok, Err, or task cancellation.
+        let _cleanup = PromptCleanupGuard {
+            session: Arc::clone(&session),
+        };
+
         let resp = session
             .client
             .prompt(&session.agent_session_id, req.text)
             .await
             .map_err(|e| format!("ACP session/prompt failed: {e}"))?;
 
+        // Ordered barrier: ensure every `session/update` received on wire before
+        // the `session/prompt` response is consumed and flushed to history BEFORE
+        // appending `Conclusion` or returning to callers that may immediately close.
+        session.await_update_flush_barrier().await;
+        if let Some(store) = session.history_store.as_deref() {
+            let _ = store.append_event(
+                &session.history_session_id,
+                AcpHistoryEventKind::Conclusion,
+                &resp.stop_reason,
+                Some(json!({ "stopReason": resp.stop_reason })),
+            );
+        }
+
         Ok(AcpSessionPromptResponse {
             session_id: session.session_id.clone(),
             stop_reason: resp.stop_reason,
+        })
+    }
+
+    pub async fn set_session_model(
+        &self,
+        req: AcpSessionSetModelRequest,
+        sink: Option<Arc<dyn AcpEventSink>>,
+    ) -> Result<AcpSessionSetModelResponse, String> {
+        let session = {
+            let map = self.sessions.lock().await;
+            map.get(&req.session_id).cloned()
+        }
+        .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
+
+        // Serialize per-session model switches so out-of-order responses cannot
+        // overwrite newer model state or persisted history.
+        let _model_guard = session.model_lock.lock().await;
+
+        let resp = session
+            .client
+            .set_session_model(&session.agent_session_id, &req.model_id)
+            .await
+            .map_err(|e| format!("ACP session/set_model failed: {e}"))?;
+
+        let normalized = resp.normalized_models();
+        let (current_model_id, available_models) = {
+            let mut st = session
+                .model_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(new_state) = normalized {
+                if new_state.current_model_id.is_some() {
+                    st.current_model_id = new_state.current_model_id;
+                }
+                if !new_state.available_models.is_empty() {
+                    st.available_models = new_state.available_models;
+                }
+            } else {
+                st.current_model_id = Some(req.model_id.trim().to_owned());
+            }
+            (st.current_model_id.clone(), st.available_models.clone())
+        };
+
+        if let Some(store) = session.history_store.as_deref() {
+            let _ = store.update_model(&session.history_session_id, current_model_id.clone());
+        }
+        if let Some(s) = sink {
+            s.emit_models_changed(AcpModelsChangedEvent {
+                session_id: session.session_id.clone(),
+                agent_session_id: session.agent_session_id.clone(),
+                current_model_id: current_model_id.clone(),
+                available_models: available_models.clone(),
+            });
+        }
+
+        Ok(AcpSessionSetModelResponse {
+            session_id: session.session_id.clone(),
+            current_model_id,
+            available_models,
+        })
+    }
+
+    pub async fn respond_question(&self, req: AcpRespondQuestionRequest) -> Result<(), String> {
+        let session = {
+            let map = self.sessions.lock().await;
+            map.get(&req.session_id).cloned()
+        }
+        .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
+
+        // Validate BEFORE removing the guard so invalid replies do not drop the
+        // guard and accidentally cancel the live question.
+        let guard = {
+            let mut map = session
+                .pending_questions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pending) = map.get(&req.request_id) else {
+                return Err(format!(
+                    "pending question '{}' not found for session '{}'",
+                    req.request_id, req.session_id
+                ));
+            };
+            validate_question_response(&pending.params, &req)?;
+            map.remove(&req.request_id).ok_or_else(|| {
+                format!(
+                    "pending question '{}' not found for session '{}'",
+                    req.request_id, req.session_id
+                )
+            })?
+        };
+
+        let wire_answers: Vec<QuestionAnswerItem> = req
+            .answers
+            .iter()
+            .map(|a| QuestionAnswerItem {
+                question_id: a.question_id.clone(),
+                selected_option_ids: a.selected_option_ids.clone(),
+                free_text: a.free_text.clone(),
+            })
+            .collect();
+        let response = QuestionResponse {
+            cancelled: req.cancelled,
+            selected_option_ids: req.selected_option_ids.clone(),
+            free_text: req.free_text.clone(),
+            answers: wire_answers,
+        };
+        if let Some(store) = session.history_store.as_deref() {
+            let summary = if req.cancelled {
+                "Question cancelled".to_owned()
+            } else if let Some(text) = req.free_text.as_deref().filter(|t| !t.trim().is_empty()) {
+                format!("Answered: {text}")
+            } else if !req.selected_option_ids.is_empty() {
+                format!("Selected: {}", req.selected_option_ids.join(", "))
+            } else {
+                "Question answered".to_owned()
+            };
+            let _ = store.append_event(
+                &session.history_session_id,
+                AcpHistoryEventKind::Question,
+                &summary,
+                Some(json!({
+                    "requestId": req.request_id,
+                    "cancelled": req.cancelled,
+                    "selectedOptionIds": req.selected_option_ids,
+                })),
+            );
+        }
+        guard.resolve(response);
+        Ok(())
+    }
+
+    pub async fn resume_session_with_backend<F>(
+        &self,
+        req: AcpSessionResumeRequest,
+        zone_r_roots: Vec<PathBuf>,
+        sink: Arc<dyn AcpEventSink>,
+        backend_factory: F,
+    ) -> Result<AcpSessionResumeResponse, String>
+    where
+        F: FnOnce(
+            PathBuf,
+            Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync>,
+        ) -> Arc<dyn McpHostBackend>,
+    {
+        let store = self
+            .history_store()
+            .ok_or_else(|| "ACP history store is not initialized".to_string())?;
+        let history = store.load(&req.history_session_id)?;
+
+        // Atomically check active sessions AND reserve `history_session_id` before
+        // any spawn/initialize/load `.await` so concurrent resumes cannot race.
+        let _resume_reservation = {
+            let map = self.sessions.lock().await;
+            if map
+                .values()
+                .any(|s| s.history_session_id == req.history_session_id)
+            {
+                return Err(format!(
+                    "ACP history session '{}' is already active",
+                    req.history_session_id
+                ));
+            }
+            let mut reserving = self
+                .resuming_history_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !reserving.insert(req.history_session_id.clone()) {
+                return Err(format!(
+                    "ACP history session '{}' is already resuming",
+                    req.history_session_id
+                ));
+            }
+            ResumeHistoryReservation {
+                set: Arc::clone(&self.resuming_history_ids),
+                history_session_id: req.history_session_id.clone(),
+            }
+        };
+
+        let read_only = |reason: String, hist: AcpHistorySessionRecord| AcpSessionResumeResponse {
+            mode: AcpResumeMode::ReadOnlyTranscript,
+            new_session_required: true,
+            reason: Some(reason),
+            session: None,
+            history: hist,
+        };
+
+        if !history.metadata.supports_load_session {
+            return Ok(read_only("adapter_no_load_session".to_owned(), history));
+        }
+        let Some(remote_session_id) = history.metadata.remote_agent_session_id.clone() else {
+            return Ok(read_only("missing_remote_session_id".to_owned(), history));
+        };
+        let Some(ws_root_raw) = history.metadata.workspace_root.clone() else {
+            return Ok(read_only("missing_workspace_root".to_owned(), history));
+        };
+        let clean_ws = strip_windows_verbatim_prefix(Path::new(&ws_root_raw));
+        let validated_cwd_str = match validate_session_cwd(&clean_ws) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(read_only(format!("workspace_unavailable: {e}"), history));
+            }
+        };
+        let validated_ws = PathBuf::from(&validated_cwd_str);
+
+        let start_req = AcpSessionStartRequest {
+            adapter_id: history.metadata.adapter_id,
+            workspace_root: validated_cwd_str.clone(),
+            workspace_id: history.metadata.workspace_id.clone(),
+            permission_mode: req.permission_mode,
+            custom_executable: req.custom_executable,
+            custom_args: req.custom_args,
+            inject_builtin_mcp: req.inject_builtin_mcp,
+        };
+        let search_dirs = current_search_dirs();
+        let cached_launch = self
+            .probed_launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&start_req.adapter_id)
+            .cloned();
+        let (program, args) =
+            match resolve_adapter_launch(&start_req, &search_dirs, cached_launch.as_ref()) {
+                Ok(pair) => pair,
+                Err(e) => return Ok(read_only(format!("adapter_unavailable: {e}"), history)),
+            };
+
+        let mut proc_spec = AcpProcessSpec::new(program, args);
+        proc_spec.cwd = Some(validated_ws.clone());
+        proc_spec.path_override = join_search_dirs_as_path(&search_dirs);
+
+        let (mut client, mut update_rx, inbound_rx) = match AcpClient::spawn(&proc_spec) {
+            Ok(t) => t,
+            Err(e) => return Ok(read_only(format!("spawn_failed: {e}"), history)),
+        };
+        let init_resp = match client.initialize(ACP_PROTOCOL_VERSION).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let _ = client.shutdown().await;
+                return Ok(read_only(format!("initialize_failed: {e}"), history));
+            }
+        };
+        if !init_resp.agent_capabilities.load_session {
+            let _ = client.shutdown().await;
+            return Ok(read_only("adapter_no_load_session".to_owned(), history));
+        }
+
+        let session_id = format!("acp-sess-{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let pending_questions: Arc<StdMutex<HashMap<String, PendingQuestionGuard>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let stream_buf = Arc::new(StdMutex::new(StreamHistoryBuffer::default()));
+
+        let mut mcp_server_opt: Option<McpLoopbackServer> = None;
+        let mut mcp_servers: Vec<McpServerConfig> = Vec::new();
+        let mut mcp_transport: Option<String> = None;
+        let mut mcp_port: Option<u16> = None;
+
+        if start_req.inject_builtin_mcp {
+            let token = generate_session_bearer_token()?;
+            let confirm_handler = make_mcp_confirm_handler(
+                session_id.clone(),
+                Arc::clone(&pending_permissions),
+                Arc::clone(&closed_flag),
+                Arc::clone(&sink),
+            );
+            let backend = backend_factory(validated_ws.clone(), confirm_handler);
+            let mcp_server =
+                match McpLoopbackServer::start(session_id.clone(), token.clone(), backend) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = client.shutdown().await;
+                        return Ok(read_only(format!("mcp_start_failed: {e}"), history));
+                    }
+                };
+            let port = mcp_server.port();
+            let (cfg, transport_label) = build_builtin_mcp_config(
+                init_resp.agent_capabilities.mcp_capabilities.http,
+                port,
+                &token,
+            );
+            mcp_servers.push(cfg);
+            mcp_transport = Some(transport_label);
+            mcp_port = Some(port);
+            mcp_server_opt = Some(mcp_server);
+        }
+
+        let load_resp = match client
+            .session_load(&remote_session_id, &validated_ws, mcp_servers)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                closed_flag.store(true, Ordering::Release);
+                if let Some(mut srv) = mcp_server_opt.take() {
+                    srv.shutdown();
+                }
+                let _ = client.shutdown().await;
+                return Ok(read_only(format!("session_load_failed: {e}"), history));
+            }
+        };
+
+        let agent_session_id = load_resp
+            .session_id
+            .clone()
+            .unwrap_or_else(|| remote_session_id.clone());
+        let mut initial_models =
+            load_resp
+                .normalized_models()
+                .unwrap_or_else(|| SessionModelState {
+                    current_model_id: history.metadata.model_id.clone(),
+                    available_models: Vec::new(),
+                });
+
+        // Drain historical `session/load` replay notifications before spawning
+        // `update_task` so replayed chunks never duplicate persisted history or
+        // emit ghost live deltas. Apply only metadata updates (`CurrentModelUpdate`).
+        while let Ok(notif) = update_rx.try_recv() {
+            if notif.session_id != agent_session_id {
+                continue;
+            }
+            if let SessionUpdate::CurrentModelUpdate {
+                current_model_id,
+                available_models,
+            } = notif.update
+            {
+                if current_model_id.is_some() {
+                    initial_models.current_model_id = current_model_id;
+                }
+                if !available_models.is_empty() {
+                    initial_models.available_models = available_models;
+                }
+            }
+        }
+
+        let model_state = Arc::new(StdMutex::new(initial_models.clone()));
+        let history_session_id = history.metadata.id.clone();
+
+        let _ = store.update_remote_session(
+            &history_session_id,
+            Some(agent_session_id.clone()),
+            true,
+            initial_models.current_model_id.clone(),
+        );
+        let updated_history = store.load(&history_session_id).unwrap_or(history);
+
+        let client_arc = Arc::new(client);
+        let (update_flush_tx, update_flush_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (update_task, inbound_task) = spawn_session_background_tasks(SessionTaskContext {
+            session_id: session_id.clone(),
+            history_session_id: history_session_id.clone(),
+            agent_session_id: agent_session_id.clone(),
+            workspace_root: validated_ws,
+            zone_r_roots,
+            permission_mode: req.permission_mode,
+            client: Arc::clone(&client_arc),
+            pending_permissions: Arc::clone(&pending_permissions),
+            pending_questions: Arc::clone(&pending_questions),
+            closed: Arc::clone(&closed_flag),
+            model_state: Arc::clone(&model_state),
+            stream_buf: Arc::clone(&stream_buf),
+            history_store: Some(store),
+            sink,
+            update_rx,
+            update_flush_rx,
+            inbound_rx,
+        });
+
+        let active = Arc::new(AcpActiveSession {
+            session_id: session_id.clone(),
+            history_session_id: history_session_id.clone(),
+            agent_session_id: agent_session_id.clone(),
+            client: client_arc,
+            mcp_server: StdMutex::new(mcp_server_opt),
+            closed: closed_flag,
+            pending_permissions,
+            pending_questions,
+            model_lock: AsyncMutex::new(()),
+            model_state,
+            stream_buf,
+            update_flush_tx,
+            history_store: self.history_store(),
+            update_task: StdMutex::new(Some(update_task)),
+            inbound_task: StdMutex::new(Some(inbound_task)),
+        });
+
+        {
+            let mut map = self.sessions.lock().await;
+            map.insert(session_id.clone(), Arc::clone(&active));
+            drop(_resume_reservation);
+        }
+        {
+            let mut sync_map = self
+                .sync_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sync_map.insert(session_id.clone(), active);
+        }
+
+        Ok(AcpSessionResumeResponse {
+            mode: AcpResumeMode::Resumed,
+            new_session_required: false,
+            reason: None,
+            session: Some(AcpSessionStartResponse {
+                session_id,
+                agent_session_id,
+                adapter_id: start_req.adapter_id,
+                workspace_root: validated_cwd_str,
+                protocol_version: init_resp.protocol_version,
+                mcp_injected: start_req.inject_builtin_mcp,
+                mcp_transport,
+                mcp_port,
+                current_model_id: initial_models.current_model_id,
+                available_models: initial_models.available_models,
+                supports_load_session: true,
+                history_session_id: Some(history_session_id),
+            }),
+            history: updated_history,
         })
     }
 
@@ -864,6 +1741,11 @@ impl AcpSessionManager {
             map.get(&req.session_id).cloned()
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
+
+        // Unblock any pending `ask_user` / `request_permission` / MCP confirm waiters
+        // BEFORE sending `session/cancel` so the agent can exit the turn cleanly
+        // instead of stalling until CANCEL_TIMEOUT kills the child process tree.
+        session.cancel_pending_interactions();
 
         session
             .client
@@ -897,6 +1779,20 @@ impl AcpSessionManager {
             PendingPermissionEntry::Acp { guard, params } => {
                 let response =
                     select_permission_response(&params, req.decision, req.option_id.as_deref())?;
+                session.flush_stream_history();
+                if let Some(store) = session.history_store.as_deref() {
+                    let _ = store.append_event(
+                        &session.history_session_id,
+                        AcpHistoryEventKind::Permission,
+                        &format!("ACP permission {:?}", req.decision),
+                        Some(json!({
+                            "source": "acp",
+                            "requestId": req.request_id,
+                            "decision": req.decision,
+                            "optionId": req.option_id,
+                        })),
+                    );
+                }
                 guard.resolve(response);
                 Ok(())
             }
@@ -911,6 +1807,19 @@ impl AcpSessionManager {
                         }
                     }
                 };
+                session.flush_stream_history();
+                if let Some(store) = session.history_store.as_deref() {
+                    let _ = store.append_event(
+                        &session.history_session_id,
+                        AcpHistoryEventKind::Permission,
+                        &format!("MCP permission {:?}", req.decision),
+                        Some(json!({
+                            "source": "mcp",
+                            "requestId": req.request_id,
+                            "decision": req.decision,
+                        })),
+                    );
+                }
                 let _ = tx.send(outcome);
                 Ok(())
             }
@@ -942,6 +1851,14 @@ impl AcpSessionManager {
     /// permissions, shuts down MCP loopback servers, and kills every active child
     /// process group/tree synchronously before process exit.
     pub fn shutdown_all(&self) {
+        if let Some(kill_handle) = self
+            .active_install_kill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            kill_handle.kill_process_tree_sync();
+        }
         let sessions: Vec<Arc<AcpActiveSession>> = self
             .sync_registry
             .lock()
@@ -966,8 +1883,614 @@ impl Drop for AcpSessionManager {
 }
 
 // ---------------------------------------------------------------------------
-// Helper Functions (Token, Windows path/shim handling, MCP config injection)
+// Helper Functions (Token, Task Wiring, Question DTOs, CLI & MCP Configs)
 // ---------------------------------------------------------------------------
+
+struct SessionTaskContext {
+    session_id: String,
+    history_session_id: String,
+    agent_session_id: String,
+    workspace_root: PathBuf,
+    zone_r_roots: Vec<PathBuf>,
+    permission_mode: PermissionMode,
+    client: Arc<AcpClient>,
+    pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>>,
+    pending_questions: Arc<StdMutex<HashMap<String, PendingQuestionGuard>>>,
+    closed: Arc<AtomicBool>,
+    model_state: Arc<StdMutex<SessionModelState>>,
+    stream_buf: Arc<StdMutex<StreamHistoryBuffer>>,
+    history_store: Option<Arc<AcpHistoryStore>>,
+    sink: Arc<dyn AcpEventSink>,
+    update_rx: tokio::sync::mpsc::Receiver<insar_acp::protocol::SessionUpdateNotification>,
+    update_flush_rx: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+    inbound_rx: tokio::sync::mpsc::Receiver<insar_acp::transport::InboundRequest>,
+}
+
+fn adapter_display_label(id: AcpAdapterId) -> String {
+    builtin_adapters()
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.display_name.to_owned())
+        .unwrap_or_else(|| match id {
+            AcpAdapterId::Custom => "Custom ACP Agent".to_owned(),
+            other => format!("{other:?}"),
+        })
+}
+
+fn map_question_option(opt: &QuestionOption) -> AcpQuestionOptionDto {
+    AcpQuestionOptionDto {
+        id: opt.id.clone(),
+        label: opt.label.clone(),
+        description: opt.description.clone(),
+    }
+}
+
+fn map_question_item(item: &QuestionItem) -> AcpQuestionItemDto {
+    AcpQuestionItemDto {
+        id: item.id.clone(),
+        header: item.header.clone(),
+        question: item.question.clone(),
+        multi_select: item.multi_select,
+        allow_free_text: item.allow_free_text,
+        options: item.options.iter().map(map_question_option).collect(),
+    }
+}
+
+fn build_question_event(
+    session_id: &str,
+    agent_session_id: &str,
+    request_id: String,
+    source: &str,
+    expects_response: bool,
+    params: &QuestionRequestParams,
+) -> AcpQuestionEvent {
+    AcpQuestionEvent {
+        session_id: session_id.to_owned(),
+        agent_session_id: agent_session_id.to_owned(),
+        request_id,
+        source: source.to_owned(),
+        expects_response,
+        title: params.title.clone(),
+        prompt: params.prompt.clone(),
+        multi_select: params.multi_select,
+        allow_free_text: params.allow_free_text,
+        options: params.options.iter().map(map_question_option).collect(),
+        questions: params.questions.iter().map(map_question_item).collect(),
+    }
+}
+
+fn make_mcp_confirm_handler(
+    session_id: String,
+    pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>>,
+    closed_flag: Arc<AtomicBool>,
+    sink: Arc<dyn AcpEventSink>,
+) -> Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync> {
+    Arc::new(move |confirm_req: McpConfirmRequest| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut guard = pending_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if closed_flag.load(Ordering::Acquire) {
+                return McpConfirmOutcome::Rejected {
+                    reason: "ACP session closed".to_string(),
+                };
+            }
+            guard.insert(
+                confirm_req.request_id.clone(),
+                PendingPermissionEntry::Mcp { tx },
+            );
+        }
+
+        sink.emit_permission_request(AcpPermissionRequestEvent {
+            session_id: session_id.clone(),
+            request_id: confirm_req.request_id.clone(),
+            source: "mcp".to_string(),
+            title: confirm_req.title,
+            risk_level: confirm_req.risk_level,
+            summary: confirm_req.summary,
+            tool_name: Some(confirm_req.tool_name),
+            parameters_preview: Some(confirm_req.parameters_preview),
+            options: vec![
+                AcpPermissionOptionDto {
+                    option_id: "allow_once".to_string(),
+                    name: "Allow once".to_string(),
+                    kind: "allow_once".to_string(),
+                },
+                AcpPermissionOptionDto {
+                    option_id: "reject_once".to_string(),
+                    name: "Reject".to_string(),
+                    kind: "reject_once".to_string(),
+                },
+            ],
+            input_sha256: None,
+            estimated_bytes: confirm_req.estimated_bytes,
+        });
+
+        let outcome = match rx.recv_timeout(MCP_CONFIRM_TIMEOUT) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => McpConfirmOutcome::Rejected {
+                reason: "User confirmation timed out".to_string(),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => McpConfirmOutcome::Rejected {
+                reason: "ACP session closed before confirmation".to_string(),
+            },
+        };
+        pending_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&confirm_req.request_id);
+        outcome
+    })
+}
+
+struct UpdateProcessorCtx<'a> {
+    sid: &'a str,
+    hist_id: &'a str,
+    agent_sid: &'a str,
+    sink: &'a Arc<dyn AcpEventSink>,
+    model_state: &'a Arc<StdMutex<SessionModelState>>,
+    stream_buf: &'a Arc<StdMutex<StreamHistoryBuffer>>,
+    history: Option<&'a AcpHistoryStore>,
+}
+
+fn process_session_update_notification(
+    notif: insar_acp::protocol::SessionUpdateNotification,
+    ctx: &UpdateProcessorCtx<'_>,
+) {
+    if notif.session_id != ctx.agent_sid {
+        return;
+    }
+    match &notif.update {
+        SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::Text { text },
+        } => {
+            let mut buf = ctx
+                .stream_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.push(
+                ctx.history,
+                ctx.hist_id,
+                AcpHistoryEventKind::Assistant,
+                text,
+            );
+        }
+        SessionUpdate::AgentThoughtChunk {
+            content: ContentBlock::Text { text },
+        } => {
+            let mut buf = ctx
+                .stream_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.push(ctx.history, ctx.hist_id, AcpHistoryEventKind::Thought, text);
+        }
+        SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallUpdate(tc) => {
+            ctx.stream_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush(ctx.history, ctx.hist_id);
+            if let Some(store) = ctx.history {
+                let label = tc
+                    .title
+                    .as_deref()
+                    .or(tc.kind.as_deref())
+                    .unwrap_or(&tc.tool_call_id);
+                let status = tc.status.as_deref().unwrap_or("update");
+                let _ = store.append_event(
+                    ctx.hist_id,
+                    AcpHistoryEventKind::Tool,
+                    &format!("{label} ({status})"),
+                    Some(json!({
+                        "toolCallId": tc.tool_call_id,
+                        "status": tc.status,
+                        "kind": tc.kind,
+                    })),
+                );
+            }
+        }
+        SessionUpdate::CurrentModelUpdate {
+            current_model_id,
+            available_models,
+        } => {
+            let (cur, avail) = {
+                let mut st = ctx
+                    .model_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if current_model_id.is_some() {
+                    st.current_model_id = current_model_id.clone();
+                }
+                if !available_models.is_empty() {
+                    st.available_models = available_models.clone();
+                }
+                (st.current_model_id.clone(), st.available_models.clone())
+            };
+            if let Some(store) = ctx.history {
+                let _ = store.update_model(ctx.hist_id, cur.clone());
+            }
+            ctx.sink.emit_models_changed(AcpModelsChangedEvent {
+                session_id: ctx.sid.to_owned(),
+                agent_session_id: ctx.agent_sid.to_owned(),
+                current_model_id: cur,
+                available_models: avail,
+            });
+        }
+        SessionUpdate::Question(params) => {
+            ctx.stream_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush(ctx.history, ctx.hist_id);
+            let req_id = format!(
+                "acp-q-notif-{}-{}",
+                ctx.sid,
+                QUESTION_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            if let Some(store) = ctx.history {
+                let _ = store.append_event(
+                    ctx.hist_id,
+                    AcpHistoryEventKind::Question,
+                    &params.prompt,
+                    Some(json!({
+                        "requestId": req_id,
+                        "source": "notification",
+                    })),
+                );
+            }
+            ctx.sink.emit_question(build_question_event(
+                ctx.sid,
+                ctx.agent_sid,
+                req_id,
+                "notification",
+                false,
+                params,
+            ));
+        }
+        _ => {}
+    }
+    ctx.sink.emit_session_update(AcpSessionUpdateEvent {
+        session_id: ctx.sid.to_owned(),
+        agent_session_id: ctx.agent_sid.to_owned(),
+        update: notif.update,
+    });
+}
+
+fn spawn_session_background_tasks(ctx: SessionTaskContext) -> (JoinHandle<()>, JoinHandle<()>) {
+    let mut update_rx = ctx.update_rx;
+    let mut update_flush_rx = ctx.update_flush_rx;
+    let sid_upd = ctx.session_id.clone();
+    let hist_id_upd = ctx.history_session_id.clone();
+    let agent_sid_upd = ctx.agent_session_id.clone();
+    let sink_upd = Arc::clone(&ctx.sink);
+    let model_state_upd = Arc::clone(&ctx.model_state);
+    let stream_buf_upd = Arc::clone(&ctx.stream_buf);
+    let history_upd = ctx.history_store.clone();
+    let update_task = tokio::spawn(async move {
+        let pctx = UpdateProcessorCtx {
+            sid: &sid_upd,
+            hist_id: &hist_id_upd,
+            agent_sid: &agent_sid_upd,
+            sink: &sink_upd,
+            model_state: &model_state_upd,
+            stream_buf: &stream_buf_upd,
+            history: history_upd.as_deref(),
+        };
+        loop {
+            tokio::select! {
+                maybe_notif = update_rx.recv() => {
+                    match maybe_notif {
+                        Some(notif) => process_session_update_notification(notif, &pctx),
+                        None => break,
+                    }
+                }
+                maybe_ack = update_flush_rx.recv() => {
+                    match maybe_ack {
+                        Some(ack) => {
+                            // Drain every notification already queued on wire before responding.
+                            while let Ok(notif) = update_rx.try_recv() {
+                                process_session_update_notification(notif, &pctx);
+                            }
+                            stream_buf_upd
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .flush(history_upd.as_deref(), &hist_id_upd);
+                            let _ = ack.send(());
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        stream_buf_upd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(history_upd.as_deref(), &hist_id_upd);
+    });
+
+    let mut inbound_rx = ctx.inbound_rx;
+    let sid_in = ctx.session_id;
+    let hist_id_in = ctx.history_session_id;
+    let agent_sid_in = ctx.agent_session_id;
+    let ws_perm = ctx.workspace_root;
+    let zone_r_perm = ctx.zone_r_roots;
+    let mode_perm = ctx.permission_mode;
+    let client_in = ctx.client;
+    let pending_perm = ctx.pending_permissions;
+    let pending_q = ctx.pending_questions;
+    let closed_in = ctx.closed;
+    let stream_buf_in = ctx.stream_buf;
+    let history_in = ctx.history_store;
+    let sink_in = ctx.sink;
+    let inbound_task = tokio::spawn(async move {
+        while let Some(inbound) = inbound_rx.recv().await {
+            if is_question_request_method(&inbound.method) {
+                let params: QuestionRequestParams = match serde_json::from_value(inbound.params) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = client_in
+                            .respond_question(inbound.id, &QuestionResponse::cancelled())
+                            .await;
+                        continue;
+                    }
+                };
+                if params
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| s != agent_sid_in)
+                    || params.validate().is_err()
+                {
+                    let _ = client_in
+                        .respond_question(inbound.id, &QuestionResponse::cancelled())
+                        .await;
+                    continue;
+                }
+                stream_buf_in
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .flush(history_in.as_deref(), &hist_id_in);
+                // Always mint a host-authoritative unique request ID so untrusted or
+                // duplicate child `params.request_id` values can never clobber an active question.
+                let req_id = format!(
+                    "acp-q-{}-{}",
+                    sid_in,
+                    QUESTION_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                let (guard, rx) = PendingQuestionGuard::new(params.clone());
+                {
+                    let mut map = pending_q
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if closed_in.load(Ordering::Acquire) {
+                        guard.resolve(QuestionResponse::cancelled());
+                        continue;
+                    }
+                    map.insert(req_id.clone(), guard);
+                }
+                if let Some(store) = history_in.as_deref() {
+                    let _ = store.append_event(
+                        &hist_id_in,
+                        AcpHistoryEventKind::Question,
+                        &params.prompt,
+                        Some(json!({
+                            "requestId": req_id,
+                            "source": "request",
+                        })),
+                    );
+                }
+                sink_in.emit_question(build_question_event(
+                    &sid_in,
+                    &agent_sid_in,
+                    req_id,
+                    "request",
+                    true,
+                    &params,
+                ));
+                let client_reply = Arc::clone(&client_in);
+                let rpc_id = inbound.id;
+                tokio::spawn(async move {
+                    let response = rx.await.unwrap_or_else(|_| QuestionResponse::cancelled());
+                    let _ = client_reply.respond_question(rpc_id, &response).await;
+                });
+                continue;
+            }
+
+            if inbound.method != "session/request_permission" {
+                continue;
+            }
+            let params: RequestPermissionParams = match serde_json::from_value(inbound.params) {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = client_in
+                        .respond_permission(inbound.id, &RequestPermissionResponse::cancelled())
+                        .await;
+                    continue;
+                }
+            };
+            if params.session_id != agent_sid_in {
+                let _ = client_in
+                    .respond_permission(inbound.id, &RequestPermissionResponse::cancelled())
+                    .await;
+                continue;
+            }
+            let perm_ctx = PermissionEvaluationContext {
+                workspace_root: ws_perm.clone(),
+                zone_r_roots: zone_r_perm.clone(),
+                estimated_bytes: None,
+            };
+            match evaluate_permission(mode_perm, &params, &perm_ctx) {
+                PermissionDecision::AutoAllow { response } => {
+                    let _ = client_in.respond_permission(inbound.id, &response).await;
+                }
+                PermissionDecision::RequireConfirmCard { card } => {
+                    let req_id = format!(
+                        "acp-perm-{}-{}",
+                        sid_in,
+                        PERM_SEQ.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let (guard, rx) = PendingPermissionGuard::new();
+                    let risk_level = if !card.downgrade_reasons.is_empty()
+                        || matches!(card.kind.as_str(), "execute" | "delete")
+                    {
+                        "high".to_string()
+                    } else {
+                        "medium".to_string()
+                    };
+                    let summary = if !card.downgrade_reasons.is_empty() {
+                        card.downgrade_reasons.join("; ")
+                    } else if !card.locations.is_empty() {
+                        format!("{} ({})", card.kind, card.locations.join(", "))
+                    } else {
+                        card.kind.clone()
+                    };
+                    let tool_name = params.tool_call.title.clone();
+                    let parameters_preview = params.tool_call.raw_input.clone();
+                    let options_dto: Vec<AcpPermissionOptionDto> = params
+                        .options
+                        .iter()
+                        .map(|o| AcpPermissionOptionDto {
+                            option_id: o.option_id.clone(),
+                            name: o.name.clone(),
+                            kind: o.kind.as_wire_str().to_string(),
+                        })
+                        .collect();
+
+                    {
+                        let mut map = pending_perm
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if closed_in.load(Ordering::Acquire) {
+                            guard.resolve(RequestPermissionResponse::cancelled());
+                            continue;
+                        }
+                        map.insert(
+                            req_id.clone(),
+                            PendingPermissionEntry::Acp {
+                                guard,
+                                params: Box::new(params),
+                            },
+                        );
+                    }
+
+                    sink_in.emit_permission_request(AcpPermissionRequestEvent {
+                        session_id: sid_in.clone(),
+                        request_id: req_id,
+                        source: "acp".to_string(),
+                        title: card.title,
+                        risk_level,
+                        summary,
+                        tool_name,
+                        parameters_preview,
+                        options: options_dto,
+                        input_sha256: Some(card.input_sha256),
+                        estimated_bytes: None,
+                    });
+
+                    let client_reply = Arc::clone(&client_in);
+                    let rpc_id = inbound.id;
+                    tokio::spawn(async move {
+                        let response = rx
+                            .await
+                            .unwrap_or_else(|_| RequestPermissionResponse::cancelled());
+                        let _ = client_reply.respond_permission(rpc_id, &response).await;
+                    });
+                }
+            }
+        }
+        // Drain any orphaned waiters when the child inbound channel closes.
+        let drained_perms: Vec<PendingPermissionEntry> = pending_perm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        let drained_q: Vec<PendingQuestionGuard> = pending_q
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for entry in drained_perms {
+            match entry {
+                PendingPermissionEntry::Acp { guard, .. } => {
+                    guard.resolve(RequestPermissionResponse::cancelled());
+                }
+                PendingPermissionEntry::Mcp { tx } => {
+                    let _ = tx.send(McpConfirmOutcome::Rejected {
+                        reason: "ACP agent disconnected".to_string(),
+                    });
+                }
+            }
+        }
+        for q in drained_q {
+            q.resolve(QuestionResponse::cancelled());
+        }
+    });
+
+    (update_task, inbound_task)
+}
+
+fn validate_single_question_answer(
+    options: &[QuestionOption],
+    multi_select: bool,
+    allow_free_text: bool,
+    selected_option_ids: &[String],
+    free_text: Option<&str>,
+) -> Result<(), String> {
+    if !multi_select && selected_option_ids.len() > 1 {
+        return Err("multiple option selections are not allowed for this question".to_owned());
+    }
+    let valid_ids: std::collections::HashSet<&str> =
+        options.iter().map(|o| o.id.as_str()).collect();
+    for sel in selected_option_ids {
+        if !valid_ids.contains(sel.as_str()) {
+            return Err(format!("unknown question option id '{sel}'"));
+        }
+    }
+    if let Some(text) = free_text {
+        if text.len() > MAX_QUESTION_FREE_TEXT_BYTES {
+            return Err("question free_text exceeds maximum allowed length".to_owned());
+        }
+        if !text.trim().is_empty() && !allow_free_text {
+            return Err("free-text answer is not allowed for this question".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn validate_question_response(
+    params: &QuestionRequestParams,
+    req: &AcpRespondQuestionRequest,
+) -> Result<(), String> {
+    if req.cancelled {
+        return Ok(());
+    }
+    if params.questions.is_empty() {
+        validate_single_question_answer(
+            &params.options,
+            params.multi_select,
+            params.allow_free_text,
+            &req.selected_option_ids,
+            req.free_text.as_deref(),
+        )?;
+        if !req.answers.is_empty() {
+            return Err("answers list is only valid for multi-question prompts".to_owned());
+        }
+        return Ok(());
+    }
+    for ans in &req.answers {
+        let Some(item) = params.questions.iter().find(|q| q.id == ans.question_id) else {
+            return Err(format!("unknown question id '{}'", ans.question_id));
+        };
+        validate_single_question_answer(
+            &item.options,
+            item.multi_select,
+            item.allow_free_text,
+            &ans.selected_option_ids,
+            ans.free_text.as_deref(),
+        )?;
+    }
+    Ok(())
+}
 
 fn select_permission_response(
     params: &RequestPermissionParams,
@@ -1216,21 +2739,187 @@ fn resolve_workspace_zone_r_roots(app: &tauri::AppHandle, workspace_root: &Path)
         .unwrap_or_default()
 }
 
-fn resolve_eostage_cli_command() -> String {
-    let bin_name = if cfg!(windows) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EostageCliResolution {
+    pub path: String,
+    pub found: bool,
+    pub source: String,
+}
+
+fn eostage_cli_bin_name() -> &'static str {
+    if cfg!(windows) {
         "eostage-cli.exe"
     } else {
         "eostage-cli"
-    };
+    }
+}
+
+pub fn resolve_eostage_cli_status() -> EostageCliResolution {
+    let bin_name = eostage_cli_bin_name();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = strip_windows_verbatim_prefix(&dir.join(bin_name));
             if sibling.is_file() {
-                return sibling.display().to_string();
+                return EostageCliResolution {
+                    path: sibling.display().to_string(),
+                    found: true,
+                    source: "current_exe_sibling".to_owned(),
+                };
             }
         }
     }
-    bin_name.to_string()
+    let search_dirs = current_search_dirs();
+    if let Some(found_bin) = find_binary_in_dirs("eostage-cli", &search_dirs) {
+        return EostageCliResolution {
+            path: display_clean_path(&found_bin),
+            found: true,
+            source: "search_dirs".to_owned(),
+        };
+    }
+    EostageCliResolution {
+        path: bin_name.to_owned(),
+        found: false,
+        source: "fallback_name".to_owned(),
+    }
+}
+
+fn resolve_eostage_cli_command() -> String {
+    resolve_eostage_cli_status().path
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) <= 0x1F || (c as u32) == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_windows_style_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.contains('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn quote_cli_arg(value: &str) -> String {
+    if cfg!(windows) || is_windows_style_path(value) {
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        {
+            value.to_owned()
+        } else {
+            format!("\"{}\"", value.replace('"', "\\\""))
+        }
+    } else if !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
+        })
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// Builds ready-to-copy stdio MCP client snippets for Claude Desktop, Cursor,
+/// Codex CLI, Claude Code CLI, and Gemini CLI pointing to `eostage-cli mcp-bridge`.
+/// Never embeds live tokens or hardcoded user directories.
+pub fn build_external_mcp_configs(
+    cli: &EostageCliResolution,
+    requested_port: Option<u16>,
+) -> AcpExternalMcpConfigResponse {
+    let (port, uses_placeholder_port) = match requested_port.filter(|&p| p > 0) {
+        Some(p) => (p, false),
+        None => (EXTERNAL_MCP_PLACEHOLDER_PORT, true),
+    };
+    let port_str = port.to_string();
+    let token_env = insar_agent::headless_cli::DEFAULT_MCP_BRIDGE_TOKEN_ENV;
+    let args = vec![
+        "mcp-bridge".to_owned(),
+        "--port".to_owned(),
+        port_str.clone(),
+    ];
+
+    let std_json_obj = json!({
+        "mcpServers": {
+            MCP_SERVER_NAME: {
+                "command": cli.path,
+                "args": args,
+                "env": {
+                    token_env: EXTERNAL_MCP_TOKEN_PLACEHOLDER
+                }
+            }
+        }
+    });
+    let std_json = serde_json::to_string_pretty(&std_json_obj).unwrap_or_else(|_| "{}".to_owned());
+
+    let escaped_cmd = escape_toml_basic_string(&cli.path);
+    let codex_cli_toml = format!(
+        "[mcp_servers.{MCP_SERVER_NAME}]\n\
+         command = \"{escaped_cmd}\"\n\
+         args = [\"mcp-bridge\", \"--port\", \"{port_str}\"]\n\
+         \n\
+         [mcp_servers.{MCP_SERVER_NAME}.env]\n\
+         {token_env} = \"{EXTERNAL_MCP_TOKEN_PLACEHOLDER}\"\n"
+    );
+
+    let quoted_cmd = quote_cli_arg(&cli.path);
+    let quoted_env = format!("\"{token_env}={EXTERNAL_MCP_TOKEN_PLACEHOLDER}\"");
+    let codex_cli_command = format!(
+        "codex mcp add {MCP_SERVER_NAME} --env {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
+    );
+    let claude_code_command = format!(
+        "claude mcp add {MCP_SERVER_NAME} -e {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
+    );
+
+    let mut notes = vec![format!(
+        "Set {token_env} to the active EOStage session bearer token before connecting; live secrets are never embedded in generated snippets."
+    )];
+    if uses_placeholder_port {
+        notes.push(format!(
+            "Replace --port {port_str} with the loopback MCP port of your active EOStage ACP session."
+        ));
+    }
+    if !cli.found {
+        notes.push(format!(
+            "{} was not found beside the current executable or in PATH. Install or add it to PATH before running external MCP clients.",
+            eostage_cli_bin_name()
+        ));
+    }
+
+    AcpExternalMcpConfigResponse {
+        server_name: MCP_SERVER_NAME.to_owned(),
+        cli_path: cli.path.clone(),
+        cli_found: cli.found,
+        cli_source: cli.source.clone(),
+        port,
+        uses_placeholder_port,
+        token_env_name: token_env.to_owned(),
+        claude_desktop_json: std_json.clone(),
+        cursor_json: std_json.clone(),
+        codex_cli_toml,
+        codex_cli_command,
+        claude_code_command,
+        gemini_cli_json: std_json,
+        notes,
+    }
 }
 
 /// Builds the `McpServerConfig` injected into `session/new` for EOStage's built-in MCP bridge.
@@ -1279,7 +2968,7 @@ fn acp_shell_err(code: &'static str, detail: impl Into<String>) -> ShellError {
 }
 
 // ---------------------------------------------------------------------------
-// 7 Tauri Commands (registered in src-tauri/src/lib.rs)
+// Tauri Commands (registered in src-tauri/src/lib.rs)
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -1305,6 +2994,21 @@ pub async fn acp_probe_adapter(
 }
 
 #[tauri::command]
+pub async fn acp_install_adapter(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    request: AcpInstallAdapterRequest,
+) -> Result<AcpInstallAdapterResponse, ShellError> {
+    validate_application_window(&window)?;
+    let sink: Arc<dyn AcpEventSink> = Arc::new(TauriAcpEventSink { app });
+    manager
+        .install_adapter(request, sink)
+        .await
+        .map_err(|e| acp_shell_err("ACP_INSTALL_FAILED", e))
+}
+
+#[tauri::command]
 pub async fn acp_session_start(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
@@ -1312,6 +3016,7 @@ pub async fn acp_session_start(
     request: AcpSessionStartRequest,
 ) -> Result<AcpSessionStartResponse, ShellError> {
     validate_application_window(&window)?;
+    let _ = manager.ensure_history_store_from_app(&app);
     let sink: Arc<dyn AcpEventSink> = Arc::new(TauriAcpEventSink { app: app.clone() });
     let zone_r_roots = resolve_workspace_zone_r_roots(
         &app,
@@ -1362,6 +3067,21 @@ pub async fn acp_session_cancel(
 }
 
 #[tauri::command]
+pub async fn acp_session_set_model(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    request: AcpSessionSetModelRequest,
+) -> Result<AcpSessionSetModelResponse, ShellError> {
+    validate_application_window(&window)?;
+    let sink: Arc<dyn AcpEventSink> = Arc::new(TauriAcpEventSink { app });
+    manager
+        .set_session_model(request, Some(sink))
+        .await
+        .map_err(|e| acp_shell_err("ACP_SESSION_SET_MODEL_FAILED", e))
+}
+
+#[tauri::command]
 pub async fn acp_respond_permission(
     window: tauri::WebviewWindow,
     manager: tauri::State<'_, AcpSessionManager>,
@@ -1372,6 +3092,19 @@ pub async fn acp_respond_permission(
         .respond_permission(request)
         .await
         .map_err(|e| acp_shell_err("ACP_PERMISSION_RESPOND_FAILED", e))
+}
+
+#[tauri::command]
+pub async fn acp_respond_question(
+    window: tauri::WebviewWindow,
+    manager: tauri::State<'_, AcpSessionManager>,
+    request: AcpRespondQuestionRequest,
+) -> Result<(), ShellError> {
+    validate_application_window(&window)?;
+    manager
+        .respond_question(request)
+        .await
+        .map_err(|e| acp_shell_err("ACP_QUESTION_RESPOND_FAILED", e))
 }
 
 #[tauri::command]
@@ -1387,6 +3120,94 @@ pub async fn acp_session_close(
         .map_err(|e| acp_shell_err("ACP_SESSION_CLOSE_FAILED", e))
 }
 
+#[tauri::command]
+pub async fn acp_history_list(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    workspace_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<AcpHistorySessionMetadata>, ShellError> {
+    validate_application_window(&window)?;
+    let store = manager
+        .ensure_history_store_from_app(&app)
+        .ok_or_else(|| acp_shell_err("ACP_HISTORY_FAILED", "app_data_dir unavailable"))?;
+    store
+        .list(workspace_id.as_deref(), limit)
+        .map_err(|e| acp_shell_err("ACP_HISTORY_FAILED", e))
+}
+
+#[tauri::command]
+pub async fn acp_history_load(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    session_id: String,
+) -> Result<AcpHistorySessionRecord, ShellError> {
+    validate_application_window(&window)?;
+    let store = manager
+        .ensure_history_store_from_app(&app)
+        .ok_or_else(|| acp_shell_err("ACP_HISTORY_FAILED", "app_data_dir unavailable"))?;
+    store
+        .load(&session_id)
+        .map_err(|e| acp_shell_err("ACP_HISTORY_FAILED", e))
+}
+
+#[tauri::command]
+pub async fn acp_history_delete(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    session_id: String,
+) -> Result<(), ShellError> {
+    validate_application_window(&window)?;
+    let store = manager
+        .ensure_history_store_from_app(&app)
+        .ok_or_else(|| acp_shell_err("ACP_HISTORY_FAILED", "app_data_dir unavailable"))?;
+    store
+        .delete(&session_id)
+        .map_err(|e| acp_shell_err("ACP_HISTORY_FAILED", e))
+}
+
+#[tauri::command]
+pub async fn acp_session_resume(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    request: AcpSessionResumeRequest,
+) -> Result<AcpSessionResumeResponse, ShellError> {
+    validate_application_window(&window)?;
+    let store = manager
+        .ensure_history_store_from_app(&app)
+        .ok_or_else(|| acp_shell_err("ACP_SESSION_RESUME_FAILED", "app_data_dir unavailable"))?;
+    let ws_root_hint = store
+        .load(&request.history_session_id)
+        .ok()
+        .and_then(|r| r.metadata.workspace_root);
+    let zone_r_roots = ws_root_hint
+        .as_deref()
+        .map(|p| resolve_workspace_zone_r_roots(&app, &strip_windows_verbatim_prefix(Path::new(p))))
+        .unwrap_or_default();
+    let sink: Arc<dyn AcpEventSink> = Arc::new(TauriAcpEventSink { app: app.clone() });
+    let app_for_backend = app.clone();
+    manager
+        .resume_session_with_backend(request, zone_r_roots, sink, move |ws_root, confirm| {
+            Arc::new(TauriMcpHostBackend::new(app_for_backend, ws_root, confirm))
+        })
+        .await
+        .map_err(|e| acp_shell_err("ACP_SESSION_RESUME_FAILED", e))
+}
+
+#[tauri::command]
+pub async fn acp_external_mcp_config(
+    window: tauri::WebviewWindow,
+    port: Option<u16>,
+) -> Result<AcpExternalMcpConfigResponse, ShellError> {
+    validate_application_window(&window)?;
+    let cli = resolve_eostage_cli_status();
+    Ok(build_external_mcp_configs(&cli, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,6 +3217,8 @@ mod tests {
     struct RecordingSink {
         updates: StdMutex<Vec<AcpSessionUpdateEvent>>,
         permissions: StdMutex<Vec<AcpPermissionRequestEvent>>,
+        questions: StdMutex<Vec<AcpQuestionEvent>>,
+        models: StdMutex<Vec<AcpModelsChangedEvent>>,
     }
 
     impl RecordingSink {
@@ -1403,6 +3226,8 @@ mod tests {
             Self {
                 updates: StdMutex::new(Vec::new()),
                 permissions: StdMutex::new(Vec::new()),
+                questions: StdMutex::new(Vec::new()),
+                models: StdMutex::new(Vec::new()),
             }
         }
     }
@@ -1413,6 +3238,12 @@ mod tests {
         }
         fn emit_permission_request(&self, event: AcpPermissionRequestEvent) {
             self.permissions.lock().unwrap().push(event);
+        }
+        fn emit_models_changed(&self, event: AcpModelsChangedEvent) {
+            self.models.lock().unwrap().push(event);
+        }
+        fn emit_question(&self, event: AcpQuestionEvent) {
+            self.questions.lock().unwrap().push(event);
         }
     }
 
@@ -1528,6 +3359,7 @@ mod tests {
         let req = AcpSessionStartRequest {
             adapter_id: AcpAdapterId::ClaudeCode,
             workspace_root: std::env::temp_dir().display().to_string(),
+            workspace_id: None,
             permission_mode: PermissionMode::ConfirmChanges,
             custom_executable: Some(blocked_shell.to_string()),
             custom_args: vec!["-c".to_string(), "echo pwned".to_string()],
@@ -1704,6 +3536,7 @@ for raw in sys.stdin:
                 AcpSessionStartRequest {
                     adapter_id: AcpAdapterId::Custom,
                     workspace_root: tmp_dir.display().to_string(),
+                    workspace_id: Some("ws-e2e".to_string()),
                     permission_mode: PermissionMode::ConfirmChanges,
                     custom_executable: Some(which_python(python_bin).display().to_string()),
                     custom_args: vec![script_path.display().to_string()],
@@ -1808,6 +3641,7 @@ for raw in sys.stdin:
                 AcpSessionStartRequest {
                     adapter_id: AcpAdapterId::Custom,
                     workspace_root: tmp_dir.display().to_string(),
+                    workspace_id: None,
                     permission_mode: PermissionMode::ConfirmChanges,
                     custom_executable: Some(which_python(python_bin).display().to_string()),
                     custom_args: vec![script_path.display().to_string()],
@@ -1890,6 +3724,900 @@ for raw in sys.stdin:
                 option_id: "opt-reject-first".to_string()
             }
         );
+    }
+
+    fn assert_valid_toml_basic_string_snippet(toml_text: &str) {
+        for raw_line in toml_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                assert!(line.ends_with(']'), "unclosed TOML table header: {line}");
+                continue;
+            }
+            let (_, rhs) = line
+                .split_once('=')
+                .unwrap_or_else(|| panic!("invalid TOML assignment: {line}"));
+            let rhs = rhs.trim();
+            if let Some(inner) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    assert!(
+                        (c as u32) >= 0x20 && (c as u32) != 0x7F,
+                        "unescaped control char in TOML string: {inner:?}"
+                    );
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') => {}
+                            Some('u') => {
+                                for _ in 0..4 {
+                                    let h = chars.next().expect("short \\u escape");
+                                    assert!(h.is_ascii_hexdigit(), "bad hex escape: {h}");
+                                }
+                            }
+                            other => panic!("invalid TOML escape: {other:?}"),
+                        }
+                    }
+                }
+            } else {
+                assert!(
+                    rhs.starts_with('[') && rhs.ends_with(']'),
+                    "unexpected TOML value: {rhs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_ipc_requests_deny_unknown_fields_and_validate_question_answers() {
+        assert!(serde_json::from_value::<AcpInstallAdapterRequest>(json!({
+            "adapterId": "gemini_cli",
+            "package": "@google/gemini-cli"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpSessionSetModelRequest>(json!({
+            "sessionId": "s1",
+            "modelId": "m1",
+            "extra": true
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpRespondQuestionRequest>(json!({
+            "sessionId": "s1",
+            "requestId": "q1",
+            "optionIds": ["asc"]
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpSessionResumeRequest>(json!({
+            "historySessionId": "h1",
+            "unknownFlag": true
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpQuestionAnswerDto>(json!({
+            "questionId": "q1",
+            "selected": ["asc"]
+        }))
+        .is_err());
+
+        let params = QuestionRequestParams {
+            prompt: "Pick pass".into(),
+            multi_select: false,
+            allow_free_text: false,
+            options: vec![
+                QuestionOption {
+                    id: "asc".into(),
+                    label: "Ascending".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    id: "desc".into(),
+                    label: "Descending".into(),
+                    description: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mk = |sel: Vec<&str>, ft: Option<&str>| AcpRespondQuestionRequest {
+            session_id: "s1".into(),
+            request_id: "q1".into(),
+            cancelled: false,
+            selected_option_ids: sel.into_iter().map(str::to_owned).collect(),
+            free_text: ft.map(str::to_owned),
+            answers: vec![],
+        };
+        assert!(validate_question_response(&params, &mk(vec!["asc"], None)).is_ok());
+        assert!(validate_question_response(&params, &mk(vec!["unknown"], None)).is_err());
+        assert!(validate_question_response(&params, &mk(vec!["asc", "desc"], None)).is_err());
+        assert!(validate_question_response(&params, &mk(vec![], Some("custom"))).is_err());
+    }
+
+    #[test]
+    fn external_mcp_config_generates_all_five_valid_formats_without_secrets() {
+        let cli = EostageCliResolution {
+            path: "/opt/eostage/bin/eostage-cli".to_owned(),
+            found: true,
+            source: "current_exe_sibling".to_owned(),
+        };
+        let cfg = build_external_mcp_configs(&cli, Some(49123));
+        assert!(cfg.cli_found);
+        assert!(!cfg.uses_placeholder_port);
+        assert_eq!(cfg.port, 49123);
+
+        for (label, raw_json) in [
+            ("claude_desktop", &cfg.claude_desktop_json),
+            ("cursor", &cfg.cursor_json),
+            ("gemini_cli", &cfg.gemini_cli_json),
+        ] {
+            let parsed: Value = serde_json::from_str(raw_json)
+                .unwrap_or_else(|e| panic!("{label} JSON invalid: {e}"));
+            let server = &parsed["mcpServers"][MCP_SERVER_NAME];
+            assert_eq!(server["command"], "/opt/eostage/bin/eostage-cli");
+            assert_eq!(server["args"], json!(["mcp-bridge", "--port", "49123"]));
+            assert_eq!(
+                server["env"]["EOSTAGE_MCP_TOKEN"],
+                EXTERNAL_MCP_TOKEN_PLACEHOLDER
+            );
+        }
+
+        // Validate Codex CLI TOML structure and Windows path escaping.
+        assert_valid_toml_basic_string_snippet(&cfg.codex_cli_toml);
+        assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs]"));
+        assert!(cfg
+            .codex_cli_toml
+            .contains("command = \"/opt/eostage/bin/eostage-cli\""));
+        assert!(cfg
+            .codex_cli_toml
+            .contains("args = [\"mcp-bridge\", \"--port\", \"49123\"]"));
+        assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs.env]"));
+        assert!(cfg
+            .codex_cli_command
+            .contains("--env \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
+        assert!(cfg
+            .claude_code_command
+            .contains("-e \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
+
+        // Verify Windows backslashes are properly escaped in TOML and double-quoted in CLI commands.
+        let win_cli = EostageCliResolution {
+            path: r"C:\Program Files\EOStage\eostage-cli.exe".to_owned(),
+            found: true,
+            source: "current_exe_sibling".to_owned(),
+        };
+        let win_cfg = build_external_mcp_configs(&win_cli, None);
+        assert!(win_cfg.uses_placeholder_port);
+        assert_valid_toml_basic_string_snippet(&win_cfg.codex_cli_toml);
+        assert!(win_cfg
+            .codex_cli_toml
+            .contains(r#"command = "C:\\Program Files\\EOStage\\eostage-cli.exe""#));
+        assert!(win_cfg
+            .codex_cli_command
+            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
+        assert!(win_cfg
+            .claude_code_command
+            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
+        assert!(!win_cfg.codex_cli_command.contains("'C:\\Program Files"));
+        let parsed_win: Value = serde_json::from_str(&win_cfg.cursor_json).unwrap();
+        assert_eq!(
+            parsed_win["mcpServers"][MCP_SERVER_NAME]["command"],
+            r"C:\Program Files\EOStage\eostage-cli.exe"
+        );
+
+        // Verify TOML control character escaping (\b, \f, NUL, ESC, DEL).
+        let esc = escape_toml_basic_string("a\u{0008}\u{000C}\u{0000}\u{001B}\u{007F}z");
+        assert_eq!(esc, r"a\b\f\u0000\u001B\u007Fz");
+        assert_valid_toml_basic_string_snippet(&format!("command = \"{esc}\"\n"));
+        // Verify Windows paths without spaces are still double-quoted, and POSIX metachars single-quoted.
+        assert_eq!(
+            quote_cli_arg(r"C:\EOStage\eostage-cli.exe"),
+            r#""C:\EOStage\eostage-cli.exe""#
+        );
+        assert_eq!(
+            quote_cli_arg("/opt/foo$bar/eostage-cli"),
+            "'/opt/foo$bar/eostage-cli'"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_models_question_history_and_resume_lifecycle() {
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        if std::process::Command::new(python_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp_dir =
+            std::env::temp_dir().join(format!("eostage-acp-a4a-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let data_dir = tmp_dir.join("appdata");
+        let ws_dir = tmp_dir.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_path = tmp_dir.join("mock_a4a_agent.py");
+        let py = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+session_id = "remote-a4a-1"
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": False, "sse": False}},
+                "agentInfo": {"name": "mock-a4a", "version": "1.0.0"},
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": session_id,
+                "models": {
+                    "currentModelId": "fast-1",
+                    "availableModels": [
+                        {"modelId": "fast-1", "name": "Fast 1"},
+                        {"modelId": "pro-2", "name": "Pro 2"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/set_model":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"currentModelId": params.get("modelId")}
+        })
+    elif method == "session/load":
+        # Replay historical chunk + model update before returning session/load result.
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": params.get("sessionId"),
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "REPLAYED_DUPLICATE"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": params.get("sessionId"),
+                "update": {
+                    "sessionUpdate": "current_model_update",
+                    "currentModelId": "replay-model",
+                    "availableModels": [{"modelId": "replay-model", "name": "Replay Model"}]
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": params.get("sessionId"),
+                "currentModelId": "pro-2",
+                "availableModels": [{"modelId": "pro-2", "name": "Pro 2"}]
+            }
+        })
+    elif method == "session/prompt":
+        prompt_text = ""
+        for blk in params.get("prompt") or []:
+            if blk.get("type") == "text":
+                prompt_text += blk.get("text", "")
+        if "CANCEL_ME" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "session/ask_user",
+                "params": {
+                    "sessionId": session_id,
+                    "requestId": "dup-id",
+                    "prompt": "Wait for cancel",
+                    "options": [{"id": "yes", "label": "Yes"}]
+                }
+            })
+            reply = None
+            while True:
+                msg_in = recv()
+                if msg_in is None:
+                    break
+                if msg_in.get("id") == 902:
+                    reply = msg_in
+                    break
+            cancelled = bool(reply and (reply.get("result") or {}).get("cancelled"))
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"stopReason": "cancelled" if cancelled else "unexpected"}
+            })
+            continue
+        send({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "session/ask_user",
+            "params": {
+                "sessionId": session_id,
+                "requestId": "dup-id",
+                "title": "Orbit preference",
+                "prompt": "Pick pass direction",
+                "options": [
+                    {"id": "asc", "label": "Ascending"},
+                    {"id": "desc", "label": "Descending"}
+                ]
+            }
+        })
+        reply = recv()
+        selected = (reply.get("result") or {}).get("selectedOptionIds") or []
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Selected " + ",".join(selected)}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"stopReason": "end_turn"}
+        })
+"#;
+        std::fs::write(&script_path, py).unwrap();
+
+        let store = Arc::new(AcpHistoryStore::from_app_data_dir(&data_dir));
+        let manager = Arc::new(AcpSessionManager::new());
+        manager.set_history_store(Arc::clone(&store));
+        let sink = Arc::new(RecordingSink::new());
+
+        let start = manager
+            .start_session_with_backend(
+                AcpSessionStartRequest {
+                    adapter_id: AcpAdapterId::Custom,
+                    workspace_root: ws_dir.display().to_string(),
+                    workspace_id: Some("ws-a4a".to_owned()),
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: Some(which_python(python_bin).display().to_string()),
+                    custom_args: vec![script_path.display().to_string()],
+                    inject_builtin_mcp: false,
+                },
+                sink.clone(),
+                |ws_root, confirm| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws_root,
+                        confirm,
+                    })
+                },
+            )
+            .await
+            .expect("session start");
+
+        assert_eq!(start.current_model_id.as_deref(), Some("fast-1"));
+        assert_eq!(start.available_models.len(), 2);
+        assert!(start.supports_load_session);
+        let hist_id = start.history_session_id.clone().expect("history id");
+
+        let set_resp = manager
+            .set_session_model(
+                AcpSessionSetModelRequest {
+                    session_id: start.session_id.clone(),
+                    model_id: "pro-2".to_owned(),
+                },
+                Some(sink.clone()),
+            )
+            .await
+            .expect("set_session_model");
+        assert_eq!(set_resp.current_model_id.as_deref(), Some("pro-2"));
+        assert_eq!(sink.models.lock().unwrap().len(), 1);
+
+        let mgr_q = Arc::clone(&manager);
+        let sink_q = Arc::clone(&sink);
+        let sid_q = start.session_id.clone();
+        let responder = tokio::spawn(async move {
+            for _ in 0..200 {
+                let maybe_q = sink_q.questions.lock().unwrap().first().cloned();
+                if let Some(q) = maybe_q {
+                    assert_eq!(q.session_id, sid_q);
+                    assert!(q.expects_response);
+                    assert_eq!(q.options.len(), 2);
+                    mgr_q
+                        .respond_question(AcpRespondQuestionRequest {
+                            session_id: q.session_id,
+                            request_id: q.request_id,
+                            cancelled: false,
+                            selected_option_ids: vec!["asc".to_owned()],
+                            free_text: None,
+                            answers: vec![],
+                        })
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for acp:question event");
+        });
+
+        let prompt_resp = manager
+            .prompt(AcpSessionPromptRequest {
+                session_id: start.session_id.clone(),
+                text: "Search Sentinel-1".to_owned(),
+            })
+            .await
+            .expect("prompt");
+        responder.await.unwrap();
+        assert_eq!(prompt_resp.stop_reason, "end_turn");
+
+        manager
+            .close_session(AcpSessionCloseRequest {
+                session_id: start.session_id,
+            })
+            .await
+            .unwrap();
+
+        let loaded = store.load(&hist_id).expect("load persisted history");
+        assert_eq!(loaded.metadata.model_id.as_deref(), Some("pro-2"));
+        assert_eq!(loaded.metadata.turn_count, 1);
+        assert!(loaded
+            .events
+            .iter()
+            .any(|e| e.kind == AcpHistoryEventKind::User && e.text == "Search Sentinel-1"));
+        assert!(loaded
+            .events
+            .iter()
+            .any(|e| e.kind == AcpHistoryEventKind::Question));
+        assert!(loaded
+            .events
+            .iter()
+            .any(|e| e.kind == AcpHistoryEventKind::Conclusion && e.text == "end_turn"));
+
+        // Resume via session/load succeeds, drains replayed historical chunks, and applies model update.
+        let events_before_resume = loaded.events.len();
+        let updates_before_resume = sink.updates.lock().unwrap().len();
+        let resumed = manager
+            .resume_session_with_backend(
+                AcpSessionResumeRequest {
+                    history_session_id: hist_id.clone(),
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: Some(which_python(python_bin).display().to_string()),
+                    custom_args: vec![script_path.display().to_string()],
+                    inject_builtin_mcp: false,
+                },
+                vec![],
+                sink.clone(),
+                |ws_root, confirm| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws_root,
+                        confirm,
+                    })
+                },
+            )
+            .await
+            .expect("resume");
+        assert_eq!(resumed.mode, AcpResumeMode::Resumed);
+        assert!(!resumed.new_session_required);
+        let resumed_sess = resumed.session.expect("live resumed session");
+        assert_eq!(resumed_sess.agent_session_id, "remote-a4a-1");
+        assert_eq!(
+            resumed_sess.current_model_id.as_deref(),
+            Some("replay-model")
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_resume = store.load(&hist_id).expect("reload after resume");
+        assert_eq!(
+            after_resume.events.len(),
+            events_before_resume,
+            "replayed session/load chunks must not duplicate history"
+        );
+        assert_eq!(
+            sink.updates.lock().unwrap().len(),
+            updates_before_resume,
+            "replayed session/load chunks must not re-emit live updates"
+        );
+
+        // Duplicate concurrent resume on the same history_session_id must be rejected.
+        let dup_err = manager
+            .resume_session_with_backend(
+                AcpSessionResumeRequest {
+                    history_session_id: hist_id.clone(),
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: Some(which_python(python_bin).display().to_string()),
+                    custom_args: vec![script_path.display().to_string()],
+                    inject_builtin_mcp: false,
+                },
+                vec![],
+                sink.clone(),
+                |ws_root, confirm| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws_root,
+                        confirm,
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(dup_err.contains("already active"), "unexpected: {dup_err}");
+
+        // P0-2 regression: cancel unblocks a parked ask_user question without killing the session.
+        let mgr_cancel = Arc::clone(&manager);
+        let sink_cancel = Arc::clone(&sink);
+        let sid_cancel = resumed_sess.session_id.clone();
+        let q_before_cancel = sink.questions.lock().unwrap().len();
+        let canceller = tokio::spawn(async move {
+            for _ in 0..200 {
+                if sink_cancel.questions.lock().unwrap().len() > q_before_cancel {
+                    let q_req_id = sink_cancel
+                        .questions
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .request_id
+                        .clone();
+                    assert!(
+                        q_req_id.starts_with("acp-q-"),
+                        "host must mint authoritative request_id, got {q_req_id}"
+                    );
+                    mgr_cancel
+                        .cancel(AcpSessionCancelRequest {
+                            session_id: sid_cancel,
+                        })
+                        .await
+                        .expect("cancel must succeed without killing child");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for parked question before cancel");
+        });
+        let cancel_prompt_resp = manager
+            .prompt(AcpSessionPromptRequest {
+                session_id: resumed_sess.session_id.clone(),
+                text: "CANCEL_ME".to_owned(),
+            })
+            .await
+            .expect("cancelled prompt should return cleanly");
+        canceller.await.unwrap();
+        assert_eq!(cancel_prompt_resp.stop_reason, "cancelled");
+
+        // History entry without loadSession falls back cleanly to read_only_transcript.
+        store
+            .create_session(NewAcpHistorySession {
+                id: "ro_only_1".to_owned(),
+                adapter_id: AcpAdapterId::GeminiCli,
+                adapter_label: "Gemini CLI".to_owned(),
+                model_id: None,
+                title: Some("Old session".to_owned()),
+                workspace_id: Some("ws-a4a".to_owned()),
+                workspace_root: Some(ws_dir.display().to_string()),
+                remote_agent_session_id: None,
+                supports_load_session: false,
+            })
+            .unwrap();
+        let ro = manager
+            .resume_session_with_backend(
+                AcpSessionResumeRequest {
+                    history_session_id: "ro_only_1".to_owned(),
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: None,
+                    custom_args: vec![],
+                    inject_builtin_mcp: false,
+                },
+                vec![],
+                sink,
+                |ws_root, confirm| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws_root,
+                        confirm,
+                    })
+                },
+            )
+            .await
+            .expect("ro resume");
+        assert_eq!(ro.mode, AcpResumeMode::ReadOnlyTranscript);
+        assert!(ro.new_session_required);
+        assert_eq!(ro.reason.as_deref(), Some("adapter_no_load_session"));
+
+        manager.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_resume_reserves_history_id_atomically() {
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        if std::process::Command::new(python_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "eostage-acp-concurrent-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let data_dir = tmp_dir.join("appdata");
+        let ws_dir = tmp_dir.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_path = tmp_dir.join("slow_load_agent.py");
+        let py = r#"
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        time.sleep(0.15)
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": False, "sse": False}},
+                "agentInfo": {"name": "slow-load", "version": "1.0.0"},
+                "authMethods": []
+            }
+        })
+    elif method == "session/load":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"sessionId": "slow-remote-1"}
+        })
+"#;
+        std::fs::write(&script_path, py).unwrap();
+
+        let store = Arc::new(AcpHistoryStore::from_app_data_dir(&data_dir));
+        store
+            .create_session(NewAcpHistorySession {
+                id: "hist_race_1".to_owned(),
+                adapter_id: AcpAdapterId::Custom,
+                adapter_label: "Custom ACP Agent".to_owned(),
+                model_id: None,
+                title: Some("Race test".to_owned()),
+                workspace_id: None,
+                workspace_root: Some(ws_dir.display().to_string()),
+                remote_agent_session_id: Some("slow-remote-1".to_owned()),
+                supports_load_session: true,
+            })
+            .unwrap();
+
+        let manager = Arc::new(AcpSessionManager::new());
+        manager.set_history_store(store);
+        let sink: Arc<dyn AcpEventSink> = Arc::new(RecordingSink::new());
+        let py_exe = which_python(python_bin).display().to_string();
+        let script_arg = script_path.display().to_string();
+
+        let mk_req = || AcpSessionResumeRequest {
+            history_session_id: "hist_race_1".to_owned(),
+            permission_mode: PermissionMode::ConfirmChanges,
+            custom_executable: Some(py_exe.clone()),
+            custom_args: vec![script_arg.clone()],
+            inject_builtin_mcp: false,
+        };
+
+        let m1 = Arc::clone(&manager);
+        let m2 = Arc::clone(&manager);
+        let s1 = Arc::clone(&sink);
+        let s2 = Arc::clone(&sink);
+        let r1 = mk_req();
+        let r2 = mk_req();
+
+        let (res1, res2) = tokio::join!(
+            m1.resume_session_with_backend(r1, vec![], s1, |ws, c| {
+                Arc::new(E2eMockBackend {
+                    workspace_root: ws,
+                    confirm: c,
+                })
+            }),
+            m2.resume_session_with_backend(r2, vec![], s2, |ws, c| {
+                Arc::new(E2eMockBackend {
+                    workspace_root: ws,
+                    confirm: c,
+                })
+            })
+        );
+
+        let (ok_resp, err_msg) = match (res1, res2) {
+            (Ok(ok), Err(e)) | (Err(e), Ok(ok)) => (ok, e),
+            other => panic!("expected exactly one Ok and one Err, got {other:?}"),
+        };
+        assert_eq!(ok_resp.mode, AcpResumeMode::Resumed);
+        assert!(
+            err_msg.contains("already resuming") || err_msg.contains("already active"),
+            "unexpected error: {err_msg}"
+        );
+
+        // After closing, reservation and active registration are both released cleanly.
+        let sid = ok_resp.session.unwrap().session_id;
+        manager
+            .close_session(AcpSessionCloseRequest { session_id: sid })
+            .await
+            .unwrap();
+        let again = manager
+            .resume_session_with_backend(mk_req(), vec![], sink, |ws, c| {
+                Arc::new(E2eMockBackend {
+                    workspace_root: ws,
+                    confirm: c,
+                })
+            })
+            .await
+            .expect("resume after close must succeed");
+        assert_eq!(again.mode, AcpResumeMode::Resumed);
+
+        manager.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn prompt_flush_barrier_persists_final_chunks_before_conclusion_and_immediate_close() {
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        if std::process::Command::new(python_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp_dir =
+            std::env::temp_dir().join(format!("eostage-acp-flush-barrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let data_dir = tmp_dir.join("appdata");
+        let ws_dir = tmp_dir.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_path = tmp_dir.join("burst_chunks_agent.py");
+        let py = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False, "mcpCapabilities": {"http": False, "sse": False}},
+                "agentInfo": {"name": "burst", "version": "1.0.0"},
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "burst-1"}})
+    elif method == "session/prompt":
+        for i in range(10):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "burst-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"CHUNK_{i} "}
+                    }
+                }
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, py).unwrap();
+
+        let store = Arc::new(AcpHistoryStore::from_app_data_dir(&data_dir));
+        let manager = Arc::new(AcpSessionManager::new());
+        manager.set_history_store(Arc::clone(&store));
+        let sink = Arc::new(RecordingSink::new());
+
+        let start = manager
+            .start_session_with_backend(
+                AcpSessionStartRequest {
+                    adapter_id: AcpAdapterId::Custom,
+                    workspace_root: ws_dir.display().to_string(),
+                    workspace_id: None,
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: Some(which_python(python_bin).display().to_string()),
+                    custom_args: vec![script_path.display().to_string()],
+                    inject_builtin_mcp: false,
+                },
+                sink,
+                |ws, c| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws,
+                        confirm: c,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        let hist_id = start.history_session_id.expect("history id");
+
+        let resp = manager
+            .prompt(AcpSessionPromptRequest {
+                session_id: start.session_id.clone(),
+                text: "Send burst".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.stop_reason, "end_turn");
+
+        // Immediately inspect history BEFORE closing session: every chunk must already
+        // be persisted strictly BEFORE `Conclusion`.
+        let expected_text: String = (0..10).map(|i| format!("CHUNK_{i} ")).collect();
+        let before_close = store.load(&hist_id).unwrap();
+        assert_eq!(before_close.events.len(), 3);
+        assert_eq!(before_close.events[0].kind, AcpHistoryEventKind::User);
+        assert_eq!(before_close.events[1].kind, AcpHistoryEventKind::Assistant);
+        assert_eq!(before_close.events[1].text, expected_text);
+        assert_eq!(before_close.events[2].kind, AcpHistoryEventKind::Conclusion);
+
+        // Immediately closing must not drop or duplicate anything.
+        manager
+            .close_session(AcpSessionCloseRequest {
+                session_id: start.session_id,
+            })
+            .await
+            .unwrap();
+        let after_close = store.load(&hist_id).unwrap();
+        assert_eq!(after_close.events.len(), 3);
+        assert_eq!(after_close.events[1].text, expected_text);
+
+        manager.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     fn which_python(name: &str) -> PathBuf {
