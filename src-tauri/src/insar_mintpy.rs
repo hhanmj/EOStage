@@ -15,12 +15,14 @@ use chrono::Utc;
 use insar_core::storage_guard::DiskLowPolicy;
 use insar_core::ProxyPolicy;
 use insar_download::disk_guard::{default_free_space_probe, disk_low_reason};
+use insar_download::{reveal_desktop_credential_field, DesktopCredentialField};
 use insar_gis::process_tree::{
     run_command_in_process_tree, ProcessTreeController, ProcessTreeOutcome,
 };
 use insar_provider::network_proxy::blocking_builder_with_proxy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::ShellError;
 use crate::external_gis_bridge::{
@@ -762,6 +764,301 @@ fn resolve_python_for_mintpy(
     ))
 }
 
+fn read_tropo_method_from_cfg_file(cfg_path: &Path) -> String {
+    let Ok(content) = fs::read_to_string(cfg_path) else {
+        return String::new();
+    };
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "mintpy.troposphericDelay.method" {
+                let cleaned = val.trim();
+                if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("auto") {
+                    return cleaned.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn stage_requires_opera_earthdata(mode: &str, config_json: &serde_json::Value) -> bool {
+    if mode != "run_stage" {
+        return false;
+    }
+    if config_json.get("step").and_then(|v| v.as_str()) != Some("correct_troposphere") {
+        return false;
+    }
+    if let Some(method) = config_json.get("tropo_method").and_then(|v| v.as_str()) {
+        return method.trim().eq_ignore_ascii_case("opera");
+    }
+    if let Some(cfg_path) = config_json.get("cfg_path").and_then(|v| v.as_str()) {
+        return read_tropo_method_from_cfg_file(Path::new(cfg_path)).eq_ignore_ascii_case("opera");
+    }
+    false
+}
+
+fn earthdata_keyring_isolated() -> bool {
+    std::env::var("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Default)]
+struct OperaEarthdataCreds {
+    username: Option<Zeroizing<String>>,
+    password: Option<Zeroizing<String>>,
+    token: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for OperaEarthdataCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperaEarthdataCreds")
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl OperaEarthdataCreds {
+    fn is_empty(&self) -> bool {
+        self.token.is_none() && !(self.username.is_some() && self.password.is_some())
+    }
+}
+
+fn resolve_opera_earthdata_credentials() -> Option<OperaEarthdataCreds> {
+    let mut username: Option<Zeroizing<String>> = None;
+    let mut password: Option<Zeroizing<String>> = None;
+    let mut token: Option<Zeroizing<String>> = None;
+
+    if !earthdata_keyring_isolated() {
+        if let Ok(Some(u)) =
+            reveal_desktop_credential_field(DesktopCredentialField::EarthdataUsername)
+        {
+            if !u.trim().is_empty() {
+                username = Some(Zeroizing::new(u.trim().to_owned()));
+            }
+        }
+        if let Ok(Some(p)) =
+            reveal_desktop_credential_field(DesktopCredentialField::EarthdataPassword)
+        {
+            if !p.is_empty() {
+                password = Some(p);
+            }
+        }
+        if let Ok(Some(t)) = reveal_desktop_credential_field(DesktopCredentialField::EarthdataToken)
+        {
+            if !t.trim().is_empty() {
+                token = Some(Zeroizing::new(t.trim().to_owned()));
+            }
+        }
+    }
+
+    if username.is_none() || password.is_none() {
+        if let (Ok(u), Ok(p)) = (
+            std::env::var("EARTHDATA_USERNAME"),
+            std::env::var("EARTHDATA_PASSWORD"),
+        ) {
+            if !u.trim().is_empty() && !p.is_empty() {
+                username = Some(Zeroizing::new(u.trim().to_owned()));
+                password = Some(Zeroizing::new(p));
+            }
+        }
+    }
+    if token.is_none() {
+        if let Ok(t) = std::env::var("EARTHDATA_TOKEN") {
+            if !t.trim().is_empty() {
+                token = Some(Zeroizing::new(t.trim().to_owned()));
+            }
+        }
+    }
+
+    let creds = OperaEarthdataCreds {
+        username,
+        password,
+        token,
+    };
+    if creds.is_empty() {
+        None
+    } else {
+        Some(creds)
+    }
+}
+
+fn netrc_token(raw: &str) -> String {
+    let needs_quote = raw
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\');
+    if !needs_quote {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn format_earthdata_netrc_entry(
+    username: &str,
+    password: &str,
+) -> Result<Zeroizing<String>, ShellError> {
+    let u = username.trim();
+    if u.is_empty() || password.is_empty() {
+        return Err(insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            "NASA Earthdata 账号或密码为空，请在「偏好设置 -> 需认证数据源 -> NASA Earthdata」重新配置。",
+        ));
+    }
+    if u.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        || password.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+    {
+        return Err(insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            "NASA Earthdata 凭据包含非法换行或控制字符，请在「偏好设置 -> 需认证数据源 -> NASA Earthdata」重新保存。",
+        ));
+    }
+    let u_tok = netrc_token(u);
+    let p_tok = netrc_token(password);
+    Ok(Zeroizing::new(format!(
+        "machine urs.earthdata.nasa.gov\n    login {u_tok}\n    password {p_tok}\n"
+    )))
+}
+
+struct EphemeralEarthdataNetrcGuard {
+    dir: Option<PathBuf>,
+    netrc_path: Option<PathBuf>,
+}
+
+impl Drop for EphemeralEarthdataNetrcGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.netrc_path.take() {
+            let _ = fs::remove_file(&path);
+        }
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn write_ephemeral_earthdata_netrc(
+    scratch_parent: &Path,
+    username: &str,
+    password: &str,
+) -> Result<EphemeralEarthdataNetrcGuard, ShellError> {
+    let content = format_earthdata_netrc_entry(username, password)?;
+    fs::create_dir_all(scratch_parent).map_err(|e| {
+        insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            &format!("无法创建临时 Earthdata 凭据目录: {e}"),
+        )
+    })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let leaf_dir = scratch_parent.join(format!("earthdata_netrc_{}_{nanos}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&leaf_dir)
+            .map_err(|e| {
+                insar_err(
+                    "MINTPY_TROPO_STAGE_FAILED",
+                    &format!("无法创建受限临时 Earthdata 凭据目录: {e}"),
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&leaf_dir).map_err(|e| {
+            insar_err(
+                "MINTPY_TROPO_STAGE_FAILED",
+                &format!("无法创建临时 Earthdata 凭据目录: {e}"),
+            )
+        })?;
+    }
+
+    let mut guard = EphemeralEarthdataNetrcGuard {
+        dir: Some(leaf_dir.clone()),
+        netrc_path: None,
+    };
+    let file_name = if cfg!(windows) { "_netrc" } else { ".netrc" };
+    let netrc_path = leaf_dir.join(file_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&netrc_path).map_err(|e| {
+        insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            &format!("无法创建临时 Earthdata netrc 文件: {e}"),
+        )
+    })?;
+    guard.netrc_path = Some(netrc_path);
+    file.write_all(content.as_bytes()).map_err(|e| {
+        insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            &format!("无法写入临时 Earthdata netrc 文件: {e}"),
+        )
+    })?;
+    file.flush().map_err(|e| {
+        insar_err(
+            "MINTPY_TROPO_STAGE_FAILED",
+            &format!("无法刷新临时 Earthdata netrc 文件: {e}"),
+        )
+    })?;
+    Ok(guard)
+}
+
+fn attach_opera_earthdata_env(
+    cmd: &mut Command,
+    scratch_parent: &Path,
+    creds: &OperaEarthdataCreds,
+) -> Result<Option<EphemeralEarthdataNetrcGuard>, ShellError> {
+    let mut guard = None;
+    if let (Some(username), Some(password)) = (creds.username.as_deref(), creds.password.as_deref())
+    {
+        let netrc_guard = write_ephemeral_earthdata_netrc(scratch_parent, username, password)?;
+        if let Some(ref netrc_path) = netrc_guard.netrc_path {
+            cmd.env("NETRC", netrc_path);
+        }
+        cmd.env("EARTHDATA_USERNAME", username.trim());
+        cmd.env("EARTHDATA_PASSWORD", password);
+        guard = Some(netrc_guard);
+    }
+    if let Some(token) = creds.token.as_deref() {
+        let trimmed = token.trim();
+        if trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return Err(insar_err(
+                "MINTPY_TROPO_STAGE_FAILED",
+                "NASA Earthdata Token 包含非法换行或控制字符，请在「偏好设置 -> 需认证数据源 -> NASA Earthdata」重新保存。",
+            ));
+        }
+        if !trimmed.is_empty() {
+            cmd.env("EARTHDATA_TOKEN", trimmed);
+        }
+    }
+    Ok(guard)
+}
+
 fn configure_isolated_conda_command(cmd: &mut Command, env_prefix: &Path, python_path: &Path) {
     apply_sanitized_subprocess_env(cmd, Some(python_path));
     prepend_conda_env_path(cmd, env_prefix);
@@ -849,6 +1146,25 @@ fn run_worker_sync_with_logs(
 
     let mut cmd = Command::new(&python_path);
     configure_isolated_conda_command(&mut cmd, &env_prefix, &python_path);
+    // Scoped Earthdata forwarding strictly for `opera` correct_troposphere.
+    // The RAII guard owns the ephemeral 0600 netrc file/dir and deletes it
+    // immediately on return, error, cancellation, timeout, or panic.
+    let opera_netrc_guard = if stage_requires_opera_earthdata(mode, config_json) {
+        if let Some(creds) = resolve_opera_earthdata_credentials() {
+            attach_opera_earthdata_env(
+                &mut cmd,
+                &app_data_dir.join(WORKER_CACHE_DIR).join("jobs"),
+                &creds,
+            )?
+        } else {
+            if let Some(val) = std::env::var_os("NETRC") {
+                cmd.env("NETRC", val);
+            }
+            None
+        }
+    } else {
+        None
+    };
     cmd.arg("-s")
         .arg(&worker_py)
         .arg("--mode")
@@ -890,9 +1206,10 @@ fn run_worker_sync_with_logs(
         }
     });
 
+    let outcome_res = run_command_in_process_tree(&mut cmd, controller, timeout, Some(cb));
+    drop(opera_netrc_guard);
     let outcome: ProcessTreeOutcome =
-        run_command_in_process_tree(&mut cmd, controller, timeout, Some(cb))
-            .map_err(|e| insar_err("MINTPY_SPAWN_FAILED", &e))?;
+        outcome_res.map_err(|e| insar_err("MINTPY_SPAWN_FAILED", &e))?;
     let _ = fs::remove_file(&cfg_path);
 
     if let Some(ref emit_batch) = log_batch_cb {
@@ -6126,6 +6443,8 @@ spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module._check_pyaps_prerequisites = lambda *_a, **_kw: None
+module._check_opera_prerequisites = lambda *_a, **_kw: None
+module._check_gacos_prerequisites = lambda *_a, **_kw: None
 
 original_cwd = os.getcwd()
 for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
@@ -6352,6 +6671,8 @@ spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module._check_pyaps_prerequisites = lambda *_a, **_kw: None
+module._check_opera_prerequisites = lambda *_a, **_kw: None
+module._check_gacos_prerequisites = lambda *_a, **_kw: None
 
 original_cwd = os.getcwd()
 # 1. Projected UTM stack converts manual WGS84 lat,lon -> mintpy.reference.yx
@@ -7983,5 +8304,381 @@ print("OK")
             parse_cfg_solid_earth_tides("mintpy.troposphericDelay.method = pyaps\n"),
             None
         );
+    }
+
+    #[test]
+    fn opera_ephemeral_netrc_has_0600_mode_and_deletes_on_drop() {
+        assert!(stage_requires_opera_earthdata(
+            "run_stage",
+            &serde_json::json!({
+                "step": "correct_troposphere",
+                "tropo_method": "opera",
+            })
+        ));
+        assert!(!stage_requires_opera_earthdata(
+            "run_stage",
+            &serde_json::json!({
+                "step": "correct_troposphere",
+                "tropo_method": "pyaps",
+            })
+        ));
+        assert!(!stage_requires_opera_earthdata(
+            "run_stage",
+            &serde_json::json!({
+                "step": "invert_network",
+                "tropo_method": "opera",
+            })
+        ));
+        assert!(!stage_requires_opera_earthdata(
+            "probe",
+            &serde_json::json!({
+                "step": "correct_troposphere",
+                "tropo_method": "opera",
+            })
+        ));
+
+        let ws = temp_test_dir("opera_netrc_guard");
+        let custom_cfg = ws.join("custom.cfg");
+        fs::write(&custom_cfg, "mintpy.troposphericDelay.method = opera\n").unwrap();
+        assert!(stage_requires_opera_earthdata(
+            "run_stage",
+            &serde_json::json!({
+                "step": "correct_troposphere",
+                "cfg_path": custom_cfg.to_string_lossy().to_string(),
+            })
+        ));
+
+        // Reject control characters / CRLF injection in netrc formatting.
+        assert!(format_earthdata_netrc_entry("alice\nmachine evil", "secret").is_err());
+        assert!(format_earthdata_netrc_entry("alice", "pw\r\n").is_err());
+        assert!(format_earthdata_netrc_entry("alice", "pw\0x").is_err());
+        assert!(format_earthdata_netrc_entry("", "secret").is_err());
+
+        let formatted = format_earthdata_netrc_entry("alice", "p@ss \"word\" \\x").unwrap();
+        assert!(formatted.contains("machine urs.earthdata.nasa.gov"));
+        assert!(formatted.contains("login alice"));
+        assert!(formatted.contains("password \"p@ss \\\"word\\\" \\\\x\""));
+
+        // Verify Debug impl never leaks credential material.
+        let creds = OperaEarthdataCreds {
+            username: Some(Zeroizing::new("test_edl_user".to_owned())),
+            password: Some(Zeroizing::new("super_secret_pw".to_owned())),
+            token: Some(Zeroizing::new("super_secret_tok".to_owned())),
+        };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("test_edl_user"));
+        assert!(!dbg.contains("super_secret_pw"));
+        assert!(!dbg.contains("super_secret_tok"));
+
+        let mut cmd = Command::new("true");
+        let guard = attach_opera_earthdata_env(&mut cmd, &ws, &creds)
+            .expect("attach opera creds")
+            .expect("guard created for login creds");
+        let netrc_path = guard.netrc_path.clone().expect("netrc path recorded");
+        let netrc_dir = guard.dir.clone().expect("netrc dir recorded");
+        assert!(netrc_path.is_file());
+        let text = fs::read_to_string(&netrc_path).unwrap();
+        assert!(text.contains("machine urs.earthdata.nasa.gov"));
+        assert!(text.contains("test_edl_user"));
+        assert!(text.contains("super_secret_pw"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&netrc_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&netrc_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "ephemeral .netrc must be 0600");
+            assert_eq!(dir_mode, 0o700, "ephemeral .netrc dir must be 0700");
+        }
+
+        // Credentials must never appear on CLI argv.
+        let args_joined = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!args_joined.contains("super_secret_pw"));
+        assert!(!args_joined.contains("super_secret_tok"));
+
+        // Scoped env vars must be attached.
+        let env_map: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            env_map.get("NETRC").map(String::as_str),
+            Some(netrc_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("EARTHDATA_USERNAME").map(String::as_str),
+            Some("test_edl_user")
+        );
+        assert_eq!(
+            env_map.get("EARTHDATA_PASSWORD").map(String::as_str),
+            Some("super_secret_pw")
+        );
+        assert_eq!(
+            env_map.get("EARTHDATA_TOKEN").map(String::as_str),
+            Some("super_secret_tok")
+        );
+
+        drop(guard);
+        assert!(!netrc_path.exists(), "ephemeral .netrc must delete on Drop");
+        assert!(
+            !netrc_dir.exists(),
+            "ephemeral .netrc dir must delete on Drop"
+        );
+
+        // Token-only credentials must forward EARTHDATA_TOKEN without writing a bogus .netrc.
+        let mut token_cmd = Command::new("true");
+        let token_creds = OperaEarthdataCreds {
+            username: None,
+            password: None,
+            token: Some(Zeroizing::new("edl_tok_only".to_owned())),
+        };
+        let token_guard = attach_opera_earthdata_env(&mut token_cmd, &ws, &token_creds)
+            .expect("attach token only");
+        assert!(token_guard.is_none());
+        let token_envs: HashMap<String, String> = token_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            token_envs.get("EARTHDATA_TOKEN").map(String::as_str),
+            Some("edl_tok_only")
+        );
+        assert!(!token_envs.contains_key("NETRC"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn worker_opera_and_gacos_preflight_checks_fail_fast_and_pass_when_valid() {
+        let ws = temp_test_dir("worker_opera_gacos_preflight");
+        let worker_path = ws.join("insar_mintpy_worker.py");
+        let runner_path = ws.join("opera_gacos_preflight_test.py");
+        fs::write(&worker_path, WORKER_PY).unwrap();
+        fs::write(
+            &runner_path,
+            r#"import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+try:
+    import h5py
+except ModuleNotFoundError:
+    class _StubDataset:
+        def __init__(self, value):
+            self._value = value
+        def __getitem__(self, _idx):
+            return self._value
+
+    class _StubFile:
+        def __init__(self, path, mode="r"):
+            self.path = Path(path)
+            self.mode = mode
+            self.data = {"datasets": {}}
+            if mode.startswith("r") and self.path.is_file():
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+        def __enter__(self):
+            return self
+        def __exit__(self, *_exc):
+            if "w" in self.mode or "r+" in self.mode:
+                self.path.write_text(json.dumps(self.data), encoding="utf-8")
+        def __contains__(self, name):
+            return name in self.data["datasets"]
+        def create_dataset(self, name, data):
+            self.data["datasets"][name] = [
+                [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in row]
+                for row in data
+            ]
+        def __getitem__(self, name):
+            return _StubDataset(self.data["datasets"][name])
+
+    h5py = types.ModuleType("h5py")
+    h5py.File = _StubFile
+    sys.modules["h5py"] = h5py
+
+spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+def clear_edl_env():
+    for k in ("EARTHDATA_TOKEN", "EARTHDATA_USERNAME", "EARTHDATA_PASSWORD", "NETRC"):
+        os.environ.pop(k, None)
+
+def expect_tropo_error(fn, reason_fragment):
+    try:
+        fn()
+    except module.WorkerError as exc:
+        assert exc.code == "MINTPY_TROPO_STAGE_FAILED", exc.code
+        assert reason_fragment in str(exc) or exc.detail.get("reason") == reason_fragment, (
+            reason_fragment,
+            str(exc),
+            exc.detail,
+        )
+        return exc
+    raise AssertionError(f"Expected MINTPY_TROPO_STAGE_FAILED ({reason_fragment})")
+
+fake_present = lambda name: object() if name == "earthaccess" else None
+fake_missing = lambda _name: None
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    mintpy_dir = root / "mintpy"
+    mintpy_dir.mkdir()
+    cfg_opera = mintpy_dir / "opera.cfg"
+    cfg_opera.write_text("mintpy.troposphericDelay.method = opera\n", encoding="utf-8")
+    empty_home = root / "empty_home"
+    empty_home.mkdir()
+
+    # 1. Missing creds -> actionable message pointing to Preferences -> NASA Earthdata.
+    clear_edl_env()
+    err = expect_tropo_error(
+        lambda: module._check_opera_prerequisites(
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+        ),
+        "missing_earthdata_credentials",
+    )
+    assert "偏好设置 -> 需认证数据源 -> NASA Earthdata" in str(err)
+
+    # 2. Placeholder token rejected.
+    os.environ["EARTHDATA_TOKEN"] = "your-personal-access-token"
+    expect_tropo_error(
+        lambda: module._check_opera_prerequisites(
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+        ),
+        "missing_earthdata_credentials",
+    )
+
+    # 3. Valid token but missing earthaccess module fails fast.
+    os.environ["EARTHDATA_TOKEN"] = "valid-edl-token-123"
+    expect_tropo_error(
+        lambda: module._check_opera_prerequisites(
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_missing
+        ),
+        "missing_python_module",
+    )
+
+    # 4. Valid token + earthaccess passes.
+    module._check_opera_prerequisites(
+        mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+    )
+
+    # 5. Valid username/password env + earthaccess passes.
+    clear_edl_env()
+    os.environ["EARTHDATA_USERNAME"] = "alice"
+    os.environ["EARTHDATA_PASSWORD"] = "secret"
+    module._check_opera_prerequisites(
+        mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+    )
+
+    # 6. Wrong-host NETRC rejected.
+    clear_edl_env()
+    bad_netrc = root / "bad.netrc"
+    bad_netrc.write_text("machine example.org login alice password secret\n", encoding="utf-8")
+    os.environ["NETRC"] = str(bad_netrc)
+    expect_tropo_error(
+        lambda: module._check_opera_prerequisites(
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+        ),
+        "missing_earthdata_credentials",
+    )
+
+    # 7. Valid NETRC env file passes.
+    good_netrc = root / "good.netrc"
+    good_netrc.write_text(
+        "machine urs.earthdata.nasa.gov\n    login alice\n    password secret\n",
+        encoding="utf-8",
+    )
+    os.environ["NETRC"] = str(good_netrc)
+    module._check_opera_prerequisites(
+        mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+    )
+
+    # 8. Valid ~/.netrc passes without NETRC env.
+    clear_edl_env()
+    (empty_home / ".netrc").write_text(
+        "machine urs.earthdata.nasa.gov login alice password secret\n",
+        encoding="utf-8",
+    )
+    module._check_opera_prerequisites(
+        mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
+    )
+
+    # GACOS preflight checks.
+    cfg_gacos = mintpy_dir / "gacos.cfg"
+    cfg_gacos.write_text(
+        "mintpy.troposphericDelay.method = gacos\nmintpy.troposphericDelay.gacosDir = ../GACOS\n",
+        encoding="utf-8",
+    )
+    gacos_dir = (mintpy_dir / "../GACOS").resolve()
+
+    # 9. Missing ../GACOS directory fails fast with exact path.
+    err = expect_tropo_error(
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
+        "gacos_dir_missing",
+    )
+    assert str(gacos_dir) in str(err)
+
+    # 10. Empty ../GACOS directory fails fast with exact path.
+    gacos_dir.mkdir(parents=True, exist_ok=True)
+    err = expect_tropo_error(
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
+        "gacos_files_empty",
+    )
+    assert str(gacos_dir) in str(err)
+
+    # 11. .ztd without .ztd.rsc fails fast.
+    (gacos_dir / "20240101.ztd").write_bytes(b"\x00\x01\x02\x03")
+    expect_tropo_error(
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
+        "gacos_rsc_missing",
+    )
+
+    # 12. Missing interferogram date fails fast when ifgramStack.h5 lists dates.
+    (gacos_dir / "20240101.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
+    inputs_dir = mintpy_dir / "inputs"
+    inputs_dir.mkdir(exist_ok=True)
+    with h5py.File(inputs_dir / "ifgramStack.h5", "w") as hf:
+        hf.create_dataset("date", data=[[b"20240101", b"20240113"]])
+    err = expect_tropo_error(
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
+        "gacos_dates_missing",
+    )
+    assert "20240113" in str(err)
+
+    # 13. Full .ztd + .ztd.rsc coverage passes.
+    (gacos_dir / "20240113.ztd").write_bytes(b"\x00\x01\x02\x03")
+    (gacos_dir / "20240113.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
+    module._check_gacos_prerequisites(mintpy_dir, cfg_gacos)
+"#,
+        )
+        .unwrap();
+        let output = Command::new(insar_test_python())
+            .arg(&runner_path)
+            .arg(&worker_path)
+            .output()
+            .expect("Python must be available to validate opera/gacos preflight checks");
+        assert!(
+            output.status.success(),
+            "opera/gacos preflight test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 }

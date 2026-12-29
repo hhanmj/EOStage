@@ -2803,6 +2803,233 @@ def _check_pyaps_prerequisites(
         )
 
 
+def _has_valid_earthdata_netrc(rc_path: Path) -> bool:
+    if not rc_path.is_file():
+        return False
+    try:
+        content = rc_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    import shlex
+
+    try:
+        tokens = shlex.split(content, comments=True)
+    except ValueError:
+        return False
+    i = 0
+    in_urs = False
+    login_val = ""
+    password_val = ""
+    while i < len(tokens):
+        tok = tokens[i].lower()
+        if tok == "machine" and i + 1 < len(tokens):
+            if in_urs and login_val and password_val:
+                break
+            host = tokens[i + 1].strip().lower()
+            in_urs = host == "urs.earthdata.nasa.gov"
+            login_val = ""
+            password_val = ""
+            i += 2
+            continue
+        if tok == "default":
+            if in_urs and login_val and password_val:
+                break
+            in_urs = False
+            i += 1
+            continue
+        if in_urs and tok in ("login", "account", "password") and i + 1 < len(tokens):
+            val = tokens[i + 1].strip()
+            if tok == "login":
+                login_val = val
+            elif tok == "password":
+                password_val = val
+            i += 2
+            continue
+        i += 1
+    if not (in_urs and login_val and password_val):
+        return False
+    return (
+        login_val.lower() not in _PYAPS_PLACEHOLDER_VALUES
+        and password_val.lower() not in _PYAPS_PLACEHOLDER_VALUES
+    )
+
+
+def _check_opera_prerequisites(
+    mintpy_dir: Path,
+    cfg_path: Path,
+    *,
+    home_dir: Path | None = None,
+    module_finder: Any = None,
+) -> None:
+    """Fail fast before OPERA tropospheric correction when Earthdata auth or modules are missing."""
+    _ = (mintpy_dir, cfg_path)
+    has_creds = False
+
+    token_val = os.environ.get("EARTHDATA_TOKEN", "").strip()
+    if token_val and token_val.lower() not in _PYAPS_PLACEHOLDER_VALUES:
+        has_creds = True
+
+    if not has_creds:
+        user_val = os.environ.get("EARTHDATA_USERNAME", "").strip()
+        pass_val = os.environ.get("EARTHDATA_PASSWORD", "")
+        if (
+            user_val
+            and pass_val
+            and user_val.lower() not in _PYAPS_PLACEHOLDER_VALUES
+            and pass_val.lower() not in _PYAPS_PLACEHOLDER_VALUES
+        ):
+            has_creds = True
+
+    if not has_creds:
+        netrc_env = os.environ.get("NETRC", "").strip()
+        if netrc_env and _has_valid_earthdata_netrc(Path(os.path.expanduser(netrc_env))):
+            has_creds = True
+
+    if not has_creds:
+        resolved_home = home_dir if home_dir is not None else Path(os.path.expanduser("~"))
+        for name in (".netrc", "_netrc"):
+            if _has_valid_earthdata_netrc(resolved_home / name):
+                has_creds = True
+                break
+
+    if not has_creds:
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            "OPERA 对流层改正需要有效的 NASA Earthdata 凭据；当前未检测到可用凭据，请前往「偏好设置 -> 需认证数据源 -> NASA Earthdata」完成配置后重试（或改用 height_correlation / no）。",
+            {
+                "troposphere": "opera",
+                "reason": "missing_earthdata_credentials",
+            },
+        )
+
+    import importlib.util
+
+    finder = module_finder if module_finder is not None else importlib.util.find_spec
+    if finder("earthaccess") is None:
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            "当前 Python/Conda 环境缺少 OPERA 对流层改正所需的 earthaccess 模块；请在环境中执行 conda install -c conda-forge earthaccess 或 pip install earthaccess 后重试（或改用 height_correlation / no）。",
+            {
+                "troposphere": "opera",
+                "reason": "missing_python_module",
+                "module": "earthaccess",
+            },
+        )
+
+
+def _read_ifgram_dates_for_gacos(mintpy_dir: Path) -> list[str]:
+    ifgram_path = mintpy_dir / "inputs" / "ifgramStack.h5"
+    if not ifgram_path.is_file():
+        return []
+    try:
+        import h5py
+    except Exception:
+        return []
+    dates: set[str] = set()
+    try:
+        with h5py.File(ifgram_path, "r") as hf:
+            if "date" not in hf:
+                return []
+            raw_dates = hf["date"][:]
+            for row in raw_dates:
+                items = row if hasattr(row, "__iter__") and not isinstance(row, (str, bytes)) else (row,)
+                for item in items:
+                    text = item.decode("utf-8", errors="ignore") if isinstance(item, bytes) else str(item)
+                    digits = re.findall(r"(?<!\d)(\d{8})(?!\d)", text)
+                    dates.update(digits)
+    except Exception:
+        return []
+    return sorted(dates)
+
+
+def _check_gacos_prerequisites(mintpy_dir: Path, cfg_path: Path) -> None:
+    """Fail fast before GACOS correction when directory, delay files, or dates are missing."""
+    raw_dir = read_cfg_option(cfg_path, "mintpy.troposphericDelay.gacosDir") or "../GACOS"
+    expanded = Path(os.path.expanduser(raw_dir))
+    gacos_dir = expanded.resolve() if expanded.is_absolute() else (mintpy_dir / expanded).resolve()
+
+    if not gacos_dir.is_dir():
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            f"GACOS 对流层改正未找到延迟文件目录：{gacos_dir}。请先通过 GACOS 数据源申请并解压 .ztd / .ztd.rsc 文件放入该目录后重试（或改用 height_correlation / no）。",
+            {
+                "troposphere": "gacos",
+                "reason": "gacos_dir_missing",
+                "gacos_dir": str(gacos_dir),
+            },
+        )
+
+    ztd_files: list[Path] = []
+    tif_files: list[Path] = []
+    rsc_stems: set[str] = set()
+    all_delay_names: list[str] = []
+
+    for entry in sorted(gacos_dir.iterdir()):
+        if not entry.is_file() or entry.name.startswith(".") or entry.name.startswith("._"):
+            continue
+        lower = entry.name.lower()
+        if lower.endswith(".ztd.rsc"):
+            rsc_stems.add(lower[:-4])
+            continue
+        if lower.endswith(".ztd"):
+            if entry.stat().st_size > 0:
+                ztd_files.append(entry)
+                all_delay_names.append(entry.name)
+            continue
+        if lower.endswith((".tif", ".tiff")):
+            if entry.stat().st_size > 0:
+                tif_files.append(entry)
+                all_delay_names.append(entry.name)
+
+    if not ztd_files and not tif_files:
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            f"GACOS 目录已存在但未包含任何有效的 .ztd 或 .tif 延迟文件：{gacos_dir}。请将解压后的 GACOS .ztd（及配套 .ztd.rsc）放入该目录后重试（或改用 height_correlation / no）。",
+            {
+                "troposphere": "gacos",
+                "reason": "gacos_files_empty",
+                "gacos_dir": str(gacos_dir),
+            },
+        )
+
+    missing_rsc = [
+        zf.name for zf in ztd_files if zf.name.lower() not in rsc_stems
+    ]
+    if missing_rsc:
+        sample = ", ".join(missing_rsc[:5])
+        extra = f" 等 {len(missing_rsc)} 个文件" if len(missing_rsc) > 5 else ""
+        raise WorkerError(
+            "MINTPY_TROPO_STAGE_FAILED",
+            f"GACOS 目录（{gacos_dir}）缺少配套的 .ztd.rsc 元数据文件：{sample}{extra}。请补齐对应 .ztd.rsc 文件后重试（或改用 height_correlation / no）。",
+            {
+                "troposphere": "gacos",
+                "reason": "gacos_rsc_missing",
+                "gacos_dir": str(gacos_dir),
+                "missing_rsc": missing_rsc[:20],
+            },
+        )
+
+    required_dates = _read_ifgram_dates_for_gacos(mintpy_dir)
+    if required_dates:
+        covered_dates: set[str] = set()
+        for fname in all_delay_names:
+            covered_dates.update(re.findall(r"(?<!\d)(\d{8})(?!\d)", fname))
+        missing_dates = [d for d in required_dates if d not in covered_dates]
+        if missing_dates:
+            sample = ", ".join(missing_dates[:5])
+            extra = f" 等 {len(missing_dates)} 个日期" if len(missing_dates) > 5 else ""
+            raise WorkerError(
+                "MINTPY_TROPO_STAGE_FAILED",
+                f"GACOS 目录（{gacos_dir}）缺少覆盖干涉日期的延迟文件：{sample}{extra}。请补齐对应日期的 .ztd / .ztd.rsc 文件后重试（或改用 height_correlation / no）。",
+                {
+                    "troposphere": "gacos",
+                    "reason": "gacos_dates_missing",
+                    "gacos_dir": str(gacos_dir),
+                    "missing_dates": missing_dates[:20],
+                },
+            )
+
+
 def verify_unwrap_correction_output(ifgram_stack_path: Path, method: str | None) -> str | None:
     expected_ds = expected_unwrap_dataset_name(method)
     if expected_ds is None or not ifgram_stack_path.is_file():
@@ -3458,6 +3685,10 @@ def _mode_run_stage_impl(cfg: dict[str, Any]) -> dict[str, Any]:
         if tropo_method != "no":
             if tropo_method == "pyaps":
                 _check_pyaps_prerequisites(mintpy_dir, cfg_path)
+            elif tropo_method == "opera":
+                _check_opera_prerequisites(mintpy_dir, cfg_path)
+            elif tropo_method == "gacos":
+                _check_gacos_prerequisites(mintpy_dir, cfg_path)
             try:
                 smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
             except Exception as exc:
