@@ -35,6 +35,12 @@ export const errors = {
     LANDSAT_PUBLIC_ASSET_FROZEN_EVIDENCE_INVALID: "该景 Landsat 的冻结检索信息未能通过下载前校验，请重新检索后再试",
     LANDSAT_PUBLIC_ASSET_REQUEST_DUPLICATE: "同一景 Landsat 的下载请求正在处理中，请稍候",
     LANDSAT_PUBLIC_ASSET_CANCELLED: "已取消该景 Landsat 的下载准备",
+    ACP_PROBE_FAILED: "本机 ACP Agent 握手探测失败，请检查可执行路径与登录状态",
+    ACP_SESSION_START_FAILED: "启动本机 ACP Agent 会话失败，请确认工作区目录与适配器可用",
+    ACP_SESSION_PROMPT_FAILED: "本机 ACP Agent 执行请求失败",
+    ACP_SESSION_CANCEL_FAILED: "取消本机 ACP Agent 运行失败",
+    ACP_PERMISSION_RESPOND_FAILED: "回传本机 ACP Agent 权限审批结果失败",
+    ACP_SESSION_CLOSE_FAILED: "关闭本机 ACP Agent 会话失败",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "需要登录 CDSE 后才能继续。请在设置中保存 Copernicus Data Space 账号；有已保存凭据时软件会自动建立会话。",

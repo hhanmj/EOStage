@@ -25,11 +25,21 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Box, Check, ChevronLeft, RefreshCw, Search, X } from "lucide-react";
+import { Box, Check, ChevronLeft, RefreshCw, Search, Terminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { isTauriDesktopHost } from "@/lib/bridge";
+import {
+  acpDiscoverAdapters,
+  type AcpHealthStatus,
+} from "@/lib/acpClient";
+import {
+  buildAcpPickerAdapters,
+  loadAcpSettingsConfig,
+  subscribeAcpConfigChanged,
+  type AcpPickerAdapterItem,
+} from "@/lib/acpConfig";
 import {
   fetchChannelAuthMetaMap,
   resolveChannelAuthKind,
@@ -142,6 +152,12 @@ export interface AgentModelPickerProps {
   isolateGlobal?: boolean;
   /** Optional width constraint override for the trigger wrapper. */
   maxWidthClassName?: string;
+  /** Optional explicit ACP adapter list (overrides auto-discovery in tests). */
+  acpAdapters?: readonly AcpPickerAdapterItem[];
+  /** Currently selected local ACP adapter (when execution track is `acp_local`). */
+  selectedAcpAdapter?: AcpPickerAdapterItem | null;
+  /** Invoked when the user switches to a local ACP adapter or back to a native channel. */
+  onAcpAdapterSelect?: (adapter: AcpPickerAdapterItem | null) => void;
 }
 
 export function AgentModelPicker({
@@ -155,12 +171,61 @@ export function AgentModelPicker({
   preferVision = false,
   isolateGlobal = false,
   maxWidthClassName,
+  acpAdapters: controlledAcpAdapters,
+  selectedAcpAdapter = null,
+  onAcpAdapterSelect,
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [channelsPaneOpen, setChannelsPaneOpen] = useState(false);
   const [activeChannelIdState, setActiveChannelIdState] = useState<string | null>(null);
   const [authMetaMap, setAuthMetaMap] = useState<Record<string, ChannelAuthMeta>>({});
+  const [discoveredAcpAdapters, setDiscoveredAcpAdapters] = useState<AcpPickerAdapterItem[]>([]);
+  const [viewingAcpAdapterId, setViewingAcpAdapterId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (controlledAcpAdapters !== undefined || !isTauriDesktopHost()) return;
+    let cancelled = false;
+    const refresh = () => {
+      void acpDiscoverAdapters()
+        .then((list) => {
+          if (cancelled) return;
+          const config = loadAcpSettingsConfig();
+          setDiscoveredAcpAdapters(buildAcpPickerAdapters(list, config));
+        })
+        .catch(() => {
+          if (!cancelled) setDiscoveredAcpAdapters([]);
+        });
+    };
+    refresh();
+    const unsub = subscribeAcpConfigChanged(refresh);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [controlledAcpAdapters]);
+
+  const usableAcpAdapters = useMemo(
+    () => (controlledAcpAdapters ?? discoveredAcpAdapters).filter((a) => a.enabled),
+    [controlledAcpAdapters, discoveredAcpAdapters]
+  );
+
+  const acpStatusDotClass = (status: AcpHealthStatus): string => {
+    if (status === "ready") return "bg-sp-status-success";
+    if (status === "auth_required" || status === "missing_adapter") return "bg-sp-status-warning";
+    if (status === "error") return "bg-sp-status-danger";
+    return "bg-sp-text-disabled";
+  };
+
+  const acpStatusSummary = useCallback(
+    (adapter: AcpPickerAdapterItem): string => {
+      if (adapter.status === "ready") return t("agent.acp.readyMcpBridged");
+      if (adapter.status === "auth_required") return t("agent.acp.statusAuthRequiredShort");
+      if (adapter.status === "missing_adapter") return t("agent.acp.statusMissingAdapterShort");
+      return t("agent.acp.statusErrorShort");
+    },
+    [t]
+  );
 
   useEffect(() => {
     if (!isTauriDesktopHost()) return;
@@ -652,7 +717,26 @@ export function AgentModelPicker({
     [groups, resolvedChannelId]
   );
 
+  const activeAcpAdapter = useMemo(() => {
+    if (viewingAcpAdapterId) {
+      return usableAcpAdapters.find((a) => a.channelId === viewingAcpAdapterId) ?? null;
+    }
+    if (selectedAcpAdapter) {
+      return (
+        usableAcpAdapters.find((a) => a.channelId === selectedAcpAdapter.channelId) ??
+        selectedAcpAdapter
+      );
+    }
+    if (groups.length === 0 && usableAcpAdapters.length > 0) {
+      return usableAcpAdapters[0];
+    }
+    return null;
+  }, [groups.length, selectedAcpAdapter, usableAcpAdapters, viewingAcpAdapterId]);
+
   const fullLabel = useMemo(() => {
+    if (selectedAcpAdapter) {
+      return selectedAcpAdapter.displayName;
+    }
     if (health.status === "stale") {
       // Preserve the conversation's stale identity verbatim; never relabel it
       // with the model a recovery would silently substitute.
@@ -662,7 +746,7 @@ export function AgentModelPicker({
     return ready
       ? modelSelectionLabel(enabledChannels, displaySelection, { preferVision })
       : t("shared.channelModels.selectModel");
-  }, [enabledChannels, displaySelection, health, preferVision, ready, t]);
+  }, [enabledChannels, displaySelection, health, preferVision, ready, selectedAcpAdapter, t]);
   const displayLabel = fullLabel || t("shared.channelModels.selectModel");
   const activeModelMeta = useMemo(
     () =>
@@ -721,6 +805,8 @@ export function AgentModelPicker({
 
   const choose = useCallback(
     (next: AgentModelSelection | null, shouldClose: boolean = true) => {
+      onAcpAdapterSelect?.(null);
+      setViewingAcpAdapterId(null);
       remember(next);
       if (shouldClose) {
         clearChannelHoverCloseTimer();
@@ -732,10 +818,11 @@ export function AgentModelPicker({
       }
       onChange?.(next);
     },
-    [clearChannelHoverCloseTimer, onChange, remember]
+    [clearChannelHoverCloseTimer, onAcpAdapterSelect, onChange, remember]
   );
 
   const selectViewedChannel = useCallback((channelId: string) => {
+    setViewingAcpAdapterId(null);
     setActiveChannelIdState(channelId);
     setModelSearch("");
     if (!canShowSideBySideRef.current) {
@@ -748,6 +835,28 @@ export function AgentModelPicker({
       channelSwitcherRef.current?.focus();
     }
   }, [clearChannelHoverCloseTimer]);
+
+  const selectAcpAdapter = useCallback(
+    (adapter: AcpPickerAdapterItem) => {
+      setViewingAcpAdapterId(adapter.channelId);
+      onAcpAdapterSelect?.(adapter);
+      if (!canShowSideBySideRef.current) {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
+        pendingFocusChannelSwitcherRef.current = true;
+        setChannelsPaneOpen(false);
+      } else {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
+        setChannelsPaneOpen(false);
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    },
+    [clearChannelHoverCloseTimer, onAcpAdapterSelect]
+  );
 
   // Vision routing may upgrade a valid text-only free choice to the model
   // Rust will send for image turns; persist and announce that resolution. A
@@ -799,9 +908,10 @@ export function AgentModelPicker({
     setModelSearch("");
     setChannelsPaneOpen(false);
     setActiveChannelIdState(null);
+    setViewingAcpAdapterId(selectedAcpAdapter?.channelId ?? null);
     setOpen(true);
     triggerRef.current?.focus();
-  }, [clearChannelHoverCloseTimer]);
+  }, [clearChannelHoverCloseTimer, selectedAcpAdapter?.channelId]);
 
   // The composer recovery banner asks the user to switch models: open the
   // models card directly from that prompt.
@@ -960,6 +1070,8 @@ export function AgentModelPicker({
     channelsPaneOpen,
     canShowSideBySide,
     resolvedChannelId,
+    viewingAcpAdapterId,
+    selectedAcpAdapter?.channelId,
     filteredModels.length,
     hasOfficialSyncStatus,
     clearChannelHoverCloseTimer,
@@ -1115,7 +1227,7 @@ export function AgentModelPicker({
   }, [clearChannelHoverCloseTimer, clearSyncStatusTimer, open]);
 
   const handleToggleOpen = () => {
-    if (!ready && groups.length === 0 && channels.length === 0) {
+    if (!ready && groups.length === 0 && channels.length === 0 && usableAcpAdapters.length === 0) {
       onGoSettings?.();
       return;
     }
@@ -1146,8 +1258,9 @@ export function AgentModelPicker({
     groups.length === 0 &&
     channels.some((channel) => isOfficialChannelId(channel.id) && !channel.key_ready);
 
-  const showDualSideBySide = channelsPaneOpen && canShowSideBySide && groups.length > 0;
-  const showChannelsInPlace = channelsPaneOpen && !canShowSideBySide && groups.length > 0;
+  const hasAnyChannelsOrAcp = groups.length > 0 || usableAcpAdapters.length > 0;
+  const showDualSideBySide = channelsPaneOpen && canShowSideBySide && hasAnyChannelsOrAcp;
+  const showChannelsInPlace = channelsPaneOpen && !canShowSideBySide && hasAnyChannelsOrAcp;
 
   const renderChannelListAndFooter = () => (
     <>
@@ -1155,6 +1268,14 @@ export function AgentModelPicker({
         data-testid="model-picker-channels-list"
         className="eo-visible-scrollbar max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-0.5"
       >
+        {usableAcpAdapters.length > 0 && groups.length > 0 && (
+          <div
+            data-testid="model-picker-native-group-header"
+            className="px-2 pt-0.5 pb-1 text-xs font-semibold text-sp-text-muted select-none"
+          >
+            {t("agent.acp.groupOfficialAndApi")}
+          </div>
+        )}
         {groups.map((group) => {
           const label = channelDisplayName(group.channel);
           const isOfficial = isOfficialChannelId(group.channel.id);
@@ -1163,7 +1284,7 @@ export function AgentModelPicker({
             !isOfficial &&
             Boolean(pill) &&
             !label.toLowerCase().includes(pill.toLowerCase());
-          const isViewing = group.channel.id === activeGroup?.channel.id;
+          const isViewing = !activeAcpAdapter && group.channel.id === activeGroup?.channel.id;
           return (
             <button
               key={group.channel.id}
@@ -1195,6 +1316,65 @@ export function AgentModelPicker({
             </button>
           );
         })}
+
+        {usableAcpAdapters.length > 0 && (
+          <div data-testid="model-picker-acp-group" className="pt-1.5 space-y-0.5">
+            <div
+              data-testid="model-picker-acp-group-header"
+              className="border-t border-sp-divider px-2 pt-2 pb-1 text-xs font-semibold text-sp-text-muted select-none"
+            >
+              {t("agent.acp.groupLocalAgents")}
+            </div>
+            {usableAcpAdapters.map((adapter) => {
+              const isViewing = activeAcpAdapter?.channelId === adapter.channelId;
+              return (
+                <button
+                  key={adapter.channelId}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isViewing}
+                  aria-current={isViewing ? "true" : undefined}
+                  data-testid={`model-picker-acp-channel-${adapter.channelId}`}
+                  onClick={() => selectAcpAdapter(adapter)}
+                  className={cn(
+                    "flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                    isViewing && "bg-sp-selected font-medium"
+                  )}
+                >
+                  <span
+                    data-status={adapter.status}
+                    className={cn(
+                      "h-2 w-2 shrink-0 rounded-full",
+                      acpStatusDotClass(adapter.status)
+                    )}
+                  />
+                  <span className="min-w-0 flex-1 truncate" title={adapter.displayName}>
+                    {adapter.displayName}
+                  </span>
+                  {isViewing && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {usableAcpAdapters.length === 0 && onGoSettings && (
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="model-picker-configure-acp-btn"
+            onClick={() => {
+              close();
+              onGoSettings();
+            }}
+            className="mt-1 flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] border-t border-sp-divider px-2 pt-1 text-left text-xs text-sp-text-muted hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+          >
+            <Terminal className="h-3.5 w-3.5 shrink-0 stroke-[1.6]" />
+            <span className="truncate">{t("agent.acp.configureLocalAgents")}</span>
+          </button>
+        )}
       </div>
       <div className="flex h-9 shrink-0 items-center border-t border-sp-divider px-1.5">
         <button
@@ -1318,7 +1498,7 @@ export function AgentModelPicker({
               </div>
             )}
 
-            {groups.length > 0 && activeGroup ? (
+            {hasAnyChannelsOrAcp && (activeGroup || activeAcpAdapter) ? (
               showChannelsInPlace ? (
                 /* Narrow split-pane fallback: render Channel Switcher in-place */
                 <div
@@ -1342,6 +1522,71 @@ export function AgentModelPicker({
                     </button>
                   </div>
                   {renderChannelListAndFooter()}
+                </div>
+              ) : activeAcpAdapter ? (
+                <div
+                  data-testid="model-picker-acp-detail-pane"
+                  style={{
+                    width: cardWidth ? `${cardWidth}px` : undefined,
+                  }}
+                  className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                >
+                  <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sp-divider px-2">
+                    <button
+                      ref={channelSwitcherRef}
+                      type="button"
+                      data-testid="model-picker-active-channel-header"
+                      aria-expanded={channelsPaneOpen}
+                      aria-label={
+                        channelsPaneOpen
+                          ? t("agent.modelPicker.collapseChannels")
+                          : t("agent.modelPicker.switchChannel")
+                      }
+                      onMouseEnter={handleChannelHeaderMouseEnter}
+                      onMouseLeave={handleChannelHeaderMouseLeave}
+                      onClick={handleChannelHeaderClick}
+                      className={cn(
+                        "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-left transition-colors duration-fast ease-sp hover:bg-sp-hover outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                        channelsPaneOpen && "bg-sp-hover/70"
+                      )}
+                    >
+                      <Terminal className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
+                      <span
+                        className="min-w-0 truncate text-xs font-medium text-sp-text"
+                        title={activeAcpAdapter.displayName}
+                      >
+                        {activeAcpAdapter.displayName}
+                      </span>
+                      <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
+                        ACP
+                      </span>
+                      <ChevronLeft
+                        className={cn(
+                          "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-colors duration-fast ease-sp",
+                          channelsPaneOpen && "text-sp-text"
+                        )}
+                      />
+                    </button>
+                  </div>
+                  <div className="space-y-2 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sp-text-secondary">
+                        {t("agent.acp.managedByCliModel")}
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs text-sp-text">
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            acpStatusDotClass(activeAcpAdapter.status)
+                          )}
+                        />
+                        {acpStatusSummary(activeAcpAdapter)}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-sp-text-muted">
+                      {t("agent.acp.permissionHint")}
+                    </p>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1465,6 +1710,7 @@ export function AgentModelPicker({
                         />
                       ) : (
                         filteredModels.map((model) => {
+                          if (!activeGroup) return null;
                           const modelActive =
                             displaySelection?.channel_id === activeGroup.channel.id &&
                             displaySelection?.model_id === model.id;
@@ -1600,19 +1846,24 @@ export function AgentModelPicker({
         data-selection-stale={isStale || undefined}
         aria-label={t("agent.modelPicker.modelMenuAria")}
         title={
-          ready
-            ? health.status === "stale"
-              ? t("agent.modelPicker.staleTriggerTitle", {
-                  model: health.staleIdentity.model_id,
-                })
-              : t("agent.modelPicker.triggerTitle", {
-                  model: fullLabel,
-                  channel: channelDisplayName(
-                    groups.find((g) => g.channel.id === (selection?.channel_id ?? effectiveDefaultGroup?.channel.id))?.channel ??
-                      { id: selection?.channel_id ?? effectiveDefaultGroup?.channel.id ?? "" }
-                  ),
-                })
-            : t("agent.modelPicker.configureChannelHint")
+          selectedAcpAdapter
+            ? t("agent.modelPicker.triggerTitle", {
+                model: selectedAcpAdapter.displayName,
+                channel: `${t("agent.acp.groupLocalAgents")} · ${acpStatusSummary(selectedAcpAdapter)}`,
+              })
+            : ready
+              ? health.status === "stale"
+                ? t("agent.modelPicker.staleTriggerTitle", {
+                    model: health.staleIdentity.model_id,
+                  })
+                : t("agent.modelPicker.triggerTitle", {
+                    model: fullLabel,
+                    channel: channelDisplayName(
+                      groups.find((g) => g.channel.id === (selection?.channel_id ?? effectiveDefaultGroup?.channel.id))?.channel ??
+                        { id: selection?.channel_id ?? effectiveDefaultGroup?.channel.id ?? "" }
+                    ),
+                  })
+              : t("agent.modelPicker.configureChannelHint")
         }
         aria-haspopup="menu"
         aria-expanded={open}
@@ -1630,13 +1881,22 @@ export function AgentModelPicker({
         >
           {displayLabel}
         </span>
-        {activeModelMeta.isFree === true && (
+        {selectedAcpAdapter ? (
           <span
-            data-testid="agent-model-picker-free-badge"
-            className="shrink-0 whitespace-nowrap rounded-[4px] bg-sp-success-bg px-1 py-0 text-xs font-semibold leading-[16px] text-sp-success-text"
+            data-testid="agent-model-picker-acp-badge"
+            className="shrink-0 whitespace-nowrap rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1 py-0 text-xs font-medium leading-[16px] text-sp-text-muted"
           >
-            Free
+            ACP
           </span>
+        ) : (
+          activeModelMeta.isFree === true && (
+            <span
+              data-testid="agent-model-picker-free-badge"
+              className="shrink-0 whitespace-nowrap rounded-[4px] bg-sp-success-bg px-1 py-0 text-xs font-semibold leading-[16px] text-sp-success-text"
+            >
+              Free
+            </span>
+          )
         )}
       </button>
       {popoverNode ? (portalTarget ? createPortal(popoverNode, portalTarget) : popoverNode) : null}

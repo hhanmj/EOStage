@@ -8,6 +8,8 @@
  * `acp:search-updated`).
  */
 
+import { explainErrorCode } from "../shell/api/errorExplanations.ts";
+
 export type AcpUnlistenFn = () => void;
 
 export const ACP_EVENT_SESSION_UPDATE = "acp:session-update" as const;
@@ -15,6 +17,64 @@ export const ACP_EVENT_PERMISSION_REQUEST = "acp:permission-request" as const;
 export const ACP_EVENT_MAP_LAYER_LOAD = "acp:map-layer-load" as const;
 export const ACP_EVENT_AOI_CHANGED = "acp:aoi-changed" as const;
 export const ACP_EVENT_SEARCH_UPDATED = "acp:search-updated" as const;
+
+/**
+ * Formats a Tauri `ShellError` plain object (or standard Error/string) returned
+ * by `acp_*` IPC commands into a human-readable message.
+ * Priority: localized `err.code` explanation + parsed `JSON.parse(err.context).detail`
+ * > `detail` > `err.message` > `fallback`.
+ */
+export function formatAcpShellError(err: unknown, fallback: string): string {
+  if (err && typeof err === "object" && !(err instanceof Error)) {
+    const rec = err as Record<string, unknown>;
+    const code = typeof rec.code === "string" ? rec.code.trim() : "";
+    const explained = code ? explainErrorCode(code) : null;
+
+    let detail = "";
+    const rawContext = rec.context;
+    if (typeof rawContext === "string" && rawContext.trim()) {
+      try {
+        const parsed = JSON.parse(rawContext) as Record<string, unknown> | null;
+        if (parsed && typeof parsed === "object" && typeof parsed.detail === "string") {
+          detail = parsed.detail.trim();
+        }
+      } catch {
+        /* ignore non-JSON context */
+      }
+    } else if (rawContext && typeof rawContext === "object") {
+      const ctxRec = rawContext as Record<string, unknown>;
+      if (typeof ctxRec.detail === "string") {
+        detail = ctxRec.detail.trim();
+      }
+    }
+
+    const rawMessage = typeof rec.message === "string" ? rec.message.trim() : "";
+
+    if (explained && detail && detail !== explained) {
+      return `${explained}: ${detail}`;
+    }
+    if (explained) {
+      return explained;
+    }
+    if (detail) {
+      return detail;
+    }
+    if (rawMessage) {
+      return rawMessage;
+    }
+    return fallback;
+  }
+
+  if (err instanceof Error) {
+    const msg = err.message.trim();
+    return msg || fallback;
+  }
+  if (typeof err === "string") {
+    const msg = err.trim();
+    return msg || fallback;
+  }
+  return fallback;
+}
 
 export type AcpAdapterId =
   | "gemini_cli"

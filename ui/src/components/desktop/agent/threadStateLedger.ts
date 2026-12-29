@@ -29,6 +29,8 @@ export interface SessionLedgerMeta {
   tombstoned_ids?: readonly string[];
   active_run_id?: string | null;
   abort_generation?: number;
+  execution_track?: "native_harness" | "acp_local";
+  acp_adapter_id?: string;
 }
 
 export interface LedgerEntryMeta {
