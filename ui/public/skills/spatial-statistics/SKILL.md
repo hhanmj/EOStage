@@ -118,6 +118,12 @@ GWR is exploratory — resist causal language on local coefficients.
 - **Deliverables:** analysis-ready variables, weights specification, global and local results, corrected significance, diagnostic maps, model and residual checks, sensitivity analysis, and caveats.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying version-sensitive statistical APIs or defaults.
 
+## Known Limitations
+
+- Global Moran's I, LISA, Getis-Ord Gi*, and GWR/MGWR results depend strongly on spatial weights definition (contiguity vs k-NN vs distance band) and areal aggregation boundaries (MAUP).
+- Local clustering tests run hundreds to thousands of simultaneous hypotheses; reporting unadjusted p-values without FDR or Bonferroni correction generates substantial false-positive hot spots.
+- Spatial regression and MGWR identify local statistical association and non-stationarity, not causal mechanisms, and can suffer local multicollinearity in small bandwidths.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; the statistics run on attributes or vector layers the user already has.

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// Extensions that are safe to embed through `include_str!`.
 const EMBEDDED_TEXT_EXTENSIONS: &[&str] = &[
     "md", "txt", "py", "pyw", "yaml", "yml", "json", "html", "css", "js", "mjs", "ts", "svg",
-    "xml", "csv", "toml", "ini", "cfg",
+    "xml", "csv", "toml", "ini", "cfg", "mplstyle",
 ];
 
 /// Extensionless standard text filenames (matched case-insensitively) that are

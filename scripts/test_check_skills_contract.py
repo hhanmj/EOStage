@@ -128,7 +128,7 @@ SIMPLE_SKILL_MD = "---\nname: {slug}\ndescription: Sample skill.\n---\n\n# Sampl
 class CheckSkillsContractTests(unittest.TestCase):
     def test_repo_bundled_skills_pass_contract(self) -> None:
         count, errors = validator.run_contract_validation()
-        self.assertGreaterEqual(count, 29)
+        self.assertGreaterEqual(count, 35)
         self.assertEqual(errors, [], f"Unexpected repo validation errors: {errors}")
 
     def test_valid_multiline_yaml_and_nested_metadata(self) -> None:
@@ -295,7 +295,11 @@ class CheckSkillsContractTests(unittest.TestCase):
                 if file_count is not None:
                     entry["fileCount"] = file_count
                 manifest_path.write_text(
-                    json.dumps({"skills": [entry]}, ensure_ascii=False), encoding="utf-8"
+                    json.dumps(
+                        {"totalSkills": 1, "skillCount": 1, "skills": [entry]},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
                 )
                 return validator.validate_localized_metadata(root, manifest_path, None)
 
@@ -812,7 +816,7 @@ class CheckSkillsContractTests(unittest.TestCase):
             count, errors = validator.run_contract_validation(root, manifest_path, None)
             self.assertEqual(count, 0)
             self.assertTrue(
-                any("fail-closed baseline requires >= 29" in e for e in errors),
+                any("fail-closed baseline requires >= 35" in e for e in errors),
                 errors,
             )
 
@@ -839,11 +843,28 @@ class CheckSkillsContractTests(unittest.TestCase):
             }
             orphan = dict(entry, id="ghost-skill", slashCommand="/ghost-skill")
             manifest_path.write_text(
-                json.dumps({"skills": [entry, orphan]}, ensure_ascii=False), encoding="utf-8"
+                json.dumps(
+                    {"totalSkills": 2, "skillCount": 2, "skills": [entry, orphan]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
             )
             errors = validator.validate_localized_metadata(root, manifest_path, None)
             joined = "\n".join(errors)
             self.assertIn("skill 'ghost-skill' has no bundled directory", joined)
+
+            # Mismatched skillCount vs totalSkills vs len(skills) must fail closed
+            manifest_path.write_text(
+                json.dumps(
+                    {"totalSkills": 1, "skillCount": 99, "skills": [entry]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            drift_errors = validator.validate_localized_metadata(root, manifest_path, None)
+            drift_joined = "\n".join(drift_errors)
+            self.assertIn("skillCount (99) != len(skills) (1)", drift_joined)
+            self.assertIn("skillCount (99) != totalSkills (1)", drift_joined)
 
     def test_yaml_parser_rejects_duplicate_keys_parses_inline_lists_and_block_scalar_dashes(self) -> None:
         markdown = (

@@ -54,6 +54,12 @@ Include in technical responses:
 2. Verified parameter guardrails (`Bperp`, `connCompMinArea`, `weightFunc`/`maskDataset`, LOS vs decomposed components).
 3. Grounded source-level remediation steps if diagnosing MintPy/SNAPHU failures.
 
+## Known Limitations
+
+- Phase unwrapping (SNAPHU/MCF) can suffer integer $2\pi$ cycle jumps across low-coherence corridors, water bodies, dense vegetation, or rapid coseismic gradients exceeding $\lambda / 4$ per pixel; always verify closure phase and connected components.
+- Single-track LOS velocity cannot separate vertical and horizontal motion without multi-geometry (ascending + descending) decomposition or external GNSS constraints, and polar-orbit SAR has weak sensitivity to North-South displacement.
+- Tropospheric delay models (ERA5, GACOS, OPERA) reduce stratified elevation-correlated delay effectively but leave residual turbulent atmospheric noise that can mimic transient deformation.
+
 ## Boundaries
 
 - **Auth prerequisites**: The textbook guidance needs no credentials; following its download steps requires the provider credentials named in each section, such as Earthdata or GACOS login.

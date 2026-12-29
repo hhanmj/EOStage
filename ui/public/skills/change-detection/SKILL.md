@@ -133,6 +133,12 @@ change map is a biased area estimate — always say the adjusted number.
 - **Deliverables:** change map, transition or trend table, parameter record, validation sample and metrics, adjusted-area estimate, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using version-sensitive products or APIs and record the checked date.
 
+## Known Limitations
+
+- Post-classification map differencing multiplies independent classification errors from both epochs; raw pixel counts are biased and require Olofsson area-adjusted confidence intervals.
+- Sub-pixel misregistration, unmasked thin cirrus or cloud shadows, and inter-annual phenological shifts can generate false-positive change signals that mimic real surface disturbance.
+- Time-series break detectors (LandTrendr, CCDC, BFAST) degrade in regions with sparse clear-sky observations or strong seasonal snow/flooding variability.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; the methods operate on comparable multi-date imagery that is already available locally or through the current search batch.

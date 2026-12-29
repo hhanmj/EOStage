@@ -18,6 +18,12 @@ Tropospheric water vapor stratification and turbulence frequently mask slow tect
 2. Deduplicate acquisition dates while validating that UTC time-of-day remains consistent across the same relative orbit (`Path`).
 3. When importing delivered GACOS `.tar.gz` / `.zip` archives, verify `.ztd` / `.ztd.rsc` or GeoTIFF grid extent and date completeness against every interferometric epoch.
 
+## Known Limitations
+
+- GACOS zenith total delay maps mitigate topography-correlated stratified troposphere well, but struggle with localized turbulent water-vapor cells, convective storms, and sparse GNSS station coverage.
+- GACOS delivery relies on asynchronous upstream queue generation and email/job turnaround, so immediate real-time availability is not guaranteed for newly acquired SAR scenes.
+- Applying GACOS requires exact UTC acquisition-time matching and incidence-angle projection (`ZTD / cos(theta)`); omitting reference-point subtraction leaves constant offsets.
+
 ## Boundaries
 
 - **Auth prerequisites**: Submitting a GACOS request requires GACOS account credentials configured in desktop settings; importing delivered GACOS archives needs no network credentials.
