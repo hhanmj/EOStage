@@ -126,6 +126,25 @@ import { INSAR_PIPELINE_DISPLAY_STAGE_COUNT } from "@/lib/insarPipelineStages";
 
 export type InsarTabKey = "compose" | "inversion";
 
+export const INSAR_BETA_BANNER_DISMISSED_KEY =
+  "eostage.insar.betaBannerDismissed.v020";
+
+function readBetaBannerDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(INSAR_BETA_BANNER_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function persistBetaBannerDismissed(): void {
+  try {
+    window.localStorage.setItem(INSAR_BETA_BANNER_DISMISSED_KEY, "1");
+  } catch {
+    // Ignore storage quota or restricted-context failures.
+  }
+}
+
 function resolveModuleFromFocus(
   req: InsarProcessingPageProps["focusTabRequest"]
 ): InsarModuleKey {
@@ -492,14 +511,18 @@ export function InsarProcessingPage({
 
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
   const [hyp3StateInitialized, setHyp3StateInitialized] = useState(false);
-  const [jobsPanelPollingActive, setJobsPanelPollingActive] = useState(false);
+  const [workbenchJobsPolling, setWorkbenchJobsPolling] = useState(false);
+  const [classicJobsPolling, setClassicJobsPolling] = useState(false);
+  const [isWorkbenchJobsNodeSelected, setIsWorkbenchJobsNodeSelected] = useState(false);
   const [prefs, setPrefs] = useState<Hyp3Prefs>({
     deployment: "basic",
     default_output_dir: null,
   });
   const [deployment, setDeployment] = useState<Hyp3Deployment>("basic");
   const [localJobs, setLocalJobs] = useState<Hyp3TrackedJob[]>([]);
-  const [selectedInversionBatch, setSelectedInversionBatch] = useState<string | null>(null);
+  const [selectedInversionBatch, setSelectedInversionBatch] = useState<string | null>(() =>
+    focusTabRequest?.tab ? focusTabRequest.batchName ?? null : null
+  );
   const [accountCosts, setAccountCosts] = useState<Hyp3AccountAndCosts | null>(null);
   const [loadingAccount, setLoadingAccount] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -557,7 +580,9 @@ export function InsarProcessingPage({
   const [insarWaterMask, setInsarWaterMask] = useState<boolean>(false);
   const [composeRightPaneOpen, setComposeRightPaneOpen] = useState<boolean>(true);
   const [step01VisualMode, setStep01VisualMode] = useState<"network" | "map">("network");
-  const [betaBannerDismissed, setBetaBannerDismissed] = useState<boolean>(false);
+  const [betaBannerDismissed, setBetaBannerDismissed] = useState<boolean>(
+    readBetaBannerDismissed
+  );
 
   // INSAR_ISCE_BURST & INSAR_ISCE_MULTI_BURST parameters
   const [burstLooks, setBurstLooks] = useState<"20x4" | "10x2" | "5x1">("20x4");
@@ -673,12 +698,18 @@ export function InsarProcessingPage({
     [t],
   );
 
+  const isViewingJobsPanel =
+    active &&
+    ((viewMode === "classic_steps" && activeModule === "02") ||
+      (viewMode === "workbench" && isWorkbenchJobsNodeSelected));
+
   const bgHyp3Status = useHyp3BackgroundMonitor({
     jobs: localJobs,
     initialized: hyp3StateInitialized,
     deployment,
     readiness,
-    paused: jobsPanelPollingActive,
+    paused: workbenchJobsPolling || classicJobsPolling,
+    viewingJobsPanel: isViewingJobsPanel,
     onJobsSynced: setLocalJobs,
     onAccountSynced: (acc) => {
       if (acc) setAccountCosts(acc);
@@ -693,10 +724,10 @@ export function InsarProcessingPage({
   }, [bgHyp3Status.clearUnread]);
 
   useEffect(() => {
-    if (active && viewMode === "classic_steps" && activeModule === "02") {
+    if (isViewingJobsPanel) {
       bgHyp3Status.clearUnread();
     }
-  }, [active, viewMode, activeModule, bgHyp3Status.clearUnread]);
+  }, [isViewingJobsPanel, bgHyp3Status.clearUnread]);
 
   const backgroundJobStatus = useMemo(
     () => ({
@@ -2003,7 +2034,10 @@ export function InsarProcessingPage({
             <button
               type="button"
               data-testid="insar-beta-banner-dismiss-btn"
-              onClick={() => setBetaBannerDismissed(true)}
+              onClick={() => {
+                setBetaBannerDismissed(true);
+                persistBetaBannerDismissed();
+              }}
               aria-label={t("panels.hyp3.betaBannerDismiss")}
               title={t("panels.hyp3.betaBannerDismiss")}
               className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
@@ -2058,6 +2092,7 @@ export function InsarProcessingPage({
           onOpenAccountSettings={onOpenAccountSettings}
           onOpenRuntimeSettings={onOpenRuntimeSettings}
           backgroundJobStatus={backgroundJobStatus}
+          onCloudJobsNodeActiveChange={setIsWorkbenchJobsNodeSelected}
           scenes={scenes}
           pairingNetwork={baselineNetwork}
           availableStacks={entryStacks}
@@ -2070,7 +2105,7 @@ export function InsarProcessingPage({
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
               onDownloadCompleted={handlePanelDownloadCompleted}
-              onPollingActiveChange={setJobsPanelPollingActive}
+              onPollingActiveChange={setWorkbenchJobsPolling}
               onDiagnoseFailedJob={(tracked) =>
                 triggerAssistantScenario(
                   "failed_job",
@@ -2515,14 +2550,19 @@ export function InsarProcessingPage({
           (composeView === "jobs" ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <Hyp3JobsPanel
-              active={activeTab === "compose" && composeView === "jobs"}
+              active={
+                active &&
+                viewMode === "classic_steps" &&
+                activeTab === "compose" &&
+                composeView === "jobs"
+              }
               deployment={deployment}
               hideHeader={true}
               onOpenAccountSettings={onOpenAccountSettings}
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
               onDownloadCompleted={handlePanelDownloadCompleted}
-              onPollingActiveChange={setJobsPanelPollingActive}
+              onPollingActiveChange={setClassicJobsPolling}
               onDiagnoseFailedJob={(tracked) =>
                 triggerAssistantScenario(
                   "failed_job",

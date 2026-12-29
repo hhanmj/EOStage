@@ -65,6 +65,20 @@ export interface Hyp3JobsPanelProps {
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
 
+function mergeTrackedJobs(
+  existing: readonly Hyp3TrackedJob[],
+  incoming: readonly Hyp3TrackedJob[],
+): Hyp3TrackedJob[] {
+  const byKey = new Map<string, Hyp3TrackedJob>();
+  for (const item of existing) {
+    byKey.set(`${item.deployment}:${item.job.job_id}`, item);
+  }
+  for (const item of incoming) {
+    byKey.set(`${item.deployment}:${item.job.job_id}`, item);
+  }
+  return Array.from(byKey.values());
+}
+
 export function Hyp3JobsPanel({
   active,
   deployment,
@@ -85,6 +99,8 @@ export function Hyp3JobsPanel({
   });
   const activeDeployment = deployment ?? prefs.deployment;
   const [jobs, setJobs] = useState<Hyp3TrackedJob[]>([]);
+  const jobsRef = useRef<Hyp3TrackedJob[]>([]);
+  jobsRef.current = jobs;
   const [activeDownloads, setActiveDownloads] = useState<Hyp3DownloadProgress[]>([]);
   const [userProfile, setUserProfile] = useState<Hyp3UserProfile | null>(null);
   const [filter, setFilter] = useState<JobFilter>("all");
@@ -184,9 +200,22 @@ export function Hyp3JobsPanel({
           hyp3SyncJobs(targetDeployment, effectiveName),
           hyp3RefreshAccountAndCosts(targetDeployment).catch(() => null),
         ]);
-        setJobs(syncRes.jobs);
+        if (effectiveName !== null) {
+          // Project-filtered sync returns only the matching subset from backend;
+          // fetch the full persisted store and merge incoming updates so other
+          // running batches stay tracked by the parent and background monitor.
+          const fullSnap = await hyp3GetState().catch(() => null);
+          const mergedJobs = mergeTrackedJobs(
+            fullSnap?.jobs ?? jobsRef.current,
+            syncRes.jobs,
+          );
+          setJobs(mergedJobs);
+          reportJobs(mergedJobs);
+        } else {
+          setJobs(syncRes.jobs);
+          reportJobs(syncRes.jobs);
+        }
         setSyncTruncated(Boolean(syncRes.truncated));
-        reportJobs(syncRes.jobs);
         if (accountRes) {
           setUserProfile(accountRes.user);
           onAccountChange?.(accountRes);

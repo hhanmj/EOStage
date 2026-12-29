@@ -36,6 +36,8 @@ export interface UseHyp3BackgroundMonitorOptions {
   readiness: Hyp3EarthdataReadiness;
   /** Pause the background timer while foreground Hyp3JobsPanel is already polling. */
   paused?: boolean;
+  /** True while the user is actively viewing Hyp3JobsPanel in either classic Step 02 or workbench l2_hyp3_cloud_jobs. */
+  viewingJobsPanel?: boolean;
   /** Base polling interval in milliseconds (default 30s). */
   baseIntervalMs?: number;
   /** Maximum exponential backoff delay in milliseconds (default 240s). */
@@ -61,6 +63,7 @@ export function useHyp3BackgroundMonitor({
   deployment,
   readiness,
   paused = false,
+  viewingJobsPanel = false,
   baseIntervalMs = HYP3_BG_POLL_BASE_MS,
   maxBackoffMs = HYP3_BG_POLL_MAX_BACKOFF_MS,
   onJobsSynced,
@@ -116,7 +119,8 @@ export function useHyp3BackgroundMonitor({
 
     const lastSucceededIds: string[] = [];
     const lastFailedIds: string[] = [];
-    const nextMap = new Map<string, Hyp3StatusCode>();
+    // Incremental merge keeps baselines for previously tracked jobs if a partial snapshot ever arrives.
+    const nextMap = new Map<string, Hyp3StatusCode>(prevMap);
     for (const item of jobs) {
       const key = jobKey(item);
       const nextStatus = item.job.status_code;
@@ -136,7 +140,8 @@ export function useHyp3BackgroundMonitor({
     }
     prevStatusRef.current = nextMap;
 
-    if (lastSucceededIds.length > 0 || lastFailedIds.length > 0) {
+    // Suppress unread badge increments and background redirect toasts when the user is already viewing the Jobs panel.
+    if (!viewingJobsPanel && (lastSucceededIds.length > 0 || lastFailedIds.length > 0)) {
       if (lastSucceededIds.length > 0) {
         setUnreadSucceeded((prev) => prev + lastSucceededIds.length);
       }
@@ -150,7 +155,7 @@ export function useHyp3BackgroundMonitor({
         lastFailedIds,
       });
     }
-  }, [jobs, initialized, deployment]);
+  }, [jobs, initialized, deployment, viewingJobsPanel]);
 
   // Reset auth-paused & backoff when deployment or readiness changes.
   useEffect(() => {
@@ -163,6 +168,12 @@ export function useHyp3BackgroundMonitor({
     setUnreadSucceeded(0);
     setUnreadFailed(0);
   }, []);
+
+  useEffect(() => {
+    if (viewingJobsPanel) {
+      clearUnread();
+    }
+  }, [viewingJobsPanel, clearUnread]);
 
   // Resilient generation-guarded background polling loop with exponential backoff.
   useEffect(() => {

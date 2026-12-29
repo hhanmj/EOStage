@@ -133,6 +133,7 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
   backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
+  onCloudJobsNodeActiveChange?: (selected: boolean) => void;
 }
 
 const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
@@ -199,6 +200,7 @@ export function InsarStandardWorkbenchView({
   onRequestPushToMap,
   onPushLocalBurstToMap,
   backgroundJobStatus = null,
+  onCloudJobsNodeActiveChange,
 }: InsarStandardWorkbenchViewProps) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
@@ -1251,6 +1253,14 @@ export function InsarStandardWorkbenchView({
       null
     );
   }, [activeRecipe, selectedNodeId]);
+
+  const isCloudJobsNodeSelected = activeNode?.node_id === "l2_hyp3_cloud_jobs";
+  useEffect(() => {
+    onCloudJobsNodeActiveChange?.(active && isCloudJobsNodeSelected);
+    return () => {
+      onCloudJobsNodeActiveChange?.(false);
+    };
+  }, [active, isCloudJobsNodeSelected, onCloudJobsNodeActiveChange]);
 
   const staleNodeIds = useMemo(() => {
     if (!activeRecipe || !inspection) return new Set<string>();

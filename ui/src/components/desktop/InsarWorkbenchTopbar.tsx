@@ -47,14 +47,14 @@ export interface InsarWorkbenchTopbarProps {
   backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
 }
 
-function sopRecipeSortOrder(recipeId: InsarSopRecipeId): number {
+export function sopRecipeSortOrder(recipeId: InsarSopRecipeId): number {
   if (recipeId === "sop_03_hyp3_mintpy_sbas") return 0;
   if (recipeId === "sop_01_local_dinsar") return 1;
   if (recipeId === "sop_02_local_sbas") return 2;
   return 3;
 }
 
-function sopRecipeTierKey(recipeId: InsarSopRecipeId): MessageKey {
+export function sopRecipeTierKey(recipeId: InsarSopRecipeId): MessageKey {
   if (recipeId === "sop_03_hyp3_mintpy_sbas") return "panels.hyp3.sopTierRecommendedHyp3";
   if (recipeId === "sop_01_local_dinsar") return "panels.hyp3.sopTierExperimentalLocalPair";
   if (recipeId === "sop_02_local_sbas") return "panels.hyp3.sopTierExperimentalLocalSbas";
