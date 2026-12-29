@@ -1967,11 +1967,17 @@ struct VerifySlotState {
     /// single-item `PauseItems`/`CancelItems`, task pause, or whole-task cancel/archive;
     /// their eventual `Message::Finished` is joined and dropped without touching SQLite.
     discarded_prefetch: std::collections::HashSet<(String, String)>,
+    /// Subset of `discarded_prefetch` aborted strictly because of `PauseTask` or
+    /// `PauseItems` (never user cancellation); guarantees a trailing `Cancelled`
+    /// result never falls into `pending_cancelled` / `CancelItems`.
+    aborted_for_pause: std::collections::HashSet<(String, String)>,
     /// Completed/failed results for `prefetch` items that finished before their
     /// SQLite active slot opened; promoted and persisted immediately on slot free.
     deferred_results: HashMap<(String, String), DeferredPrefetchResult>,
-    /// Preserved task snapshots for replayed deferred results so downstream
-    /// logic such as `ORB002` orbit recheck keeps its exact `cached_snapshot`.
+    /// Preserved task snapshots for in-flight replayed deferred results so:
+    /// (a) active-item recovery never spawns a duplicate worker while the replay
+    ///     sits behind a `Wake`, and
+    /// (b) downstream logic such as `ORB002` orbit recheck keeps its `cached_snapshot`.
     replayed_snapshots: HashMap<(String, String), FrozenTaskSnapshot>,
 }
 
@@ -2020,8 +2026,19 @@ impl VerifySlotState {
         self.prefetch.remove(key);
         self.prefetch_generations.remove(key);
         self.discarded_prefetch.remove(key);
+        self.aborted_for_pause.remove(key);
         self.deferred_results.remove(key);
         self.replayed_snapshots.remove(key);
+    }
+
+    fn has_pending_replay(&self, task_id: &str, item_id: &str) -> bool {
+        let key = (task_id.to_owned(), item_id.to_owned());
+        self.replayed_snapshots.contains_key(&key)
+    }
+
+    fn is_discarded_or_pause_aborted(&self, task_id: &str, item_id: &str) -> bool {
+        let key = (task_id.to_owned(), item_id.to_owned());
+        self.discarded_prefetch.contains(&key) || self.aborted_for_pause.contains(&key)
     }
 
     fn has_task_prefetch_or_deferred(&self, task_id: &str) -> bool {
@@ -2037,6 +2054,7 @@ impl VerifySlotState {
         self.replayed_snapshots.retain(|(tid, _), _| tid != task_id);
         self.prefetch_generations
             .retain(|(tid, _), _| tid != task_id);
+        self.aborted_for_pause.retain(|(tid, _)| tid != task_id);
         let stale_prefetch: Vec<(String, String)> = self
             .prefetch
             .iter()
@@ -2064,6 +2082,7 @@ impl VerifySlotState {
             .map(|(tid, _)| tid)
             .chain(self.prefetch.iter().map(|(tid, _)| tid))
             .chain(self.prefetch_generations.keys().map(|(tid, _)| tid))
+            .chain(self.aborted_for_pause.iter().map(|(tid, _)| tid))
             .chain(self.deferred_results.keys().map(|(tid, _)| tid))
             .chain(self.replayed_snapshots.keys().map(|(tid, _)| tid))
             .filter(|tid| !active_task_ids.contains(tid.as_str()))
@@ -2104,13 +2123,18 @@ impl VerifySlotState {
             .cloned()
             .collect();
         for key in stale_keys {
+            let pause_only = (runtime.task_paused || runtime.paused_item_ids.contains(&key.1))
+                && !runtime.cancelled_item_ids.contains(&key.1);
             self.prefetch.remove(&key);
             self.prefetch_generations.remove(&key);
             self.deferred_results.remove(&key);
             self.replayed_snapshots.remove(&key);
             if let Some(worker) = running.get(&key) {
                 worker.control.cancel();
-                self.discarded_prefetch.insert(key);
+                self.discarded_prefetch.insert(key.clone());
+                if pause_only {
+                    self.aborted_for_pause.insert(key);
+                }
             }
         }
         self.deferred_results.retain(|(tid, iid), deferred| {
@@ -3021,9 +3045,7 @@ fn coordinate(
             }
             Ok(Message::Progress(progress)) => {
                 let progress_key = (progress.task_id.clone(), progress.item_id.clone());
-                if verify_slots.prefetch.contains(&progress_key) {
-                    continue;
-                }
+                let is_prefetch_progress = verify_slots.prefetch.contains(&progress_key);
                 // Evaluated strictly from cached free space (no blocking probe
                 // on the coordinator thread); stale/missing roots are queued
                 // for the bounded single-flight refresh below.
@@ -3034,28 +3056,27 @@ fn coordinate(
                             .total_bytes
                             .map(|total| total.saturating_sub(progress.bytes_completed)),
                     );
-                    if progress.bytes_per_second > 0.0 {
+                    if !is_prefetch_progress && progress.bytes_per_second > 0.0 {
                         live_item_rates.insert(
                             (progress.task_id.clone(), progress.item_id.clone()),
                             progress.bytes_per_second,
                         );
-                    } else {
+                    } else if !is_prefetch_progress {
                         live_item_rates
                             .remove(&(progress.task_id.clone(), progress.item_id.clone()));
                     }
-                } else {
+                } else if !is_prefetch_progress {
                     live_item_rates.remove(&(progress.task_id.clone(), progress.item_id.clone()));
                 }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 let now = Instant::now();
                 let task_id = progress.task_id.clone();
-                let flush_now = progress_batch.push(progress, now)
-                    || low.is_some()
-                    || progress_batch.is_due(now);
-                if flush_now {
-                    if let Ok(mut store) = store.lock() {
-                        progress_batch.flush(&mut store);
-                        if let Some(reason) = low {
+                if is_prefetch_progress {
+                    // Suppress SQLite progress writes for unactivated queued
+                    // prefetch items, while keeping disk low-space protection
+                    // and end-of-iteration loop maintenance active.
+                    if let Some(reason) = low {
+                        if let Ok(mut store) = store.lock() {
                             if pause_unless_paused(&mut store, &task_id, &reason) {
                                 let _ = reconcile_live_controls_and_prune(
                                     &store,
@@ -3066,9 +3087,29 @@ fn coordinate(
                             }
                         }
                     }
+                    false
+                } else {
+                    let flush_now = progress_batch.push(progress, now)
+                        || low.is_some()
+                        || progress_batch.is_due(now);
+                    if flush_now {
+                        if let Ok(mut store) = store.lock() {
+                            progress_batch.flush(&mut store);
+                            if let Some(reason) = low {
+                                if pause_unless_paused(&mut store, &task_id, &reason) {
+                                    let _ = reconcile_live_controls_and_prune(
+                                        &store,
+                                        &mut running,
+                                        Some(&mut progress_batch),
+                                        Some(&mut verify_slots),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    checkpoints.request(&task_id, false, now);
+                    false
                 }
-                checkpoints.request(&task_id, false, now);
-                false
             }
             Ok(Message::LocalScanReport(report)) => {
                 let prepared_s1_safe = if let Ok(mut store_guard) = store.lock() {
@@ -3312,7 +3353,9 @@ fn coordinate(
             Ok(Message::Finished(result)) => {
                 let finished_key = (result.task_id.clone(), result.item_id.clone());
                 verify_slots.verifying.remove(&finished_key);
-                if verify_slots.discarded_prefetch.remove(&finished_key) {
+                let was_discarded = verify_slots.discarded_prefetch.remove(&finished_key);
+                let was_pause_aborted = verify_slots.aborted_for_pause.remove(&finished_key);
+                if was_discarded || was_pause_aborted {
                     progress_batch.remove_item(&result.task_id, &result.item_id);
                     last_remaining.remove(&finished_key);
                     live_item_rates.remove(&finished_key);
@@ -5095,6 +5138,14 @@ fn schedule_stored_task(
         }
     }
     for item_id in &runtime.active_item_ids {
+        // Do not spawn a duplicate recovery worker while a replayed deferred
+        // completion is already in flight behind a `Wake`, or while an
+        // internally aborted prefetch worker is still draining.
+        if verify_slots.has_pending_replay(&task.task_id, item_id)
+            || verify_slots.is_discarded_or_pause_aborted(&task.task_id, item_id)
+        {
+            continue;
+        }
         spawn_if_missing(
             &task,
             item_id,
@@ -5286,7 +5337,9 @@ fn schedule_stored_task(
                 tail_retries.mark_dispatched(&key);
             }
             if let Some(worker) = running.get(&key) {
-                worker.control.set_paused(false);
+                if !verify_slots.is_discarded_or_pause_aborted(&task.task_id, &item_id) {
+                    worker.control.set_paused(false);
+                }
             } else {
                 spawn_if_missing(
                     &task,
@@ -8203,5 +8256,109 @@ mod tests {
             "v2-prefetch",
             Some(3),
         ));
+    }
+
+    #[test]
+    fn pause_aborted_prefetch_stays_resumable_and_pending_replay_fences_recovery() {
+        let task_id = "task-pause-replay-fence";
+        let key_prefetch = (task_id.to_owned(), "item-2".to_owned());
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-fence".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Sentinel1Slc,
+            operation: None,
+            orbit_association: None,
+        };
+        let make_runtime = |active: &[&str],
+                            queued: &[&str],
+                            paused: &[&str],
+                            cancelled: &[&str],
+                            task_paused: bool| TaskRuntimeSnapshot {
+            task_id: task_id.to_owned(),
+            status: if task_paused {
+                insar_core::TaskLifecycleStatus::Paused
+            } else {
+                insar_core::TaskLifecycleStatus::Running
+            },
+            selected_item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: active.iter().map(|s| (*s).to_owned()).collect(),
+            paused_item_ids: paused.iter().map(|s| (*s).to_owned()).collect(),
+            queued_item_ids: queued.iter().map(|s| (*s).to_owned()).collect(),
+            completed_item_ids: Vec::new(),
+            failed_item_ids: Vec::new(),
+            skipped_item_ids: Vec::new(),
+            cancelled_item_ids: cancelled.iter().map(|s| (*s).to_owned()).collect(),
+            task_paused,
+            concurrency: 1,
+            revision: 3,
+            updated_at: "2026-12-29T00:00:01Z".to_owned(),
+        };
+
+        // Spawn a real dummy thread representing an in-flight prefetch worker.
+        let mut slots = VerifySlotState::default();
+        let mut running = HashMap::new();
+        let control = WorkerControl::default();
+        let control_check = control.clone();
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !control_check.is_cancelled() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        });
+        running.insert(
+            key_prefetch.clone(),
+            RunningWorker {
+                control: control.clone(),
+                handle,
+                snapshot: snapshot.clone(),
+                runtime_revision: 2,
+            },
+        );
+        slots.prefetch.insert(key_prefetch.clone());
+        slots
+            .prefetch_generations
+            .insert(key_prefetch.clone(), None);
+
+        // Pausing the task aborts the prefetch worker into aborted_for_pause +
+        // discarded_prefetch so its trailing Cancelled result exits quietly
+        // without calling CancelItems.
+        slots.reconcile_task_runtime(
+            task_id,
+            &make_runtime(&["item-1"], &["item-2"], &[], &[], true),
+            None,
+            &running,
+        );
+        assert!(control.is_cancelled());
+        assert!(slots.aborted_for_pause.contains(&key_prefetch));
+        assert!(slots.discarded_prefetch.contains(&key_prefetch));
+        assert!(slots.is_discarded_or_pause_aborted(task_id, "item-2"));
+
+        // Drain the dummy worker and simulate Message::Finished cleanup.
+        if let Some(worker) = running.remove(&key_prefetch) {
+            let _ = worker.handle.join();
+        }
+        assert!(slots.discarded_prefetch.remove(&key_prefetch));
+        assert!(slots.aborted_for_pause.remove(&key_prefetch));
+        assert!(!slots.is_discarded_or_pause_aborted(task_id, "item-2"));
+
+        // Pending deferred replay fences active-item recovery until Finished clears it.
+        slots
+            .replayed_snapshots
+            .insert(key_prefetch.clone(), snapshot);
+        assert!(slots.has_pending_replay(task_id, "item-2"));
+        slots.replayed_snapshots.remove(&key_prefetch);
+        assert!(!slots.has_pending_replay(task_id, "item-2"));
     }
 }
