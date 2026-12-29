@@ -20,6 +20,14 @@ export const ACP_EVENT_AOI_CHANGED = "acp:aoi-changed" as const;
 export const ACP_EVENT_SEARCH_UPDATED = "acp:search-updated" as const;
 
 /**
+ * Fixed session ID emitted by the Rust external MCP host bridge
+ * (`EXTERNAL_MCP_HOST_SESSION_ID` in `src-tauri/src/acp_host.rs`) when an
+ * external MCP client (Claude Desktop, Cursor, Codex CLI, etc.) invokes
+ * `eostage_load_map_layer` without an active in-app ACP session.
+ */
+export const EXTERNAL_MCP_HOST_SESSION_ID = "eostage-external-mcp-host" as const;
+
+/**
  * Formats a Tauri `ShellError` plain object (or standard Error/string) returned
  * by `acp_*` IPC commands into a human-readable message.
  * Priority: localized `err.code` explanation + parsed `JSON.parse(err.context).detail`

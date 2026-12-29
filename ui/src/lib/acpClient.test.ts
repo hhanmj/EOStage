@@ -7,6 +7,7 @@ import {
   ACP_EVENT_PERMISSION_REQUEST,
   ACP_EVENT_SEARCH_UPDATED,
   ACP_EVENT_SESSION_UPDATE,
+  EXTERNAL_MCP_HOST_SESSION_ID,
   acpDiscoverAdapters,
   acpProbeAdapter,
   acpRespondPermission,
@@ -671,4 +672,92 @@ test("acpDiscoverAdaptersWithRuntime handles object envelope and legacy array, a
   assert.ok(localized.includes("nodejs.org"));
   assert.ok(localized.includes("conda install -c conda-forge nodejs"));
   assert.equal(localized.includes("ACP_NODE_RUNTIME_MISSING:"), false);
+});
+
+test("EXTERNAL_MCP_HOST_SESSION_ID isolates external MCP map-layer loads from active ACP sessions", async () => {
+  assert.equal(EXTERNAL_MCP_HOST_SESSION_ID, "eostage-external-mcp-host");
+
+  const listeners: Array<(ev: { payload: unknown }) => void> = [];
+  let unlistenCount = 0;
+  const fakeListen = async <T>(
+    event: string,
+    handler: (ev: { payload: T }) => void,
+  ) => {
+    assert.equal(event, ACP_EVENT_MAP_LAYER_LOAD);
+    const wrapped = handler as (ev: { payload: unknown }) => void;
+    listeners.push(wrapped);
+    return () => {
+      unlistenCount += 1;
+      const idx = listeners.indexOf(wrapped);
+      if (idx >= 0) listeners.splice(idx, 1);
+    };
+  };
+
+  const externalReceived: AcpMapLayerLoadEvent[] = [];
+  const acpSessionReceived: AcpMapLayerLoadEvent[] = [];
+
+  const unsubExternal = await onAcpMapLayerLoad(
+    (ev) => externalReceived.push(ev),
+    { sessionId: EXTERNAL_MCP_HOST_SESSION_ID, listener: fakeListen },
+  );
+  const unsubAcp = await onAcpMapLayerLoad(
+    (ev) => acpSessionReceived.push(ev),
+    { sessionId: "acp-sess-live-1", listener: fakeListen },
+  );
+
+  const emit = (payload: AcpMapLayerLoadEvent) => {
+    for (const fn of [...listeners]) {
+      fn({ payload });
+    }
+  };
+
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
+    mapScope: `agent:${EXTERNAL_MCP_HOST_SESSION_ID}`,
+    layer: {
+      layerId: "ext-layer-1",
+      title: "External Velocity",
+      sourcePath: "/ws/ext_vel.tif",
+      layerKind: "insar_velocity",
+      opacity: 0.85,
+      flyTo: true,
+      bbox: [101.0, 29.0, 102.0, 30.0],
+    },
+  });
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: "acp-sess-live-1",
+    mapScope: "agent:acp-sess-live-1",
+    layer: {
+      layerId: "acp-layer-1",
+      title: "ACP Velocity",
+      sourcePath: "/ws/acp_vel.tif",
+      layerKind: "insar_velocity",
+      opacity: 0.9,
+      flyTo: true,
+    },
+  });
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: "acp-sess-other",
+    mapScope: "agent:acp-sess-other",
+    layer: {
+      layerId: "other-layer-1",
+      title: "Other Session Layer",
+      sourcePath: "/ws/other.tif",
+      layerKind: "raster",
+      opacity: 1,
+      flyTo: false,
+    },
+  });
+
+  assert.equal(externalReceived.length, 1);
+  assert.equal(externalReceived[0].layer.layerId, "ext-layer-1");
+  assert.equal(acpSessionReceived.length, 1);
+  assert.equal(acpSessionReceived[0].layer.layerId, "acp-layer-1");
+
+  unsubExternal();
+  unsubAcp();
+  assert.equal(unlistenCount, 2);
 });
