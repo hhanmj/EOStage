@@ -37,10 +37,12 @@ import {
 import {
   AoiDrawStateMachine,
   AOI_FILL_LAYER_ID,
+  AOI_LINE_CASING_LAYER_ID,
   AOI_LINE_LAYER_ID,
   AOI_MIDPOINTS_LAYER_ID,
   AOI_VERTICES_LAYER_ID,
   attachAoiDrawController,
+  prepareAoiGeometryForProjection,
   type AoiInteractionMode,
   type AttachedAoiController,
 } from "@/lib/spatial/aoiDrawController";
@@ -252,7 +254,7 @@ function syncCollection(
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
   if (isAoi) {
-    const casingOpacity = 0.85 * effectiveLineOpacity;
+    const casingOpacity = 0.88 * effectiveLineOpacity;
     if (!map.getLayer(casingId)) {
       map.addLayer({
         id: casingId,
@@ -264,7 +266,7 @@ function syncCollection(
           "line-cap": "round",
         },
         paint: {
-          "line-color": "#ffffff",
+          "line-color": "#0f172a",
           "line-width": 5,
           "line-opacity": casingOpacity,
         },
@@ -1007,11 +1009,11 @@ function orderRasterLayers(
   }
 }
 
-function ensureAoiOnTop(map: MapLibreMap): void {
+export function ensureAoiOnTop(map: MapLibreMap): void {
   // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
   //   1. Basemap & rasters (<= ANCHOR_RASTER_TOP) & Swipe (<= ANCHOR_SWIPE_CLIP)
   //   2. Place labels (<= ANCHOR_PLACE_LABELS)
-  //   3. Hollow AOI (white outer casing + yellow outline) + catalog footprint outlines & hover/selected halos
+  //   3. Hollow AOI (deep charcoal outer casing + pure white outline) + catalog footprint outlines & hover/selected halos
   //      (<= ANCHOR_CATALOG_FOOTPRINTS, strictly below user vectors, deck, and edit handles)
   //   4. User vectors (<= ANCHOR_VECTOR_TOP) & deck.gl overlays (<= ANCHOR_DECK_TOP)
   //   5. Active AOI draw/edit handles (<= ANCHOR_AOI_TOP)
@@ -1047,6 +1049,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
   const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
   const aoiEditOrder = [
     AOI_FILL_LAYER_ID,
+    AOI_LINE_CASING_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
     AOI_VERTICES_LAYER_ID,
@@ -1629,15 +1632,28 @@ export function WorkbenchGlobeMap({
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
 
+      const aoiForProjection: FeatureCollection =
+        projectionRef.current === "globe"
+          ? {
+              ...cur.aoi,
+              features: cur.aoi.features.map((feature) => ({
+                ...feature,
+                geometry: feature.geometry
+                  ? prepareAoiGeometryForProjection(feature.geometry, "globe")
+                  : feature.geometry,
+              })),
+            }
+          : cur.aoi;
+
       syncCollection(
         map,
         "globe-aoi",
         "globe-aoi-fill",
-        cur.aoi,
+        aoiForProjection,
         {
-          fill: "#eab308",
+          fill: "#ffffff",
           fillOpacity: 0,
-          line: "#facc15",
+          line: "#ffffff",
           width: 2.5,
           lineOpacity: aoiOpacity,
         },
@@ -2464,6 +2480,9 @@ export function WorkbenchGlobeMap({
   // mounted ImageSource coordinates so static quicklooks re-project cleanly.
   useEffect(() => {
     aoiControllerRef.current?.setProjection(projection);
+    if (mapRef.current && styleReadyRef.current) {
+      syncAllLayers(mapRef.current);
+    }
     pendingZoomTargetRef.current = null;
     const map = mapRef.current;
     if (map && styleReadyRef.current) {

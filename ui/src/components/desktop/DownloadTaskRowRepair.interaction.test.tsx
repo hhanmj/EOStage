@@ -1297,7 +1297,9 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
     assert.ok(view.queryByText("AUX_POEORB") !== null);
   });
 
-  // Mismatched stale revision also surfaces error + retry instead of silently rendering stale data.
+  // Strictly older stale revision (< task.revision) is silently ignored without
+  // flashing an error banner or retry button; monotonic forward revisions (>=)
+  // render cleanly on the active orbit card.
   mode = "stale_rev";
   orbitRev = 3;
   view.rerender(
@@ -1306,13 +1308,13 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
     </I18nProvider>,
   );
   await waitFor(() => {
-    assert.ok(view.queryByText("AUX_POEORB") === null);
-    assert.ok(view.queryByRole("button", { name: /重试/ }) !== null);
+    assert.ok(orbitCalls >= callsBeforeRetry + 2);
   });
+  assert.equal(view.queryByRole("button", { name: /重试/ }), null);
 });
 
-test("DownloadTaskRow scene refresh failure and mismatched revision surface error + retry instead of stale rows", async () => {
-  let mode: "ok" | "fail" | "wrong_rev" = "ok";
+test("DownloadTaskRow scene refresh failure surfaces error + retry while monotonic revision handling ignores stale and accepts forward snapshots", async () => {
+  let mode: "ok" | "fail" | "wrong_rev" | "forward_rev" = "ok";
   let servedRev = 1;
 
   const makePage = (rev: number, sceneName: string) => ({
@@ -1371,6 +1373,9 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
         if (mode === "wrong_rev") {
           return { ok: true, page: makePage(1, "STALE_REV_SCENE") };
         }
+        if (mode === "forward_rev") {
+          return { ok: true, page: makePage(4, "FORWARD_REV4_SCENE") };
+        }
         return { ok: true, page: makePage(servedRev, servedRev >= 2 ? "FRESH_REV2_SCENE" : "INITIAL_REV1_SCENE") };
       },
     } as never,
@@ -1424,17 +1429,27 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
     assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
   });
 
-  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  // Strictly older revision 1 returned when expecting revision 3 is silently ignored without flashing error.
   mode = "wrong_rev";
   view.rerender(
     <I18nProvider>
       <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
     </I18nProvider>,
   );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+  assert.ok(view.queryByText("STALE_REV_SCENE") === null);
+
+  // Forward monotonic revision 4 (=== revision + 1) succeeds with zero error banner.
+  mode = "forward_rev";
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "running", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
   await waitFor(() => {
-    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
-    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
-    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+    assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+    assert.ok(view.queryByText("FORWARD_REV4_SCENE") !== null);
   });
 });
 
@@ -2286,4 +2301,217 @@ test("DownloadTaskRow renders real total size instead of 总量未知 for runnin
     `NISAR pre-plan subset card must never leak full-scene source_total_bytes: ${nisarText}`,
   );
   nisarView.unmount();
+});
+
+test("DownloadTaskRow hides load-to-map button on S1 Burst and complex SLC radar TIFFs while keeping DEM GeoTIFFs", async () => {
+  const makeCompletedTask = (taskId: string, dataset: string, category: ApplicationTask["category"], dest: string): ApplicationTask => ({
+    task_id: taskId,
+    revision: 1,
+    category,
+    name: taskId,
+    provider: "ASF",
+    dataset,
+    status: "completed",
+    done_bytes: 2048,
+    total_bytes: 2048,
+    items_count: 1,
+    completed_items_count: 1,
+    output_dir: "/tmp/out",
+    scene_ids: [taskId],
+    scene_items: [
+      {
+        item_id: `${taskId}-item`,
+        scene_id: taskId,
+        status: "completed",
+        done_bytes: 2048,
+        total_bytes: 2048,
+        destination: dest,
+      },
+    ],
+  });
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("burst-task", "SLC-BURST", "scene_download", "/tmp/out/S1A_135050_IW1_20250615T110000_VV_E764-BURST.tiff")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(burstView.getByRole("button", { name: /展开/ }));
+  assert.ok(burstView.queryByTestId("scene-load-to-map-btn") === null, "Burst .tiff must hide load-to-map button");
+  burstView.unmount();
+
+  const slcSafeView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("slc-safe-task", "SENTINEL-1", "scene_download", "/tmp/out/S1A_IW_SLC__1SDV.SAFE/measurement/s1a-iw1-slc-vv-20250615.tiff")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(slcSafeView.getByRole("button", { name: /展开/ }));
+  assert.ok(slcSafeView.queryByTestId("scene-load-to-map-btn") === null, "Unzipped S1 SLC measurement .tiff must hide load-to-map button");
+  slcSafeView.unmount();
+
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("dem-task", "COP30", "dem_convert", "/tmp/out/COP30_dem.tif")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(demView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(demView.queryByTestId("scene-load-to-map-btn") !== null, "Georeferenced DEM .tif must show load-to-map button");
+  });
+  demView.unmount();
+});
+
+test("DownloadTaskRow eliminates Sentinel-1 triple repetition and suppresses redundant lonely DEM 30m subtitle", () => {
+  const s1SlcTask: ApplicationTask = {
+    task_id: "s1-slc-dedup",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    task_type: "sentinel1_slc",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: 200_000_000,
+    total_bytes: 2_800_000_000,
+    items_count: 28,
+    completed_items_count: 2,
+  };
+  const s1View = render(
+    <I18nProvider>
+      <DownloadTaskRow task={s1SlcTask} />
+    </I18nProvider>,
+  );
+  const summaryText = s1View.getByTestId("task-summary-line").textContent ?? "";
+  assert.ok(!/SENTINEL-1/i.test(summaryText), `meta line 2 must hide redundant SENTINEL-1 token: ${summaryText}`);
+  assert.ok(summaryText.includes("ASF"), `expected ASF in summary line: ${summaryText}`);
+  assert.ok(summaryText.includes("2/28"), `expected 2/28 count in summary line: ${summaryText}`);
+  const fullText = s1View.container.textContent ?? "";
+  const sentinelMatches = fullText.match(/Sentinel-1/gi) ?? [];
+  assert.equal(sentinelMatches.length, 1, `Sentinel-1 must appear once on card header, got: ${fullText}`);
+  assert.ok(s1View.queryByText("SLC") !== null, "product pill must render concise SLC");
+  assert.equal(s1View.queryByText("Sentinel-1 SLC"), null, "product pill must not repeat Sentinel-1 SLC");
+  s1View.unmount();
+
+  const demTask: ApplicationTask = {
+    task_id: "dem-30m-dedup",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "OpenTopography",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 12_000_000,
+    total_bytes: 12_000_000,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={demTask} />
+    </I18nProvider>,
+  );
+  assert.equal(
+    demView.queryByTestId("nisar-subset-plan-summary"),
+    null,
+    "lonely 30m subtitle must be suppressed when title already contains 30m",
+  );
+  demView.unmount();
+});
+
+test("DownloadTaskRow useOrbitTaskPages accepts forward monotonic revision without flashing orbit failure", async () => {
+  const orbitChild: ApplicationTask = {
+    task_id: "orbit-forward-rev",
+    revision: 1,
+    category: "scene_download",
+    name: "伴随精轨",
+    provider: "CDSE",
+    dataset: "POEORB",
+    source_task_id: "sar-parent-orbit-test",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const makeOrbitPage = (taskId: string, revision: number, displayName: string, extraMeta: Record<string, unknown> = {}) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 1_000,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: displayName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: extraMeta,
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active" as const,
+        bytes_completed: 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "orbit-forward-rev") {
+          return {
+            ok: true,
+            page: makeOrbitPage("orbit-forward-rev", 3, "S1A_OPER_AUX_POEORB_OPOD_20250615.EOF", {
+              orbit_type: "POEORB",
+            }),
+          };
+        }
+        return { ok: false, code: "NOT_FOUND", error: "unexpected task" };
+      },
+    } as never,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={orbitChild} independentOrbit />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(
+      view.queryByText("AUX_POEORB") !== null,
+      `expected forward-rev orbit item to render, got: ${view.container.textContent}`,
+    );
+  });
+  assert.equal(view.queryByRole("button", { name: /重试/ }), null, "must not flash orbit failure on forward revision");
+  view.unmount();
 });

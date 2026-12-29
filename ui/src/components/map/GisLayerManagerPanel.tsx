@@ -521,15 +521,23 @@ function LayerLegendStrip({
         <span className="tabular-nums text-sp-text-muted">{Math.round(layer.opacity * 100)}%</span>
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1">
-        {items.map((item) => (
-          <span key={`${item.label}-${item.color}`} className="inline-flex items-center gap-1 text-xs text-sp-text">
-            <span
-              className="h-2.5 w-2.5 rounded-full"
-              style={{ background: item.color, opacity: Math.max(0.2, layer.opacity) }}
-            />
-            {item.label}
-          </span>
-        ))}
+        {items.map((item) => {
+          const ringColor =
+            item.ringColor ?? (item.color.trim().toLowerCase() === "#ffffff" ? "#0f172a" : undefined);
+          return (
+            <span key={`${item.label}-${item.color}`} className="inline-flex items-center gap-1 text-xs text-sp-text">
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{
+                  background: item.color,
+                  opacity: Math.max(0.2, layer.opacity),
+                  ...(ringColor ? { boxShadow: `0 0 0 1.5px ${ringColor}` } : null),
+                }}
+              />
+              {item.label}
+            </span>
+          );
+        })}
       </div>
     </div>
   );
@@ -1648,8 +1656,19 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               <span
                 data-testid={`gis-layer-swatch-${layer.id}`}
                 data-swatch-color={swatchColor}
-                className="h-2.5 w-2.5 shrink-0 rounded-full border border-sp-line/70"
-                style={{ background: swatchColor, opacity: effectivelyVisible ? 1 : 0.35 }}
+                className={cn(
+                  "h-2.5 w-2.5 shrink-0 rounded-full",
+                  layer.kind === "aoi" || swatchColor.trim().toLowerCase() === "#ffffff"
+                    ? "ring-[1.5px] ring-[#0f172a]"
+                    : "border border-sp-line/70",
+                )}
+                style={{
+                  background: swatchColor,
+                  opacity: effectivelyVisible ? 1 : 0.35,
+                  ...(layer.legend?.items?.[0]?.ringColor
+                    ? { boxShadow: `0 0 0 1.5px ${layer.legend.items[0].ringColor}` }
+                    : null),
+                }}
               />
             )}
 

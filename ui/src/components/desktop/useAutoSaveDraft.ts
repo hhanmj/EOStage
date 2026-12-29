@@ -29,6 +29,7 @@ export function useAutoSaveDraft({
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightDraft = useRef<string | null>(null);
+  const inFlightPromise = useRef<Promise<SaveResult> | null>(null);
   const lastSavedDraft = useRef<string | null>(null);
   const mounted = useRef(true);
 
@@ -48,9 +49,13 @@ export function useAutoSaveDraft({
     };
   }, [clearNoticeTimer]);
 
-  const saveNow = useCallback(async () => {
+  const saveNow = useCallback(async (): Promise<SaveResult | null> => {
     const current = latest.current;
-    if (!current.complete || inFlightDraft.current === current.draftKey || lastSavedDraft.current === current.draftKey) return;
+    if (!current.complete) return null;
+    if (lastSavedDraft.current === current.draftKey) return { ok: true };
+    if (inFlightDraft.current === current.draftKey && inFlightPromise.current) {
+      return inFlightPromise.current;
+    }
     if (timer.current) clearTimeout(timer.current);
     clearNoticeTimer();
     const ticket = ++generation.current;
@@ -59,30 +64,40 @@ export function useAutoSaveDraft({
       setSavedNoticeVisible(false);
       setState({ status: "saving", error: null });
     }
-    try {
-      const result = await current.save();
-      if (!mounted.current || generation.current !== ticket) return;
-      if (!result.ok) {
-        setSavedNoticeVisible(false);
-        setState({ status: "error", error: formatBridgeErrorValue(result) });
-        return;
+    const run = (async (): Promise<SaveResult> => {
+      try {
+        const result = await current.save();
+        if (!mounted.current || generation.current !== ticket) return result;
+        if (!result.ok) {
+          setSavedNoticeVisible(false);
+          setState({ status: "error", error: formatBridgeErrorValue(result) });
+          return result;
+        }
+        lastSavedDraft.current = current.draftKey;
+        setState({ status: "saved", error: null });
+        setSavedNoticeVisible(true);
+        noticeTimer.current = setTimeout(() => {
+          noticeTimer.current = null;
+          if (mounted.current) setSavedNoticeVisible(false);
+        }, ACCOUNT_SAVED_NOTICE_DURATION_MS);
+        await current.onSaved?.();
+        return result;
+      } catch (error) {
+        const message = formatBridgeErrorValue(error);
+        if (mounted.current && generation.current === ticket) {
+          setSavedNoticeVisible(false);
+          setState({ status: "error", error: message });
+        }
+        return { ok: false, error: message };
+      } finally {
+        if (inFlightDraft.current === current.draftKey) {
+          inFlightDraft.current = null;
+          inFlightPromise.current = null;
+        }
       }
-      lastSavedDraft.current = current.draftKey;
-      setState({ status: "saved", error: null });
-      setSavedNoticeVisible(true);
-      noticeTimer.current = setTimeout(() => {
-        noticeTimer.current = null;
-        if (mounted.current) setSavedNoticeVisible(false);
-      }, ACCOUNT_SAVED_NOTICE_DURATION_MS);
-      await current.onSaved?.();
-    } catch (error) {
-      if (mounted.current && generation.current === ticket) {
-        setSavedNoticeVisible(false);
-        setState({ status: "error", error: formatBridgeErrorValue(error) });
-      }
-    } finally {
-      if (inFlightDraft.current === current.draftKey) inFlightDraft.current = null;
-    }
+    })();
+    inFlightPromise.current = run;
+    return run;
   }, [clearNoticeTimer]);
 
   useEffect(() => {

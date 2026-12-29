@@ -574,6 +574,9 @@ impl GacosResultTransport for HttpTransferGacosResultTransport {
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
             }
+            TransferUpdate::EnterVerifying { .. } => {
+                control.enter_verifying();
+            }
             TransferUpdate::BodyStarted { .. }
             | TransferUpdate::BodyStopped { .. }
             | TransferUpdate::StallReconnect { .. }

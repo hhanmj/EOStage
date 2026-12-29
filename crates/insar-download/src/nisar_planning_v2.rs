@@ -453,8 +453,81 @@ const NISAR_SUBSET_PLANNING_WORKSPACE_CHECKPOINT_V2_CONTRACT: &str =
 const NISAR_SUBSET_PLANNING_WORKSPACE_CHECKPOINT_V2_SCHEMA_VERSION: u32 = 3;
 const NISAR_SUBSET_PHYSICAL_MAX_DATASETS: usize = 32;
 const NISAR_SUBSET_PHYSICAL_MAX_WINDOWS: usize = 256;
-const NISAR_SUBSET_PHYSICAL_MAX_DEPENDENCY_RANGES: usize = 8_192;
-const NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2: usize = 8_192;
+const NISAR_SUBSET_PHYSICAL_MAX_DEPENDENCY_RANGES: usize = 32_768;
+const NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2: usize = 32_768;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CombinedBudgetDiagnosticV2 {
+    pub(crate) reason: &'static str,
+    pub(crate) actual: u64,
+    pub(crate) limit: u64,
+    pub(crate) source_size: Option<u64>,
+    pub(crate) range_start: Option<u64>,
+    pub(crate) range_end_exclusive: Option<u64>,
+}
+
+thread_local! {
+    static LAST_COMBINED_BUDGET_DIAGNOSTIC: std::cell::Cell<Option<CombinedBudgetDiagnosticV2>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn clear_last_combined_budget_diagnostic() {
+    LAST_COMBINED_BUDGET_DIAGNOSTIC.with(|slot| slot.set(None));
+}
+
+pub(crate) fn take_last_combined_budget_diagnostic() -> Option<CombinedBudgetDiagnosticV2> {
+    LAST_COMBINED_BUDGET_DIAGNOSTIC.with(std::cell::Cell::take)
+}
+
+#[cfg(test)]
+pub(crate) fn record_combined_budget_exceeded_for_test(
+    reason: &'static str,
+    actual: u64,
+    limit: u64,
+    source_size: Option<u64>,
+    range: Option<(u64, u64)>,
+) -> NisarSubsetPlanningErrorV2 {
+    record_combined_budget_exceeded(reason, actual, limit, source_size, range)
+}
+
+fn record_combined_budget_exceeded(
+    reason: &'static str,
+    actual: u64,
+    limit: u64,
+    source_size: Option<u64>,
+    range: Option<(u64, u64)>,
+) -> NisarSubsetPlanningErrorV2 {
+    LAST_COMBINED_BUDGET_DIAGNOSTIC.with(|slot| {
+        slot.set(Some(CombinedBudgetDiagnosticV2 {
+            reason,
+            actual,
+            limit,
+            source_size,
+            range_start: range.map(|r| r.0),
+            range_end_exclusive: range.map(|r| r.1),
+        }));
+    });
+    NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+}
+
+fn record_bootstrap_budget_exceeded(
+    reason: &'static str,
+    actual: u64,
+    limit: u64,
+    source_size: Option<u64>,
+) -> NisarSubsetPlanningErrorV2 {
+    LAST_COMBINED_BUDGET_DIAGNOSTIC.with(|slot| {
+        slot.set(Some(CombinedBudgetDiagnosticV2 {
+            reason,
+            actual,
+            limit,
+            source_size,
+            range_start: None,
+            range_end_exclusive: None,
+        }));
+    });
+    NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -1660,10 +1733,21 @@ impl BootstrapLedger {
             .checked_add(self.charged_failure_response_bytes)
             .and_then(|total| total.checked_add(additional_response_bytes))
             .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)?;
-        if combined_requests > self.max_request_count
-            || combined_response_bytes > self.max_response_body_bytes
-        {
-            return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
+        if combined_requests > self.max_request_count {
+            return Err(record_bootstrap_budget_exceeded(
+                "bootstrap_requests_exceeded",
+                combined_requests,
+                self.max_request_count,
+                Some(self.source_size),
+            ));
+        }
+        if combined_response_bytes > self.max_response_body_bytes {
+            return Err(record_bootstrap_budget_exceeded(
+                "bootstrap_bytes_exceeded",
+                combined_response_bytes,
+                self.max_response_body_bytes,
+                Some(self.source_size),
+            ));
         }
         Ok(())
     }
@@ -4748,7 +4832,12 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                     .checked_add(pass_bytes)
                     .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)?;
                 if discovery_response_bytes > NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2 {
-                    return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
+                    return Err(record_bootstrap_budget_exceeded(
+                        "ssar_discovery_bytes_exceeded",
+                        discovery_response_bytes,
+                        NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+                        Some(source_validator.content_length),
+                    ));
                 }
                 let mut target = OpenOptions::new()
                     .read(true)
@@ -9121,8 +9210,15 @@ fn canonicalize_physical_candidates_v2(
         if start >= end_exclusive || end_exclusive > source_size || owner.dataset_path.is_empty() {
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
         }
-        if end_exclusive - start > NISAR_LIVE_MAX_RESPONSE_BODY_BYTES {
-            return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+        let span = end_exclusive - start;
+        if span > NISAR_LIVE_MAX_RESPONSE_BODY_BYTES {
+            return Err(record_combined_budget_exceeded(
+                "single_range_bytes_exceeded",
+                span,
+                NISAR_LIVE_MAX_RESPONSE_BODY_BYTES,
+                Some(source_size),
+                Some((start, end_exclusive)),
+            ));
         }
         grouped
             .entry((start, end_exclusive))
@@ -9130,7 +9226,13 @@ fn canonicalize_physical_candidates_v2(
             .push(owner);
     }
     if grouped.len() > maximum_ranges {
-        return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+        return Err(record_combined_budget_exceeded(
+            "range_count_exceeded",
+            grouped.len() as u64,
+            maximum_ranges as u64,
+            Some(source_size),
+            None,
+        ));
     }
     let keys = grouped.keys().copied().collect::<Vec<_>>();
     if keys
@@ -9373,10 +9475,26 @@ fn project_combined_budget_with_policy_v2(
     )?;
     let remaining_science_request_count = max_request_count
         .checked_sub(planning_request_count)
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            record_combined_budget_exceeded(
+                "planning_requests_exceeded",
+                planning_request_count,
+                max_request_count,
+                Some(source_size),
+                None,
+            )
+        })?;
     let remaining_science_response_body_bytes = max_response_body_bytes
         .checked_sub(planning_response_body_bytes)
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            record_combined_budget_exceeded(
+                "planning_bytes_exceeded",
+                planning_response_body_bytes,
+                max_response_body_bytes,
+                Some(source_size),
+                None,
+            )
+        })?;
     let max_science_request_count = match budget_policy {
         Some(
             NisarSubsetCombinedBudgetPolicyV2::PhysicalExecutionUnionV1
@@ -9386,9 +9504,23 @@ fn project_combined_budget_with_policy_v2(
     };
     if science_request_count > max_science_request_count
         || science_request_count > remaining_science_request_count
-        || science_response_body_bytes > remaining_science_response_body_bytes
     {
-        return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+        return Err(record_combined_budget_exceeded(
+            "science_requests_exceeded",
+            science_request_count,
+            max_science_request_count.min(remaining_science_request_count),
+            Some(source_size),
+            None,
+        ));
+    }
+    if science_response_body_bytes > remaining_science_response_body_bytes {
+        return Err(record_combined_budget_exceeded(
+            "science_bytes_exceeded",
+            science_response_body_bytes,
+            remaining_science_response_body_bytes,
+            Some(source_size),
+            None,
+        ));
     }
     Ok(NisarSubsetCombinedBudgetProjectionV2 {
         max_request_count,
@@ -9415,12 +9547,41 @@ fn combined_budget_limits_v2(
 ) -> Result<(u64, u64), NisarSubsetPlanningErrorV2> {
     match budget_policy {
         Some(policy) => {
-            if science_request_count == 0
-                || science_request_count > NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64
-                || science_response_body_bytes == 0
-                || science_response_body_bytes > source_size
-            {
-                return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+            if science_request_count == 0 {
+                return Err(record_combined_budget_exceeded(
+                    "science_range_count_zero",
+                    0,
+                    NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64,
+                    Some(source_size),
+                    None,
+                ));
+            }
+            if science_request_count > NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64 {
+                return Err(record_combined_budget_exceeded(
+                    "science_range_count_exceeded",
+                    science_request_count,
+                    NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64,
+                    Some(source_size),
+                    None,
+                ));
+            }
+            if science_response_body_bytes == 0 {
+                return Err(record_combined_budget_exceeded(
+                    "science_bytes_zero",
+                    0,
+                    source_size,
+                    Some(source_size),
+                    None,
+                ));
+            }
+            if science_response_body_bytes > source_size {
+                return Err(record_combined_budget_exceeded(
+                    "science_bytes_exceed_source",
+                    science_response_body_bytes,
+                    source_size,
+                    Some(source_size),
+                    None,
+                ));
             }
             let request_multiplier = match policy {
                 NisarSubsetCombinedBudgetPolicyV2::PhysicalExecutionUnionV1 => 2,

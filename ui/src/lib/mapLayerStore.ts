@@ -67,6 +67,7 @@ export type MapLayerOrigin =
 export interface MapLayerLegendItem {
   label: string;
   color: string;
+  ringColor?: string;
 }
 
 export interface MapLayerContinuousLegend {

@@ -2767,3 +2767,170 @@ fn appended_nisar_items_keep_complete_frozen_source_total_across_lifecycle_and_r
         .all(|warning| warning.task_id != task_id));
     assert!(corrupted.load_scheduler_task(task_id).is_err());
 }
+
+#[test]
+fn queued_prefetched_item_can_freeze_source_size_and_attach_plan_while_paused_or_cancelled_rejected(
+) {
+    let database = TempDatabase::new("queued-prefetch-freeze");
+    let task_id = "nisar-v2-queued-prefetch";
+    let intent = prepared_intent();
+    let intent_two = prepared_intent_two();
+    let source_one = source_item();
+    let source_two = source_item_two();
+    let second_id = source_two.item_id.clone();
+    let mut store = TaskStore::open(database.path()).unwrap();
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "nisar-source-batch".to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        created_at: "2026-09-04T00:00:00Z".to_owned(),
+        aoi_name: "Batch AOI".to_owned(),
+        aoi_geojson: Some(rectangle(0.0, 0.0, 10.0, 10.0)),
+        query: Map::new(),
+        search_stats: None,
+        candidates: vec![source_one, source_two],
+    };
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: batch.clone(),
+            workbench: SearchWorkbenchState {
+                batch_id: batch.batch_id,
+                checked_item_ids: vec![ITEM_ID.to_owned(), second_id.clone()],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    let mut request = task_request(database.path(), task_id);
+    request.selected_item_ids = vec![ITEM_ID.to_owned(), second_id.clone()];
+    request.checked_item_ids = request.selected_item_ids.clone();
+    let mut second_item = task_item_with_deferred_source_size(&intent_two);
+    second_item.item_id = second_id.clone();
+    second_item.display_name = second_id.clone();
+    store
+        .create_paused_task_with_explicit_items(
+            &request,
+            0,
+            &[ITEM_ID.to_owned(), second_id.clone()],
+            &[task_item_with_deferred_source_size(&intent), second_item],
+        )
+        .unwrap();
+    // Resume task and activate ONLY second_id so ITEM_ID remains in queued_item_ids
+    // while task status is Running (mirroring Scene 1 verifying + Scene 2 prefetched).
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 0,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ResumeTask,
+                item_ids: vec![],
+            },
+            event_id: format!("{task_id}:resume-task"),
+            occurred_at: "2026-12-29T00:00:01Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 1,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ResumeItems,
+                item_ids: vec![ITEM_ID.to_owned(), second_id.clone()],
+            },
+            event_id: format!("{task_id}:resume-items"),
+            occurred_at: "2026-12-29T00:00:02Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .update_scheduler_runtime(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 2,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ActivateItems,
+                item_ids: vec![second_id.clone()],
+            },
+            event_id: format!("{task_id}:activate-second"),
+            occurred_at: "2026-12-29T00:00:03Z".to_owned(),
+        })
+        .unwrap();
+
+    let runtime = store.load_task_record(task_id).unwrap().unwrap().runtime;
+    assert_eq!(runtime.status, TaskLifecycleStatus::Running);
+    assert!(runtime.active_item_ids.contains(&second_id));
+    assert!(runtime.queued_item_ids.contains(&ITEM_ID.to_owned()));
+
+    // Queued runnable ITEM_ID can freeze source size and attach execution plan cleanly.
+    store
+        .freeze_nisar_subset_source_size_v2(&source_size_request(task_id, &intent, 3, 4096))
+        .expect("queued runnable item must freeze source size");
+    store
+        .attach_nisar_subset_execution_plan_v2(&StoreAttachNisarSubsetExecutionPlanV2Request {
+            task_id: task_id.to_owned(),
+            item_id: ITEM_ID.to_owned(),
+            prepared_intent_sha256: intent.canonical_intent_sha256.clone(),
+            expected_revision: 4,
+            occurred_at: "2026-12-29T00:00:04Z".to_owned(),
+            plan: plan(),
+        })
+        .expect("queued runnable item must attach execution plan");
+
+    // Pausing ITEM_ID immediately rejects further freeze/attach calls.
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 5,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::PauseItems,
+                item_ids: vec![ITEM_ID.to_owned()],
+            },
+            event_id: format!("{task_id}:pause-item-1"),
+            occurred_at: "2026-12-29T00:00:05Z".to_owned(),
+        })
+        .unwrap();
+    assert!(matches!(
+        store.freeze_nisar_subset_source_size_v2(&source_size_request(task_id, &intent, 6, 4096)),
+        Err(StoreError::NisarSubsetSourceSizeStateInvalid)
+    ));
+    assert!(matches!(
+        store.attach_nisar_subset_execution_plan_v2(
+            &StoreAttachNisarSubsetExecutionPlanV2Request {
+                task_id: task_id.to_owned(),
+                item_id: ITEM_ID.to_owned(),
+                prepared_intent_sha256: intent.canonical_intent_sha256.clone(),
+                expected_revision: 6,
+                occurred_at: "2026-12-29T00:00:06Z".to_owned(),
+                plan: plan(),
+            }
+        ),
+        Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid)
+    ));
+
+    // Cancelling ITEM_ID keeps it strictly rejected as well.
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 6,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelItems,
+                item_ids: vec![ITEM_ID.to_owned()],
+            },
+            event_id: format!("{task_id}:cancel-item-1"),
+            occurred_at: "2026-12-29T00:00:07Z".to_owned(),
+        })
+        .unwrap();
+    assert!(matches!(
+        store.attach_nisar_subset_execution_plan_v2(
+            &StoreAttachNisarSubsetExecutionPlanV2Request {
+                task_id: task_id.to_owned(),
+                item_id: ITEM_ID.to_owned(),
+                prepared_intent_sha256: intent.canonical_intent_sha256,
+                expected_revision: 7,
+                occurred_at: "2026-12-29T00:00:08Z".to_owned(),
+                plan: plan(),
+            }
+        ),
+        Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid)
+    ));
+}

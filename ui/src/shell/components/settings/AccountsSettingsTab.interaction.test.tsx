@@ -1301,7 +1301,7 @@ test("Platform-tier silent account monitoring: static local hydrates once, sessi
   const bhoonidhiCard3 = mount3.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
   fireEvent.click(within(bhoonidhiCard3).getByRole("button", { name: "管理" }));
   const manualVerifyBtn = await waitFor(() => {
-    const btn = within(bhoonidhiCard3).getByRole("button", { name: /验证|Verify/ }) as HTMLButtonElement;
+    const btn = within(bhoonidhiCard3).getByRole("button", { name: /登录|Sign in/ }) as HTMLButtonElement;
     assert.equal(btn.disabled, false);
     return btn;
   });

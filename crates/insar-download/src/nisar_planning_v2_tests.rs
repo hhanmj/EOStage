@@ -7549,6 +7549,99 @@ fn production_execution_union_rejects_one_range_above_response_hard_ceiling() {
 }
 
 #[test]
+fn ssar_14gb_scene_with_193mb_planning_and_10k_ranges_passes_while_runaway_reports_subreason() {
+    let source_size = 14_131_685_328_u64;
+    let planning_bytes = 202_270_310_u64;
+    let policy = NisarSubsetCombinedBudgetPolicyV2::PhysicalExecutionUnionV2;
+
+    clear_last_combined_budget_diagnostic();
+    let ok = project_combined_budget_with_policy_v2(
+        180,
+        planning_bytes,
+        10_000,
+        1_700_000_000,
+        source_size,
+        total_request_limit_v2(NisarScienceRoot::Ssar).unwrap(),
+        Some(policy),
+    )
+    .expect("14.1 GB S-Band subset with 193 MiB planning and 10k chunk ranges must succeed");
+    assert_eq!(ok.projected_science_request_count(), 10_000);
+    assert_eq!(take_last_combined_budget_diagnostic(), None);
+
+    // Runaway range count (> 32,768) still fails closed with exact sub-reason.
+    clear_last_combined_budget_diagnostic();
+    assert_eq!(
+        project_combined_budget_with_policy_v2(
+            180,
+            planning_bytes,
+            NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64 + 1,
+            1_700_000_000,
+            source_size,
+            total_request_limit_v2(NisarScienceRoot::Ssar).unwrap(),
+            Some(policy),
+        ),
+        Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded),
+    );
+    let diag = take_last_combined_budget_diagnostic().expect("budget diagnostic recorded");
+    assert_eq!(diag.reason, "science_range_count_exceeded");
+    assert_eq!(
+        diag.actual,
+        NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64 + 1
+    );
+    assert_eq!(
+        diag.limit,
+        NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64
+    );
+
+    // Subset exceeding full scene size still fails closed with exact sub-reason.
+    clear_last_combined_budget_diagnostic();
+    assert_eq!(
+        project_combined_budget_with_policy_v2(
+            180,
+            planning_bytes,
+            100,
+            source_size + 1,
+            source_size,
+            total_request_limit_v2(NisarScienceRoot::Ssar).unwrap(),
+            Some(policy),
+        ),
+        Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded),
+    );
+    let diag = take_last_combined_budget_diagnostic().expect("size diagnostic recorded");
+    assert_eq!(diag.reason, "science_bytes_exceed_source");
+    assert_eq!(diag.actual, source_size + 1);
+    assert_eq!(diag.limit, source_size);
+
+    // Single range exceeding 512 MiB hard ceiling records exact range span.
+    let huge_end = crate::NISAR_LIVE_MAX_RESPONSE_BODY_BYTES + 1;
+    clear_last_combined_budget_diagnostic();
+    assert_eq!(
+        canonicalize_physical_candidates_v2(
+            vec![(
+                0,
+                huge_end,
+                NisarSubsetPhysicalLogicalOwnerV2 {
+                    dataset_path: "/science/SSAR/RSLC/swaths/frequencyA/HH".to_owned(),
+                    polarization: Some("HH".to_owned()),
+                    component_id: Some(0),
+                    window_sha256: Some("a".repeat(64)),
+                    logical_chunk: Some([0, 0]),
+                },
+            )],
+            source_size,
+            NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2,
+        ),
+        Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded),
+    );
+    let diag = take_last_combined_budget_diagnostic().expect("single range diagnostic recorded");
+    assert_eq!(diag.reason, "single_range_bytes_exceeded");
+    assert_eq!(diag.actual, huge_end);
+    assert_eq!(diag.limit, crate::NISAR_LIVE_MAX_RESPONSE_BODY_BYTES);
+    assert_eq!(diag.range_start, Some(0));
+    assert_eq!(diag.range_end_exclusive, Some(huge_end));
+}
+
+#[test]
 fn production_execution_budget_is_checked_and_legacy_summary_shape_is_unchanged() {
     let source_size = 10_000;
     let legacy = project_combined_budget_with_policy_v2(

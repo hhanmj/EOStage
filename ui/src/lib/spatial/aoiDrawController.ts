@@ -7,6 +7,7 @@ import {
   canonicalizeLeafletRectangle,
 } from "../antimeridian.ts";
 import type { MapLibreProjectionType } from "./globeProtocol.ts";
+import { unwrapDatelineGeometry } from "./globeLayers.ts";
 import {
   computeGeodesicAreaSqKm,
   prepareGlobeGeometry,
@@ -20,6 +21,7 @@ import { MAP_DRAG_PAN_OPTIONS } from "./maplibreRuntime.ts";
 
 export const AOI_SOURCE_ID = "aoi";
 export const AOI_FILL_LAYER_ID = "aoi-fill";
+export const AOI_LINE_CASING_LAYER_ID = "aoi-line-casing";
 export const AOI_LINE_LAYER_ID = "aoi-line";
 export const AOI_VERTICES_LAYER_ID = "aoi-vertices";
 export const AOI_MIDPOINTS_LAYER_ID = "aoi-midpoints";
@@ -204,6 +206,153 @@ function extractExteriorRing(geometry: Json | null | undefined): [number, number
  * vertex deletion, bidirectional sync with bbox/geometry inputs, and live
  * geodesic area computation.
  */
+/**
+ * Builds a closed Polygon ring following constant-latitude parallels and
+ * meridians so geographic rectangles stay straight-edged on a 3D globe instead
+ * of bowing along great-circle arcs.
+ */
+export function densifyGeographicRectRing(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+  maxStepDeg = 2,
+): [number, number][] {
+  const step = Math.max(0.5, maxStepDeg);
+  const interpolateEdge = (
+    startLon: number,
+    startLat: number,
+    endLon: number,
+    endLat: number,
+  ): [number, number][] => {
+    let lonDelta = endLon - startLon;
+    if (lonDelta > 180) lonDelta -= 360;
+    if (lonDelta < -180) lonDelta += 360;
+    const latDelta = endLat - startLat;
+    const segments = Math.max(1, Math.ceil(Math.max(Math.abs(lonDelta), Math.abs(latDelta)) / step));
+    const pts: [number, number][] = [];
+    for (let i = 0; i < segments; i += 1) {
+      const t = i / segments;
+      let lon = startLon + lonDelta * t;
+      if (lon > 180) lon -= 360;
+      if (lon < -180) lon += 360;
+      pts.push([lon, startLat + latDelta * t]);
+    }
+    return pts;
+  };
+  const ring: [number, number][] = [
+    ...interpolateEdge(west, south, east, south),
+    ...interpolateEdge(east, south, east, north),
+    ...interpolateEdge(east, north, west, north),
+    ...interpolateEdge(west, north, west, south),
+  ];
+  ring.push([west, south]);
+  return ring;
+}
+
+function extractAxisAlignedRectBounds(
+  ring: readonly [number, number][],
+): { west: number; south: number; east: number; north: number } | null {
+  if (ring.length !== 5) return null;
+  const first = ring[0]!;
+  const last = ring[4]!;
+  if (Math.abs(first[0] - last[0]) > 1e-9 || Math.abs(first[1] - last[1]) > 1e-9) return null;
+  const lons = [ring[0]![0], ring[1]![0], ring[2]![0], ring[3]![0]];
+  const lats = [ring[0]![1], ring[1]![1], ring[2]![1], ring[3]![1]];
+  if (![...lons, ...lats].every(Number.isFinite)) return null;
+  const uniqueLons: number[] = [];
+  for (const lon of lons) {
+    if (!uniqueLons.some((v) => Math.abs(v - lon) <= 1e-9)) uniqueLons.push(lon);
+  }
+  const uniqueLats: number[] = [];
+  for (const lat of lats) {
+    if (!uniqueLats.some((v) => Math.abs(v - lat) <= 1e-9)) uniqueLats.push(lat);
+  }
+  if (uniqueLons.length !== 2 || uniqueLats.length !== 2) return null;
+  const a = uniqueLons[0]!;
+  const b = uniqueLons[1]!;
+  const eastArc = ((b - a) % 360 + 360) % 360;
+  const [west, east] = eastArc > 0 && eastArc <= 180 ? [a, b] : [b, a];
+  const south = Math.min(uniqueLats[0]!, uniqueLats[1]!);
+  const north = Math.max(uniqueLats[0]!, uniqueLats[1]!);
+  if (west === east || south >= north) return null;
+  return { west, south, east, north };
+}
+
+export function prepareAoiGeometryForProjection(
+  geometry: Geometry,
+  projection: MapLibreProjectionType,
+): Geometry {
+  if (projection !== "globe") {
+    return unwrapDatelineGeometry(geometry);
+  }
+  if (geometry.type === "Polygon" && geometry.coordinates.length === 1) {
+    const outer = geometry.coordinates[0] as [number, number][];
+    const bounds = extractAxisAlignedRectBounds(outer);
+    if (bounds) {
+      return unwrapDatelineGeometry({
+        type: "Polygon",
+        coordinates: [densifyGeographicRectRing(bounds.west, bounds.south, bounds.east, bounds.north)],
+      });
+    }
+  }
+  if (geometry.type === "MultiPolygon" && geometry.coordinates.length > 0) {
+    const subBoundsList: Array<{ west: number; south: number; east: number; north: number }> = [];
+    let allAxisAlignedRects = true;
+    for (const poly of geometry.coordinates) {
+      if (poly.length !== 1) {
+        allAxisAlignedRects = false;
+        break;
+      }
+      const subBounds = extractAxisAlignedRectBounds(poly[0] as [number, number][]);
+      if (!subBounds) {
+        allAxisAlignedRects = false;
+        break;
+      }
+      subBoundsList.push(subBounds);
+    }
+    if (allAxisAlignedRects) {
+      const touchesDateline = subBoundsList.every(
+        (b) => Math.abs(Math.abs(b.west) - 180) <= 1e-6 || Math.abs(Math.abs(b.east) - 180) <= 1e-6,
+      );
+      const sharedLat = subBoundsList.every(
+        (b) =>
+          Math.abs(b.south - subBoundsList[0]!.south) <= 1e-6 &&
+          Math.abs(b.north - subBoundsList[0]!.north) <= 1e-6,
+      );
+      if (touchesDateline && sharedLat) {
+        // Reconstruct the unified antimeridian-crossing rectangle when split
+        // cleanly by unwrapDatelineGeometry into eastern [w, 180] and western [-180, e]
+        // halves so committed globe AOIs match draw_rect preview point-for-point.
+        if (subBoundsList.length === 2) {
+          const easternHalf = subBoundsList.find((b) => Math.abs(b.east - 180) <= 1e-6);
+          const westernHalf = subBoundsList.find((b) => Math.abs(b.west + 180) <= 1e-6);
+          if (easternHalf && westernHalf) {
+            return unwrapDatelineGeometry({
+              type: "Polygon",
+              coordinates: [
+                densifyGeographicRectRing(
+                  easternHalf.west,
+                  easternHalf.south,
+                  westernHalf.east,
+                  easternHalf.north,
+                ),
+              ],
+            });
+          }
+        }
+        return {
+          type: "MultiPolygon",
+          coordinates: subBoundsList.map((b) => [
+            densifyGeographicRectRing(b.west, b.south, b.east, b.north),
+          ]),
+        };
+      }
+    }
+  }
+  return prepareGlobeGeometry(geometry);
+}
+
 export class AoiDrawStateMachine {
   private mode: AoiInteractionMode = "idle";
   private rectStart: [number, number] | null = null;
@@ -512,22 +661,30 @@ export class AoiDrawStateMachine {
    * Builds a single RFC 7946 `FeatureCollection` backing the unified `"aoi"`
    * GeoJSON source and its native fill / line / vertex / midpoint layers.
    */
-  toGeoJson(): FeatureCollection {
+  toGeoJson(projection: MapLibreProjectionType = "mercator"): FeatureCollection {
     const features: Feature[] = [];
 
     if (this.mode === "draw_rect" && this.rectStart && this.rectCurrent) {
-      const west = Math.min(this.rectStart[0], this.rectCurrent[0]);
-      const east = Math.max(this.rectStart[0], this.rectCurrent[0]);
-      const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
-      const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
-      const rectGeom: Geometry = {
-        type: "Polygon",
-        coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
-      };
+      const canonical = canonicalizeLeafletRectangle(this.rectStart, this.rectCurrent);
+      let ring: [number, number][];
+      if (canonical?.kind === "polygon") {
+        ring = canonical.ring;
+      } else if (canonical?.kind === "bbox") {
+        const { west, south, east, north } = canonical.bbox;
+        ring = [[west, south], [east, south], [east, north], [west, north], [west, south]];
+      } else {
+        const sLon = this.rectStart[0];
+        const eLon = this.rectCurrent[0];
+        const eastArc = ((eLon - sLon) % 360 + 360) % 360;
+        const [west, east] = eastArc > 0 && eastArc <= 180 ? [sLon, eLon] : [eLon, sLon];
+        const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
+        const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
+        ring = [[west, south], [east, south], [east, north], [west, north], [west, south]];
+      }
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: true },
-        geometry: prepareGlobeGeometry(rectGeom),
+        geometry: prepareAoiGeometryForProjection({ type: "Polygon", coordinates: [ring] }, projection),
       });
     } else if (this.mode === "draw_poly" && this.polyVertices.length > 0) {
       const chain = this.hover ? [...this.polyVertices, this.hover] : this.polyVertices;
@@ -535,17 +692,17 @@ export class AoiDrawStateMachine {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-line", sketch: true },
-          geometry: prepareGlobeGeometry({ type: "LineString", coordinates: chain }),
+          geometry: prepareAoiGeometryForProjection({ type: "LineString", coordinates: chain }, projection),
         });
       }
       if (this.polyVertices.length >= 3) {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-fill", sketch: true },
-          geometry: prepareGlobeGeometry({
+          geometry: prepareAoiGeometryForProjection({
             type: "Polygon",
             coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
-          }),
+          }, projection),
         });
       }
       for (let i = 0; i < this.polyVertices.length; i += 1) {
@@ -559,7 +716,7 @@ export class AoiDrawStateMachine {
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: false },
-        geometry: prepareGlobeGeometry({ type: "Polygon", coordinates: [this.activePolygon] }),
+        geometry: prepareAoiGeometryForProjection({ type: "Polygon", coordinates: [this.activePolygon] }, projection),
       });
       if (this.mode === "edit_vertex") {
         const open = openRingFromClosed(this.activePolygon);
@@ -606,7 +763,17 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "fill",
       source: AOI_SOURCE_ID,
       filter: ["==", ["get", "kind"], "aoi-fill"],
-      paint: { "fill-color": "#0d9488", "fill-opacity": 0 },
+      paint: { "fill-color": "#ffffff", "fill-opacity": 0 },
+    });
+  }
+  if (!map.getLayer(AOI_LINE_CASING_LAYER_ID)) {
+    map.addLayer({
+      id: AOI_LINE_CASING_LAYER_ID,
+      type: "line",
+      source: AOI_SOURCE_ID,
+      filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#0f172a", "line-width": 5, "line-opacity": 0.88 },
     });
   }
   if (!map.getLayer(AOI_LINE_LAYER_ID)) {
@@ -615,7 +782,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "line",
       source: AOI_SOURCE_ID,
       filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
-      paint: { "line-color": "#0d9488", "line-width": 2.5 },
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#ffffff", "line-width": 2.5 },
     });
   }
   if (!map.getLayer(AOI_MIDPOINTS_LAYER_ID)) {
@@ -627,8 +795,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       paint: {
         "circle-radius": 4.5,
         "circle-color": "#ffffff",
-        "circle-opacity": 0.85,
-        "circle-stroke-color": "#0d9488",
+        "circle-opacity": 0.9,
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 1.5,
       },
     });
@@ -641,8 +809,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       filter: ["in", ["get", "kind"], ["literal", ["vertex", "point"]]],
       paint: {
         "circle-radius": 6,
-        "circle-color": "#0d9488",
-        "circle-stroke-color": "#ffffff",
+        "circle-color": "#ffffff",
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 2,
       },
     });
@@ -681,7 +849,7 @@ export function attachAoiDrawController(
 
   const syncVisuals = () => {
     if (!options.isStyleReady()) return;
-    syncAoiLayers(map, machine.toGeoJson());
+    syncAoiLayers(map, machine.toGeoJson(projection));
     options.callbacks.onAreaChange?.(machine.getAreaSqKm());
   };
 
@@ -886,7 +1054,9 @@ export function attachAoiDrawController(
       legacyPointMode = enabled;
     },
     setProjection(next: MapLibreProjectionType) {
+      if (projection === next) return;
       projection = next;
+      syncVisuals();
     },
     focusBbox(bbox: Bbox, geojson?: unknown) {
       const isMercator = projection === "mercator";

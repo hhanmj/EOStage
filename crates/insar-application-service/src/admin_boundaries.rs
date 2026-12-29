@@ -419,6 +419,48 @@ fn unidentified_option(name: impl Into<String>) -> AdminBoundaryOption {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreStoreGazetteerRoute {
+    /// National free-text query with no alias, no China province match, and no
+    /// provider_object_id filter: safe to satisfy from the offline gazetteer.
+    DirectNationalFallback,
+    /// Query names a China province-level unit: prefer Store + BoundaryService
+    /// for authoritative geometry and only fall back to gazetteer on Store error.
+    ProvinceStoreFirst,
+    /// Alias, scoped hierarchy, empty query, or provider_object_id query:
+    /// always route through Store + BoundaryService.
+    BoundaryServiceOnly,
+}
+
+fn classify_pre_store_gazetteer_route(
+    request: &AdminBoundarySearchRequest,
+) -> PreStoreGazetteerRoute {
+    let query = request.query.trim();
+    let province = request.province.trim();
+    let city = request.city.trim();
+    let district = request.district.trim();
+    let has_provider_object_id = request
+        .provider_object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty());
+    let is_national_free_text = !query.is_empty()
+        && !has_provider_object_id
+        && super::boundary_service::is_national(province)
+        && is_unrestricted(city)
+        && is_unrestricted(district);
+    if !is_national_free_text {
+        return PreStoreGazetteerRoute::BoundaryServiceOnly;
+    }
+    if super::boundary_service::resolve_free_text_admin_alias(query).is_some() {
+        return PreStoreGazetteerRoute::BoundaryServiceOnly;
+    }
+    if insar_provider::boundary::china_province_for_text(query).is_some() {
+        return PreStoreGazetteerRoute::ProvinceStoreFirst;
+    }
+    PreStoreGazetteerRoute::DirectNationalFallback
+}
+
 impl ApplicationService {
     /// Search the provider-backed BoundaryService. Normal desktop construction
     /// supplies the existing Store lease for persistent resolved-boundary cache;
@@ -427,6 +469,50 @@ impl ApplicationService {
         &self,
         request: &AdminBoundarySearchRequest,
     ) -> Result<AdminBoundarySearchResult, ApplicationServiceError> {
+        let query = request.query.trim();
+        let limit = request.limit.unwrap_or(8).clamp(1, 24);
+        match classify_pre_store_gazetteer_route(request) {
+            // Restrict pre-store local gazetteer lookup strictly to the national
+            // free-text non-alias/non-provincial fallback path (matching
+            // SearchRoute::Global semantics) so alias routing, provincial
+            // authority geometry, and provider_object_id queries are preserved.
+            PreStoreGazetteerRoute::DirectNationalFallback => {
+                if let Ok(gazetteer_matches) = search_china_gazetteer(query, limit) {
+                    if !gazetteer_matches.is_empty() {
+                        return Ok(AdminBoundarySearchResult {
+                            ok: true,
+                            query: request.query.clone(),
+                            provider: "datav".to_owned(),
+                            warning: None,
+                            results: gazetteer_matches,
+                        });
+                    }
+                }
+            }
+            PreStoreGazetteerRoute::ProvinceStoreFirst => {
+                match self.administrative_boundary_store() {
+                    Ok(store) => {
+                        self.use_saved_boundary_route();
+                        return self.boundary_service.search(request, store.as_ref());
+                    }
+                    Err(store_error) => {
+                        if let Ok(gazetteer_matches) = search_china_gazetteer(query, limit) {
+                            if !gazetteer_matches.is_empty() {
+                                return Ok(AdminBoundarySearchResult {
+                                    ok: true,
+                                    query: request.query.clone(),
+                                    provider: "datav".to_owned(),
+                                    warning: None,
+                                    results: gazetteer_matches,
+                                });
+                            }
+                        }
+                        return Err(store_error);
+                    }
+                }
+            }
+            PreStoreGazetteerRoute::BoundaryServiceOnly => {}
+        }
         let store = self.administrative_boundary_store()?;
         self.use_saved_boundary_route();
         self.boundary_service.search(request, store.as_ref())
@@ -955,5 +1041,54 @@ mod tests {
         assert!(china_gazetteer_entry("999999")
             .expect("unknown rejected")
             .is_none());
+    }
+
+    #[test]
+    fn pre_store_gazetteer_routing_preserves_aliases_provinces_and_object_id_filters() {
+        use super::{
+            classify_pre_store_gazetteer_route, AdminBoundarySearchRequest, PreStoreGazetteerRoute,
+        };
+
+        let make = |query: &str, province: &str, provider_object_id: Option<&str>| {
+            AdminBoundarySearchRequest {
+                query: query.to_owned(),
+                province: province.to_owned(),
+                city: String::new(),
+                district: String::new(),
+                provider_object_id: provider_object_id.map(str::to_owned),
+                limit: Some(8),
+            }
+        };
+
+        // Plain national city free-text uses direct offline gazetteer fallback across all is_national variants.
+        for national in ["", "全国", "全部", "不限", "中国", "china"] {
+            assert_eq!(
+                classify_pre_store_gazetteer_route(&make("  合肥  ", national, None)),
+                PreStoreGazetteerRoute::DirectNationalFallback,
+                "national selector `{national}` should allow offline gazetteer fallback"
+            );
+        }
+
+        // Colloquial/historical aliases must NOT be hijacked by same-named districts (e.g. 长安区).
+        assert_eq!(
+            classify_pre_store_gazetteer_route(&make("长安", "全国", None)),
+            PreStoreGazetteerRoute::BoundaryServiceOnly
+        );
+        assert_eq!(
+            classify_pre_store_gazetteer_route(&make("临安", "", None)),
+            PreStoreGazetteerRoute::BoundaryServiceOnly
+        );
+
+        // Province names prefer Store + BoundaryService for authoritative geometry.
+        assert_eq!(
+            classify_pre_store_gazetteer_route(&make("安徽省", "全国", None)),
+            PreStoreGazetteerRoute::ProvinceStoreFirst
+        );
+
+        // Explicit provider_object_id queries must never be short-circuited.
+        assert_eq!(
+            classify_pre_store_gazetteer_route(&make("合肥", "全国", Some("340100"))),
+            PreStoreGazetteerRoute::BoundaryServiceOnly
+        );
     }
 }

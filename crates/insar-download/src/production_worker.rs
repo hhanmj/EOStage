@@ -1641,6 +1641,7 @@ impl ProductionDownloadWorker {
         progress: &mut dyn FnMut(DownloadItemProgress),
     ) -> DownloadItemResult {
         let destination = work.task.output_root.clone();
+        crate::nisar_planning_v2::clear_last_combined_budget_diagnostic();
         let archived_recovery = match authority.load_archived_recovery_v2(
             &work.task.task_id,
             &work.item.item_id,
@@ -2353,6 +2354,10 @@ impl ProductionDownloadWorker {
             }
         };
         progress_reporter.mark_transfer_complete();
+        // Release the network concurrency slot immediately so queued sibling
+        // scenes can begin downloading while this scene runs local HDF5
+        // assembly, verification, sync_all, and promotion.
+        control.enter_verifying();
         if let Some(evidence) = self.live_evidence.as_deref() {
             if record_nisar_v2_science_evidence(evidence, &completed, &science).is_err() {
                 let (code, reason_zh, retryable) = nisar_live_evidence_write_failure();
@@ -4325,6 +4330,16 @@ impl ProductionDownloadWorker {
                         progress,
                     );
                 }
+            }
+            TransferUpdate::EnterVerifying { attempt } => {
+                let _ = self
+                    .transfer_activity
+                    .body_stopped(task_id, item_id, attempt, now);
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
+                control.enter_verifying();
             }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
@@ -7674,6 +7689,25 @@ pub(crate) fn nisar_v2_planning_failure_after(
             observation.start,
             observation.end_exclusive,
         ));
+    }
+    if matches!(
+        error,
+        crate::NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+            | crate::NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded
+    ) {
+        if let Some(diag) = crate::nisar_planning_v2::take_last_combined_budget_diagnostic() {
+            reason.push_str(&format!(
+                " [budget_reason={} actual={} limit={}",
+                diag.reason, diag.actual, diag.limit
+            ));
+            if let Some(source_size) = diag.source_size {
+                reason.push_str(&format!(" source_size={source_size}"));
+            }
+            if let (Some(start), Some(end)) = (diag.range_start, diag.range_end_exclusive) {
+                reason.push_str(&format!(" range_start={start} range_end_exclusive={end}"));
+            }
+            reason.push(']');
+        }
     }
     // Fallback disclosure for the owner: when remote Range planning genuinely
     // fails, the structured error names the full-scene archive size that was
@@ -11608,6 +11642,38 @@ mod tests {
         assert!(failure
             .reason_zh
             .contains("range_end_exclusive=37404603735"));
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_planning_failure_surfaces_combined_budget_subreason() {
+        let item = burst_worker_item(AssetRole::Primary);
+        let task = burst_worker_task(std::slice::from_ref(&item), std::path::Path::new("output"));
+        let work = DownloadWork { task, item };
+        crate::nisar_planning_v2::clear_last_combined_budget_diagnostic();
+        let _ = crate::nisar_planning_v2::record_combined_budget_exceeded_for_test(
+            "science_range_count_exceeded",
+            32_769,
+            32_768,
+            Some(14_131_685_328),
+            None,
+        );
+        let result = super::nisar_v2_planning_failure_after(
+            &work,
+            std::path::PathBuf::from("/tmp/out"),
+            crate::NisarSubsetPlanningErrorV2::CombinedBudgetExceeded,
+            &[],
+            &WorkerControl::default(),
+        );
+        let failure = result.failure.expect("failure");
+        assert_eq!(failure.code, "NISAR_SUBSET_V2_COMBINED_BUDGET_EXCEEDED");
+        assert!(
+            failure
+                .reason_zh
+                .contains("budget_reason=science_range_count_exceeded actual=32769 limit=32768 source_size=14131685328"),
+            "unexpected failure reason: {}",
+            failure.reason_zh
+        );
     }
 
     #[test]

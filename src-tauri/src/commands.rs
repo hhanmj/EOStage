@@ -4139,6 +4139,9 @@ fn application_error_base(error: insar_application_service::ApplicationServiceEr
             return ShellError::application_service_with_unavailable_context(code, context);
         }
     }
+    if code == "V3_STORE_SCHEMA_NEWER" {
+        return ShellError::application_service_with_unavailable_context(code, error.to_string());
+    }
     if let insar_application_service::ApplicationServiceError::CapabilityUnavailable {
         capability,
     } = &error

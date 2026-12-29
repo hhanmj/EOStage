@@ -453,6 +453,7 @@ fn ordinary_development_and_capability_boundaries_remain_closed() {
         "core:window:allow-start-resize-dragging",
         "core:window:allow-toggle-maximize",
         "core:window:allow-unmaximize",
+        "dialog:allow-message",
         "dialog:allow-open",
     ]);
 

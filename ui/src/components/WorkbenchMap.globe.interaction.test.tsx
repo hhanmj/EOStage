@@ -37,7 +37,15 @@ import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { WorkbenchMap, resolveEffectiveFocusRequest, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { InsarMapOverlayBinding } from "./desktop/InsarMapOverlay";
 import type { InsarMapOverlayLayer } from "../lib/insarMapOverlay";
-import { WorkbenchGlobeMap, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
+import { WorkbenchGlobeMap, ensureAoiOnTop, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
+import {
+  AOI_FILL_LAYER_ID,
+  AOI_LINE_CASING_LAYER_ID,
+  AOI_LINE_LAYER_ID,
+  AOI_MIDPOINTS_LAYER_ID,
+  AOI_VERTICES_LAYER_ID,
+} from "../lib/spatial/aoiDrawController";
+import { ANCHOR_AOI_TOP } from "../lib/spatial/mapLayerAnchors";
 import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
@@ -159,8 +167,8 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
   assert.equal((globe.sources.get("globe-selected") as any).data.features.length, 1);
-  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#eab308");
-  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#facc15");
+  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#ffffff");
+  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#ffffff");
   const imageSource = await waitFor(() => {
     const source = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
     assert.ok(source);
@@ -3760,7 +3768,7 @@ test("AOI fill is strictly hollow (0) and scene footprints render strictly above
     const latestAoiFillOpacity = globe.state.paints.get("globe-aoi-fill:fill-opacity")
       ?? globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
     assert.equal(latestAoiFillOpacity, 0, `${label}: globe-aoi-fill must be hollow (fill-opacity 0)`);
-    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#facc15");
+    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#ffffff");
     assert.equal(
       globe.layers.get("aoi-fill")?.paint?.["fill-opacity"],
       0,
@@ -4577,4 +4585,36 @@ test("GisLayerManagerPanel collapsed capsule unmounts map-layers-backdrop so map
     resetGeeLayerStoreForTest();
     cleanup();
   }
+});
+
+test("ensureAoiOnTop orders AOI_LINE_CASING_LAYER_ID strictly below AOI_LINE_LAYER_ID and handles", () => {
+  const stack = [
+    ANCHOR_AOI_TOP,
+    AOI_FILL_LAYER_ID,
+    AOI_LINE_CASING_LAYER_ID,
+    AOI_LINE_LAYER_ID,
+    AOI_MIDPOINTS_LAYER_ID,
+    AOI_VERTICES_LAYER_ID,
+  ];
+  const fakeMap = {
+    getLayer: (id: string) => (stack.includes(id) ? { id } : undefined),
+    moveLayer: (id: string, beforeId?: string) => {
+      const idx = stack.indexOf(id);
+      if (idx === -1) return;
+      stack.splice(idx, 1);
+      if (beforeId) {
+        const beforeIdx = stack.indexOf(beforeId);
+        stack.splice(beforeIdx === -1 ? stack.length : beforeIdx, 0, id);
+      } else {
+        stack.push(id);
+      }
+    },
+  };
+  ensureAoiOnTop(fakeMap as never);
+  const idx = (id: string) => stack.indexOf(id);
+  assert.ok(idx(AOI_FILL_LAYER_ID) < idx(AOI_LINE_CASING_LAYER_ID));
+  assert.ok(idx(AOI_LINE_CASING_LAYER_ID) < idx(AOI_LINE_LAYER_ID));
+  assert.ok(idx(AOI_LINE_LAYER_ID) < idx(AOI_MIDPOINTS_LAYER_ID));
+  assert.ok(idx(AOI_MIDPOINTS_LAYER_ID) < idx(AOI_VERTICES_LAYER_ID));
+  assert.ok(idx(AOI_VERTICES_LAYER_ID) < idx(ANCHOR_AOI_TOP));
 });

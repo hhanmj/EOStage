@@ -36,22 +36,26 @@ test("taskDataTypeKey 纯逻辑单元测试", async (t) => {
     );
   });
 
-  await t.test("Sentinel-1 家族细分 SLC 与 GRD", () => {
+  await t.test("Sentinel-1 家族（SLC / GRD / RAW / OCN / SLC-BURST）统一聚合为单一 'Sentinel-1' 筛选分类", () => {
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "Sentinel-1 SLC 5 景批次" }),
-      "Sentinel-1 SLC"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1 SLC", name: "下载任务" }),
-      "Sentinel-1 SLC"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "Sentinel-1 GRD 3 景批次" }),
-      "Sentinel-1 GRD"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1 GRD", name: "GRD 下载" }),
-      "Sentinel-1 GRD"
+      "Sentinel-1"
+    );
+    assert.equal(
+      taskDataTypeKey({ category: "scene_download", dataset: "SLC-BURST", name: "Sentinel-1" }),
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "通用观测" }),
@@ -120,7 +124,7 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
       dataset: "SENTINEL-1",
       task_type: "sentinel1_slc",
     }),
-    { label: "Sentinel-1 SLC", isSubset: false, modeLabel: null }
+    { label: "SLC", isSubset: false, modeLabel: null }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -128,7 +132,7 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
       dataset: "SENTINEL-1",
       task_type: "sentinel1_grd",
     }),
-    { label: "Sentinel-1 GRD", isSubset: false, modeLabel: null }
+    { label: "GRD", isSubset: false, modeLabel: null }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -487,7 +491,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1aNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1aNamedNisar), "Sentinel-1 SLC");
+  assert.equal(taskDataTypeKey(s1aNamedNisar), "Sentinel-1");
   assert.equal(nisarTaskHierarchyMeta(s1aNamedNisar), null);
 
   const s1bNamedNisar = {
@@ -497,7 +501,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1bNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1bNamedNisar), "Sentinel-1 GRD");
+  assert.equal(taskDataTypeKey(s1bNamedNisar), "Sentinel-1");
 
   const s1cNamedNisar = {
     category: "scene_download",
@@ -507,7 +511,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1cNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1cNamedNisar), "Sentinel-1 SLC");
+  assert.equal(taskDataTypeKey(s1cNamedNisar), "Sentinel-1");
 });
 
 test("Partial-page (>100 items) NISAR task without authoritative task-level product type does not mislabel from page 0", () => {
@@ -2058,4 +2062,32 @@ test("groupBurstCompanionItems disambiguates duplicate readable burst IDs withou
   ]);
   assert.equal(twoTiffs.length, 2);
   assert.notEqual(twoTiffs[0]!.burst_group_key, twoTiffs[1]!.burst_group_key);
+});
+
+test("normalizeTaskDisplayName strips legacy product-count suffixes across all task types while preserving XYZ_TILES", () => {
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-1 SLC (28个产品)", dataset: "SENTINEL-1" }),
+    "Sentinel-1 SLC",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "dem_convert", name: "Copernicus DEM 30m (4个产品)", dataset: "COP30" }),
+    "Copernicus DEM 30m",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-2 L2A (3 products)", dataset: "optical.sentinel-2.l2a" }),
+    "Sentinel-2 L2A",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "ALOS PALSAR (5個のプロダクト)", dataset: "ALOS" }),
+    "ALOS PALSAR",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({
+      category: "scene_download",
+      name: "Esri Wayback 2025 (2个产品)",
+      dataset: "xyz_tiles",
+      source_provider_id: "open_geodata.xyz_tiles",
+    }),
+    "Esri Wayback 2025",
+  );
 });
