@@ -52,6 +52,7 @@ pub struct DirectTransferProgress {
     pub disk_staging_mode: DiskStagingMode,
     pub domain_profile: DomainProfile,
     pub stalled: bool,
+    pub entering_verifying: bool,
 }
 
 /// Successful completion metadata returned by [`DirectTransferFacade`].
@@ -572,6 +573,8 @@ impl DirectTransferFacade {
                         pending_delta = 0;
                         window_bytes = 0;
                         window_started = Instant::now();
+                        ema_bps = 0.0;
+                        reported_once = false;
                         progress(DirectTransferProgress {
                             bytes_completed,
                             delta_bytes: 0,
@@ -581,6 +584,7 @@ impl DirectTransferFacade {
                             disk_staging_mode: engine_ref.last_disk_staging_mode(),
                             domain_profile,
                             stalled: false,
+                            entering_verifying: false,
                         });
                     }
                     TransferUpdate::Progress(p) => {
@@ -611,6 +615,7 @@ impl DirectTransferFacade {
                                 disk_staging_mode: engine_ref.last_disk_staging_mode(),
                                 domain_profile,
                                 stalled: false,
+                                entering_verifying: false,
                             });
                             pending_delta = 0;
                             reported_once = true;
@@ -637,12 +642,33 @@ impl DirectTransferFacade {
                             disk_staging_mode: engine_ref.last_disk_staging_mode(),
                             domain_profile,
                             stalled: true,
+                            entering_verifying: false,
                         });
                         pending_delta = 0;
                     }
-                    TransferUpdate::BodyStopped { .. }
-                    | TransferUpdate::EnterVerifying { .. }
-                    | TransferUpdate::StallReconnect { .. } => {}
+                    TransferUpdate::EnterVerifying { attempt } => {
+                        ema_bps = 0.0;
+                        window_bytes = 0;
+                        window_started = Instant::now();
+                        let flushed_delta = std::mem::take(&mut pending_delta);
+                        let total_bytes = last_total_bytes
+                            .or(req.expected_size)
+                            .or((prev_bytes > 0).then_some(prev_bytes));
+                        let completed = total_bytes.unwrap_or(prev_bytes);
+                        prev_bytes = completed;
+                        progress(DirectTransferProgress {
+                            bytes_completed: completed,
+                            delta_bytes: flushed_delta,
+                            total_bytes,
+                            bytes_per_second: 0.0,
+                            attempt,
+                            disk_staging_mode: engine_ref.last_disk_staging_mode(),
+                            domain_profile,
+                            stalled: false,
+                            entering_verifying: true,
+                        });
+                    }
+                    TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
                 },
             );
             if pending_delta > 0 {
@@ -660,6 +686,7 @@ impl DirectTransferFacade {
                     disk_staging_mode: engine_ref.last_disk_staging_mode(),
                     domain_profile,
                     stalled: false,
+                    entering_verifying: false,
                 });
             }
 
@@ -1091,4 +1118,185 @@ fn extract_http_status(code: &str, reason: &str) -> Option<u16> {
         return Some(401);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn spawn_sequence_http_server(responses: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let mut get_idx = 0usize;
+            for stream_res in listener.incoming().take(responses.len() * 3 + 2) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let payload = &responses[get_idx.min(responses.len() - 1)];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !req_str.starts_with("HEAD ") {
+                    let _ = stream.write_all(payload);
+                    get_idx += 1;
+                }
+                let _ = stream.flush();
+                if get_idx >= responses.len() {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn enter_verifying_propagates_progress_with_zero_bps_and_flushes_pending_delta() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_direct_transfer_ev_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let payload = vec![0x42u8; 16 * 1024];
+        let addr = spawn_sequence_http_server(vec![payload.clone()]);
+        let dest = tmp.join("scene.bin");
+        let req = DirectTransferRequest::new(
+            "task-ev",
+            "item-ev",
+            format!("http://{addr}/scene.bin"),
+            dest.clone(),
+        )
+        .with_expected_size(Some(payload.len() as u64))
+        .with_allow_loopback(true);
+
+        let mut events = Vec::<DirectTransferProgress>::new();
+        let facade = DirectTransferFacade::new();
+        let res = facade
+            .transfer_validated(
+                &req,
+                &TransferAuth::None,
+                &|| false,
+                &|| false,
+                &mut |p| events.push(p),
+                |_| Ok(()),
+            )
+            .expect("transfer must succeed");
+
+        assert_eq!(res.bytes_written, payload.len() as u64);
+        let ev_idx = events
+            .iter()
+            .position(|p| p.entering_verifying)
+            .expect("expected entering_verifying progress event");
+        let ev = &events[ev_idx];
+        assert_eq!(ev.bytes_per_second, 0.0);
+        assert!(!ev.stalled);
+        assert_eq!(ev.bytes_completed, payload.len() as u64);
+        assert_eq!(ev.total_bytes, Some(payload.len() as u64));
+        assert_eq!(
+            ev_idx,
+            events.len() - 1,
+            "pending delta must be flushed inside EnterVerifying without a trailing positive-bps event"
+        );
+        let total_delta: u64 = events.iter().map(|p| p.delta_bytes).sum();
+        assert_eq!(total_delta, payload.len() as u64);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enter_verifying_followed_by_checksum_mismatch_retry_emits_body_started_and_recovers() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_direct_transfer_ev_retry_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let corrupt_payload = vec![0x11u8; 8192];
+        let valid_payload = vec![0x22u8; 8192];
+        let valid_sha = sha256_hex(&valid_payload);
+        let addr = spawn_sequence_http_server(vec![corrupt_payload, valid_payload.clone()]);
+        let dest = tmp.join("retry.bin");
+        let req = DirectTransferRequest::new(
+            "task-ev-retry",
+            "item-ev-retry",
+            format!("http://{addr}/retry.bin"),
+            dest.clone(),
+        )
+        .with_expected_size(Some(valid_payload.len() as u64))
+        .with_checksum(Some(
+            ExpectedChecksum::new("sha256", &valid_sha).expect("valid sha256"),
+        ))
+        .with_allow_loopback(true)
+        .with_options(Some(TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(30),
+            chunk_size: 1024 * 1024,
+            max_accepted_polls: 1,
+            accepted_poll_timeout: Duration::from_secs(5),
+        }));
+
+        let mut events = Vec::<DirectTransferProgress>::new();
+        let facade = DirectTransferFacade::new();
+        let res = facade
+            .transfer_to_dest(&req, &TransferAuth::None, &|| false, &|| false, &mut |p| {
+                events.push(p)
+            })
+            .expect("second attempt with valid checksum must succeed");
+
+        assert_eq!(res.bytes_written, valid_payload.len() as u64);
+        let verifying_indices: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.entering_verifying.then_some(idx))
+            .collect();
+        assert_eq!(
+            verifying_indices.len(),
+            2,
+            "expected EnterVerifying on both attempt 1 and attempt 2: {events:?}"
+        );
+        let retry_downloading = events[verifying_indices[0] + 1..verifying_indices[1]]
+            .iter()
+            .any(|p| !p.entering_verifying && p.attempt >= 2);
+        assert!(
+            retry_downloading,
+            "expected non-verifying retry progress between verifying phases: {events:?}"
+        );
+        assert_eq!(
+            verifying_indices[1],
+            events.len() - 1,
+            "no trailing progress event after final EnterVerifying"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

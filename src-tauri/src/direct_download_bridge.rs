@@ -343,6 +343,12 @@ impl Drop for VerifySlotGuard {
     }
 }
 
+struct BridgeSlotHolders {
+    network_guard: Option<NetworkSlotGuard>,
+    verify_guard: Option<VerifySlotGuard>,
+    verifying_emitted: bool,
+}
+
 pub(crate) fn proxy_policy_for_app_dir(app_data_dir: &Path, url: &str) -> ProxyPolicy {
     let parsed = ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
     let ch = reqwest::Url::parse(url)
@@ -643,11 +649,17 @@ where
     };
 
     // Acquire an active network transfer slot before touching disk/network.
-    // The guard is moved into `wrapped_validator` and explicitly dropped before
-    // local SHA-256 / archive verification so the next queued scene can start
-    // downloading immediately while this scene verifies.
+    // The guard is shared via `slot_holders` so `TransferUpdate::EnterVerifying`
+    // releases the network slot BEFORE non-sparse segment merge, SHA-256 hashing,
+    // and Auto-SSD cross-volume copy, while retry paths cleanly drop any verify
+    // guard before reacquiring the network slot (strictly acyclic).
     let network_guard = slot_gate.acquire_network_slot(&cancelled, &paused)?;
     on_phase(DirectBridgeTransferPhase::Downloading);
+    let slot_holders = Arc::new(Mutex::new(BridgeSlotHolders {
+        network_guard: Some(network_guard),
+        verify_guard: None,
+        verifying_emitted: false,
+    }));
 
     if let Some(mp) = meta_path.as_deref() {
         if let Some(parent) = mp.parent() {
@@ -702,10 +714,118 @@ where
             accepted_poll_timeout: Duration::from_secs(600),
         }));
 
+    let context_tag = params.context_tag;
+    let expected_size = params.expected_size;
     let last_observed_bytes = Arc::new(AtomicU64::new(0));
+    let verify_cancelled = Arc::new(AtomicBool::new(false));
+    let retry_paused = Arc::new(AtomicBool::new(false));
+    let effective_cancelled = {
+        let verify_cancelled = Arc::clone(&verify_cancelled);
+        let cancelled_ref = &cancelled;
+        move || cancelled_ref() || verify_cancelled.load(Ordering::Acquire)
+    };
+    let effective_paused = {
+        let retry_paused = Arc::clone(&retry_paused);
+        let paused_ref = &paused;
+        move || paused_ref() || retry_paused.load(Ordering::Acquire)
+    };
+
     let last_observed_for_progress = Arc::clone(&last_observed_bytes);
+    let slot_holders_for_progress = Arc::clone(&slot_holders);
+    let slot_gate_for_progress = Arc::clone(slot_gate);
+    let verify_cancelled_for_progress = Arc::clone(&verify_cancelled);
+    let retry_paused_for_progress = Arc::clone(&retry_paused);
     let mut last_progress_push = Instant::now() - Duration::from_secs(1);
     let mut progress_cb = |p: insar_download::DirectTransferProgress| {
+        if p.entering_verifying {
+            last_observed_for_progress.store(p.bytes_completed, Ordering::Relaxed);
+            let (net_guard, already_verifying_guard, should_emit_verifying) = {
+                let mut holders = slot_holders_for_progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let net = holders.network_guard.take();
+                let has_verify = holders.verify_guard.is_some();
+                let emit = !holders.verifying_emitted;
+                holders.verifying_emitted = true;
+                (net, has_verify, emit)
+            };
+            drop(net_guard);
+
+            if should_emit_verifying {
+                on_phase(DirectBridgeTransferPhase::Verifying);
+                if let Some(ref snap) = ext_snapshot {
+                    let staged_bytes = p
+                        .total_bytes
+                        .filter(|&n| n > 0)
+                        .or((p.bytes_completed > 0).then_some(p.bytes_completed))
+                        .or_else(|| {
+                            let seen = last_observed_for_progress.load(Ordering::Relaxed);
+                            (seen > 0).then_some(seen)
+                        })
+                        .or_else(|| expected_size.filter(|&n| n > 0));
+                    if let Some(bytes) = staged_bytes {
+                        snap.enter_verifying(bytes);
+                    }
+                }
+                last_progress_push = Instant::now();
+            }
+
+            if !already_verifying_guard {
+                match slot_gate_for_progress.acquire_verify_slot(&cancelled) {
+                    Ok(guard) => {
+                        let mut holders = slot_holders_for_progress
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        holders.verify_guard = Some(guard);
+                    }
+                    Err(()) => {
+                        verify_cancelled_for_progress.store(true, Ordering::Release);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Retry path after a failed verification: drop the verify permit BEFORE
+        // reacquiring a network slot so lock ordering stays strictly acyclic.
+        let (old_verify_guard, was_verifying, needs_network) = {
+            let mut holders = slot_holders_for_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_verifying = holders.verifying_emitted || holders.verify_guard.is_some();
+            let old_verify = if was_verifying {
+                holders.verifying_emitted = false;
+                holders.verify_guard.take()
+            } else {
+                None
+            };
+            let needs_network = holders.network_guard.is_none();
+            (old_verify, was_verifying, needs_network)
+        };
+        drop(old_verify_guard);
+        if needs_network {
+            match slot_gate_for_progress.acquire_network_slot(&cancelled, &paused) {
+                Ok(guard) => {
+                    let mut holders = slot_holders_for_progress
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    holders.network_guard = Some(guard);
+                    drop(holders);
+                    if was_verifying {
+                        on_phase(DirectBridgeTransferPhase::Downloading);
+                    }
+                }
+                Err(err) => {
+                    if err.paused && !err.cancelled {
+                        retry_paused_for_progress.store(true, Ordering::Release);
+                    } else {
+                        verify_cancelled_for_progress.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+            }
+        }
+
         last_observed_for_progress.store(p.bytes_completed, Ordering::Relaxed);
         if let Some(ref snap) = ext_snapshot {
             if p.stalled || last_progress_push.elapsed() >= Duration::from_millis(250) {
@@ -715,45 +835,66 @@ where
         }
     };
 
-    let context_tag = params.context_tag;
-    let expected_size = params.expected_size;
     let ext_for_verify = ext_snapshot.clone();
     let slot_gate_for_verify = Arc::clone(slot_gate);
-    let verify_cancelled = Arc::new(AtomicBool::new(false));
+    let slot_holders_for_verify = Arc::clone(&slot_holders);
     let verify_cancelled_flag = Arc::clone(&verify_cancelled);
     let cancelled_ref: &dyn Fn() -> bool = &cancelled;
     let wrapped_validator = move |staging_file_path: &Path| -> Result<(), String> {
-        // 1. Hand off the network concurrency slot BEFORE local hashing/validation
-        //    so the next queued scene begins downloading immediately.
-        drop(network_guard);
+        // 1. Hand off the network concurrency slot if not already released on
+        //    `TransferUpdate::EnterVerifying` (for example `DownloadOutcome::Skipped`).
+        let (net_guard, already_verifying_guard, should_emit_verifying) = {
+            let mut holders = slot_holders_for_verify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let net = holders.network_guard.take();
+            let has_verify = holders.verify_guard.is_some();
+            let emit = !holders.verifying_emitted;
+            holders.verifying_emitted = true;
+            (net, has_verify, emit)
+        };
+        drop(net_guard);
 
-        // 2. Emit `"verifying"` / EnterVerifying telemetry immediately so Download
-        //    Center renders `"校验中"` instead of stalling at `100% / 0 B/s`.
-        on_phase(DirectBridgeTransferPhase::Verifying);
-        if let Some(ref snap) = ext_for_verify {
-            let staged_bytes = fs::metadata(staging_file_path)
-                .ok()
-                .map(|m| m.len())
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    let seen = last_observed_bytes.load(Ordering::Relaxed);
-                    (seen > 0).then_some(seen)
-                })
-                .or_else(|| expected_size.filter(|&n| n > 0));
-            if let Some(bytes) = staged_bytes {
-                snap.enter_verifying(bytes);
+        // 2. Emit `"verifying"` / EnterVerifying telemetry if not already emitted.
+        if should_emit_verifying {
+            on_phase(DirectBridgeTransferPhase::Verifying);
+            if let Some(ref snap) = ext_for_verify {
+                let staged_bytes = fs::metadata(staging_file_path)
+                    .ok()
+                    .map(|m| m.len())
+                    .filter(|&n| n > 0)
+                    .or_else(|| {
+                        let seen = last_observed_bytes.load(Ordering::Relaxed);
+                        (seen > 0).then_some(seen)
+                    })
+                    .or_else(|| expected_size.filter(|&n| n > 0));
+                if let Some(bytes) = staged_bytes {
+                    snap.enter_verifying(bytes);
+                }
             }
         }
 
-        // 3. Acquire a bounded local verification permit (never holding network
-        //    and verify slots concurrently -> acyclic / deadlock-free).
-        let _verify_guard = match slot_gate_for_verify.acquire_verify_slot(cancelled_ref) {
-            Ok(guard) => guard,
-            Err(()) => {
-                verify_cancelled_flag.store(true, Ordering::Release);
-                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+        if verify_cancelled_flag.load(Ordering::Acquire) || cancelled_ref() {
+            verify_cancelled_flag.store(true, Ordering::Release);
+            return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+        }
+
+        // 3. Acquire a bounded local verification permit only if `EnterVerifying`
+        //    did not already acquire one (avoids self-deadlock when max_verifying == 1).
+        if !already_verifying_guard {
+            match slot_gate_for_verify.acquire_verify_slot(cancelled_ref) {
+                Ok(guard) => {
+                    let mut holders = slot_holders_for_verify
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    holders.verify_guard = Some(guard);
+                }
+                Err(()) => {
+                    verify_cancelled_flag.store(true, Ordering::Release);
+                    return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+                }
             }
-        };
+        }
 
         let mut f = fs::OpenOptions::new()
             .read(true)
@@ -768,20 +909,30 @@ where
             &req,
             auth,
             resign_fn,
-            &cancelled,
-            &paused,
+            &effective_cancelled,
+            &effective_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
         None => facade.transfer_validated(
             &req,
             auth,
-            &cancelled,
-            &paused,
+            &effective_cancelled,
+            &effective_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
     };
+    {
+        let (net_guard, verify_guard) = {
+            let mut holders = slot_holders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (holders.network_guard.take(), holders.verify_guard.take())
+        };
+        drop(net_guard);
+        drop(verify_guard);
+    }
     let res = match res {
         Err(err) if verify_cancelled.load(Ordering::Acquire) && !err.cancelled => {
             Err(DirectTransferError {
@@ -790,6 +941,17 @@ where
                 retryable: false,
                 cancelled: true,
                 paused: false,
+                http_status: None,
+                bytes_written: err.bytes_written,
+            })
+        }
+        Err(err) if retry_paused.load(Ordering::Acquire) && !err.paused && !err.cancelled => {
+            Err(DirectTransferError {
+                code: "PAUSED".to_owned(),
+                reason_zh: "下载已暂停".to_owned(),
+                retryable: false,
+                cancelled: false,
+                paused: true,
                 http_status: None,
                 bytes_written: err.bytes_written,
             })
@@ -1300,6 +1462,215 @@ mod tests {
             "cancelled verify wait must not leak slots"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn spawn_sequence_http_server(responses: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let mut get_idx = 0usize;
+            for stream_res in listener.incoming().take(responses.len() * 3 + 2) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut stream, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let payload = &responses[get_idx.min(responses.len() - 1)];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !req_str.starts_with("HEAD ") {
+                    let _ = stream.write_all(payload);
+                    get_idx += 1;
+                }
+                let _ = stream.flush();
+                if get_idx >= responses.len() {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    #[test]
+    fn enter_verifying_releases_network_slot_before_validator_with_single_verify_slot() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_ev_single_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let payload = vec![0x3Cu8; 16 * 1024];
+        let addr = spawn_sequence_http_server(vec![payload.clone()]);
+        let dest = tmp.join("single_verify.bin");
+        let gate = DirectBridgeSlotGate::new(1, 1);
+        let observed = Arc::new(Mutex::new(
+            Vec::<(DirectBridgeTransferPhase, (usize, usize))>::new(),
+        ));
+        let observed_cb = Arc::clone(&observed);
+        let gate_cb = Arc::clone(&gate);
+        let gate_val = Arc::clone(&gate);
+
+        let res = download_direct_validated_with_slot_gate(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{addr}/single_verify.bin"),
+                dest: &dest,
+                domain_profile: DomainProfile::Generic,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(payload.len() as u64),
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "EV_SINGLE_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &move |phase| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((phase, gate_cb.snapshot()));
+            },
+            |_, _| {
+                // Network slot must already be released and verify slot already held
+                // without deadlocking when max_verifying == 1.
+                assert_eq!(gate_val.snapshot(), (0, 1));
+                Ok(())
+            },
+        )
+        .expect("transfer must succeed without self-deadlock");
+
+        assert_eq!(res.bytes_written, payload.len() as u64);
+        let trace = observed.lock().unwrap();
+        let phases: Vec<DirectBridgeTransferPhase> = trace.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            phases,
+            vec![
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Completed,
+            ]
+        );
+        assert_eq!(
+            trace[1].1 .0, 0,
+            "network slot must be released before Verifying phase is emitted"
+        );
+        assert_eq!(gate.snapshot(), (0, 0));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enter_verifying_retry_after_checksum_mismatch_reacquires_network_slot_cleanly() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_ev_retry_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let corrupt_payload = vec![0x11u8; 8192];
+        let valid_payload = vec![0x22u8; 8192];
+        let valid_sha = sha256_hex(&valid_payload);
+        let addr = spawn_sequence_http_server(vec![corrupt_payload, valid_payload.clone()]);
+        let dest = tmp.join("retry_verify.bin");
+        let gate = DirectBridgeSlotGate::new(1, 1);
+        let observed = Arc::new(Mutex::new(
+            Vec::<(DirectBridgeTransferPhase, (usize, usize))>::new(),
+        ));
+        let observed_cb = Arc::clone(&observed);
+        let gate_cb = Arc::clone(&gate);
+
+        let res = download_direct_validated_with_slot_gate(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{addr}/retry_verify.bin"),
+                dest: &dest,
+                domain_profile: DomainProfile::Generic,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(valid_payload.len() as u64),
+                checksum: Some(ExpectedChecksum::new("sha256", &valid_sha).expect("valid sha256")),
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "EV_RETRY_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &move |phase| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((phase, gate_cb.snapshot()));
+            },
+            |_, _| Ok(()),
+        )
+        .expect("retry after checksum mismatch must succeed cleanly");
+
+        assert_eq!(res.bytes_written, valid_payload.len() as u64);
+        let trace = observed.lock().unwrap();
+        let phases: Vec<DirectBridgeTransferPhase> = trace.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            phases,
+            vec![
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Completed,
+            ],
+            "expected full retry phase cycle: {trace:?}"
+        );
+        // On retry Downloading transition, verify slot was released before network slot reacquired.
+        assert_eq!(trace[2].1, (1, 0), "retry must hold (1, 0) slots");
+        assert_eq!(
+            trace[1].1 .0, 0,
+            "first Verifying must release network slot"
+        );
+        assert_eq!(
+            trace[3].1 .0, 0,
+            "second Verifying must release network slot"
+        );
+        assert_eq!(
+            gate.snapshot(),
+            (0, 0),
+            "no leaked or double-released slots"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

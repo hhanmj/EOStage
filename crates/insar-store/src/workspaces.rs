@@ -2823,6 +2823,11 @@ fn normalize_legacy_artifact_uri(raw_path: &str) -> Result<String, StoreError> {
     } else {
         (None, normalized.as_str())
     };
+    if !is_abs && win_drive.is_none() {
+        return Err(StoreError::invalid(
+            "legacy artifact path must be an absolute path",
+        ));
+    }
 
     let mut stack: Vec<&str> = Vec::new();
     for seg in rest.split('/') {
@@ -2850,11 +2855,7 @@ fn normalize_legacy_artifact_uri(raw_path: &str) -> Result<String, StoreError> {
         if stack.is_empty() {
             return Err(StoreError::invalid("legacy artifact path is empty"));
         }
-        if is_abs {
-            format!("/{}", stack.join("/"))
-        } else {
-            stack.join("/")
-        }
+        format!("/{}", stack.join("/"))
     };
 
     let uri = local_path_to_file_uri(Path::new(&clean));
@@ -3200,7 +3201,7 @@ mod unit_tests {
             .unwrap(),
             "file:///mnt/researcher/My%20Research/%E6%9E%97%E8%8A%9D.tif"
         );
-        // Must reject UNC, verbatim UNC, device paths, and drive-root escape.
+        // Must reject UNC, verbatim UNC, device paths, drive-root escape, and relative paths.
         for bad in [
             r"\\?\UNC\server\share\scene.tif",
             r"//?/UNC/server/share/scene.tif",
@@ -3208,6 +3209,9 @@ mod unit_tests {
             r"\\.\PhysicalDrive0",
             r"C:\..\Windows\evil.tif",
             "../../escape.tif",
+            "outputs/scene.tif",
+            "a/b/../dem.tif",
+            r"C:relative\dem.tif",
             "   ",
         ] {
             assert!(
