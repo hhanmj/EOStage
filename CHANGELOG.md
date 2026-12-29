@@ -1,5 +1,45 @@
 # 更新日志
 
+## [0.1.5] - 2026-12-28
+
+## 概要
+EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜像切换计时与回滚覆盖问题，并为 Sentinel-1 `SLC-BURST` 补齐多轨混选防护、可选 ASF 邻近 Burst 实时查询及全栈配套数据覆盖保障。本次更新同时升级了智能体模型选择器的双卡片切换布局，并提升了卫星底图研究区描边与瓦片覆盖范围的可读性。
+
+## 问题修复
+- **自动更新代理超时与镜像回退体验修复：** 在代理环境下对响应头阶段施加有界超时，在 GitHub 与 GitCode 镜像切换时重置故障转移计时器，收紧发布页链接白名单并在更新弹窗中提供可复制的发布页链接与更诚实的可重试错误提示；同时补充冷启动新版本提醒弹窗（支持查看更新、跳过此版或关闭提示）。
+- **下载目录记忆回滚防护：** 为上次确认下载目录的持久化回滚增加代次围栏，避免迟到的异步回滚写入覆盖用户最新选择的目录。
+- **地图左下角图例防裁切：** 调整左下角图例容器贴合文案宽度，避免较宽的中文图例标签被截断。
+
+## 新功能
+- **Sentinel-1 `SLC-BURST` 多轨混选防护与默认分轨子目录隔离：** 当选择结果混合多条相对轨道或升降轨时，在确认弹窗中显示醒目警告横幅（筛选收敛至单轨后自动转为平静确认提示），展示分轨 SBAS 公共 Burst 栈摘要（如 `轨道 62 · 降轨`）与快捷单轨筛选胶囊；默认按轨道拆分子目录输出（如 `T062_DESC/`、`T128_ASC/`）并与顶部保存结构摘要联动，同时保持为单一批次任务而不拆分任务记录。
+- **可选的 ASF 相邻 Burst 实时查询（ESD 精密配准）：** 将单 Burst 重构 `.SAFE` 提示折叠收敛，并提供按需勾选的 ASF 相邻 Burst 实时查询开关，预览将补全的期数、方向、Burst ID 与估算增量体积；提交时严格投影后端契约字段并在筛选预览加载中禁用确认按钮，防止使用过期摘要或数量建单。
+- **配套 DEM / GACOS / 精密轨道覆盖最终重构 `.SAFE` 并集范围：** 扩展配套 DEM、GACOS 与精密轨道规划包络以完整覆盖最终重构 `.SAFE` 栈（含 ASF 自动补全的 ESD 邻近 Burst）的空间与时间并集，并在跨反日界线场景下于最小包裹经度空间展开后拆分为合法的 `[-180, 180]` 请求窗口。
+
+## 体验优化
+- **智能体模型选择器双卡片布局升级：** 重构模型选择器为顶部对齐的双卡片渠道切换布局，消除切换时的高度跳动；宽屏下支持悬停与点击展开渠道列表、新增「返回」操作，并配备清晰可见的 6px 滚动条。
+- **卫星底图 AOI 白色描边与统一青色瓦片范围显示：** 为研究区边界增加白色描边以提升卫星影像底图上的可见度，统一 XYZ 瓦片覆盖范围的青色线框样式并配套精简紧凑的图例标签（`瓦片覆盖范围`）。
+
+---
+
+## Summary
+EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror failover timing, and download-directory rollback races, while adding Sentinel-1 `SLC-BURST` multi-track subfolder isolation, opt-in live ASF adjacent-burst lookup, and full-union companion planning envelopes. It also introduces a zero-jump dual-card assistant model picker and sharper map AOI/tile-extent visuals over satellite basemaps.
+
+## Bug Fixes
+- **Auto-updater proxy timeout and mirror failover:** Bounded response-header timeouts under proxies, reset failover timers when switching between GitHub and GitCode mirrors, enforced a strict release URL allowlist with copyable manual Release links, delivered honest retryable error messages, and added a cold-start update notification toast (with view, skip, and dismiss actions).
+- **Download directory persistence rollback fence:** Added an epoch fence to last-download-directory rollback writes so late asynchronous failures cannot overwrite a newer user selection.
+- **Bottom-left map legend label clipping:** Tightened the bottom-left legend container to hug content so wide localized legend labels are no longer clipped.
+
+## New Features
+- **Sentinel-1 `SLC-BURST` multi-track mix safeguards and per-track subfolders:** Added a prominent warning banner when selected bursts span multiple tracks or pass directions (transitioning to a calm confirmation state when filtered to one track), per-track SBAS common burst stack summaries (`Track N · Ascending/Descending`), quick single-track filter pills, and default per-track subfolder output (e.g., `T062_DESC/`, `T128_ASC/`) synced with the top Save Mode summary without splitting batch jobs.
+- **Opt-in live ASF adjacent-burst lookup for ESD coregistration:** Collapsed the single-burst `.SAFE` reconstruction notice cleanly and added an opt-in ASF adjacent-burst lookup toggle previewing added epochs, direction, burst ID, and estimated size; projected IPC payloads strictly to the backend schema and guarded confirmation while filtered all-matching previews are still loading.
+- **Full-union companion DEM / GACOS / Orbit planning envelopes:** Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial and temporal union of the final reconstructed `.SAFE` stack (including ASF-added ESD neighbors) and wrapped antimeridian AOIs cleanly back into valid `[-180, 180]` capability windows.
+
+## Improvements
+- **Dual-card assistant model picker layout:** Reworked the model picker into a top-aligned dual-card provider switching layout with zero-jump height stability, hover/click expansion on wide screens, a Back control, and a visible 6px scrollbar.
+- **AOI white casing and unified cyan XYZ tile extent:** Added white casing beneath study-area outlines for clarity over satellite basemaps, unified the cyan XYZ tile coverage extent styling, and paired it with a compact, tight legend label (`Tile coverage extent`).
+
+[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.4...v0.1.5)
+
 ## [0.1.4] - 2026-12-24
 
 ### 概要

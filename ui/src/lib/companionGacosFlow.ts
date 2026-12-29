@@ -106,7 +106,9 @@ export async function executeCompanionGacosRequest(
           : {}),
       ...(Array.isArray(b.bbox) && b.bbox.length === 4 ? { bbox: b.bbox } : {}),
     }));
-  const extraEsdIdSet = new Set(extraScenesPayload.map((s) => s.scene_id));
+  const extraEsdAnchorById = new Map<string, string>(
+    extraScenesPayload.map((s) => [s.scene_id, s.anchor_source_item_id])
+  );
   const useAllMatchingBatch =
     params.selectionScope === "all_matching" && Boolean(params.batchId?.trim());
 
@@ -144,10 +146,30 @@ export async function executeCompanionGacosRequest(
     const canonicalId = canonicalSentinel1SceneId(matched);
     if (!canonicalId) continue;
     if (!normalizedMap.has(canonicalId)) {
+      const {
+        s1_esd_asf_neighbor: matchedIsEsdNeighbor,
+        anchor_source_item_id: matchedAnchorRaw,
+        ...matchedRest
+      } = matched as SceneRow & {
+        s1_esd_asf_neighbor?: boolean;
+        anchor_source_item_id?: string | null;
+      };
+      const matchedAnchorId =
+        typeof matchedAnchorRaw === "string" && matchedAnchorRaw.trim()
+          ? matchedAnchorRaw.trim()
+          : undefined;
+      const esdAnchorId = extraEsdAnchorById.get(canonicalId) ?? matchedAnchorId;
+      const shouldMarkEsdNeighbor =
+        extraEsdAnchorById.has(canonicalId) || matchedIsEsdNeighbor === true;
       normalizedMap.set(canonicalId, {
-        ...matched,
+        ...matchedRest,
         scene_id: canonicalId,
-        ...(extraEsdIdSet.has(canonicalId) ? { s1_esd_asf_neighbor: true } : {}),
+        ...(shouldMarkEsdNeighbor && esdAnchorId
+          ? {
+              s1_esd_asf_neighbor: true,
+              anchor_source_item_id: esdAnchorId,
+            }
+          : {}),
       } as SceneRow);
     }
   }

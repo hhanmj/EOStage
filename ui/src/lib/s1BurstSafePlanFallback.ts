@@ -772,18 +772,22 @@ export function s1BurstEsdNeighborToSceneRow(
         : undefined,
     footprint_geojson: item.footprint_geojson ?? null,
     footprint_bbox: footprintBbox,
-    ...(item.parent_scene_id
-      ? {
-          native_metadata: {
+    ...(item.anchor_source_item_id?.trim()
+      ? { anchor_source_item_id: item.anchor_source_item_id.trim() }
+      : {}),
+    native_metadata: {
+      scene_id: item.product_id,
+      ...(item.parent_scene_id
+        ? {
             raw_authority: {
               umm: {
                 InputGranules: [item.parent_scene_id],
               },
             },
-          },
-        }
-      : {}),
-  };
+          }
+        : {}),
+    },
+  } as SceneRow;
 }
 
 /**

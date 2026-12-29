@@ -340,3 +340,149 @@ test("non-burst Sentinel-1 SLC multi-page all_matching scene_coverage merges Pag
   }
 });
 
+test("checked/selected GACOS request preserves non-empty anchor_source_item_id on every marked s1_esd_asf_neighbor snapshot", async () => {
+  const { executeCompanionGacosRequest } = await import("./companionGacosFlow.ts");
+  const { s1BurstEsdNeighborToSceneRow } = await import("./s1BurstSafePlanFallback.ts");
+  type SceneRow = import("./bridge.ts").SceneRow;
+
+  const anchorScene: SceneRow = {
+    scene_id: "S1A_135522_IW1_20250502T000001_VV_E764-BURST",
+    product_id: "S1A_135522_IW1_20250502T000001_VV_E764-BURST",
+    product_key: "S1A_135522_IW1_20250502T000001_VV_E764-BURST",
+    dataset: "SLC-BURST",
+    provider: "asf.catalog",
+    platform: "S1A",
+    product_type: "BURST",
+    beam_mode: "IW",
+    polarization: "VV",
+    acquisition_datetime: "2025-05-02T00:00:01Z",
+    absolute_orbit: null,
+    relative_orbit: 62,
+    path: 62,
+    frame: null,
+    orbit_direction: "DESCENDING",
+    has_url: true,
+    footprint_bbox: { west: 100.0, south: 20.0, east: 100.8, north: 20.5, crs: "EPSG:4326" },
+  };
+
+  const neighborItem = {
+    product_id: "S1A_135523_IW1_20250502T000003_VV_E764-BURST",
+    anchor_source_item_id: "ASF::SLC-BURST::ANCHOR-62",
+    platform: "S1A",
+    relative_orbit: 62,
+    pass_direction: "DESCENDING",
+    subswath: "IW1",
+    polarization: "VV",
+    acquisition_date: "2025-05-02",
+    acquisition_datetime: "2025-05-02T00:00:03Z",
+    direction: "next" as const,
+    tiff_file_name: "S1A_135523_IW1_20250502T000003_VV_E764-BURST.tiff",
+    tiff_url: "https://example.invalid/neighbor.tiff",
+    tiff_size_bytes: 100,
+    xml_size_bytes: 10,
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[100.0, 20.4], [100.8, 20.4], [100.8, 20.9], [100.0, 20.9], [100.0, 20.4]]],
+    },
+  };
+  const neighborSceneRow = s1BurstEsdNeighborToSceneRow(neighborItem);
+  assert.equal(
+    (neighborSceneRow as SceneRow & { anchor_source_item_id?: string }).anchor_source_item_id,
+    "ASF::SLC-BURST::ANCHOR-62",
+  );
+
+  // Also ensure an unanchored row marked s1_esd_asf_neighbor never leaks without anchor_source_item_id.
+  const staleUnanchoredNeighbor = {
+    ...neighborSceneRow,
+    scene_id: "S1A_135524_IW1_20250502T000005_VV_E764-BURST",
+    product_id: "S1A_135524_IW1_20250502T000005_VV_E764-BURST",
+    product_key: "S1A_135524_IW1_20250502T000005_VV_E764-BURST",
+    file_name: "S1A_135524_IW1_20250502T000005_VV_E764-BURST.tiff",
+    native_metadata: { scene_id: "S1A_135524_IW1_20250502T000005_VV_E764-BURST" },
+    s1_esd_asf_neighbor: true,
+    anchor_source_item_id: "",
+  } as SceneRow;
+
+  const planCalls: Record<string, unknown>[] = [];
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      coreRestore: async () => coreSnapshot(null),
+      gacosPlan: async (payload) => {
+        planCalls.push(payload);
+        return {
+          ok: true,
+          plan: {
+            prepared_batch_id: "prepared-gacos-selected-esd",
+            plan_fingerprint_sha256: "c".repeat(64),
+          },
+          report: { valid: true, has_errors: false, issues: [] },
+        };
+      },
+      gacosSubmitRequest: async (request) => ({
+        ok: true,
+        task_id: request.task_id,
+        records: [],
+        request_groups: [
+          {
+            item_id: "gacos-item-1",
+            dates: ["2025-05-02"],
+            hour: 0,
+            minute: 0,
+            bbox: [100.0, 20.0, 100.8, 20.9],
+          },
+        ],
+        task_status: "completed",
+        submitted_count: 1,
+        application_completed: true,
+        manual_action_required: false,
+        automatic_retry_allowed: false,
+        message: "GACOS request submitted",
+      }),
+    },
+  });
+
+  try {
+    const outcome = await executeCompanionGacosRequest({
+      outputRoot: "/tmp/s1-burst-selected-esd",
+      batchId: "batch-s1-burst-selected-esd",
+      selectionScope: "selected",
+      itemIds: [
+        anchorScene.scene_id,
+        neighborItem.product_id,
+        staleUnanchoredNeighbor.scene_id,
+      ],
+      scenes: [anchorScene, neighborSceneRow, staleUnanchoredNeighbor],
+      extentMode: "scene_coverage",
+      envelopeScenes: true,
+      studyAreaName: "S1 Burst ESD AOI",
+      studyAreaBbox: { west: 100.0, south: 20.0, east: 100.8, north: 20.5, crs: "EPSG:4326" },
+      extraS1EsdBursts: [neighborItem],
+    });
+    assert.equal(outcome.ok, true);
+    assert.equal(planCalls.length, 1);
+    assert.equal(planCalls[0]?.source_kind, "online_selected");
+
+    const snapshotScenes = planCalls[0]?.scenes as Array<Record<string, unknown>>;
+    assert.ok(Array.isArray(snapshotScenes) && snapshotScenes.length === 3);
+
+    const markedSnapshots = snapshotScenes.filter((s) => s.s1_esd_asf_neighbor === true);
+    assert.equal(markedSnapshots.length, 1);
+    for (const s of markedSnapshots) {
+      assert.equal(s.scene_id, neighborItem.product_id);
+      assert.equal(typeof s.anchor_source_item_id, "string");
+      assert.ok((s.anchor_source_item_id as string).trim().length > 0);
+      assert.equal(s.anchor_source_item_id, "ASF::SLC-BURST::ANCHOR-62");
+    }
+
+    const extraScenes = planCalls[0]?.extra_scenes as Array<Record<string, unknown>>;
+    assert.equal(extraScenes.length, 1);
+    assert.equal(extraScenes[0]?.anchor_source_item_id, "ASF::SLC-BURST::ANCHOR-62");
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
