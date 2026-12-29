@@ -600,6 +600,34 @@ fn download_direct_validated_with_slot_gate<'a, F>(
 where
     F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
 {
+    download_direct_validated_with_slot_gate_and_facade(
+        params,
+        auth,
+        resign_url,
+        url_allowlist,
+        redirect_host_allowlist,
+        slot_gate,
+        DirectTransferFacade::global(),
+        on_phase,
+        validator,
+    )
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn download_direct_validated_with_slot_gate_and_facade<'a, F>(
+    params: DirectBridgeParams<'_>,
+    auth: &TransferAuth,
+    resign_url: Option<Box<dyn FnOnce() -> Result<String, String> + 'a>>,
+    url_allowlist: Option<HostAllowlistFn>,
+    redirect_host_allowlist: Option<HostAllowlistFn>,
+    slot_gate: &Arc<DirectBridgeSlotGate>,
+    facade: &DirectTransferFacade,
+    on_phase: &(dyn Fn(DirectBridgeTransferPhase) + Sync),
+    validator: F,
+) -> Result<DirectTransferResult, DirectTransferError>
+where
+    F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
+{
     let effective_allow_loopback = check_host_allowlist(
         params.app_data_dir,
         params.url,
@@ -790,46 +818,54 @@ where
             return;
         }
 
-        // Retry path after a failed verification: drop the verify permit BEFORE
-        // reacquiring a network slot so lock ordering stays strictly acyclic.
-        let (old_verify_guard, was_verifying, needs_network) = {
-            let mut holders = slot_holders_for_progress
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let was_verifying = holders.verifying_emitted || holders.verify_guard.is_some();
-            let old_verify = if was_verifying {
-                holders.verifying_emitted = false;
-                holders.verify_guard.take()
-            } else {
-                None
+        if p.preparing_retry {
+            // Retry handoff emitted strictly BEFORE `HttpTransfer` acquires any
+            // HTTP domain permit or builds a request. Drop the verify permit
+            // first and reacquire the bridge network slot here so global lock
+            // ordering stays strictly `bridge network slot -> HTTP domain permit`.
+            let (old_verify_guard, was_verifying, needs_network) = {
+                let mut holders = slot_holders_for_progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let was_verifying = holders.verifying_emitted || holders.verify_guard.is_some();
+                let old_verify = if was_verifying {
+                    holders.verifying_emitted = false;
+                    holders.verify_guard.take()
+                } else {
+                    None
+                };
+                let needs_network = holders.network_guard.is_none();
+                (old_verify, was_verifying, needs_network)
             };
-            let needs_network = holders.network_guard.is_none();
-            (old_verify, was_verifying, needs_network)
-        };
-        drop(old_verify_guard);
-        if needs_network {
-            match slot_gate_for_progress.acquire_network_slot(&cancelled, &paused) {
-                Ok(guard) => {
-                    let mut holders = slot_holders_for_progress
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    holders.network_guard = Some(guard);
-                    drop(holders);
-                    if was_verifying {
-                        on_phase(DirectBridgeTransferPhase::Downloading);
+            drop(old_verify_guard);
+            if needs_network {
+                match slot_gate_for_progress.acquire_network_slot(&cancelled, &paused) {
+                    Ok(guard) => {
+                        let mut holders = slot_holders_for_progress
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        holders.network_guard = Some(guard);
+                        drop(holders);
+                        if was_verifying {
+                            on_phase(DirectBridgeTransferPhase::Downloading);
+                        }
                     }
-                }
-                Err(err) => {
-                    if err.paused && !err.cancelled {
-                        retry_paused_for_progress.store(true, Ordering::Release);
-                    } else {
-                        verify_cancelled_for_progress.store(true, Ordering::Release);
+                    Err(err) => {
+                        if err.paused && !err.cancelled {
+                            retry_paused_for_progress.store(true, Ordering::Release);
+                        } else {
+                            verify_cancelled_for_progress.store(true, Ordering::Release);
+                        }
                     }
-                    return;
                 }
             }
+            return;
         }
 
+        // `BodyStarted` / `Progress` / `ThroughputStalled` may execute while an
+        // HTTP domain permit is held, so never block on `acquire_network_slot`
+        // here (the bridge slot is already held from initial admission or from
+        // `PreparingRetry`).
         last_observed_for_progress.store(p.bytes_completed, Ordering::Relaxed);
         if let Some(ref snap) = ext_snapshot {
             if p.stalled || last_progress_push.elapsed() >= Duration::from_millis(250) {
@@ -907,7 +943,6 @@ where
         validator(&mut f, staging_file_path)
     };
 
-    let facade = DirectTransferFacade::global();
     let res = match resign_url {
         Some(resign_fn) => facade.transfer_validated_with_resign(
             &req,
@@ -1726,12 +1761,13 @@ mod tests {
         let task_id = recorded.task_id;
 
         // Server serves corrupt bytes on GET #1 (causing SHA-256 mismatch after
-        // EnterVerifying), then pauses the task right as GET #2 arrives so Attempt 2's
-        // `BodyStarted` hits `acquire_network_slot` while paused.
+        // EnterVerifying). While Attempt 1 is verifying, a helper holds the sole
+        // network slot so Attempt 2 blocks inside `PreparingRetry`'s
+        // `acquire_network_slot` BEFORE sending GET #2, then pauses the task.
+        let get_count = Arc::new(AtomicU64::new(0));
+        let get_count_srv = Arc::clone(&get_count);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         let addr = listener.local_addr().expect("local addr");
-        let svc_for_srv = Arc::clone(&service);
-        let task_id_for_srv = task_id.clone();
         let corrupt_for_srv = corrupt_payload.clone();
         let valid_for_srv = valid_payload.clone();
         thread::spawn(move || {
@@ -1748,28 +1784,6 @@ mod tests {
                 } else {
                     &valid_for_srv
                 };
-                if !req_str.starts_with("HEAD ") && get_idx == 1 {
-                    let rev = svc_for_srv
-                        .task_overview()
-                        .expect("task overview before pause")
-                        .queue
-                        .into_iter()
-                        .find(|t| t.task_id == task_id_for_srv)
-                        .expect("task row before pause")
-                        .revision;
-                    svc_for_srv
-                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
-                            task_id: task_id_for_srv.clone(),
-                            expected_revision: rev,
-                            command: insar_core::StoreTaskCommand {
-                                kind: insar_core::TaskStateCommandKind::PauseTask,
-                                item_ids: vec![],
-                            },
-                            event_id: "evt-retry-pause-1".to_owned(),
-                            occurred_at: "2026-12-30T00:00:00Z".to_owned(),
-                        })
-                        .expect("pause task on retry GET #2");
-                }
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
                     payload.len()
@@ -1778,6 +1792,7 @@ mod tests {
                 if !req_str.starts_with("HEAD ") {
                     let _ = stream.write_all(payload);
                     get_idx += 1;
+                    get_count_srv.fetch_add(1, Ordering::Relaxed);
                 }
                 let _ = stream.flush();
                 if get_idx >= 2 {
@@ -1790,7 +1805,65 @@ mod tests {
         let staging = deterministic_staging_path_for(&dest, &task_id, "RETRY_PAUSE_ITEM");
         let part_file = insar_download::part_path(&staging);
         let gate = DirectBridgeSlotGate::new(1, 1);
+        let (tx_verifying, rx_verifying) = std::sync::mpsc::channel::<()>();
+        let gate_helper = Arc::clone(&gate);
+        let svc_helper = Arc::clone(&service);
+        let task_id_helper = task_id.clone();
+        let part_file_helper = part_file.clone();
+        let helper = thread::spawn(move || {
+            rx_verifying
+                .recv_timeout(Duration::from_secs(10))
+                .expect("attempt 1 must enter verifying");
+            // Occupy the sole network slot while attempt 1 finishes verifying and
+            // retries into `PreparingRetry`.
+            let held_net = gate_helper
+                .acquire_network_slot(&|| false, &|| false)
+                .expect("acquire sole network slot during verifying");
+            // Wait until attempt 1 holds the verify slot during its backoff,
+            // then drops it as attempt 2 blocks inside `PreparingRetry`'s
+            // `acquire_network_slot`.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut saw_verify_slot = false;
+            while Instant::now() < deadline {
+                let snap = gate_helper.snapshot();
+                if snap.1 > 0 {
+                    saw_verify_slot = true;
+                } else if saw_verify_slot && snap == (1, 0) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                saw_verify_slot,
+                "expected attempt 1 to hold verify slot before PreparingRetry"
+            );
+            // Stage an empty `.part` marker to verify the PAUSED unwind path
+            // preserves `.part` artifacts instead of deleting them.
+            let _ = fs::write(&part_file_helper, b"");
+            let rev = svc_helper
+                .task_overview()
+                .expect("task overview before pause")
+                .queue
+                .into_iter()
+                .find(|t| t.task_id == task_id_helper)
+                .expect("task row before pause")
+                .revision;
+            svc_helper
+                .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                    task_id: task_id_helper,
+                    expected_revision: rev,
+                    command: insar_core::StoreTaskCommand {
+                        kind: insar_core::TaskStateCommandKind::PauseTask,
+                        item_ids: vec![],
+                    },
+                    event_id: "evt-retry-pause-1".to_owned(),
+                    occurred_at: "2026-12-30T00:00:00Z".to_owned(),
+                })
+                .expect("pause task during PreparingRetry slot wait");
+            drop(held_net);
+        });
 
+        let tx_verifying = Mutex::new(Some(tx_verifying));
         let err = {
             let _guard = ActiveExternalTransferGuard::enter(
                 Arc::clone(&service),
@@ -1822,15 +1895,27 @@ mod tests {
                 None,
                 None,
                 &gate,
-                &|_| {},
+                &move |phase| {
+                    if phase == DirectBridgeTransferPhase::Verifying {
+                        if let Some(tx) = tx_verifying.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                },
                 |_, _| Ok(()),
             )
             .expect_err("retry pause must unwind cleanly with PAUSED error")
         };
+        helper.join().expect("helper thread join");
 
         assert!(err.paused, "expected paused=true, got {err:?}");
         assert!(!err.cancelled, "expected cancelled=false, got {err:?}");
         assert_eq!(err.code, "PAUSED");
+        assert_eq!(
+            get_count.load(Ordering::Relaxed),
+            1,
+            "GET #2 must not be dispatched when paused during PreparingRetry"
+        );
         assert_eq!(gate.snapshot(), (0, 0), "no leaked slots after retry pause");
         assert!(
             part_file.exists(),
@@ -1900,6 +1985,295 @@ mod tests {
         assert_eq!(done.bytes_written, valid_payload.len() as u64);
         assert_eq!(gate.snapshot(), (0, 0));
         let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_checksum_retry_reacquires_bridge_slot_before_domain_permit() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_lock_order_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let corrupt_payload = vec![0x33u8; 8192];
+        let valid_payload = vec![0x44u8; 8192];
+        let valid_sha = sha256_hex(&valid_payload);
+        let addr = spawn_sequence_http_server(vec![corrupt_payload, valid_payload.clone()]);
+        let dest = tmp.join("lock_order.bin");
+
+        let tracker = Arc::new(insar_download::HostConcurrencyTracker::default());
+        let facade =
+            DirectTransferFacade::new().with_host_concurrency_tracker(Arc::clone(&tracker));
+        let gate = DirectBridgeSlotGate::new(1, 1);
+        let observed = Arc::new(Mutex::new(Vec::<(
+            DirectBridgeTransferPhase,
+            (usize, usize),
+            u8,
+        )>::new()));
+        let observed_cb = Arc::clone(&observed);
+        let gate_cb = Arc::clone(&gate);
+        let tracker_cb = Arc::clone(&tracker);
+
+        let res = download_direct_validated_with_slot_gate_and_facade(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{addr}/lock_order.bin"),
+                dest: &dest,
+                domain_profile: DomainProfile::CdseCopernicus,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(valid_payload.len() as u64),
+                checksum: Some(ExpectedChecksum::new("sha256", &valid_sha).expect("valid sha256")),
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "LOCK_ORDER_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &facade,
+            &move |phase| {
+                observed_cb.lock().unwrap().push((
+                    phase,
+                    gate_cb.snapshot(),
+                    tracker_cb.profile_active_connections(DomainProfile::CdseCopernicus),
+                ));
+            },
+            |_, _| Ok(()),
+        )
+        .expect("retry with CDSE domain profile must succeed");
+
+        assert_eq!(res.bytes_written, valid_payload.len() as u64);
+        let trace = observed.lock().unwrap();
+        let phases: Vec<DirectBridgeTransferPhase> = trace.iter().map(|(p, _, _)| *p).collect();
+        assert_eq!(
+            phases,
+            vec![
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Completed,
+            ],
+            "unexpected phase trace: {trace:?}"
+        );
+        // First Verifying must release both bridge network slot and domain permit.
+        assert_eq!(trace[1].1 .0, 0);
+        assert_eq!(
+            trace[1].2, 0,
+            "HTTP domain permit must be released before EnterVerifying: {trace:?}"
+        );
+        // Retry Downloading (from PreparingRetry) must reacquire bridge network
+        // slot strictly BEFORE acquiring any HTTP domain permit.
+        assert_eq!(trace[2].1, (1, 0));
+        assert_eq!(
+            trace[2].2, 0,
+            "bridge network slot must be reacquired before HTTP domain permit on retry: {trace:?}"
+        );
+        assert_eq!(gate.snapshot(), (0, 0));
+        assert_eq!(
+            tracker.profile_active_connections(DomainProfile::CdseCopernicus),
+            0
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn spawn_delayed_sequence_http_server(
+        responses: Vec<(Vec<u8>, Duration)>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let mut get_idx = 0usize;
+            for stream_res in listener.incoming().take(responses.len() * 3 + 2) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut stream, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let (payload, delay) = &responses[get_idx.min(responses.len() - 1)];
+                if !req_str.starts_with("HEAD ") && !delay.is_zero() {
+                    thread::sleep(*delay);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !req_str.starts_with("HEAD ") {
+                    let _ = stream.write_all(payload);
+                    get_idx += 1;
+                }
+                let _ = stream.flush();
+                if get_idx >= responses.len() {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn concurrent_post_checksum_retries_and_new_admissions_cannot_deadlock() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_no_abba_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // Exact AB-BA deadlock scenario from PR #263 review:
+        // CDSE starts with a 2-connection domain permit cap while the bridge
+        // allows 4 concurrent network slots. 2 transfers fail checksum and retry
+        // while 4 newly admitted transfers hold all 4 bridge slots and contend
+        // for the 2 CDSE domain permits. Strict `bridge slot -> domain permit`
+        // ordering ensures all 6 complete without deadlocking.
+        let tracker = Arc::new(insar_download::HostConcurrencyTracker::default());
+        let facade = Arc::new(
+            DirectTransferFacade::new().with_host_concurrency_tracker(Arc::clone(&tracker)),
+        );
+        let gate = DirectBridgeSlotGate::new(4, 2);
+
+        let corrupt_payload = vec![0x77u8; 8192];
+        let valid_payload = vec![0x88u8; 8192];
+        let valid_sha = sha256_hex(&valid_payload);
+
+        let (tx_verifying, rx_verifying) = std::sync::mpsc::channel::<()>();
+        let mut retry_handles = Vec::new();
+        for idx in 0..2usize {
+            let addr = spawn_delayed_sequence_http_server(vec![
+                (corrupt_payload.clone(), Duration::ZERO),
+                (valid_payload.clone(), Duration::from_millis(20)),
+            ]);
+            let tmp_c = tmp.clone();
+            let gate_c = Arc::clone(&gate);
+            let facade_c = Arc::clone(&facade);
+            let sha_c = valid_sha.clone();
+            let expected_len = valid_payload.len() as u64;
+            let tx_c = Mutex::new(Some(tx_verifying.clone()));
+            retry_handles.push(thread::spawn(move || {
+                let dest = tmp_c.join(format!("retry_{idx}.bin"));
+                download_direct_validated_with_slot_gate_and_facade(
+                    DirectBridgeParams {
+                        app_data_dir: &tmp_c,
+                        url: &format!("http://{addr}/retry_{idx}.bin"),
+                        dest: &dest,
+                        domain_profile: DomainProfile::CdseCopernicus,
+                        max_bytes: 1024 * 1024,
+                        expected_size: Some(expected_len),
+                        checksum: Some(
+                            ExpectedChecksum::new("sha256", &sha_c).expect("valid sha256"),
+                        ),
+                        strict_part_context: false,
+                        allow_loopback: true,
+                        timeout_secs: 30,
+                        context_tag: "ABBA_RETRY",
+                        host_allowlist_fn: None,
+                        cancel_flag: None,
+                    },
+                    &TransferAuth::None,
+                    None,
+                    None,
+                    None,
+                    &gate_c,
+                    &facade_c,
+                    &move |phase| {
+                        if phase == DirectBridgeTransferPhase::Verifying {
+                            if let Some(tx) = tx_c.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    },
+                    |_, _| Ok(()),
+                )
+                .expect("retrying transfer must succeed without deadlock")
+            }));
+        }
+        drop(tx_verifying);
+
+        // Wait for both retrying transfers to release their bridge slots into Verifying.
+        for _ in 0..2 {
+            rx_verifying
+                .recv_timeout(Duration::from_secs(10))
+                .expect("both retrying transfers must enter verifying");
+        }
+
+        // Immediately admit 4 new transfers that fill all 4 bridge network slots
+        // and hold CDSE's 2 domain permits across the retries' 1s backoff window
+        // so both retries overlap directly with all 4 new admissions.
+        let mut new_handles = Vec::new();
+        for idx in 0..4usize {
+            let addr = spawn_delayed_sequence_http_server(vec![(
+                valid_payload.clone(),
+                Duration::from_millis(1300),
+            )]);
+            let tmp_c = tmp.clone();
+            let gate_c = Arc::clone(&gate);
+            let facade_c = Arc::clone(&facade);
+            let sha_c = valid_sha.clone();
+            let expected_len = valid_payload.len() as u64;
+            new_handles.push(thread::spawn(move || {
+                let dest = tmp_c.join(format!("new_{idx}.bin"));
+                download_direct_validated_with_slot_gate_and_facade(
+                    DirectBridgeParams {
+                        app_data_dir: &tmp_c,
+                        url: &format!("http://{addr}/new_{idx}.bin"),
+                        dest: &dest,
+                        domain_profile: DomainProfile::CdseCopernicus,
+                        max_bytes: 1024 * 1024,
+                        expected_size: Some(expected_len),
+                        checksum: Some(
+                            ExpectedChecksum::new("sha256", &sha_c).expect("valid sha256"),
+                        ),
+                        strict_part_context: false,
+                        allow_loopback: true,
+                        timeout_secs: 30,
+                        context_tag: "ABBA_NEW",
+                        host_allowlist_fn: None,
+                        cancel_flag: None,
+                    },
+                    &TransferAuth::None,
+                    None,
+                    None,
+                    None,
+                    &gate_c,
+                    &facade_c,
+                    &|_| {},
+                    |_, _| Ok(()),
+                )
+                .expect("new transfer must succeed without deadlock")
+            }));
+        }
+
+        for h in retry_handles {
+            let res = h.join().expect("retry thread must not panic");
+            assert_eq!(res.bytes_written, valid_payload.len() as u64);
+        }
+        for h in new_handles {
+            let res = h.join().expect("new admission thread must not panic");
+            assert_eq!(res.bytes_written, valid_payload.len() as u64);
+        }
+        assert_eq!(gate.snapshot(), (0, 0), "all bridge slots must be released");
+        assert_eq!(
+            tracker.profile_active_connections(DomainProfile::CdseCopernicus),
+            0,
+            "all HTTP domain permits must be released"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

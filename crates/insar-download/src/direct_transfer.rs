@@ -53,6 +53,7 @@ pub struct DirectTransferProgress {
     pub domain_profile: DomainProfile,
     pub stalled: bool,
     pub entering_verifying: bool,
+    pub preparing_retry: bool,
 }
 
 /// Successful completion metadata returned by [`DirectTransferFacade`].
@@ -585,6 +586,7 @@ impl DirectTransferFacade {
                             domain_profile,
                             stalled: false,
                             entering_verifying: false,
+                            preparing_retry: false,
                         });
                     }
                     TransferUpdate::Progress(p) => {
@@ -616,6 +618,7 @@ impl DirectTransferFacade {
                                 domain_profile,
                                 stalled: false,
                                 entering_verifying: false,
+                                preparing_retry: false,
                             });
                             pending_delta = 0;
                             reported_once = true;
@@ -643,6 +646,7 @@ impl DirectTransferFacade {
                             domain_profile,
                             stalled: true,
                             entering_verifying: false,
+                            preparing_retry: false,
                         });
                         pending_delta = 0;
                     }
@@ -666,6 +670,25 @@ impl DirectTransferFacade {
                             domain_profile,
                             stalled: false,
                             entering_verifying: true,
+                            preparing_retry: false,
+                        });
+                    }
+                    TransferUpdate::PreparingRetry { attempt } => {
+                        ema_bps = 0.0;
+                        window_bytes = 0;
+                        window_started = Instant::now();
+                        pending_delta = 0;
+                        progress(DirectTransferProgress {
+                            bytes_completed: prev_bytes,
+                            delta_bytes: 0,
+                            total_bytes: last_total_bytes.or(req.expected_size),
+                            bytes_per_second: 0.0,
+                            attempt,
+                            disk_staging_mode: engine_ref.last_disk_staging_mode(),
+                            domain_profile,
+                            stalled: false,
+                            entering_verifying: false,
+                            preparing_retry: true,
                         });
                     }
                     TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
@@ -687,6 +710,7 @@ impl DirectTransferFacade {
                     domain_profile,
                     stalled: false,
                     entering_verifying: false,
+                    preparing_retry: false,
                 });
             }
 
@@ -1284,12 +1308,18 @@ mod tests {
             2,
             "expected EnterVerifying on both attempt 1 and attempt 2: {events:?}"
         );
-        let retry_downloading = events[verifying_indices[0] + 1..verifying_indices[1]]
+        let retry_slice = &events[verifying_indices[0] + 1..verifying_indices[1]];
+        let prep_idx = retry_slice
             .iter()
-            .any(|p| !p.entering_verifying && p.attempt >= 2);
+            .position(|p| p.preparing_retry && p.attempt >= 2)
+            .expect("expected preparing_retry event before retry attempt body starts");
+        let body_idx = retry_slice
+            .iter()
+            .position(|p| !p.entering_verifying && !p.preparing_retry && p.attempt >= 2)
+            .expect("expected non-verifying retry progress after preparing_retry");
         assert!(
-            retry_downloading,
-            "expected non-verifying retry progress between verifying phases: {events:?}"
+            prep_idx < body_idx,
+            "preparing_retry must fire strictly before retry BodyStarted/Progress: {events:?}"
         );
         assert_eq!(
             verifying_indices[1],
