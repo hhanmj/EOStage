@@ -373,6 +373,21 @@ export function DesktopTitlebar({
     [downloadTasks]
   );
 
+  const derivedActiveDownloadCount = useMemo(
+    () =>
+      groupedDownloadTasks.filter((group) => {
+        const status = effectiveGroupStatus(group);
+        return status === "running" || status === "queued";
+      }).length,
+    [groupedDownloadTasks]
+  );
+
+  const resolvedActiveDownloadCount = useMemo(() => {
+    if (groupedDownloadTasks.length === 0) return 0;
+    const safeProp = Number.isFinite(activeDownloadCount) ? Math.max(0, Math.floor(activeDownloadCount)) : 0;
+    return Math.min(safeProp, derivedActiveDownloadCount);
+  }, [activeDownloadCount, derivedActiveDownloadCount, groupedDownloadTasks.length]);
+
   const previewTasks = useMemo(() => {
     const priority = (s: ApplicationTask["status"]) =>
       s === "running" ? 0 : s === "queued" ? 1 : s === "paused" ? 2 : s === "failed" ? 3 : 4;
@@ -382,7 +397,7 @@ export function DesktopTitlebar({
   }, [groupedDownloadTasks]);
 
   const showDownloadTrigger = Boolean(
-    onOpenDownloadCenter || onOpenDownloadDrawer || activeDownloadCount > 0 || groupedDownloadTasks.length > 0
+    onOpenDownloadCenter || onOpenDownloadDrawer || resolvedActiveDownloadCount > 0 || groupedDownloadTasks.length > 0
   );
 
   const lastTitlebarMaximizeAtRef = useRef<number>(0);
@@ -921,20 +936,20 @@ export function DesktopTitlebar({
                 setDownloadPopoverOpen((prev) => !prev);
               }}
               title={
-                activeDownloadCount > 0
-                  ? t("shell.titlebar.downloadTriggerActiveTooltip", { active: activeDownloadCount })
+                resolvedActiveDownloadCount > 0
+                  ? t("shell.titlebar.downloadTriggerActiveTooltip", { active: resolvedActiveDownloadCount })
                   : t("shell.titlebar.downloadTriggerIdleTooltip", { total: groupedDownloadTasks.length })
               }
               className={cn(
                 "flex h-[23px] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                activeDownloadCount > 0
+                resolvedActiveDownloadCount > 0
                   ? "border border-transparent bg-[#ebf3ff] text-[#2563eb] hover:bg-[#dbeafe] dark:bg-[#172554]/50 dark:text-[#60a5fa]"
                   : "border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] text-[#52525b] hover:bg-white hover:text-[#18181b] dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#a1a1aa] dark:hover:text-white"
               )}
             >
-              <Download className={cn("h-3 w-3 shrink-0", activeDownloadCount > 0 && "animate-bounce")} />
+              <Download className={cn("h-3 w-3 shrink-0", resolvedActiveDownloadCount > 0 && "animate-bounce")} />
               <span className="font-mono tabular-nums min-w-[2ch] text-center">
-                {activeDownloadCount > 0 ? activeDownloadCount : groupedDownloadTasks.length}
+                {resolvedActiveDownloadCount > 0 ? resolvedActiveDownloadCount : groupedDownloadTasks.length}
               </span>
             </button>
 
@@ -956,12 +971,12 @@ export function DesktopTitlebar({
                   <div className="flex items-center gap-2">
                     <h3 className="text-xs font-semibold">{t("shell.titlebar.downloadPopoverTitle")}</h3>
                     <span className="rounded-full bg-sp-hover px-1.5 py-0.2 font-mono text-xs text-sp-text-muted">
-                      {activeDownloadCount > 0
-                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: activeDownloadCount, total: groupedDownloadTasks.length })
+                      {resolvedActiveDownloadCount > 0
+                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: resolvedActiveDownloadCount, total: groupedDownloadTasks.length })
                         : t("shell.titlebar.downloadPopoverTotalCount", { total: groupedDownloadTasks.length })}
                     </span>
                   </div>
-                  <p className="text-xs text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
+                  <p className="text-xs text-pretty text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
                     {t("shell.titlebar.downloadPopoverSubtitle")}
                   </p>
                 </div>

@@ -1571,11 +1571,36 @@ fn agent_20_thinking_question_workspace_sync_and_aoi_set_contracts_round_trip() 
         serde_json::from_value(serde_json::json!({
             "run_id": "run-1",
             "question_zh": "请选择哨兵1号产品级别",
-            "options": [{"label_zh": "SLC (干涉测量)", "value": "SLC", "recommended": true}]
+            "options": [{
+                "label_zh": "SLC (干涉测量)",
+                "value": "SLC",
+                "recommended": true,
+                "description_zh": "保留复数相位，可用于 InSAR 形变测量"
+            }]
         }))
         .unwrap();
     assert!(question.validate().is_ok());
     assert_eq!(question.options.len(), 1);
+    assert_eq!(
+        question.options[0].description_zh.as_deref(),
+        Some("保留复数相位，可用于 InSAR 形变测量")
+    );
+    let oversized_desc = "长".repeat(201);
+    let oversized: insar_core::AgentQuestionOption = serde_json::from_value(serde_json::json!({
+        "label_zh": "GRD",
+        "value": "GRD",
+        "description_zh": oversized_desc
+    }))
+    .unwrap();
+    assert!(oversized.validate().is_err());
+    assert!(
+        serde_json::from_value::<insar_core::AgentQuestionOption>(serde_json::json!({
+            "label_zh": "GRD",
+            "value": "GRD",
+            "unknown_field": "nope"
+        }))
+        .is_err()
+    );
 
     let sync: insar_core::AgentWorkspaceSyncPayload = serde_json::from_value(serde_json::json!({
         "run_id": "run-1", "action": "open_panel", "tab": "map"

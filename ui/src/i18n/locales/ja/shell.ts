@@ -529,7 +529,7 @@ export const shell: Messages["shell"] = {
     downloadPopoverTitle: "ダウンロードセンター",
     downloadPopoverActiveCount: "{active} 件実行中 / {total}",
     downloadPopoverTotalCount: "計 {total} 件",
-    downloadPopoverSubtitle: "リアルタイム転送概要（サイドパネルまたは全体表示）",
+    downloadPopoverSubtitle: "リアルタイム転送状況とダウンロードキュー",
     downloadPopoverSideDrawer: "ドロワー表示",
     downloadPopoverEmpty: "アクティブなダウンロードはありません",
     enterDownloadCenter: "ダウンロードセンターへ",

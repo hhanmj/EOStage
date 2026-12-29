@@ -15,6 +15,12 @@ description: "Glacier surface elevation change, 3D DEM coregistration, and geode
 
 详尽 `xDEM` 可运行代码流程见 [references/xdem-glacier-mass-balance.md](references/xdem-glacier-mass-balance.md)。
 
+## Known Limitations
+
+- Nuth-Kaab 3D DEM coregistration requires an adequate fraction of snow-free, vegetation-free stable bedrock; heavy forest canopy or extensive glacier cover degrades shift estimates.
+- C-band and X-band radar DEMs (SRTM, TanDEM-X) penetrate dry snow and firn by several meters, introducing systematic elevation bias relative to optical or laser altimetry DEMs.
+- Geodetic mass-balance conversion relies on assumed glacier bulk density (typically `850 +/- 60 kg/m3`), which can fail over short intervals (<5 years) or surge-type glaciers.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for local xDEM processing or for DEM tiles on public mirrors; Earthdata-hosted tiles use the NASA Earthdata credentials configured in desktop settings when a source asks for them.

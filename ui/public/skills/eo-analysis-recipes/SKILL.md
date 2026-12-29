@@ -168,6 +168,12 @@ Pair these recipes with EOStage's currently registered Earth Engine tools (`gee_
 
 Enforce all five scientific negative guardrails before execution: no unscaled Landsat C2 DN, no scene-only `CLOUDY_PIXEL_PERCENTAGE` claimed as pixel masking, no S1 dB-domain linear averaging, no silent downsampling or fabricated empty-collection stats, and no unbounded `getInfo()` or unnecessary Drive export when direct chunked download handles it.
 
+## Known Limitations
+
+- Cloud GEE recipes depend on active GEE quotas and memory limits; high-resolution exports over large AOIs may require `tileScale` tuning or spatial tiling to avoid user-memory timeouts.
+- Prebuilt spectral and SAR recipes assume standard collection scaling and QA bit definitions that can change across new sensor processing baselines (e.g., Sentinel-2 Baseline 04.00 or Landsat C2).
+- Local GeoTIFF recipes assume inputs are already co-registered, share a common CRS/grid, and separate `0.0` from declared `NoData`.
+
 ## Boundaries
 
 - **Auth prerequisites**: The 83 Google Earth Engine recipes require Earth Engine OAuth credentials and a configured Cloud project; the 16 local GeoTIFF recipes need no credentials.

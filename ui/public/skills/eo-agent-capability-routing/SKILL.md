@@ -58,6 +58,12 @@ Before invoking any `gee_*` analysis, export, or `open_geodata_query` call dispa
 4. **No silent degradation or fabricated empty statistics (`GEE_EMPTY_OR_SILENT_DEGRADE`)**: Never silently enable `bestEffort` or fabricate metrics when `scene_count == 0`; report empty results honestly or disclose any parameter relaxation explicitly.
 5. **No unbounded `getInfo()` or unnecessary Drive export (`GEE_UNBOUNDED_GETINFO_OR_DRIVE_EXPORT`)**: Block mapped/looped or large pixel-array `getInfo()`, and route `tile_safe` `<= 64`-chunk exports through direct `gee_chunked_download` (Float32 GeoTIFF) instead of forcing Google Drive.
 
+## Known Limitations
+
+- Capability routing inspects declared tool contracts and credential readiness, which cannot foresee transient upstream provider outages, rate limits, or per-scene archive gaps before execution.
+- Natural-language prompts with ambiguous AOIs, mixed sensor levels, or implicit physical units still require explicit user clarification before committing compute or transfer jobs.
+- Routing rules alone do not validate output raster quality; downstream deliverables must still pass `geo_inspect` and physical guardrail checks.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; this is a planning and capability-matching procedure over the tools the host already exposes.

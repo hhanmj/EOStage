@@ -1694,6 +1694,7 @@ export type AgentQuestionOption = {
   label_zh: string;
   value: string;
   recommended?: boolean;
+  description_zh?: string | null;
 };
 
 export type AgentQuestionStatus = "waiting" | "answered" | "dismissed" | "superseded" | "cancelled";

@@ -527,7 +527,7 @@ export const shell = {
     downloadPopoverTitle: "下载中心",
     downloadPopoverActiveCount: "{active} 进行中 / {total}",
     downloadPopoverTotalCount: "共 {total} 项",
-    downloadPopoverSubtitle: "实时传输概览，可展开侧弹窗或进入完整中心",
+    downloadPopoverSubtitle: "实时传输概览与下载队列",
     downloadPopoverSideDrawer: "侧弹窗查看",
     downloadPopoverEmpty: "当前无活跃下载",
     enterDownloadCenter: "进入下载中心",
