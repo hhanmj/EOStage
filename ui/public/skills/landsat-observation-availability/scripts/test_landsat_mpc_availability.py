@@ -107,6 +107,53 @@ class LandsatMpcAvailabilityTests(unittest.TestCase):
         self.assertEqual(lma.main(["--check-clear-count-gate"]), 2)
         self.assertEqual(lma.main(["--check-clear-count-gate", "--gee-configured"]), 0)
 
+    def test_pagination_continues_below_page_limit_and_flags_max_pages_truncation(self) -> None:
+        pages = {
+            None: {
+                "features": [{"id": "LC08_P1_1"}, {"id": "LC08_P1_2"}],
+                "links": [{"rel": "next", "body": {"token": "tok2"}}],
+            },
+            "tok2": {
+                "features": [{"id": "LC08_P2_1"}, {"id": "LC08_P2_2"}],
+                "links": [{"rel": "next", "body": {"token": "tok3"}}],
+            },
+            "tok3": {
+                "features": [{"id": "LC08_P3_1"}, {"id": "LC08_P3_2"}],
+                "links": [],
+            },
+        }
+
+        def paged_search(payload: dict) -> dict:
+            return pages[payload.get("token")]
+
+        # Gateway caps pages at 2 features (< page_limit=250) with rel="next": must fetch all 3 pages
+        full = lma.query_window_scene_count(
+            bbox=[10.0, 10.0, 11.0, 11.0],
+            mission="landsat-8",
+            datetime_range="2022-01-01T00:00:00Z/2022-12-31T23:59:59Z",
+            search_fn=paged_search,
+            page_limit=250,
+            max_pages=5,
+        )
+        self.assertEqual(full["count"], 6)
+        self.assertEqual(full["pages_fetched"], 3)
+        self.assertFalse(full["truncated"])
+
+        # Hitting max_pages while next_token remains must flag truncated=True and emit warning
+        capped = lma.run_annual_availability(
+            bbox=[10.0, 10.0, 11.0, 11.0],
+            start_year=2022,
+            end_year=2022,
+            missions=["landsat-8"],
+            search_fn=paged_search,
+            page_limit=250,
+            max_pages=2,
+        )
+        self.assertTrue(capped["truncated"])
+        self.assertEqual(capped["truncated_windows"], ["landsat-8:2022"])
+        self.assertTrue(any("max_pages=2" in w for w in capped["warnings"]))
+        self.assertEqual(capped["total_archive_scene_count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

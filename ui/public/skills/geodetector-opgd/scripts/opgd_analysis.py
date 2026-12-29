@@ -117,6 +117,13 @@ def t_two_sided_p(t_stat: float, df: float) -> float:
     return min(1.0, max(0.0, _reg_inc_beta(0.5 * df, 0.5, x)))
 
 
+def _format_sig(val: float, sig: int = 8) -> float:
+    """Format a finite float with scale-safe significant digits so small SI values never zero out."""
+    if not math.isfinite(val) or val == 0.0:
+        return 0.0
+    return float(f"{val:.{sig}g}")
+
+
 def noncentral_f_sf(x: float, df1: float, df2: float, nc: float) -> float:
     """Upper-tail survival function P(F' >= x) for non-central F(df1, df2, nc)."""
     if x <= 0.0:
@@ -127,22 +134,31 @@ def noncentral_f_sf(x: float, df1: float, df2: float, nc: float) -> float:
         return f_sf(x, df1, df2)
     if _SCIPY_STATS is not None:
         return float(_SCIPY_STATS.ncf.sf(x, df1, df2, nc))
-    # Exact Poisson-weighted mixture of central beta CDFs for I_y(df1/2 + j, df2/2).
-    y = (df1 * x) / (df1 * x + df2)
+    # For extreme non-centrality (half_nc > 2e6), use Patnaik's matched central-F approximation
+    # so runtime stays O(1) while preserving tail accuracy.
     half_nc = 0.5 * nc
+    if half_nc > 2_000_000.0:
+        scale = (df1 + nc) / df1
+        df_star = ((df1 + nc) ** 2) / (df1 + 2.0 * nc)
+        return f_sf(x / scale, df_star, df2)
+
+    # Exact Poisson-weighted survival sum using 1 - I_y(a, b) = I_{1-y}(b, a) to avoid
+    # catastrophic cancellation near p = 0.
+    one_minus_y = df2 / (df1 * x + df2)
     # Start summation around Poisson mode for numerical stability at large nc.
     k0 = int(math.floor(half_nc))
     log_w0 = -half_nc + k0 * math.log(half_nc) - math.lgamma(k0 + 1)
     w0 = math.exp(log_w0)
-    cdf = w0 * _reg_inc_beta(0.5 * df1 + k0, 0.5 * df2, y)
+    sf = w0 * _reg_inc_beta(0.5 * df2, 0.5 * df1 + k0, one_minus_y)
 
-    # Walk upward from k0 + 1
+    # Scale upward loop ceiling dynamically with Poisson std sqrt(half_nc)
+    max_up = max(500, int(16.0 * math.sqrt(half_nc)) + 100)
     w = w0
-    for j in range(k0 + 1, k0 + 500):
+    for j in range(k0 + 1, k0 + max_up + 1):
         w *= half_nc / j
         if w < 1e-15:
             break
-        cdf += w * _reg_inc_beta(0.5 * df1 + j, 0.5 * df2, y)
+        sf += w * _reg_inc_beta(0.5 * df2, 0.5 * df1 + j, one_minus_y)
 
     # Walk downward from k0 - 1
     w = w0
@@ -150,9 +166,9 @@ def noncentral_f_sf(x: float, df1: float, df2: float, nc: float) -> float:
         w *= (j + 1) / half_nc
         if w < 1e-15:
             break
-        cdf += w * _reg_inc_beta(0.5 * df1 + j, 0.5 * df2, y)
+        sf += w * _reg_inc_beta(0.5 * df2, 0.5 * df1 + j, one_minus_y)
 
-    return min(1.0, max(0.0, 1.0 - cdf))
+    return min(1.0, max(0.0, sf))
 
 
 def _weighted_fisher_jenks_edges(values: np.ndarray, k: int, max_bins: int = 128) -> np.ndarray | None:
@@ -345,13 +361,15 @@ def factor_detector(
         "valid": True,
         "q": round(q, 6),
         "_q_raw": q,
+        "_ssw_raw": ssw,
+        "_sst_raw": sst,
         "f_stat": round(f_val, 6) if math.isfinite(f_val) else None,
         "lambda": round(lam, 6),
         "df1": df1,
         "df2": df2,
         "p_value": round(p_val, 8),
-        "ssw": round(ssw, 6),
-        "sst": round(sst, 6),
+        "ssw": _format_sig(ssw, 8),
+        "sst": _format_sig(sst, 8),
         "n": n,
         "n_strata": num_strata,
         "min_stratum_count": min_count,
@@ -394,7 +412,7 @@ def optimize_discretization(
             }
             candidates.append(rec)
             if fd["valid"]:
-                if best is None or fd["q"] > best["factor"]["q"]:
+                if best is None or fd["_q_raw"] > best["factor"]["_q_raw"]:
                     best = {
                         "method": method,
                         "k": k,
@@ -550,23 +568,40 @@ def ecological_detector(
             f1, f2 = names[i], names[j]
             r1, r2 = factor_results[f1], factor_results[f2]
             n1, n2 = int(r1["n"]), int(r2["n"])
-            ssw1, ssw2 = float(r1["ssw"]), float(r2["ssw"])
+            ssw1 = float(r1.get("_ssw_raw", r1["ssw"]))
+            ssw2 = float(r2.get("_ssw_raw", r2["ssw"]))
             df1, df2 = max(n1 - 1, 1), max(n2 - 1, 1)
             if method == "wang_ssw_ratio":
-                # Upper-tail F = [N1*(N2-1)*SSW1] / [N2*(N1-1)*SSW2], testing whether
-                # factor_1 vs factor_2 have significantly different spatial variance explanations.
-                num = n1 * df2 * max(ssw1, ssw2)
-                den = n2 * df1 * min(ssw1, ssw2)
-                f_val = (num / den) if den > 0.0 else float("inf")
-                p_val = f_sf(f_val, float(df1), float(df2))
+                # Keep each factor's (n, df, ssw) coupled when ordering numerator >= denominator:
+                # F = [N_num * df_den * SSW_num] / [N_den * df_num * SSW_den] ~ F(df_num, df_den).
+                term1 = n1 * df2 * ssw1
+                term2 = n2 * df1 * ssw2
+                if term1 == 0.0 and term2 == 0.0:
+                    num_df, den_df = df1, df2
+                    f_val = 1.0
+                    p_val = f_sf(f_val, float(num_df), float(den_df))
+                elif term1 >= term2:
+                    num_df, den_df = df1, df2
+                    f_val = (term1 / term2) if term2 > 0.0 else float("inf")
+                    p_val = f_sf(f_val, float(num_df), float(den_df))
+                else:
+                    num_df, den_df = df2, df1
+                    f_val = (term2 / term1) if term1 > 0.0 else float("inf")
+                    p_val = f_sf(f_val, float(num_df), float(den_df))
                 tail = "upper_tail_max_over_min_ssw"
             else:
-                q1, q2 = float(r1["q"]), float(r2["q"])
-                # Explicit variance-explained ratio (1 - min(q)) / (1 - max(q))
-                num = max(1.0 - min(q1, q2), 1e-15)
-                den = max(1.0 - max(q1, q2), 1e-15)
-                f_val = num / den
-                p_val = f_sf(f_val, float(df1), float(df2))
+                q1 = float(r1.get("_q_raw", r1["q"]))
+                q2 = float(r2.get("_q_raw", r2["q"]))
+                # Explicit unexplained-variance ratio (1 - q_low) / (1 - q_high) with matched dfs
+                unexp1 = max(1.0 - q1, 1e-15)
+                unexp2 = max(1.0 - q2, 1e-15)
+                if unexp1 >= unexp2:
+                    num_df, den_df = df1, df2
+                    f_val = unexp1 / unexp2
+                else:
+                    num_df, den_df = df2, df1
+                    f_val = unexp2 / unexp1
+                p_val = f_sf(f_val, float(num_df), float(den_df))
                 tail = "upper_tail_unexplained_ratio"
             rows.append(
                 {
@@ -575,8 +610,8 @@ def ecological_detector(
                     "method": method,
                     "tail": tail,
                     "alpha": alpha,
-                    "df1": df1,
-                    "df2": df2,
+                    "df1": num_df,
+                    "df2": den_df,
                     "f_stat": round(f_val, 6) if math.isfinite(f_val) else None,
                     "p_value": round(p_val, 8),
                     "significant": bool(p_val < alpha),
@@ -833,7 +868,7 @@ def run_opgd_from_records(
             warnings.append(f"{col}: no valid discretization met min_stratum_size={min_stratum_size}")
             continue
         fd = opt["selected"]["factor"]
-        selected_q[col] = float(fd.pop("_q_raw", fd["q"]))
+        selected_q[col] = float(fd.get("_q_raw", fd["q"]))
         factor_outputs[col] = fd
         selected_strata[col] = opt["labels"]
 
@@ -846,7 +881,7 @@ def run_opgd_from_records(
         if not fd["valid"]:
             warnings.append(f"{col}: rejected by factor detector ({fd['reason']})")
             continue
-        selected_q[col] = float(fd.pop("_q_raw", fd["q"]))
+        selected_q[col] = float(fd.get("_q_raw", fd["q"]))
         factor_outputs[col] = fd
         selected_strata[col] = labels
 
@@ -859,6 +894,11 @@ def run_opgd_from_records(
         method=ecological_method,
         alpha=alpha,
     )
+
+    # Strip internal unrounded float64 fields only after all four detectors finish
+    for fd in factor_outputs.values():
+        for internal_key in ("_q_raw", "_ssw_raw", "_sst_raw"):
+            fd.pop(internal_key, None)
 
     return {
         "ok": True,

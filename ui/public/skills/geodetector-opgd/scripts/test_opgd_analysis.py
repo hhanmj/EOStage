@@ -155,6 +155,73 @@ class OpgdAnalysisTests(unittest.TestCase):
         self.assertTrue(any(r["disp"] == 0.0 for r in recs))
         self.assertTrue(all(r["disp"] != -9999.0 for r in recs))
 
+    def test_small_magnitude_mintpy_meters_per_year_noise_never_false_triggers_ecological(self) -> None:
+        rng = np.random.default_rng(123)
+        n = 50
+        y = rng.normal(-0.002, 0.00008, size=n)
+        f1 = rng.uniform(0.0, 1.0, size=n)
+        f2 = rng.uniform(0.0, 1.0, size=n)
+        records = [
+            {"vel_m_yr": f"{y[i]:.9f}", "f1": f"{f1[i]:.6f}", "f2": f"{f2[i]:.6f}"}
+            for i in range(n)
+        ]
+        res = opgd.run_opgd_from_records(
+            records,
+            target_col="vel_m_yr",
+            continuous_factors=["f1", "f2"],
+            ecological_method="wang_ssw_ratio",
+            confirm_clean=True,
+        )
+        self.assertTrue(res["ok"])
+        for col in ("f1", "f2"):
+            fd = res["factor_detector"][col]
+            self.assertGreater(fd["ssw"], 0.0)
+            self.assertGreater(fd["sst"], 0.0)
+            self.assertNotIn("_q_raw", fd)
+            self.assertNotIn("_ssw_raw", fd)
+            self.assertNotIn("_sst_raw", fd)
+        eco = res["ecological_detector"][0]
+        self.assertIsNotNone(eco["f_stat"])
+        self.assertGreater(eco["p_value"], 0.05)
+        self.assertFalse(eco["significant"])
+
+    def test_ecological_detector_unequal_n_keeps_df_paired_with_ssw(self) -> None:
+        factors = {
+            "small_n": {"n": 10, "ssw": 1.0, "_ssw_raw": 1.0, "q": 0.5, "_q_raw": 0.5},
+            "large_n": {"n": 50, "ssw": 40.0, "_ssw_raw": 40.0, "q": 0.2, "_q_raw": 0.2},
+        }
+        eco = opgd.ecological_detector(factors, method="wang_ssw_ratio", alpha=0.05)[0]
+        # large_n has larger N*df_other*SSW: (50 * 9 * 40) / (10 * 49 * 1) = 36.734694, df=(49, 9)
+        expected_f = (50 * 9 * 40.0) / (10 * 49 * 1.0)
+        self.assertAlmostEqual(eco["f_stat"], expected_f, places=5)
+        self.assertEqual(eco["df1"], 49)
+        self.assertEqual(eco["df2"], 9)
+        self.assertTrue(eco["significant"])
+
+        # Equal zero SSW must return F=1.0 rather than inf
+        zero_factors = {
+            "a": {"n": 20, "ssw": 0.0, "_ssw_raw": 0.0, "q": 1.0, "_q_raw": 1.0},
+            "b": {"n": 20, "ssw": 0.0, "_ssw_raw": 0.0, "q": 1.0, "_q_raw": 1.0},
+        }
+        zero_eco = opgd.ecological_detector(zero_factors, method="wang_ssw_ratio", alpha=0.05)[0]
+        self.assertEqual(zero_eco["f_stat"], 1.0)
+        self.assertFalse(zero_eco["significant"])
+
+    def test_noncentral_f_pure_python_fallback_at_large_nc(self) -> None:
+        saved_scipy = opgd._SCIPY_STATS
+        try:
+            opgd._SCIPY_STATS = None
+            p_large = opgd.noncentral_f_sf(5_000_000.0, 2.0, 97.0, 2_000_000.0)
+            self.assertLess(p_large, 1e-12)
+            # Extreme non-centrality path (half_nc > 2e6)
+            p_extreme = opgd.noncentral_f_sf(20_000_000.0, 2.0, 97.0, 10_000_000.0)
+            self.assertLess(p_extreme, 1e-12)
+            # Small x at large nc must still yield upper-tail probability close to 1.0
+            p_nonsig = opgd.noncentral_f_sf(1.0, 2.0, 97.0, 20_000.0)
+            self.assertGreater(p_nonsig, 0.99)
+        finally:
+            opgd._SCIPY_STATS = saved_scipy
+
 
 if __name__ == "__main__":
     unittest.main()

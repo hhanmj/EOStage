@@ -284,15 +284,23 @@ def query_window_scene_count(
     search_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     page_limit: int = 250,
     max_pages: int = 20,
-) -> int:
-    """Count matching Landsat Collection 2 L2 scenes for one (mission, year) window."""
+) -> dict[str, Any]:
+    """Count matching Landsat Collection 2 L2 scenes for one (mission, year) window.
+
+    Continues paging whenever a `rel="next"` token is present (regardless of whether
+    a gateway caps page size below `page_limit`), and reports `truncated=True` if a
+    next token remains after `max_pages` or repeats cyclically.
+    """
     fetcher = search_fn or post_stac_search
     query_filter: dict[str, Any] = {"platform": {"eq": mission}}
     if max_cloud is not None:
         query_filter["eo:cloud_cover"] = {"lte": float(max_cloud)}
 
     seen_ids: set[str] = set()
+    seen_tokens: set[str] = set()
     token: str | None = None
+    pages_fetched = 0
+    truncated = False
     for _ in range(max_pages):
         payload: dict[str, Any] = {
             "collections": [LANDSAT_COLLECTION],
@@ -308,6 +316,7 @@ def query_window_scene_count(
         if token:
             payload["token"] = token
         page = fetcher(payload)
+        pages_fetched += 1
         features = page.get("features") or []
         for feat in features:
             if not isinstance(feat, dict):
@@ -325,10 +334,21 @@ def query_window_scene_count(
                 if isinstance(link_body, dict) and isinstance(link_body.get("token"), str):
                     next_token = link_body["token"]
                     break
-        if not next_token or len(features) < page_limit:
+        if not next_token:
             break
+        if next_token in seen_tokens:
+            truncated = True
+            break
+        seen_tokens.add(next_token)
         token = next_token
-    return len(seen_ids)
+    else:
+        if token is not None:
+            truncated = True
+    return {
+        "count": len(seen_ids),
+        "pages_fetched": pages_fetched,
+        "truncated": truncated,
+    }
 
 
 def run_annual_availability(
@@ -339,6 +359,8 @@ def run_annual_availability(
     max_cloud: float | None = None,
     aoi_geom: dict[str, Any] | None = None,
     search_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    page_limit: int = 250,
+    max_pages: int = 20,
 ) -> dict[str, Any]:
     """Run pruned annual archive_scene_count audit across Landsat 4-9."""
     if len(bbox) != 4:
@@ -351,17 +373,27 @@ def run_annual_availability(
     per_year: dict[int, dict[str, int]] = {
         year: {m: 0 for m in plan["missions"]} for year in range(start_year, end_year + 1)
     }
+    truncated_windows: list[str] = []
+    warnings: list[str] = []
 
     for win in plan["windows"]:
-        count = query_window_scene_count(
+        win_res = query_window_scene_count(
             bbox=[min_lon, min_lat, max_lon, max_lat],
             mission=win["mission"],
             datetime_range=win["datetime"],
             max_cloud=max_cloud,
             aoi_geom=aoi_geom,
             search_fn=search_fn,
+            page_limit=page_limit,
+            max_pages=max_pages,
         )
-        per_year[win["year"]][win["mission"]] = count
+        per_year[win["year"]][win["mission"]] = int(win_res["count"])
+        if win_res["truncated"]:
+            label = f"{win['mission']}:{win['year']}"
+            truncated_windows.append(label)
+            warnings.append(
+                f"{label}: STAC pagination reached max_pages={max_pages} with a remaining next token; count is a lower bound"
+            )
 
     rows: list[dict[str, Any]] = []
     grand_total = 0
@@ -383,6 +415,9 @@ def run_annual_availability(
         "metric": "archive_scene_count",
         "is_derived_statistics": True,
         "is_clear_observation_count": False,
+        "truncated": bool(truncated_windows),
+        "truncated_windows": truncated_windows,
+        "warnings": warnings,
         "bbox_wgs84": [min_lon, min_lat, max_lon, max_lat],
         "polygon_filtered": aoi_geom is not None,
         "max_cloud_cover_pct": max_cloud,
