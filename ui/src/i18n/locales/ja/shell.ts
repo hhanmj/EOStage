@@ -925,6 +925,7 @@ export const shell: Messages["shell"] = {
     dragRecent: "最近",
     dragFolderFallback: "フォルダー",
     dragMoveInto: "「{name}」へ移動",
+    viewAllInHistory: "履歴で全 {total} 件を表示",
   },
   about: {
     updateUnsupported: "現在の実行環境ではオンライン更新チェックに対応していません。",

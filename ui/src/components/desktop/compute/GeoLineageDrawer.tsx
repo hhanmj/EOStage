@@ -4,14 +4,19 @@ import {
   Copy,
   Download,
   FileCode2,
+  FolderOpen,
   GitBranch,
+  Package,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   X,
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
+import { revealLocalDirectory } from "../../../lib/bridge.ts";
+import { formatBridgeErrorValue } from "../../../lib/bridgeErrorFormat.ts";
 import {
+  computeExportLineageBundle,
   computeExportReproScript,
   computeReadRunManifest,
   computeReadWorkspaceLineage,
@@ -21,6 +26,7 @@ import {
   middleTruncatePath,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type {
+  LineageBundleExportResult,
   LineageVerifyView,
   ReproScriptExportView,
   RunManifestView,
@@ -32,6 +38,25 @@ export interface GeoLineageDrawerProps {
   workspaceId: string | null;
   initialRunId?: string | null;
   onClose: () => void;
+}
+
+function formatLineageError(err: unknown): string {
+  if (err instanceof Error) {
+    const withMeta = err as Error & { code?: unknown; context?: unknown };
+    if (typeof withMeta.code === "string" && withMeta.code.trim()) {
+      const base = formatBridgeErrorValue(withMeta);
+      const ctx = typeof withMeta.context === "string" ? withMeta.context.trim() : "";
+      return ctx && !base.includes(ctx) ? `${base} (${ctx})` : base;
+    }
+    return err.message;
+  }
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    const base = formatBridgeErrorValue(record);
+    const ctx = typeof record.context === "string" ? record.context.trim() : "";
+    return ctx && !base.includes(ctx) ? `${base} (${ctx})` : base;
+  }
+  return String(err);
 }
 
 export function GeoLineageDrawer({
@@ -49,14 +74,20 @@ export function GeoLineageDrawer({
   const [verifying, setVerifying] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
   const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [bundleResult, setBundleResult] = useState<LineageBundleExportResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedBundlePath, setCopiedBundlePath] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lineageSeqRef = useRef(0);
   const manifestSeqRef = useRef(0);
   const verifySeqRef = useRef(0);
   const exportSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
+  const bundleExportSeqRef = useRef(0);
+  const copyScriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyBundleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const resetTransientOperations = useCallback(() => {
     lineageSeqRef.current += 1;
@@ -64,10 +95,20 @@ export function GeoLineageDrawer({
     verifySeqRef.current += 1;
     exportSeqRef.current += 1;
     saveSeqRef.current += 1;
+    bundleExportSeqRef.current += 1;
+    if (copyScriptTimerRef.current !== null) {
+      clearTimeout(copyScriptTimerRef.current);
+      copyScriptTimerRef.current = null;
+    }
+    if (copyBundleTimerRef.current !== null) {
+      clearTimeout(copyBundleTimerRef.current);
+      copyBundleTimerRef.current = null;
+    }
     setLoading(false);
     setVerifying(false);
     setExporting(false);
     setSaving(false);
+    setExportingBundle(false);
   }, []);
 
   const loadLineage = useCallback(
@@ -128,6 +169,8 @@ export function GeoLineageDrawer({
     setRepro(null);
     setVerifyView(null);
     setSavedPath(null);
+    setBundleResult(null);
+    setCopiedBundlePath(false);
     setError(null);
     setSelectedRunId(initialRunId ?? null);
     void loadLineage(initialRunId ?? null);
@@ -228,7 +271,13 @@ export function GeoLineageDrawer({
     try {
       await navigator.clipboard?.writeText(scriptText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyScriptTimerRef.current !== null) {
+        clearTimeout(copyScriptTimerRef.current);
+      }
+      copyScriptTimerRef.current = setTimeout(() => {
+        copyScriptTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       // Clipboard may be unavailable in headless test environments.
     }
@@ -249,11 +298,75 @@ export function GeoLineageDrawer({
       if (reqId !== saveSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
-          error: err instanceof Error ? err.message : String(err),
+          error: formatLineageError(err),
         }),
       );
     } finally {
       if (reqId === saveSeqRef.current) setSaving(false);
+    }
+  };
+
+  const handleExportBundle = async () => {
+    if (!workspaceId) return;
+    const reqId = ++bundleExportSeqRef.current;
+    setExportingBundle(true);
+    setBundleResult(null);
+    setCopiedBundlePath(false);
+    setError(null);
+    try {
+      const res = await computeExportLineageBundle(workspaceId, null);
+      if (reqId !== bundleExportSeqRef.current) return;
+      if (!res.cancelled && res.out_dir) {
+        setBundleResult(res);
+      }
+    } catch (err) {
+      if (reqId !== bundleExportSeqRef.current) return;
+      setError(
+        t("agent.geoCompute.failClosedError", {
+          error: formatLineageError(err),
+        }),
+      );
+    } finally {
+      if (reqId === bundleExportSeqRef.current) setExportingBundle(false);
+    }
+  };
+
+  const handleCopyBundlePath = async () => {
+    const outDir = bundleResult?.out_dir;
+    if (!outDir) return;
+    try {
+      await navigator.clipboard?.writeText(outDir);
+      setCopiedBundlePath(true);
+      if (copyBundleTimerRef.current !== null) {
+        clearTimeout(copyBundleTimerRef.current);
+      }
+      copyBundleTimerRef.current = setTimeout(() => {
+        copyBundleTimerRef.current = null;
+        setCopiedBundlePath(false);
+      }, 1800);
+    } catch {
+      // Clipboard may be unavailable in headless test environments.
+    }
+  };
+
+  const handleOpenBundleFolder = async () => {
+    const outDir = bundleResult?.out_dir;
+    if (!outDir) return;
+    try {
+      const res = await revealLocalDirectory(outDir);
+      if (!res.ok && res.error) {
+        setError(
+          t("agent.geoCompute.failClosedError", {
+            error: res.error,
+          }),
+        );
+      }
+    } catch (err) {
+      setError(
+        t("agent.geoCompute.failClosedError", {
+          error: formatLineageError(err),
+        }),
+      );
     }
   };
 
@@ -473,7 +586,7 @@ export function GeoLineageDrawer({
                       <FileCode2 className="h-3.5 w-3.5 text-sp-accent" />
                       {t("agent.geoCompute.reproScriptHeading")}
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => void handleExportRepro()}
@@ -485,6 +598,18 @@ export function GeoLineageDrawer({
                         {exporting
                           ? t("agent.geoCompute.exportingRepro")
                           : t("agent.geoCompute.exportReproBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportBundle()}
+                        disabled={exportingBundle || loading}
+                        data-testid="geo-lineage-export-bundle-btn"
+                        className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                      >
+                        <Package className="h-3 w-3" />
+                        {exportingBundle
+                          ? t("agent.geoCompute.exportingBundle")
+                          : t("agent.geoCompute.exportBundleBtn")}
                       </button>
                       {scriptText && (
                         <>
@@ -528,6 +653,49 @@ export function GeoLineageDrawer({
                       {t("agent.geoCompute.savedReproNotice", {
                         path: middleTruncatePath(savedPath),
                       })}
+                    </div>
+                  )}
+
+                  {bundleResult?.out_dir && (
+                    <div
+                      className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-2.5 py-1.5 text-xs text-sp-success-text"
+                      data-testid="geo-lineage-bundle-notice"
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono"
+                        title={bundleResult.out_dir}
+                      >
+                        {t("agent.geoCompute.bundleSavedNotice", {
+                          count: bundleResult.entry_count,
+                          path: middleTruncatePath(bundleResult.out_dir),
+                        })}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBundlePath()}
+                          data-testid="geo-lineage-bundle-copy-path-btn"
+                          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                        >
+                          {copiedBundlePath ? (
+                            <Check className="h-3 w-3 text-sp-success-text" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {copiedBundlePath
+                            ? t("agent.geoCompute.bundleCopiedPathBtn")
+                            : t("agent.geoCompute.bundleCopyPathBtn")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenBundleFolder()}
+                          data-testid="geo-lineage-bundle-open-folder-btn"
+                          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                        >
+                          <FolderOpen className="h-3 w-3" />
+                          {t("agent.geoCompute.bundleOpenFolderBtn")}
+                        </button>
+                      </div>
                     </div>
                   )}
 

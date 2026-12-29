@@ -28,6 +28,7 @@ import type {
   QuicklookDataUrlView,
   ReproScriptExportView,
   ReproScriptSaveResult,
+  LineageBundleExportResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
@@ -889,6 +890,39 @@ export async function computeSaveReproScript(
     cancelled: false,
     destination: exported.filename,
     bytes_written: exported.python_script.length,
+  };
+}
+
+export async function computeExportLineageBundle(
+  workspaceId: string,
+  runId?: string | null,
+  outputDir?: string | null,
+): Promise<LineageBundleExportResult> {
+  const { isTauri, agent } = resolveBridgeState();
+  if (agent?.computeExportLineageBundle) {
+    return agent.computeExportLineageBundle(workspaceId, runId ?? null, outputDir ?? null);
+  }
+  assertNotTauriFallback(isTauri, "computeExportLineageBundle");
+  const entries = mockStore.lineageByWorkspace.get(workspaceId) ?? [];
+  const filtered = runId ? entries.filter((e) => e.run_id === runId) : entries;
+  if (filtered.length === 0) {
+    throw new Error(`No lineage entries found for workspace ${workspaceId}`);
+  }
+  const baseDir = outputDir?.trim() || `/tmp/eostage-lineage-${workspaceId}`;
+  return {
+    ok: true,
+    cancelled: false,
+    workspace_id: workspaceId,
+    run_id: runId ?? null,
+    out_dir: baseDir,
+    prov_jsonld_path: `${baseDir}/provenance/prov.jsonld`,
+    stac_processing_path: `${baseDir}/provenance/stac_processing.json`,
+    repro_manifest_path: `${baseDir}/repro_manifest.json`,
+    mounts_example_path: `${baseDir}/mounts.example.json`,
+    reproduce_py_path: `${baseDir}/reproduce.py`,
+    reproduce_sh_path: `${baseDir}/reproduce.sh`,
+    copied_scripts: filtered.map((e) => e.script.rel_path),
+    entry_count: filtered.length,
   };
 }
 

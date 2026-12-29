@@ -925,6 +925,7 @@ export const shell: Messages["shell"] = {
     dragRecent: "Recent",
     dragFolderFallback: "Folder",
     dragMoveInto: "Move into “{name}”",
+    viewAllInHistory: "View all {total} in History",
   },
   about: {
     updateUnsupported: "Online update checks are not supported in the current environment.",

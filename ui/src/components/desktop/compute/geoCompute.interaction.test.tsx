@@ -601,3 +601,111 @@ test("GeoLineageDrawer uses independent operation generations and never strands 
   await Promise.resolve();
   assert.match(getByTestId("geo-lineage-chain-badge").textContent ?? "", /Verified|已验证|検証済み/i);
 });
+
+test("GeoLineageDrawer exports PROV-O / STAC lineage bundle with path feedback and copy/open-folder affordances", async () => {
+  const exportedCalls: Array<{ workspaceId: string; runId: string | null }> = [];
+  const revealedDirs: string[] = [];
+  let copiedText = "";
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedText = text;
+      },
+    },
+  });
+
+  const entry = {
+    ...SAMPLE_ENTRY,
+    workspace_id: "ws-bundle",
+    lineage_entry_id: "lin-bundle-01",
+    run_id: "run-bundle-01",
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      revealLocalDirectory: async (path: string) => {
+        revealedDirs.push(path);
+        return { ok: true };
+      },
+    },
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-bundle",
+        entries: [entry],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async (_ws: string, runId: string) => ({
+        workspace_id: "ws-bundle",
+        run_id: runId,
+        manifest: { run_id: runId },
+        lineage_entry: entry,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async (workspaceId: string, runId?: string | null) => {
+        exportedCalls.push({ workspaceId, runId: runId ?? null });
+        return {
+          ok: true,
+          cancelled: false,
+          workspace_id: workspaceId,
+          run_id: runId ?? null,
+          out_dir: "/exports/eostage-lineage-ws-bundle",
+          prov_jsonld_path: "/exports/eostage-lineage-ws-bundle/provenance/prov.jsonld",
+          stac_processing_path: "/exports/eostage-lineage-ws-bundle/provenance/stac_processing.json",
+          repro_manifest_path: "/exports/eostage-lineage-ws-bundle/repro_manifest.json",
+          mounts_example_path: "/exports/eostage-lineage-ws-bundle/mounts.example.json",
+          reproduce_py_path: "/exports/eostage-lineage-ws-bundle/reproduce.py",
+          reproduce_sh_path: "/exports/eostage-lineage-ws-bundle/reproduce.sh",
+          copied_scripts: ["scripts/slope.py"],
+          entry_count: 1,
+        };
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  try {
+    const { container, getByTestId } = render(
+      <I18nProvider>
+        <GeoLineageDrawer
+          open={true}
+          workspaceId="ws-bundle"
+          initialRunId="run-bundle-01"
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("geo-lineage-export-bundle-btn"));
+    });
+
+    fireEvent.click(getByTestId("geo-lineage-export-bundle-btn"));
+
+    await waitFor(() => {
+      const notice = getByTestId("geo-lineage-bundle-notice");
+      assert.match(notice.textContent ?? "", /eostage-lineage-ws-bundle/);
+      assert.match(notice.textContent ?? "", /1/);
+    });
+    assert.deepEqual(exportedCalls, [{ workspaceId: "ws-bundle", runId: null }]);
+    assert.equal(container.querySelectorAll("a[download]").length, 0);
+
+    fireEvent.click(getByTestId("geo-lineage-bundle-copy-path-btn"));
+    await waitFor(() => {
+      assert.equal(copiedText, "/exports/eostage-lineage-ws-bundle");
+    });
+
+    fireEvent.click(getByTestId("geo-lineage-bundle-open-folder-btn"));
+    await waitFor(() => {
+      assert.deepEqual(revealedDirs, ["/exports/eostage-lineage-ws-bundle"]);
+    });
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+  }
+});
