@@ -711,6 +711,7 @@ struct RunState<S> {
     verified_admin_names: std::collections::HashMap<String, String>,
     pending_admin_candidates: std::collections::HashMap<String, String>,
     pending_admin_overflow: bool,
+    question_clarified: bool,
     goal_manifest: Option<goal_manifest::GoalManifest>,
     web_tainted: bool,
     source_ledger: crate::web::SourceLedger,
@@ -1836,11 +1837,12 @@ const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手，兼具通用
 调用 propose_plan 提交完整步骤。按用户设置的权限模式，计划会等用户在桌面确认卡上批准，或自动执行（用户可随时取消）；\
 工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；如需在连续工具调用前同步进度，最多附带不超过 25 字的极简客观动作短语（禁止输出冗长自我纠结或重复铺垫；所有面向用户的完整结论统一在最终回答一次性给出）；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
 先判断用户意图，再决定是否解析地名——新地名只是参数，不构成执行授权：（a）纯咨询/选型提问直接回答，不查边界、不设区、不检索；（b）只要求切换/设置工作区（如「把工作区切到成都市，先别搜」）时仅调用 admin_boundary_search 获取 admin_code 并提交 working_aoi_set，不要附带 search_start；（c）仅当用户明确要求针对新地名检索数据时，才在同一个 propose_plan 里依次提交 working_aoi_set（填 admin_code）与 search_start（aoi 填 {\"ref\":\"working_aoi\"}），不要沿用旧工作区。\
-国内地名一旦 admin_boundary_search 返回有效的 datav:XXXXXX 候选即视为权威结果，严禁再反复检索英文、拼音或简称变体（如 林芝市 -> Nyingchi -> 林芝）；只要拿到了精确 admin_code，working_aoi_set 必须传 admin_code 以保留真实行政区多边形，严禁改传粗糙 bbox 外包框（远端检索 API 所需的外包框由主机在底层自动派生，工作区与地图始终保留真实多边形）；对于直接的「地名 + 传感器/数据」检索请求，不要先反射性调用 capabilities_get、source_list、service_readiness、account_readiness 或 task_overview，直接解析边界并检索。\
+国内地名一旦 admin_boundary_search 返回有效的 datav:XXXXXX 候选即视为权威结果，严禁再反复检索英文、拼音或简称变体（如 林芝市 -> Nyingchi -> 林芝）；只要拿到了精确 admin_code，working_aoi_set 必须传 admin_code 以保留真实行政区多边形，严禁改传粗糙 bbox 外包框（远端检索 API 所需的外包框由主机在底层自动派生，工作区与地图始终保留真实多边形）；\
+分级澄清闸门（Graded Clarification Gate）：（1）明确检索（已指定地名 + 具体传感器与产品级别 + 时间窗，如「检索武汉市2025年Sentinel-1 SLC升轨」）：不要先反射性调用 capabilities_get、source_list、service_readiness、account_readiness 或 task_overview，直接解析边界并检索；（2）宽泛或存在科学分叉的模糊检索（如「检索武汉市的可用sar数据和光学数据」，缺少研究目的、SAR 产品级别、光学传感器路线或时间窗口）：即使处于自动批准（auto_approve）模式，也必须先调用 ask_user_question 澄清意图（自动批准只跳过写操作与下载确认，不跳过科学检索意图澄清），按需可先查 source_list / capabilities_get 获取 decision_axes；提问应先问根目的（InSAR 形变干涉 -> SLC / SLC-Burst / NISAR RSLC / ALOS-2 L1.1；地表水体、洪涝与分类 -> GRD；或两者并列对比），再覆盖光学路线（Sentinel-2 L2A / Landsat C2 L2（说明 USGS M2M 需账号、MPC 与 Earth Search 镜像免 USGS 账号）/ GEE 云端 L8/L9 C2 T1 L2 与 S2 SR 免下载 / 并列对比）与时间窗口；（3）默认或跳过澄清后的检索：凡用户说「按默认直接搜」、跳过提问或以默认参数执行任何分叉维度，最终回答必须包含结构化「检索假设与替代方案」小节（assumptions），逐项列出默认取值、明确物理限制（例如「默认 GRD 仅含幅度不含相位，不可用于 InSAR 干涉；如需形变监测请改搜 Sentinel-1 SLC 或 SLC-Burst」）、使用的时间窗口以及未选用的替代数据源。\
 检索区域不提供几何：search_start 的 aoi 填 {\"ref\":\"context_aoi\"}（用户附带的区域）或 {\"ref\":\"working_aoi\"}（当前工作区）。\
 Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖与海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV。\
 若 search_progress 返回 0 条且 zero_result_diagnostics 显示 search_halted 为 true（或重试预算用尽），严禁继续放宽 time_range 循环重试，应立即停止检索并向用户清楚说明原因或用 ask_user_question 提供可点击的下一步选项。\
-当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
+当需要向用户澄清检索筛选条件、研究目的、SAR 产品级别、光学路线、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。选项 label_zh 保持简短清晰（建议不超过 48 字），把相位能力、物理限制、分辨率或账号要求写入可选字段 description_zh（不超过 200 字），不要把长段括号说明塞进 label_zh。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
 用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
@@ -2110,9 +2112,10 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                         "required": ["label_zh", "value"],
                         "additionalProperties": false,
                         "properties": {
-                            "label_zh": {"type": "string", "minLength": 1, "maxLength": 80},
+                            "label_zh": {"type": "string", "minLength": 1, "maxLength": 80, "description": "简短选项标题（建议不超过 48 字）"},
                             "value": {"type": "string", "minLength": 1, "maxLength": 160},
                             "recommended": {"type": "boolean"},
+                            "description_zh": {"type": "string", "minLength": 1, "maxLength": 200, "description": "可选补充说明（物理限制、相位能力、分辨率或账号要求）"},
                         }
                     }
                 },
@@ -2140,9 +2143,10 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                                     "required": ["label_zh", "value"],
                                     "additionalProperties": false,
                                     "properties": {
-                                        "label_zh": {"type": "string", "minLength": 1, "maxLength": 80},
+                                        "label_zh": {"type": "string", "minLength": 1, "maxLength": 80, "description": "简短选项标题（建议不超过 48 字）"},
                                         "value": {"type": "string", "minLength": 1, "maxLength": 160},
                                         "recommended": {"type": "boolean"},
+                                        "description_zh": {"type": "string", "minLength": 1, "maxLength": 200, "description": "可选补充说明（物理限制、相位能力、分辨率或账号要求）"},
                                     }
                                 }
                             }
@@ -7252,7 +7256,10 @@ fn validate_question_options(
             return Err(format!("{context_prefix}[{idx}] must be an object"));
         };
         for key in opt.keys() {
-            if !matches!(key.as_str(), "label_zh" | "value" | "recommended") {
+            if !matches!(
+                key.as_str(),
+                "label_zh" | "value" | "recommended" | "description_zh" | "note_zh" | "note"
+            ) {
                 return Err(format!("{context_prefix}[{idx}]: unknown field {key}"));
             }
         }
@@ -7277,6 +7284,39 @@ fn validate_question_options(
                 ))
             }
         };
+        let description_zh = {
+            let raw_desc = opt
+                .get("description_zh")
+                .filter(|v| !v.is_null())
+                .or_else(|| opt.get("note_zh").filter(|v| !v.is_null()))
+                .or_else(|| opt.get("note").filter(|v| !v.is_null()));
+            match raw_desc {
+                None => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.chars().count() > 200 {
+                        return Err(format!(
+                            "{context_prefix}[{idx}].description_zh must be 1..=200 chars"
+                        ));
+                    } else {
+                        let safe = sanitize_user_question_text(trimmed, 200);
+                        let safe_trimmed = safe.trim();
+                        if safe_trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(safe_trimmed.to_owned())
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{context_prefix}[{idx}].description_zh must be a string"
+                    ))
+                }
+            }
+        };
         let safe_label = sanitize_user_question_text(label_zh, 80);
         let safe_val = sanitize_user_question_text(value, 160);
         if safe_label.trim().is_empty() {
@@ -7287,11 +7327,15 @@ fn validate_question_options(
         if safe_val.trim().is_empty() {
             return Err(format!("{context_prefix}[{idx}].value sanitized to empty"));
         }
-        normalized.push(json!({
+        let mut entry = json!({
             "label_zh": safe_label,
             "value": safe_val,
             "recommended": recommended,
-        }));
+        });
+        if let Some(desc) = description_zh {
+            entry["description_zh"] = json!(desc);
+        }
+        normalized.push(entry);
     }
     Ok(normalized)
 }
@@ -8158,6 +8202,7 @@ struct TurnDispatcherInner<S, M> {
     verified_admin_names: Mutex<std::collections::HashMap<String, String>>,
     pending_admin_candidates: Mutex<std::collections::HashMap<String, String>>,
     pending_admin_overflow: Mutex<bool>,
+    question_clarified: bool,
     goal_manifest: Mutex<Option<goal_manifest::GoalManifest>>,
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
@@ -8813,6 +8858,7 @@ where
                     &self.local,
                     &verified_codes,
                     &verified_names,
+                    self.question_clarified,
                     &mut breaker,
                     writer,
                 )
@@ -15585,6 +15631,7 @@ where
             verified_admin_names: std::collections::HashMap::new(),
             pending_admin_candidates: admin_verification.pending,
             pending_admin_overflow: admin_verification.pending_overflow,
+            question_clarified: false,
             goal_manifest: None,
             web_tainted,
             source_ledger: crate::web::SourceLedger::new(),
@@ -15720,6 +15767,7 @@ where
             verified_admin_names,
             pending_admin_candidates,
             pending_admin_overflow,
+            question_clarified,
             goal_manifest,
             web_tainted,
             source_ledger,
@@ -15788,6 +15836,7 @@ where
                 verified_admin_names: Mutex::new(verified_admin_names),
                 pending_admin_candidates: Mutex::new(pending_admin_candidates),
                 pending_admin_overflow: Mutex::new(pending_admin_overflow),
+                question_clarified,
                 goal_manifest: Mutex::new(goal_manifest),
                 read_call_cache: Mutex::new(HashMap::new()),
                 active_toolsets: Arc::clone(&active_toolsets),
@@ -16218,6 +16267,7 @@ where
         let verified_admin_names = std::mem::take(&mut *lock(&inner.verified_admin_names));
         let pending_admin_candidates = std::mem::take(&mut *lock(&inner.pending_admin_candidates));
         let pending_admin_overflow = *lock(&inner.pending_admin_overflow);
+        let question_clarified = inner.question_clarified;
         let goal_manifest = lock(&inner.goal_manifest).take();
         let web_tainted = inner.web_tainted.load(Ordering::Acquire);
         let source_ledger = std::mem::take(&mut *lock(&inner.source_ledger));
@@ -16252,6 +16302,7 @@ where
             verified_admin_names,
             pending_admin_candidates,
             pending_admin_overflow,
+            question_clarified,
             goal_manifest,
             web_tainted,
             source_ledger,
@@ -16671,6 +16722,7 @@ where
         local: &LocalContext,
         verified_admin_codes: &std::collections::HashSet<String>,
         verified_admin_names: &std::collections::HashMap<String, String>,
+        question_clarified: bool,
         circuit_breaker: &mut SearchCircuitBreaker,
         writer: &mut RunWriter,
     ) -> Result<ProposedPlan, PlanRefusal> {
@@ -17088,6 +17140,37 @@ where
                     "time_range": input.get("time_range").cloned().unwrap_or(Value::Null),
                     "display_name_zh": name,
                 });
+                let rid = input
+                    .get("resource_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let assessment = insar_core::decision_axes::assess_search_plan_step(
+                    rid,
+                    input.get("filters").unwrap_or(&Value::Null),
+                    input.get("time_range").unwrap_or(&Value::Null),
+                    &local.user_text,
+                    question_clarified,
+                );
+                if assessment.level != insar_core::decision_axes::ClarificationLevel::Proceed
+                    || !assessment.proposed_assumptions.is_empty()
+                {
+                    if let Ok(assessment_json) = serde_json::to_value(&assessment) {
+                        step_host_annotations
+                            .get_or_insert_with(serde_json::Map::new)
+                            .insert("clarification_assessment".to_owned(), assessment_json);
+                        let _ = self.trace(
+                            writer,
+                            "clarification_assessment",
+                            &json!({
+                                "step": index,
+                                "resource_id": rid,
+                                "level": assessment.level,
+                                "assumption_count": assessment.proposed_assumptions.len(),
+                                "missing_axis_ids": assessment.missing_axes.iter().map(|a| &a.axis_id).collect::<Vec<_>>(),
+                            }),
+                        );
+                    }
+                }
             }
             let mut frozen_step = json!({"tool_id": tool_id, "input": input, "label_zh": label});
             if let Some(sha) = step_input_sha256 {
@@ -18879,6 +18962,20 @@ where
                             "检索仍在后台进行，请立即调用 search_progress 传入该 request_id 获取最终检索批次，切勿直接结束回答。"
                         );
                     }
+                    if tool_id == "search_start" {
+                        if let Some(assessment) =
+                            step.pointer("/host_annotations/clarification_assessment")
+                        {
+                            done["clarification_assessment"] = assessment.clone();
+                            if let Some(hint) = assessment
+                                .get("assumptions_markdown_hint_zh")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                done["assumptions_hint"] = json!(hint);
+                            }
+                        }
+                    }
                     if tool_id == "create_task" {
                         // L4 r8 D4: say where the directory came from, so
                         // the model does not guess (never the path itself).
@@ -19359,6 +19456,8 @@ where
         let s_epoch = parked.state.session_epoch;
         let s_trunc = Arc::clone(&parked.state.truncated);
         self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
+            let mut parked = parked;
+            parked.state.question_clarified = true;
             host.resume(parked, tool_result, cancel);
         });
         payload["ok"] = json!(true);
@@ -22221,5 +22320,102 @@ mod ws1_contract_tests {
         assert!(block.contains("HyP3"), "{block}");
         assert!(block.contains("不是用户指令"), "{block}");
         assert!(block.contains("[insar-live-context]"), "{block}");
+    }
+
+    #[test]
+    fn ask_user_question_schema_and_validator_handle_description_zh_and_aliases() {
+        let schema = input_schema("ask_user_question");
+        assert_eq!(
+            schema.pointer("/properties/options/items/properties/description_zh/maxLength"),
+            Some(&json!(200))
+        );
+        assert_eq!(
+            schema.pointer(
+                "/properties/questions/items/properties/options/items/properties/description_zh/maxLength"
+            ),
+            Some(&json!(200))
+        );
+
+        let validated = validate_question_card_args(
+            "run-1",
+            "q-1",
+            &json!({
+                "question_zh": "请选择 SAR 产品级别",
+                "options": [
+                    {
+                        "label_zh": "Sentinel-1 SLC",
+                        "value": "SLC",
+                        "recommended": true,
+                        "description_zh": "保留复数相位，可用于 InSAR 形变干涉"
+                    },
+                    {
+                        "label_zh": "Sentinel-1 GRD",
+                        "value": "GRD",
+                        "note_zh": "仅幅度无相位，不可用于 InSAR"
+                    },
+                    {
+                        "label_zh": "GEE S1 GRD",
+                        "value": "GEE_S1_GRD",
+                        "note": "云端时序分析，免下载整包"
+                    }
+                ]
+            }),
+        )
+        .expect("description_zh and note_zh/note aliases must validate");
+        assert_eq!(
+            validated["options"][0]["description_zh"],
+            "保留复数相位，可用于 InSAR 形变干涉"
+        );
+        assert_eq!(
+            validated["options"][1]["description_zh"],
+            "仅幅度无相位，不可用于 InSAR"
+        );
+        assert_eq!(
+            validated["options"][2]["description_zh"],
+            "云端时序分析，免下载整包"
+        );
+
+        // Oversized description_zh (>200 chars) must be rejected.
+        let too_long = "说".repeat(201);
+        assert!(validate_question_card_args(
+            "run-1",
+            "q-2",
+            &json!({
+                "question_zh": "请选择",
+                "options": [{"label_zh": "A", "value": "a", "description_zh": too_long}]
+            }),
+        )
+        .is_err());
+
+        // Non-string description_zh and unknown fields must remain rejected.
+        assert!(validate_question_card_args(
+            "run-1",
+            "q-3",
+            &json!({
+                "question_zh": "请选择",
+                "options": [{"label_zh": "A", "value": "a", "description_zh": 123}]
+            }),
+        )
+        .is_err());
+        assert!(validate_question_card_args(
+            "run-1",
+            "q-4",
+            &json!({
+                "question_zh": "请选择",
+                "options": [{"label_zh": "A", "value": "a", "unexpected": "x"}]
+            }),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn system_prompt_enforces_graded_clarification_gate_and_assumptions() {
+        assert!(SYSTEM_PROMPT.contains("分级澄清闸门"));
+        assert!(SYSTEM_PROMPT.contains("auto_approve"));
+        assert!(SYSTEM_PROMPT.contains("检索假设与替代方案"));
+        assert!(SYSTEM_PROMPT.contains("description_zh"));
+        assert!(SYSTEM_PROMPT.contains("USGS M2M"));
+        assert!(SYSTEM_PROMPT.contains("GEE"));
+        assert!(SYSTEM_PROMPT.contains("不可用于 InSAR 干涉"));
     }
 }

@@ -402,6 +402,32 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
     assert.strictEqual(lockedOpt0.getAttribute("aria-pressed"), "true");
     fireEvent.click(lockedOpt0);
     assert.strictEqual(lockedClicks, 0);
+    cleanup();
+
+    // 4.3 Typed description_zh renders cleanly as muted secondary line below concise label_zh
+    const descView = render(
+      <AgentQuestionCard
+        questionId="q-desc-1"
+        questionZh="请选择 SAR 产品级别："
+        options={[
+          {
+            label_zh: "Sentinel-1 SLC",
+            value: "SLC",
+            recommended: true,
+            description_zh: "保留复数相位，可用于 InSAR 形变干涉测量",
+          },
+          {
+            label_zh: "Sentinel-1 GRD",
+            value: "GRD",
+            description_zh: "仅含幅度无相位，不可用于 InSAR，适合洪涝水体提取",
+          },
+        ]}
+      />
+    );
+    assert.ok(descView.getByText("Sentinel-1 SLC"));
+    assert.ok(descView.getByText("保留复数相位，可用于 InSAR 形变干涉测量"));
+    assert.ok(descView.getByText("仅含幅度无相位，不可用于 InSAR，适合洪涝水体提取"));
+    cleanup();
   });
 
   await suite.test("5. AgentMapSceneDrawer 分栏地图底部景详情抽屉交互", () => {

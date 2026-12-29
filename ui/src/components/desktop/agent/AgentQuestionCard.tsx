@@ -32,11 +32,6 @@ import type {
   AgentQuestionStatus,
 } from "@/lib/generated/v3-contracts";
 
-type OptionWithOptionalDescription = AgentQuestionOption & {
-  description_zh?: string | null;
-  description?: string | null;
-};
-
 export function isPassiveDismissQuestionOption(
   value: string,
   labelZh?: string
@@ -785,16 +780,13 @@ export function AgentQuestionCard({
             data-testid="agent-question-options"
             className="flex flex-col gap-1.5"
           >
-            {currentQuestion.options.map((rawOpt, idx) => {
-              const opt = rawOpt as OptionWithOptionalDescription;
+            {currentQuestion.options.map((opt, idx) => {
               const isSelected = qSelectedValues.includes(opt.value);
               const isKeyFocused = activeOptionIdx === idx;
               const optDesc =
                 typeof opt.description_zh === "string" && opt.description_zh.trim()
                   ? opt.description_zh.trim()
-                  : typeof opt.description === "string" && opt.description.trim()
-                    ? opt.description.trim()
-                    : null;
+                  : null;
 
               return (
                 <button
