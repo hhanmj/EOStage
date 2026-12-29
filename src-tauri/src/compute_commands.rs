@@ -1951,11 +1951,20 @@ mod tests {
         assert_eq!(err_outside.code, "COMPUTE_PATH_TRAVERSAL_REJECTED");
 
         // Sensitive system/application paths MUST be rejected.
-        for sensitive in [
+        #[cfg(unix)]
+        let sensitive_paths = [
             "/Users/alice/.ssh",
             "/Users/alice/Library/Application Support/EOStage",
             "/private/etc/ssh",
-        ] {
+        ];
+        #[cfg(windows)]
+        let sensitive_paths = [
+            r"C:\Windows\System32\config",
+            r"C:\ProgramData\EOStage",
+            r"C:\Users\alice\.ssh",
+            r"C:\Users\alice\.aws",
+        ];
+        for sensitive in sensitive_paths {
             assert_eq!(
                 validate_bundle_output_dir(sensitive).unwrap_err().code,
                 "COMPUTE_PATH_TRAVERSAL_REJECTED",
