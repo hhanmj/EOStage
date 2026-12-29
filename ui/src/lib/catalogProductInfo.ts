@@ -936,12 +936,9 @@ function parseCometLicsarScene(scene: SceneRow): CometLicsarParsedMeta | null {
 export function formatSceneRowDisplayTitle(scene: SceneRow): string {
   const licsar = parseCometLicsarScene(scene);
   if (licsar) {
-    if (licsar.suffix) {
-      return `${licsar.frameId} · ${licsar.suffix}`;
-    }
-    if (licsar.isDem) {
-      return `${licsar.frameId} · DEM`;
-    }
+    // Keep the 17-char Frame ID (e.g. `062D_05831_131313`) intact without triggering
+    // middle-ellipsis in the 440px drawer; product suffix (`cc.tif`/`unw.tif`/`diff_pha.tif`/`hgt.tif`)
+    // is rendered on the full-width third metadata line alongside the localized product label.
     return licsar.frameId;
   }
   const locale = getCurrentLocale();
@@ -1270,10 +1267,16 @@ export function buildSceneRowMetaDisplay(
   const platformRaw = resolvePlatformLabel(scene);
   const platform = platformRaw && platformRaw !== resolveReadableSourceLabel(scene) ? platformRaw : null;
   const rawLevelOrType = normalizeLevelOrType(scene);
-  const levelOrType =
+  const baseLevelOrType =
     licsar?.isDem && (!rawLevelOrType || rawLevelOrType.toUpperCase() === "GEOCODED_HGT_GEOTIFF")
       ? "DEM"
       : rawLevelOrType;
+  const levelOrType =
+    licsar?.suffix
+      ? baseLevelOrType
+        ? `${baseLevelOrType} · ${licsar.suffix}`
+        : licsar.suffix
+      : baseLevelOrType;
   const tier = detectTierForMeta(scene);
 
   const dirUpper = (

@@ -868,6 +868,7 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
     expectedPairDates: string;
     expectedDirRegex: RegExp;
     expectedPath: string;
+    expectedSuffix: string;
   }> = [
     {
       sceneId: "LiCSAR_062D_05831_131313_20240606_20240712_unw",
@@ -878,7 +879,8 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
       orbitDir: "DESCENDING",
       productType: "解缠相位",
       nativeProductType: "GEOCODED_UNW_GEOTIFF",
-      expectedTitle: "062D_05831_131313 · unw.tif",
+      expectedTitle: "062D_05831_131313",
+      expectedSuffix: "unw.tif",
       expectedPairDates: "2024-06-06 → 2024-07-12",
       expectedDirRegex: /降轨|Descending/,
       expectedPath: "Path 62",
@@ -892,7 +894,8 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
       orbitDir: "DESCENDING",
       productType: "解缠相位",
       nativeProductType: "GEOCODED_UNW_GEOTIFF",
-      expectedTitle: "062D_05831_131313 · unw.tif",
+      expectedTitle: "062D_05831_131313",
+      expectedSuffix: "unw.tif",
       expectedPairDates: "2024-06-18 → 2024-07-12",
       expectedDirRegex: /降轨|Descending/,
       expectedPath: "Path 62",
@@ -906,7 +909,8 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
       orbitDir: "DESCENDING",
       productType: "相干图",
       nativeProductType: "GEOCODED_COHERENCE_GEOTIFF",
-      expectedTitle: "062D_06031_131313 · cc.tif",
+      expectedTitle: "062D_06031_131313",
+      expectedSuffix: "cc.tif",
       expectedPairDates: "2024-06-30 → 2024-07-12",
       expectedDirRegex: /降轨|Descending/,
       expectedPath: "Path 62",
@@ -920,7 +924,8 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
       orbitDir: "ASCENDING",
       productType: "缠绕相位",
       nativeProductType: "GEOCODED_WRAPPED_PHA_GEOTIFF",
-      expectedTitle: "128A_05969_131313 · diff_pha.tif",
+      expectedTitle: "128A_05969_131313",
+      expectedSuffix: "diff_pha.tif",
       expectedPairDates: "2024-06-18 → 2024-06-30",
       expectedDirRegex: /升轨|Ascending/,
       expectedPath: "Path 128",
@@ -968,7 +973,10 @@ test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pai
     assert.ok(primaryMeta.includes(item.expectedPath), `expected ${item.expectedPath}, got ${primaryMeta}`);
     assert.equal(primaryMeta.includes("00:00 UTC"), false);
 
-    renderedSignatures.add(`${nameEl.textContent}|${primaryMeta}`);
+    const secondaryMeta = view.getByTestId("row-meta-sar-secondary").textContent ?? "";
+    assert.ok(secondaryMeta.includes(item.expectedSuffix), `expected suffix ${item.expectedSuffix}, got ${secondaryMeta}`);
+
+    renderedSignatures.add(`${nameEl.textContent}|${primaryMeta}|${secondaryMeta}`);
     cleanup();
   }
   assert.equal(renderedSignatures.size, chengduPairs.length, "all four Chengdu LiCSAR cards must be visually distinct");
@@ -1003,7 +1011,7 @@ test("COMET-LiCSAR frame-level DEM (.geo.hgt.tif) renders Frame ID + hgt.tif + D
   };
   const view = render(<CatalogResultRow scene={demScene} family="sar" />);
   const nameEl = view.getByTestId("product-name");
-  assert.equal(nameEl.textContent, "062D_05831_131313 · hgt.tif");
+  assert.equal(nameEl.textContent, "062D_05831_131313");
   assert.equal(nameEl.getAttribute("title"), rawDemFile);
 
   const primaryMeta = view.getByTestId("row-meta-sar-primary").textContent ?? "";
@@ -1014,6 +1022,7 @@ test("COMET-LiCSAR frame-level DEM (.geo.hgt.tif) renders Frame ID + hgt.tif + D
 
   const secondaryMeta = view.getByTestId("row-meta-sar-secondary").textContent ?? "";
   assert.ok(secondaryMeta.includes("DEM"));
+  assert.ok(secondaryMeta.includes("hgt.tif"));
 });
 
 test("splitMiddleEllipsis preserves .geo.*.tif compound extensions with zero stray boundary whitespace", () => {
