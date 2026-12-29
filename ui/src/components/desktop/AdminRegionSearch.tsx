@@ -136,10 +136,16 @@ export function AdminRegionSearch({
   const composing = useRef(false);
   const applyVersionRef = useRef(0);
   const applyingOwnerRef = useRef(0);
+  const applyingKeyRef = useRef<string | null>(null);
+  const dropdownSessionRef = useRef(0);
   const errorEpochRef = useRef(0);
   const mounted = useRef(true);
   const lastErrorResetRef = useRef(errorResetRevision);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const setApplyingKeySynced = useCallback((next: string | null) => {
+    applyingKeyRef.current = next;
+    setApplyingKey(next);
+  }, []);
   const dismissError = useCallback(() => {
     errorEpochRef.current += 1;
     setError(null);
@@ -156,6 +162,26 @@ export function AdminRegionSearch({
   const mergeBasketPreviewRef = useRef<Record<string, unknown> | null>(mergeBasketPreviewGeometry);
   mergeBasketPreviewRef.current = mergeBasketPreviewGeometry;
 
+  const clearPreview = useCallback(() => {
+    onPreviewGeometryRef.current?.(mergeBasketPreviewRef.current);
+    void previewGate.run(async () => mergeBasketPreviewRef.current, (geometry) => {
+      if (mounted.current) onPreviewGeometryRef.current?.(geometry);
+    });
+  }, [previewGate]);
+
+  const invalidateDropdownResolves = useCallback(() => {
+    errorEpochRef.current += 1;
+    dropdownSessionRef.current += 1;
+    if (applyingKeyRef.current !== "merge") {
+      applyVersionRef.current += 1;
+      if (applyingKeyRef.current !== null) {
+        applyingOwnerRef.current += 1;
+        setApplyingKeySynced(null);
+      }
+    }
+    clearPreview();
+  }, [clearPreview, setApplyingKeySynced]);
+
   useEffect(() => {
     onPreviewGeometryRef.current?.(mergeBasketPreviewGeometry);
   }, [mergeBasketPreviewGeometry]);
@@ -164,6 +190,7 @@ export function AdminRegionSearch({
     if (errorResetRevision !== lastErrorResetRef.current) {
       lastErrorResetRef.current = errorResetRevision;
       applyVersionRef.current += 1;
+      dropdownSessionRef.current += 1;
       errorEpochRef.current += 1;
       setError(null);
     }
@@ -174,6 +201,8 @@ export function AdminRegionSearch({
     return () => {
       mounted.current = false;
       applyVersionRef.current += 1;
+      dropdownSessionRef.current += 1;
+      errorEpochRef.current += 1;
       if (timer.current) clearTimeout(timer.current);
       onPreviewGeometryRef.current?.(null);
     };
@@ -186,19 +215,20 @@ export function AdminRegionSearch({
       const root = rootRef.current;
       if (!root || root.contains(event.target as Node)) return;
       if (candidates.length > 0 || historyOpen || bookmarksOpen || draft !== null) {
+        invalidateDropdownResolves();
         setCandidates([]);
         setHistoryOpen(false);
         setBookmarksOpen(false);
         setDraft(null);
-        onPreviewGeometryRef.current?.(mergeBasketPreviewRef.current);
       }
     };
     document.addEventListener("mousedown", handleOutsideMouseDown);
     return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
-  }, [adminModalOpen, bookmarksOpen, candidates.length, draft, historyOpen]);
+  }, [adminModalOpen, bookmarksOpen, candidates.length, draft, historyOpen, invalidateDropdownResolves]);
 
   const runSearch = useCallback(async (value: string) => {
     const query = value.trim();
+    invalidateDropdownResolves();
     const searchEpoch = errorEpochRef.current;
     setLoading(Boolean(query));
     setError(null);
@@ -240,7 +270,7 @@ export function AdminRegionSearch({
       }
       setLoading(false);
     });
-  }, [searchGate, services, t]);
+  }, [invalidateDropdownResolves, searchGate, services, t]);
 
   const scheduleSearch = useCallback((value: string, immediate = false) => {
     if (timer.current) clearTimeout(timer.current);
@@ -300,10 +330,11 @@ export function AdminRegionSearch({
   }, [services, t]);
 
   const preview = useCallback(async (candidate: AdminBoundary) => {
+    const previewSession = dropdownSessionRef.current;
     const previewEpoch = errorEpochRef.current;
     setError(null);
     await previewGate.run(() => resolveGeometry(candidate), (result) => {
-      if (!mounted.current) return;
+      if (!mounted.current || previewSession !== dropdownSessionRef.current) return;
       onPreviewGeometry(result.ok ? result.geometry : null);
       if (!result.ok && previewEpoch === errorEpochRef.current) {
         setError(
@@ -315,23 +346,24 @@ export function AdminRegionSearch({
     });
   }, [onPreviewGeometry, previewGate, resolveGeometry, t]);
 
-  const clearPreview = useCallback(() => {
-    void previewGate.run(async () => mergeBasketPreviewRef.current, (geometry) => {
-      if (mounted.current) onPreviewGeometry(geometry);
-    });
-  }, [onPreviewGeometry, previewGate]);
-
   const apply = useCallback(async (candidate: AdminBoundary) => {
     errorEpochRef.current += 1;
     const startEpoch = errorEpochRef.current;
+    const applySession = dropdownSessionRef.current;
     setError(null);
     const candidateKey = `${candidate.provider || ""}:${candidate.provider_object_id || candidate.boundary_id || candidate.label}`;
-    setApplyingKey(candidateKey);
+    setApplyingKeySynced(candidateKey);
     const applyVersion = ++applyVersionRef.current;
     const applyOwner = ++applyingOwnerRef.current;
     try {
       const result = await resolveGeometry(candidate);
-      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
+      if (
+        !mounted.current
+        || applyVersion !== applyVersionRef.current
+        || applySession !== dropdownSessionRef.current
+      ) {
+        return;
+      }
       if (!result.ok) {
         if (startEpoch === errorEpochRef.current) {
           setError(
@@ -351,7 +383,13 @@ export function AdminRegionSearch({
         candidate.bbox.east,
         candidate.bbox.north,
       ]);
-      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
+      if (
+        !mounted.current
+        || applyVersion !== applyVersionRef.current
+        || applySession !== dropdownSessionRef.current
+      ) {
+        return;
+      }
       const auth = resolveAdminBoundaryAuthority(candidate);
       setHistoryList(
         saveAoiSearchHistory({
@@ -370,15 +408,20 @@ export function AdminRegionSearch({
       setHistoryOpen(false);
       onPreviewGeometry(null);
     } catch (reason) {
-      if (mounted.current && applyVersion === applyVersionRef.current && startEpoch === errorEpochRef.current) {
+      if (
+        mounted.current
+        && applyVersion === applyVersionRef.current
+        && applySession === dropdownSessionRef.current
+        && startEpoch === errorEpochRef.current
+      ) {
         setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
       }
     } finally {
       if (mounted.current && applyingOwnerRef.current === applyOwner) {
-        setApplyingKey(null);
+        setApplyingKeySynced(null);
       }
     }
-  }, [draft, onPreviewGeometry, onReplaceAoi, resolveGeometry, t]);
+  }, [draft, onPreviewGeometry, onReplaceAoi, resolveGeometry, setApplyingKeySynced, t]);
 
   const addRegionToMergeBasket = useCallback((item: MergeableRegionItem) => {
     const geometry = canonicalAdministrativeAoiGeometry(item.geometry) ?? item.geometry;
@@ -394,10 +437,11 @@ export function AdminRegionSearch({
   }, []);
 
   const addCandidateToMergeBasket = useCallback(async (candidate: AdminBoundary) => {
+    const basketSession = dropdownSessionRef.current;
     const basketEpoch = errorEpochRef.current;
     setError(null);
     const result = await resolveGeometry(candidate);
-    if (!mounted.current) return;
+    if (!mounted.current || basketSession !== dropdownSessionRef.current) return;
     if (!result.ok) {
       if (basketEpoch === errorEpochRef.current) {
         setError(
@@ -433,7 +477,7 @@ export function AdminRegionSearch({
     errorEpochRef.current += 1;
     const startEpoch = errorEpochRef.current;
     setError(null);
-    setApplyingKey("merge");
+    setApplyingKeySynced("merge");
     const applyVersion = ++applyVersionRef.current;
     const applyOwner = ++applyingOwnerRef.current;
     try {
@@ -480,10 +524,10 @@ export function AdminRegionSearch({
       }
     } finally {
       if (mounted.current && applyingOwnerRef.current === applyOwner) {
-        setApplyingKey(null);
+        setApplyingKeySynced(null);
       }
     }
-  }, [applyingKey, mergeBasket, onPreviewGeometry, onReplaceAoi, services, t]);
+  }, [applyingKey, mergeBasket, onPreviewGeometry, onReplaceAoi, services, setApplyingKeySynced, t]);
 
   const handleBookmarkCurrent = useCallback(() => {
     if (!workingAoi || !workingGeometry) return;
@@ -706,6 +750,7 @@ export function AdminRegionSearch({
             onChange={(event) => {
               setDraft(event.target.value);
               if (historyOpen) setHistoryOpen(false);
+              invalidateDropdownResolves();
               if (composing.current || (event.nativeEvent as InputEvent).isComposing) return;
               scheduleSearch(event.target.value);
             }}
@@ -716,14 +761,15 @@ export function AdminRegionSearch({
             onCompositionEnd={(event) => {
               composing.current = false;
               setDraft(event.currentTarget.value);
+              invalidateDropdownResolves();
               scheduleSearch(event.currentTarget.value);
             }}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
+                invalidateDropdownResolves();
                 setDraft(null);
                 setCandidates([]);
                 setHistoryOpen(false);
-                onPreviewGeometry(null);
                 return;
               }
               if (event.key !== "Enter" || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -759,6 +805,7 @@ export function AdminRegionSearch({
               title={t("mapWorkbench.admin.clearSpatialExtentAria")}
               aria-label={t("mapWorkbench.admin.clearSpatialExtentAria")}
               onClick={() => {
+                invalidateDropdownResolves();
                 const clearVersion = ++applyVersionRef.current;
                 dismissError();
                 const clearEpoch = errorEpochRef.current;
@@ -801,9 +848,9 @@ export function AdminRegionSearch({
             setHistoryList(getAoiSearchHistory());
             setBookmarksOpen(false);
             if (candidates.length > 0) {
+              invalidateDropdownResolves();
               setCandidates([]);
               setHistoryOpen(true);
-              clearPreview();
             } else {
               setHistoryOpen((prev) => !prev);
             }
@@ -831,9 +878,9 @@ export function AdminRegionSearch({
             setBookmarks(getAoiBookmarks());
             setHistoryOpen(false);
             if (candidates.length > 0) {
+              invalidateDropdownResolves();
               setCandidates([]);
               setBookmarksOpen(true);
-              clearPreview();
             } else {
               setBookmarksOpen((prev) => !prev);
             }

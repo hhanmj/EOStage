@@ -13,6 +13,7 @@ import {
   type AdminBoundaryResult,
   type ApiError,
 } from "../../lib/bridge.ts";
+import { formatBridgeErrorValue } from "../../lib/bridgeErrorFormat.ts";
 import { canonicalAdministrativeAoiGeometry } from "../../lib/administrativeAoiGeometry.ts";
 import { createLatestResultGate } from "../../shell/api/latestResultGate.ts";
 import {
@@ -122,27 +123,35 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
           const cached = queryCacheRef.current.get(q);
           if (cached) return cached;
 
-          if (services?.search) {
-            const customRes = await services.search(q);
-            if (customRes.ok) {
-              queryCacheRef.current.set(q, customRes);
+          try {
+            if (services?.search) {
+              const customRes = await services.search(q);
+              if (customRes.ok) {
+                queryCacheRef.current.set(q, customRes);
+              }
+              return customRes;
             }
-            return customRes;
-          }
 
-          if (!isTauriDesktopHost()) {
+            if (!isTauriDesktopHost()) {
+              return {
+                ok: false,
+                error: t("mapWorkbench.admin.desktopOnly"),
+                code: "ADMIN_BOUNDARY_DESKTOP_REQUIRED",
+              };
+            }
+
+            const res = await searchAdminBoundaries(q);
+            if (res.ok) {
+              queryCacheRef.current.set(q, res);
+            }
+            return res;
+          } catch (reason) {
             return {
               ok: false,
-              error: t("mapWorkbench.admin.desktopOnly"),
-              code: "ADMIN_BOUNDARY_DESKTOP_REQUIRED",
+              error: formatBridgeErrorValue(reason) || (reason instanceof Error ? reason.message : t("mapWorkbench.admin.searchFailed")),
+              code: "ADMIN_BOUNDARY_SEARCH_FAILED",
             };
           }
-
-          const res = await searchAdminBoundaries(q);
-          if (res.ok) {
-            queryCacheRef.current.set(q, res);
-          }
-          return res;
         },
         (res) => {
           if (!mountedRef.current) return;
@@ -156,7 +165,9 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
             }
           } else {
             setCandidates([]);
-            setErrorMessage(res.error || t("mapWorkbench.admin.searchFailed"));
+            setErrorMessage(
+              formatBridgeErrorValue(res) || res.error || t("mapWorkbench.admin.searchFailed"),
+            );
           }
           setLoading(false);
         }
@@ -214,12 +225,18 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
       if (!canonicalGeometry) {
         const resolver = services?.resolve ?? resolveAdminBoundary;
         const resolveRes = await resolver(selectedCandidate);
-        if ("ok" in resolveRes && !resolveRes.ok) {
-          setErrorMessage(resolveRes.error || t("mapWorkbench.admin.resolveFailed"));
+        if (resolveRes && typeof resolveRes === "object" && "ok" in resolveRes && !resolveRes.ok) {
+          if (resolveRes.code === "BOUNDARY_GEOMETRY_UNAVAILABLE") {
+            setErrorMessage(t("mapWorkbench.admin.missingPolygon"));
+          } else {
+            setErrorMessage(
+              formatBridgeErrorValue(resolveRes) || resolveRes.error || t("mapWorkbench.admin.resolveFailed"),
+            );
+          }
           return;
         }
         resolved = resolveRes as AdminBoundary;
-        const freshRaw = resolved.geometry ?? resolved.geojson;
+        const freshRaw = resolved?.geometry ?? resolved?.geojson;
         canonicalGeometry = canonicalAdministrativeAoiGeometry(freshRaw) as Record<string, unknown> | null;
       }
 
@@ -250,8 +267,12 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
 
       await onSelectBoundary(canonicalGeometry, displayName, bboxTuple);
       onClose();
-    } catch (err: any) {
-      setErrorMessage(err?.message || t("mapWorkbench.admin.applyFailed"));
+    } catch (err: unknown) {
+      setErrorMessage(
+        formatBridgeErrorValue(err)
+        || (err instanceof Error ? err.message : "")
+        || t("mapWorkbench.admin.applyFailed"),
+      );
     } finally {
       setSubmitting(false);
     }
