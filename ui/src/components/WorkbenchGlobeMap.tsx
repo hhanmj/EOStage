@@ -36,6 +36,7 @@ import {
 import {
   AoiDrawStateMachine,
   AOI_FILL_LAYER_ID,
+  AOI_LINE_CASING_LAYER_ID,
   AOI_LINE_LAYER_ID,
   AOI_MIDPOINTS_LAYER_ID,
   AOI_VERTICES_LAYER_ID,
@@ -893,6 +894,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
     "globe-selected-fill-outline",
     "globe-selected-fill-outline-dashed",
     AOI_FILL_LAYER_ID,
+    AOI_LINE_CASING_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
     AOI_VERTICES_LAYER_ID,

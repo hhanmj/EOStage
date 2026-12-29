@@ -134,6 +134,51 @@ test("prepareAoiGeometryForProjection keeps straight edges in 2D mercator and co
   assert.deepEqual(col.features[0]?.geometry, rect);
 });
 
+test("antimeridian rectangle (170E to -170W) never wraps 340 deg across 0 in mercator or globe", () => {
+  const crossingRect = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 10], [-170, 10], [-170, 20], [170, 20], [170, 10]]],
+  };
+
+  for (const projection of ["mercator", "globe"] as const) {
+    const prepared = prepareAoiGeometryForProjection(crossingRect, projection, 5);
+    assert.equal(prepared.type, "MultiPolygon", `${projection}: must split at ±180°`);
+    if (prepared.type !== "MultiPolygon") throw new Error("expected MultiPolygon");
+    assert.equal(prepared.coordinates.length, 2, `${projection}: expected east and west halves`);
+    for (const poly of prepared.coordinates) {
+      for (const [lon, lat] of poly[0]!) {
+        assert.ok(
+          Math.abs(lon!) >= 170 - 1e-9 && Math.abs(lon!) <= 180 + 1e-9,
+          `${projection}: vertex lon=${lon} wrapped across 0° instead of staying near ±180°`,
+        );
+        assert.ok(
+          lat! >= 10 - 1e-9 && lat! <= 20 + 1e-9,
+          `${projection}: vertex lat=${lat} bowed outside parallel rectangle`,
+        );
+      }
+    }
+  }
+
+  // Live draw_rect preview must also stay within ±170..±180° in both projections.
+  const machine = new AoiDrawStateMachine();
+  machine.setMode("draw_rect");
+  machine.pointerDown([170, 10]);
+  machine.pointerMove([-170, 20]);
+  for (const projection of ["mercator", "globe"] as const) {
+    const preview = machine.toGeoJson(projection).features[0]?.geometry;
+    assert.equal(preview?.type, "MultiPolygon", `${projection} preview: must split at ±180°`);
+    if (preview?.type !== "MultiPolygon") throw new Error("expected MultiPolygon preview");
+    for (const poly of preview.coordinates) {
+      for (const [lon] of poly[0]!) {
+        assert.ok(
+          Math.abs(lon!) >= 170 - 1e-9 && Math.abs(lon!) <= 180 + 1e-9,
+          `${projection} preview: lon=${lon} wrapped across 0°`,
+        );
+      }
+    }
+  }
+});
+
 test("geodesic area, spherical centroid, and bbox span handle equator, high-lat, and dateline", () => {
   const eqArea = computeGeodesicAreaSqKm({ west: 0, south: 0, east: 1, north: 1 });
   assert.ok(eqArea > 12_000 && eqArea < 12_600, `expected ~12308 km^2, got ${eqArea}`);

@@ -209,7 +209,9 @@ function densifyParallelEdge(
   const stepDeg = Number.isFinite(maxSegmentDeg) && maxSegmentDeg > 0
     ? maxSegmentDeg
     : DEFAULT_GEODESIC_MAX_SEGMENT_DEG;
-  const dLon = Number(b[0]) - Number(a[0]);
+  let dLon = Number(b[0]) - Number(a[0]);
+  if (dLon > 180) dLon -= 360;
+  if (dLon < -180) dLon += 360;
   const dLat = Number(b[1]) - Number(a[1]);
   const span = Math.max(Math.abs(dLon), Math.abs(dLat));
   if (span <= stepDeg + EPS) return [a, b];
@@ -217,7 +219,10 @@ function densifyParallelEdge(
   const out: Position[] = [a];
   for (let i = 1; i < segments; i += 1) {
     const t = i / segments;
-    out.push([Number(a[0]) + dLon * t, Number(a[1]) + dLat * t]);
+    let lon = Number(a[0]) + dLon * t;
+    if (lon > 180) lon -= 360;
+    if (lon < -180) lon += 360;
+    out.push([lon, Number(a[1]) + dLat * t]);
   }
   out.push(b);
   return out;

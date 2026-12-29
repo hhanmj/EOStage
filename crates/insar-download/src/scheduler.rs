@@ -3074,20 +3074,29 @@ fn coordinate(
                 last_remaining.remove(&finished_key);
                 live_item_rates.remove(&finished_key);
                 if verify_pool.prestarted.contains(&finished_key) {
-                    if let Some(worker) = running.remove(&finished_key) {
+                    let worker_snapshot = running.remove(&finished_key).map(|worker| {
                         let _ = worker.handle.join();
-                    }
+                        worker.snapshot
+                    });
                     if matches!(
                         result.outcome,
                         DownloadOutcome::Cancelled | DownloadOutcome::Interrupted
                     ) {
                         verify_pool.prestarted.remove(&finished_key);
                         verify_pool.deferred_finishes.remove(&finished_key);
+                        verify_pool.replayed_snapshots.remove(&finished_key);
                     } else {
-                        verify_pool.deferred_finishes.insert(finished_key, result);
+                        verify_pool.deferred_finishes.insert(
+                            finished_key,
+                            DeferredPrestartedFinish {
+                                result,
+                                snapshot: worker_snapshot,
+                            },
+                        );
                     }
                     true
                 } else {
+                    let replayed_snapshot = verify_pool.replayed_snapshots.remove(&finished_key);
                     let finished_worker = running
                         .remove(&(result.task_id.clone(), result.item_id.clone()))
                         .map(|worker| {
@@ -3113,7 +3122,9 @@ fn coordinate(
                     let finished_revision = finished_worker
                         .as_ref()
                         .map(|(_, _, _, revision)| *revision);
-                    let cached_snapshot = finished_worker.map(|(snapshot, _, _, _)| snapshot);
+                    let cached_snapshot = finished_worker
+                        .map(|(snapshot, _, _, _)| snapshot)
+                        .or(replayed_snapshot);
                     let (scheduled_directly, prepared_s1_safe) = if result.outcome
                         == DownloadOutcome::Cancelled
                     {
@@ -4550,14 +4561,22 @@ fn freeze_nisar_execution_plan_v2(
     Ok(plan)
 }
 
+struct DeferredPrestartedFinish {
+    result: DownloadItemResult,
+    snapshot: Option<FrozenTaskSnapshot>,
+}
+
 #[derive(Default)]
 struct VerifyPoolState {
     /// Active items that finished network transfer and entered disk verification/merge/hash/promote.
     verifying: std::collections::HashSet<(String, String)>,
     /// Queued items whose network transfer was started early using a slot freed by `verifying`.
     prestarted: std::collections::HashSet<(String, String)>,
-    /// Completed results for `prestarted` items that finished before SQLite promotion.
-    deferred_finishes: HashMap<(String, String), DownloadItemResult>,
+    /// Completed results for `prestarted` items that finished before SQLite promotion,
+    /// retaining their worker task snapshot so ORB002 orbit recheck survives replay.
+    deferred_finishes: HashMap<(String, String), DeferredPrestartedFinish>,
+    /// Snapshots handed off from `deferred_finishes` when replaying `Message::Finished`.
+    replayed_snapshots: HashMap<(String, String), FrozenTaskSnapshot>,
 }
 
 impl VerifyPoolState {
@@ -4580,8 +4599,11 @@ impl VerifyPoolState {
             }
             self.prestarted.remove(&key);
             self.deferred_finishes.remove(&key);
+            self.replayed_snapshots.remove(&key);
         }
         self.deferred_finishes
+            .retain(|(task_id, _), _| active_task_ids.contains(task_id));
+        self.replayed_snapshots
             .retain(|(task_id, _), _| active_task_ids.contains(task_id));
     }
 
@@ -4602,7 +4624,42 @@ impl VerifyPoolState {
             }
             self.prestarted.remove(&key);
             self.deferred_finishes.remove(&key);
+            self.replayed_snapshots.remove(&key);
         }
+    }
+
+    /// Reconciles single-item PauseItems / CancelItems / terminal transitions
+    /// so prestarted entries no longer in `queued_item_ids` release their
+    /// `prestart_budget` immediately and never replay stale deferred results on retry.
+    fn reconcile_task_runtime(
+        &mut self,
+        task_id: &str,
+        runtime: &TaskRuntimeSnapshot,
+        running: &HashMap<(String, String), RunningWorker>,
+    ) {
+        let stale_prestarted: Vec<(String, String)> = self
+            .prestarted
+            .iter()
+            .filter(|(tid, item_id)| tid == task_id && !runtime.queued_item_ids.contains(item_id))
+            .cloned()
+            .collect();
+        for key in stale_prestarted {
+            self.prestarted.remove(&key);
+            self.deferred_finishes.remove(&key);
+            self.replayed_snapshots.remove(&key);
+            if let Some(worker) = running.get(&key) {
+                if runtime.cancelled_item_ids.contains(&key.1) {
+                    worker.control.cancel();
+                } else if runtime.paused_item_ids.contains(&key.1) {
+                    worker.control.set_paused(true);
+                } else if !runtime.active_item_ids.contains(&key.1) {
+                    worker.control.cancel();
+                }
+            }
+        }
+        self.deferred_finishes.retain(|(tid, item_id), _| {
+            tid != task_id || runtime.queued_item_ids.contains(item_id)
+        });
     }
 
     fn verifying_count_in_task(&self, task_id: &str, active_item_ids: &[String]) -> usize {
@@ -4839,6 +4896,7 @@ fn schedule_stored_task(
         verify_pool.cancel_task_prestarted(&task.task_id, running);
         return 0;
     }
+    verify_pool.reconcile_task_runtime(&task.task_id, &runtime, running);
     if !dem_task_has_slot(&task, running, dem_limits) {
         return 0;
     }
@@ -5044,7 +5102,10 @@ fn schedule_stored_task(
             }
             if verify_pool.prestarted.remove(&key) {
                 if let Some(deferred) = verify_pool.deferred_finishes.remove(&key) {
-                    let _ = sender.send(Message::Finished(deferred));
+                    if let Some(snapshot) = deferred.snapshot {
+                        verify_pool.replayed_snapshots.insert(key.clone(), snapshot);
+                    }
+                    let _ = sender.send(Message::Finished(deferred.result));
                     continue;
                 }
                 if let Some(worker_entry) = running.get_mut(&key) {
@@ -7661,6 +7722,253 @@ mod tests {
             "task must not complete while item-1 is still verifying"
         );
         assert_eq!(final_status, Some(TaskLifecycleStatus::Completed));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_task_runtime_clears_single_item_cancelled_and_paused_prestarted_entries() {
+        let mut pool = VerifyPoolState::default();
+        let running = HashMap::new();
+        let make_result = |item_id: &str| DownloadItemResult {
+            task_id: "t-reconcile".to_owned(),
+            item_id: item_id.to_owned(),
+            outcome: DownloadOutcome::Failed,
+            destination: std::path::PathBuf::from("/tmp/out"),
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: Some(DownloadFailure {
+                code: "DL005".to_owned(),
+                reason_zh: "stale failure".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-29T00:00:00Z".to_owned(),
+        };
+
+        for id in ["c", "p", "q"] {
+            let key = ("t-reconcile".to_owned(), id.to_owned());
+            pool.prestarted.insert(key.clone());
+            pool.deferred_finishes.insert(
+                key,
+                DeferredPrestartedFinish {
+                    result: make_result(id),
+                    snapshot: None,
+                },
+            );
+        }
+
+        let runtime = TaskRuntimeSnapshot {
+            task_id: "t-reconcile".to_owned(),
+            revision: 3,
+            status: TaskLifecycleStatus::Running,
+            concurrency: 2,
+            task_paused: false,
+            selected_item_ids: vec![
+                "a".to_owned(),
+                "c".to_owned(),
+                "p".to_owned(),
+                "q".to_owned(),
+            ],
+            checked_item_ids: vec![
+                "a".to_owned(),
+                "c".to_owned(),
+                "p".to_owned(),
+                "q".to_owned(),
+            ],
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: vec!["a".to_owned()],
+            paused_item_ids: vec!["p".to_owned()],
+            queued_item_ids: vec!["q".to_owned()],
+            completed_item_ids: vec![],
+            failed_item_ids: vec![],
+            skipped_item_ids: vec![],
+            cancelled_item_ids: vec!["c".to_owned()],
+            updated_at: "2026-12-29T00:00:00Z".to_owned(),
+        };
+
+        pool.reconcile_task_runtime("t-reconcile", &runtime, &running);
+
+        assert_eq!(pool.prestarted_in_task("t-reconcile"), vec!["q".to_owned()]);
+        assert!(!pool
+            .deferred_finishes
+            .contains_key(&("t-reconcile".to_owned(), "c".to_owned())));
+        assert!(!pool
+            .deferred_finishes
+            .contains_key(&("t-reconcile".to_owned(), "p".to_owned())));
+        assert!(pool
+            .deferred_finishes
+            .contains_key(&("t-reconcile".to_owned(), "q".to_owned())));
+    }
+
+    #[test]
+    fn prestarted_orb002_finish_preserves_orbit_recheck_on_replay() {
+        use std::sync::Condvar;
+
+        let root = std::env::temp_dir().join(format!(
+            "insar-prestarted-orb002-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let db = root.join("tasks.sqlite3");
+        let mut store = TaskStore::open(&db).expect("open store");
+        let items: Vec<insar_core::SnapshotItem> = ["orb-1", "orb-2"]
+            .into_iter()
+            .map(|id| insar_core::SnapshotItem {
+                item_id: id.to_owned(),
+                provider_id: "sentinel1.orbit".to_owned(),
+                display_name: id.to_owned(),
+                acquisition_datetime: Some(timestamp_now()),
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect();
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b-orb".to_owned(),
+                    provider_id: "sentinel1.orbit".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: items,
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b-orb".to_owned(),
+                    checked_item_ids: vec!["orb-1".to_owned(), "orb-2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t-orb-prestart".to_owned(),
+                batch_id: "b-orb".to_owned(),
+                selected_item_ids: vec!["orb-1".to_owned(), "orb-2".to_owned()],
+                checked_item_ids: vec!["orb-1".to_owned(), "orb-2".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::SentinelOrbitAuxPoeorb,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create orbit task");
+        drop(store);
+
+        let orb2_finished = Arc::new((Mutex::new(false), Condvar::new()));
+        struct OrbPrestartWorker {
+            orb2_finished: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl DownloadWorker for OrbPrestartWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if work.item.item_id == "orb-1" {
+                    notify_current_item_verifying();
+                    let (lock, cv) = &*self.orb2_finished;
+                    let guard = lock.lock().unwrap();
+                    let _ = cv
+                        .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                        .unwrap();
+                    // Give coordinator a brief window to buffer orb-2 into deferred_finishes.
+                    thread::sleep(Duration::from_millis(80));
+                    DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Completed,
+                        destination: work.task.output_root,
+                        bytes_written: 64,
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: "2026-10-01T00:00:03Z".to_owned(),
+                    }
+                } else {
+                    let (lock, cv) = &*self.orb2_finished;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                    DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Failed,
+                        destination: work.task.output_root,
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(DownloadFailure {
+                            code: "ORB002".to_owned(),
+                            reason_zh: "精密轨道尚未发布".to_owned(),
+                            retryable: true,
+                        }),
+                        finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                    }
+                }
+            }
+        }
+
+        let shared_store = Arc::new(Mutex::new(TaskStore::open(&db).expect("reopen store")));
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::clone(&shared_store),
+            Arc::new(OrbPrestartWorker {
+                orb2_finished: Arc::clone(&orb2_finished),
+            }),
+            Duration::from_millis(20),
+        );
+        scheduler.wake();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let final_rt = loop {
+            let rt = shared_store
+                .lock()
+                .unwrap()
+                .load_scheduler_control_runtime("t-orb-prestart")
+                .unwrap();
+            if let Some(ref snap) = rt {
+                if snap.completed_item_ids.contains(&"orb-1".to_owned())
+                    && (snap.queued_item_ids.contains(&"orb-2".to_owned())
+                        || snap.failed_item_ids.contains(&"orb-2".to_owned()))
+                {
+                    break rt;
+                }
+            }
+            if Instant::now() >= deadline {
+                break rt;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        drop(scheduler);
+
+        let rt = final_rt.expect("runtime must exist");
+        assert!(
+            rt.completed_item_ids.contains(&"orb-1".to_owned()),
+            "orb-1 must complete"
+        );
+        assert!(
+            !rt.failed_item_ids.contains(&"orb-2".to_owned()),
+            "prestarted ORB002 replay must not permanently fail orb-2: {:?}",
+            rt
+        );
+        assert!(
+            rt.queued_item_ids.contains(&"orb-2".to_owned()),
+            "prestarted ORB002 replay must requeue orb-2 for orbit_recheck: {:?}",
+            rt
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

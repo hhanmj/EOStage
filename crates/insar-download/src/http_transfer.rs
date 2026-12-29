@@ -6782,6 +6782,7 @@ impl HttpTransfer {
                 ),
             ));
         }
+        progress(TransferUpdate::EnterVerifying { attempt });
         let promotion_sha256 = if hashed_from_zero {
             if checksum
                 .zip(checksum_accumulator)
@@ -6797,7 +6798,6 @@ impl HttpTransfer {
             }
             promotion_sha256.finalize_hex()
         } else {
-            progress(TransferUpdate::EnterVerifying { attempt });
             verify_and_hash_part(
                 &part_path(&request.destination),
                 checksum,

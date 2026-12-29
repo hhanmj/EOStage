@@ -2527,7 +2527,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                               /^S1[ABCD]?_\d+_IW\d_/i.test(fileName) ||
                               /-BURST\b/i.test(destPath) ||
                               /_BURST(?:\.|_|$)/i.test(fileName) ||
-                              /_SLC_/i.test(fileName);
+                              /(?:^|[_-])SLC(?:[_-]|$)/i.test(fileName);
                             if (!isSupportedExt || isNonGeoSarProduct) return null;
                             const loadKey = item.item_id || item.scene_id;
                             const isLoadingToMap = loadingMapItemKey === loadKey;

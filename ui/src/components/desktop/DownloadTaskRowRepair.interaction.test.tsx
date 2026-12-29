@@ -2437,6 +2437,11 @@ test("DownloadTaskRow hides Load-to-Map button on S1 Burst/SLC complex TIFFs whi
               name: "SOME_SCENE_SLC_ITEM",
               dest: "/downloads/S1A_20261201_SLC_VV.tiff",
             },
+            {
+              id: "slc-safe-hyphen",
+              name: "S1A_SAFE_MEASUREMENT_SLC",
+              dest: "/downloads/S1A.SAFE/measurement/s1a-iw1-slc-vv-20261201t120000-001.tiff",
+            },
           ],
           "dem-with-map-btn": [
             {
