@@ -812,8 +812,138 @@ function localizeEarthquakeDepthInTitle(raw: string, targetLocale: Locale): stri
   return raw.replace(depthRe, "(Depth $1 km)");
 }
 
+interface CometLicsarParsedMeta {
+  frameId: string;
+  suffix: string | null;
+  pairDateDisplay: string | null;
+  isDem: boolean;
+  orbitDirectionFromFrame: "ASCENDING" | "DESCENDING" | null;
+  trackFromFrame: number | null;
+}
+
+const LICSAR_FRAME_RE = /(?:^|LiCSAR_)(\d{3})([AD])_(\d{5}_\d{6})(?:_|\.|$)/i;
+const LICSAR_PAIR_COMPACT_RE = /(?:^|_)(\d{4})(\d{2})(\d{2})_(\d{4})(\d{2})(\d{2})(?:_|\.|$)/;
+const LICSAR_PAIR_ISO_RE = /^(\d{4}-\d{2}-\d{2})[_/→\s-]+(\d{4}-\d{2}-\d{2})$/;
+
+function formatLicsarDateToken(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+  if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
+  const iso = /^(\d{4}-\d{2}-\d{2})[T ]/.exec(trimmed);
+  if (iso) return iso[1];
+  return null;
+}
+
+function licsarSuffixFromProductType(rawType: string): string | null {
+  switch (rawType.trim().toUpperCase()) {
+    case "GEOCODED_UNW_GEOTIFF":
+      return "unw.tif";
+    case "GEOCODED_COHERENCE_GEOTIFF":
+      return "cc.tif";
+    case "GEOCODED_WRAPPED_PHA_GEOTIFF":
+      return "diff_pha.tif";
+    case "GEOCODED_HGT_GEOTIFF":
+      return "hgt.tif";
+    default:
+      return null;
+  }
+}
+
+function parseCometLicsarScene(scene: SceneRow): CometLicsarParsedMeta | null {
+  const ds = (
+    cleanString(scene.dataset) ||
+    cleanString(scene.sar_product?.dataset) ||
+    cleanString(readSceneField(scene, "logical_dataset"))
+  ).toLowerCase();
+  const rawFileName = cleanString(scene.file_name) || cleanString(readSceneField(scene, "title"));
+  const rawSceneId = cleanString(scene.scene_id);
+  const isLicsar =
+    ds === "science.comet.licsar.v1" ||
+    ds === "comet_licsar" ||
+    /^LiCSAR_\d{3}[AD]_/i.test(rawFileName) ||
+    /^LiCSAR_\d{3}[AD]_/i.test(rawSceneId);
+  if (!isLicsar) return null;
+
+  const explicitFrame = cleanString(readSceneField(scene, "frame_id"));
+  const frameSource = explicitFrame || rawFileName || rawSceneId;
+  const frameMatch = LICSAR_FRAME_RE.exec(frameSource);
+  const frameId = explicitFrame || (frameMatch ? `${frameMatch[1]}${frameMatch[2].toUpperCase()}_${frameMatch[3]}` : "");
+  if (!frameId) return null;
+
+  const trackFromFrame = frameMatch ? Number.parseInt(frameMatch[1], 10) : null;
+  const orbitDirectionFromFrame: "ASCENDING" | "DESCENDING" | null = frameMatch
+    ? frameMatch[2].toUpperCase() === "A"
+      ? "ASCENDING"
+      : "DESCENDING"
+    : null;
+
+  const rawHref = cleanString(readSceneField(scene, "href"));
+  const suffixSource = rawFileName || rawHref;
+  const geoSuffixMatch = /\.geo\.([A-Za-z0-9_]+\.tiff?)$/i.exec(suffixSource);
+  const plainSuffixMatch = !geoSuffixMatch ? /\.([A-Za-z0-9_]+\.tiff?)$/i.exec(suffixSource) : null;
+  const nativeProductType = cleanString(readSceneField(scene, "product_type"));
+  const suffix =
+    geoSuffixMatch?.[1] ||
+    plainSuffixMatch?.[1] ||
+    licsarSuffixFromProductType(nativeProductType) ||
+    licsarSuffixFromProductType(cleanString(scene.product_type));
+
+  let pairDateDisplay: string | null = null;
+  const masterDate = formatLicsarDateToken(
+    cleanString(readSceneField(scene, "master_date", "primary_date", "reference_date")),
+  );
+  const secondaryDate = formatLicsarDateToken(
+    cleanString(readSceneField(scene, "secondary_date", "slave_date")),
+  );
+  if (masterDate && secondaryDate) {
+    pairDateDisplay = `${masterDate} → ${secondaryDate}`;
+  } else {
+    const pairField = cleanString(readSceneField(scene, "pair"));
+    const pairIso = LICSAR_PAIR_ISO_RE.exec(pairField);
+    if (pairIso) {
+      pairDateDisplay = `${pairIso[1]} → ${pairIso[2]}`;
+    } else {
+      const pairCompact =
+        LICSAR_PAIR_COMPACT_RE.exec(pairField) ||
+        LICSAR_PAIR_COMPACT_RE.exec(rawFileName) ||
+        LICSAR_PAIR_COMPACT_RE.exec(rawSceneId);
+      if (pairCompact) {
+        pairDateDisplay = `${pairCompact[1]}-${pairCompact[2]}-${pairCompact[3]} → ${pairCompact[4]}-${pairCompact[5]}-${pairCompact[6]}`;
+      }
+    }
+  }
+
+  const isDem =
+    (suffix !== null && /^hgt\.tiff?$/i.test(suffix)) ||
+    nativeProductType.toUpperCase() === "GEOCODED_HGT_GEOTIFF" ||
+    cleanString(scene.product_type).toUpperCase() === "DEM";
+
+  return {
+    frameId,
+    suffix,
+    pairDateDisplay: isDem && !pairDateDisplay ? null : pairDateDisplay,
+    isDem,
+    orbitDirectionFromFrame,
+    trackFromFrame:
+      typeof trackFromFrame === "number" && Number.isFinite(trackFromFrame) && trackFromFrame > 0
+        ? trackFromFrame
+        : null,
+  };
+}
+
 /** Resolve primary list-row display title across all datasets without exposing internal prefixes. */
 export function formatSceneRowDisplayTitle(scene: SceneRow): string {
+  const licsar = parseCometLicsarScene(scene);
+  if (licsar) {
+    if (licsar.suffix) {
+      return `${licsar.frameId} · ${licsar.suffix}`;
+    }
+    if (licsar.isDem) {
+      return `${licsar.frameId} · DEM`;
+    }
+    return licsar.frameId;
+  }
   const locale = getCurrentLocale();
   if (isBhoonidhiScene(scene)) {
     const authId = resolveAuthoritativeProductId(scene);
@@ -822,6 +952,17 @@ export function formatSceneRowDisplayTitle(scene: SceneRow): string {
   const fileName = cleanString(scene.file_name);
   if (fileName) return localizeEarthquakeDepthInTitle(fileName, locale);
   return localizeEarthquakeDepthInTitle(resolveAuthoritativeProductId(scene), locale);
+}
+
+/** Resolve full raw tooltip title for result rows (preserves upstream raw filename for COMET-LiCSAR). */
+export function formatSceneRowTooltipTitle(scene: SceneRow): string {
+  const licsar = parseCometLicsarScene(scene);
+  if (licsar) {
+    const rawFileName = cleanString(scene.file_name);
+    if (rawFileName) return rawFileName;
+    return resolveAuthoritativeProductId(scene);
+  }
+  return formatSceneRowDisplayTitle(scene);
 }
 
 /** Map internal dataset and provider identifiers into clean source labels. */
@@ -1111,7 +1252,10 @@ export function buildSceneRowMetaDisplay(
 ): SceneRowMetaDisplay {
   const category = classifySceneCategory(scene, family);
   const product = scene.sar_product;
-  const compactTime = formatCompactUtc(scene.acquisition_datetime);
+  const licsar = parseCometLicsarScene(scene);
+  const compactTime = licsar
+    ? (licsar.pairDateDisplay ?? (licsar.isDem ? "" : formatCompactUtc(scene.acquisition_datetime)))
+    : formatCompactUtc(scene.acquisition_datetime);
   const sizeLabel = resolveSceneSizeLabel(scene);
   const rawPol = cleanString(scene.polarization) || cleanString(product?.polarization);
   const polarization = isUsefulPolarization(rawPol) ? rawPol : null;
@@ -1125,10 +1269,19 @@ export function buildSceneRowMetaDisplay(
     : null;
   const platformRaw = resolvePlatformLabel(scene);
   const platform = platformRaw && platformRaw !== resolveReadableSourceLabel(scene) ? platformRaw : null;
-  const levelOrType = normalizeLevelOrType(scene);
+  const rawLevelOrType = normalizeLevelOrType(scene);
+  const levelOrType =
+    licsar?.isDem && (!rawLevelOrType || rawLevelOrType.toUpperCase() === "GEOCODED_HGT_GEOTIFF")
+      ? "DEM"
+      : rawLevelOrType;
   const tier = detectTierForMeta(scene);
 
-  const dirUpper = (cleanString(scene.orbit_direction) || cleanString(product?.flight_direction)).toUpperCase();
+  const dirUpper = (
+    cleanString(scene.orbit_direction) ||
+    cleanString(product?.flight_direction) ||
+    licsar?.orbitDirectionFromFrame ||
+    ""
+  ).toUpperCase();
   const orbitDotKind: "asc" | "desc" | null =
     dirUpper === "ASCENDING" || dirUpper.startsWith("ASC")
       ? "asc"
@@ -1141,7 +1294,7 @@ export function buildSceneRowMetaDisplay(
       ? t("mapWorkbench.row.descending")
       : "";
 
-  const trackVal = resolveTrackNumber(scene);
+  const trackVal = resolveTrackNumber(scene) ?? licsar?.trackFromFrame ?? null;
   const dsNormForTrack = cleanString(scene.dataset).toLowerCase();
   const isSwot =
     dsNormForTrack === "science.swot.l2-hr.hydrology.v1" ||
@@ -1249,9 +1402,12 @@ export function buildSceneSummaryRows(scene: SceneRow): SceneSummaryRow[] {
   if (secondaryId) rows.push({ label: t("mapWorkbench.sceneSummary.sceneNumber"), value: secondaryId });
   if (sourceLabel) rows.push({ label: t("mapWorkbench.sceneSummary.dataSource"), value: sourceLabel });
 
+  const licsar = parseCometLicsarScene(scene);
   const startUtc = cleanString(scene.acquisition_datetime) || cleanString(product?.acquisition_start);
   const stopUtc = cleanString(product?.acquisition_stop) || cleanString(readSceneField(scene, "end_date"));
-  const fullUtc = formatFullUtc(startUtc, stopUtc);
+  const fullUtc = licsar
+    ? (licsar.pairDateDisplay ?? (licsar.isDem ? "" : formatFullUtc(startUtc, stopUtc)))
+    : formatFullUtc(startUtc, stopUtc);
   if (fullUtc) rows.push({ label: t("mapWorkbench.sceneSummary.acquisitionTime"), value: fullUtc });
 
   const levelStr = normalizeLevelOrType(scene) ?? "";
@@ -1406,9 +1562,12 @@ export function buildSceneFullCopyText(scene: SceneRow): string {
     if (cloud !== null) append(lines, "Cloud Cover", `${cloud.toFixed(1)}%`);
   }
 
+  const licsar = parseCometLicsarScene(scene);
   const startUtc = cleanString(scene.acquisition_datetime) || cleanString(product?.acquisition_start);
   const stopUtc = cleanString(product?.acquisition_stop) || cleanString(readSceneField(scene, "end_date"));
-  const fullUtc = formatFullUtc(startUtc, stopUtc);
+  const fullUtc = licsar
+    ? (licsar.pairDateDisplay ?? (licsar.isDem ? "" : formatFullUtc(startUtc, stopUtc)))
+    : formatFullUtc(startUtc, stopUtc);
   if (fullUtc) append(lines, "Acquisition UTC", fullUtc);
 
   const bbox = resolveSceneBbox(scene);
