@@ -727,15 +727,9 @@ export function buildGlobeLayers(input: {
   scenesVisible?: boolean;
   aoiOpacity?: number;
   scenesOpacity?: number;
-  /** Overrides per-scene orbit/optical color when multi-source mode is active so capsule dot, map footprints, and legend match 1:1. */
-  activeBatchColor?: string | null;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
   const displayAoiGeometry = aoiGeometry && !input.preserveWorldCopy ? unwrapDatelineGeometry(aoiGeometry) : aoiGeometry;
-  const activeColorOverride =
-    typeof input.activeBatchColor === "string" && input.activeBatchColor.trim().length > 0
-      ? input.activeBatchColor.trim()
-      : null;
   const sceneFeatures = input.scenes.flatMap((scene) => {
     let geometry = input.preserveWorldCopy
       ? geometryOf(scene.footprint_geojson, scene.footprint_bbox)
@@ -745,8 +739,8 @@ export function buildGlobeLayers(input: {
     }
     if (!geometry) return [];
     const id = sceneProductKey(scene);
-    const color = activeColorOverride ?? sceneFootprintColor(scene);
-    const isGeneral = !activeColorOverride && !isOpticalScene(scene) && color === MAP_GENERAL_FOOTPRINT_COLOR;
+    const color = sceneFootprintColor(scene);
+    const isGeneral = !isOpticalScene(scene) && color === MAP_GENERAL_FOOTPRINT_COLOR;
     return [{
       type: "Feature" as const,
       id,

@@ -156,8 +156,14 @@ export function AgentMultiBatchPillBar({
           >
             <span
               data-testid={`agent-batch-dot-${b.batchId}`}
-              className="h-2 w-2 rounded-full shrink-0"
-              style={{ backgroundColor: dotColor }}
+              data-indicator-kind={isSelected ? "active-solid" : "overlay-dashed"}
+              className={cn(
+                "shrink-0",
+                isSelected
+                  ? "h-2 w-2 rounded-full bg-current"
+                  : "w-3 h-0 border-t-[2px] border-dashed",
+              )}
+              style={isSelected ? undefined : { borderColor: dotColor }}
               aria-hidden="true"
             />
             <span>{t("agent.multiBatch.datasetCount", { name, count })}</span>

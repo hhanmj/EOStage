@@ -26,6 +26,7 @@ import {
   setResultBatchSort,
 } from "@/lib/resultBatchViewStateStore";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
+import { MAP_ASC_COLOR, MAP_DESC_COLOR } from "@/lib/sceneFootprintColor";
 import { trackKey } from "@/shell/api/mapLinkLogic";
 import {
   findMatchingMultiSourceBatchIndex,
@@ -313,14 +314,12 @@ test("ManualWorkbench hides multi-source bar for single source and renders capsu
   assert.ok(multiView.getByTestId("btn-remove-multi-source-b-s1").className.includes("shrink-0"));
   assert.ok((bar.textContent ?? "").includes("Sentinel-1 SLC"));
   assert.ok((bar.textContent ?? "").includes("NISAR RSLC"));
-  assert.equal(
-    (multiView.getByTestId("multi-source-dot-b-s1") as HTMLElement).style.backgroundColor,
-    "rgb(37, 99, 235)", // #2563eb
-  );
-  assert.equal(
-    (multiView.getByTestId("multi-source-dot-b-nisar") as HTMLElement).style.backgroundColor,
-    "rgb(234, 88, 12)", // #ea580c
-  );
+  const s1Dot = multiView.getByTestId("multi-source-dot-b-s1") as HTMLElement;
+  const nisarDot = multiView.getByTestId("multi-source-dot-b-nisar") as HTMLElement;
+  assert.equal(s1Dot.getAttribute("data-indicator-kind"), "active-solid");
+  assert.equal(s1Dot.style.backgroundColor, "", "active capsule must use neutral solid indicator, not blue/orange dot");
+  assert.equal(nisarDot.getAttribute("data-indicator-kind"), "overlay-dashed");
+  assert.equal(nisarDot.style.borderColor, "rgb(13, 148, 136)"); // #0d9488 non-blue/non-orange dashed swatch
 
   // Toggle eye on non-active NISAR capsule -> active batch stays Sentinel-1
   const nisarEye = multiView.getByTestId("btn-toggle-multi-source-eye-b-nisar");
@@ -398,15 +397,13 @@ test("Per-batch view state persists across AgentUnifiedResultsDeck tab switches 
   }
 
   const view = render(<AgentDeckHarness />);
-  // Shared color dots appear on Agent multi-batch pills too
-  assert.equal(
-    (view.getByTestId("agent-batch-dot-b-s1") as HTMLElement).style.backgroundColor,
-    "rgb(37, 99, 235)",
-  );
-  assert.equal(
-    (view.getByTestId("agent-batch-dot-b-nisar") as HTMLElement).style.backgroundColor,
-    "rgb(234, 88, 12)",
-  );
+  // Selected pill uses solid neutral indicator; non-selected pill uses non-blue/non-orange dashed swatch
+  const agentS1Dot = view.getByTestId("agent-batch-dot-b-s1") as HTMLElement;
+  const agentNisarDot = view.getByTestId("agent-batch-dot-b-nisar") as HTMLElement;
+  assert.equal(agentS1Dot.getAttribute("data-indicator-kind"), "active-solid");
+  assert.equal(agentS1Dot.style.backgroundColor, "");
+  assert.equal(agentNisarDot.getAttribute("data-indicator-kind"), "overlay-dashed");
+  assert.equal(agentNisarDot.style.borderColor, "rgb(13, 148, 136)"); // #0d9488
 
   // Switch Sentinel-1 to "同轨" and collapse Track 113
   const s1TrackKey = trackKey(S1_SCENES[0])!;
@@ -472,13 +469,31 @@ test("WorkbenchMap renders simultaneous non-active multi-source overlay layers w
     const lineLayer = fake.layers.get("globe-extra-multisource-overlay-b-nisar-line");
     assert.ok(lineLayer, "Expected simultaneous multi-source overlay line layer");
     assert.equal(lineLayer.paint["line-color"], MULTI_SOURCE_BATCH_COLORS[1]);
+    assert.deepEqual(lineLayer.paint["line-dasharray"], [3, 2]);
     assert.ok(lineLayer.paint["line-opacity"] > 0 && lineLayer.paint["line-opacity"] < 1);
+
+    // Active source footprints MUST preserve native Asc (blue) / Desc (orange) semantic colors!
+    const scenesSource = fake.sources.get("globe-scenes");
+    assert.ok(scenesSource, "Expected active globe-scenes source");
+    const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
+    const ascFeature = features.find((f) => f.properties.sceneLabel === "s1-t113-f19-a");
+    const descFeature = features.find((f) => f.properties.sceneLabel === "s1-t40-f10-c");
+    assert.equal(ascFeature?.properties.color, MAP_ASC_COLOR, "Active Ascending scene must keep native blue");
+    assert.equal(descFeature?.properties.color, MAP_DESC_COLOR, "Active Descending scene must keep native orange");
   });
 
   const legendGrid = document.querySelector('[data-testid="map-dock-legend-grid"]');
   assert.ok(legendGrid, "Expected legend grid");
-  assert.ok((legendGrid.textContent ?? "").includes("Sentinel-1 SLC (3)"));
-  assert.ok((legendGrid.textContent ?? "").includes("NISAR RSLC (1)"));
+  const legendText = legendGrid.textContent ?? "";
+  assert.ok(legendText.includes("升轨"), "Legend must show native Ascending swatch for active source");
+  assert.ok(legendText.includes("降轨"), "Legend must show native Descending swatch for active source");
+  assert.ok(legendText.includes("Sentinel-1 SLC (3)"));
+  assert.ok(legendText.includes("NISAR RSLC (1)"));
+  assert.ok(document.querySelector('[data-testid="legend-ms-active-swatch"]'), "Expected solid neutral active-source swatch");
+  const overlayLegendSwatch = document.querySelector('[data-testid="legend-ms-overlay-swatch-b-nisar"]') as HTMLElement | null;
+  assert.ok(overlayLegendSwatch, "Expected dashed overlay legend swatch");
+  assert.ok(overlayLegendSwatch.className.includes("border-dashed"));
+  assert.equal(overlayLegendSwatch.style.borderColor, "rgb(13, 148, 136)");
 });
 
 test("AgentComposer respects smart referenceMode labels and hides cleanly when mode is hidden", () => {
@@ -552,7 +567,7 @@ test("AgentComposer respects smart referenceMode labels and hides cleanly when m
   assert.ok((newSelBtn.textContent ?? "").includes("引用工作台已选 5 景"));
 });
 
-test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCover, merged 'all' tab never collides with single batch, active multi-source legend hides orbit dots, and overlay renders below active footprints", async () => {
+test("Round 1 P0-2 / P1-3 / P2-1 & Option 1: cross-batch sort never clobbers stored cloudCover, merged 'all' tab never collides with single batch, active 3D/2D footprints keep Asc/Desc semantics while dashed overlay stays below", async () => {
   // P0-2: pre-seed b-s1 with relativeOrbit asc and b-s2 (optical) with cloudCover asc
   setResultBatchSort("b-s1", "relativeOrbit", "asc");
   setResultBatchSort("b-s2", "cloudCover", "asc");
@@ -633,7 +648,7 @@ test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCo
   assert.equal(peekResultBatchViewState("b-nisar")?.groupMode, "track");
   cleanup();
 
-  // P1-3: active multi-source legend suppresses conflicting orbit/optical dots and overlay stays below active footprints
+  // Option 1 (3D Globe): active source preserves native Asc/Desc solid colors & legend entries while dashed non-blue/non-orange overlay stays strictly below active footprints
   const fake = createMapLibreRuntime();
   render(
     <I18nProvider>
@@ -642,6 +657,7 @@ test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCo
           isVisible={true}
           declutter
           chrome="panel"
+          globeMode={true}
           bbox={WUHAN_BBOX}
           aoiBbox={WUHAN_BBOX}
           aoiGeometry={WUHAN_GEO}
@@ -674,6 +690,9 @@ test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCo
     const overlayId = "globe-extra-multisource-overlay-b-nisar-line";
     const activeId = "globe-scene-fill-outline";
     assert.ok(fake.layers.has(overlayId));
+    const overlayLayer = fake.layers.get(overlayId)!;
+    assert.equal(overlayLayer.paint["line-color"], MULTI_SOURCE_BATCH_COLORS[1]);
+    assert.deepEqual(overlayLayer.paint["line-dasharray"], [3, 2]);
     const overlayIdx = fake.state.layerOrder.indexOf(overlayId);
     const activeIdx = fake.state.layerOrder.indexOf(activeId);
     if (overlayIdx >= 0 && activeIdx >= 0) {
@@ -682,15 +701,20 @@ test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCo
         `Inactive overlay (${overlayIdx}) must render strictly below active footprints (${activeIdx})`,
       );
     }
+    const scenesSource = fake.sources.get("globe-scenes");
+    assert.ok(scenesSource);
+    const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
+    assert.equal(features.find((f) => f.properties.sceneLabel === "s1-t113-f19-a")?.properties.color, MAP_ASC_COLOR);
+    assert.equal(features.find((f) => f.properties.sceneLabel === "s1-t40-f10-c")?.properties.color, MAP_DESC_COLOR);
   });
 
   const legendGrid = document.querySelector('[data-testid="map-dock-legend-grid"]');
   assert.ok(legendGrid);
   const legendText = legendGrid.textContent ?? "";
+  assert.ok(legendText.includes("升轨"), "Option 1: active source Ascending legend entry must remain visible");
+  assert.ok(legendText.includes("降轨"), "Option 1: active source Descending legend entry must remain visible");
   assert.ok(legendText.includes("Sentinel-1 SLC (3)"));
   assert.ok(legendText.includes("NISAR RSLC (1)"));
-  assert.equal(legendText.includes("升轨"), false, "Conflicting single-source orbit legend must be hidden in multi-source mode");
-  assert.equal(legendText.includes("降轨"), false, "Conflicting single-source orbit legend must be hidden in multi-source mode");
 
   // P2-1: filterText remains intact in SSOT store
   assert.equal(peekResultBatchViewState("b-s1")?.filterText, "asc");

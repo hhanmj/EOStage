@@ -107,7 +107,7 @@ test("resultBatchViewStateStore copies state to new adopted batchId and enforces
   assert.equal(peekResultBatchViewState("batch-11"), null);
 });
 
-test("getMultiSourceBatchColor is deterministic and wraps cleanly across palette", () => {
+test("getMultiSourceBatchColor is deterministic, wraps cleanly, and never collides with Asc blue / Desc orange / Optical purple", () => {
   assert.equal(getMultiSourceBatchColor(0), MULTI_SOURCE_BATCH_COLORS[0]);
   assert.equal(getMultiSourceBatchColor(1), MULTI_SOURCE_BATCH_COLORS[1]);
   assert.equal(
@@ -115,6 +115,22 @@ test("getMultiSourceBatchColor is deterministic and wraps cleanly across palette
     MULTI_SOURCE_BATCH_COLORS[0],
   );
   assert.equal(getMultiSourceBatchColor(-1), MULTI_SOURCE_BATCH_COLORS[MULTI_SOURCE_BATCH_COLORS.length - 1]);
+
+  const forbiddenSemanticColors = new Set([
+    "#2563eb", // Ascending blue-600
+    "#3b82f6", // Ascending blue-500
+    "#ea580c", // Descending orange-600
+    "#f97316", // Descending orange-500
+    "#8b5cf6", // Optical violet-500
+    "#7c3aed", // Optical violet-600
+  ]);
+  for (const hex of MULTI_SOURCE_BATCH_COLORS) {
+    assert.equal(
+      forbiddenSemanticColors.has(hex.toLowerCase()),
+      false,
+      `Overlay color ${hex} must never collide with native Asc/Desc/Optical semantic colors`,
+    );
+  }
 });
 
 test("resolveAllAgentReverseSyncBatches keeps all non-empty heterogeneous batches and drops 0-scene placeholder", () => {

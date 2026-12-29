@@ -4151,7 +4151,7 @@ function WorkbenchMapComponent({
       });
     }
 
-    if (footprintCount > 0 && !multiSourceActiveLegend) {
+    if (footprintCount > 0) {
       let hasAsc = false;
       let hasDesc = false;
       let hasUnknown = false;
@@ -4224,8 +4224,8 @@ function WorkbenchMapComponent({
         key: `ms-active-${multiSourceActiveLegend.batchId}`,
         dot: (
           <span
-            className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-sp-text/25"
-            style={{ background: multiSourceActiveLegend.color }}
+            data-testid="legend-ms-active-swatch"
+            className="w-3.5 h-0 border-t-[2px] border-solid border-sp-text shrink-0"
           />
         ),
         label: `${multiSourceActiveLegend.sourceLabel} (${multiSourceActiveLegend.sceneCount})`,
@@ -4237,8 +4237,9 @@ function WorkbenchMapComponent({
         key: `ms-overlay-${overlay.batchId}`,
         dot: (
           <span
-            className="w-2 h-2 rounded-full shrink-0 opacity-80"
-            style={{ background: overlay.color }}
+            data-testid={`legend-ms-overlay-swatch-${overlay.batchId}`}
+            className="w-3.5 h-0 border-t-[2px] border-dashed shrink-0"
+            style={{ borderColor: overlay.color }}
           />
         ),
         label: `${overlay.sourceLabel} (${overlay.scenes.length})`,
@@ -5311,7 +5312,6 @@ function WorkbenchMapComponent({
       scenesVisible: footprintsVisible,
       aoiOpacity: gisLayerOpacity("aoi:active", 1),
       scenesOpacity: gisLayerOpacity("workbench:scene-footprints", 1),
-      activeBatchColor: multiSourceActiveLegend?.visible ? multiSourceActiveLegend.color : null,
     });
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
@@ -5322,7 +5322,6 @@ function WorkbenchMapComponent({
     adminPreviewGeometry, adminPreviewIsBboxFallback, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
-    multiSourceActiveLegend?.visible, multiSourceActiveLegend?.color,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
     insarMapBinding?.layer,

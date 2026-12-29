@@ -2293,8 +2293,14 @@ export function ManualWorkbench({
                   >
                     <span
                       data-testid={`multi-source-dot-${batch.batchId}`}
-                      className="h-2 w-2 rounded-full shrink-0"
-                      style={{ backgroundColor: batch.color }}
+                      data-indicator-kind={isActive ? "active-solid" : "overlay-dashed"}
+                      className={cn(
+                        "shrink-0",
+                        isActive
+                          ? "h-2 w-2 rounded-full bg-sp-text"
+                          : "w-3 h-0 border-t-[2px] border-dashed",
+                      )}
+                      style={isActive ? undefined : { borderColor: batch.color }}
                       aria-hidden="true"
                     />
                     <span className="max-w-[10.5rem] truncate" title={batch.sourceLabel}>

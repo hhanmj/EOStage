@@ -16,18 +16,23 @@ import type { SortKey } from "../shell/api/resultListLogic.ts";
 export const MAX_RESULT_BATCH_VIEW_STATES = 64;
 
 /**
- * Shared multi-source dataset color palette used identically by:
- * - Agent split-screen multi-batch tabs (`AgentMultiBatchPillBar`)
- * - Map Workbench multi-source capsule bar (`ManualWorkbench`)
- * - Simultaneous map footprint overlays and bottom-left legend (`WorkbenchMap`)
+ * Shared non-active overlay palette used identically by:
+ * - Agent split-screen non-selected multi-batch tabs (`AgentMultiBatchPillBar`)
+ * - Map Workbench non-active background capsules (`ManualWorkbench`)
+ * - Background dashed map overlays and bottom-left dashed legend swatches (`WorkbenchMap`)
+ *
+ * Strictly excludes Ascending blue (`#2563eb` / `#3b82f6`), Descending orange
+ * (`#ea580c` / `#f97316`), and Optical purple (`#8b5cf6` / `#7c3aed`) so the
+ * active source always preserves native SAR/Optical solid color semantics
+ * without hue collision.
  */
 export const MULTI_SOURCE_BATCH_COLORS = [
-  "#2563eb", // blue-600
-  "#ea580c", // orange-600
-  "#059669", // emerald-600
-  "#7c3aed", // violet-600
-  "#db2777", // pink-600
-  "#0891b2", // cyan-600
+  "#64748b", // slate-500 (neutral scientific slate)
+  "#0d9488", // teal-600
+  "#be185d", // pink-700 (rose-mauve)
+  "#4d7c0f", // lime-700 (olive-slate)
+  "#78716c", // stone-500
+  "#0f766e", // teal-700
 ] as const;
 
 export function getMultiSourceBatchColor(index: number): string {
