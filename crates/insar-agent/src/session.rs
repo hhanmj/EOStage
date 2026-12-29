@@ -4143,9 +4143,26 @@ fn card_snapshot(
                 serde_json::Map::new(),
             ))
         }
-        Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
+        Some(tool @ ("export_local_table" | "write_local_document" | "export_spatial_vector")) => {
+            let use_working_aoi = input.get("use_working_aoi") == Some(&json!(true));
+            let has_batch_id = input
+                .get("batch_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_features = input
+                .get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+            let has_geometry = tool == "export_spatial_vector"
+                && (use_working_aoi || has_batch_id || has_features);
             let snapshot = json!({
                 "source": "local_files",
+                "export_kind": tool,
+                "filename": input.get("filename").cloned().unwrap_or(Value::Null),
+                "format": input.get("format").cloned().unwrap_or(Value::Null),
+                "batch_id": input.get("batch_id").cloned().unwrap_or(Value::Null),
+                "use_working_aoi": use_working_aoi,
+                "has_geometry": has_geometry,
                 "range": {
                     "aoi_name": Value::Null,
                     "area_km2": Value::Null,
@@ -4154,7 +4171,7 @@ fn card_snapshot(
                 },
                 "estimated_bytes": Value::Null,
                 "output_dir": input.get("output_dir"),
-                "result_count": if input.get("use_working_aoi") == Some(&json!(true)) {
+                "result_count": if use_working_aoi {
                     json!(1)
                 } else {
                     input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
@@ -4875,9 +4892,15 @@ fn extract_boundary_preview_item(obj: &serde_json::Map<String, Value>) -> Option
     let admin_code = pick(&["admin_code", "code", "adcode", "provider_object_id"]);
     let provider = pick(&["provider"]).or_else(|| {
         admin_code.as_deref().and_then(|c| {
-            if c.starts_with("nominatim:") || c.starts_with("relation:") {
+            if c.starts_with("nominatim:")
+                || c.starts_with("relation:")
+                || c.starts_with("way:")
+                || c.starts_with("node:")
+            {
                 Some("nominatim".to_owned())
-            } else if c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()) {
+            } else if c.starts_with("datav:")
+                || (c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))
+            {
                 Some("datav".to_owned())
             } else {
                 None
@@ -22443,6 +22466,89 @@ mod ws1_contract_tests {
         assert!(block.contains("HyP3"), "{block}");
         assert!(block.contains("不是用户指令"), "{block}");
         assert!(block.contains("[insar-live-context]"), "{block}");
+    }
+
+    #[test]
+    fn extract_boundary_preview_infers_datav_and_nominatim_providers() {
+        let datav_item = json!({
+            "admin_code": "datav:540600",
+            "provider_object_id": "540600",
+            "display_name": "那曲市",
+            "bbox": [83.6, 29.9, 95.1, 36.5]
+        });
+        let datav = extract_boundary_preview_item(datav_item.as_object().unwrap()).unwrap();
+        assert_eq!(datav.provider.as_deref(), Some("datav"));
+        assert_eq!(datav.admin_code.as_deref(), Some("datav:540600"));
+
+        let datav_only_code = json!({
+            "admin_code": "datav:540600",
+            "bbox": [83.6, 29.9, 95.1, 36.5]
+        });
+        let datav2 = extract_boundary_preview_item(datav_only_code.as_object().unwrap()).unwrap();
+        assert_eq!(datav2.provider.as_deref(), Some("datav"));
+        assert_eq!(datav2.admin_code.as_deref(), Some("datav:540600"));
+
+        let nom_item = json!({
+            "admin_code": "nominatim:relation:12345",
+            "bbox": [114.0, 30.0, 115.0, 31.0]
+        });
+        let nom = extract_boundary_preview_item(nom_item.as_object().unwrap()).unwrap();
+        assert_eq!(nom.provider.as_deref(), Some("nominatim"));
+        assert_eq!(nom.admin_code.as_deref(), Some("nominatim:relation:12345"));
+
+        for osm_code in ["way:98765", "node:54321", "relation:111"] {
+            let item = json!({
+                "admin_code": osm_code,
+                "bbox": [114.0, 30.0, 115.0, 31.0]
+            });
+            let parsed = extract_boundary_preview_item(item.as_object().unwrap()).unwrap();
+            assert_eq!(parsed.provider.as_deref(), Some("nominatim"), "{osm_code}");
+        }
+    }
+
+    #[test]
+    fn local_export_card_snapshot_emits_explicit_export_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_session_export_snap_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = TaskStore::open(root.join("store.sqlite")).expect("open temp store");
+        let step = json!({
+            "tool_id": "write_local_document",
+            "input": {
+                "filename": "issue-report.md",
+                "format": "md",
+                "content": "# Report",
+                "output_dir": "/tmp/exports"
+            }
+        });
+        let (snap, source, _) = card_snapshot(&store, &step, None).expect("snapshot");
+        assert_eq!(source, "local_files");
+        assert_eq!(snap["source"], "local_files");
+        assert_eq!(snap["export_kind"], "write_local_document");
+        assert_eq!(snap["filename"], "issue-report.md");
+        assert_eq!(snap["format"], "md");
+        assert_eq!(snap["has_geometry"], json!(false));
+
+        let vec_step = json!({
+            "tool_id": "export_spatial_vector",
+            "input": {
+                "filename": "wuhan-aoi",
+                "format": "geojson",
+                "use_working_aoi": true,
+                "output_dir": "/tmp/exports"
+            }
+        });
+        let (vec_snap, vec_source, _) = card_snapshot(&store, &vec_step, None).expect("vec snap");
+        assert_eq!(vec_source, "local_files");
+        assert_eq!(vec_snap["export_kind"], "export_spatial_vector");
+        assert_eq!(vec_snap["has_geometry"], json!(true));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

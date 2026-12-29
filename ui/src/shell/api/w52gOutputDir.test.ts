@@ -13,15 +13,17 @@ import * as disclosure from "./planDisclosure.ts";
 
 test("W5-2g 确认卡下载目录与计划卡检索披露（纯逻辑）", async (t) => {
   await t.test("1. validateLocalOutputDir 正例与反例", () => {
-    // 正例
+    // 正例（跨平台：Windows 盘符路径 + POSIX 绝对路径）
     assert.equal(outputDir.validateLocalOutputDir("D:\\EOStage\\Downloads"), null);
     assert.equal(outputDir.validateLocalOutputDir("C:/data/sar"), null);
     assert.equal(outputDir.validateLocalOutputDir("e:\\"), null);
+    assert.equal(outputDir.validateLocalOutputDir("/home/x"), null);
+    assert.equal(outputDir.validateLocalOutputDir("/Users/demo/EOStage"), null);
 
     // 反例：空串
     assert.equal(outputDir.validateLocalOutputDir(""), "请输入下载目录");
 
-    // 反例：相对路径、UNC、设备路径、POSIX、缺少分隔符
+    // 反例：相对路径、UNC、设备路径、双斜杠/伪文件系统 POSIX、缺少分隔符
     assert.equal(
       outputDir.validateLocalOutputDir("relative\\dir"),
       "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
@@ -39,7 +41,23 @@ test("W5-2g 确认卡下载目录与计划卡检索披露（纯逻辑）", async
       "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
     );
     assert.equal(
-      outputDir.validateLocalOutputDir("/home/x"),
+      outputDir.validateLocalOutputDir("//server/share"),
+      "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
+    );
+    assert.equal(
+      outputDir.validateLocalOutputDir("/dev/null"),
+      "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
+    );
+    assert.equal(
+      outputDir.validateLocalOutputDir("/proc/self"),
+      "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
+    );
+    assert.equal(
+      outputDir.validateLocalOutputDir("/sys/fs"),
+      "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
+    );
+    assert.equal(
+      outputDir.validateLocalOutputDir("/a\\b"),
       "只接受本机盘符路径，例如 D:\\EOStage\\Downloads",
     );
     assert.equal(

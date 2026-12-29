@@ -59,6 +59,7 @@ export const panels: Messages["panels"] = {
     aoiCopyLabelMulti: "AOI {polygons} polygons {vertices} pts  {bbox}",
     globalViewUnrestricted: "Global view / Unrestricted",
     legendAoiBoundary: "AOI boundary",
+    legendBoundaryBboxFallback: "Boundary bbox preview (online contour unavailable)",
     legendDemExtent: "DEM download extent",
     legendXyzTileCoverageExtent: "Tile coverage extent",
     ascending: "Ascending",
