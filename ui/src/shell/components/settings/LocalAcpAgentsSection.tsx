@@ -625,84 +625,6 @@ export function LocalAcpAgentsSection({
                       <div className="text-xs text-sp-text-secondary break-words">
                         {renderStatusText(effectiveStatus, probe, found)}
                       </div>
-                      {showInstallCmd && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <code className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text">
-                            {preset.installCommand}
-                          </code>
-                          {canOneClickInstall && (
-                            <button
-                              type="button"
-                              data-testid={`acp-install-btn-${preset.id}`}
-                              disabled={!canInvoke || installingId !== null}
-                              aria-busy={isInstallingThis}
-                              onClick={() => void handleInstall(preset.id, preset.displayName)}
-                              className="eo-settings-btn-primary h-7 px-2 disabled:opacity-50"
-                            >
-                              {isInstallingThis ? (
-                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                              ) : (
-                                <Download className="h-3 w-3 shrink-0" />
-                              )}
-                              <span>
-                                {isInstallingThis
-                                  ? t("settings.acp.installing")
-                                  : installError
-                                    ? t("settings.acp.installRetry")
-                                    : t("settings.acp.installAction")}
-                              </span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            data-testid={`acp-copy-cmd-${preset.id}`}
-                            onClick={() => void handleCopyCommand(preset.id, preset.installCommand)}
-                            className="eo-settings-btn-secondary h-7 px-2"
-                          >
-                            {copiedKey === preset.id ? (
-                              <Check className="h-3 w-3 shrink-0 text-sp-success-text" />
-                            ) : (
-                              <Copy className="h-3 w-3 shrink-0" />
-                            )}
-                            <span>
-                              {copiedKey === preset.id
-                                ? t("settings.acp.copied")
-                                : t("settings.acp.copyInstall")}
-                            </span>
-                          </button>
-                        </div>
-                      )}
-                      {(isInstallingThis || installProgress) && showInstallCmd && (
-                        <div
-                          data-testid={`acp-install-progress-${preset.id}`}
-                          className="mt-1 flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-xs text-sp-text-secondary">
-                            <span className="font-semibold">
-                              {renderInstallStageLabel(installProgress?.stage ?? "starting")}
-                            </span>
-                            {typeof installProgress?.progressPct === "number" && (
-                              <span className="tabular-nums text-sp-text-muted">
-                                {installProgress.progressPct}%
-                              </span>
-                            )}
-                          </div>
-                          {installProgress?.line && (
-                            <code className="break-all font-mono text-xs text-sp-text">
-                              {installProgress.line}
-                            </code>
-                          )}
-                        </div>
-                      )}
-                      {installError && showInstallCmd && (
-                        <p
-                          data-testid={`acp-install-error-${preset.id}`}
-                          role="alert"
-                          className="pt-1 text-xs text-sp-danger-text"
-                        >
-                          {installError}
-                        </p>
-                      )}
                     </div>
                   </div>
 
@@ -792,6 +714,101 @@ export function LocalAcpAgentsSection({
                     </button>
                   </div>
                 </div>
+
+                {showInstallCmd && (
+                  <div
+                    data-testid={`acp-install-row-${preset.id}`}
+                    className="flex items-center justify-between gap-3 pt-2"
+                  >
+                    <code
+                      title={preset.installCommand}
+                      className="min-w-0 flex-1 truncate rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text"
+                    >
+                      {preset.installCommand}
+                    </code>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {canOneClickInstall && (
+                        <button
+                          type="button"
+                          data-testid={`acp-install-btn-${preset.id}`}
+                          data-variant={effectiveStatus === "missing_adapter" ? "primary" : "secondary"}
+                          disabled={!canInvoke || installingId !== null}
+                          aria-busy={isInstallingThis}
+                          onClick={() => void handleInstall(preset.id, preset.displayName)}
+                          className={cn(
+                            effectiveStatus === "missing_adapter"
+                              ? "eo-settings-btn-primary"
+                              : "eo-settings-btn-secondary",
+                            "h-7 px-2 disabled:opacity-50",
+                          )}
+                        >
+                          {isInstallingThis ? (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3 shrink-0" />
+                          )}
+                          <span>
+                            {isInstallingThis
+                              ? t("settings.acp.installing")
+                              : installError
+                                ? t("settings.acp.installRetry")
+                                : t("settings.acp.installAction")}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid={`acp-copy-cmd-${preset.id}`}
+                        onClick={() => void handleCopyCommand(preset.id, preset.installCommand)}
+                        className="eo-settings-btn-secondary h-7 px-2"
+                      >
+                        {copiedKey === preset.id ? (
+                          <Check className="h-3 w-3 shrink-0 text-sp-success-text" />
+                        ) : (
+                          <Copy className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          {copiedKey === preset.id
+                            ? t("settings.acp.copied")
+                            : t("settings.acp.copyInstall")}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {(isInstallingThis || installProgress) && showInstallCmd && (
+                  <div
+                    data-testid={`acp-install-progress-${preset.id}`}
+                    className="mt-2 flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs text-sp-text-secondary">
+                      <span className="font-semibold">
+                        {renderInstallStageLabel(installProgress?.stage ?? "starting")}
+                      </span>
+                      {typeof installProgress?.progressPct === "number" && (
+                        <span className="tabular-nums text-sp-text-muted">
+                          {installProgress.progressPct}%
+                        </span>
+                      )}
+                    </div>
+                    {installProgress?.line && (
+                      <code className="break-all font-mono text-xs text-sp-text">
+                        {installProgress.line}
+                      </code>
+                    )}
+                  </div>
+                )}
+
+                {installError && showInstallCmd && (
+                  <p
+                    data-testid={`acp-install-error-${preset.id}`}
+                    role="alert"
+                    className="pt-1 text-xs text-sp-danger-text"
+                  >
+                    {installError}
+                  </p>
+                )}
 
                 {isExpanded && (
                   <div

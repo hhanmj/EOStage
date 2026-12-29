@@ -642,7 +642,7 @@ export const settings: Messages["settings"] = {
     statusReady: "Ready · Available via ACP",
     statusReadyDetail: "Ready · ACP v{version} · {ms} ms",
     statusAuthRequired: "Executable found. Sign in using the CLI in your terminal and retry.",
-    statusMissingAdapter: "CLI detected, but the ACP adapter is missing.",
+    statusMissingAdapter: "CLI detected, but the ACP adapter is missing",
     statusNotInstalled: "Not installed locally",
     statusError: "Probe error",
     copyInstall: "Copy install command",

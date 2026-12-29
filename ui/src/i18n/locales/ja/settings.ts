@@ -643,7 +643,7 @@ export const settings: Messages["settings"] = {
     statusReady: "準備完了・ACP 連携可能",
     statusReadyDetail: "準備完了・ACP v{version}・{ms} ms",
     statusAuthRequired: "実行ファイルを検出しました。ターミナルで CLI にログインしてから再試行してください。",
-    statusMissingAdapter: "本体 CLI を検出しましたが、ACP アダプターがありません。",
+    statusMissingAdapter: "本体 CLI を検出しましたが、ACP アダプターがありません",
     statusNotInstalled: "ローカルに未インストール",
     statusError: "確認エラー",
     copyInstall: "インストールコマンドをコピー",

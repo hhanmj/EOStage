@@ -185,14 +185,31 @@ test("[E2E Visual P1 #2] LocalAcpAgentsSection deduplicates missing_adapter inst
   const occurrences = rowText.split(codexInstallCmd).length - 1;
   assert.equal(occurrences, 1, `expected install command exactly once, found ${occurrences} in: ${rowText}`);
   assert.ok(
-    rowText.includes("检测到主 CLI，但缺少 ACP 适配器。"),
+    rowText.includes("检测到主 CLI，但缺少 ACP 适配器"),
     `expected localized statusMissingAdapter text in: ${rowText}`,
   );
+  assert.equal(
+    rowText.includes("检测到主 CLI，但缺少 ACP 适配器。"),
+    false,
+    "statusMissingAdapter should omit trailing Chinese period to match sibling status badges",
+  );
+
+  // Visual QA P1 #2: missing_adapter uses primary emphasis; not_installed uses restrained secondary button
+  const codexInstallBtn = view.getByTestId("acp-install-btn-codex_cli");
+  const geminiInstallBtn = view.getByTestId("acp-install-btn-gemini_cli");
+  assert.equal(codexInstallBtn.getAttribute("data-variant"), "primary");
+  assert.ok(codexInstallBtn.className.includes("eo-settings-btn-primary"));
+  assert.equal(geminiInstallBtn.getAttribute("data-variant"), "secondary");
+  assert.ok(geminiInstallBtn.className.includes("eo-settings-btn-secondary"));
+
+  // Full-width right-aligned install row layout
+  const codexInstallRow = view.getByTestId("acp-install-row-codex_cli");
+  assert.ok(codexInstallRow.className.includes("justify-between"));
 
   const probeBtn = view.getByTestId("acp-probe-btn-codex_cli") as HTMLButtonElement;
   assert.equal(probeBtn.disabled, true, "probe button must be disabled for missing_adapter without executable override");
   assert.ok(
-    (probeBtn.getAttribute("title") ?? "").includes("检测到主 CLI，但缺少 ACP 适配器。"),
+    (probeBtn.getAttribute("title") ?? "").includes("检测到主 CLI，但缺少 ACP 适配器"),
     "disabled probe button should carry localized status tooltip",
   );
 });

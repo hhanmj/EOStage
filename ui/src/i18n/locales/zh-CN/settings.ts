@@ -778,7 +778,7 @@ export const settings = {
     statusReady: "已就绪 · 可通过 ACP 接入",
     statusReadyDetail: "已就绪 · ACP v{version} · {ms} ms",
     statusAuthRequired: "已检测到可执行文件，请在终端完成登录后重试。",
-    statusMissingAdapter: "检测到主 CLI，但缺少 ACP 适配器。",
+    statusMissingAdapter: "检测到主 CLI，但缺少 ACP 适配器",
     statusNotInstalled: "未检测到本机安装",
     statusError: "探测异常",
     copyInstall: "复制安装命令",
