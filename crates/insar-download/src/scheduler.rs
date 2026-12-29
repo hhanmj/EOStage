@@ -1949,6 +1949,7 @@ struct RunningWorker {
 struct DeferredPrefetchResult {
     result: DownloadItemResult,
     snapshot: FrozenTaskSnapshot,
+    user_retry_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1959,9 +1960,12 @@ struct VerifySlotState {
     /// in local verification. Still `queued` in SQLite so
     /// `active_item_ids.len() <= runtime.concurrency` always holds.
     prefetch: std::collections::HashSet<(String, String)>,
+    /// User retry/cancel event sequence captured when each prefetch worker started,
+    /// fencing stale completions across whole-task or rapid single-item cancel+retry.
+    prefetch_generations: HashMap<(String, String), Option<u64>>,
     /// Prefetch items whose worker was still running when paused/cancelled via
-    /// single-item `PauseItems`/`CancelItems` or task pause; their eventual
-    /// `Message::Finished` is joined and dropped without touching SQLite.
+    /// single-item `PauseItems`/`CancelItems`, task pause, or whole-task cancel/archive;
+    /// their eventual `Message::Finished` is joined and dropped without touching SQLite.
     discarded_prefetch: std::collections::HashSet<(String, String)>,
     /// Completed/failed results for `prefetch` items that finished before their
     /// SQLite active slot opened; promoted and persisted immediately on slot free.
@@ -2014,34 +2018,94 @@ impl VerifySlotState {
     fn remove(&mut self, key: &(String, String)) {
         self.verifying.remove(key);
         self.prefetch.remove(key);
+        self.prefetch_generations.remove(key);
         self.discarded_prefetch.remove(key);
         self.deferred_results.remove(key);
         self.replayed_snapshots.remove(key);
     }
 
+    fn has_task_prefetch_or_deferred(&self, task_id: &str) -> bool {
+        self.prefetch.iter().any(|(tid, _)| tid == task_id)
+            || self.deferred_results.keys().any(|(tid, _)| tid == task_id)
+    }
+
+    /// Evicts all verify-slot bookkeeping for a task that left the active/schedulable
+    /// set (cancelled, archived, or deleted) and cancels any still-running prefetch workers.
+    fn discard_task(&mut self, task_id: &str, running: &HashMap<(String, String), RunningWorker>) {
+        self.verifying.retain(|(tid, _)| tid != task_id);
+        self.deferred_results.retain(|(tid, _), _| tid != task_id);
+        self.replayed_snapshots.retain(|(tid, _), _| tid != task_id);
+        self.prefetch_generations
+            .retain(|(tid, _), _| tid != task_id);
+        let stale_prefetch: Vec<(String, String)> = self
+            .prefetch
+            .iter()
+            .filter(|(tid, _)| tid == task_id)
+            .cloned()
+            .collect();
+        for key in stale_prefetch {
+            self.prefetch.remove(&key);
+            if let Some(worker) = running.get(&key) {
+                worker.control.cancel();
+                self.discarded_prefetch.insert(key);
+            }
+        }
+    }
+
+    /// Retains verify-slot state strictly for tasks still in `active_task_ids`.
+    fn retain_tasks(
+        &mut self,
+        active_task_ids: &std::collections::HashSet<&str>,
+        running: &HashMap<(String, String), RunningWorker>,
+    ) {
+        let stale_task_ids: BTreeSet<String> = self
+            .verifying
+            .iter()
+            .map(|(tid, _)| tid)
+            .chain(self.prefetch.iter().map(|(tid, _)| tid))
+            .chain(self.prefetch_generations.keys().map(|(tid, _)| tid))
+            .chain(self.deferred_results.keys().map(|(tid, _)| tid))
+            .chain(self.replayed_snapshots.keys().map(|(tid, _)| tid))
+            .filter(|tid| !active_task_ids.contains(tid.as_str()))
+            .cloned()
+            .collect();
+        for task_id in stale_task_ids {
+            self.discard_task(&task_id, running);
+        }
+    }
+
     /// Reconciles prefetch and deferred entries for `task_id` against SQLite
-    /// runtime state so single-item `PauseItems`/`CancelItems` or task pause
-    /// immediately reclaim prefetch budget and never replay stale results on retry.
+    /// runtime state and the latest user cancel/retry sequence so single-item
+    /// `PauseItems`/`CancelItems`, task pause, or cancel+retry immediately reclaim
+    /// prefetch budget and never replay stale results on retry.
     fn reconcile_task_runtime(
         &mut self,
         task_id: &str,
         runtime: &TaskRuntimeSnapshot,
+        current_user_retry_seq: Option<u64>,
         running: &HashMap<(String, String), RunningWorker>,
     ) {
         let stale_keys: Vec<(String, String)> = self
             .prefetch
             .iter()
-            .filter(|(tid, iid)| {
+            .filter(|key| {
+                let (tid, iid) = *key;
+                let gen_mismatch = self
+                    .prefetch_generations
+                    .get(*key)
+                    .is_some_and(|stored| *stored != current_user_retry_seq);
                 tid == task_id
                     && (runtime.task_paused
                         || runtime.cancelled_item_ids.contains(iid)
                         || runtime.paused_item_ids.contains(iid)
-                        || !runtime.queued_item_ids.contains(iid))
+                        || !runtime.queued_item_ids.contains(iid)
+                        || gen_mismatch)
             })
             .cloned()
             .collect();
         for key in stale_keys {
             self.prefetch.remove(&key);
+            self.prefetch_generations.remove(&key);
             self.deferred_results.remove(&key);
             self.replayed_snapshots.remove(&key);
             if let Some(worker) = running.get(&key) {
@@ -2049,6 +2113,14 @@ impl VerifySlotState {
                 self.discarded_prefetch.insert(key);
             }
         }
+        self.deferred_results.retain(|(tid, iid), deferred| {
+            tid != task_id
+                || (!runtime.task_paused
+                    && !runtime.cancelled_item_ids.contains(iid)
+                    && !runtime.paused_item_ids.contains(iid)
+                    && runtime.queued_item_ids.contains(iid)
+                    && deferred.user_retry_seq == current_user_retry_seq)
+        });
     }
 
     fn discard_cancelled(&mut self, runtime: &TaskRuntimeSnapshot) {
@@ -2901,6 +2973,7 @@ fn coordinate(
                             &store,
                             &mut running,
                             Some(&mut progress_batch),
+                            Some(&mut verify_slots),
                         );
                         progress_batch.flush(&mut store);
                     }
@@ -2973,6 +3046,7 @@ fn coordinate(
                                     &store,
                                     &mut running,
                                     Some(&mut progress_batch),
+                                    Some(&mut verify_slots),
                                 );
                             }
                         }
@@ -3233,6 +3307,10 @@ fn coordinate(
                     progress_batch.remove_item(&result.task_id, &result.item_id);
                     last_remaining.remove(&finished_key);
                     live_item_rates.remove(&finished_key);
+                    let user_retry_seq = verify_slots
+                        .prefetch_generations
+                        .remove(&finished_key)
+                        .flatten();
                     let worker_snapshot = running.remove(&finished_key).map(|worker| {
                         let _ = worker.handle.join();
                         worker.snapshot
@@ -3242,9 +3320,14 @@ fn coordinate(
                         && result.outcome != DownloadOutcome::Interrupted;
                     if keep_deferred {
                         if let Some(snapshot) = worker_snapshot {
-                            verify_slots
-                                .deferred_results
-                                .insert(finished_key, DeferredPrefetchResult { result, snapshot });
+                            verify_slots.deferred_results.insert(
+                                finished_key,
+                                DeferredPrefetchResult {
+                                    result,
+                                    snapshot,
+                                    user_retry_seq,
+                                },
+                            );
                         } else {
                             verify_slots.remove(&finished_key);
                         }
@@ -3619,6 +3702,7 @@ fn coordinate(
                     &store,
                     &mut running,
                     Some(&mut progress_batch),
+                    Some(&mut verify_slots),
                 );
                 progress_batch.flush(&mut store);
             }
@@ -3647,6 +3731,7 @@ fn coordinate(
                         &store,
                         &mut running,
                         Some(&mut progress_batch),
+                        Some(&mut verify_slots),
                     );
                 }
             }
@@ -4736,7 +4821,7 @@ fn schedule(
     tail_retries: &mut TailRetryBookkeeping,
     verify_slots: &mut VerifySlotState,
 ) {
-    if reconcile_live_controls(store, running).is_err() {
+    if reconcile_live_controls_and_prune(store, running, None, Some(verify_slots)).is_err() {
         return;
     }
     let stored = match store.load_scheduler_tasks() {
@@ -4755,6 +4840,14 @@ fn schedule(
     // Item 49: drop tail-retry entries whose task left the schedulable set or
     // whose item settled or was user-held; a user retry starts clean.
     tail_retries.reconcile(store, &stored);
+    // Drop verify-slot prefetch and deferred entries for any task that left the
+    // schedulable set (whole-task cancel/archive/delete) so a later RetryTask
+    // never replays stale pre-cancel results.
+    let active_task_ids: std::collections::HashSet<&str> = stored
+        .iter()
+        .map(|task| task.runtime.task_id.as_str())
+        .collect();
+    verify_slots.retain_tasks(&active_task_ids, running);
     // Cross-task Bhoonidhi serialization gate: count active items across ALL
     // Bhoonidhi tasks so two separate S-Band tasks never run concurrent HDF5
     // Range discovery streams against APISIX.
@@ -4909,8 +5002,13 @@ fn schedule_stored_task(
 ) -> usize {
     let runtime = stored_task.runtime;
     let task = stored_task.snapshot;
+    let current_user_retry_seq = if verify_slots.has_task_prefetch_or_deferred(&task.task_id) {
+        latest_user_retry_sequence(store, &task.task_id)
+    } else {
+        None
+    };
     verify_slots.discard_cancelled(&runtime);
-    verify_slots.reconcile_task_runtime(&task.task_id, &runtime, running);
+    verify_slots.reconcile_task_runtime(&task.task_id, &runtime, current_user_retry_seq, running);
     if runtime.task_paused {
         scans.pause(&task.task_id);
         return 0;
@@ -5117,12 +5215,15 @@ fn schedule_stored_task(
         for item_id in claims {
             let key = (task.task_id.clone(), item_id.clone());
             verify_slots.prefetch.remove(&key);
+            verify_slots.prefetch_generations.remove(&key);
             if let Some(deferred) = verify_slots.deferred_results.remove(&key) {
-                verify_slots
-                    .replayed_snapshots
-                    .insert(key, deferred.snapshot);
-                let _ = sender.send(Message::Finished(deferred.result));
-                continue;
+                if deferred.user_retry_seq == current_user_retry_seq {
+                    verify_slots
+                        .replayed_snapshots
+                        .insert(key, deferred.snapshot);
+                    let _ = sender.send(Message::Finished(deferred.result));
+                    continue;
+                }
             }
             // Item 49: a claimed pending tail-retry item is now in flight for its
             // one automatic retry.
@@ -5155,6 +5256,11 @@ fn schedule_stored_task(
         let total_cap = eff_usize.saturating_add(max_verifying);
         let extra_cap = total_cap.saturating_sub(total_running);
         let prefetch_slots = network_capacity.min(extra_cap);
+        let spawn_retry_seq = if prefetch_slots > 0 && !prefetch_candidates.is_empty() {
+            latest_user_retry_sequence(store, &task.task_id)
+        } else {
+            None
+        };
         for item_id in prefetch_candidates.into_iter().take(prefetch_slots) {
             let key = (task.task_id.clone(), item_id.clone());
             if running.contains_key(&key)
@@ -5163,7 +5269,10 @@ fn schedule_stored_task(
             {
                 continue;
             }
-            verify_slots.prefetch.insert(key);
+            verify_slots.prefetch.insert(key.clone());
+            verify_slots
+                .prefetch_generations
+                .insert(key, spawn_retry_seq);
             spawn_if_missing(
                 &task,
                 &item_id,
@@ -5442,13 +5551,14 @@ fn reconcile_live_controls(
     store: &TaskStore,
     running: &mut HashMap<(String, String), RunningWorker>,
 ) -> Result<(), StoreError> {
-    reconcile_live_controls_and_prune(store, running, None)
+    reconcile_live_controls_and_prune(store, running, None, None)
 }
 
 fn reconcile_live_controls_and_prune(
     store: &TaskStore,
     running: &mut HashMap<(String, String), RunningWorker>,
     mut progress_batch: Option<&mut CoalescedProgressBuffer>,
+    mut verify_slots: Option<&mut VerifySlotState>,
 ) -> Result<(), StoreError> {
     let mut task_ids: BTreeSet<String> =
         running.keys().map(|(task_id, _)| task_id.clone()).collect();
@@ -5477,6 +5587,9 @@ fn reconcile_live_controls_and_prune(
                 cancel_controls_for_task(&task_id, running);
                 if let Some(batch) = progress_batch.as_deref_mut() {
                     batch.prune_task_active(&task_id);
+                }
+                if let Some(slots) = verify_slots.as_deref_mut() {
+                    slots.discard_task(&task_id, running);
                 }
             }
         }
@@ -7759,10 +7872,16 @@ mod tests {
             DeferredPrefetchResult {
                 result: orb002_result("c"),
                 snapshot: snapshot.clone(),
+                user_retry_seq: Some(1),
             },
         );
         // Single-item CancelItems([c]) removes c from queued_item_ids -> must reclaim prefetch slot and drop stale result.
-        slots.reconcile_task_runtime(task_id, &make_runtime(&["d"], &[], &["c"]), &running);
+        slots.reconcile_task_runtime(
+            task_id,
+            &make_runtime(&["d"], &[], &["c"]),
+            Some(1),
+            &running,
+        );
         assert!(!slots.prefetch.contains(&key_c));
         assert!(!slots.deferred_results.contains_key(&key_c));
 
@@ -7773,11 +7892,74 @@ mod tests {
             DeferredPrefetchResult {
                 result: orb002_result("c"),
                 snapshot: snapshot.clone(),
+                user_retry_seq: Some(1),
             },
         );
-        slots.reconcile_task_runtime(task_id, &make_runtime(&["d"], &["c"], &[]), &running);
+        slots.reconcile_task_runtime(
+            task_id,
+            &make_runtime(&["d"], &["c"], &[]),
+            Some(1),
+            &running,
+        );
         assert!(!slots.prefetch.contains(&key_c));
         assert!(!slots.deferred_results.contains_key(&key_c));
+
+        // Generation mismatch after rapid cancel+retry evicts stale prefetch & deferred result
+        // even when the item is back in queued_item_ids.
+        slots.prefetch.insert(key_c.clone());
+        slots.prefetch_generations.insert(key_c.clone(), Some(1));
+        slots.deferred_results.insert(
+            key_c.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("c"),
+                snapshot: snapshot.clone(),
+                user_retry_seq: Some(1),
+            },
+        );
+        slots.reconcile_task_runtime(
+            task_id,
+            &make_runtime(&["c", "d"], &[], &[]),
+            Some(2),
+            &running,
+        );
+        assert!(!slots.prefetch.contains(&key_c));
+        assert!(!slots.prefetch_generations.contains_key(&key_c));
+        assert!(!slots.deferred_results.contains_key(&key_c));
+
+        // Whole-task retain_tasks evicts cancelled/archived tasks while leaving active tasks intact.
+        let other_task_id = "task-active-other";
+        let key_other = (other_task_id.to_owned(), "x".to_owned());
+        slots.verifying.insert(key_c.clone());
+        slots.prefetch.insert(key_c.clone());
+        slots.prefetch_generations.insert(key_c.clone(), Some(2));
+        slots.deferred_results.insert(
+            key_c.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("c"),
+                snapshot: snapshot.clone(),
+                user_retry_seq: Some(2),
+            },
+        );
+        slots
+            .replayed_snapshots
+            .insert(key_c.clone(), snapshot.clone());
+        slots.deferred_results.insert(
+            key_other.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("x"),
+                snapshot: snapshot.clone(),
+                user_retry_seq: None,
+            },
+        );
+        let active_set: std::collections::HashSet<&str> = [other_task_id].into_iter().collect();
+        slots.retain_tasks(&active_set, &running);
+        assert!(!slots.verifying.contains(&key_c));
+        assert!(!slots.prefetch.contains(&key_c));
+        assert!(!slots.prefetch_generations.contains_key(&key_c));
+        assert!(!slots.deferred_results.contains_key(&key_c));
+        assert!(!slots.replayed_snapshots.contains_key(&key_c));
+        assert!(slots.deferred_results.contains_key(&key_other));
+        slots.remove(&key_other);
 
         // Deferred ORB002 replay preserves snapshot for orbit recheck.
         slots.prefetch.insert(key_d.clone());
@@ -7786,6 +7968,7 @@ mod tests {
             DeferredPrefetchResult {
                 result: orb002_result("d"),
                 snapshot: snapshot.clone(),
+                user_retry_seq: Some(2),
             },
         );
         let deferred = slots.deferred_results.remove(&key_d).expect("deferred d");

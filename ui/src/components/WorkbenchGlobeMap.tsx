@@ -37,6 +37,7 @@ import {
 import {
   AoiDrawStateMachine,
   AOI_FILL_LAYER_ID,
+  AOI_LINE_CASING_LAYER_ID,
   AOI_LINE_LAYER_ID,
   AOI_MIDPOINTS_LAYER_ID,
   AOI_VERTICES_LAYER_ID,
@@ -1008,11 +1009,11 @@ function orderRasterLayers(
   }
 }
 
-function ensureAoiOnTop(map: MapLibreMap): void {
+export function ensureAoiOnTop(map: MapLibreMap): void {
   // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
   //   1. Basemap & rasters (<= ANCHOR_RASTER_TOP) & Swipe (<= ANCHOR_SWIPE_CLIP)
   //   2. Place labels (<= ANCHOR_PLACE_LABELS)
-  //   3. Hollow AOI (white outer casing + yellow outline) + catalog footprint outlines & hover/selected halos
+  //   3. Hollow AOI (deep charcoal outer casing + pure white outline) + catalog footprint outlines & hover/selected halos
   //      (<= ANCHOR_CATALOG_FOOTPRINTS, strictly below user vectors, deck, and edit handles)
   //   4. User vectors (<= ANCHOR_VECTOR_TOP) & deck.gl overlays (<= ANCHOR_DECK_TOP)
   //   5. Active AOI draw/edit handles (<= ANCHOR_AOI_TOP)
@@ -1048,6 +1049,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
   const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
   const aoiEditOrder = [
     AOI_FILL_LAYER_ID,
+    AOI_LINE_CASING_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
     AOI_VERTICES_LAYER_ID,

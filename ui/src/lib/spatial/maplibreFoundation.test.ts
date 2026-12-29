@@ -5,6 +5,7 @@ import {
   gcj02TileUrlTemplate,
   resolveGlobeBasemap,
 } from "./globeProtocol.ts";
+import { buildGlobeLayers } from "./globeLayers.ts";
 import {
   computeBboxSpanDeg,
   computeGeodesicAreaSqKm,
@@ -859,4 +860,37 @@ test("antimeridian 170E to -170W rectangle stays 20 degrees wide across ±180 in
   assert.equal((addedLayers.get(AOI_MIDPOINTS_LAYER_ID)?.paint as Record<string, unknown>)["circle-stroke-color"], "#0f172a");
   assert.equal((addedLayers.get(AOI_VERTICES_LAYER_ID)?.paint as Record<string, unknown>)["circle-color"], "#ffffff");
   assert.equal((addedLayers.get(AOI_VERTICES_LAYER_ID)?.paint as Record<string, unknown>)["circle-stroke-color"], "#0f172a");
+});
+
+test("committed antimeridian rectangle through buildGlobeLayers keeps constant-latitude parallels on 3D globe", () => {
+  const antimeridianRect = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 50], [-170, 50], [-170, 60], [170, 60], [170, 50]]],
+  };
+  const committed = buildGlobeLayers({
+    preserveWorldCopy: false,
+    aoiGeometry: antimeridianRect as never,
+    scenes: [],
+  });
+  const committedGeom = committed.aoi.features[0]?.geometry;
+  assert.equal(committedGeom?.type, "MultiPolygon");
+
+  const rendered = prepareAoiGeometryForProjection(committedGeom!, "globe");
+  const direct = prepareAoiGeometryForProjection(antimeridianRect, "globe");
+  assert.deepEqual(rendered, direct, "committed buildGlobeLayers AOI must match draw_rect preview point-for-point");
+
+  assert.equal(rendered.type, "MultiPolygon");
+  for (const poly of rendered.coordinates) {
+    const ring = poly[0]!;
+    // Must be densified (more than the 5 corner points) and never bow off 50°N / 60°N.
+    assert.ok(ring.length > 5, "antimeridian rectangle must be densified along parallels");
+    for (const pt of ring) {
+      const lat = Number(pt[1]);
+      assert.ok(lat >= 50 - 1e-9 && lat <= 60 + 1e-9, `vertex bowed outside [50, 60]: ${lat}`);
+    }
+    const northPts = ring.filter((pt) => Math.abs(Number(pt[1]) - 60) <= 1e-6);
+    const southPts = ring.filter((pt) => Math.abs(Number(pt[1]) - 50) <= 1e-6);
+    assert.ok(northPts.length >= 4, "north parallel must contain densified constant-latitude vertices");
+    assert.ok(southPts.length >= 4, "south parallel must contain densified constant-latitude vertices");
+  }
 });

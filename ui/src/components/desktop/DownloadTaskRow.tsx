@@ -262,7 +262,7 @@ function getCachedOrbitTaskPages(tasks: ApplicationTask[]): Record<string, Orbit
   const hydrated: Record<string, OrbitTaskPage> = {};
   for (const entry of tasks) {
     const cached = map.get(entry.task_id);
-    if (cached && !cached.failed && cached.revision <= entry.revision) {
+    if (cached && !cached.failed && cached.revision >= entry.revision) {
       hydrated[entry.task_id] = { ...cached, items: [...cached.items] };
     }
   }
@@ -302,7 +302,7 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
       for (const entry of tasks) {
         if (!next[entry.task_id]) {
           const cached = getScopedTaskSceneCaches(scopeAtStart).orbitPages.get(entry.task_id);
-          if (cached && !cached.failed && cached.revision <= entry.revision) {
+          if (cached && !cached.failed && cached.revision >= entry.revision) {
             next[entry.task_id] = { ...cached, items: [...cached.items] };
             changed = true;
           }
@@ -333,27 +333,39 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
         if (cancelled || current?.revision !== task.revision) {
           return;
         }
-        if (
-          !result.ok ||
-          result.page.task_id !== task.task_id ||
-          result.page.revision !== task.revision
-        ) {
+        if (!result.ok || result.page.task_id !== task.task_id) {
           await failed();
           return;
         }
+        // Read-only orbit page loads accept monotonic forward snapshots (>=)
+        // and silently ignore strictly older stale responses (<) without flashing
+        // a false orbit detail error.
+        if (result.page.revision < task.revision) {
+          return;
+        }
+        const resolvedRevision = Math.max(task.revision, result.page.revision);
         const nextPage: OrbitTaskPage = {
           taskId: task.task_id,
-          revision: task.revision,
+          revision: resolvedRevision,
           items: taskPageToSceneItems(result.page),
           failed: false,
         };
         if (resolveTaskSceneCacheScope() === scopeAtStart) {
-          setBoundedCacheEntry(getScopedTaskSceneCaches(scopeAtStart).orbitPages, task.task_id, nextPage);
+          const prevCached = getScopedTaskSceneCaches(scopeAtStart).orbitPages.get(task.task_id);
+          if (!prevCached || prevCached.failed || resolvedRevision >= prevCached.revision) {
+            setBoundedCacheEntry(getScopedTaskSceneCaches(scopeAtStart).orbitPages, task.task_id, nextPage);
+          }
         }
-        setPages((currentPages) => ({
-          ...currentPages,
-          [task.task_id]: nextPage,
-        }));
+        setPages((currentPages) => {
+          const existing = currentPages[task.task_id];
+          if (existing && !existing.failed && existing.revision > nextPage.revision) {
+            return currentPages;
+          }
+          return {
+            ...currentPages,
+            [task.task_id]: nextPage,
+          };
+        });
       } catch {
         const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
         if (!cancelled && current?.revision === task.revision) {
@@ -1527,19 +1539,64 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
     envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,
     metadata: currentNisarFirstItem?.metadata ?? null,
   });
-  const dataType =
+  const rawDataType =
     isGacosWebform && badgeMeta.label === displayTitle
       ? t("downloads.row.gacosTypeBadge")
       : badgeMeta.label;
+  const preliminaryShowProductBadge = Boolean(
+    rawDataType &&
+      rawDataType !== "—" &&
+      rawDataType.toLowerCase() !== displayTitle.toLowerCase() &&
+      !(
+        displayTitle.toLowerCase().endsWith(` ${rawDataType.toLowerCase()}`) ||
+        (isOrbitTask && displayTitle.toUpperCase().includes(rawDataType.toUpperCase()))
+      ),
+  );
+  // Deduplicate redundant trailing product suffix when the product pill already shows it
+  // (e.g. "Sentinel-1 SLC" + [SLC] -> "Sentinel-1" + [SLC], "Sentinel-2 L2A" + [L2A] -> "Sentinel-2" + [L2A]).
+  const deduplicatedDisplayTitle = (() => {
+    if (!preliminaryShowProductBadge || isGacosWebform || isOrbitTask || !rawDataType) return displayTitle;
+    const suffix = ` ${rawDataType}`;
+    if (
+      displayTitle.length > suffix.length &&
+      displayTitle.toUpperCase().endsWith(suffix.toUpperCase())
+    ) {
+      return displayTitle.slice(0, displayTitle.length - suffix.length).trimEnd();
+    }
+    return displayTitle;
+  })();
+  // Strip redundant leading title prefix from the product pill
+  // (e.g. title "Sentinel-1" + raw badge "Sentinel-1 SLC" -> pill "SLC"; never leave an empty pill).
+  const dataType = (() => {
+    if (!rawDataType || isGacosWebform || isOrbitTask) return rawDataType;
+    const prefix = `${deduplicatedDisplayTitle} `;
+    if (
+      rawDataType.length > prefix.length &&
+      rawDataType.toUpperCase().startsWith(prefix.toUpperCase())
+    ) {
+      const stripped = rawDataType.slice(prefix.length).trim();
+      return stripped || rawDataType;
+    }
+    return rawDataType;
+  })();
   const showProductBadge = Boolean(
     dataType &&
       dataType !== "—" &&
-      dataType.toLowerCase() !== displayTitle.toLowerCase() &&
+      dataType.toLowerCase() !== deduplicatedDisplayTitle.toLowerCase() &&
       !(
-        displayTitle.toLowerCase().endsWith(` ${dataType.toLowerCase()}`) ||
-        (isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase()))
+        deduplicatedDisplayTitle.toLowerCase().endsWith(` ${dataType.toLowerCase()}`) ||
+        (isOrbitTask && deduplicatedDisplayTitle.toUpperCase().includes(dataType.toUpperCase()))
       ),
   );
+  const hideRedundantDemResolutionLine =
+    isDem &&
+    Boolean(subsetPlanSummary) &&
+    /^\d+\s*m$/i.test(subsetPlanSummary!.trim()) &&
+    deduplicatedDisplayTitle
+      .toLowerCase()
+      .replace(/\s+/g, "")
+      .includes(subsetPlanSummary!.trim().toLowerCase().replace(/\s+/g, ""));
+  const visibleSubsetPlanSummary = hideRedundantDemResolutionLine ? null : subsetPlanSummary;
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const materializedSingleScene =
@@ -1716,13 +1773,20 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   // 拼接第二行摘要信息
   const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
   if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
-  if (
-    task.dataset &&
-    !shouldHideRedundantDatasetToken(task.dataset) &&
-    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST") &&
-    !isOrbitTask
-  ) {
-    line2Parts.push({ text: task.dataset });
+  if (task.dataset) {
+    const rawDatasetToken = task.dataset.trim();
+    const normDataset = rawDatasetToken.toLowerCase().replace(/[\s_-]+/g, "");
+    const normTitle = deduplicatedDisplayTitle.toLowerCase().replace(/[\s_-]+/g, "");
+    const datasetAlreadyInTitle =
+      normDataset.length > 0 && normTitle.includes(normDataset);
+    if (
+      !shouldHideRedundantDatasetToken(rawDatasetToken) &&
+      !datasetAlreadyInTitle &&
+      !(isBurstTask && rawDatasetToken.toUpperCase() === "SLC-BURST") &&
+      !isOrbitTask
+    ) {
+      line2Parts.push({ text: rawDatasetToken });
+    }
   }
   if (isGacosWebform) {
     if (isGacosSubmitted) {
@@ -1990,9 +2054,9 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <span
                 className="min-w-0 shrink truncate text-sm font-semibold text-sp-text cursor-default"
-                title={singleSceneName ? `${displayTitle} · ${singleSceneName}` : displayTitle}
+                title={singleSceneName ? `${deduplicatedDisplayTitle} · ${singleSceneName}` : deduplicatedDisplayTitle}
               >
-                {displayTitle}
+                {deduplicatedDisplayTitle}
               </span>
               {nisarMeta ? (
                 <>
@@ -2083,13 +2147,13 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           </div>
 
           {/* 行 1.5：NISAR 子集任务的脱敏计划摘要（频段/极化），可审计 */}
-          {subsetPlanSummary && (
+          {visibleSubsetPlanSummary && (
             <div
               data-testid="nisar-subset-plan-summary"
               className="text-xs text-sp-text-muted truncate"
-              title={subsetPlanSummary}
+              title={visibleSubsetPlanSummary}
             >
-              {subsetPlanSummary}
+              {visibleSubsetPlanSummary}
             </div>
           )}
 
@@ -2570,7 +2634,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                             />
                           )}
                         </div>
-                        <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right min-w-[7.75rem] whitespace-nowrap">
+                        <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right w-36 min-w-36 whitespace-nowrap">
                           {itemTotal ? (
                             <>
                               {formatBytes(item.done_bytes)} / {formatBytes(itemTotal)}

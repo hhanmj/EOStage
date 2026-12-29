@@ -1106,7 +1106,7 @@ fn normalized(value: &str) -> String {
         .collect()
 }
 
-fn is_national(value: &str) -> bool {
+pub(crate) fn is_national(value: &str) -> bool {
     matches!(
         normalized(value).as_str(),
         "" | "全国" | "全部" | "不限" | "中国" | "china"
@@ -1484,7 +1484,7 @@ impl ChinaBoundaryProvider for UnavailableChinaProvider {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FreeTextAliasTarget {
+pub(crate) enum FreeTextAliasTarget {
     Global(&'static str),
     ChinaProvince(&'static str),
     ChinaCity {
@@ -1617,7 +1617,7 @@ fn fuzzy_taiwan_typo_target(lower: &str) -> Option<FreeTextAliasTarget> {
     None
 }
 
-fn resolve_free_text_admin_alias(raw: &str) -> Option<FreeTextAliasTarget> {
+pub(crate) fn resolve_free_text_admin_alias(raw: &str) -> Option<FreeTextAliasTarget> {
     let cleaned = clean_admin_search_text(raw);
     if cleaned.is_empty() {
         return None;

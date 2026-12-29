@@ -296,6 +296,60 @@ export function prepareAoiGeometryForProjection(
       });
     }
   }
+  if (geometry.type === "MultiPolygon" && geometry.coordinates.length > 0) {
+    const subBoundsList: Array<{ west: number; south: number; east: number; north: number }> = [];
+    let allAxisAlignedRects = true;
+    for (const poly of geometry.coordinates) {
+      if (poly.length !== 1) {
+        allAxisAlignedRects = false;
+        break;
+      }
+      const subBounds = extractAxisAlignedRectBounds(poly[0] as [number, number][]);
+      if (!subBounds) {
+        allAxisAlignedRects = false;
+        break;
+      }
+      subBoundsList.push(subBounds);
+    }
+    if (allAxisAlignedRects) {
+      const touchesDateline = subBoundsList.every(
+        (b) => Math.abs(Math.abs(b.west) - 180) <= 1e-6 || Math.abs(Math.abs(b.east) - 180) <= 1e-6,
+      );
+      const sharedLat = subBoundsList.every(
+        (b) =>
+          Math.abs(b.south - subBoundsList[0]!.south) <= 1e-6 &&
+          Math.abs(b.north - subBoundsList[0]!.north) <= 1e-6,
+      );
+      if (touchesDateline && sharedLat) {
+        // Reconstruct the unified antimeridian-crossing rectangle when split
+        // cleanly by unwrapDatelineGeometry into eastern [w, 180] and western [-180, e]
+        // halves so committed globe AOIs match draw_rect preview point-for-point.
+        if (subBoundsList.length === 2) {
+          const easternHalf = subBoundsList.find((b) => Math.abs(b.east - 180) <= 1e-6);
+          const westernHalf = subBoundsList.find((b) => Math.abs(b.west + 180) <= 1e-6);
+          if (easternHalf && westernHalf) {
+            return unwrapDatelineGeometry({
+              type: "Polygon",
+              coordinates: [
+                densifyGeographicRectRing(
+                  easternHalf.west,
+                  easternHalf.south,
+                  westernHalf.east,
+                  easternHalf.north,
+                ),
+              ],
+            });
+          }
+        }
+        return {
+          type: "MultiPolygon",
+          coordinates: subBoundsList.map((b) => [
+            densifyGeographicRectRing(b.west, b.south, b.east, b.north),
+          ]),
+        };
+      }
+    }
+  }
   return prepareGlobeGeometry(geometry);
 }
 

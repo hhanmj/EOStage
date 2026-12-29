@@ -46,6 +46,7 @@ export type BboxTuple = [number, number, number, number];
 export interface MapLayerLegendItem {
   label: string;
   color: string;
+  ringColor?: string;
 }
 
 export interface MapLayerContinuousLegend {

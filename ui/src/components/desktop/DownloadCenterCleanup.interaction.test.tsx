@@ -781,7 +781,7 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
   // 3. taskDataTypeKey never returns "—"
   assert.equal(
     taskDataTypeKey({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc", dataset: "—" }),
-    "Sentinel-1 SLC",
+    "Sentinel-1",
   );
   assert.equal(
     taskDataTypeKey({ source_provider_id: "dem.cop30.v1", dataset: "—" }),
@@ -1523,7 +1523,7 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
       (btn.textContent || "").replace(/\s+/g, " ").trim(),
     );
     assert.ok(filterButtons.some((txt) => txt === "NISAR2" || txt === "NISAR 2"), `Expected NISAR2 pill in ${JSON.stringify(filterButtons)}`);
-    assert.ok(filterButtons.some((txt) => txt.includes("Sentinel-1 SLC")), `Expected Sentinel-1 SLC pill in ${JSON.stringify(filterButtons)}`);
+    assert.ok(filterButtons.some((txt) => txt === "Sentinel-11" || txt === "Sentinel-1 1"), `Expected unified Sentinel-1 pill in ${JSON.stringify(filterButtons)}`);
 
     await waitFor(() => {
       const mixedRow = view.container.querySelector('[data-task-id="nisar-mixed-levels"]');
