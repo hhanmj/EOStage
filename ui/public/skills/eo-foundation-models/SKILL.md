@@ -15,6 +15,12 @@ description: "Earth observation foundation models & geospatial deep learning wit
 
 可运行 `TorchGeo` `IntersectionDataset` + `GridGeoSampler` 推理与微调代码见 [references/torchgeo-foundation-inference.md](references/torchgeo-foundation-inference.md)。
 
+## Known Limitations
+
+- Pretrained EO foundation-model embeddings (e.g., Prithvi, Clay, SatMAE, OlmoEarth) can exhibit domain shift over steep alpine terrain, SAR geometric layover/shadow zones, or underrepresented climate regimes.
+- Random tile splits inflate validation metrics via spatial autocorrelation; accuracy estimates are invalid unless evaluated with spatially disjoint geographic blocks.
+- Fine-tuning large vision transformers locally requires substantial GPU VRAM and is not feasible on CPU-only desktop machines without remote GPU/SLURM offload.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for local TorchGeo training and inference; downloading pretrained backbone weights needs the token or credentials of the model hub.

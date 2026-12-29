@@ -7612,6 +7612,8 @@ pub struct AgentQuestionOption {
     pub value: String,
     #[serde(default)]
     pub recommended: bool,
+    #[serde(default)]
+    pub description_zh: Option<String>,
 }
 
 impl AgentQuestionOption {
@@ -7621,6 +7623,14 @@ impl AgentQuestionOption {
         }
         if self.value.chars().count() < 1 {
             return Err("value is too short".to_string());
+        }
+        if let Some(value) = &self.description_zh {
+            if value.chars().count() < 1 {
+                return Err("description_zh is too short".to_string());
+            }
+            if value.chars().count() > 200 {
+                return Err("description_zh is too long".to_string());
+            }
         }
         Ok(())
     }

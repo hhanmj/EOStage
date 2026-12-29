@@ -55,6 +55,7 @@ import {
 } from "@/lib/spatial/maplibreRuntime";
 import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
 import type { MapLayerRecord } from "@/lib/mapLayers";
+import { AOI_BOUNDARY_SSOT } from "@/lib/spatial/aoiStyle";
 import {
   ANCHOR_AOI_TOP,
   ANCHOR_CATALOG_FOOTPRINTS,
@@ -254,7 +255,7 @@ function syncCollection(
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
   if (isAoi) {
-    const casingOpacity = 0.88 * effectiveLineOpacity;
+    const casingOpacity = AOI_BOUNDARY_SSOT.casingOpacity * effectiveLineOpacity;
     if (!map.getLayer(casingId)) {
       map.addLayer({
         id: casingId,
@@ -262,12 +263,12 @@ function syncCollection(
         source: sourceId,
         layout: {
           visibility: vis,
-          "line-join": "round",
-          "line-cap": "round",
+          "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+          "line-cap": AOI_BOUNDARY_SSOT.lineCap,
         },
         paint: {
-          "line-color": "#0f172a",
-          "line-width": 5,
+          "line-color": AOI_BOUNDARY_SSOT.casingColor,
+          "line-width": AOI_BOUNDARY_SSOT.casingWidth,
           "line-opacity": casingOpacity,
         },
       });
@@ -282,11 +283,15 @@ function syncCollection(
       type: "line",
       source: sourceId,
       layout: isAoi
-        ? { visibility: vis, "line-join": "round", "line-cap": "round" }
+        ? {
+            visibility: vis,
+            "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+            "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+          }
         : { visibility: vis },
       paint: {
-        "line-color": style.line,
-        "line-width": style.width,
+        "line-color": isAoi ? AOI_BOUNDARY_SSOT.outlineColor : style.line,
+        "line-width": isAoi ? AOI_BOUNDARY_SSOT.outlineWidth : style.width,
         "line-opacity": effectiveLineOpacity,
       },
     });
@@ -749,6 +754,17 @@ function syncExternalVectors(
   for (const id of nextIds) activeIds.add(id);
 }
 
+const dashedExtraLineIdsByMap = new WeakMap<MapLibreMap, Set<string>>();
+
+function getDashedExtraLineIds(map: MapLibreMap): Set<string> {
+  let set = dashedExtraLineIdsByMap.get(map);
+  if (!set) {
+    set = new Set<string>();
+    dashedExtraLineIdsByMap.set(map, set);
+  }
+  return set;
+}
+
 function syncExtraVectorLayers(
   map: MapLibreMap,
   layers: readonly GlobeExtraVectorLayer[],
@@ -760,6 +776,9 @@ function syncExtraVectorLayers(
     : map.getLayer("globe-aoi-fill")
       ? "globe-aoi-fill"
       : undefined;
+  const aoiAnchor = map.getLayer(ANCHOR_CATALOG_FOOTPRINTS)
+    ? ANCHOR_CATALOG_FOOTPRINTS
+    : defaultAnchor;
 
   for (const layer of layers) {
     const sourceId = `globe-extra-${layer.id}`;
@@ -769,7 +788,9 @@ function syncExtraVectorLayers(
     const anchor =
       layer.beforeAnchor && map.getLayer(layer.beforeAnchor)
         ? layer.beforeAnchor
-        : defaultAnchor;
+        : layer.id === "admin-boundary-preview"
+          ? aoiAnchor
+          : defaultAnchor;
     nextIds.add(sourceId);
     const data = normalizeVectorGeoJson(layer.geojson);
     const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
@@ -828,6 +849,10 @@ function syncExtraVectorLayers(
     } else if (map.getLayer(casingId)) {
       map.removeLayer(casingId);
     }
+    const dashedLineIds = getDashedExtraLineIds(map);
+    const nextDash =
+      Array.isArray(layer.dashArray) && layer.dashArray.length > 0 ? layer.dashArray : null;
+    const wantsDash = nextDash !== null;
     if (!map.getLayer(lineId)) {
       map.addLayer(
         {
@@ -842,20 +867,50 @@ function syncExtraVectorLayers(
             "line-color": layer.strokeColor,
             "line-width": layer.lineWidth ?? 2,
             "line-opacity": opacity,
-            ...(layer.dashArray ? { "line-dasharray": layer.dashArray } : {}),
+            ...(nextDash ? { "line-dasharray": nextDash } : {}),
           },
         },
         anchor,
       );
+      if (wantsDash) dashedLineIds.add(lineId);
+      else dashedLineIds.delete(lineId);
     } else {
-      map.setPaintProperty(lineId, "line-color", layer.strokeColor);
-      map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
-      map.setPaintProperty(lineId, "line-opacity", opacity);
+      const hadDash = dashedLineIds.has(lineId);
+      if (hadDash !== wantsDash) {
+        map.removeLayer(lineId);
+        map.addLayer(
+          {
+            id: lineId,
+            type: "line",
+            source: sourceId,
+            layout: {
+              "line-join": "round",
+              "line-cap": "round",
+            },
+            paint: {
+              "line-color": layer.strokeColor,
+              "line-width": layer.lineWidth ?? 2,
+              "line-opacity": opacity,
+              ...(nextDash ? { "line-dasharray": nextDash } : {}),
+            },
+          },
+          anchor,
+        );
+        if (wantsDash) dashedLineIds.add(lineId);
+        else dashedLineIds.delete(lineId);
+      } else {
+        map.setPaintProperty(lineId, "line-color", layer.strokeColor);
+        map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
+        map.setPaintProperty(lineId, "line-opacity", opacity);
+        if (nextDash) {
+          map.setPaintProperty(lineId, "line-dasharray", nextDash);
+        }
+      }
       if (layer.beforeAnchor && anchor && typeof map.moveLayer === "function") {
         try {
           if (map.getLayer(fillId)) map.moveLayer(fillId, anchor);
           if (map.getLayer(casingId)) map.moveLayer(casingId, anchor);
-          map.moveLayer(lineId, anchor);
+          if (map.getLayer(lineId)) map.moveLayer(lineId, anchor);
         } catch {
           // Ignore ordering errors during style transitions.
         }
@@ -865,6 +920,7 @@ function syncExtraVectorLayers(
 
   for (const staleId of Array.from(activeIds)) {
     if (nextIds.has(staleId)) continue;
+    getDashedExtraLineIds(map).delete(`${staleId}-line`);
     for (const lid of [`${staleId}-line`, `${staleId}-casing`, `${staleId}-fill`]) {
       if (map.getLayer(lid)) map.removeLayer(lid);
     }

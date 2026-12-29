@@ -155,6 +155,12 @@ does not model transit. GTFS feeds must come from the user.
 - **Deliverables:** network provenance, assumptions and cost function, routes or OD matrix, isochrones or access metrics, unreachable-case report, validation evidence, and equity caveats.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using network, GTFS, or routing APIs and archive source dates.
 
+## Known Limitations
+
+- OpenStreetMap road networks have uneven completeness, speed-limit tagging, and one-way/turn-restriction accuracy across rural, mountainous, and post-disaster regions.
+- Static free-flow travel-time models omit real-time traffic congestion, seasonal road closures, bridge weight limits, and post-event debris blockages unless explicitly encoded as impedance penalties.
+- Isochrone boundary polygons depend heavily on snapping tolerance, concave-hull alpha parameters, and network clipping buffer size near AOI edges.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required: OSM road networks are fetched from public OSM and Overpass services through OSMnx without an access token; local graph analysis needs none.

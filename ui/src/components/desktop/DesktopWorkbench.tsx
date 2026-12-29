@@ -13793,14 +13793,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const groupedC1Tasks = useMemo(() => groupOrbitCompanionTasks(c1Tasks), [c1Tasks]);
 
   const activeDownloadCount = useMemo(() => {
-    if (groupedC1Tasks.length > 0) {
-      return groupedC1Tasks.filter((group) => {
-        const status = effectiveGroupStatus(group);
-        return status === "running" || status === "queued";
-      }).length;
-    }
-    return tasks.filter((t: any) => t.status === "running").length;
-  }, [groupedC1Tasks, tasks]);
+    return groupedC1Tasks.filter((group) => {
+      const status = effectiveGroupStatus(group);
+      return status === "running" || status === "queued";
+    }).length;
+  }, [groupedC1Tasks]);
 
   const activeSourceView = useMemo(() => {
     return sourceViews.find((v) => v.resource_id === activeResourceId) || null;
