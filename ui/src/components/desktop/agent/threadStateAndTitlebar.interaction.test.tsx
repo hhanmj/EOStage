@@ -202,10 +202,9 @@ test("AgentConfirmCard + AgentConclusionCard render EXACTLY 1 AgentTaskCard via 
   assert.equal(supView.getAllByLabelText("任务卡").length, 1);
 });
 
-test("DesktopTitlebar enforces narrow-window grid, truncates long workspace names, renders >6 scrollable workspaces, and removes stale Data Catalog Ctrl+K", () => {
+test("DesktopTitlebar enforces narrow-window grid, Project = Workspace SSOT (no split topbar workspace switcher), distinct panel icons, complete View menu, and removes stale Data Catalog Ctrl+K", () => {
   let openedPaletteCount = 0;
-  let selectedWs = "";
-  let createdWs = false;
+  let navigatedRoute = "";
   const manyWorkspaces = makeManyWorkspaces(9);
 
   const view = render(
@@ -216,14 +215,17 @@ test("DesktopTitlebar enforces narrow-window grid, truncates long workspace name
       workspaces={manyWorkspaces}
       activeWorkspaceId="ws-2"
       activeWorkspaceName={SAMPLE_WORKSPACES[1].name}
+      workbenchPanelToggles={{
+        leftOpen: true,
+        rightOpen: false,
+        onToggleLeft: () => {},
+        onToggleRight: () => {},
+      }}
       onOpenCommandPalette={() => {
         openedPaletteCount += 1;
       }}
-      onSelectWorkspace={(wsId) => {
-        selectedWs = wsId;
-      }}
-      onCreateWorkspace={() => {
-        createdWs = true;
+      onNavigate={(route) => {
+        navigatedRoute = route;
       }}
     />
   );
@@ -240,36 +242,43 @@ test("DesktopTitlebar enforces narrow-window grid, truncates long workspace name
   assert.ok(searchIcon.className.includes("min-[960px]:hidden"));
   assert.equal(searchBar.getAttribute("data-no-drag"), "true");
 
-  // Workspace switcher constrains width and uses subtle focus-visible ring (no click outline)
-  const wsBtn = view.getByTestId("titlebar-workspace-switcher");
-  assert.ok(wsBtn.className.includes("max-w-[160px]"));
-  assert.ok(wsBtn.className.includes("focus:outline-none"));
-  assert.ok(wsBtn.className.includes("focus-visible:ring-1"));
+  // Topbar enforces Project = Workspace SSOT (never displays split workspace switcher or workspace name)
+  const viewSwitcherBtn = view.getByTestId("titlebar-workspace-switcher");
+  assert.ok(viewSwitcherBtn.className.includes("max-w-[160px]"));
+  assert.ok(viewSwitcherBtn.className.includes("focus:outline-none"));
+  assert.ok(viewSwitcherBtn.className.includes("focus-visible:ring-1"));
+  assert.equal(viewSwitcherBtn.textContent?.includes(SAMPLE_WORKSPACES[1].name), false);
+  assert.ok(viewSwitcherBtn.textContent?.includes("智能检索"));
 
-  // Duplicate center route title is gone
-  assert.equal(view.queryByText("智能检索"), null);
+  // Topbar sidebar toggle and Map Workbench search panel toggle render distinct icons (zero duplicate PanelLeft)
+  const sidebarToggleBtn = view.getByRole("button", { name: "展开侧栏" });
+  const leftPanelToggleBtn = view.getByTestId("workbench-toggle-left-panel-btn");
+  assert.notEqual(
+    sidebarToggleBtn.querySelector("svg")?.innerHTML,
+    leftPanelToggleBtn.querySelector("svg")?.innerHTML,
+    "sidebar toggle and workbench search panel toggle must not share identical PanelLeft icon",
+  );
 
   fireEvent.click(searchBar);
   fireEvent.click(searchIcon);
   assert.equal(openedPaletteCount, 2);
 
-  // All 9 workspaces are reachable inside scrollable container (no .slice(0,6) truncation)
-  fireEvent.click(wsBtn);
-  const wsList = view.getByTestId("titlebar-workspace-list");
-  assert.ok(wsList.className.includes("overflow-y-auto"));
-  assert.equal(wsList.querySelectorAll('[role="menuitem"]').length, 9);
+  // View menu omits split workspace list / create workspace and includes InSAR + Plugins
+  fireEvent.click(viewSwitcherBtn);
+  assert.equal(view.queryByTestId("titlebar-workspace-list"), null);
+  assert.equal(view.queryByTestId("titlebar-create-workspace-btn"), null);
 
   // Data catalog menu item no longer displays conflicting Ctrl/Cmd+K shortcut
   const catalogBtn = view.getByTestId("titlebar-menu-data-catalog");
   assert.equal(catalogBtn.textContent?.includes("Ctrl+K"), false);
   assert.equal(catalogBtn.textContent?.includes("⌘K"), false);
 
-  fireEvent.click(view.getByTestId("titlebar-ws-item-ws-9"));
-  assert.equal(selectedWs, "ws-9");
+  fireEvent.click(view.getByTestId("titlebar-menu-route-insar"));
+  assert.equal(navigatedRoute, "insar");
 
-  fireEvent.click(wsBtn);
-  fireEvent.click(view.getByTestId("titlebar-create-workspace-btn"));
-  assert.equal(createdWs, true);
+  fireEvent.click(viewSwitcherBtn);
+  fireEvent.click(view.getByTestId("titlebar-menu-route-plugins"));
+  assert.equal(navigatedRoute, "plugins");
 });
 
 test("GlobalCommandPalette guards CJK IME composition (isComposing / keyCode 229), traps/restores focus, and exposes ARIA combobox", () => {

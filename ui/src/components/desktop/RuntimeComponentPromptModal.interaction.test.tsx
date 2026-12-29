@@ -212,3 +212,83 @@ test("displays backend ShellError context when component install rejects", async
     assert.ok(errEl !== null && (errEl.textContent || "").includes("SHA-256 校验失败"));
   });
 });
+
+test("RuntimeComponentPromptModal allows cancelling in-flight install via Cancel button, X button, or Escape without trapping user", async () => {
+  let resolveInstall!: (res: any) => void;
+  const cancelledIds: Array<string | undefined> = [];
+  let continuedCount = 0;
+  let closedCount = 0;
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeComponentPromptModal
+        open={true}
+        missingComponents={["native-gis-runtime"]}
+        reason="dem_download_convert"
+        onOpenRuntimeSettings={() => {}}
+        onInstalledContinue={() => {
+          continuedCount += 1;
+        }}
+        onClose={() => {
+          closedCount += 1;
+        }}
+        fetchRegistryOverride={async () => sampleRegistry}
+        getRuntimeComponentsOverride={async () => sampleRuntime}
+        installRuntimeComponentOverride={async () =>
+          new Promise((resolve) => {
+            resolveInstall = resolve;
+          })
+        }
+        cancelRuntimeComponentInstallOverride={async (id) => {
+          cancelledIds.push(id);
+          return { ok: true, cancelled: true };
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("runtime-prompt-install-btn") !== null);
+  });
+
+  fireEvent.click(view.getByTestId("runtime-prompt-install-btn"));
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("runtime-prompt-cancel-install-btn") !== null);
+  });
+  // X close button must NEVER be disabled while installing
+  const closeBtn = view.getByTestId("runtime-prompt-close-btn") as HTMLButtonElement;
+  assert.equal(closeBtn.disabled, false);
+
+  // Clicking Cancel Install aborts cleanly, invokes cancel hook with componentId, and shows cancelled notice
+  fireEvent.click(view.getByTestId("runtime-prompt-cancel-install-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("runtime-prompt-cancelled-notice") !== null);
+    assert.ok(view.queryByTestId("runtime-prompt-install-btn") !== null);
+  });
+  assert.deepEqual(cancelledIds, ["native-gis-runtime"]);
+
+  // Late resolution of the cancelled install promise must NOT fire onInstalledContinue or close modal
+  resolveInstall({
+    ok: true,
+    component_id: "native-gis-runtime",
+    version: "1.0.0",
+    sha256: "b".repeat(64),
+    bytes_installed: 1000,
+    install_path: "runtime/gis",
+    status: "ready",
+    detail: "ok",
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(continuedCount, 0);
+  assert.equal(closedCount, 0);
+
+  // Start install again and verify X button closes and cancels immediately
+  fireEvent.click(view.getByTestId("runtime-prompt-install-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("runtime-prompt-cancel-install-btn") !== null);
+  });
+  fireEvent.click(closeBtn);
+  assert.equal(closedCount, 1);
+  assert.deepEqual(cancelledIds, ["native-gis-runtime", "native-gis-runtime"]);
+});

@@ -4888,7 +4888,8 @@ function WorkbenchMapComponent({
       .filter(({ layer }) =>
         geeStoreBridge.enabled
           || layer.sourceKind === "local_raster"
-          || layer.sourceKind === "local_vector",
+          || layer.sourceKind === "local_vector"
+          || layer.sourceKind === "geo_compute",
       )
       .sort((a, b) => {
         const za = geeStoreBridge.layers[a.layer.id]?.zIndex;
@@ -5235,7 +5236,8 @@ function WorkbenchMapComponent({
         geeStoreBridge.enabled ||
         record.sourceKind === "local_file" ||
         record.sourceKind === "insar_deck" ||
-        record.sourceKind === "catalog_overlay";
+        record.sourceKind === "catalog_overlay" ||
+        record.sourceKind === "geo_compute";
       if (!admitted) return;
       const storeEntry = geeStoreBridge.layers[record.id];
       const isVector = record.renderKind === "vector_geojson";

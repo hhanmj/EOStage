@@ -752,14 +752,16 @@ test("reclassified local_raster and geo_compute rasters retain L/R swipe control
     positionPct: 50,
   });
 
-  // local_vector (swipeEligible=false) and unbacked preview (no geeLayerId) must not render dead swipe controls
+  // local_vector (swipeEligible=false) must not render swipe controls
   const vecRow = view.getByTestId("gis-layer-row-gee:local-vec");
   fireEvent.click(vecRow.querySelector("button[aria-expanded]") as HTMLElement);
   assert.equal(vecRow.querySelector('button[aria-label*="卷帘"]'), null);
 
+  // Non-GEE pinned preview with imageUrl + swipeEligible=true MUST expose L/R swipe controls
   const previewRow = view.getByTestId("gis-layer-row-preview:quicklook-1");
   fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
-  assert.equal(previewRow.querySelector('button[aria-label*="卷帘"]'), null);
+  fireEvent.click(rowButton(previewRow, "卷帘 L"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "preview:quicklook-1");
 });
 
 test("Slice 2: groups cleanly by sourceKind, preserves file extensions via middle-ellipsis, supports keyboard reorder, Set-as-AOI, and probe toggle", () => {
@@ -1999,4 +2001,89 @@ test("GisLayerManagerPanel anchors at top-left via FloatingMapCard, supports dra
   fireEvent.click(view.getByTestId("gis-layer-manager-collapse-btn"));
   assert.equal(dock.getAttribute("data-floating-collapsed"), "false");
   assert.ok(view.queryByTestId("gis-layer-group-study_area_vector") !== null);
+});
+
+test("non-GEE DEM overlay and registry-native geo_compute raster expose working L/R Swipe controls without geeLayerId", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  syncDerivedMapLayers("manual", [
+    {
+      id: "geodata:active",
+      kind: "dem_geodata",
+      group: "overlay",
+      origin: "geodata",
+      title: "COP30 DEM Overlay",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.88,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,DEM==" },
+    },
+    {
+      id: "preview:no-media",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Media-less Preview",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX },
+    },
+  ]);
+
+  registerLayer("manual", {
+    id: "geo-compute:slope",
+    title: "Slope Raster",
+    sourceKind: "geo_compute",
+    renderKind: "raster_image",
+    bbox: [110, 30, 111, 31],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "data:image/png;base64,SLOPE==",
+      bounds: [110, 30, 111, 31],
+    },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" swipeSupported />);
+
+  // DEM overlay exposes L/R swipe controls
+  const demRow = view.getByTestId("gis-layer-row-geodata:active");
+  fireEvent.click(demRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const demLeftBtn = demRow.querySelector('button[aria-label*="卷帘 L"]') as HTMLButtonElement | null;
+  assert.ok(demLeftBtn !== null, "DEM overlay must expose Swipe L control");
+  fireEvent.click(demLeftBtn);
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "geodata:active");
+
+  // Media-less preview without imageUrl/tileUrlTemplate/geeLayerId must NOT show swipe controls
+  const emptyPreviewRow = view.getByTestId("gis-layer-row-preview:no-media");
+  fireEvent.click(emptyPreviewRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(emptyPreviewRow.querySelector('button[aria-label*="卷帘"]'), null);
+
+  // Registry-native geo_compute raster exposes L/R swipe controls and writes to Registry swipe state
+  const slopeRow = view.getByTestId("gis-layer-row-geo-compute:slope");
+  fireEvent.click(slopeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const slopeRightBtn = slopeRow.querySelector('button[aria-label*="卷帘 R"]') as HTMLButtonElement | null;
+  assert.ok(slopeRightBtn !== null, "registry-native geo_compute raster must expose Swipe R control");
+  fireEvent.click(slopeRightBtn);
+  assert.equal(
+    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").swipe.rightLayerId,
+    "geo-compute:slope",
+  );
 });

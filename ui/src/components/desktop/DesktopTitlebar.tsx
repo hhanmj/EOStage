@@ -8,6 +8,7 @@ import {
   OctagonX,
   PanelLeft,
   PanelRight,
+  SlidersHorizontal,
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
@@ -24,8 +25,6 @@ import {
   Loader2,
   AlertCircle,
   Search,
-  Folder,
-  FolderPlus,
 } from "lucide-react";
 import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { cn } from "@/lib/utils";
@@ -235,11 +234,11 @@ export function DesktopTitlebar({
   onStartNewChat,
   onOpenDataCatalog,
   onOpenCommandPalette,
-  workspaces,
-  activeWorkspaceId = null,
-  activeWorkspaceName = null,
-  onSelectWorkspace,
-  onCreateWorkspace,
+  workspaces: _deprecatedWorkspaces,
+  activeWorkspaceId: _deprecatedActiveWorkspaceId = null,
+  activeWorkspaceName: _deprecatedActiveWorkspaceName = null,
+  onSelectWorkspace: _deprecatedOnSelectWorkspace,
+  onCreateWorkspace: _deprecatedOnCreateWorkspace,
   aoiSummary,
   onOpenAoiModal,
   onClearAoi,
@@ -518,8 +517,6 @@ export function DesktopTitlebar({
       );
     }
   };
-  const trimmedWorkspaceName = activeWorkspaceName?.trim() || "";
-  const hasWorkspaceList = Boolean((workspaces && workspaces.length > 0) || onCreateWorkspace);
 
   return (
     <header
@@ -672,7 +669,7 @@ export function DesktopTitlebar({
                   : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
               )}
             >
-              <PanelLeft className="h-[15px] w-[15px] stroke-[1.75]" />
+              <SlidersHorizontal className="h-[15px] w-[15px] stroke-[1.75]" />
             </button>
           </>
         )}
@@ -1182,7 +1179,7 @@ export function DesktopTitlebar({
           </button>
         )}
 
-        {/* 4. Right-Side Workspace Switcher (Spring Dropdown with Stretchy Highlight, Slot Roll-Up & Draw Tick) */}
+        {/* 4. Right-Side View Switcher (Project = Workspace management lives strictly in left sidebar Projects) */}
         <div ref={workspaceMenuRef} className="relative flex items-center">
           <button
             ref={workspaceTriggerRef}
@@ -1195,13 +1192,13 @@ export function DesktopTitlebar({
               setPopoverOpen(false);
               setWorkspaceMenuOpen((prev) => !prev);
             }}
-            title={trimmedWorkspaceName || t("shell.titlebar.switchWorkspaceTooltip")}
+            title={t("shell.titlebar.switchViewTooltip")}
             className="flex h-[24px] max-w-[160px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-black/20 dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a] dark:focus-visible:ring-white/25"
           >
             <SpringSlotTriggerValue
-              routeKey={trimmedWorkspaceName ? `ws:${activeWorkspaceId ?? trimmedWorkspaceName}` : currentRouteKey}
-              icon={trimmedWorkspaceName ? Folder : CurrentRouteIcon}
-              label={trimmedWorkspaceName || t(currentMeta.labelKey)}
+              routeKey={currentRouteKey}
+              icon={CurrentRouteIcon}
+              label={t(currentMeta.labelKey)}
             />
             <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 shrink-0 text-[#71717a]" />
           </button>
@@ -1210,7 +1207,7 @@ export function DesktopTitlebar({
             open={workspaceMenuOpen}
             onPresentChange={setWsSurfacePresent}
             role="menu"
-            aria-label={t("shell.titlebar.workspaceMenuAria")}
+            aria-label={t("shell.titlebar.viewMenuAria")}
             data-testid="titlebar-workspace-menu"
             data-no-drag="true"
             className="origin-top-right absolute top-full right-0 z-50 mt-1.5 w-56 rounded-[12px] bg-sp-elevated shadow-sp-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
@@ -1227,70 +1224,6 @@ export function DesktopTitlebar({
                 aria-hidden="true"
                 className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[7px] bg-sp-hover opacity-0"
               />
-
-              {hasWorkspaceList && (
-                <>
-                  <div className="relative z-10 px-2.5 pt-1 pb-0.5 text-xs font-medium text-sp-text-muted">
-                    {t("shell.titlebar.workspaceSectionLabel")}
-                  </div>
-                  <div
-                    data-testid="titlebar-workspace-list"
-                    className="max-h-[260px] overflow-y-auto flex flex-col gap-0.5"
-                  >
-                  {(workspaces ?? []).map((ws) => {
-                    const isActiveWs = ws.workspace_id === activeWorkspaceId;
-                    return (
-                      <button
-                        key={ws.workspace_id}
-                        type="button"
-                        role="menuitem"
-                        data-testid={`titlebar-ws-item-${ws.workspace_id}`}
-                        data-spring-item=""
-                        onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
-                        onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
-                        onClick={() => {
-                          onSelectWorkspace?.(ws.workspace_id);
-                          setWorkspaceMenuOpen(false);
-                        }}
-                        className="relative z-10 flex w-full items-center justify-between whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Folder className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
-                          <span className="truncate">{ws.name}</span>
-                        </span>
-                        {isActiveWs && (
-                          <span className="ml-2 shrink-0 text-xs text-sp-text-muted">
-                            {t("shell.titlebar.currentWorkspaceBadge")}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                  </div>
-                  {onCreateWorkspace && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid="titlebar-create-workspace-btn"
-                      data-spring-item=""
-                      onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
-                      onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
-                      onClick={() => {
-                        onCreateWorkspace();
-                        setWorkspaceMenuOpen(false);
-                      }}
-                      className="relative z-10 flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
-                    >
-                      <FolderPlus className="h-3.5 w-3.5 text-[#52525b] dark:text-[#a1a1aa]" />
-                      <span>{t("shell.titlebar.createWorkspace")}</span>
-                    </button>
-                  )}
-                  <div className="relative z-10 my-1 h-px bg-sp-divider" />
-                  <div className="relative z-10 px-2.5 pt-0.5 pb-0.5 text-xs font-medium text-sp-text-muted">
-                    {t("shell.titlebar.viewsSectionLabel")}
-                  </div>
-                </>
-              )}
 
               <button
                 type="button"
@@ -1368,7 +1301,7 @@ export function DesktopTitlebar({
                 </span>
               </button>
 
-              {(["history"] as const).map((routeKey) => {
+              {(["history", "plugins", "insar"] as const).map((routeKey) => {
                 const item = ROUTE_META[routeKey];
                 const Icon = item.icon;
                 const isCurrent = currentRouteKey === routeKey;
@@ -1378,6 +1311,7 @@ export function DesktopTitlebar({
                     type="button"
                     role="menuitem"
                     aria-current={isCurrent ? "page" : undefined}
+                    data-testid={`titlebar-menu-route-${routeKey}`}
                     data-spring-item=""
                     onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
                     onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}

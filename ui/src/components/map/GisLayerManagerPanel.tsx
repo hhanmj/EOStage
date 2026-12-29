@@ -82,6 +82,7 @@ import {
   setBlendMode,
   setOpacity as setRegistryOpacity,
   setPinned as setRegistryPinned,
+  setSwipeState as setRegistrySwipeState,
   setVisibility as setRegistryVisibility,
   subscribeMapLayerRegistry,
 } from "@/lib/mapLayers/mapLayerRegistry";
@@ -799,21 +800,61 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   // popover opens laser-focused on the active map-layer stack.
   const [basemapOpen, setBasemapOpen] = useState(false);
 
-  const swipeLeftLayer = workspace.swipe.leftLayerId
-    ? workspace.layersById[workspace.swipe.leftLayerId] ?? null
-    : null;
-  const swipeRightLayer = workspace.swipe.rightLayerId
-    ? workspace.layersById[workspace.swipe.rightLayerId] ?? null
-    : null;
+  const registryBucket = useMemo(
+    () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
+    [registrySnapshot, props.workspaceId],
+  );
+  const resolveSwipeSlotRow = (id: string | null | undefined): { id: string; title: string } | null => {
+    if (!id) return null;
+    const storeRow = workspace.layersById[id];
+    if (storeRow) return storeRow;
+    const regRow = registryBucket.layersById[id];
+    if (regRow) return { id: regRow.id, title: regRow.title };
+    return null;
+  };
+  const effectiveSwipeLeftId =
+    workspace.swipe.leftLayerId ??
+    (registryBucket.swipe.leftLayerId
+      ? workspace.layersById[`gee:${registryBucket.swipe.leftLayerId}`]
+        ? `gee:${registryBucket.swipe.leftLayerId}`
+        : registryBucket.layersById[registryBucket.swipe.leftLayerId]
+          ? registryBucket.swipe.leftLayerId
+          : null
+      : null);
+  const effectiveSwipeRightId =
+    workspace.swipe.rightLayerId ??
+    (registryBucket.swipe.rightLayerId
+      ? workspace.layersById[`gee:${registryBucket.swipe.rightLayerId}`]
+        ? `gee:${registryBucket.swipe.rightLayerId}`
+        : registryBucket.layersById[registryBucket.swipe.rightLayerId]
+          ? registryBucket.swipe.rightLayerId
+          : null
+      : null);
+  const effectiveSwipeEnabled = Boolean(
+    effectiveSwipeLeftId && effectiveSwipeRightId && effectiveSwipeLeftId !== effectiveSwipeRightId,
+  );
+  const effectiveSwipePos =
+    workspace.swipe.leftLayerId || workspace.swipe.rightLayerId
+      ? workspace.swipe.positionPct
+      : registryBucket.swipe.positionPct;
+  const swipeLeftLayer = resolveSwipeSlotRow(effectiveSwipeLeftId);
+  const swipeRightLayer = resolveSwipeSlotRow(effectiveSwipeRightId);
   const hasAnySwipe = Boolean(swipeLeftLayer || swipeRightLayer);
 
   const syncGeeSwipeIfApplicable = (nextLeftId: string | null, nextRightId: string | null, nextPos: number) => {
-    const leftGee = nextLeftId ? workspace.layersById[nextLeftId]?.source.geeLayerId ?? null : null;
-    const rightGee = nextRightId ? workspace.layersById[nextRightId]?.source.geeLayerId ?? null : null;
+    const resolveBackendSwipeId = (id: string | null): string | null => {
+      if (!id) return null;
+      const storeRow = workspace.layersById[id];
+      if (storeRow?.source.geeLayerId) return storeRow.source.geeLayerId;
+      if (registryBucket.layersById[id]) return id;
+      return null;
+    };
+    const leftId = resolveBackendSwipeId(nextLeftId);
+    const rightId = resolveBackendSwipeId(nextRightId);
     props.onSwipeGeeChange?.({
-      enabled: Boolean(leftGee && rightGee && leftGee !== rightGee),
-      leftLayerId: leftGee,
-      rightLayerId: rightGee,
+      enabled: Boolean(leftId && rightId && leftId !== rightId),
+      leftLayerId: leftId,
+      rightLayerId: rightId,
       positionPct: nextPos,
     });
   };
@@ -923,29 +964,68 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   const handleAssignSwipe = (side: "left" | "right", layerId: string | null) => {
-    assignSwipeSlot(props.workspaceId, side, layerId);
     const nextLeft =
       side === "left"
         ? layerId
-        : layerId && workspace.swipe.leftLayerId === layerId
+        : layerId && effectiveSwipeLeftId === layerId
           ? null
-          : workspace.swipe.leftLayerId;
+          : effectiveSwipeLeftId;
     const nextRight =
       side === "right"
         ? layerId
-        : layerId && workspace.swipe.rightLayerId === layerId
+        : layerId && effectiveSwipeRightId === layerId
           ? null
-          : workspace.swipe.rightLayerId;
-    syncGeeSwipeIfApplicable(nextLeft, nextRight, workspace.swipe.positionPct);
+          : effectiveSwipeRightId;
+    const isRegistryNativeTarget = Boolean(
+      layerId && !workspace.layersById[layerId] && registryBucket.layersById[layerId],
+    );
+    const toRegSlot = (id: string | null): string | null => {
+      if (!id) return null;
+      if (id.startsWith("gee:")) return id.slice("gee:".length);
+      if (registryBucket.layersById[id]) return id;
+      return null;
+    };
+    if (
+      isRegistryNativeTarget ||
+      (!layerId && !workspace.swipe.leftLayerId && !workspace.swipe.rightLayerId)
+    ) {
+      const regLeft = toRegSlot(nextLeft);
+      const regRight = toRegSlot(nextRight);
+      setRegistrySwipeState(props.workspaceId, {
+        enabled: Boolean(regLeft && regRight && regLeft !== regRight),
+        leftLayerId: regLeft,
+        rightLayerId: regRight,
+        positionPct: effectiveSwipePos,
+      });
+    } else {
+      assignSwipeSlot(props.workspaceId, side, layerId);
+    }
+    syncGeeSwipeIfApplicable(nextLeft, nextRight, effectiveSwipePos);
   };
 
   const handleSwipePos = (positionPct: number) => {
     setSwipePosition(props.workspaceId, positionPct);
-    syncGeeSwipeIfApplicable(workspace.swipe.leftLayerId, workspace.swipe.rightLayerId, positionPct);
+    if (
+      !workspace.swipe.leftLayerId &&
+      !workspace.swipe.rightLayerId &&
+      (registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId)
+    ) {
+      setRegistrySwipeState(props.workspaceId, {
+        ...registryBucket.swipe,
+        positionPct,
+      });
+    }
+    syncGeeSwipeIfApplicable(effectiveSwipeLeftId, effectiveSwipeRightId, positionPct);
   };
 
   const handleClearSwipe = () => {
     clearSwipe(props.workspaceId);
+    setRegistrySwipeState(props.workspaceId, {
+      enabled: false,
+      leftLayerId: null,
+      rightLayerId: null,
+      positionPct: 50,
+    });
     props.onSwipeGeeChange?.({
       enabled: false,
       leftLayerId: null,
@@ -1193,10 +1273,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   // catalog rows fold into the merged "GeoCompute & Catalog" section.
   const registryGroups = useMemo(
     () => selectRegistryGroupedLayers(registrySnapshot, props.workspaceId),
-    [registrySnapshot, props.workspaceId],
-  );
-  const registryBucket = useMemo(
-    () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
     [registrySnapshot, props.workspaceId],
   );
   // Enrich store rows backed by a Registry record so canonical group, badge,
@@ -1492,8 +1568,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const expanded = expandedId === layer.id;
     const effectivelyVisible = isLayerEffectivelyVisible(workspace, layer);
-    const isLeft = workspace.swipe.leftLayerId === layer.id;
-    const isRight = workspace.swipe.rightLayerId === layer.id;
+    const isLeft = effectiveSwipeLeftId === layer.id;
+    const isRight = effectiveSwipeRightId === layer.id;
     const canMoveUp =
       idxInGroup > 0 && canReorderRows(layer, groupLayers[idxInGroup - 1]);
     const canMoveDown =
@@ -1919,7 +1995,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
               {layer.swipeEligible &&
                 props.swipeSupported &&
-                Boolean(layer.source.geeLayerId) &&
+                Boolean(
+                  layer.source.tileUrlTemplate ||
+                    layer.source.imageUrl ||
+                    layer.source.geeLayerId,
+                ) &&
                 layer.capabilities.flat && (
                 <div className="inline-flex items-center overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface text-xs">
                   <button
@@ -2352,19 +2432,19 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               {t("panels.map.layerManagerSwipeClear")}
             </button>
           </div>
-          {workspace.swipe.enabled && (
+          {effectiveSwipeEnabled && (
             <div className="flex items-center gap-2">
               <input
                 type="range"
                 aria-label={t("panels.map.layerManagerSwipePosition")}
                 min="2"
                 max="98"
-                value={workspace.swipe.positionPct}
+                value={effectiveSwipePos}
                 onChange={(event) => handleSwipePos(Number(event.target.value))}
                 className="sp-range-slider min-w-0 flex-1"
               />
               <output className="w-9 text-right font-mono tabular-nums text-sp-text-secondary">
-                {workspace.swipe.positionPct}%
+                {effectiveSwipePos}%
               </output>
             </div>
           )}

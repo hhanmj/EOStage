@@ -873,6 +873,12 @@ function ensureGlobalAccountsCacheListeners(): void {
 
 let activeMountedAccountsTabsCount = 0;
 
+const GACOS_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function isValidGacosEmail(value: string): boolean {
+  return GACOS_EMAIL_PATTERN.test(value.trim());
+}
+
 export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel, usgsPanel, companionSetupNotice = false }: AccountsSettingsTabProps) {
   const { locale, t } = useI18n();
   const initialCacheRef = useRef<AccountsSettingsSnapshotCache | null>(null);
@@ -916,6 +922,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const [otgRevealing, setOtgRevealing] = useState(false);
 
   const [gacosEmail, setGacosEmail] = useState<string>(() => initialCache.gacosEmail);
+  const [gacosDirty, setGacosDirty] = useState(false);
   const [gacosBusy, setGacosBusy] = useState(false);
   const [gacosError, setGacosError] = useState<string | null>(null);
 
@@ -1236,24 +1243,45 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     },
     onSaved: async () => {
       setOtgDraftVisible(false);
+      setOtgError(null);
       await loadStatuses(true);
       dispatchCredentialsChangedEvent("opentopography");
     },
   });
   const gacosAutoSave = useAutoSaveDraft({
     draftKey: gacosEmail,
-    complete: Boolean(gacosEmail.trim()),
+    complete: gacosDirty && isValidGacosEmail(gacosEmail),
     save: async () => {
       const credentials = getDesktopShellBridge().credentials;
       return credentials ? credentials.saveGacosEmail(gacosEmail.trim()) : { ok: false, error: t("settings.accounts.credentialUnsupported") };
     },
     onSaved: async () => {
+      setGacosDirty(false);
+      setGacosError(null);
       ensureScopedMonitoringMeta().gacosStaticHydrated = true;
       updateAccountsSettingsCache({ gacosEmail: gacosEmail.trim() });
       await loadStatuses(true);
       dispatchCredentialsChangedEvent("gacos");
     },
   });
+
+  async function saveOtgExplicit() {
+    setOtgError(null);
+    if (!otgKey.trim()) return;
+    await otgAutoSave.saveNow(true);
+  }
+
+  async function saveGacosExplicit() {
+    setGacosError(null);
+    const trimmed = gacosEmail.trim();
+    if (!trimmed) return;
+    if (!isValidGacosEmail(trimmed)) {
+      setGacosError(t("settings.accounts.invalidEmailFormat"));
+      return;
+    }
+    setGacosDirty(true);
+    await gacosAutoSave.saveNow(true);
+  }
 
   useEffect(() => {
     const scopeAtMount = resolveAccountsCacheScope();
@@ -1484,6 +1512,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       }
       ensureScopedMonitoringMeta().gacosStaticHydrated = true;
       updateAccountsSettingsCache({ gacosEmail: "" });
+      setGacosDirty(false);
       setGacosEmail("");
       await loadStatuses(true);
       dispatchCredentialsChangedEvent("gacos");
@@ -1611,19 +1640,20 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
               <div className="mb-1 flex items-center justify-between gap-2 text-[13px]">
                 <div className="flex items-center gap-2 flex-wrap">
                   <label htmlFor="opentopography-key" className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary">
-                    <span className="whitespace-nowrap">API Key</span>
+                    <span className="whitespace-nowrap">{t("settings.accounts.apiKeyLabel")}</span>
                   </label>
                 </div>
               </div>
               <div className="relative">
                 <input
                   id="opentopography-key"
-                  aria-label="OpenTopography API Key"
+                  aria-label={t("settings.accounts.otgApiKeyAria")}
                   type={isOtgVisible ? "text" : "password"}
                   value={otgDisplayValue}
                   placeholder={isShowingOtgMask ? "••••••••" : t("accounts.catalog.otgPlaceholder")}
                   onChange={(event) => {
                     if (otgRevealed !== null) setOtgRevealed(null);
+                    if (otgError) setOtgError(null);
                     setOtgKey(event.currentTarget.value);
                   }}
                   onBlur={() => void otgAutoSave.saveNow()}
@@ -1657,6 +1687,18 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
             <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
               <button
                 type="button"
+                data-testid="opentopography-save-btn"
+                aria-busy={otgAutoSave.state.status === "saving"}
+                onClick={() => void saveOtgExplicit()}
+                disabled={otgBusy || otgRevealing || otgAutoSave.state.status === "saving" || !otgKey.trim()}
+                className="eo-settings-btn-primary h-8 shrink-0 whitespace-nowrap disabled:opacity-50"
+              >
+                {otgAutoSave.state.status === "saving" && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                <span>{t("settings.accounts.save")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="opentopography-clear-btn"
                 aria-busy={otgBusy}
                 onClick={() => void clearOtg()}
                 disabled={otgBusy || otgAutoSave.state.status === "saving" || state === "credentials_missing"}
@@ -1791,8 +1833,16 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         type="email"
                         placeholder="name@institution.edu"
                         value={gacosEmail}
-                        onChange={(event) => setGacosEmail(event.currentTarget.value)}
-                        onBlur={() => void gacosAutoSave.saveNow()}
+                        onChange={(event) => {
+                          if (gacosError) setGacosError(null);
+                          setGacosDirty(true);
+                          setGacosEmail(event.currentTarget.value);
+                        }}
+                        onBlur={() => {
+                          if (gacosDirty && isValidGacosEmail(gacosEmail)) {
+                            void gacosAutoSave.saveNow();
+                          }
+                        }}
                         disabled={gacosBusy}
                         autoComplete="email"
                         className="eo-settings-input w-full font-sans text-[13px] disabled:opacity-50"
@@ -1801,6 +1851,18 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
                       <button
                         type="button"
+                        data-testid="gacos-save-btn"
+                        aria-busy={gacosAutoSave.state.status === "saving"}
+                        onClick={() => void saveGacosExplicit()}
+                        disabled={gacosBusy || gacosAutoSave.state.status === "saving" || !gacosEmail.trim()}
+                        className="eo-settings-btn-primary h-8 shrink-0 whitespace-nowrap disabled:opacity-50"
+                      >
+                        {gacosAutoSave.state.status === "saving" && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                        <span>{t("settings.accounts.save")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="gacos-clear-btn"
                         aria-busy={gacosBusy}
                         onClick={() => void clearGacos()}
                         disabled={gacosBusy || gacosAutoSave.state.status === "saving" || gacosState === "credentials_missing"}
@@ -2041,7 +2103,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                   <div>
                     <div className="mb-1 flex items-center gap-2 flex-wrap text-[13px]">
                       <label htmlFor="gee-project-id" className="inline-flex items-center flex-wrap gap-2 text-[13px] text-sp-text-secondary">
-                        <span>Google Cloud / Earth Engine Project ID</span>
+                        <span>{t("accounts.gee.projectIdLabel")}</span>
                         {geeConfigured && geeClientEmail && (
                           <span className="font-mono text-xs text-sp-text-muted max-w-full truncate">
                             {geeClientEmail}
@@ -2052,7 +2114,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     <input
                       id="gee-project-id"
                       data-testid="gee-project-id"
-                      aria-label="GEE Project ID"
+                      aria-label={t("accounts.gee.projectIdLabel")}
                       type="text"
                       placeholder={t("accounts.gee.projectIdPlaceholder")}
                       value={geeProjectId}

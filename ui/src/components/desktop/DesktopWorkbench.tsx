@@ -15709,11 +15709,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onStartNewChat={handleStartNewChat}
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        workspaces={paletteWorkspaces}
-        activeWorkspaceId={activeWorkspace?.workspace_id ?? null}
-        activeWorkspaceName={activeWorkspace?.name ?? null}
-        onSelectWorkspace={(wsId) => void handleSelectWorkspace(wsId)}
-        onCreateWorkspace={() => void handleCreateWorkspace()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
           adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";

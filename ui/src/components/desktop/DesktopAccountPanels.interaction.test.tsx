@@ -61,9 +61,9 @@ test("Earthdata token auto-saves after a short pause and verification calls the 
   const view = render(<DesktopEarthdataAccountPanel />);
   const initialVerify = view.getByRole("button", { name: "登录" }) as HTMLButtonElement;
   await waitFor(() => assert.equal(initialVerify.disabled, false));
-  fireEvent.click(view.getByRole("button", { name: "Token" }));
-  await setupUser().type(view.getByLabelText("Earthdata Token"), "synthetic-token");
-  await waitFor(() => assert.equal((view.getByLabelText("Earthdata Token") as HTMLInputElement).value, "synthetic-token"));
+  fireEvent.click(view.getByRole("button", { name: "访问令牌" }));
+  await setupUser().type(view.getByLabelText("Earthdata 访问令牌"), "synthetic-token");
+  await waitFor(() => assert.equal((view.getByLabelText("Earthdata 访问令牌") as HTMLInputElement).value, "synthetic-token"));
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(fixture.state.writes, 0);
   await waitFor(
@@ -121,7 +121,7 @@ test("Earthdata reports detected netrc validity and keeps the replacement form v
   registerTestDesktopShellBridge(fixture.bridge);
   const view = render(<DesktopEarthdataAccountPanel />);
   await view.findByText("已检测到本机 .netrc 凭据");
-  assert.ok(view.getByLabelText("Earthdata Token"));
+  assert.ok(view.getByLabelText("Earthdata 访问令牌"));
   fireEvent.click(view.getByRole("button", { name: "登录" }));
 });
 
@@ -360,4 +360,20 @@ test("CDSE and Bhoonidhi save and verify in ONE click without mousedown/blur rac
     cleanup();
     clearTestDesktopShellBridge();
   }
+});
+
+test("DesktopUsgsAccountPanel and DesktopEarthdataAccountPanel localize Application Token and Token in zh-CN without English leaks", () => {
+  const fixture = createAccountSettingsFixture();
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const usgsView = render(<DesktopUsgsAccountPanel />);
+  assert.ok(usgsView.getByLabelText("USGS 应用令牌"));
+  assert.equal(usgsView.queryByText("Application Token"), null);
+  usgsView.unmount();
+
+  const edView = render(<DesktopEarthdataAccountPanel />);
+  assert.ok(edView.getByRole("button", { name: "访问令牌" }));
+  assert.ok(edView.getByLabelText("Earthdata 访问令牌"));
+  assert.equal(edView.queryByRole("button", { name: "Token" }), null);
+  edView.unmount();
 });

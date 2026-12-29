@@ -33,6 +33,8 @@ export const accounts = {
     invalidValue: "内容过长或含有不支持的控制字符。",
     autoSaveFailed: "自动保存失败，请重试。",
     readSavedFailed: "无法读取已保存内容。",
+    applicationToken: "应用令牌",
+    token: "访问令牌",
   },
   surface: {
     localCredentials: "本机凭据",
@@ -179,6 +181,7 @@ export const accounts = {
     localLedgerSummary: "本月软件内统计 ({month})：已执行请求 {total} 次（分析 {analysis} · 分块下载 {downloads} · 脚本 {scripts}）",
     localLedgerProfiled: "实测云端算力 {eecu} EECU-秒 · 累计计算耗时 {wall} 秒",
     localLedgerWallOnly: "累计计算耗时 {wall} 秒",
+    projectIdLabel: "Google Cloud / Earth Engine 项目 ID",
     projectIdPlaceholder: "如 ee-your-project-id",
     credentialTypeLabel: "认证凭据类型",
     modeServiceAccount: "Service Account JSON 密钥",

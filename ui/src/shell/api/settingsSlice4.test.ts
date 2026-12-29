@@ -11,6 +11,7 @@ import {
   getAccountStateLabel,
   filterRenderedAccounts,
   getTaskRunningLabel,
+  isDemTaskConvertingPhase,
 } from "./accountLogic.ts";
 import {
   INPLACE_LOGIN_HINT_KEY,
@@ -135,9 +136,76 @@ describe("工作台调试 核心业务行为契约与自检", () => {
     }
   });
 
-  it("DEM 转换任务运行态必须显示「转换中」而非「下载中」", () => {
+  it("DEM 转换任务运行态按真实阶段显示「下载中」或「转换中」", () => {
     assert.equal(getTaskRunningLabel("dem_convert"), "转换中");
+    assert.equal(getTaskRunningLabel("dem_convert", true), "转换中");
+    assert.equal(getTaskRunningLabel("dem_convert", false), "下载中");
     assert.equal(getTaskRunningLabel("scene_download"), "下载中");
     assert.equal(getTaskRunningLabel(), "下载中");
+
+    // Active HTTP tile download for online DEM must stay in "下载中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 5_000_000,
+        total_bytes: 20_000_000,
+        bytes_per_second: 1_200_000,
+      }),
+      false,
+    );
+    // Explicit backend active_progress.post_processing gate
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 5_000_000,
+        total_bytes: 20_000_000,
+        active_progress: { without_progress: 0, transferring: 1, idle: 0, waiting: 0, post_processing: false },
+      }),
+      false,
+    );
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 20_000_000,
+        total_bytes: 20_000_000,
+        active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0, post_processing: true },
+      }),
+      true,
+    );
+    // Pure local DEM convert always shows "转换中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        approved_worker_operation: "dem_convert",
+        done_bytes: 0,
+      }),
+      true,
+    );
+    // Raw-only online DEM never enters "转换中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        dem_convert_enabled: false,
+        done_bytes: 10_000_000,
+        total_bytes: 10_000_000,
+      }),
+      false,
+    );
+    // Fallback when bytes finished & speed dropped to 0
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 10_000_000,
+        total_bytes: 10_000_000,
+        bytes_per_second: 0,
+      }),
+      true,
+    );
   });
 });
