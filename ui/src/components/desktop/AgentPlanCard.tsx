@@ -72,30 +72,34 @@ export function AgentPlanCard({
       aria-label="计划卡"
     >
       {/* Concentric Top Eyebrow Header */}
-      <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
-        <AgentStatusIcon
-          status={headerStatus}
-          label={headerStatusLabel}
-          animated={false}
-        />
-        <span className="text-xs font-semibold text-sp-text tracking-tight">
-          {planTitle}
-        </span>
-        <span className="text-xs font-mono text-sp-text-muted">
-          ({item.steps.length} 步)
-        </span>
-        {isAuto && (
-          <div className="ml-auto flex items-center gap-1.5">
-            <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
-              已自动执行
-            </span>
-            {approvalProj.modeLabel && (
+      <div className="cds-decision-header flex items-center justify-between gap-2 px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <AgentStatusIcon
+            status={headerStatus}
+            label={headerStatusLabel}
+            animated={false}
+          />
+          <span className="truncate text-xs font-semibold text-sp-text tracking-tight">
+            {planTitle}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="text-xs font-mono text-sp-text-muted tabular-nums">
+            ({item.steps.length} 步)
+          </span>
+          {isAuto && (
+            <>
               <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
-                {approvalProj.modeLabel}
+                已自动执行
               </span>
-            )}
-          </div>
-        )}
+              {approvalProj.modeLabel && (
+                <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
+                  {approvalProj.modeLabel}
+                </span>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {/* Concentric Inner Surface */}

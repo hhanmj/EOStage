@@ -979,7 +979,7 @@ export function DesktopTitlebar({
                         : t("shell.titlebar.downloadPopoverTotalCount", { total: groupedDownloadTasks.length })}
                     </span>
                   </div>
-                  <p className="text-xs text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
+                  <p className="text-xs text-pretty text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
                     {t("shell.titlebar.downloadPopoverSubtitle")}
                   </p>
                 </div>

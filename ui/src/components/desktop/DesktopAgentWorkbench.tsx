@@ -1491,6 +1491,35 @@ export interface ParkedClockEntry {
   intervals?: ParkedPauseInterval[];
 }
 
+const PARKED_CLOCK_CACHE_MAX = 128;
+const parkedClockSessionCache = new Map<string, ParkedClockEntry>();
+
+export function loadParkedClockCache(): Record<string, ParkedClockEntry> {
+  const out: Record<string, ParkedClockEntry> = {};
+  for (const [k, v] of parkedClockSessionCache.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+export function saveParkedClockCache(ledger: Record<string, ParkedClockEntry>): void {
+  for (const [k, v] of Object.entries(ledger)) {
+    if (parkedClockSessionCache.has(k)) {
+      parkedClockSessionCache.delete(k);
+    }
+    parkedClockSessionCache.set(k, v);
+  }
+  while (parkedClockSessionCache.size > PARKED_CLOCK_CACHE_MAX) {
+    const oldest = parkedClockSessionCache.keys().next().value;
+    if (oldest === undefined) break;
+    parkedClockSessionCache.delete(oldest);
+  }
+}
+
+export function clearParkedClockCache(): void {
+  parkedClockSessionCache.clear();
+}
+
 /**
  * Compute closed pause duration overlapping `[segStartMs, segEndMs]` (or `[segStartMs, +Infinity)`
  * when `segEndMs === null` to exclude only already-closed pauses while active).
@@ -3339,7 +3368,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 挂起等待确认/问答的累计暂停时长账本（暂停外层读秒并从工作总时长中扣除发呆等待）
   const [parkedClockByRun, setParkedClockByRun] = useState<
     Record<string, ParkedClockEntry>
-  >({});
+  >(() => loadParkedClockCache());
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<{
     beforeSeq: number;
@@ -5736,15 +5765,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : nowMs
       );
     }
-    setParkedClockByRun((prev) =>
-      reconcileParkedClockLedger(prev, {
+    setParkedClockByRun((prev) => {
+      const next = reconcileParkedClockLedger(prev, {
         activeRunId,
         activeRunParked,
         nowMs,
         terminalEndMsByRun,
         frozenAtMsByRun: cancellingRunFrozenAt,
-      })
-    );
+      });
+      if (next !== prev) {
+        saveParkedClockCache(next);
+      }
+      return next;
+    });
   }, [activeRunId, activeRunParked, cancellingRunFrozenAt, runs]);
 
   // 当后端 runs 确认某 run 已离开 running 后清理取消冻结标记
@@ -11413,7 +11446,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : item.kind === "plan_card"
                       ? t("agent.gee.timelinePlan")
                       : item.kind === "confirm_card"
-                      ? t("agent.confirm.title")
+                      ? isLocalFileExportSnapshot(item.snapshot)
+                        ? t("agent.confirm.exportTitle")
+                        : t("agent.confirm.title")
                       : item.kind === "gee_artifact"
                       ? t("agent.gee.timelineTick")
                       : item.kind === "conclusion"

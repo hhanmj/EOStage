@@ -63,9 +63,14 @@ const hooks = registerHooks({
   },
 });
 
-const { DesktopAgentWorkbench, reconcileParkedClockLedger, computePausedOverlapMs } = await import(
-  "../DesktopAgentWorkbench"
-);
+const {
+  DesktopAgentWorkbench,
+  reconcileParkedClockLedger,
+  computePausedOverlapMs,
+  loadParkedClockCache,
+  saveParkedClockCache,
+  clearParkedClockCache,
+} = await import("../DesktopAgentWorkbench");
 hooks.deregister();
 
 const defaultChannel: AgentChannelView = {
@@ -597,6 +602,36 @@ test("P1-3: continuation segment pause overlap subtracts only pauses inside the 
     nowMs: 75_000,
   });
   assert.equal(computePausedOverlapMs(openLedger["run-1"].intervals, 22_000, null), 45_000);
+});
+
+test("Bonus #6: parkedClockSessionCache persists pause intervals across unmounts and enforces 128-entry cap", () => {
+  clearParkedClockCache();
+  saveParkedClockCache({
+    "run-persist": {
+      pausedAccumMs: 12_000,
+      pauseStartedAtMs: 50_000,
+      intervals: [
+        { startMs: 10_000, endMs: 22_000 },
+        { startMs: 50_000, endMs: null },
+      ],
+    },
+  });
+  const loaded = loadParkedClockCache();
+  assert.equal(loaded["run-persist"]?.pausedAccumMs, 12_000);
+  assert.equal(loaded["run-persist"]?.pauseStartedAtMs, 50_000);
+  assert.equal(loaded["run-persist"]?.intervals?.length, 2);
+
+  // Enforce bounded LRU cap of 128 entries
+  const bulk: Record<string, { pausedAccumMs: number; pauseStartedAtMs: null }> = {};
+  for (let i = 0; i < 140; i++) {
+    bulk[`run-cap-${i}`] = { pausedAccumMs: i, pauseStartedAtMs: null };
+  }
+  saveParkedClockCache(bulk);
+  const capped = loadParkedClockCache();
+  assert.equal(Object.keys(capped).length, 128);
+  assert.equal(capped["run-persist"], undefined);
+  assert.equal(capped["run-cap-139"]?.pausedAccumMs, 139);
+  clearParkedClockCache();
 });
 
 test("工作台回归：工作 5s 后挂起 120s 再被取消，完成态工作时长保持约 5s 而非 125s", async () => {

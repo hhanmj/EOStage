@@ -309,7 +309,13 @@ test("Bug #5: local file export plans and confirm cards never masquerade as down
       <AgentPlanCard item={planItem} />
     </I18nProvider>
   );
-  assert.ok(planView.getByText("本地文件导出计划"));
+  const planTitleEl = planView.getByText("本地文件导出计划");
+  assert.ok(planTitleEl);
+  assert.equal(
+    planTitleEl.parentElement?.className.includes("items-center"),
+    true,
+    "Plan title should be grouped with its status icon in a left flex cluster"
+  );
   assert.equal(planView.queryByText("遥感检索与执行计划"), null);
   planView.unmount();
 
@@ -356,7 +362,14 @@ test("Bug #5: local file export plans and confirm cards never masquerade as down
   const confirmView = render(
     <I18nProvider>
       <AgentConfirmCard
-        item={confirmItem}
+        item={{
+          ...confirmItem,
+          approval: {
+            decision: "manual",
+            mode: "confirm_changes",
+            card_reasons: ["tool_requires_confirm"],
+          },
+        }}
         sourceLabel="未知"
         onApprove={() => {}}
         onReject={() => {}}
@@ -366,14 +379,48 @@ test("Bug #5: local file export plans and confirm cards never masquerade as down
   );
   assert.ok(confirmView.getByText("确认导出本地文件"));
   assert.ok(confirmView.getByText("issue-report.md"));
-  assert.ok(confirmView.getByText("md"));
+  const fmtBadge = confirmView.getByText("md");
+  assert.ok(
+    fmtBadge.className.includes("border") && fmtBadge.className.includes("dark:border-white/15"),
+    `Expected crisp dark-mode border on format badge, got: ${fmtBadge.className}`
+  );
   assert.ok(confirmView.getByText("确认导出"));
+  // Visual QA P1 #1: tautology fallback reason box must NOT render
+  assert.equal(confirmView.queryByText("需要你确认的原因："), null);
+  assert.equal(confirmView.queryByText("该操作需要确认"), null);
+  // Visual QA P2 #3: [更改…] button sits on the same horizontal row as the directory text
+  const changeBtn = confirmView.getByText("更改…");
+  const pathSpan = confirmView.getByTitle("/tmp/exports");
+  assert.ok(
+    changeBtn.parentElement?.parentElement === pathSpan.parentElement?.parentElement,
+    "Expected [更改…] button and directory path to share the same inline row container"
+  );
   assert.equal(confirmView.queryByText("确认加入下载队列"), null);
   assert.equal(confirmView.queryByText("加入下载队列"), null);
   assert.equal(confirmView.queryByText("在地图上查看"), null);
   assert.equal(confirmView.queryByText("未知"), null);
   assert.equal(confirmView.queryByText("加入后可在下载中心暂停或取消。"), null);
   confirmView.unmount();
+
+  // Specific non-generic reason still renders cleanly when provided
+  const specificReasonView = render(
+    <I18nProvider>
+      <AgentConfirmCard
+        item={{
+          ...confirmItem,
+          approval: {
+            decision: "manual",
+            mode: "confirm_changes",
+            card_reasons: ["size_unknown"],
+          },
+        }}
+        onApprove={() => {}}
+        onReject={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(specificReasonView.getByText("需要你确认的原因："));
+  specificReasonView.unmount();
 
   // P2-3: export_spatial_vector shows map button ONLY when snapshot carries geometry
   const vecNoGeom = {
