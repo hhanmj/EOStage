@@ -11,15 +11,19 @@ use tokio::time::timeout;
 use crate::process::{spawn_acp_process, AcpChildGuard, AcpKillHandle, AcpProcessSpec};
 use crate::protocol::{
     ClientCapabilities, ContentBlock, InitializeRequest, InitializeResponse, JsonRpcId,
-    JsonRpcMessage, McpServerConfig, PeerInfo, RequestPermissionResponse,
-    SessionCancelNotification, SessionNewRequest, SessionNewResponse, SessionPromptRequest,
-    SessionPromptResponse, SessionUpdateNotification, ACP_PROTOCOL_VERSION,
+    JsonRpcMessage, McpServerConfig, PeerInfo, QuestionResponse, RequestPermissionResponse,
+    SessionCancelNotification, SessionLoadRequest, SessionLoadResponse, SessionNewRequest,
+    SessionNewResponse, SessionPromptRequest, SessionPromptResponse, SessionSetModelRequest,
+    SessionSetModelResponse, SessionUpdateNotification, ACP_PROTOCOL_VERSION,
+    JSON_RPC_METHOD_NOT_FOUND,
 };
 use crate::transport::{AcpTransport, InboundRequest};
 use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(20);
+pub const SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+pub const SET_MODEL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PROMPT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(3_600);
 
@@ -201,6 +205,86 @@ impl AcpClient {
         Ok(serde_json::from_value(raw)?)
     }
 
+    pub async fn session_load(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: Vec<McpServerConfig>,
+    ) -> AcpResult<SessionLoadResponse> {
+        if !self.initialized {
+            return Err(AcpError::InvalidState("initialize required".into()));
+        }
+        let req = SessionLoadRequest {
+            session_id: session_id.into(),
+            cwd: validate_session_cwd(cwd)?,
+            mcp_servers,
+        };
+        let raw = self
+            .transport
+            .send_request(
+                "session/load",
+                Some(serde_json::to_value(req)?),
+                SESSION_LOAD_TIMEOUT,
+            )
+            .await?;
+        if raw.is_null() {
+            return Ok(SessionLoadResponse {
+                session_id: Some(session_id.into()),
+                ..Default::default()
+            });
+        }
+        Ok(serde_json::from_value(raw)?)
+    }
+
+    pub async fn set_session_model(
+        &self,
+        session_id: &str,
+        model_id: &str,
+    ) -> AcpResult<SessionSetModelResponse> {
+        if !self.initialized {
+            return Err(AcpError::InvalidState("initialize required".into()));
+        }
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(AcpError::Protocol("invalid model_id".into()));
+        }
+        let req = SessionSetModelRequest {
+            session_id: session_id.into(),
+            model_id: trimmed.into(),
+        };
+        let raw = match self
+            .transport
+            .send_request(
+                "session/set_model",
+                Some(serde_json::to_value(req)?),
+                SET_MODEL_TIMEOUT,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(AcpError::Rpc {
+                code: JSON_RPC_METHOD_NOT_FOUND,
+                ..
+            }) => {
+                return Err(AcpError::Protocol(
+                    "adapter does not support session/set_model".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if raw.is_null() {
+            return Ok(SessionSetModelResponse {
+                current_model_id: Some(trimmed.into()),
+                ..Default::default()
+            });
+        }
+        let mut resp: SessionSetModelResponse = serde_json::from_value(raw)?;
+        if resp.current_model_id.is_none() {
+            resp.current_model_id = Some(trimmed.into());
+        }
+        Ok(resp)
+    }
+
     pub async fn prompt(
         &self,
         session_id: &str,
@@ -291,6 +375,15 @@ impl AcpClient {
             .await
     }
 
+    pub async fn respond_question(&self, id: JsonRpcId, resp: &QuestionResponse) -> AcpResult<()> {
+        self.transport
+            .send_response(&JsonRpcMessage::response_ok(
+                id,
+                serde_json::to_value(resp)?,
+            ))
+            .await
+    }
+
     pub fn stderr_snapshot(&self) -> String {
         self.transport.stderr_snapshot()
     }
@@ -340,5 +433,130 @@ mod tests {
         drop(guard_a);
         assert_eq!(counts.lock().unwrap().get("sess-a").copied(), None);
         assert_eq!(counts.lock().unwrap().get("sess-b").copied(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn mock_session_models_set_model_and_unsupported_fallback() {
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        if std::process::Command::new(python_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("mock_models_agent.py");
+        let py = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": False, "sse": False}},
+                "agentInfo": {"name": "mock-models", "version": "1.0.0"},
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "m-sess-1",
+                "models": {
+                    "currentModelId": "model-a",
+                    "availableModels": [
+                        {"modelId": "model-a", "name": "Model A"},
+                        {"modelId": "model-b", "name": "Model B"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/load":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": params.get("sessionId"),
+                "currentModelId": "model-b",
+                "availableModels": [{"modelId": "model-b", "name": "Model B"}]
+            }
+        })
+    elif method == "session/set_model":
+        if params.get("modelId") == "unsupported":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32601, "message": "Method not found"}
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"currentModelId": params.get("modelId")}
+            })
+"#;
+        std::fs::write(&script, py).unwrap();
+
+        let spec = AcpProcessSpec::new(python_bin, vec![script.display().to_string()]);
+        let (mut client, _upd, _inb) = AcpClient::spawn(&spec).expect("spawn mock agent");
+        let init = client.initialize("1").await.expect("initialize");
+        assert!(init.agent_capabilities.load_session);
+
+        let new_resp = client
+            .session_new(tmp.path(), vec![])
+            .await
+            .expect("session/new");
+        let models = new_resp.normalized_models().expect("models");
+        assert_eq!(models.current_model_id.as_deref(), Some("model-a"));
+        assert_eq!(models.available_models.len(), 2);
+
+        let set_ok = client
+            .set_session_model(&new_resp.session_id, "model-b")
+            .await
+            .expect("session/set_model");
+        assert_eq!(set_ok.current_model_id.as_deref(), Some("model-b"));
+
+        let set_err = client
+            .set_session_model(&new_resp.session_id, "unsupported")
+            .await
+            .unwrap_err();
+        assert!(
+            set_err
+                .to_string()
+                .contains("does not support session/set_model"),
+            "unexpected error: {set_err}"
+        );
+
+        let load_resp = client
+            .session_load("m-sess-1", tmp.path(), vec![])
+            .await
+            .expect("session/load");
+        assert_eq!(
+            load_resp
+                .normalized_models()
+                .unwrap()
+                .current_model_id
+                .as_deref(),
+            Some("model-b")
+        );
+
+        client.shutdown().await.expect("shutdown");
     }
 }

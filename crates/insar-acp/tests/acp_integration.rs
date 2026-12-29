@@ -549,6 +549,7 @@ async fn oversize_frame_bad_version_auth_probe_cancel_escalation_and_legacy_fall
             "--nocapture",
             "--test-threads=1",
         ],
+        npm_package: Some("@google/gemini-cli"),
         install_hint: "",
     };
     let exe = std::env::current_exe().expect("current_exe");
