@@ -199,25 +199,45 @@ class EcmwfOdCatalogScriptTests(unittest.TestCase):
             probed_urls.append(url)
             return True
 
-        barrier_ok = self.cat.no_run_barrier("azure", exists=fake_exists_ok)
-        self.assertEqual(
-            probed_urls,
-            [self.cat.ROOTS["azure"] + "?restype=container"],
+        expected_azure_probe = (
+            self.cat.ROOTS["azure"] + "?restype=container&comp=list&maxresults=1"
         )
+        barrier_ok = self.cat.no_run_barrier("azure", exists=fake_exists_ok)
+        self.assertEqual(probed_urls, [expected_azure_probe])
         self.assertIn("no published ECMWF Open Data run found on 'azure'", barrier_ok["blocked"])
+
+        # Verify default Azure container probe uses GET (authorized by sp=rl SAS)
+        import io
+
+        class _FakeGetResp(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_methods: list[tuple[str, str]] = []
+
+        def fake_get_opener(req, timeout=None):
+            seen_methods.append((req.get_method(), req.full_url))
+            return _FakeGetResp(b"<EnumerationResults/>")
+
+        self.assertTrue(self.cat._http_get_ok(expected_azure_probe, opener=fake_get_opener))
+        self.assertEqual(len(seen_methods), 1)
+        self.assertEqual(seen_methods[0][0], "GET")
+        self.assertIn("comp=list&maxresults=1", seen_methods[0][1])
+        self.assertIn("SyntheticSig409", seen_methods[0][1])
 
         def fake_exists_409(url: str) -> bool:
             return False
 
-        import sys
-        import types
-        from unittest import mock
-
-        fake_status = types.SimpleNamespace(
-            network_barrier=lambda product, msg: {"blocked": f"{product}: {msg}"}
+        barrier_down = self.cat.no_run_barrier(
+            "azure",
+            exists=fake_exists_409,
+            network_barrier_fn=lambda product, msg: {"blocked": f"{product}: {msg}"},
         )
-        with mock.patch.dict(sys.modules, {"ecmwf_status": fake_status}):
-            barrier_down = self.cat.no_run_barrier("azure", exists=fake_exists_409)
         self.assertNotIn("SyntheticSig409", str(barrier_down))
         self.assertIn("blocked", barrier_down)
         self.assertIn("ai4edataeuwest.blob.core.windows.net/ecmwf", barrier_down["blocked"])

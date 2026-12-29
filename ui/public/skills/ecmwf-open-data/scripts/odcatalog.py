@@ -340,6 +340,14 @@ def http_exists(url: str) -> bool:
         return False
 
 
+def _http_get_ok(url: str, opener=None) -> bool:
+    try:
+        with _request(url, method="GET", opener=opener) as r:
+            return r.status == 200
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+        return False
+
+
 def fetch_text(url: str) -> str:
     with _request(url) as r:
         return r.read().decode()
@@ -461,17 +469,20 @@ def _network_error(e: BaseException) -> bool:
     return isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError))
 
 
-def no_run_barrier(source: str, exists=None) -> dict:
+def no_run_barrier(source: str, exists=None, network_barrier_fn=None) -> dict:
     """No run found: an unreachable server gets a network report with ECMWF's status."""
-    exists = exists or http_exists
     if source == "azure":
-        probe_url = ROOTS["azure"] + "?restype=container"
+        probe_url = ROOTS["azure"] + "?restype=container&comp=list&maxresults=1"
+        probe = exists or _http_get_ok
     else:
         probe_url = ROOTS[source] + ("/" if source == "ecmwf" else "")
-    if not exists(probe_url):
-        import ecmwf_status  # sibling script
+        probe = exists or http_exists
+    if not probe(probe_url):
+        if network_barrier_fn is None:
+            import ecmwf_status  # sibling script
 
-        return ecmwf_status.network_barrier("open-data", f"{ROOTS[source]} is unreachable")
+            network_barrier_fn = ecmwf_status.network_barrier
+        return network_barrier_fn("open-data", f"{ROOTS[source]} is unreachable")
     return _no_run_barrier(source)
 
 

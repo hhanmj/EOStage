@@ -941,8 +941,8 @@ mod tests {
         let mut decoded_bytes = Vec::new();
         decoder.read_to_end(&mut decoded_bytes).unwrap();
         assert_eq!(decoded_bytes.len(), pixels.len() * 4);
-        for (idx, chunk) in decoded_bytes.chunks_exact(4).enumerate() {
-            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (idx, &chunk) in decoded_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let val = f32::from_le_bytes(chunk);
             if pixels[idx].is_nan() {
                 assert!(val.is_nan(), "expected NaN at pixel {idx}");
             } else {
