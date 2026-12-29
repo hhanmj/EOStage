@@ -44,6 +44,11 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     ACP_SESSION_CANCEL_FAILED,
     ACP_PERMISSION_RESPOND_FAILED,
     ACP_SESSION_CLOSE_FAILED,
+    ACP_INSTALL_FAILED,
+    ACP_SESSION_SET_MODEL_FAILED,
+    ACP_QUESTION_RESPOND_FAILED,
+    ACP_HISTORY_FAILED,
+    ACP_SESSION_RESUME_FAILED,
     ...legacyExplanations
   } = zh.explanations;
   assert.deepEqual(legacyExplanations, fixture.explanations);
@@ -59,6 +64,11 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     ACP_SESSION_CANCEL_FAILED: _acpSessionCancelFailed,
     ACP_PERMISSION_RESPOND_FAILED: _acpPermissionRespondFailed,
     ACP_SESSION_CLOSE_FAILED: _acpSessionCloseFailed,
+    ACP_INSTALL_FAILED: _acpInstallFailed,
+    ACP_SESSION_SET_MODEL_FAILED: _acpSessionSetModelFailed,
+    ACP_QUESTION_RESPOND_FAILED: _acpQuestionRespondFailed,
+    ACP_HISTORY_FAILED: _acpHistoryFailed,
+    ACP_SESSION_RESUME_FAILED: _acpSessionResumeFailed,
     ...legacyErrorCodeMap
   } = ERROR_CODE_MAP;
   assert.deepEqual(legacyErrorCodeMap, fixture.explanations);
@@ -73,6 +83,11 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(ACP_SESSION_CANCEL_FAILED, "取消本机 ACP Agent 运行失败");
   assert.equal(ACP_PERMISSION_RESPOND_FAILED, "回传本机 ACP Agent 权限审批结果失败");
   assert.equal(ACP_SESSION_CLOSE_FAILED, "关闭本机 ACP Agent 会话失败");
+  assert.equal(ACP_INSTALL_FAILED, "安装本机 ACP 适配器失败，请检查网络或 npm 权限后重试");
+  assert.equal(ACP_SESSION_SET_MODEL_FAILED, "切换本机 ACP 会话子模型失败");
+  assert.equal(ACP_QUESTION_RESPOND_FAILED, "回传本机 ACP Agent 问题答复失败");
+  assert.equal(ACP_HISTORY_FAILED, "读写本机 ACP 历史会话失败");
+  assert.equal(ACP_SESSION_RESUME_FAILED, "恢复本机 ACP 历史会话失败");
   assert.equal(
     explainActionError({ code: "guest_vision_unavailable" }, "FALLBACK"),
     guest_vision_unavailable,
@@ -91,7 +106,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(OPEN_SCIENCE_UNSUPPORTED_REPO, "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。");
   assert.equal(OPEN_SCIENCE_BLOCKED_URL, "开放科学数据源或文件链接未通过安全校验，请求已安全停止。");
   assert.equal(OPEN_SCIENCE_UPSTREAM_ERROR, "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。");
-  assert.equal(Object.keys(zh.explanations).length, 41);
+  assert.equal(Object.keys(zh.explanations).length, 46);
   assert.equal(Object.keys(zh.bridge).length, 262);
 });
 

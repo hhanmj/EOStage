@@ -47,8 +47,10 @@ import {
 } from "@/lib/acpClient.ts";
 import {
   ACP_ADAPTER_PRESETS,
+  clearCachedAcpProbeResult,
   isAcpAdapterEnabled,
   loadAcpSettingsConfig,
+  notifyAcpConfigChanged,
   parseStaticArgsInput,
   recordAcpProbeResult,
   saveAcpSettingsConfig,
@@ -163,12 +165,15 @@ export function LocalAcpAgentsSection({
     };
   }, []);
 
-  const runScan = useCallback(async () => {
+  const runScan = useCallback(async (opts?: { notify?: boolean }) => {
     if (!canInvoke) return;
     setScanning(true);
     try {
       const list = discoverFn ? await discoverFn() : await acpDiscoverAdapters();
       setDiscovered(Array.isArray(list) ? list : []);
+      if (opts?.notify) {
+        notifyAcpConfigChanged();
+      }
     } catch (err) {
       const message = formatAcpShellError(err, t("settings.acp.statusError"));
       emitTopToast({
@@ -296,9 +301,17 @@ export function LocalAcpAgentsSection({
         const req: AcpInstallAdapterRequest = { adapterId };
         const res = installFn ? await installFn(req) : await acpInstallAdapter(req);
         if (!mountedRef.current) return;
+        setProbeMap((prev) => {
+          if (!(adapterId in prev)) return prev;
+          const next = { ...prev };
+          delete next[adapterId];
+          return next;
+        });
+        clearCachedAcpProbeResult(adapterId);
         if (Array.isArray(res.adapters) && res.adapters.length > 0) {
           setDiscovered(res.adapters);
         }
+        notifyAcpConfigChanged();
         setInstallProgressById((prev) => ({
           ...prev,
           [adapterId]: {
@@ -313,7 +326,7 @@ export function LocalAcpAgentsSection({
           text: t("settings.acp.installSuccessToast", { name: displayName }),
           tone: "success",
         });
-        void runScan();
+        void runScan({ notify: true });
       } catch (err) {
         if (!mountedRef.current) return;
         const message = formatAcpShellError(err, t("settings.acp.installStageFailed"));
@@ -416,6 +429,13 @@ export function LocalAcpAgentsSection({
         return;
       }
       setOverrideError((prev) => ({ ...prev, [adapterId]: null }));
+      setProbeMap((prev) => {
+        if (!(adapterId in prev)) return prev;
+        const next = { ...prev };
+        delete next[adapterId];
+        return next;
+      });
+      clearCachedAcpProbeResult(adapterId);
       const prevEntry = config.adapters[adapterId];
       updateConfig({
         ...config,
@@ -540,7 +560,7 @@ export function LocalAcpAgentsSection({
           data-testid="acp-rescan-btn"
           disabled={!canInvoke || scanning}
           aria-busy={scanning}
-          onClick={() => void runScan()}
+          onClick={() => void runScan({ notify: true })}
           className="eo-settings-btn-secondary disabled:opacity-50"
         >
           <RefreshCw className={cn("h-3 w-3 shrink-0", scanning && "animate-spin")} />

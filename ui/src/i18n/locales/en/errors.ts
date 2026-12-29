@@ -43,6 +43,11 @@ export const errors: Messages["errors"] = {
     ACP_SESSION_CANCEL_FAILED: "Failed to cancel the local ACP agent run",
     ACP_PERMISSION_RESPOND_FAILED: "Failed to send permission decision to the local ACP agent",
     ACP_SESSION_CLOSE_FAILED: "Failed to close the local ACP agent session",
+    ACP_INSTALL_FAILED: "Failed to install local ACP adapter. Check network connectivity or npm permissions and retry",
+    ACP_SESSION_SET_MODEL_FAILED: "Failed to switch the local ACP session model",
+    ACP_QUESTION_RESPOND_FAILED: "Failed to send the question response to the local ACP agent",
+    ACP_HISTORY_FAILED: "Failed to access local ACP session history",
+    ACP_SESSION_RESUME_FAILED: "Failed to resume the local ACP session",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "Sign in to CDSE to continue. Save your Copernicus Data Space account in Settings; with saved credentials the app opens a session automatically.",

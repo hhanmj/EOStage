@@ -3702,6 +3702,26 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const activeAcpUnlistenersRef = useRef<AcpUnlistenFn[]>([]);
   const activeAcpSeqRef = useRef<number>(1);
   const activeAcpNormStateRef = useRef<AcpStreamNormalizationState | null>(null);
+  const acpLifecycleEpochRef = useRef<number>(0);
+  const acpResumingRef = useRef<boolean>(false);
+
+  const cancelPendingAcpQuestions = useCallback(() => {
+    setAcpQuestions((prev) =>
+      prev.some((q) => q.status === "pending")
+        ? prev.map((q) =>
+            q.status === "pending"
+              ? {
+                  ...q,
+                  status: "cancelled",
+                  summaryText: t("agent.acp.questionCancelled"),
+                  submitting: false,
+                  errorMessage: null,
+                }
+              : q
+          )
+        : prev
+    );
+  }, [t]);
 
   const cleanupAcpListeners = useCallback(() => {
     const unlisteners = activeAcpUnlistenersRef.current;
@@ -3716,6 +3736,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, []);
 
   const closeActiveAcpSession = useCallback(async () => {
+    acpLifecycleEpochRef.current += 1;
     cleanupAcpListeners();
     const sid = activeAcpSessionIdRef.current;
     activeAcpSessionIdRef.current = null;
@@ -5539,8 +5560,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const activeRunParkedForQuestion = Boolean(
     pendingQuestionInfo && activeRunId && pendingQuestionInfo.item.run_id === activeRunId
   );
+  const activeRunParkedForAcpQuestion = Boolean(
+    activeRunId && acpQuestions.some((q) => q.status === "pending" && q.event.expectsResponse)
+  );
   const activeRunParked = Boolean(
-    activeRunId && (activeRunParkedForConfirm || activeRunParkedForQuestion)
+    activeRunId &&
+      (activeRunParkedForConfirm || activeRunParkedForQuestion || activeRunParkedForAcpQuestion)
   );
   const activeRunCancelling = Boolean(
     activeRunId && cancellingRunFrozenAt[activeRunId] !== undefined
@@ -6587,19 +6612,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
   }, [activeRunId, liveDeltaStore]);
 
   const effectiveChannelReadiness = useMemo(
-    () => {
-      if (acpReadOnlyNotice) {
-        return {
-          ready: false,
-          disabled: true,
-          reason_zh: t("agent.acp.readOnlyComposerBlocked"),
-        };
-      }
-      return isAcpAdapterReadyToSend(selectedAcpAdapter)
+    () =>
+      isAcpAdapterReadyToSend(selectedAcpAdapter)
         ? { ready: true, disabled: false, reason_zh: "" }
-        : channelReadiness;
-    },
-    [acpReadOnlyNotice, channelReadiness, selectedAcpAdapter, t]
+        : channelReadiness,
+    [channelReadiness, selectedAcpAdapter]
   );
 
   const trackSwitchNotice = useMemo(
@@ -6617,9 +6634,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [events.length, selectedAcpAdapter, sessionTrackAdapterKey, sessionTrackMeta]
   );
 
+  const activeReadOnlyBlockedReason =
+    acpReadOnlyNotice && !trackSwitchNotice.requiresNewSession
+      ? t("agent.acp.readOnlyComposerBlocked")
+      : null;
+
   const attachAcpSessionListeners = useCallback(
-    async (boundAcpSessId: string, boundUiSessId: string) => {
+    async (
+      boundAcpSessId: string,
+      boundUiSessId: string,
+      expectedEpoch?: number
+    ): Promise<boolean> => {
       const isBoundAcpSessionActive = () =>
+        (expectedEpoch === undefined || acpLifecycleEpochRef.current === expectedEpoch) &&
         activeAcpSessionIdRef.current === boundAcpSessId &&
         activeSessionIdRef.current === boundUiSessId;
 
@@ -6818,7 +6845,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
           { sessionId: boundAcpSessId }
         ),
       ]);
+      if (expectedEpoch !== undefined && acpLifecycleEpochRef.current !== expectedEpoch) {
+        for (const unsub of unsubs) {
+          try {
+            unsub();
+          } catch {
+            /* ignore cleanup errors */
+          }
+        }
+        return false;
+      }
       activeAcpUnlistenersRef.current = unsubs;
+      return true;
     },
     [
       onAgentSearchSettled,
@@ -6897,10 +6935,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         );
       } catch (err) {
         if (activeAcpSessionIdRef.current !== sid) return;
+        const formatted = formatAcpShellError(err, t("agent.acp.questionRespondFailed"));
+        const shouldCloseCard =
+          submission.cancelled ||
+          /not found|closed|inactive|expired|cancelled/i.test(formatted);
         setAcpQuestions((prev) =>
           prev.map((q) =>
             q.event.requestId === requestId
-              ? { ...q, submitting: false, errorMessage: formatAcpShellError(err, t("agent.acp.questionRespondFailed")) }
+              ? shouldCloseCard
+                ? {
+                    ...q,
+                    status: "cancelled",
+                    summaryText: t("agent.acp.questionCancelled"),
+                    submitting: false,
+                    errorMessage: null,
+                  }
+                : { ...q, submitting: false, errorMessage: formatted }
               : q
           )
         );
@@ -6909,24 +6959,85 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [t]
   );
 
+  const resolveResumeAdapter = useCallback(
+    (meta: { adapterId: AcpAdapterId; adapterLabel: string } | undefined): AcpPickerAdapterItem | null => {
+      if (!meta) return null;
+      const matchInList = (list: readonly AcpPickerAdapterItem[]): AcpPickerAdapterItem | null => {
+        if (meta.adapterId === "custom") {
+          return (
+            list.find(
+              (a) => a.adapterId === "custom" && a.displayName === meta.adapterLabel
+            ) ?? null
+          );
+        }
+        return list.find((a) => a.adapterId === meta.adapterId) ?? null;
+      };
+      const fromState = matchInList(acpAdapters);
+      if (fromState) return fromState;
+      const fallbackCfg = loadAcpSettingsConfig();
+      const fromConfig = buildAcpPickerAdapters([], fallbackCfg);
+      const configMatch = matchInList(fromConfig);
+      if (configMatch) return configMatch;
+      if (meta.adapterId !== "custom") {
+        const entry = fallbackCfg.adapters[meta.adapterId];
+        if (entry?.executableOverride?.trim() || entry?.argsOverride?.length) {
+          return {
+            channelId: `acp:${meta.adapterId}`,
+            adapterId: meta.adapterId,
+            displayName: meta.adapterLabel,
+            status: "auth_required",
+            ...(entry.executableOverride?.trim()
+              ? {
+                  resolvedExecutable: entry.executableOverride.trim(),
+                  customExecutableOverride: entry.executableOverride.trim(),
+                  executable: entry.executableOverride.trim(),
+                }
+              : {}),
+            ...(entry.argsOverride?.length
+              ? { customArgsOverride: entry.argsOverride, args: entry.argsOverride }
+              : {}),
+            enabled: entry.enabled !== false,
+          };
+        }
+      }
+      return null;
+    },
+    [acpAdapters]
+  );
+
   const handleAcpResumeHistory = useCallback(
     async (historySessionId: string) => {
       if (isFixtureMode || !isRealDesktop) return;
+      if (acpResumingRef.current) return;
+      acpResumingRef.current = true;
       setAcpResumingHistoryId(historySessionId);
       setActionError(null);
       try {
+        const targetMeta = acpHistoryItems.find((item) => item.id === historySessionId);
+        const preMatchedAdapter = resolveResumeAdapter(targetMeta);
+        const launchOverrides = preMatchedAdapter
+          ? buildAcpSessionStartLaunchOverrides(preMatchedAdapter)
+          : {};
         await closeActiveAcpSession();
+        const epoch = acpLifecycleEpochRef.current;
         const res = await acpSessionResume({
           historySessionId,
           permissionMode:
             displayedPermissionViewValue?.effective === "auto_approve"
               ? "auto_approve"
               : "confirm_changes",
+          ...launchOverrides,
           injectBuiltinMcp: true,
         });
+        if (acpLifecycleEpochRef.current !== epoch) {
+          if (res.session?.sessionId) {
+            void acpSessionClose({ sessionId: res.session.sessionId }).catch(() => {});
+          }
+          return;
+        }
         const hydrated = hydrateAcpHistoryRecordToEvents(res.history);
         const matchedAdapter =
-          acpAdapters.find((a) => a.adapterId === res.history.metadata.adapterId) ?? null;
+          preMatchedAdapter ?? resolveResumeAdapter(res.history.metadata);
         if (matchedAdapter) {
           setSelectedAcpAdapter(matchedAdapter);
         }
@@ -6957,9 +7068,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
           saveSessionExecutionTrack(boundUiSessId, {
             execution_track: "acp_local",
             acp_adapter_id: res.history.metadata.adapterId,
+            ...(matchedAdapter?.customId ? { acp_custom_id: matchedAdapter.customId } : {}),
             acp_display_name: res.history.metadata.adapterLabel,
           });
-          await attachAcpSessionListeners(boundAcpSessId, boundUiSessId);
+          const attached = await attachAcpSessionListeners(
+            boundAcpSessId,
+            boundUiSessId,
+            epoch
+          );
+          if (!attached) {
+            void acpSessionClose({ sessionId: boundAcpSessId }).catch(() => {});
+            return;
+          }
         } else {
           const readonlyUiId = `acp-ui-ro-${historySessionId}`;
           activeAcpSessionIdRef.current = null;
@@ -6979,17 +7099,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
           tone: "danger",
         });
       } finally {
+        acpResumingRef.current = false;
         setAcpResumingHistoryId(null);
       }
     },
     [
-      acpAdapters,
+      acpHistoryItems,
       attachAcpSessionListeners,
       closeActiveAcpSession,
       displayedPermissionViewValue?.effective,
       isFixtureMode,
       isRealDesktop,
       refreshAcpHistory,
+      resolveResumeAdapter,
       t,
     ]
   );
@@ -7099,7 +7221,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       options?.attachments && options.attachments.length > 0
         ? toWireAttachments(options.attachments)
         : [];
-    if ((!trimmed && wireAttachments.length === 0) || effectiveChannelReadiness.disabled) return;
+    if (
+      (!trimmed && wireAttachments.length === 0) ||
+      effectiveChannelReadiness.disabled ||
+      activeReadOnlyBlockedReason
+    ) return;
     if (
       activeRunId &&
       !activeRunParkedForConfirm &&
@@ -7134,6 +7260,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       try {
         if (mustStartNew) {
           await closeActiveAcpSession();
+          const epoch = acpLifecycleEpochRef.current;
           const launchOverrides = buildAcpSessionStartLaunchOverrides(selectedAcpAdapter);
           const startResp = await acpSessionStart({
             adapterId: selectedAcpAdapter.adapterId,
@@ -7146,6 +7273,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
             ...launchOverrides,
             injectBuiltinMcp: true,
           });
+          if (acpLifecycleEpochRef.current !== epoch) {
+            void acpSessionClose({ sessionId: startResp.sessionId }).catch(() => {});
+            return;
+          }
           acpSessId = startResp.sessionId;
           activeAcpSessionIdRef.current = acpSessId;
           activeAcpSeqRef.current = 1;
@@ -7171,8 +7302,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
             acp_display_name: selectedAcpAdapter.displayName,
           });
 
-          await attachAcpSessionListeners(acpSessId, uiSessId);
+          const attached = await attachAcpSessionListeners(acpSessId, uiSessId, epoch);
+          if (!attached) {
+            void acpSessionClose({ sessionId: acpSessId }).catch(() => {});
+            return;
+          }
           void refreshAcpHistory();
+        } else {
+          setAcpQuestions((prev) => prev.filter((q) => q.status === "pending"));
         }
 
         if (!acpSessId) return;
@@ -7262,6 +7399,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             { requireMatchingRunId: true },
           )
         ) {
+          cancelPendingAcpQuestions();
           activeRunIdRef.current = null;
           setActiveRunId(null);
         }
@@ -7624,6 +7762,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
       setIsSteering(true);
       if (activeAcpSessionIdRef.current) {
+        cancelPendingAcpQuestions();
         try {
           await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
         } catch {
@@ -7679,6 +7818,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       };
       setIsSteering(true);
       if (activeAcpSessionIdRef.current) {
+        cancelPendingAcpQuestions();
         try {
           await acpSessionCancel({ sessionId: activeAcpSessionIdRef.current });
         } catch {
@@ -7815,6 +7955,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
+      if (acpReadOnlyNotice !== null) {
+        setActionError(t("agent.acp.readOnlyComposerBlocked"));
+        return;
+      }
       if (resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread") {
         setActionError(t("agent.acp.rewindUnsupported"));
         return;
@@ -7966,6 +8110,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (isSyntheticAcpUiSessionId(activeSessionId) && activeSessionId) {
+      if (acpReadOnlyNotice !== null) {
+        setActionError(t("agent.acp.readOnlyComposerBlocked"));
+        return;
+      }
       if (resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread") {
         setActionError(t("agent.acp.rewindUnsupported"));
         return;
@@ -8307,6 +8455,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         : prev
     );
     if (activeAcpSessionIdRef.current) {
+      cancelPendingAcpQuestions();
       if (activeSessionIdRef.current) {
         threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
       }
@@ -9723,6 +9872,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
                     onPullFromManualWorkbench={onPullFromManualWorkbench}
                     channelReadiness={effectiveChannelReadiness}
+                    readOnlyBlockedReason={activeReadOnlyBlockedReason}
                     channels={channels}
                     sessionId={activeSessionId || null}
                     modelStale={modelStale}
@@ -11207,6 +11357,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         : undefined
                     }
                     channelReadiness={effectiveChannelReadiness}
+                    readOnlyBlockedReason={activeReadOnlyBlockedReason}
                     channels={channels}
                     sessionId={activeSessionId || null}
                     modelStale={modelStale}

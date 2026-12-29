@@ -253,3 +253,88 @@ test("AcpSessionControlsBar supports history popover resume/inline delete, sub-m
   fireEvent.click(view.getByTestId("acp-history-resume-acph-1"));
   assert.equal(resumedId, "acph-1");
 });
+
+test("[Carbon R1 P1-1/P2-1] AcpSessionControlsBar globally locks all history rows during resume/delete and flips popover downward when top clearance is tight", async () => {
+  const rows: AcpHistorySessionMetadata[] = [
+    {
+      id: "acph-a",
+      adapterId: "gemini_cli",
+      adapterLabel: "Gemini CLI",
+      title: "Session A",
+      supportsLoadSession: true,
+      createdAtMs: 1700000000000,
+      updatedAtMs: 1700000005000,
+      turnCount: 1,
+    },
+    {
+      id: "acph-b",
+      adapterId: "claude_code",
+      adapterLabel: "Claude Code",
+      title: "Session B",
+      supportsLoadSession: true,
+      createdAtMs: 1700000000000,
+      updatedAtMs: 1700000004000,
+      turnCount: 2,
+    },
+  ];
+
+  const view = render(
+    <AcpSessionControlsBar
+      showHistoryTrigger
+      availableModels={[{ modelId: "m1", name: "Model 1" }]}
+      currentModelId="m1"
+      switchingModel={false}
+      onSelectModel={() => {}}
+      historyItems={rows}
+      historyLoading={false}
+      resumingHistoryId="acph-a"
+      deletingHistoryId={null}
+      onRefreshHistory={() => {}}
+      onResumeHistory={() => {}}
+      onDeleteHistory={() => {}}
+      readOnlyNotice={null}
+    />,
+  );
+
+  // Trigger sits at top=0 in jsdom (< 340px), so both popovers must open downward.
+  fireEvent.click(view.getByTestId("acp-history-trigger"));
+  const histPopover = await waitFor(() => view.getByTestId("acp-history-popover"));
+  assert.equal(histPopover.getAttribute("data-placement"), "down");
+  assert.ok(histPopover.className.includes("top-full"));
+
+  // Global lock: even row B (not resuming) must have Resume & Delete disabled.
+  assert.equal((view.getByTestId("acp-history-resume-acph-a") as HTMLButtonElement).disabled, true);
+  assert.equal((view.getByTestId("acp-history-resume-acph-b") as HTMLButtonElement).disabled, true);
+  assert.equal((view.getByTestId("acp-history-delete-acph-b") as HTMLButtonElement).disabled, true);
+
+  fireEvent.click(view.getByTestId("acp-submodel-trigger"));
+  const modelPopover = await waitFor(() => view.getByTestId("acp-submodel-popover"));
+  assert.equal(modelPopover.getAttribute("data-placement"), "down");
+  assert.ok(modelPopover.className.includes("top-full"));
+});
+
+test("[Carbon R1 P2-1] AcpQuestionCard clamps scroll body and wraps long tokens", () => {
+  const view = render(
+    <AcpQuestionCard
+      event={{
+        sessionId: "s-scroll",
+        agentSessionId: "a-scroll",
+        requestId: "q-scroll",
+        source: "request",
+        expectsResponse: true,
+        prompt: "VERY_LONG_TOKEN_".repeat(12),
+        multiSelect: false,
+        allowFreeText: false,
+        options: [{ id: "o1", label: "OPTION_TOKEN_".repeat(8), description: "DESC_TOKEN_".repeat(8) }],
+        questions: [],
+      }}
+      status="pending"
+      onSubmit={() => {}}
+    />,
+  );
+
+  const body = view.getByTestId("acp-question-scroll-body-q-scroll");
+  assert.ok(body.className.includes("overflow-y-auto"));
+  assert.ok(body.className.includes("max-h-[min(42vh,380px)]"));
+  assert.ok(body.innerHTML.includes("break-words"));
+});

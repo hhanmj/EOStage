@@ -133,6 +133,7 @@ export interface AgentComposerProps {
   /** 允许在上一轮运行中继续输入与发送（排队或立即引导） */
   allowSendWhileBusy?: boolean;
   sendTitleOverride?: string;
+  readOnlyBlockedReason?: string | null;
   channelReadiness: {
     ready: boolean;
     disabled: boolean;
@@ -226,6 +227,7 @@ export function AgentComposer({
   onStop,
   allowSendWhileBusy = false,
   sendTitleOverride,
+  readOnlyBlockedReason = null,
   channelReadiness,
   channels,
   sessionId,
@@ -685,6 +687,7 @@ export function AgentComposer({
 
   const canSend =
     !modelStale &&
+    !readOnlyBlockedReason &&
     (canSendComposer({
       text: value,
       channelReady: channelReadiness.ready,
@@ -1301,7 +1304,16 @@ export function AgentComposer({
               )}
             </div>
           )}
-          {!channelReadiness.ready && (Boolean(cleanText.trim()) || triedSubmitWithoutModel) && (
+          {readOnlyBlockedReason && (
+            <div
+              role="status"
+              data-testid="composer-readonly-blocked-hint"
+              className="mt-1.5 flex items-center gap-2 rounded-[7px] border border-sp-line bg-sp-surface-muted px-2.5 py-1 text-xs text-sp-text-secondary"
+            >
+              <span className="min-w-0 truncate">{readOnlyBlockedReason}</span>
+            </div>
+          )}
+          {!readOnlyBlockedReason && !channelReadiness.ready && (Boolean(cleanText.trim()) || triedSubmitWithoutModel) && (
             <div
               data-testid="composer-model-required-hint"
               className="mt-1.5 flex items-center justify-between gap-2 rounded-[7px] border border-sp-line bg-sp-warning-bg/70 px-2.5 py-1 text-xs text-sp-warning-text"
@@ -1669,7 +1681,8 @@ export function AgentComposer({
                     title={
                       showMorphStop
                         ? t("agent.composer.stopCurrentRun")
-                        : sendTitleOverride ??
+                        : readOnlyBlockedReason ??
+                          sendTitleOverride ??
                           (!channelReadiness.ready
                             ? t("agent.composer.configureModelBeforeSend")
                             : `${t("agent.composer.send")} (Enter)`)

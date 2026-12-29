@@ -560,6 +560,11 @@ test("[P1-2] formatAcpShellError parses Tauri ShellError objects and all 6 ACP_*
     "ACP_SESSION_CANCEL_FAILED",
     "ACP_PERMISSION_RESPOND_FAILED",
     "ACP_SESSION_CLOSE_FAILED",
+    "ACP_INSTALL_FAILED",
+    "ACP_SESSION_SET_MODEL_FAILED",
+    "ACP_QUESTION_RESPOND_FAILED",
+    "ACP_HISTORY_FAILED",
+    "ACP_SESSION_RESUME_FAILED",
   ] as const;
   for (const locale of ["zh-CN", "en", "ja"] as const) {
     const table = MESSAGES[locale].errors.explanations as Record<string, string>;
@@ -994,4 +999,41 @@ test("[Slice A4-B] New ACP UI components use zero native radio inputs, zero hand
       `agent.acp key mismatch in ${locale}`,
     );
   }
+});
+
+test("[Carbon R1] Regression guards for P1-1..P1-4 wiring invariants in DesktopAgentWorkbench and AgentComposer", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  // P1-1: epoch fence & global resume lock
+  assert.ok(wbContent.includes("const acpLifecycleEpochRef = useRef<number>(0);"));
+  assert.ok(wbContent.includes("acpLifecycleEpochRef.current += 1;"));
+  assert.ok(wbContent.includes("if (acpResumingRef.current) return;"));
+  assert.ok(wbContent.includes("if (acpLifecycleEpochRef.current !== epoch)"));
+
+  // P1-2: resume forwards customExecutable/customArgs and matches custom adapters by displayName
+  assert.ok(wbContent.includes("const launchOverrides = preMatchedAdapter"));
+  assert.ok(wbContent.includes("...launchOverrides,"));
+  assert.ok(wbContent.includes('a.adapterId === "custom" && a.displayName === meta.adapterLabel'));
+  assert.ok(wbContent.includes("...(matchedAdapter?.customId ? { acp_custom_id: matchedAdapter.customId } : {}),"));
+
+  // P1-3: pending AcpQuestionCard cleanup, settled clearing, and activeRunParked timer pause
+  const cancelQuestionCalls = wbContent.match(/cancelPendingAcpQuestions\(\);/g) ?? [];
+  assert.ok(cancelQuestionCalls.length >= 4, `Expected >= 4 cancelPendingAcpQuestions() calls, found ${cancelQuestionCalls.length}`);
+  assert.ok(wbContent.includes("activeRunParkedForAcpQuestion"));
+  assert.ok(wbContent.includes('setAcpQuestions((prev) => prev.filter((q) => q.status === "pending"))'));
+
+  // P1-4: read_only_transcript blocks edit-resend/revert and uses readOnlyBlockedReason instead of faking channelReadiness
+  const roGuards = wbContent.match(/if \(acpReadOnlyNotice !== null\)/g) ?? [];
+  assert.ok(roGuards.length >= 2, `Expected >= 2 read-only mutation guards, found ${roGuards.length}`);
+  assert.ok(wbContent.includes("readOnlyBlockedReason={activeReadOnlyBlockedReason}"));
+
+  const composerContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/AgentComposer.tsx"),
+    "utf8",
+  );
+  assert.ok(composerContent.includes("readOnlyBlockedReason?: string | null;"));
+  assert.ok(composerContent.includes('data-testid="composer-readonly-blocked-hint"'));
+  assert.ok(composerContent.includes("!readOnlyBlockedReason && !channelReadiness.ready"));
 });

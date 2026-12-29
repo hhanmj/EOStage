@@ -107,9 +107,9 @@ function OptionCapsule({
           ))}
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-[13px] font-normal text-sp-text">{option.label}</span>
+        <span className="break-words text-[13px] font-normal text-sp-text">{option.label}</span>
         {option.description && (
-          <span className="text-xs text-sp-text-muted">{option.description}</span>
+          <span className="break-words text-xs text-sp-text-muted">{option.description}</span>
         )}
       </span>
     </button>
@@ -231,11 +231,15 @@ export function AcpQuestionCard({
             </span>
           </div>
           {event.prompt && (
-            <p className="text-[13px] text-sp-text-secondary">{event.prompt}</p>
+            <p className="break-words text-[13px] text-sp-text-secondary">{event.prompt}</p>
           )}
         </div>
       </div>
 
+      <div
+        data-testid={`acp-question-scroll-body-${event.requestId}`}
+        className="max-h-[min(42vh,380px)] space-y-3 overflow-y-auto eo-visible-scrollbar pr-1"
+      >
       {!isMultiQuestion ? (
         <div className="space-y-2">
           {event.options.length > 0 && (
@@ -317,7 +321,7 @@ export function AcpQuestionCard({
                       : t("agent.acp.questionSingleSelectHint")}
                   </span>
                 </div>
-                <p className="text-[13px] text-sp-text">{item.question}</p>
+                <p className="break-words text-[13px] text-sp-text">{item.question}</p>
 
                 {item.options.length > 0 && (
                   <div
@@ -389,6 +393,7 @@ export function AcpQuestionCard({
           })}
         </div>
       )}
+      </div>
 
       {(validationError || errorMessage) && (
         <p role="alert" data-testid={`acp-question-error-${event.requestId}`} className="text-xs text-sp-danger-text">

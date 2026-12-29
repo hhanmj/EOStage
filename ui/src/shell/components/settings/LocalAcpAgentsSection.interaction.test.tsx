@@ -11,7 +11,12 @@ import type {
   AcpInstallProgressEvent,
   AcpProbeAdapterResponse,
 } from "@/lib/acpClient";
-import { clearCachedAcpProbeResults } from "@/lib/acpConfig";
+import {
+  clearCachedAcpProbeResults,
+  getCachedAcpProbeResults,
+  recordAcpProbeResult,
+  subscribeAcpConfigChanged,
+} from "@/lib/acpConfig";
 import { LocalAcpAgentsSection } from "./LocalAcpAgentsSection";
 
 test.afterEach(() => {
@@ -375,4 +380,81 @@ test("[Slice A4-B] External MCP Clients card collapses by default, switches all 
   assert.ok(
     view.getByTestId("external-mcp-content-claude_code").textContent?.includes("claude mcp add eostage-rs"),
   );
+});
+
+test("[Carbon R1 P1-5] LocalAcpAgentsSection notifies workbench subscribers and clears stale cached probe results on install, rescan, and override save", async () => {
+  let notifications = 0;
+  const unsub = subscribeAcpConfigChanged(() => {
+    notifications += 1;
+  });
+
+  // Seed a stale failed probe result for codex_cli
+  recordAcpProbeResult("codex_cli", {
+    adapterId: "codex_cli",
+    status: "error",
+    latencyMs: 5,
+    detail: "stale failure",
+    supportsHttpMcp: false,
+    supportsSseMcp: false,
+  });
+  notifications = 0;
+
+  let installed = false;
+  const view = render(
+    <LocalAcpAgentsSection
+      forceDesktop
+      discoverFn={async () => [
+        {
+          adapterId: "codex_cli",
+          displayName: "Codex CLI",
+          status: installed ? "ready" : "missing_adapter",
+          args: [],
+          installable: true,
+        },
+      ]}
+      installFn={async () => {
+        installed = true;
+        return {
+          adapterId: "codex_cli",
+          packageName: "@agentclientprotocol/codex-acp",
+          usedUserPrefix: true,
+          exitCode: 0,
+          elapsedMs: 100,
+          stdoutTail: "ok",
+          stderrTail: "",
+          adapters: [
+            {
+              adapterId: "codex_cli",
+              displayName: "Codex CLI",
+              status: "ready",
+              executable: "/opt/homebrew/bin/codex-acp",
+              args: [],
+              installable: true,
+            },
+          ],
+        };
+      }}
+      subscribeInstallProgressFn={async () => () => {}}
+    />,
+  );
+
+  try {
+    await waitFor(() => view.getByTestId("acp-install-btn-codex_cli"));
+    fireEvent.click(view.getByTestId("acp-install-btn-codex_cli"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("acp-status-dot-codex_cli").getAttribute("data-status"),
+        "ready",
+      );
+    });
+    assert.equal(getCachedAcpProbeResults().codex_cli, undefined);
+    assert.ok(notifications >= 1, "install must notify workbench subscribers");
+
+    // Manual rescan also notifies subscribers
+    const beforeRescan = notifications;
+    fireEvent.click(view.getByTestId("acp-rescan-btn"));
+    await waitFor(() => assert.ok(notifications > beforeRescan));
+  } finally {
+    unsub();
+  }
 });

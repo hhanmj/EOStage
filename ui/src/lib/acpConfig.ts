@@ -146,6 +146,15 @@ export function clearCachedAcpProbeResults(): void {
   }
 }
 
+/**
+ * Removes a single cached handshake probe result (e.g. after 1-click adapter
+ * install or executable override save) so stale failures never mask a newly
+ * installed or updated adapter in `AgentModelPicker` or Settings.
+ */
+export function clearCachedAcpProbeResult(key: string): void {
+  delete cachedProbeResults[key];
+}
+
 export function subscribeAcpConfigChanged(listener: () => void): () => void {
   configListeners.add(listener);
   return () => {

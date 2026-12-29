@@ -43,6 +43,11 @@ export const errors: Messages["errors"] = {
     ACP_SESSION_CANCEL_FAILED: "ローカル ACP Agent の実行キャンセルに失敗しました",
     ACP_PERMISSION_RESPOND_FAILED: "ローカル ACP Agent への権限承認結果の送信に失敗しました",
     ACP_SESSION_CLOSE_FAILED: "ローカル ACP Agent セッションの終了に失敗しました",
+    ACP_INSTALL_FAILED: "ローカル ACP アダプターのインストールに失敗しました。ネットワークまたは npm 権限を確認して再試行してください",
+    ACP_SESSION_SET_MODEL_FAILED: "ローカル ACP セッションのモデル切り替えに失敗しました",
+    ACP_QUESTION_RESPOND_FAILED: "ローカル ACP Agent への質問応答の送信に失敗しました",
+    ACP_HISTORY_FAILED: "ローカル ACP セッション履歴の読み書きに失敗しました",
+    ACP_SESSION_RESUME_FAILED: "ローカル ACP セッション履歴の再開に失敗しました",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "続行するには CDSE へのログインが必要です。設定で Copernicus Data Space アカウントを保存してください。保存済みの資格情報があれば自動でセッションを確立します。",

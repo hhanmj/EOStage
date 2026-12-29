@@ -79,8 +79,18 @@ export function AcpSessionControlsBar({
   const { t } = useI18n();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [historyOpenDown, setHistoryOpenDown] = useState(false);
+  const [modelsOpenDown, setModelsOpenDown] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const historyTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modelsTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const shouldOpenDownward = (el: HTMLElement | null): boolean => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.top < 340;
+  };
 
   useEffect(() => {
     if (!historyOpen && !modelsOpen) return;
@@ -150,11 +160,15 @@ export function AcpSessionControlsBar({
             {showHistoryTrigger && (
               <div className="relative">
                 <button
+                  ref={historyTriggerRef}
                   type="button"
                   data-testid="acp-history-trigger"
                   aria-expanded={historyOpen}
                   onClick={() => {
                     const next = !historyOpen;
+                    if (next) {
+                      setHistoryOpenDown(shouldOpenDownward(historyTriggerRef.current));
+                    }
                     setHistoryOpen(next);
                     setModelsOpen(false);
                     setConfirmDeleteId(null);
@@ -172,9 +186,13 @@ export function AcpSessionControlsBar({
                 {historyOpen && (
                   <div
                     data-testid="acp-history-popover"
+                    data-placement={historyOpenDown ? "down" : "up"}
                     role="dialog"
                     aria-label={t("agent.acp.historyTitle")}
-                    className="absolute bottom-full left-0 z-30 mb-2 w-[360px] max-w-[90vw] rounded-card border border-sp-line bg-sp-card p-2 shadow-modal"
+                    className={cn(
+                      "absolute left-0 z-30 w-[360px] max-w-[90vw] rounded-card border border-sp-line bg-sp-card p-2 shadow-modal",
+                      historyOpenDown ? "top-full mt-2" : "bottom-full mb-2",
+                    )}
                   >
                     <div className="flex items-center justify-between gap-2 border-b border-sp-divider px-2 pb-2">
                       <span className="text-xs font-semibold text-sp-text">
@@ -208,6 +226,7 @@ export function AcpSessionControlsBar({
                         historyItems.map((item) => {
                           const isResuming = resumingHistoryId === item.id;
                           const isDeleting = deletingHistoryId === item.id;
+                          const anyBusy = resumingHistoryId !== null || deletingHistoryId !== null;
                           const confirmingDelete = confirmDeleteId === item.id;
                           return (
                             <div
@@ -238,7 +257,7 @@ export function AcpSessionControlsBar({
                                     <button
                                       type="button"
                                       data-testid={`acp-history-delete-${item.id}`}
-                                      disabled={isDeleting || isResuming}
+                                      disabled={anyBusy}
                                       onClick={() => setConfirmDeleteId(item.id)}
                                       className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-2 text-xs text-sp-danger-text hover:bg-sp-hover disabled:opacity-50"
                                     >
@@ -248,7 +267,7 @@ export function AcpSessionControlsBar({
                                     <button
                                       type="button"
                                       data-testid={`acp-history-resume-${item.id}`}
-                                      disabled={isResuming || isDeleting}
+                                      disabled={anyBusy}
                                       aria-busy={isResuming}
                                       onClick={() => {
                                         setHistoryOpen(false);
@@ -280,7 +299,7 @@ export function AcpSessionControlsBar({
                                     <button
                                       type="button"
                                       data-testid={`acp-history-delete-confirm-${item.id}`}
-                                      disabled={isDeleting}
+                                      disabled={anyBusy || isDeleting}
                                       onClick={() => {
                                         setConfirmDeleteId(null);
                                         void onDeleteHistory(item.id);
@@ -305,12 +324,17 @@ export function AcpSessionControlsBar({
             {showModelPicker && (
               <div className="relative">
                 <button
+                  ref={modelsTriggerRef}
                   type="button"
                   data-testid="acp-submodel-trigger"
                   aria-expanded={modelsOpen}
                   disabled={switchingModel}
                   onClick={() => {
-                    setModelsOpen((v) => !v);
+                    const next = !modelsOpen;
+                    if (next) {
+                      setModelsOpenDown(shouldOpenDownward(modelsTriggerRef.current));
+                    }
+                    setModelsOpen(next);
                     setHistoryOpen(false);
                   }}
                   className="inline-flex h-7 cursor-pointer items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 text-xs text-sp-text hover:bg-sp-hover disabled:opacity-50"
@@ -327,9 +351,13 @@ export function AcpSessionControlsBar({
                 {modelsOpen && (
                   <div
                     data-testid="acp-submodel-popover"
+                    data-placement={modelsOpenDown ? "down" : "up"}
                     role="listbox"
                     aria-label={t("agent.acp.subModelLabel")}
-                    className="absolute bottom-full left-0 z-30 mb-2 min-w-[220px] max-w-[320px] rounded-card border border-sp-line bg-sp-card p-1 shadow-modal"
+                    className={cn(
+                      "absolute left-0 z-30 min-w-[220px] max-w-[320px] rounded-card border border-sp-line bg-sp-card p-1 shadow-modal",
+                      modelsOpenDown ? "top-full mt-2" : "bottom-full mb-2",
+                    )}
                   >
                     <div className="px-2 py-1 text-xs font-semibold text-sp-text-muted">
                       {t("agent.acp.subModelLabel")}
