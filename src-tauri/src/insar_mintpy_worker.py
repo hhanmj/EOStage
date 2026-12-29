@@ -2874,6 +2874,8 @@ def _patch_opera_earthdata_session(*, home_dir: Path | None = None):
     `dload_opera_file_subset` so Bearer-token sessions work end-to-end.
     """
     import contextlib
+    import importlib
+    import threading
 
     @contextlib.contextmanager
     def _ctx():
@@ -2885,17 +2887,35 @@ def _patch_opera_earthdata_session(*, home_dir: Path | None = None):
 
         orig_create = getattr(tropo_opera, "_create_asf_session", None)
         orig_dload = getattr(tropo_opera, "dload_opera_file_subset", None)
-        fsspec_mod = getattr(tropo_opera, "fsspec", None)
+        # Upstream MintPy imports `fsspec` locally inside `dload_opera_file_subset`,
+        # so patch `importlib.import_module("fsspec")` directly (and also handle a
+        # module-level `tropo_opera.fsspec` attribute if distinct).
+        try:
+            fsspec_mod = importlib.import_module("fsspec")
+        except Exception:
+            fsspec_mod = None
+        tropo_fsspec_mod = getattr(tropo_opera, "fsspec", None)
+        if tropo_fsspec_mod is fsspec_mod:
+            tropo_fsspec_mod = None
         orig_fsspec_open = getattr(fsspec_mod, "open", None) if fsspec_mod is not None else None
-        active_auth_headers: dict[str, str] = {}
+        orig_tropo_fsspec_open = (
+            getattr(tropo_fsspec_mod, "open", None) if tropo_fsspec_mod is not None else None
+        )
 
-        def _capture_auth_headers(session: Any) -> None:
+        # Shared baseline headers captured when `_create_asf_session` runs, plus a
+        # thread-local override so ThreadPoolExecutor workers never clear sibling headers.
+        session_auth_headers: dict[str, str] = {}
+        thread_local = threading.local()
+
+        def _extract_auth_headers(session: Any) -> dict[str, str]:
+            out: dict[str, str] = {}
             headers = getattr(session, "headers", None)
             if not headers:
-                return
+                return out
             for key, val in dict(headers).items():
                 if str(key).lower() == "authorization" and str(val).strip():
-                    active_auth_headers["Authorization"] = str(val)
+                    out["Authorization"] = str(val)
+            return out
 
         def _patched_create_asf_session(asf_mod: Any) -> Any:
             resolved = _resolve_opera_earthdata_auth(home_dir=home_dir)
@@ -2903,50 +2923,72 @@ def _patch_opera_earthdata_session(*, home_dir: Path | None = None):
                 kind = resolved[0]
                 if kind == "creds":
                     session = asf_mod.ASFSession().auth_with_creds(resolved[1], resolved[2])
-                    _capture_auth_headers(session)
+                    session_auth_headers.update(_extract_auth_headers(session))
                     return session
                 if kind == "token":
                     session = asf_mod.ASFSession().auth_with_token(resolved[1])
-                    _capture_auth_headers(session)
+                    session_auth_headers.update(_extract_auth_headers(session))
                     return session
             if callable(orig_create):
                 session = orig_create(asf_mod)
-                _capture_auth_headers(session)
+                session_auth_headers.update(_extract_auth_headers(session))
                 return session
             return None
 
-        def _patched_fsspec_open(urlpath: Any, *args: Any, **kwargs: Any) -> Any:
-            if (
-                active_auth_headers
-                and isinstance(urlpath, str)
-                and urlpath.lower().startswith(("http://", "https://"))
-            ):
-                merged_headers = dict(kwargs.get("headers") or {})
-                has_auth = any(str(k).lower() == "authorization" for k in merged_headers)
-                if not has_auth:
-                    merged_headers.update(active_auth_headers)
-                    kwargs["headers"] = merged_headers
-            return orig_fsspec_open(urlpath, *args, **kwargs)
+        def _make_patched_fsspec_open(target_open: Any):
+            def _patched_fsspec_open(urlpath: Any, *args: Any, **kwargs: Any) -> Any:
+                effective_auth = getattr(thread_local, "auth_headers", None) or session_auth_headers
+                if (
+                    effective_auth
+                    and isinstance(urlpath, str)
+                    and urlpath.lower().startswith(("http://", "https://"))
+                ):
+                    merged_headers = dict(kwargs.get("headers") or {})
+                    has_auth = any(str(k).lower() == "authorization" for k in merged_headers)
+                    if not has_auth:
+                        merged_headers.update(effective_auth)
+                        # Drop empty `Cookie: ""` emitted by upstream when token-only auth has no cookies.
+                        for cookie_key in [
+                            k for k, v in merged_headers.items()
+                            if str(k).lower() == "cookie" and not str(v).strip()
+                        ]:
+                            merged_headers.pop(cookie_key, None)
+                        kwargs["headers"] = merged_headers
+                return target_open(urlpath, *args, **kwargs)
+
+            return _patched_fsspec_open
 
         def _patched_dload_opera_file_subset(*args: Any, **kwargs: Any) -> Any:
-            prev_headers = dict(active_auth_headers)
+            prev_local = getattr(thread_local, "auth_headers", None)
             session_arg = kwargs.get("session")
-            if session_arg is not None:
-                _capture_auth_headers(session_arg)
-            elif len(args) >= 4 and hasattr(args[3], "headers"):
-                _capture_auth_headers(args[3])
+            if session_arg is None:
+                # Upstream signature is `(product, opera_dir, geom_file, dem_range=None, session=None)`.
+                for arg in args[3:]:
+                    if hasattr(arg, "headers"):
+                        session_arg = arg
+                        break
+            call_headers = _extract_auth_headers(session_arg) if session_arg is not None else {}
+            if call_headers:
+                merged_local = dict(prev_local or session_auth_headers)
+                merged_local.update(call_headers)
+                thread_local.auth_headers = merged_local
             try:
                 return orig_dload(*args, **kwargs)
             finally:
-                active_auth_headers.clear()
-                active_auth_headers.update(prev_headers)
+                if prev_local is None:
+                    if hasattr(thread_local, "auth_headers"):
+                        delattr(thread_local, "auth_headers")
+                else:
+                    thread_local.auth_headers = prev_local
 
         if callable(orig_create):
             tropo_opera._create_asf_session = _patched_create_asf_session
         if callable(orig_dload):
             tropo_opera.dload_opera_file_subset = _patched_dload_opera_file_subset
         if fsspec_mod is not None and callable(orig_fsspec_open):
-            fsspec_mod.open = _patched_fsspec_open
+            fsspec_mod.open = _make_patched_fsspec_open(orig_fsspec_open)
+        if tropo_fsspec_mod is not None and callable(orig_tropo_fsspec_open):
+            tropo_fsspec_mod.open = _make_patched_fsspec_open(orig_tropo_fsspec_open)
         try:
             yield
         finally:
@@ -2956,6 +2998,8 @@ def _patch_opera_earthdata_session(*, home_dir: Path | None = None):
                 tropo_opera.dload_opera_file_subset = orig_dload
             if fsspec_mod is not None and callable(orig_fsspec_open):
                 fsspec_mod.open = orig_fsspec_open
+            if tropo_fsspec_mod is not None and callable(orig_tropo_fsspec_open):
+                tropo_fsspec_mod.open = orig_tropo_fsspec_open
 
     return _ctx()
 

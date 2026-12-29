@@ -2658,7 +2658,7 @@ fn read_cfg_option_from_file(cfg_path: &Path, option_key: &str) -> Option<String
     None
 }
 
-fn resolve_gacos_dir_for_cfg(
+pub(crate) fn resolve_gacos_dir_for_cfg(
     workspace_dir: &Path,
     mintpy_dir: &Path,
     custom_cfg_path: Option<&Path>,
@@ -2705,10 +2705,6 @@ pub(crate) fn collect_gacos_signatures_for_dir(gacos_dir: &Path) -> Vec<String> 
     }
     rows.sort();
     rows
-}
-
-pub(crate) fn collect_gacos_signatures(workspace_dir: &Path) -> Vec<String> {
-    collect_gacos_signatures_for_dir(&workspace_dir.join("GACOS"))
 }
 
 #[cfg(test)]
@@ -8767,16 +8763,20 @@ with tempfile.TemporaryDirectory() as tmp:
     fake_tropo = types.ModuleType("mintpy.tropo_opera")
     def _orig_create(_asf):
         return "orig"
-    def _orig_dload(url, out_file, bbox, session=None):
-        return fake_fsspec.open(url)
+    # Mirror upstream MintPy 1.6.4: function-local `import fsspec` and 5-arg signature
+    # `(product, opera_dir, geom_file, dem_range=None, session=None)` with NO module-level `tropo_opera.fsspec`.
+    def _orig_dload(product, opera_dir, geom_file, dem_range=None, session=None):
+        import fsspec as _local_fsspec
+        return _local_fsspec.open(product["url"], mode="rb", headers={"Cookie": ""})
     fake_tropo._create_asf_session = _orig_create
     fake_tropo.dload_opera_file_subset = _orig_dload
-    fake_tropo.fsspec = fake_fsspec
     fake_mintpy.tropo_opera = fake_tropo
     prev_mintpy = sys.modules.get("mintpy")
     prev_tropo = sys.modules.get("mintpy.tropo_opera")
+    prev_fsspec = sys.modules.get("fsspec")
     sys.modules["mintpy"] = fake_mintpy
     sys.modules["mintpy.tropo_opera"] = fake_tropo
+    sys.modules["fsspec"] = fake_fsspec
     try:
         # 10a. Creds mode
         clear_edl_env()
@@ -8789,14 +8789,36 @@ with tempfile.TemporaryDirectory() as tmp:
         assert fake_tropo.dload_opera_file_subset is _orig_dload
         assert fake_fsspec.open is _orig_open
 
-        # 10b. Token-only mode propagates Authorization header to fsspec.open
+        # 10b. Token-only mode propagates Authorization header to local-imported fsspec.open
+        # across both keyword and 5-arg positional calls AND concurrent ThreadPoolExecutor threads,
+        # while stripping empty Cookie headers.
         clear_edl_env()
         os.environ["EARTHDATA_TOKEN"] = "tok-xyz"
+        fsspec_calls.clear()
+        import concurrent.futures
         with module._patch_opera_earthdata_session(home_dir=empty_home):
             sess = fake_tropo._create_asf_session(fake_asf)
-            fake_tropo.dload_opera_file_subset("https://example.org/opera.nc", "out.nc", None, session=sess)
+            fake_tropo.dload_opera_file_subset({"url": "https://example.org/kw.nc"}, "dir", "geom.h5", session=sess)
+            fake_tropo.dload_opera_file_subset({"url": "https://example.org/pos.nc"}, "dir", "geom.h5", (0, 1000), sess)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [
+                    pool.submit(
+                        fake_tropo.dload_opera_file_subset,
+                        {"url": f"https://example.org/t{i}.nc"},
+                        "dir",
+                        "geom.h5",
+                        None,
+                        sess,
+                    )
+                    for i in range(4)
+                ]
+                for f in futs:
+                    f.result()
         assert recorded[-1] == ("token", "tok-xyz"), recorded
-        assert fsspec_calls[-1] == ("https://example.org/opera.nc", {"Authorization": "Bearer tok-xyz"}), fsspec_calls
+        assert len(fsspec_calls) == 6, fsspec_calls
+        for url, hdrs in fsspec_calls:
+            assert hdrs == {"Authorization": "Bearer tok-xyz"}, (url, hdrs)
+        assert fake_fsspec.open is _orig_open
 
         # 10c. Explicit NETRC mode
         clear_edl_env()
@@ -8823,6 +8845,10 @@ with tempfile.TemporaryDirectory() as tmp:
             sys.modules["mintpy.tropo_opera"] = prev_tropo
         else:
             sys.modules.pop("mintpy.tropo_opera", None)
+        if prev_fsspec is not None:
+            sys.modules["fsspec"] = prev_fsspec
+        else:
+            sys.modules.pop("fsspec", None)
 
     # GACOS preflight checks.
     # 11. Custom cfg with gacosDir = auto resolves to ./GACOS (mintpy_dir/GACOS), NOT ../GACOS.
