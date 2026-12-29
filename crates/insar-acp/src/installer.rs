@@ -13,8 +13,7 @@ use tokio::time::timeout;
 
 use crate::adapters::{validate_installable_package, AcpAdapterId};
 use crate::discovery::{
-    find_binary_in_dirs, find_node_binary, find_npm_binary, is_world_writable,
-    resolve_windows_cmd_launch,
+    find_node_binary, find_npm_binary, is_world_writable, resolve_windows_cmd_launch,
 };
 use crate::process::{spawn_acp_process, AcpChildGuard, AcpKillHandle, AcpProcessSpec};
 use crate::transport::redact_sensitive_text;
@@ -176,7 +175,7 @@ pub fn resolve_npm_launch(
                         if colocated_node.is_file() && !is_world_writable(&colocated_node) {
                             Some(strip_verbatim_prefix(&colocated_node))
                         } else {
-                            find_binary_in_dirs("node", search_dirs)
+                            find_node_binary(search_dirs)
                         };
                     if let Some(node_exe) = node_opt {
                         if !is_world_writable(&node_exe) {

@@ -3175,23 +3175,43 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
         }
         CliCommand::McpBridge { port, token_env } => {
             let env_token = env::var(&token_env).ok().filter(|v| !v.trim().is_empty());
-            let (resolved_port, resolved_token) = match (port, env_token) {
-                (Some(explicit_port), Some(explicit_token)) => (explicit_port, explicit_token),
-                (explicit_port, _) => match discover_live_mcp_host_endpoint(explicit_port) {
-                    Ok(record) => (record.port, record.token),
-                    Err(err) => {
-                        let _ = writeln!(stderr, "error: {err}");
-                        return EXIT_RUNTIME_ERROR;
+            let run_result = match (port, env_token) {
+                // Explicit --port + token env: strict mode (no silent endpoint override).
+                (Some(explicit_port), Some(explicit_token)) => run_mcp_bridge_loop_with_token(
+                    stdin,
+                    stdout,
+                    stderr,
+                    explicit_port,
+                    &explicit_token,
+                ),
+                // Explicit --port without token env: match pinned port in endpoint file, stay strict.
+                (Some(explicit_port), None) => {
+                    match discover_live_mcp_host_endpoint(Some(explicit_port)) {
+                        Ok(record) => run_mcp_bridge_loop_with_token(
+                            stdin,
+                            stdout,
+                            stderr,
+                            record.port,
+                            &record.token,
+                        ),
+                        Err(err) => Err(err),
                     }
+                }
+                // Zero-config auto-discovery mode: auto-rediscover once per failed/401/403
+                // request so long-lived external clients survive EOStage Desktop restarts.
+                (None, _) => match discover_live_mcp_host_endpoint(None) {
+                    Ok(record) => run_mcp_bridge_loop_with_auto_rediscovery(
+                        stdin,
+                        stdout,
+                        stderr,
+                        record.port,
+                        &record.token,
+                        || discover_live_mcp_host_endpoint(None),
+                    ),
+                    Err(err) => Err(err),
                 },
             };
-            match run_mcp_bridge_loop_with_token(
-                stdin,
-                stdout,
-                stderr,
-                resolved_port,
-                &resolved_token,
-            ) {
+            match run_result {
                 Ok(()) => EXIT_OK,
                 Err(err) => {
                     let _ = writeln!(stderr, "error: {err}");
@@ -3612,7 +3632,8 @@ const MCP_BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(660);
 const MCP_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_BRIDGE_MAX_HEADER_BYTES: usize = 32 * 1024;
 
-/// Stateless stdio NDJSON <-> loopback HTTP/1.1 MCP JSON-RPC 2.0 proxy.
+/// Stateless stdio NDJSON <-> loopback HTTP/1.1 MCP JSON-RPC 2.0 proxy with
+/// fixed `(port, bearer_token)` (strict mode for explicit `--port` sessions).
 ///
 /// Never logs or echoes `bearer_token` in stdout or stderr.
 pub fn run_mcp_bridge_loop_with_token<R: BufRead, W: Write, E: Write>(
@@ -3622,14 +3643,69 @@ pub fn run_mcp_bridge_loop_with_token<R: BufRead, W: Write, E: Write>(
     port: u16,
     bearer_token: &str,
 ) -> Result<(), String> {
-    if port == 0 {
+    run_mcp_bridge_loop_inner::<R, W, E, fn() -> Result<McpHostEndpointRecord, String>>(
+        stdin,
+        stdout,
+        stderr,
+        port,
+        bearer_token,
+        None,
+    )
+}
+
+/// Auto-rediscovering stdio NDJSON <-> loopback HTTP/1.1 MCP proxy for long-lived
+/// external MCP clients. When a request hits a connection failure or HTTP 401/403
+/// (e.g. after EOStage Desktop restarts on a new ephemeral port and fresh 256-bit
+/// bearer token), invokes `rediscover` once, updates `(port, token)`, and retries
+/// the request transparently. Never logs or echoes any bearer token.
+pub fn run_mcp_bridge_loop_with_auto_rediscovery<R, W, E, F>(
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut E,
+    initial_port: u16,
+    initial_token: &str,
+    rediscover: F,
+) -> Result<(), String>
+where
+    R: BufRead,
+    W: Write,
+    E: Write,
+    F: FnMut() -> Result<McpHostEndpointRecord, String>,
+{
+    run_mcp_bridge_loop_inner(
+        stdin,
+        stdout,
+        stderr,
+        initial_port,
+        initial_token,
+        Some(rediscover),
+    )
+}
+
+fn run_mcp_bridge_loop_inner<R, W, E, F>(
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut E,
+    initial_port: u16,
+    initial_token: &str,
+    mut rediscover: Option<F>,
+) -> Result<(), String>
+where
+    R: BufRead,
+    W: Write,
+    E: Write,
+    F: FnMut() -> Result<McpHostEndpointRecord, String>,
+{
+    if initial_port == 0 {
         return Err("mcp-bridge port must be in 1..=65535".to_string());
     }
-    if bearer_token.trim().is_empty() || bearer_token.chars().any(|c| c.is_control()) {
+    if initial_token.trim().is_empty() || initial_token.chars().any(|c| c.is_control()) {
         return Err("mcp-bridge bearer token is empty or contains control characters".to_string());
     }
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut current_port = initial_port;
+    let mut current_addr = SocketAddr::from(([127, 0, 0, 1], current_port));
+    let mut current_token = initial_token.to_owned();
     let mut line_buf = Vec::new();
 
     loop {
@@ -3698,7 +3774,38 @@ pub fn run_mcp_bridge_loop_with_token<R: BufRead, W: Write, E: Write>(
         };
         let req_id = parsed.get("id").cloned();
 
-        match post_mcp_http_loopback(addr, port, bearer_token, line.as_bytes()) {
+        let mut response =
+            post_mcp_http_loopback(current_addr, current_port, &current_token, line.as_bytes());
+        let needs_rediscover = match &response {
+            Err(_) => true,
+            Ok((status, _)) => *status == 401 || *status == 403,
+        };
+        if needs_rediscover {
+            if let Some(ref mut rediscover_fn) = rediscover {
+                if let Ok(fresh) = rediscover_fn() {
+                    let valid_fresh = fresh.port != 0
+                        && !fresh.token.trim().is_empty()
+                        && !fresh.token.chars().any(|c| c.is_control());
+                    if valid_fresh && (fresh.port != current_port || fresh.token != current_token) {
+                        current_port = fresh.port;
+                        current_addr = SocketAddr::from(([127, 0, 0, 1], current_port));
+                        current_token = fresh.token;
+                        let _ = writeln!(
+                            stderr,
+                            "mcp-bridge: reconnected to refreshed EOStage Desktop endpoint on 127.0.0.1:{current_port}"
+                        );
+                        response = post_mcp_http_loopback(
+                            current_addr,
+                            current_port,
+                            &current_token,
+                            line.as_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+
+        match response {
             Ok((status, body)) => {
                 let trimmed = body.trim();
                 // JSON-RPC 2.0 §4.1: Notifications (messages without an `id`)
@@ -4737,6 +4844,378 @@ mod tests {
         let parsed: Value = serde_json::from_str(out_str.trim()).unwrap();
         assert_eq!(parsed["id"], json!(7));
         assert_eq!(parsed["result"]["ok"], json!(true));
+    }
+
+    #[test]
+    fn mcp_bridge_explicit_port_and_token_env_stays_strict_on_401() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret_token = "77665544".repeat(8);
+        let custom_env = format!("EOSTAGE_TEST_STRICT_401_MCP_TOK_{}", std::process::id());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let err_body =
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"unauthorized"}}"#;
+            let http = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        env::set_var(&custom_env, &secret_token);
+        let cmd = parse_cli_args([
+            "mcp-bridge",
+            "--port",
+            &port.to_string(),
+            "--token-env",
+            &custom_env,
+        ])
+        .unwrap();
+        let mut stdin = Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"ping\"}\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit_code = run_cli_with_io(cmd, &mut stdin, &mut stdout, &mut stderr);
+        env::remove_var(&custom_env);
+        server.join().unwrap();
+
+        assert_eq!(exit_code, EXIT_OK);
+        let out_str = String::from_utf8(stdout).unwrap();
+        let err_str = String::from_utf8(stderr).unwrap();
+        assert!(!out_str.contains(&secret_token));
+        assert!(!err_str.contains(&secret_token));
+        assert!(
+            !err_str.contains("reconnected to refreshed"),
+            "explicit --port + token env must never auto-rediscover"
+        );
+        let parsed: Value = serde_json::from_str(out_str.trim()).unwrap();
+        assert_eq!(parsed["id"], json!(19));
+        assert_eq!(parsed["error"]["code"], json!(CONTROL_PLANE_UNAUTHORIZED));
+    }
+
+    #[test]
+    fn mcp_bridge_auto_rediscovers_after_host_restart_and_token_rotation() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = create_isolated_temp_dir("mcp_bridge_restart").unwrap();
+        let endpoint_path = mcp_host_endpoint_path_in_app_data_dir(&tmp);
+
+        let token1 = "11112222".repeat(8);
+        let token2 = "33334444".repeat(8);
+        let token3 = "55556666".repeat(8);
+
+        // Server 1 handles request #1 then exits (simulating EOStage shutdown -> connection refused).
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        // Server 2 handles request #2 with token2, then returns HTTP 401 on request #3 (simulating token rotation).
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        // Server 3 handles retried request #3 with token3.
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+
+        write_mcp_host_endpoint_atomic(
+            &endpoint_path,
+            &McpHostEndpointRecord {
+                port: port1,
+                token: token1.clone(),
+                pid: std::process::id(),
+                updated_at: format_utc_iso8601_now(),
+            },
+        )
+        .unwrap();
+
+        let serve_one = |listener: &TcpListener, expected_tok: &str, generation: &str| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut auth_ok = false;
+            let mut content_len = 0usize;
+            let expected_hdr = format!("authorization: bearer {expected_tok}");
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                let lower = t.to_ascii_lowercase();
+                if lower == expected_hdr {
+                    auth_ok = true;
+                }
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            if !auth_ok {
+                let err_body = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"unauthorized"}}"#;
+                let http = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                stream.write_all(http.as_bytes()).unwrap();
+                return;
+            }
+            let resp_body = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "gen": generation }
+            }))
+            .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        };
+
+        let ep_for_s1 = endpoint_path.clone();
+        let tok1_s = token1.clone();
+        let tok2_s = token2.clone();
+        let t1 = thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().unwrap();
+            // Simulate EOStage restarting onto port2/token2 and closing listener1
+            // BEFORE delivering reply #1 so request #2 deterministically sees
+            // ECONNREFUSED on port1 and the fresh port2 endpoint file on disk.
+            write_mcp_host_endpoint_atomic(
+                &ep_for_s1,
+                &McpHostEndpointRecord {
+                    port: port2,
+                    token: tok2_s,
+                    pid: std::process::id(),
+                    updated_at: format_utc_iso8601_now(),
+                },
+            )
+            .unwrap();
+            drop(listener1);
+
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let expected_hdr = format!("authorization: bearer {tok1_s}");
+            let mut auth_ok = false;
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                let lower = t.to_ascii_lowercase();
+                if lower == expected_hdr {
+                    auth_ok = true;
+                }
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+            }
+            assert!(auth_ok);
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let resp_body = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "gen": "gen1" }
+            }))
+            .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        let ep_for_s2 = endpoint_path.clone();
+        let tok2_s2 = token2.clone();
+        let tok3_s2 = token3.clone();
+        let t2 = thread::spawn(move || {
+            // Request #2 succeeds after connection-refused rediscovery.
+            // Ignore any zero-byte TCP probe from probe_loopback_mcp_port.
+            loop {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let expected_hdr = format!("authorization: bearer {tok2_s2}");
+                let mut auth_ok = false;
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let t = h.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    let lower = t.to_ascii_lowercase();
+                    if lower == expected_hdr {
+                        auth_ok = true;
+                    }
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth_ok, "retried request #2 must carry fresh token2");
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                // Rotate endpoint to server 3 BEFORE sending reply #2 so request #3
+                // sees HTTP 401 on server 2 and immediately rediscovers server 3.
+                write_mcp_host_endpoint_atomic(
+                    &ep_for_s2,
+                    &McpHostEndpointRecord {
+                        port: port3,
+                        token: tok3_s2,
+                        pid: std::process::id(),
+                        updated_at: format_utc_iso8601_now(),
+                    },
+                )
+                .unwrap();
+                let resp_body = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "gen": "gen2" }
+                }))
+                .unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http.as_bytes()).unwrap();
+                break;
+            }
+            serve_one(&listener2, "different-token-triggers-401", "never");
+        });
+
+        let tok3_s3 = token3.clone();
+        let t3 = thread::spawn(move || loop {
+            let (mut stream, _) = listener3.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let expected_hdr = format!("authorization: bearer {tok3_s3}");
+            let mut auth_ok = false;
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim();
+                if t.is_empty() {
+                    break;
+                }
+                let lower = t.to_ascii_lowercase();
+                if lower == expected_hdr {
+                    auth_ok = true;
+                }
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+            }
+            assert!(auth_ok, "retried request #3 must carry fresh token3");
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let resp_body = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "gen": "gen3" }
+            }))
+            .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+            break;
+        });
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n"
+        );
+        let mut stdin = Cursor::new(input.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rediscover_calls = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&rediscover_calls);
+        let ep_for_rediscover = endpoint_path.clone();
+
+        run_mcp_bridge_loop_with_auto_rediscovery(
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            port1,
+            &token1,
+            move || {
+                rc.fetch_add(1, AtomicOrdering::SeqCst);
+                discover_live_mcp_host_endpoint_in(std::slice::from_ref(&ep_for_rediscover), None)
+            },
+        )
+        .expect("auto-rediscovery loop must survive restart and token rotation");
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        assert_eq!(rediscover_calls.load(AtomicOrdering::SeqCst), 2);
+        let out_str = String::from_utf8(stdout).unwrap();
+        let err_str = String::from_utf8(stderr).unwrap();
+        for tok in [&token1, &token2, &token3] {
+            assert!(!out_str.contains(tok), "stdout must never leak token");
+            assert!(!err_str.contains(tok), "stderr must never leak token");
+        }
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        let r3: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(r1["result"]["gen"], json!("gen1"));
+        assert_eq!(r2["result"]["gen"], json!("gen2"));
+        assert_eq!(r3["result"]["gen"], json!("gen3"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
