@@ -10,9 +10,12 @@ import type {
 } from "../../lib/generated/v3-contracts.ts";
 import type {
   AcpAoiChangedEvent,
+  AcpHistorySessionRecord,
   AcpMapLayerLoadEvent,
   AcpPermissionOption,
   AcpPermissionRequestEvent,
+  AcpQuestionAnswerDto,
+  AcpQuestionEvent,
   AcpSearchUpdatedEvent,
   AcpSessionUpdateEvent,
   AcpToolCallContent,
@@ -531,4 +534,290 @@ export function dispatchAcpMapLayerLoad(
       callbacks.onFocusBounds?.({ west, south, east, north, crs: "EPSG:4326" });
     }
   }
+}
+
+export const ACP_MAX_QUESTION_FREE_TEXT_BYTES = 8 * 1024;
+
+export interface AcpQuestionDraftAnswer {
+  selectedOptionIds: string[];
+  freeText: string;
+}
+
+export type AcpQuestionValidationResult =
+  | {
+      ok: true;
+      selectedOptionIds: string[];
+      freeText?: string;
+      answers: AcpQuestionAnswerDto[];
+    }
+  | {
+      ok: false;
+      code:
+        | "empty_answer"
+        | "too_many_options"
+        | "free_text_disallowed"
+        | "free_text_too_long"
+        | "unknown_option";
+      questionId?: string;
+    };
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function validateSingleAcpQuestionDraft(
+  options: readonly { id: string }[],
+  multiSelect: boolean,
+  allowFreeText: boolean,
+  draft: AcpQuestionDraftAnswer | undefined,
+  questionId?: string,
+):
+  | { ok: true; selectedOptionIds: string[]; freeText?: string }
+  | { ok: false; code: Exclude<AcpQuestionValidationResult, { ok: true }>["code"]; questionId?: string } {
+  const selected = Array.from(new Set(draft?.selectedOptionIds ?? []));
+  const rawText = draft?.freeText ?? "";
+  const trimmedText = rawText.trim();
+
+  if (!multiSelect && selected.length > 1) {
+    return { ok: false, code: "too_many_options", questionId };
+  }
+  const validIds = new Set(options.map((o) => o.id));
+  for (const id of selected) {
+    if (!validIds.has(id)) {
+      return { ok: false, code: "unknown_option", questionId };
+    }
+  }
+  if (utf8ByteLength(rawText) > ACP_MAX_QUESTION_FREE_TEXT_BYTES) {
+    return { ok: false, code: "free_text_too_long", questionId };
+  }
+  if (trimmedText.length > 0 && !allowFreeText) {
+    return { ok: false, code: "free_text_disallowed", questionId };
+  }
+  if (selected.length === 0 && trimmedText.length === 0) {
+    return { ok: false, code: "empty_answer", questionId };
+  }
+  return {
+    ok: true,
+    selectedOptionIds: selected,
+    ...(trimmedText.length > 0 ? { freeText: trimmedText } : {}),
+  };
+}
+
+/**
+ * Validates an `AcpQuestionCard` submission against the exact rules enforced
+ * by `validate_question_response` in `src-tauri/src/acp_host.rs`.
+ */
+export function validateAcpQuestionSubmission(
+  event: AcpQuestionEvent,
+  drafts: {
+    single?: AcpQuestionDraftAnswer;
+    byQuestionId?: Readonly<Record<string, AcpQuestionDraftAnswer | undefined>>;
+  },
+): AcpQuestionValidationResult {
+  if (!event.questions || event.questions.length === 0) {
+    const res = validateSingleAcpQuestionDraft(
+      event.options,
+      event.multiSelect,
+      event.allowFreeText,
+      drafts.single,
+    );
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      selectedOptionIds: res.selectedOptionIds,
+      ...(res.freeText !== undefined ? { freeText: res.freeText } : {}),
+      answers: [],
+    };
+  }
+
+  const answers: AcpQuestionAnswerDto[] = [];
+  for (const item of event.questions) {
+    const res = validateSingleAcpQuestionDraft(
+      item.options,
+      item.multiSelect,
+      item.allowFreeText,
+      drafts.byQuestionId?.[item.id],
+      item.id,
+    );
+    if (!res.ok) return res;
+    answers.push({
+      questionId: item.id,
+      selectedOptionIds: res.selectedOptionIds,
+      ...(res.freeText !== undefined ? { freeText: res.freeText } : {}),
+    });
+  }
+
+  return {
+    ok: true,
+    selectedOptionIds: [],
+    answers,
+  };
+}
+
+/**
+ * Converts a persisted `AcpHistorySessionRecord` into `AgentStreamEvent[]`
+ * so resumed or read-only transcripts hydrate seamlessly into the workbench.
+ */
+export function hydrateAcpHistoryRecordToEvents(
+  record: AcpHistorySessionRecord,
+): { events: AgentStreamEvent[]; nextSeq: number } {
+  const events: AgentStreamEvent[] = [];
+  let seq = 1;
+  let turnIndex = 0;
+  let activeRunId = `acp-hist-${record.metadata.id}-t0`;
+  let thoughtStepIndex = 0;
+
+  for (const ev of record.events) {
+    const text = typeof ev.text === "string" ? ev.text : "";
+    switch (ev.kind) {
+      case "user": {
+        turnIndex += 1;
+        thoughtStepIndex = 0;
+        activeRunId = `acp-hist-${record.metadata.id}-t${turnIndex}`;
+        events.push({
+          seq: seq++,
+          kind: "message",
+          payload: {
+            run_id: activeRunId,
+            role: "user",
+            text,
+            context: null,
+          },
+        } as unknown as AgentStreamEvent);
+        break;
+      }
+      case "thought": {
+        if (!text.trim()) break;
+        events.push({
+          seq: seq++,
+          kind: "thinking",
+          payload: {
+            run_id: activeRunId,
+            step_index: thoughtStepIndex++,
+            status: "done",
+            text,
+            started_at_ms: ev.timestampMs,
+            thinking_ms: 0,
+          },
+        } as unknown as AgentStreamEvent);
+        break;
+      }
+      case "assistant": {
+        if (!text) break;
+        events.push({
+          seq: seq++,
+          kind: "message",
+          payload: {
+            run_id: activeRunId,
+            role: "assistant",
+            text,
+            context: null,
+            acp_segment_index: ev.seq,
+          },
+        } as unknown as AgentStreamEvent);
+        break;
+      }
+      case "tool": {
+        const meta = ev.metadata ?? {};
+        const callId =
+          typeof meta.toolCallId === "string" && meta.toolCallId.trim()
+            ? meta.toolCallId.trim()
+            : `acp-hist-tc-${ev.seq}`;
+        events.push({
+          seq: seq++,
+          kind: "tool_round",
+          payload: {
+            run_id: activeRunId,
+            call_id: callId,
+            tool_id: text || "acp_tool_call",
+            status: mapAcpToolStatus(meta.status),
+            summary_zh: text || undefined,
+          },
+        } as unknown as AgentStreamEvent);
+        break;
+      }
+      case "question":
+      case "permission": {
+        if (!text.trim()) break;
+        events.push({
+          seq: seq++,
+          kind: "message",
+          payload: {
+            run_id: activeRunId,
+            role: "assistant",
+            text,
+            context: null,
+            acp_segment_index: ev.seq,
+          },
+        } as unknown as AgentStreamEvent);
+        break;
+      }
+      case "conclusion": {
+        // Upgrade the trailing assistant message of this run to conclusion when present
+        // to avoid duplicate rendering; otherwise omit bare stopReason strings like "end_turn".
+        let upgraded = false;
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          const prevEv = events[i];
+          const p = prevEv.payload as Record<string, unknown>;
+          if (p?.run_id !== activeRunId) break;
+          if (prevEv.kind === "message" && p?.role === "assistant") {
+            events[i] = {
+              seq: prevEv.seq,
+              kind: "conclusion",
+              payload: {
+                run_id: activeRunId,
+                text: String(p.text ?? ""),
+                claims: [],
+                reasoning_off_refused: false,
+                stop_reason: text || undefined,
+              },
+            } as unknown as AgentStreamEvent;
+            upgraded = true;
+            break;
+          }
+        }
+        if (!upgraded && text && text !== "end_turn") {
+          events.push({
+            seq: seq++,
+            kind: "conclusion",
+            payload: {
+              run_id: activeRunId,
+              text,
+              claims: [],
+              reasoning_off_refused: false,
+            },
+          } as unknown as AgentStreamEvent);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return { events, nextSeq: seq };
+}
+
+export function describeAcpReadOnlyReasonKey(
+  reason: string | null | undefined,
+):
+  | "agent.acp.readOnlyReasonNoLoad"
+  | "agent.acp.readOnlyReasonMissingSession"
+  | "agent.acp.readOnlyReasonWorkspaceMissing"
+  | "agent.acp.readOnlyReasonAdapterMissing"
+  | "agent.acp.readOnlyReasonGeneric" {
+  const r = (reason ?? "").trim();
+  if (!r || r === "adapter_no_load_session") {
+    return "agent.acp.readOnlyReasonNoLoad";
+  }
+  if (r === "missing_remote_session_id") {
+    return "agent.acp.readOnlyReasonMissingSession";
+  }
+  if (r.startsWith("workspace_unavailable") || r === "missing_workspace_root") {
+    return "agent.acp.readOnlyReasonWorkspaceMissing";
+  }
+  if (r.startsWith("adapter_unavailable")) {
+    return "agent.acp.readOnlyReasonAdapterMissing";
+  }
+  return "agent.acp.readOnlyReasonGeneric";
 }

@@ -11,14 +11,20 @@ import {
   buildAcpChannelId,
   buildAcpPickerAdapters,
   buildAcpSessionStartLaunchOverrides,
+  clearAcpReadOnlyNotice,
+  clearAllAcpReadOnlyNotices,
   clearCachedAcpProbeResults,
+  extractAcpHistoryIdFromReadOnlyUiId,
+  getAcpReadOnlyNotice,
   isAcpAdapterReadyToSend,
   isAcpChannelId,
   isAcpPromptContinuationCurrent,
+  isAcpReadOnlyUiSessionId,
   isSyntheticAcpUiSessionId,
   parseAcpChannelId,
   parseStaticArgsInput,
   recordAcpProbeResult,
+  rememberAcpReadOnlyNotice,
   resolveAcpRewindPolicy,
   resolveNativeTargetSessionId,
   resolveTrackSwitchNotice,
@@ -29,10 +35,12 @@ import {
 import {
   EOSTAGE_MCP_SERVER_NAME,
   buildAcpPermissionResolutionProgressEvent,
+  describeAcpReadOnlyReasonKey,
   dispatchAcpAoiChanged,
   dispatchAcpMapLayerLoad,
   dispatchAcpSearchUpdated,
   finalizeAcpTurnEvents,
+  hydrateAcpHistoryRecordToEvents,
   isAcpPermissionPlanId,
   mergeAcpStreamEvents,
   normalizeAcpPermissionRequestToConfirmCard,
@@ -40,10 +48,11 @@ import {
   parseAcpPermissionPlanId,
   resolveAcpPermissionOptionId,
   resolveAcpToolMeta,
+  validateAcpQuestionSubmission,
   type AcpStreamNormalizationState,
 } from "./acpEventBridge.ts";
 import { projectConfirmCard } from "./agentConversationLogic.ts";
-import type { StreamConfirmCardItem, StreamProgressCardItem } from "./agentStreamLogic.ts";
+import { classifyStreamEvents, type StreamConfirmCardItem, type StreamProgressCardItem } from "./agentStreamLogic.ts";
 import { MESSAGES } from "../../i18n/locales.ts";
 import {
   findControlFontViolations,
@@ -557,6 +566,11 @@ test("[P1-2] formatAcpShellError parses Tauri ShellError objects and all 6 ACP_*
     "ACP_SESSION_CANCEL_FAILED",
     "ACP_PERMISSION_RESPOND_FAILED",
     "ACP_SESSION_CLOSE_FAILED",
+    "ACP_INSTALL_FAILED",
+    "ACP_SESSION_SET_MODEL_FAILED",
+    "ACP_QUESTION_RESPOND_FAILED",
+    "ACP_HISTORY_FAILED",
+    "ACP_SESSION_RESUME_FAILED",
   ] as const;
   for (const locale of ["zh-CN", "en", "ja"] as const) {
     const table = MESSAGES[locale].errors.explanations as Record<string, string>;
@@ -873,4 +887,261 @@ test("[Codex PR248 P2] resolveAcpRewindPolicy forbids mid-thread UI-only diverge
   assert.ok(wbContent.includes("isAcpAdapterReadyToSend(selectedAcpAdapter)"));
   assert.ok(wbContent.includes('resolveAcpRewindPolicy(keptEvents.length) === "refuse_mid_thread"'));
   assert.ok(wbContent.includes("await closeActiveAcpSession();"));
+});
+
+test("[Slice A4-B] validateAcpQuestionSubmission mirrors backend validation rules", () => {
+  const singleEvent = {
+    sessionId: "s1",
+    agentSessionId: "a1",
+    requestId: "q1",
+    source: "request",
+    expectsResponse: true,
+    prompt: "Pick one",
+    multiSelect: false,
+    allowFreeText: false,
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+    questions: [],
+  };
+
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: [], freeText: "" } }),
+    { ok: false, code: "empty_answer", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: ["a", "b"], freeText: "" } }),
+    { ok: false, code: "too_many_options", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: [], freeText: "nope" } }),
+    { ok: false, code: "free_text_disallowed", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(singleEvent, { single: { selectedOptionIds: ["bogus"], freeText: "" } }),
+    { ok: false, code: "unknown_option", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(
+      { ...singleEvent, allowFreeText: true },
+      { single: { selectedOptionIds: [], freeText: "x".repeat(8 * 1024 + 1) } },
+    ),
+    { ok: false, code: "free_text_too_long", questionId: undefined },
+  );
+  assert.deepEqual(
+    validateAcpQuestionSubmission(
+      { ...singleEvent, multiSelect: true, allowFreeText: true },
+      { single: { selectedOptionIds: ["a", "b"], freeText: "note" } },
+    ),
+    { ok: true, selectedOptionIds: ["a", "b"], freeText: "note", answers: [] },
+  );
+});
+
+test("[Slice A4-B] hydrateAcpHistoryRecordToEvents upgrades trailing assistant turn and maps read-only reasons", () => {
+  const { events, nextSeq } = hydrateAcpHistoryRecordToEvents({
+    schemaVersion: 1,
+    metadata: {
+      id: "acph-demo",
+      adapterId: "gemini_cli",
+      adapterLabel: "Gemini CLI",
+      modelId: "gemini-2.5-pro",
+      title: "Demo",
+      supportsLoadSession: true,
+      createdAtMs: 1000,
+      updatedAtMs: 2000,
+      turnCount: 1,
+    },
+    events: [
+      { seq: 1, timestampMs: 1001, kind: "user", text: "Search scenes" },
+      { seq: 2, timestampMs: 1002, kind: "thought", text: "Planning query" },
+      { seq: 3, timestampMs: 1003, kind: "tool", text: "eostage_search", metadata: { toolCallId: "tc-9", status: "completed" } },
+      { seq: 4, timestampMs: 1004, kind: "assistant", text: "Found 5 scenes." },
+      { seq: 5, timestampMs: 1005, kind: "conclusion", text: "end_turn" },
+    ],
+  });
+
+  assert.equal(events.length, 4);
+  assert.equal(events[0].kind, "message");
+  assert.equal(events[1].kind, "thinking");
+  assert.equal(events[2].kind, "tool_round");
+  assert.equal(events[3].kind, "conclusion");
+  assert.equal((events[3].payload as Record<string, unknown>).text, "Found 5 scenes.");
+  assert.ok(nextSeq >= 5);
+
+  assert.equal(describeAcpReadOnlyReasonKey("adapter_no_load_session"), "agent.acp.readOnlyReasonNoLoad");
+  assert.equal(describeAcpReadOnlyReasonKey("missing_remote_session_id"), "agent.acp.readOnlyReasonMissingSession");
+  assert.equal(describeAcpReadOnlyReasonKey("workspace_unavailable: gone"), "agent.acp.readOnlyReasonWorkspaceMissing");
+  assert.equal(describeAcpReadOnlyReasonKey("adapter_unavailable: missing"), "agent.acp.readOnlyReasonAdapterMissing");
+  assert.equal(describeAcpReadOnlyReasonKey("something_else"), "agent.acp.readOnlyReasonGeneric");
+});
+
+test("[Slice A4-B] New ACP UI components use zero native radio inputs, zero hand-drawn SVGs, and symmetric trilingual i18n", () => {
+  for (const rel of [
+    "components/desktop/agent/AcpQuestionCard.tsx",
+    "components/desktop/AcpSessionControlsBar.tsx",
+    "shell/components/settings/LocalAcpAgentsSection.tsx",
+  ]) {
+    const content = fs.readFileSync(path.resolve(uiSrcDir, rel), "utf8");
+    const codeOnly = content
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    assert.equal(/type\s*=\s*["']radio["']/.test(codeOnly), false, `${rel} must not use native radio inputs`);
+    assert.equal(/<svg\b/i.test(codeOnly), false, `${rel} must not contain hand-drawn SVGs`);
+  }
+
+  // Symmetric trilingual keys in settings.acp and agent.acp
+  const zhSettingsKeys = Object.keys(MESSAGES["zh-CN"].settings.acp).sort();
+  const zhAgentKeys = Object.keys(MESSAGES["zh-CN"].agent.acp).sort();
+  for (const locale of ["en", "ja"] as const) {
+    assert.deepEqual(
+      Object.keys(MESSAGES[locale].settings.acp).sort(),
+      zhSettingsKeys,
+      `settings.acp key mismatch in ${locale}`,
+    );
+    assert.deepEqual(
+      Object.keys(MESSAGES[locale].agent.acp).sort(),
+      zhAgentKeys,
+      `agent.acp key mismatch in ${locale}`,
+    );
+  }
+});
+
+test("[Carbon R1] Regression guards for P1-1..P1-4 wiring invariants in DesktopAgentWorkbench and AgentComposer", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  // P1-1: epoch fence & global resume lock
+  assert.ok(wbContent.includes("const acpLifecycleEpochRef = useRef<number>(0);"));
+  assert.ok(wbContent.includes("acpLifecycleEpochRef.current += 1;"));
+  assert.ok(wbContent.includes("if (acpResumingRef.current) return;"));
+  assert.ok(wbContent.includes("if (acpLifecycleEpochRef.current !== epoch)"));
+
+  // P1-2: resume forwards customExecutable/customArgs and matches custom adapters by displayName
+  assert.ok(wbContent.includes("const launchOverrides = preMatchedAdapter"));
+  assert.ok(wbContent.includes("...launchOverrides,"));
+  assert.ok(wbContent.includes('a.adapterId === "custom" && a.displayName === meta.adapterLabel'));
+  assert.ok(wbContent.includes("...(matchedAdapter?.customId ? { acp_custom_id: matchedAdapter.customId } : {}),"));
+
+  // P1-3: pending AcpQuestionCard cleanup, settled clearing, and activeRunParked timer pause
+  const cancelQuestionCalls = wbContent.match(/cancelPendingAcpQuestions\(\);/g) ?? [];
+  assert.ok(cancelQuestionCalls.length >= 4, `Expected >= 4 cancelPendingAcpQuestions() calls, found ${cancelQuestionCalls.length}`);
+  assert.ok(wbContent.includes("activeRunParkedForAcpQuestion"));
+  assert.ok(wbContent.includes('setAcpQuestions((prev) => prev.filter((q) => q.status === "pending"))'));
+
+  // P1-4: read_only_transcript blocks edit-resend/revert and uses readOnlyBlockedReason instead of faking channelReadiness
+  const roGuards = wbContent.match(/if \(acpReadOnlyNotice !== null\)/g) ?? [];
+  assert.ok(roGuards.length >= 2, `Expected >= 2 read-only mutation guards, found ${roGuards.length}`);
+  assert.ok(wbContent.includes("readOnlyBlockedReason={activeReadOnlyBlockedReason}"));
+
+  const composerContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/AgentComposer.tsx"),
+    "utf8",
+  );
+  assert.ok(composerContent.includes("readOnlyBlockedReason?: string | null;"));
+  assert.ok(composerContent.includes('data-testid="composer-readonly-blocked-hint"'));
+  assert.ok(composerContent.includes("!readOnlyBlockedReason && !channelReadiness.ready"));
+});
+
+test("[E2E P1] Read-only ACP transcript cache, classifyStreamEvents rendering with empty runs, and remount rehydration guards", () => {
+  clearAllAcpReadOnlyNotices();
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-ro-hist_nyingchi_sbas_01"), true);
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-ro-"), false);
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-sess-1"), false);
+  assert.equal(
+    extractAcpHistoryIdFromReadOnlyUiId("acp-ui-ro-hist_nyingchi_sbas_01"),
+    "hist_nyingchi_sbas_01",
+  );
+  assert.equal(extractAcpHistoryIdFromReadOnlyUiId("acp-ui-sess-1"), null);
+
+  rememberAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01", {
+    reason: "adapter_no_load_session",
+    adapterId: "gemini_cli",
+    adapterLabel: "Gemini CLI",
+  });
+  assert.deepEqual(getAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01"), {
+    reason: "adapter_no_load_session",
+    adapterId: "gemini_cli",
+    adapterLabel: "Gemini CLI",
+  });
+  clearAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01");
+  assert.equal(getAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01"), null);
+
+  // Verify hydrated user + assistant + conclusion turns classify as visible stream items even when runs = []
+  const { events } = hydrateAcpHistoryRecordToEvents({
+    schemaVersion: 1,
+    metadata: {
+      id: "hist_nyingchi_sbas_01",
+      adapterId: "gemini_cli",
+      adapterLabel: "Gemini CLI",
+      title: "林芝巴宜区 SBAS 检索",
+      supportsLoadSession: false,
+      createdAtMs: 1000,
+      updatedAtMs: 2000,
+      turnCount: 1,
+    },
+    events: [
+      { seq: 1, timestampMs: 1001, kind: "user", text: "林芝巴宜区 Sentinel-1 SBAS 检索" },
+      { seq: 2, timestampMs: 1002, kind: "assistant", text: "已命中 Track 70 升轨数据。" },
+      { seq: 3, timestampMs: 1003, kind: "conclusion", text: "end_turn" },
+    ],
+  });
+  const classified = classifyStreamEvents(events, { settledRunIds: new Set() });
+  assert.equal(classified.length, 2);
+  assert.equal(classified[0].kind, "message");
+  assert.equal(classified[0].role, "user");
+  assert.ok(classified[0].text.includes("林芝"));
+  assert.equal(classified[1].kind, "conclusion");
+  assert.ok(classified[1].text.includes("Track 70"));
+
+  // Source guards for DesktopAgentWorkbench remount & echo-wipe fix
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    wbContent.includes("openSessionId === activeSessionIdRef.current &&"),
+    "onOpenSession must skip wiping already-active synthetic ACP session echoed by parent",
+  );
+  assert.ok(
+    wbContent.includes("const record = await acpHistoryLoad(readonlyHistoryId);"),
+    "loadSessionHistory must rehydrate acp-ui-ro-* sessions via acpHistoryLoad",
+  );
+  assert.ok(
+    wbContent.includes("rememberAcpReadOnlyNotice(readonlyUiId, notice);"),
+    "handleAcpResumeHistory must cache read-only notice across remounts",
+  );
+  assert.ok(
+    wbContent.includes("saveSessionExecutionTrack(readonlyUiId,"),
+    "handleAcpResumeHistory must persist execution track for read-only ACP session so adapter does not reset",
+  );
+});
+
+test("[Codex PR255 P2] closeActiveAcpSession and handleAcpResumeHistory clear stale active ACP run state", () => {
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+
+  const closeStart = wbContent.indexOf("const closeActiveAcpSession = useCallback");
+  const closeEnd = wbContent.indexOf("closeActiveAcpSessionRef.current = closeActiveAcpSession;", closeStart);
+  assert.ok(closeStart > 0 && closeEnd > closeStart);
+  const closeBody = wbContent.slice(closeStart, closeEnd);
+  assert.ok(closeBody.includes('activeRunIdRef.current?.startsWith("acp-run-")'));
+  assert.ok(closeBody.includes("activeRunIdRef.current = null;"));
+  assert.ok(closeBody.includes("setActiveRunId(null);"));
+  assert.ok(closeBody.includes("liveDeltaStore.setImmediate(null);"));
+
+  const resumeStart = wbContent.indexOf("const handleAcpResumeHistory = useCallback");
+  const resumeEnd = wbContent.indexOf("const handleAcpDeleteHistory = useCallback", resumeStart);
+  assert.ok(resumeStart > 0 && resumeEnd > resumeStart);
+  const resumeBody = wbContent.slice(resumeStart, resumeEnd);
+  const clearRefMatches = resumeBody.match(/activeRunIdRef\.current = null;/g) ?? [];
+  const clearStateMatches = resumeBody.match(/setActiveRunId\(null\);/g) ?? [];
+  const clearDeltaMatches = resumeBody.match(/liveDeltaStore\.setImmediate\(null\);/g) ?? [];
+  assert.ok(clearRefMatches.length >= 2, "handleAcpResumeHistory must clear activeRunIdRef on close and hydrate");
+  assert.ok(clearStateMatches.length >= 2, "handleAcpResumeHistory must clear activeRunId on close and hydrate");
+  assert.ok(clearDeltaMatches.length >= 2, "handleAcpResumeHistory must clear liveDeltaStore on close and hydrate");
+  assert.ok(resumeBody.includes("setRuns([]);"));
 });

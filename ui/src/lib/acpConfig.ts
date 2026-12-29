@@ -22,6 +22,7 @@ export const ACP_SESSION_TRACK_STORAGE_KEY = "eostage.agent.sessionExecutionTrac
 export const ACP_CONFIG_CHANGED_EVENT = "eostage:acp-config-changed";
 export const ACP_CHANNEL_PREFIX = "acp:";
 export const ACP_UI_SESSION_PREFIX = "acp-ui-";
+export const ACP_UI_READONLY_SESSION_PREFIX = "acp-ui-ro-";
 
 /**
  * Returns true when `sessionId` is a synthetic frontend-only ACP UI session ID
@@ -29,6 +30,65 @@ export const ACP_UI_SESSION_PREFIX = "acp-ui-";
  */
 export function isSyntheticAcpUiSessionId(sessionId: string | null | undefined): boolean {
   return typeof sessionId === "string" && sessionId.startsWith(ACP_UI_SESSION_PREFIX);
+}
+
+/**
+ * Returns true when `sessionId` represents a persisted read-only ACP history
+ * transcript (`acp-ui-ro-<historyId>`).
+ */
+export function isAcpReadOnlyUiSessionId(sessionId: string | null | undefined): boolean {
+  return (
+    typeof sessionId === "string" &&
+    sessionId.startsWith(ACP_UI_READONLY_SESSION_PREFIX) &&
+    sessionId.length > ACP_UI_READONLY_SESSION_PREFIX.length
+  );
+}
+
+/**
+ * Extracts the persisted `<historyId>` from a read-only UI session ID
+ * (`acp-ui-ro-<historyId>`), or returns `null` when not a read-only ID.
+ */
+export function extractAcpHistoryIdFromReadOnlyUiId(
+  sessionId: string | null | undefined,
+): string | null {
+  if (!isAcpReadOnlyUiSessionId(sessionId) || !sessionId) return null;
+  return sessionId.slice(ACP_UI_READONLY_SESSION_PREFIX.length);
+}
+
+export interface AcpReadOnlyNoticeCacheEntry {
+  reason?: string;
+  adapterId: AcpAdapterId;
+  adapterLabel: string;
+}
+
+const acpReadOnlyNoticeCache = new Map<string, AcpReadOnlyNoticeCacheEntry>();
+
+export function rememberAcpReadOnlyNotice(
+  readonlyUiId: string,
+  entry: AcpReadOnlyNoticeCacheEntry,
+): void {
+  if (!isAcpReadOnlyUiSessionId(readonlyUiId)) return;
+  acpReadOnlyNoticeCache.set(readonlyUiId, {
+    ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+    adapterId: entry.adapterId,
+    adapterLabel: entry.adapterLabel,
+  });
+}
+
+export function getAcpReadOnlyNotice(
+  readonlyUiId: string | null | undefined,
+): AcpReadOnlyNoticeCacheEntry | null {
+  if (!readonlyUiId) return null;
+  return acpReadOnlyNoticeCache.get(readonlyUiId) ?? null;
+}
+
+export function clearAcpReadOnlyNotice(readonlyUiId: string | null | undefined): void {
+  if (!readonlyUiId) return;
+  acpReadOnlyNoticeCache.delete(readonlyUiId);
+}
+
+export function clearAllAcpReadOnlyNotices(): void {
+  acpReadOnlyNoticeCache.clear();
 }
 
 export type BuiltinAcpAdapterId = Exclude<AcpAdapterId, "custom">;
@@ -144,6 +204,15 @@ export function clearCachedAcpProbeResults(): void {
   for (const key of Object.keys(cachedProbeResults)) {
     delete cachedProbeResults[key];
   }
+}
+
+/**
+ * Removes a single cached handshake probe result (e.g. after 1-click adapter
+ * install or executable override save) so stale failures never mask a newly
+ * installed or updated adapter in `AgentModelPicker` or Settings.
+ */
+export function clearCachedAcpProbeResult(key: string): void {
+  delete cachedProbeResults[key];
 }
 
 export function subscribeAcpConfigChanged(listener: () => void): () => void {

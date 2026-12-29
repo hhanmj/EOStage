@@ -41,6 +41,11 @@ export const errors = {
     ACP_SESSION_CANCEL_FAILED: "取消本机 ACP Agent 运行失败",
     ACP_PERMISSION_RESPOND_FAILED: "回传本机 ACP Agent 权限审批结果失败",
     ACP_SESSION_CLOSE_FAILED: "关闭本机 ACP Agent 会话失败",
+    ACP_INSTALL_FAILED: "安装本机 ACP 适配器失败，请检查网络或 npm 权限后重试",
+    ACP_SESSION_SET_MODEL_FAILED: "切换本机 ACP 会话子模型失败",
+    ACP_QUESTION_RESPOND_FAILED: "回传本机 ACP Agent 问题答复失败",
+    ACP_HISTORY_FAILED: "读写本机 ACP 历史会话失败",
+    ACP_SESSION_RESUME_FAILED: "恢复本机 ACP 历史会话失败",
   },
   bridge: {
     CDSE_ACCOUNT_LOGIN_REQUIRED: "需要登录 CDSE 后才能继续。请在设置中保存 Copernicus Data Space 账号；有已保存凭据时软件会自动建立会话。",
