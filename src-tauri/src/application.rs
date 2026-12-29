@@ -14524,7 +14524,7 @@ fn decompose_five_way_tokens(
     raw_prompt: u64,
     raw_cached: u64,
     raw_cache_creation: u64,
-    output: u64,
+    raw_output: u64,
     reasoning: u64,
 ) -> FiveWayTokens {
     let route_lower = route.trim().to_ascii_lowercase();
@@ -14549,8 +14549,21 @@ fn decompose_five_way_tokens(
         )
     };
 
+    // Google Gemini reports candidatesTokenCount (output) and thoughtsTokenCount (reasoning)
+    // additively, whereas OpenAI ChatCompletions/Responses, DeepSeek, and Anthropic report
+    // reasoning tokens as a subset of completion/output_tokens.
+    let is_reasoning_additive = channel_prefix == "google_gemini"
+        || channel_prefix == "gemini"
+        || route_lower.starts_with("google_gemini")
+        || reasoning > raw_output;
+    let visible_output = if is_reasoning_additive {
+        raw_output
+    } else {
+        raw_output.saturating_sub(reasoning)
+    };
+
     let total = prompt_total
-        .saturating_add(output)
+        .saturating_add(visible_output)
         .saturating_add(reasoning);
 
     FiveWayTokens {
@@ -14558,7 +14571,7 @@ fn decompose_five_way_tokens(
         input_new,
         cache_read: raw_cached,
         cache_creation: raw_cache_creation,
-        output,
+        output: visible_output,
         reasoning,
         total,
     }
@@ -15008,6 +15021,14 @@ fn compute_application_usage_statistics_from_inputs(
     let mut earliest_date: Option<chrono::NaiveDate> = None;
 
     for (rid, rinfo) in &run_map {
+        // Short-circuit out-of-window runs before opening and parsing trace.jsonl on disk.
+        let started_dt = parse_utc_datetime_from_timestamp(&rinfo.started_at);
+        if let Some(dt) = started_dt {
+            if !timestamp_in_usage_window(Some(dt), window, today_utc) {
+                continue;
+            }
+        }
+
         let route = if rinfo.model_route.trim().is_empty() {
             "default/auto".to_string()
         } else {
@@ -15128,7 +15149,7 @@ fn compute_application_usage_statistics_from_inputs(
             .map(|(tid, (calls, ok))| (tid, calls, ok))
             .collect();
 
-        let run_dt = parse_utc_datetime_from_timestamp(&rinfo.started_at).or(first_trace_dt);
+        let run_dt = started_dt.or(first_trace_dt);
         if !timestamp_in_usage_window(run_dt, window, today_utc) {
             continue;
         }
@@ -18676,7 +18697,7 @@ mod extension_hub_and_component_install_tests {
         write_session("s6", "Legacy 2025 Survey", "2025-05-01T12:00:00Z", false);
         write_session("s_ephem", "Hidden Ephemeral", "2026-12-29T11:00:00Z", true);
 
-        // Today (Anthropic additive: input_new=400, cached=3600, cache_creation=1000 => prompt_total=5000, total=5700)
+        // Today (Anthropic additive input, inclusive output: input_new=400, cached=3600, cache_creation=1000 => prompt_total=5000; visible_output=300, reasoning=200 => total=5500)
         write_run(
             "r1",
             "s1",
@@ -18688,7 +18709,7 @@ mod extension_hub_and_component_install_tests {
             500,
             200,
         );
-        // Today ephemeral run: included in global totals, excluded from top_sessions
+        // Today ephemeral run (OpenAI inclusive: prompt=2000, output=300 incl. reasoning=100 => visible_output=200, total=2300)
         write_run(
             "r_ephem",
             "s_ephem",
@@ -18700,7 +18721,7 @@ mod extension_hub_and_component_install_tests {
             300,
             100,
         );
-        // Within week (OpenAI inclusive: prompt=10000, cached=2000, cache_creation=1000 => input_new=7000, total=11500)
+        // Within week (OpenAI inclusive: prompt=10000, cached=2000, cache_creation=1000 => input_new=7000; output=1000 incl. reasoning=500 => visible_output=500, total=11000)
         write_run(
             "r2",
             "s2",
@@ -18712,7 +18733,7 @@ mod extension_hub_and_component_install_tests {
             1000,
             500,
         );
-        // Within month (30 days): total=4500
+        // Within month (30 days, DeepSeek inclusive: prompt=3000, output=1000 incl. reasoning=500 => visible_output=500, total=4000)
         write_run(
             "r3",
             "s3",
@@ -18724,7 +18745,7 @@ mod extension_hub_and_component_install_tests {
             1000,
             500,
         );
-        // Within year (Jun 2026): total=22000
+        // Within year (Jun 2026, OpenAI inclusive: prompt=20000, output=1500 incl. reasoning=500 => visible_output=1000, total=21500)
         write_run(
             "r4",
             "s4",
@@ -18776,18 +18797,19 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(day_stats.time_window, UsageTimeWindow::Day);
         assert_eq!(day_stats.daily_series.len(), 24);
         assert_eq!(day_stats.run_count, 2);
-        // r1 (input_new=400, cached=3600, cache_creation=1000, output=500, reasoning=200)
-        // + r_ephem (input_new=1500, cached=500, cache_creation=0, output=300, reasoning=100)
+        // r1 (input_new=400, cached=3600, cache_creation=1000, visible_output=300, reasoning=200)
+        // + r_ephem (input_new=1500, cached=500, cache_creation=0, visible_output=200, reasoning=100)
         assert_eq!(day_stats.input_new_tokens, 1900);
         assert_eq!(day_stats.cached_tokens, 4100);
         assert_eq!(day_stats.cache_creation_tokens, 1000);
         assert_eq!(day_stats.prompt_tokens, 7000);
-        assert_eq!(day_stats.completion_tokens, 800);
+        assert_eq!(day_stats.completion_tokens, 500);
         assert_eq!(day_stats.reasoning_tokens, 300);
-        assert_eq!(day_stats.total_tokens, 8100);
+        assert_eq!(day_stats.total_tokens, 7800);
         // Ephemeral session excluded from top_sessions
         assert_eq!(day_stats.top_sessions.len(), 1);
         assert_eq!(day_stats.top_sessions[0].session_id, "s1");
+        assert_eq!(day_stats.top_sessions[0].total_tokens, 5500);
         assert!((day_stats.top_sessions[0].cache_hit_ratio - 0.72).abs() < 1e-6);
 
         let week_stats = compute_application_usage_statistics_from_inputs(
@@ -18805,6 +18827,10 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(week_stats.daily_series.len(), 7);
         assert_eq!(week_stats.run_count, 3);
         assert_eq!(week_stats.cache_creation_tokens, 2000);
+        // r2 visible_output=500 + reasoning=500 (never double-counted as 1500)
+        assert_eq!(week_stats.completion_tokens, 1000);
+        assert_eq!(week_stats.reasoning_tokens, 800);
+        assert_eq!(week_stats.total_tokens, 18800);
 
         let month_stats = compute_application_usage_statistics_from_inputs(
             &root,
@@ -18850,7 +18876,7 @@ mod extension_hub_and_component_install_tests {
         );
         assert_eq!(all_stats.run_count, 7);
         assert_eq!(all_stats.session_count, 6);
-        // Top-5 ranking across 6 visible sessions: s4 (22000), s2 (11500), s6 (9000), s1 (5700), s3 (4500); s5 (1500) truncated
+        // Top-5 ranking across 6 visible sessions: s4 (21500), s2 (11000), s6 (9000), s1 (5500), s3 (4000); s5 (1500) truncated
         assert_eq!(all_stats.top_sessions.len(), 5);
         let ranked_ids: Vec<&str> = all_stats
             .top_sessions
@@ -18860,8 +18886,82 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(ranked_ids, vec!["s4", "s2", "s6", "s1", "s3"]);
         assert_eq!(all_stats.top_sessions[0].title, "MintPy Coherence QC");
         assert_eq!(all_stats.top_sessions[0].model, "openai/gpt-5.2");
+        assert_eq!(all_stats.top_sessions[0].total_tokens, 21500);
         assert!((all_stats.top_sessions[0].cache_hit_ratio - 0.5).abs() < 1e-6);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_statistics_reasoning_decomposition_and_out_of_window_trace_short_circuit() {
+        // 1. OpenAI Responses inclusive: output=1000 includes reasoning=500 -> visible_output=500
+        let responses = decompose_five_way_tokens("responses/gpt-5.2", 10000, 2000, 0, 1000, 500);
+        assert_eq!(responses.input_new, 8000);
+        assert_eq!(responses.output, 500);
+        assert_eq!(responses.reasoning, 500);
+        assert_eq!(responses.total, 11000);
+
+        // 2. OpenAI ChatCompletions 100%-reasoning (output == reasoning == 400 -> visible_output=0)
+        let chat_all_reason =
+            decompose_five_way_tokens("chat_completions/o4-mini", 2000, 0, 0, 400, 400);
+        assert_eq!(chat_all_reason.output, 0);
+        assert_eq!(chat_all_reason.reasoning, 400);
+        assert_eq!(chat_all_reason.total, 2400);
+
+        // 3. DeepSeek inclusive: output=800 includes reasoning=600 -> visible_output=200
+        let deepseek =
+            decompose_five_way_tokens("deepseek/deepseek-reasoner", 3000, 1000, 0, 800, 600);
+        assert_eq!(deepseek.output, 200);
+        assert_eq!(deepseek.reasoning, 600);
+        assert_eq!(deepseek.total, 3800);
+
+        // 4. Google Gemini additive: candidates=400 and thoughts=300 are additive -> total=prompt+700
+        let gemini =
+            decompose_five_way_tokens("google_gemini/gemini-2.5-flash", 2000, 500, 0, 400, 300);
+        assert_eq!(gemini.input_new, 1500);
+        assert_eq!(gemini.output, 400);
+        assert_eq!(gemini.reasoning, 300);
+        assert_eq!(gemini.total, 2700);
+
+        // 5. Out-of-window started_at short-circuits before reading trace.jsonl
+        let root = temp_test_root("usage-stats-trace-short-circuit");
+        let rdir_old = root.join("agent").join("runs").join("run_old");
+        std::fs::create_dir_all(&rdir_old).unwrap();
+        std::fs::write(
+            rdir_old.join("run.json"),
+            serde_json::json!({
+                "run_id": "run_old",
+                "session_id": "s_old",
+                "status": "completed",
+                "started_at": "2025-01-01T10:00:00Z",
+                "model_route": "responses/gpt-5.2",
+                "usage_prompt": 5000,
+                "usage_completion": 500
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Place a directory at trace.jsonl (unreadable as file) to confirm out-of-window runs
+        // never depend on trace.jsonl and are skipped immediately.
+        std::fs::create_dir_all(rdir_old.join("trace.jsonl")).unwrap();
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let day_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Day,
+            0,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(day_stats.run_count, 0);
+        assert_eq!(day_stats.total_tokens, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

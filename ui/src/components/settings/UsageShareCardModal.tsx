@@ -50,6 +50,16 @@ export function getShareCardDimensions(aspect: ShareCardAspect): {
   return aspect === "3:4" ? { width: 900, height: 1200 } : { width: 1200, height: 900 };
 }
 
+export function resolveShareCardDpr(devicePixelRatio?: number): number {
+  const raw =
+    typeof devicePixelRatio === "number" && Number.isFinite(devicePixelRatio)
+      ? devicePixelRatio
+      : typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio)
+        ? window.devicePixelRatio
+        : 2;
+  return Math.max(2, Math.min(3, Math.ceil(raw || 2)));
+}
+
 interface CardPalette {
   bg: string;
   cardBg: string;
@@ -506,10 +516,12 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
 
   const buildPngBlob = async (): Promise<Blob | null> => {
     const canvas = document.createElement("canvas");
-    canvas.width = dims.width;
-    canvas.height = dims.height;
+    const dpr = resolveShareCardDpr();
+    canvas.width = dims.width * dpr;
+    canvas.height = dims.height * dpr;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
+    ctx.scale(dpr, dpr);
     renderShareCardToCanvas(ctx, payload, {
       aspect,
       theme,
@@ -524,24 +536,28 @@ export const UsageShareCardModal: React.FC<UsageShareCardModalProps> = ({
 
   const handleDownloadPng = async () => {
     setExporting(true);
+    let url: string | null = null;
     try {
       const blob = await buildPngBlob();
       if (!blob) {
         emitTopToast({ text: t("settings.usageStats.shareCardExportFailed"), tone: "danger" });
         return;
       }
-      const url = URL.createObjectURL(blob);
+      url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
       anchor.download = `eostage-usage-${timeWindow}-${aspect.replace(":", "x")}.png`;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       emitTopToast({ text: t("settings.usageStats.shareCardDownloaded"), tone: "success" });
     } catch {
       emitTopToast({ text: t("settings.usageStats.shareCardExportFailed"), tone: "danger" });
     } finally {
+      if (url) {
+        const revokeTarget = url;
+        window.setTimeout(() => URL.revokeObjectURL(revokeTarget), 1000);
+      }
       setExporting(false);
     }
   };

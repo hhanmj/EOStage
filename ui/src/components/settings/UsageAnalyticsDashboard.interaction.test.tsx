@@ -14,6 +14,7 @@ import {
   UsageShareCardModal,
   getShareCardDimensions,
   renderShareCardToCanvas,
+  resolveShareCardDpr,
 } from "./UsageShareCardModal";
 import {
   buildScrubbedShareCardPayload,
@@ -253,6 +254,10 @@ test("UsageAnalyticsModel: 5-way taxonomy, honest unpriced cost, and share-card 
     assert.equal(mergedPayload.topModels[0].tokens, 3000);
     assert.deepEqual(getShareCardDimensions("3:4"), { width: 900, height: 1200 });
     assert.deepEqual(getShareCardDimensions("4:3"), { width: 1200, height: 900 });
+    assert.equal(resolveShareCardDpr(1), 2);
+    assert.equal(resolveShareCardDpr(2), 2);
+    assert.equal(resolveShareCardDpr(2.5), 3);
+    assert.equal(resolveShareCardDpr(4), 3);
   });
 
   await t.test("4. renderShareCardToCanvas executes cleanly for both 3:4 and 4:3 layouts", () => {
@@ -482,5 +487,88 @@ test("UsageAnalyticsDashboard & UsageShareCardModal: quiet scientific interactiv
     assert.ok(getByTestId("share-card-preview-eo"));
     fireEvent.click(getByTestId("share-card-toggle-eo"));
     assert.ok(queryByTestId("share-card-preview-eo") === null);
+  });
+
+  await t.test("5. UsageShareCardModal export scales Canvas by Retina DPR and revokes blob URL in finally even on error", async () => {
+    const stats = buildSampleStats();
+    let capturedWidth = 0;
+    let capturedHeight = 0;
+    let capturedScale: [number, number] | null = null;
+    const revokedUrls: string[] = [];
+
+    const origCreateElement = document.createElement.bind(document);
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    const origSetTimeout = window.setTimeout;
+    const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    URL.createObjectURL = () => "blob:retina-test";
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    (window as any).setTimeout = (fn: () => void) => {
+      fn();
+      return 1;
+    };
+    (document as any).createElement = (tag: string, options?: any) => {
+      const el = origCreateElement(tag, options);
+      if (tag === "canvas") {
+        (el as any).getContext = () => ({
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 1,
+          font: "",
+          scale: (x: number, y: number) => {
+            capturedScale = [x, y];
+          },
+          fillRect: () => {},
+          beginPath: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          arcTo: () => {},
+          closePath: () => {},
+          fill: () => {},
+          stroke: () => {},
+          save: () => {},
+          restore: () => {},
+          clip: () => {},
+          fillText: () => {},
+          measureText: (text: string) => ({ width: text.length * 10 }),
+        });
+        (el as any).toBlob = (cb: (blob: Blob | null) => void) => {
+          capturedWidth = (el as HTMLCanvasElement).width;
+          capturedHeight = (el as HTMLCanvasElement).height;
+          cb(new Blob(["png"], { type: "image/png" }));
+        };
+      } else if (tag === "a") {
+        (el as HTMLAnchorElement).click = () => {
+          throw new Error("simulated click abort");
+        };
+      }
+      return el;
+    };
+
+    try {
+      const { getByTestId } = render(
+        <UsageShareCardModal open={true} onClose={() => {}} stats={stats} timeWindow="month" />,
+      );
+      fireEvent.click(getByTestId("share-card-download-btn"));
+      await waitFor(() => {
+        assert.equal(revokedUrls.length, 1);
+      });
+      assert.equal(capturedWidth, 1800);
+      assert.equal(capturedHeight, 2400);
+      assert.deepEqual(capturedScale, [2, 2]);
+      assert.equal(revokedUrls[0], "blob:retina-test");
+    } finally {
+      (document as any).createElement = origCreateElement;
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+      (window as any).setTimeout = origSetTimeout;
+      if (origDpr) {
+        Object.defineProperty(window, "devicePixelRatio", origDpr);
+      }
+    }
   });
 });
