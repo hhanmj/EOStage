@@ -197,16 +197,8 @@ pub(crate) fn upsert_geo_compute_script_in_code_runner(
     }
 
     let store = crate::code_runner_store::CodeRunnerStore::from_workspace_root(ws_root);
-    let existing_by_path = store.list_scripts().ok().and_then(|list| {
-        list.into_iter().find(|a| {
-            a.script_rel_path.replace('\\', "/") == norm_rel
-                && a.zone_w_output.workspace_id == input.workspace_id
-        })
-    });
-    let script_id = existing_by_path
-        .as_ref()
-        .map(|a| a.script_id.clone())
-        .unwrap_or_else(|| crate::code_runner_commands::derive_code_runner_script_id(&norm_rel));
+    let script_id =
+        crate::code_runner_commands::resolve_auto_script_id(&store, &input.workspace_id, &norm_rel);
 
     let default_title = norm_rel
         .rsplit('/')

@@ -45,10 +45,11 @@ import {
   codeRunnerRegisterScript,
   subscribeCodeRunnerArtifactUpdated,
 } from "@/lib/codeRunnerClient";
-import type {
-  CodeRunnerArtifactUpdatedEvent,
-  CodeRunnerFixContext,
-  ExecutableScriptArtifact,
+import {
+  resolveCloudGeeRegistrationBbox,
+  type CodeRunnerArtifactUpdatedEvent,
+  type CodeRunnerFixContext,
+  type ExecutableScriptArtifact,
 } from "@/shell/api/codeRunnerTypes";
 import {
   formatCodeRunnerFixPrompt,
@@ -4222,19 +4223,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const ext = payload.language === "javascript" ? "js" : "py";
       const relPath = `scripts/gee/${scriptId}.${ext}`;
       const backendSessionId = toBackendSessionIdForAcp(activeSessionId);
-      const target = {
+      const registeredTarget = {
         kind: "cloud_gee" as const,
         language: payload.language,
         project_id: payload.projectId ?? null,
-        bbox: payload.bbox ?? ([-180, -85, 180, 85] as [number, number, number, number]),
+        bbox: resolveCloudGeeRegistrationBbox(payload.bbox),
         scale_m: payload.scaleM ?? null,
+      };
+      const fallbackTarget = {
+        ...registeredTarget,
+        bbox: payload.bbox ?? ([-180, -85, 180, 85] as [number, number, number, number]),
       };
       const fallbackArtifact: ExecutableScriptArtifact = {
         schema_version: 1,
         script_id: scriptId,
         title: payload.title,
         session_id: backendSessionId ?? activeSessionId,
-        target,
+        target: fallbackTarget,
         script_rel_path: relPath,
         current_version: 1,
         parameters: [],
@@ -4264,7 +4269,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           script_id: scriptId,
           title: payload.title,
           session_id: backendSessionId,
-          target,
+          target: registeredTarget,
           script_rel_path: relPath,
           code: payload.code,
           parameters: [],
@@ -9841,6 +9846,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   selectedPath={filesPanelSelectedPath}
                   onSelectPath={setFilesPanelSelectedPath}
                   workspaceId={activeWorkspaceV2Id}
+                  workspaceRootDir={activeWorkspaceRootDir}
                   sessionId={activeSessionId}
                   scripts={sessionScripts}
                   selectedScriptId={filesPanelSelectedScriptId}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -68,6 +68,7 @@ export interface ArtifactFilesPanelProps {
   selectedPath: string | null;
   onSelectPath: (path: string) => void;
   workspaceId?: string | null;
+  workspaceRootDir?: string | null;
   sessionId?: string | null;
   scripts?: readonly ExecutableScriptArtifact[];
   selectedScriptId?: string | null;
@@ -142,19 +143,46 @@ function matchesCategory(
   }
 }
 
-function extractWorkspaceScriptRelPath(rawPath: string): string | null {
-  const norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+function isAbsoluteLocalPath(rawPath: string): boolean {
+  return (
+    rawPath.startsWith("/") ||
+    rawPath.startsWith("\\\\") ||
+    /^[a-zA-Z]:[\\/]/.test(rawPath)
+  );
+}
+
+export function extractWorkspaceScriptRelPath(
+  rawPath: string,
+  workspaceRootDir?: string | null,
+): string | null {
+  const trimmed = rawPath.trim();
+  const norm = trimmed.replace(/\\/g, "/").replace(/^\.\//, "");
   if (!norm || !norm.toLowerCase().endsWith(".py")) return null;
   let candidate: string | null = null;
-  if (norm.startsWith("scripts/") || norm.startsWith("scratch/")) {
-    candidate = norm;
-  } else {
-    const scriptsIdx = norm.lastIndexOf("/scripts/");
-    const scratchIdx = norm.lastIndexOf("/scratch/");
-    const bestIdx = Math.max(scriptsIdx, scratchIdx);
-    if (bestIdx >= 0) {
-      candidate = norm.slice(bestIdx + 1);
+  if (isAbsoluteLocalPath(trimmed)) {
+    const rootTrimmed = typeof workspaceRootDir === "string" ? workspaceRootDir.trim() : "";
+    if (rootTrimmed) {
+      const normRoot = rootTrimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+      const isWinDrive = /^[a-zA-Z]:\//.test(normRoot);
+      const normCmp = isWinDrive ? norm.toLowerCase() : norm;
+      const rootCmp = isWinDrive ? normRoot.toLowerCase() : normRoot;
+      if (!normCmp.startsWith(`${rootCmp}/`)) {
+        return null;
+      }
+      const rel = norm.slice(normRoot.length + 1);
+      if (rel.startsWith("scripts/") || rel.startsWith("scratch/")) {
+        candidate = rel;
+      }
+    } else {
+      const scriptsIdx = norm.lastIndexOf("/scripts/");
+      const scratchIdx = norm.lastIndexOf("/scratch/");
+      const bestIdx = Math.max(scriptsIdx, scratchIdx);
+      if (bestIdx >= 0) {
+        candidate = norm.slice(bestIdx + 1);
+      }
     }
+  } else if (norm.startsWith("scripts/") || norm.startsWith("scratch/")) {
+    candidate = norm;
   }
   if (!candidate) return null;
   const parts = candidate.split("/");
@@ -200,6 +228,7 @@ export function ArtifactFilesPanel({
   selectedPath,
   onSelectPath,
   workspaceId = null,
+  workspaceRootDir = null,
   sessionId = null,
   scripts = [],
   selectedScriptId = null,
@@ -687,23 +716,47 @@ export function ArtifactFilesPanel({
     if (activeExecutionMode !== "readonly_unregistered" || !workspaceId || !activeFile) {
       return null;
     }
-    return extractWorkspaceScriptRelPath(activeFile.path);
-  }, [activeExecutionMode, workspaceId, activeFile]);
+    return extractWorkspaceScriptRelPath(activeFile.path, workspaceRootDir);
+  }, [activeExecutionMode, workspaceId, workspaceRootDir, activeFile]);
+
+  const latestScopeRef = useRef<{
+    workspaceId: string | null;
+    sessionId: string | null;
+    activeFilePath: string | null;
+  }>({
+    workspaceId,
+    sessionId,
+    activeFilePath: activeFile?.path ?? null,
+  });
+  latestScopeRef.current = {
+    workspaceId,
+    sessionId,
+    activeFilePath: activeFile?.path ?? null,
+  };
 
   useEffect(() => {
     setRegisterScriptError(null);
-  }, [activeFile?.path, activeRegisteredScript?.script_id]);
+    setIsRegisteringScript(false);
+  }, [workspaceId, sessionId, activeFile?.path, activeRegisteredScript?.script_id]);
 
   const handleRegisterUnregisteredScript = useCallback(async () => {
     if (!workspaceId || !activeFile || !registrableScriptRelPath || !activeCodeRunnerPayload) {
       return;
     }
+    const reqWorkspaceId = workspaceId;
+    const reqSessionId = sessionId;
+    const reqFilePath = activeFile.path;
+    const isStale = () =>
+      latestScopeRef.current.workspaceId !== reqWorkspaceId ||
+      latestScopeRef.current.sessionId !== reqSessionId ||
+      latestScopeRef.current.activeFilePath !== reqFilePath;
+
     setIsRegisteringScript(true);
     setRegisterScriptError(null);
     try {
       const normalizedSessionId = sessionId ? sessionId.replace(/^acp-ui-/, "") : null;
       const res = await onRegisterScript({
-        workspace_id: workspaceId,
+        workspace_id: reqWorkspaceId,
         title: activeFile.filename || baseNameOf(registrableScriptRelPath),
         session_id: normalizedSessionId,
         target: {
@@ -716,6 +769,7 @@ export function ArtifactFilesPanel({
         parameters: [],
         timeout_sec: 120,
       });
+      if (isStale()) return;
       setLocalRegisteredScripts((prev) => ({
         ...prev,
         [res.artifact.script_id]: res.artifact,
@@ -731,9 +785,12 @@ export function ArtifactFilesPanel({
       onSelectScriptId?.(res.artifact.script_id);
       onSelectPath(res.artifact.script_rel_path);
     } catch (error) {
+      if (isStale()) return;
       setRegisterScriptError(error instanceof Error ? error.message : String(error));
     } finally {
-      setIsRegisteringScript(false);
+      if (!isStale()) {
+        setIsRegisteringScript(false);
+      }
     }
   }, [
     workspaceId,

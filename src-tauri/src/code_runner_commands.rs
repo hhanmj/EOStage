@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use insar_agent::{
     compute_target::MountBinding,
     data_uri::DataURI,
@@ -39,6 +40,8 @@ use crate::{
 
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_CLOUD_GEE_SCRIPT_BYTES: usize = 64 * 1024;
+const MAX_GEE_PREVIEW_DATA_URL_BYTES: usize = 16 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn err(code: &str, msg: impl Display) -> ShellError {
@@ -641,13 +644,20 @@ fn status_str(st: GeoComputeStatus) -> &'static str {
     }
 }
 
+struct ArchivedGeePreview {
+    rel_path: String,
+    size_bytes: u64,
+    sha256: String,
+    preview_data_url: Option<String>,
+}
+
 fn archive_gee_preview_to_workspace(
     ws_root: &Path,
     output_rel_dir: &str,
     script_id: &str,
     run_id: &str,
     src_preview_path: &str,
-) -> Option<(String, u64, String)> {
+) -> Option<ArchivedGeePreview> {
     let norm_dir = validate_output_rel_dir(output_rel_dir, script_id).ok()?;
     let src = Path::new(src_preview_path);
     if !src.is_file() {
@@ -677,7 +687,106 @@ fn archive_gee_preview_to_workspace(
         return None;
     }
     fs::write(&dest_path, &bytes).ok()?;
-    Some((dest_rel, bytes.len() as u64, sha256_hex(&bytes)))
+    let preview_data_url = (bytes.len() <= MAX_GEE_PREVIEW_DATA_URL_BYTES
+        && bytes.starts_with(PNG_SIGNATURE))
+    .then(|| {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        format!("data:image/png;base64,{encoded}")
+    });
+    Some(ArchivedGeePreview {
+        rel_path: dest_rel,
+        size_bytes: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+        preview_data_url,
+    })
+}
+
+fn finalize_cloud_gee_execution_outputs(
+    ws_root: &Path,
+    output_rel_dir: &str,
+    script_id: &str,
+    run_id: &str,
+    aoi: [f64; 4],
+    val: &Value,
+    sink: &StreamLogSink,
+) -> (Vec<LineageOutput>, Vec<Value>, Vec<Value>) {
+    let mut lineage_outputs: Vec<LineageOutput> = Vec::new();
+    let mut files: Vec<Value> = Vec::new();
+    let mut layer_records: Vec<Value> = Vec::new();
+
+    if let Some(res_val) = val.get("result").filter(|v| !v.is_null()) {
+        let formatted = match res_val {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+        };
+        if !formatted.trim().is_empty() {
+            let redacted = redact_code_runner_log(&formatted, Some(ws_root));
+            sink("stdout", &format!("RESULT = {redacted}"));
+        }
+    }
+
+    let mut preview_data_url: Option<String> = None;
+    if let Some(src_preview) = val.get("preview_png_path").and_then(Value::as_str) {
+        if let Some(archived) = archive_gee_preview_to_workspace(
+            ws_root,
+            output_rel_dir,
+            script_id,
+            run_id,
+            src_preview,
+        ) {
+            preview_data_url = archived.preview_data_url;
+            files.push(json!({
+                "rel_path": archived.rel_path,
+                "size_bytes": archived.size_bytes,
+                "kind": "png",
+            }));
+            lineage_outputs.push(LineageOutput {
+                rel_path: archived.rel_path,
+                sha256: archived.sha256,
+                size_bytes: archived.size_bytes,
+                fingerprint_strategy: None,
+                valid_fraction: None,
+                crs: None,
+            });
+        }
+    }
+
+    let tile_url = val
+        .get("tile_url_template")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(tile_url) = tile_url {
+        let mut rec = json!({
+            "layer_key": "gee_tile_0",
+            "kind": "gee_tile",
+            "tile_url_template": tile_url,
+            "bbox": aoi,
+        });
+        if let Some(ref data_url) = preview_data_url {
+            rec["preview_data_url"] = json!(data_url);
+        }
+        layer_records.push(rec);
+    } else if let Some(ref data_url) = preview_data_url {
+        layer_records.push(json!({
+            "layer_key": "gee_preview_0",
+            "kind": "raster_image",
+            "preview_data_url": data_url,
+            "bbox": aoi,
+        }));
+    }
+
+    if let Some(vec_gj) = val.get("vector_geojson").filter(|v| !v.is_null()) {
+        layer_records.push(json!({
+            "layer_key": "gee_vector_0",
+            "kind": "geojson",
+            "geojson": vec_gj,
+            "bbox": aoi,
+        }));
+    }
+
+    (lineage_outputs, files, layer_records)
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -759,6 +868,52 @@ pub(crate) fn derive_code_runner_script_id(rel_path: &str) -> String {
         return format!("scr_{short_hash}");
     }
     candidate
+}
+
+/// Resolves an auto-derived `script_id` for `norm_rel` inside `store`:
+/// 1. Reuses any existing artifact in `workspace_id` with the exact same normalized `script_rel_path`.
+/// 2. Otherwise starts from `derive_code_runner_script_id(norm_rel)`.
+/// 3. If that candidate ID is already occupied by a different `script_rel_path` (e.g. `scratch/foo.py`
+///    colliding with `scripts/foo.py` or `scripts/gee/foo.py`), appends a deterministic `_{short_hash}`
+///    suffix of `norm_rel` so distinct paths never overwrite each other.
+pub(crate) fn resolve_auto_script_id(
+    store: &CodeRunnerStore,
+    workspace_id: &str,
+    norm_rel: &str,
+) -> String {
+    if let Ok(list) = store.list_scripts() {
+        if let Some(existing) = list.into_iter().find(|a| {
+            a.script_rel_path.replace('\\', "/") == norm_rel
+                && a.zone_w_output.workspace_id == workspace_id
+        }) {
+            return existing.script_id;
+        }
+    }
+    let base = derive_code_runner_script_id(norm_rel);
+    let collides = match store.get_script(&base, None) {
+        Ok((existing_art, _, _, _)) => {
+            existing_art.script_rel_path.replace('\\', "/") != norm_rel
+                || existing_art.zone_w_output.workspace_id != workspace_id
+        }
+        Err(_) => false,
+    };
+    if !collides {
+        return base;
+    }
+    let hash = sha256_hex(norm_rel.as_bytes());
+    let short_hash = &hash[..8];
+    let max_prefix = 64 - 9;
+    let prefix = base[..base.len().min(max_prefix)].trim_end_matches(['_', '-']);
+    let disambiguated = if prefix.is_empty() {
+        format!("scr_{short_hash}")
+    } else {
+        format!("{prefix}_{short_hash}")
+    };
+    if validate_script_id(&disambiguated).is_ok() {
+        disambiguated
+    } else {
+        format!("scr_{short_hash}")
+    }
 }
 
 pub(crate) fn register_script_in_workspace(
@@ -861,30 +1016,17 @@ pub(crate) fn register_script_in_workspace(
     }
 
     let st = CodeRunnerStore::from_workspace_root(ws_root);
-    let script_id = match payload
+    let explicit_id = payload
         .script_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let script_id = match explicit_id {
         Some(explicit) => {
             validate_script_id(explicit).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
             explicit.to_owned()
         }
-        None => {
-            // Reuse existing registered script_id for the exact same script_rel_path if present.
-            st.list_scripts()
-                .ok()
-                .and_then(|list| {
-                    list.into_iter()
-                        .find(|a| {
-                            a.script_rel_path.replace('\\', "/") == norm_rel
-                                && a.zone_w_output.workspace_id == workspace_id
-                        })
-                        .map(|a| a.script_id)
-                })
-                .unwrap_or_else(|| derive_code_runner_script_id(&norm_rel))
-        }
+        None => resolve_auto_script_id(&st, workspace_id, &norm_rel),
     };
 
     let session_id = payload
@@ -902,6 +1044,12 @@ pub(crate) fn register_script_in_workspace(
             return Err(err(
                 "CODE_RUNNER_WORKSPACE_MISMATCH",
                 "artifact workspace_id mismatch",
+            ));
+        }
+        if existing_art.target.source_kind() != target.source_kind() {
+            return Err(err(
+                "CODE_RUNNER_TARGET_CONFLICT",
+                "script_id already exists with a different compute target",
             ));
         }
         let next_sha = sha256_hex(payload.code.as_bytes());
@@ -1717,43 +1865,18 @@ fn run_in_background(
 
             let (status, exit_code, error_line, error_summary) = match exec_res {
                 Ok(val) => {
-                    if let Some(src_preview) = val.get("preview_png_path").and_then(Value::as_str) {
-                        if let Some((rel_path, size_bytes, sha256)) =
-                            archive_gee_preview_to_workspace(
-                                &ctx.root,
-                                &art.zone_w_output.output_rel_dir,
-                                &art.script_id,
-                                &run_id,
-                                src_preview,
-                            )
-                        {
-                            files.push(json!({
-                                "rel_path": rel_path,
-                                "size_bytes": size_bytes,
-                                "kind": "png",
-                            }));
-                            lineage_outputs.push(LineageOutput {
-                                rel_path,
-                                sha256,
-                                size_bytes,
-                                fingerprint_strategy: None,
-                                valid_fraction: None,
-                                crs: None,
-                            });
-                        }
-                    }
-                    if let Some(tile_url) = val.get("tile_url_template").and_then(Value::as_str) {
-                        layer_records.push(json!({
-                            "kind": "gee_tile",
-                            "tile_url_template": tile_url,
-                        }));
-                    }
-                    if let Some(vec_gj) = val.get("vector_geojson").filter(|v| !v.is_null()) {
-                        layer_records.push(json!({
-                            "kind": "geojson",
-                            "geojson": vec_gj,
-                        }));
-                    }
+                    let (lo, fl, lr) = finalize_cloud_gee_execution_outputs(
+                        &ctx.root,
+                        &art.zone_w_output.output_rel_dir,
+                        &art.script_id,
+                        &run_id,
+                        aoi,
+                        &val,
+                        &sink,
+                    );
+                    lineage_outputs = lo;
+                    files = fl;
+                    layer_records = lr;
                     (GeoComputeStatus::Succeeded, 0, None, None)
                 }
                 Err(e) => {
@@ -1958,8 +2081,12 @@ mod tests {
             &src_png.to_string_lossy(),
         )
         .unwrap();
-        assert_eq!(archived.0, "outputs/code_runs/s2/cr-1_preview.png");
-        assert!(tmp.join(&archived.0).is_file());
+        assert_eq!(archived.rel_path, "outputs/code_runs/s2/cr-1_preview.png");
+        assert!(tmp.join(&archived.rel_path).is_file());
+        assert!(archived
+            .preview_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")));
         assert!(archive_gee_preview_to_workspace(
             &tmp,
             "../outside",
@@ -2500,5 +2627,260 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cloud_gee_finalize_outputs_emits_result_stdout_attaches_bbox_and_falls_back_to_png_preview()
+    {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-cr-gee-finalize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(&ws_root).unwrap();
+
+        // Create a valid minimal PNG file and a non-PNG file.
+        let valid_png_path = tmp.join("preview.png");
+        let mut valid_png_bytes = PNG_SIGNATURE.to_vec();
+        valid_png_bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(&valid_png_path, &valid_png_bytes).unwrap();
+
+        let bad_png_path = tmp.join("not_a_png.png");
+        fs::write(&bad_png_path, b"NOT_A_PNG_PAYLOAD").unwrap();
+
+        let aoi = [116.2, 39.8, 116.6, 40.1];
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cap_cb = Arc::clone(&captured);
+        let sink: StreamLogSink = Arc::new(move |stream, line| {
+            cap_cb
+                .lock()
+                .unwrap()
+                .push((stream.to_owned(), line.to_owned()));
+        });
+
+        // Case A: Tile + Vector + scalar RESULT (with secret token redacted).
+        let val_tile = json!({
+            "ok": true,
+            "result": {
+                "mean_ndvi": 0.612,
+                "debug_tok": "ya29.secret_oauth_token_abc"
+            },
+            "tile_url_template": "https://earthengine.googleapis.com/v1/tiles/{z}/{x}/{y}",
+            "vector_geojson": {
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "geometry": { "type": "Point", "coordinates": [116.4, 39.9] },
+                    "properties": { "name": "roi" }
+                }]
+            }
+        });
+        let (_lo, _fl, lr_tile) = finalize_cloud_gee_execution_outputs(
+            &ws_root,
+            "outputs/code_runs/gee_tile_test",
+            "gee_tile_test",
+            "cr-tile-1",
+            aoi,
+            &val_tile,
+            &sink,
+        );
+        assert_eq!(lr_tile.len(), 2);
+        assert_eq!(lr_tile[0]["kind"], "gee_tile");
+        assert_eq!(lr_tile[0]["layer_key"], "gee_tile_0");
+        assert_eq!(lr_tile[0]["bbox"], json!(aoi));
+        assert_eq!(lr_tile[1]["kind"], "geojson");
+        assert_eq!(lr_tile[1]["layer_key"], "gee_vector_0");
+        assert_eq!(lr_tile[1]["bbox"], json!(aoi));
+
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, "stdout");
+        assert!(logs[0].1.contains("RESULT ="));
+        assert!(logs[0].1.contains("0.612"));
+        assert!(!logs[0].1.contains("ya29.secret_oauth_token_abc"));
+        drop(logs);
+
+        // Case B: Static PNG preview WITHOUT tile_url_template -> emits raster_image preview_data_url + bbox.
+        let val_png_only = json!({
+            "ok": true,
+            "result": null,
+            "preview_png_path": valid_png_path.to_string_lossy().to_string(),
+        });
+        let (lo_png, fl_png, lr_png) = finalize_cloud_gee_execution_outputs(
+            &ws_root,
+            "outputs/code_runs/gee_png_test",
+            "gee_png_test",
+            "cr-png-1",
+            aoi,
+            &val_png_only,
+            &sink,
+        );
+        assert_eq!(lo_png.len(), 1);
+        assert_eq!(fl_png.len(), 1);
+        assert_eq!(lr_png.len(), 1);
+        assert_eq!(lr_png[0]["kind"], "raster_image");
+        assert_eq!(lr_png[0]["layer_key"], "gee_preview_0");
+        assert_eq!(lr_png[0]["bbox"], json!(aoi));
+        assert!(lr_png[0]["preview_data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // Case C: Invalid non-PNG bytes at preview_png_path without tile_url_template -> never emits fake data URL.
+        let val_bad_png = json!({
+            "ok": true,
+            "preview_png_path": bad_png_path.to_string_lossy().to_string(),
+        });
+        let (_lo_bad, _fl_bad, lr_bad) = finalize_cloud_gee_execution_outputs(
+            &ws_root,
+            "outputs/code_runs/gee_bad_png",
+            "gee_bad_png",
+            "cr-bad-1",
+            aoi,
+            &val_bad_png,
+            &sink,
+        );
+        assert!(lr_bad.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_derived_script_id_disambiguates_cross_directory_collisions_without_overwriting() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-collision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(&ws_root).unwrap();
+
+        let r1 = register_script_in_workspace(
+            &ws_root,
+            "ws-col",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-col".to_owned(),
+                script_id: None,
+                title: "Scripts Analysis".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/analysis.py".to_owned(),
+                code: "print('scripts')\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            },
+        )
+        .unwrap();
+        let id1 = r1["artifact"]["script_id"].as_str().unwrap().to_owned();
+        assert_eq!(id1, "analysis");
+
+        // Second path in scratch/ sharing the same basename must disambiguate instead of overwriting scripts/analysis.py.
+        let r2 = register_script_in_workspace(
+            &ws_root,
+            "ws-col",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-col".to_owned(),
+                script_id: None,
+                title: "Scratch Analysis".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scratch/analysis.py".to_owned(),
+                code: "print('scratch')\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            },
+        )
+        .unwrap();
+        let id2 = r2["artifact"]["script_id"].as_str().unwrap().to_owned();
+        assert_ne!(id2, id1);
+        assert!(id2.starts_with("analysis_"));
+
+        // Third path in scripts/gee/ sharing the same basename must also disambiguate cleanly.
+        let r3 = register_script_in_workspace(
+            &ws_root,
+            "ws-col",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-col".to_owned(),
+                script_id: None,
+                title: "GEE Analysis".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                target: ScriptComputeTarget::CloudGee {
+                    language: GeeScriptLanguage::Python,
+                    project_id: None,
+                    bbox: [0.0, 0.0, 0.0, 0.0],
+                    scale_m: None,
+                },
+                script_rel_path: "scripts/gee/analysis.py".to_owned(),
+                code: "import ee\nprint('gee')\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            },
+        )
+        .unwrap();
+        let id3 = r3["artifact"]["script_id"].as_str().unwrap().to_owned();
+        assert_ne!(id3, id1);
+        assert_ne!(id3, id2);
+
+        // Re-registering scratch/analysis.py with edited code reuses id2 and bumps to v2.
+        let r2_v2 = register_script_in_workspace(
+            &ws_root,
+            "ws-col",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-col".to_owned(),
+                script_id: None,
+                title: "Scratch Analysis".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scratch/analysis.py".to_owned(),
+                code: "print('scratch v2')\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r2_v2["artifact"]["script_id"], id2);
+        assert_eq!(r2_v2["artifact"]["current_version"], 2);
+
+        // Verify all 3 scripts remain intact with their original paths and targets.
+        let st = CodeRunnerStore::from_workspace_root(&ws_root);
+        let (a1, _, _, _) = st.get_script(&id1, None).unwrap();
+        let (a2, _, _, _) = st.get_script(&id2, None).unwrap();
+        let (a3, _, _, _) = st.get_script(&id3, None).unwrap();
+        assert_eq!(a1.script_rel_path, "scripts/analysis.py");
+        assert_eq!(a2.script_rel_path, "scratch/analysis.py");
+        assert_eq!(a3.script_rel_path, "scripts/gee/analysis.py");
+        assert_eq!(a1.target.source_kind(), "geo_compute");
+        assert_eq!(a2.target.source_kind(), "geo_compute");
+        assert_eq!(a3.target.source_kind(), "gee_cloud");
+
+        // Explicit script_id colliding with a different compute target must fail closed.
+        let conflict = register_script_in_workspace(
+            &ws_root,
+            "ws-col",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-col".to_owned(),
+                script_id: Some(id1),
+                title: "Conflicting GEE".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::CloudGee {
+                    language: GeeScriptLanguage::Python,
+                    project_id: None,
+                    bbox: [0.0, 0.0, 0.0, 0.0],
+                    scale_m: None,
+                },
+                script_rel_path: "scripts/gee/analysis.py".to_owned(),
+                code: "import ee\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            },
+        );
+        assert!(conflict.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

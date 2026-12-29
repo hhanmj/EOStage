@@ -15,8 +15,13 @@ import {
   selectWorkspaceBucket,
   updateLayer,
 } from "@/lib/mapLayers/mapLayerRegistry";
-import type { CodeRunnerFixContext, ExecutableScriptArtifact, ScriptRevisionSnapshot } from "@/shell/api/codeRunnerTypes";
-import { ArtifactFilesPanel } from "../artifacts/ArtifactFilesPanel";
+import {
+  resolveCloudGeeRegistrationBbox,
+  type CodeRunnerFixContext,
+  type ExecutableScriptArtifact,
+  type ScriptRevisionSnapshot,
+} from "@/shell/api/codeRunnerTypes";
+import { ArtifactFilesPanel, extractWorkspaceScriptRelPath } from "../artifacts/ArtifactFilesPanel";
 import { GeeScriptConfirmCard, type GeeOpenInCodeRunnerPayload } from "../GeeScriptConfirmCard";
 import { CodeRunnerPanel } from "./CodeRunnerPanel";
 import {
@@ -924,4 +929,177 @@ test("unregistered workspace scripts/*.py offers Register & Enable Editing and u
   assert.equal(registeredPayloads.length, 1);
   assert.equal(registeredPayloads[0].script_rel_path, "scripts/adhoc_slope.py");
   assert.equal(registeredCallbackId, "adhoc_slope");
+});
+
+test("resolveCloudGeeRegistrationBbox defers omitted bbox to [0,0,0,0] and CloudGee raster_image preview_data_url mounts with bbox", async () => {
+  assert.deepEqual(resolveCloudGeeRegistrationBbox(null), [0, 0, 0, 0]);
+  assert.deepEqual(resolveCloudGeeRegistrationBbox(undefined), [0, 0, 0, 0]);
+  assert.deepEqual(resolveCloudGeeRegistrationBbox([0, 0, 0, 0]), [0, 0, 0, 0]);
+  assert.deepEqual(
+    resolveCloudGeeRegistrationBbox([116.2, 39.8, 116.6, 40.1]),
+    [116.2, 39.8, 116.6, 40.1],
+  );
+
+  // CloudGee artifact registered with deferred [0,0,0,0] bbox gets real bounds from layer_records.bbox
+  const deferredGee: ExecutableScriptArtifact = {
+    ...GEE_SCRIPT,
+    script_id: "gee_deferred_aoi",
+    target: { kind: "cloud_gee", language: "python", bbox: [0, 0, 0, 0] },
+  };
+  const res = await upsertCodeRunnerArtifactsToMapLayerRegistry(
+    "agent:int-test",
+    deferredGee,
+    {
+      run_id: "cr_png_fallback_1",
+      script_id: deferredGee.script_id,
+      source_kind: "gee_cloud",
+      lineage_entry_id: "le-cr_png_fallback_1",
+      files: [{ rel_path: "outputs/code_runs/gee_deferred_aoi/cr_png_fallback_1_preview.png", kind: "png" }],
+      layer_records: [
+        {
+          layer_key: "gee_preview_0",
+          kind: "raster_image",
+          preview_data_url: "data:image/png;base64,iVBORw0KGgo=",
+          bbox: [116.2, 39.8, 116.6, 40.1],
+        },
+      ],
+    },
+  );
+  assert.equal(res.count, 1);
+  assert.deepEqual(res.bounds, [116.2, 39.8, 116.6, 40.1]);
+  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "agent:int-test");
+  const layer = bucket.layersById["gee-cloud:gee_deferred_aoi:gee_preview_0"];
+  assert.ok(layer !== undefined);
+  assert.equal(layer?.renderSpec.renderKind, "raster_image");
+  assert.deepEqual(layer?.bbox, [116.2, 39.8, 116.6, 40.1]);
+});
+
+test("extractWorkspaceScriptRelPath enforces workspaceRootDir and ArtifactFilesPanel ignores stale post-await registration after workspace switch", async () => {
+  // External absolute paths containing /scripts/ or /scratch/ must be rejected when workspaceRootDir is known
+  assert.equal(extractWorkspaceScriptRelPath("/other_dir/scripts/helper.py", "/tmp/ws"), null);
+  assert.equal(extractWorkspaceScriptRelPath("/tmp/ws_other/scripts/helper.py", "/tmp/ws"), null);
+  assert.equal(extractWorkspaceScriptRelPath("/tmp/ws/scripts/helper.py", "/tmp/ws"), "scripts/helper.py");
+  assert.equal(extractWorkspaceScriptRelPath("/tmp/ws/scratch/run_1.py", "/tmp/ws"), "scratch/run_1.py");
+  assert.equal(extractWorkspaceScriptRelPath("C:\\Other\\scripts\\helper.py", "C:\\WS"), null);
+  assert.equal(extractWorkspaceScriptRelPath("C:\\WS\\scripts\\helper.py", "C:\\WS"), "scripts/helper.py");
+
+  const wsFile: AgentExportCard = {
+    filename: "slow_reg.py",
+    format: "py",
+    path: "/tmp/ws_a/scripts/slow_reg.py",
+    size_bytes: 18,
+  };
+  const externalFile: AgentExportCard = {
+    filename: "external.py",
+    format: "py",
+    path: "/other_mount/scripts/external.py",
+    size_bytes: 18,
+  };
+
+  let resolveRegister!: (value: {
+    artifact: ExecutableScriptArtifact;
+    code: string;
+    revisions: ScriptRevisionSnapshot[];
+  }) => void;
+  let onScriptRegisteredCalls = 0;
+
+  function StaleGuardHarness({
+    wsId,
+    wsRoot,
+    file,
+  }: {
+    wsId: string;
+    wsRoot: string;
+    file: AgentExportCard;
+  }) {
+    return (
+      <I18nProvider initialLocale="en">
+        <ArtifactFilesPanel
+          workspaceId={wsId}
+          workspaceRootDir={wsRoot}
+          sessionId="sess_a"
+          files={[file]}
+          scripts={[]}
+          selectedPath={file.path}
+          onSelectPath={() => {}}
+          onRegisterScript={() =>
+            new Promise((resolve) => {
+              resolveRegister = resolve;
+            })
+          }
+          onScriptRegistered={() => {
+            onScriptRegisteredCalls += 1;
+          }}
+          onPreviewFile={async (path): Promise<FilePreviewPayloadResult> => ({
+            ok: true,
+            kind: "text",
+            path,
+            content: "print('hi')",
+            language_hint: "python",
+            truncated: false,
+            size_bytes: 11,
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  // External file under /other_mount/scripts/ must NOT show Register button when workspaceRootDir is /tmp/ws_a
+  const extView = render(
+    <StaleGuardHarness wsId="ws_a" wsRoot="/tmp/ws_a" file={externalFile} />,
+  );
+  await waitFor(() => {
+    assert.equal(
+      extView.getByTestId("code-runner-panel").getAttribute("data-execution-mode"),
+      "readonly_unregistered",
+    );
+  });
+  assert.ok(extView.queryByTestId("code-runner-register-script-btn") === null);
+  cleanup();
+
+  // Start registration in ws_a, switch to ws_b before it resolves, then settle the old promise
+  const view = render(<StaleGuardHarness wsId="ws_a" wsRoot="/tmp/ws_a" file={wsFile} />);
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("code-runner-register-script-btn") !== null);
+  });
+  fireEvent.click(view.getByTestId("code-runner-register-script-btn"));
+
+  const wsBFile: AgentExportCard = {
+    filename: "other_ws.py",
+    format: "py",
+    path: "/tmp/ws_b/scripts/other_ws.py",
+    size_bytes: 18,
+  };
+  view.rerender(<StaleGuardHarness wsId="ws_b" wsRoot="/tmp/ws_b" file={wsBFile} />);
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("code-runner-panel").getAttribute("data-execution-mode"),
+      "readonly_unregistered",
+    );
+  });
+
+  await act(async () => {
+    resolveRegister({
+      artifact: {
+        ...LOCAL_SCRIPT,
+        script_id: "slow_reg",
+        script_rel_path: "scripts/slow_reg.py",
+        zone_w_output: {
+          workspace_id: "ws_a",
+          output_rel_dir: "outputs/code_runs/slow_reg",
+          expected_layers: [],
+        },
+      },
+      code: "print('hi')",
+      revisions: [],
+    });
+    await Promise.resolve();
+  });
+
+  // Stale ws_a resolution must NOT fire onScriptRegistered or promote ws_b's script
+  assert.equal(onScriptRegisteredCalls, 0);
+  assert.equal(
+    view.getByTestId("code-runner-panel").getAttribute("data-execution-mode"),
+    "readonly_unregistered",
+  );
 });

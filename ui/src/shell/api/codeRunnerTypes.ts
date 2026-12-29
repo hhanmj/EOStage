@@ -114,6 +114,25 @@ function sanitizeSegment(raw: string): string {
   return raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "default";
 }
 
+/**
+ * Returns the CloudGee registration bbox: preserves an explicit finite WGS84 bbox,
+ * or returns `[0, 0, 0, 0]` sentinel when omitted so backend `run_in_background`
+ * falls back to `workspace_spatial_contexts` (`ctx.aoi`) instead of running planet-wide.
+ */
+export function resolveCloudGeeRegistrationBbox(
+  bbox?: [number, number, number, number] | null,
+): [number, number, number, number] {
+  if (
+    Array.isArray(bbox) &&
+    bbox.length === 4 &&
+    bbox.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+    (bbox[0] !== 0 || bbox[1] !== 0 || bbox[2] !== 0 || bbox[3] !== 0)
+  ) {
+    return [bbox[0], bbox[1], bbox[2], bbox[3]];
+  }
+  return [0, 0, 0, 0];
+}
+
 /** Deterministic MapLayerRegistry ID; strictly prevents `geo_compute` from using `gee:` prefix. */
 export function buildCodeRunnerLayerId(
   sourceKind: "geo_compute" | "gee_cloud",
