@@ -187,7 +187,14 @@ pub struct LegacyExperimentImportReport {
     pub projects_imported: usize,
     pub items_imported: usize,
     pub items_skipped_existing: usize,
+    #[serde(default)]
+    pub projects_skipped_malformed: usize,
+    #[serde(default)]
+    pub items_skipped_malformed: usize,
 }
+
+const LEGACY_EXPERIMENT_IMPORT_MARKER_KEY: &str = "legacy_experiment_projects_imported_at";
+const MAX_URI_DECODE_SECURITY_ROUNDS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceManifest {
@@ -282,6 +289,19 @@ pub(crate) fn migrate_v46_to_v47(
     transaction.execute_batch(SCHEMA_V47_WORKSPACES_SQL)?;
 
     let default_scratch = default_scratch_root_for_store_path(store_path);
+    // Ensure the default Zone-W scratch directory exists on disk for file-backed
+    // stores so fresh and v46->v47 upgraded startups report exists_on_disk: true.
+    // Skip for in-memory (:memory:) stores so tests never pollute the CWD.
+    if store_path
+        .and_then(Path::parent)
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Err(err) = fs::create_dir_all(&default_scratch) {
+            eprintln!(
+                "[insar-store] warning: failed to create default workspace scratch dir: {err}"
+            );
+        }
+    }
     let default_scratch_str = default_scratch.to_string_lossy().into_owned();
     let default_scratch_uri = local_path_to_file_uri(&default_scratch);
 
@@ -331,6 +351,41 @@ pub(crate) fn migrate_v46_to_v47(
     // Losslessly migrate legacy global singleton spatial state into workspace_spatial_contexts
     // for the default workspace. Never drop workspace_context or standalone_aoi_state here.
     migrate_legacy_spatial_context_tx(transaction, &default_ws_id)?;
+
+    // Idempotently import sibling legacy `experiment_projects.sqlite3` during v46 -> v47
+    // migration when present on disk, guarded by a persisted idempotency marker so
+    // already-upgraded databases never resurrect user-deleted workspaces.
+    if let Some(db_path) = store_path {
+        let legacy_db_path = crate::ExperimentProjectStore::sibling_path_for_task_store(db_path);
+        if legacy_db_path.is_file()
+            && !has_legacy_experiment_import_marker(transaction, &default_ws_id)?
+        {
+            let store_parent = db_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(strip_windows_verbatim_path_buf);
+            match import_legacy_experiment_projects_in_tx(
+                transaction,
+                store_parent.as_deref(),
+                &default_ws_id,
+                &legacy_db_path,
+                MIGRATION_TIMESTAMP,
+            ) {
+                Ok(_report) => {
+                    mark_legacy_experiment_import_completed_tx(
+                        transaction,
+                        &default_ws_id,
+                        MIGRATION_TIMESTAMP,
+                    )?;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[insar-store] warning: skipping unreadable legacy experiment_projects.sqlite3 during v46->v47 upgrade: {err}"
+                    );
+                }
+            }
+        }
+    }
 
     transaction.pragma_update(None, "user_version", 47)?;
     Ok(())
@@ -987,7 +1042,9 @@ impl TaskStore {
     /// `workspace_data_mounts` without enforcing the old 32-item cap.
     ///
     /// The legacy database is opened strictly read-only and is never modified
-    /// or deleted. Calling this helper repeatedly is idempotent.
+    /// or deleted. Malformed individual project or artifact rows are logged and
+    /// skipped rather than aborting the entire transaction. Calling this helper
+    /// repeatedly is idempotent.
     pub fn import_legacy_experiment_projects_into_workspaces(
         &mut self,
         legacy_db_path: &Path,
@@ -998,256 +1055,26 @@ impl TaskStore {
             return Ok(LegacyExperimentImportReport::default());
         }
 
-        let legacy = Connection::open_with_flags(legacy_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        if !table_exists(&legacy, "experiment_projects")? {
-            return Ok(LegacyExperimentImportReport::default());
-        }
-
-        struct LegacyProject {
-            project_id: String,
-            title: String,
-            aoi_display_name: Option<String>,
-            aoi_bbox_json: Option<String>,
-            aoi_geojson: Option<String>,
-            created_at: String,
-            updated_at: String,
-        }
-        struct LegacyItem {
-            item_id: String,
-            project_id: String,
-            task_id: String,
-            provider_id: String,
-            dataset_id: String,
-            task_type: Option<String>,
-            output_root: String,
-            primary_artifact_path: String,
-            provenance_path: Option<String>,
-            size_bytes: i64,
-            sha256: String,
-            bbox_json: Option<String>,
-            license_id: String,
-            added_at: String,
-        }
-
-        let projects: Vec<LegacyProject> = legacy
-            .prepare(
-                "SELECT project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at
-                 FROM experiment_projects ORDER BY created_at ASC, project_id ASC",
-            )?
-            .query_map([], |row| {
-                Ok(LegacyProject {
-                    project_id: row.get(0)?,
-                    title: row.get(1)?,
-                    aoi_display_name: row.get(2)?,
-                    aoi_bbox_json: row.get(3)?,
-                    aoi_geojson: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let has_items = table_exists(&legacy, "experiment_project_items")?;
-        let items: Vec<LegacyItem> = if has_items {
-            legacy
-                .prepare(
-                    "SELECT item_id, project_id, task_id, provider_id, dataset_id, task_type,
-                            output_root, primary_artifact_path, provenance_path, size_bytes,
-                            sha256, bbox_json, license_id, added_at
-                     FROM experiment_project_items
-                     ORDER BY project_id ASC, added_at ASC, item_id ASC",
-                )?
-                .query_map([], |row| {
-                    Ok(LegacyItem {
-                        item_id: row.get(0)?,
-                        project_id: row.get(1)?,
-                        task_id: row.get(2)?,
-                        provider_id: row.get(3)?,
-                        dataset_id: row.get(4)?,
-                        task_type: row.get(5)?,
-                        output_root: row.get(6)?,
-                        primary_artifact_path: row.get(7)?,
-                        provenance_path: row.get(8)?,
-                        size_bytes: row.get(9)?,
-                        sha256: row.get(10)?,
-                        bbox_json: row.get(11)?,
-                        license_id: row.get(12)?,
-                        added_at: row.get(13)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            Vec::new()
-        };
-        drop(legacy);
-
         let default_ws = self.get_default_workspace()?;
         let store_parent = self
             .connection
             .path()
             .filter(|p| !p.is_empty() && *p != ":memory:")
-            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
+            .and_then(|p| Path::new(p).parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(strip_windows_verbatim_path_buf);
 
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut report = LegacyExperimentImportReport::default();
-        let mut used_slugs: HashSet<String> = {
-            let mut stmt = tx.prepare("SELECT slug FROM workspaces")?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter().map(|s| s.to_ascii_lowercase()).collect()
-        };
-
-        for proj in &projects {
-            let target_ws_id = if proj.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID {
-                default_ws.workspace_id.clone()
-            } else {
-                let ws_id = format!("ws-exp-{}", sanitize_identifier(&proj.project_id));
-                let exists_ws: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)",
-                    [&ws_id],
-                    |row| row.get(0),
-                )?;
-                if !exists_ws {
-                    let base_slug = format!("exp-{}", sanitize_slug(&proj.project_id));
-                    let slug = pick_unique_slug(&base_slug, &used_slugs);
-                    used_slugs.insert(slug.to_ascii_lowercase());
-                    let scratch = store_parent
-                        .as_deref()
-                        .map(|p| p.join("workspaces").join(&ws_id).join("scratch"))
-                        .unwrap_or_else(|| {
-                            PathBuf::from("workspaces").join(&ws_id).join("scratch")
-                        });
-                    tx.execute(
-                        "INSERT INTO workspaces (
-                             workspace_id, name, slug, root_dir, scratch_root, default_target_id,
-                             manifest_sha256, is_default, archived, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, 0, 0, ?6, ?7)",
-                        params![
-                            ws_id,
-                            proj.title,
-                            slug,
-                            scratch.to_string_lossy().into_owned(),
-                            DEFAULT_WORKSPACE_TARGET_ID,
-                            proj.created_at,
-                            proj.updated_at,
-                        ],
-                    )?;
-                    report.projects_imported += 1;
-                }
-                ws_id
-            };
-
-            let has_spatial_row: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_spatial_contexts WHERE workspace_id = ?1)",
-                [&target_ws_id],
-                |row| row.get(0),
-            )?;
-            if !has_spatial_row
-                && (proj.aoi_display_name.is_some()
-                    || proj.aoi_bbox_json.is_some()
-                    || proj.aoi_geojson.is_some())
-            {
-                let extra = json!({
-                    "migrated_from_legacy_exp_at": now,
-                    "legacy_project_id": proj.project_id,
-                })
-                .to_string();
-                tx.execute(
-                    "INSERT INTO workspace_spatial_contexts (
-                         workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
-                         time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7)",
-                    params![
-                        target_ws_id,
-                        proj.aoi_display_name.clone().unwrap_or_default(),
-                        proj.aoi_bbox_json,
-                        proj.aoi_geojson,
-                        DEFAULT_BASEMAP_ID,
-                        extra,
-                        proj.updated_at,
-                    ],
-                )?;
-            }
-        }
-
-        // Import every item without any 32-item truncation cap.
-        let mut used_aliases_by_ws: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-        for item in &items {
-            let target_ws_id = if item.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID {
-                default_ws.workspace_id.clone()
-            } else {
-                format!("ws-exp-{}", sanitize_identifier(&item.project_id))
-            };
-            let mount_id = format!("mount-exp-{}", sanitize_identifier(&item.item_id));
-            let exists_mount: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_data_mounts WHERE mount_id = ?1)",
-                [&mount_id],
-                |row| row.get(0),
-            )?;
-            if exists_mount {
-                report.items_skipped_existing += 1;
-                continue;
-            }
-
-            let used = used_aliases_by_ws
-                .entry(target_ws_id.clone())
-                .or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    if let Ok(mut stmt) = tx
-                        .prepare("SELECT alias FROM workspace_data_mounts WHERE workspace_id = ?1")
-                    {
-                        if let Ok(rows) =
-                            stmt.query_map([&target_ws_id], |row| row.get::<_, String>(0))
-                        {
-                            for alias in rows.flatten() {
-                                set.insert(alias);
-                            }
-                        }
-                    }
-                    set
-                });
-            let base_alias = format!("exp_{}", sanitize_alias(&item.task_id));
-            let alias = pick_unique_alias(&base_alias, used);
-            used.insert(alias.clone());
-
-            let uri = normalize_legacy_artifact_uri(&item.primary_artifact_path)?;
-            let note = json!({
-                "legacy_project_id": item.project_id,
-                "legacy_item_id": item.item_id,
-                "task_id": item.task_id,
-                "provider_id": item.provider_id,
-                "dataset_id": item.dataset_id,
-                "task_type": item.task_type,
-                "output_root": item.output_root,
-                "provenance_path": item.provenance_path,
-                "size_bytes": item.size_bytes,
-                "sha256": item.sha256,
-                "bbox_json": item.bbox_json,
-                "license_id": item.license_id,
-                "migrated_from_legacy_exp_at": now,
-            })
-            .to_string();
-
-            tx.execute(
-                "INSERT INTO workspace_data_mounts (
-                     mount_id, workspace_id, alias, uri, access_mode, media_hint, note, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, 'read_only_mount', ?5, ?6, ?7, ?7)",
-                params![
-                    mount_id,
-                    target_ws_id,
-                    alias,
-                    uri,
-                    item.task_type,
-                    note,
-                    item.added_at,
-                ],
-            )?;
-            report.items_imported += 1;
-        }
-
+        let report = import_legacy_experiment_projects_in_tx(
+            &tx,
+            store_parent.as_deref(),
+            &default_ws.workspace_id,
+            legacy_db_path,
+            &now,
+        )?;
+        mark_legacy_experiment_import_completed_tx(&tx, &default_ws.workspace_id, &now)?;
         tx.commit()?;
         Ok(report)
     }
@@ -2034,9 +1861,523 @@ fn mirror_default_spatial_to_legacy_context_tx(
     Ok(())
 }
 
+fn has_legacy_experiment_import_marker(
+    tx: &Transaction<'_>,
+    default_ws_id: &str,
+) -> Result<bool, StoreError> {
+    let extra_raw: Option<String> = tx
+        .query_row(
+            "SELECT extra_context_json FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+            [default_ws_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = extra_raw else {
+        return Ok(false);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(parsed
+        .get(LEGACY_EXPERIMENT_IMPORT_MARKER_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|ts| !ts.trim().is_empty()))
+}
+
+fn mark_legacy_experiment_import_completed_tx(
+    tx: &Transaction<'_>,
+    default_ws_id: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT extra_context_json FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+            [default_ws_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(raw) => {
+            let mut map = match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(obj)) => obj,
+                _ => serde_json::Map::new(),
+            };
+            map.insert(
+                LEGACY_EXPERIMENT_IMPORT_MARKER_KEY.to_owned(),
+                Value::String(now.to_owned()),
+            );
+            let encoded = Value::Object(map).to_string();
+            tx.execute(
+                "UPDATE workspace_spatial_contexts SET extra_context_json = ?1 WHERE workspace_id = ?2",
+                params![encoded, default_ws_id],
+            )?;
+        }
+        None => {
+            let extra = json!({
+                LEGACY_EXPERIMENT_IMPORT_MARKER_KEY: now,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO workspace_spatial_contexts (
+                     workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
+                     time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
+                 ) VALUES (?1, '', NULL, NULL, NULL, ?2, NULL, ?3, ?4)",
+                params![default_ws_id, DEFAULT_BASEMAP_ID, extra, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn import_legacy_experiment_projects_in_tx(
+    tx: &Transaction<'_>,
+    store_parent: Option<&Path>,
+    default_ws_id: &str,
+    legacy_db_path: &Path,
+    now: &str,
+) -> Result<LegacyExperimentImportReport, StoreError> {
+    if !legacy_db_path.is_file() {
+        return Ok(LegacyExperimentImportReport::default());
+    }
+
+    let legacy = Connection::open_with_flags(legacy_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = legacy.busy_timeout(std::time::Duration::from_secs(2));
+    if !table_exists(&legacy, "experiment_projects")? {
+        return Ok(LegacyExperimentImportReport::default());
+    }
+
+    struct LegacyProject {
+        project_id: String,
+        title: String,
+        aoi_display_name: Option<String>,
+        aoi_bbox_json: Option<String>,
+        aoi_geojson: Option<String>,
+        created_at: String,
+        updated_at: String,
+    }
+    struct LegacyItem {
+        item_id: String,
+        project_id: String,
+        task_id: String,
+        provider_id: String,
+        dataset_id: String,
+        task_type: Option<String>,
+        output_root: String,
+        primary_artifact_path: String,
+        provenance_path: Option<String>,
+        size_bytes: i64,
+        sha256: String,
+        bbox_json: Option<String>,
+        license_id: String,
+        added_at: String,
+    }
+
+    let mut report = LegacyExperimentImportReport::default();
+
+    let mut projects: Vec<LegacyProject> = Vec::new();
+    {
+        let mut stmt = legacy.prepare(
+            "SELECT project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at
+             FROM experiment_projects ORDER BY created_at ASC, project_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LegacyProject {
+                project_id: row.get(0)?,
+                title: row.get(1)?,
+                aoi_display_name: row.get(2)?,
+                aoi_bbox_json: row.get(3)?,
+                aoi_geojson: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        for row_res in rows {
+            match row_res {
+                Ok(proj) => projects.push(proj),
+                Err(err) => {
+                    eprintln!(
+                        "[insar-store] warning: skipping unreadable legacy experiment project row: {err}"
+                    );
+                    report.projects_skipped_malformed += 1;
+                }
+            }
+        }
+    }
+
+    let mut items: Vec<LegacyItem> = Vec::new();
+    if table_exists(&legacy, "experiment_project_items")? {
+        let mut stmt = legacy.prepare(
+            "SELECT item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                    output_root, primary_artifact_path, provenance_path, size_bytes,
+                    sha256, bbox_json, license_id, added_at
+             FROM experiment_project_items
+             ORDER BY project_id ASC, added_at ASC, item_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LegacyItem {
+                item_id: row.get(0)?,
+                project_id: row.get(1)?,
+                task_id: row.get(2)?,
+                provider_id: row.get(3)?,
+                dataset_id: row.get(4)?,
+                task_type: row.get(5)?,
+                output_root: row.get(6)?,
+                primary_artifact_path: row.get(7)?,
+                provenance_path: row.get(8)?,
+                size_bytes: row.get(9)?,
+                sha256: row.get(10)?,
+                bbox_json: row.get(11)?,
+                license_id: row.get(12)?,
+                added_at: row.get(13)?,
+            })
+        })?;
+        for row_res in rows {
+            match row_res {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    eprintln!(
+                        "[insar-store] warning: skipping unreadable legacy experiment item row: {err}"
+                    );
+                    report.items_skipped_malformed += 1;
+                }
+            }
+        }
+    }
+    drop(legacy);
+
+    let mut used_slugs: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT slug FROM workspaces")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().map(|s| s.to_ascii_lowercase()).collect()
+    };
+
+    for proj in &projects {
+        if proj.project_id.trim().is_empty()
+            || proj.project_id.chars().any(char::is_control)
+            || proj.title.trim().is_empty()
+            || proj.title.chars().any(char::is_control)
+        {
+            eprintln!(
+                "[insar-store] warning: skipping malformed legacy experiment project row (id={:?})",
+                proj.project_id
+            );
+            report.projects_skipped_malformed += 1;
+            continue;
+        }
+        let safe_title: String = proj.title.trim().chars().take(MAX_NAME_LEN).collect();
+        let safe_created_at =
+            if proj.created_at.trim().is_empty() || proj.created_at.chars().any(char::is_control) {
+                now
+            } else {
+                proj.created_at.trim()
+            };
+        let safe_updated_at =
+            if proj.updated_at.trim().is_empty() || proj.updated_at.chars().any(char::is_control) {
+                safe_created_at
+            } else {
+                proj.updated_at.trim()
+            };
+
+        tx.execute_batch("SAVEPOINT legacy_exp_project")?;
+        let row_result: Result<Option<String>, StoreError> = (|| {
+            let mut newly_inserted_slug: Option<String> = None;
+            let target_ws_id = if proj.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID {
+                default_ws_id.to_owned()
+            } else {
+                let ws_id = format!("ws-exp-{}", sanitize_identifier(&proj.project_id));
+                let exists_ws: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)",
+                    [&ws_id],
+                    |row| row.get(0),
+                )?;
+                if !exists_ws {
+                    let base_slug = format!("exp-{}", sanitize_slug(&proj.project_id));
+                    let slug = pick_unique_slug(&base_slug, &used_slugs);
+                    let scratch = store_parent
+                        .map(|p| p.join("workspaces").join(&ws_id).join("scratch"))
+                        .unwrap_or_else(|| {
+                            PathBuf::from("workspaces").join(&ws_id).join("scratch")
+                        });
+                    tx.execute(
+                        "INSERT INTO workspaces (
+                             workspace_id, name, slug, root_dir, scratch_root, default_target_id,
+                             manifest_sha256, is_default, archived, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, 0, 0, ?6, ?7)",
+                        params![
+                            ws_id,
+                            safe_title,
+                            slug,
+                            scratch.to_string_lossy().into_owned(),
+                            DEFAULT_WORKSPACE_TARGET_ID,
+                            safe_created_at,
+                            safe_updated_at,
+                        ],
+                    )?;
+                    newly_inserted_slug = Some(slug);
+                }
+                ws_id
+            };
+
+            let has_spatial_row: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_spatial_contexts WHERE workspace_id = ?1)",
+                [&target_ws_id],
+                |row| row.get(0),
+            )?;
+            if !has_spatial_row
+                && (proj.aoi_display_name.is_some()
+                    || proj.aoi_bbox_json.is_some()
+                    || proj.aoi_geojson.is_some())
+            {
+                let extra = json!({
+                    "migrated_from_legacy_exp_at": now,
+                    "legacy_project_id": proj.project_id,
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO workspace_spatial_contexts (
+                         workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
+                         time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7)",
+                    params![
+                        target_ws_id,
+                        proj.aoi_display_name.clone().unwrap_or_default(),
+                        proj.aoi_bbox_json,
+                        proj.aoi_geojson,
+                        DEFAULT_BASEMAP_ID,
+                        extra,
+                        safe_updated_at,
+                    ],
+                )?;
+            }
+            Ok(newly_inserted_slug)
+        })();
+        match row_result {
+            Ok(newly_inserted_slug) => {
+                tx.execute_batch("RELEASE SAVEPOINT legacy_exp_project")?;
+                if let Some(slug) = newly_inserted_slug {
+                    used_slugs.insert(slug.to_ascii_lowercase());
+                    report.projects_imported += 1;
+                }
+            }
+            Err(err) => {
+                let _ = tx.execute_batch(
+                    "ROLLBACK TO SAVEPOINT legacy_exp_project; RELEASE SAVEPOINT legacy_exp_project;",
+                );
+                eprintln!(
+                    "[insar-store] warning: skipping malformed legacy experiment project {}: {err}",
+                    proj.project_id
+                );
+                report.projects_skipped_malformed += 1;
+            }
+        }
+    }
+
+    // Import every valid item without any 32-item truncation cap.
+    let mut used_aliases_by_ws: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    for item in &items {
+        if item.item_id.trim().is_empty() || item.item_id.chars().any(char::is_control) {
+            eprintln!(
+                "[insar-store] warning: skipping malformed legacy experiment item row (id={:?})",
+                item.item_id
+            );
+            report.items_skipped_malformed += 1;
+            continue;
+        }
+
+        let uri = match normalize_legacy_artifact_uri(&item.primary_artifact_path) {
+            Ok(uri) => uri,
+            Err(err) => {
+                eprintln!(
+                    "[insar-store] warning: skipping malformed legacy experiment item {} ({:?}): {err}",
+                    item.item_id, item.primary_artifact_path
+                );
+                report.items_skipped_malformed += 1;
+                continue;
+            }
+        };
+
+        let candidate_ws_id = if item.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID
+            || item.project_id.trim().is_empty()
+            || item.project_id.chars().any(char::is_control)
+        {
+            default_ws_id.to_owned()
+        } else {
+            format!("ws-exp-{}", sanitize_identifier(&item.project_id))
+        };
+        let ws_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)",
+            [&candidate_ws_id],
+            |row| row.get(0),
+        )?;
+        let target_ws_id = if ws_exists {
+            candidate_ws_id
+        } else {
+            // Preserve orphaned legacy items under the default workspace rather
+            // than tripping workspace_data_mounts foreign-key checks.
+            default_ws_id.to_owned()
+        };
+
+        let mount_id = format!("mount-exp-{}", sanitize_identifier(&item.item_id));
+        let exists_mount: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_data_mounts WHERE mount_id = ?1)",
+            [&mount_id],
+            |row| row.get(0),
+        )?;
+        if exists_mount {
+            report.items_skipped_existing += 1;
+            continue;
+        }
+
+        let safe_added_at =
+            if item.added_at.trim().is_empty() || item.added_at.chars().any(char::is_control) {
+                now
+            } else {
+                item.added_at.trim()
+            };
+
+        let used = used_aliases_by_ws
+            .entry(target_ws_id.clone())
+            .or_insert_with(|| {
+                let mut set = HashSet::new();
+                if let Ok(mut stmt) =
+                    tx.prepare("SELECT alias FROM workspace_data_mounts WHERE workspace_id = ?1")
+                {
+                    if let Ok(rows) = stmt.query_map([&target_ws_id], |row| row.get::<_, String>(0))
+                    {
+                        for alias in rows.flatten() {
+                            set.insert(alias);
+                        }
+                    }
+                }
+                set
+            });
+        let base_alias = format!("exp_{}", sanitize_alias(&item.task_id));
+        let alias = pick_unique_alias(&base_alias, used);
+
+        let note = json!({
+            "legacy_project_id": item.project_id,
+            "legacy_item_id": item.item_id,
+            "task_id": item.task_id,
+            "provider_id": item.provider_id,
+            "dataset_id": item.dataset_id,
+            "task_type": item.task_type,
+            "output_root": item.output_root,
+            "provenance_path": item.provenance_path,
+            "size_bytes": item.size_bytes,
+            "sha256": item.sha256,
+            "bbox_json": item.bbox_json,
+            "license_id": item.license_id,
+            "migrated_from_legacy_exp_at": now,
+        })
+        .to_string();
+
+        tx.execute_batch("SAVEPOINT legacy_exp_item")?;
+        let insert_res = tx.execute(
+            "INSERT INTO workspace_data_mounts (
+                 mount_id, workspace_id, alias, uri, access_mode, media_hint, note, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'read_only_mount', ?5, ?6, ?7, ?7)",
+            params![
+                mount_id,
+                target_ws_id,
+                alias,
+                uri,
+                item.task_type,
+                note,
+                safe_added_at,
+            ],
+        );
+        match insert_res {
+            Ok(_) => {
+                tx.execute_batch("RELEASE SAVEPOINT legacy_exp_item")?;
+                used.insert(alias);
+                report.items_imported += 1;
+            }
+            Err(err) => {
+                let _ = tx.execute_batch(
+                    "ROLLBACK TO SAVEPOINT legacy_exp_item; RELEASE SAVEPOINT legacy_exp_item;",
+                );
+                eprintln!(
+                    "[insar-store] warning: skipping malformed legacy experiment item {}: {err}",
+                    item.item_id
+                );
+                report.items_skipped_malformed += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsPathClassification<'a> {
+    Local(&'a str),
+    Unc,
+    DeviceNamespace,
+}
+
+fn classify_and_strip_windows_verbatim(raw: &str) -> WindowsPathClassification<'_> {
+    // Handle Windows verbatim UNC prefix: `\\?\UNC\...` or `//?/UNC/...` (case-insensitive UNC).
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 4
+            && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(rest_bytes[3], b'\\' | b'/')
+        {
+            return WindowsPathClassification::Unc;
+        }
+        // Verbatim drive path: `\\?\C:\...` or `\\?\C:` or `//?/C:/...`.
+        if rest_bytes.len() >= 2
+            && rest_bytes[0].is_ascii_alphabetic()
+            && rest_bytes[1] == b':'
+            && (rest_bytes.len() == 2 || matches!(rest_bytes[2], b'\\' | b'/'))
+        {
+            return WindowsPathClassification::Local(rest);
+        }
+        return WindowsPathClassification::DeviceNamespace;
+    }
+    if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
+        return WindowsPathClassification::DeviceNamespace;
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return WindowsPathClassification::Unc;
+    }
+    WindowsPathClassification::Local(raw)
+}
+
+fn strip_windows_verbatim_path_buf(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    match classify_and_strip_windows_verbatim(&raw) {
+        WindowsPathClassification::Local(stripped) if stripped.len() != raw.len() => {
+            PathBuf::from(stripped)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+fn percent_encode_file_uri_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.' | '~' | ':') {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
 fn default_scratch_root_for_store_path(store_path: Option<&Path>) -> PathBuf {
     match store_path.and_then(Path::parent) {
-        Some(parent) if !parent.as_os_str().is_empty() => parent
+        Some(parent) if !parent.as_os_str().is_empty() => strip_windows_verbatim_path_buf(parent)
             .join("workspaces")
             .join(DEFAULT_WORKSPACE_ID)
             .join("scratch"),
@@ -2047,14 +2388,17 @@ fn default_scratch_root_for_store_path(store_path: Option<&Path>) -> PathBuf {
 }
 
 fn local_path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with("file://") {
-        return raw;
-    }
-    if raw.starts_with('/') {
-        format!("file://{raw}")
+    let raw_str = path.to_string_lossy();
+    let stripped = match classify_and_strip_windows_verbatim(&raw_str) {
+        WindowsPathClassification::Local(s) => s,
+        _ => raw_str.as_ref(),
+    };
+    let raw = stripped.replace('\\', "/");
+    let encoded = percent_encode_file_uri_path(&raw);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{raw}")
+        format!("file:///{encoded}")
     }
 }
 
@@ -2209,35 +2553,106 @@ fn reject_encoded_controls_uri(input: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn reject_encoded_and_traversal_uri(path: &str) -> Result<(), StoreError> {
-    reject_encoded_controls_uri(path)?;
-    for seg in path.split(['/', '\\']) {
-        let bytes = seg.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) = (uri_hex_val(bytes[i + 1]), uri_hex_val(bytes[i + 2]))
-                {
-                    let decoded = (hi << 4) | lo;
-                    if decoded <= 0x1F || decoded == 0x7F || decoded == b'/' || decoded == b'\\' {
-                        return Err(StoreError::invalid(
-                            "workspace mount uri contains percent-encoded control or separator character",
-                        ));
-                    }
-                    out.push(decoded);
-                    i += 3;
-                    continue;
-                }
+fn strict_percent_decode_file_uri_segment(seg: &str) -> Result<String, StoreError> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(StoreError::invalid(
+                    "file mount uri contains malformed percent-encoding escape",
+                ));
             }
-            out.push(bytes[i]);
-            i += 1;
+            let (Some(hi), Some(lo)) = (uri_hex_val(bytes[i + 1]), uri_hex_val(bytes[i + 2]))
+            else {
+                return Err(StoreError::invalid(
+                    "file mount uri contains malformed percent-encoding escape",
+                ));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded <= 0x1F || decoded == 0x7F || decoded == b'/' || decoded == b'\\' {
+                return Err(StoreError::invalid(
+                    "workspace mount uri contains percent-encoded control or separator character",
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+            continue;
         }
-        if String::from_utf8_lossy(&out) == ".." {
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).map_err(|_| {
+        StoreError::invalid("file mount uri percent-decoded path is not valid UTF-8")
+    })?;
+    if decoded.chars().any(char::is_control) {
+        return Err(StoreError::invalid(
+            "file mount uri decoded path contains control characters",
+        ));
+    }
+    if decoded == ".." {
+        return Err(StoreError::invalid(
+            "workspace mount uri must not contain path traversal segments",
+        ));
+    }
+    Ok(decoded)
+}
+
+fn decode_valid_uri_percent_once(seg: &str) -> Result<(String, bool), StoreError> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (uri_hex_val(bytes[i + 1]), uri_hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded <= 0x1F || decoded == 0x7F || decoded == b'/' || decoded == b'\\' {
+                    return Err(StoreError::invalid(
+                        "workspace mount uri contains percent-encoded control or separator character",
+                    ));
+                }
+                out.push(decoded);
+                changed = true;
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Ok((String::from_utf8_lossy(&out).into_owned(), changed))
+}
+
+fn reject_encoded_and_traversal_uri_segment(seg: &str) -> Result<(), StoreError> {
+    if seg == ".." {
+        return Err(StoreError::invalid(
+            "workspace mount uri must not contain path traversal segments",
+        ));
+    }
+    let mut current = seg.to_owned();
+    for _ in 0..MAX_URI_DECODE_SECURITY_ROUNDS {
+        let (next, changed) = decode_valid_uri_percent_once(&current)?;
+        if next == ".." {
             return Err(StoreError::invalid(
                 "workspace mount uri must not contain path traversal segments",
             ));
         }
+        if !changed {
+            return Ok(());
+        }
+        current = next;
+    }
+    Err(StoreError::invalid(
+        "workspace mount uri contains excessive nested percent-encoding",
+    ))
+}
+
+fn reject_encoded_and_traversal_uri(path: &str) -> Result<(), StoreError> {
+    reject_encoded_controls_uri(path)?;
+    for seg in path.split(['/', '\\']) {
+        reject_encoded_and_traversal_uri_segment(seg)?;
     }
     Ok(())
 }
@@ -2276,6 +2691,18 @@ fn validate_mount_uri(raw: &str) -> Result<&str, StoreError> {
             ));
         }
         reject_encoded_and_traversal_uri(&normalized)?;
+        let mut decoded_segments = Vec::new();
+        for seg in normalized.split('/') {
+            let decoded = strict_percent_decode_file_uri_segment(seg)?;
+            reject_encoded_and_traversal_uri_segment(&decoded)?;
+            decoded_segments.push(decoded);
+        }
+        let decoded_path = decoded_segments.join("/");
+        if decoded_path.starts_with("//") || decoded_path == "/" || decoded_path.trim().is_empty() {
+            return Err(StoreError::invalid(
+                "file mount uri must not use UNC/remote paths or be empty",
+            ));
+        }
         return Ok(trimmed);
     }
     let without_frag = rest.split('#').next().unwrap_or(rest);
@@ -2330,10 +2757,75 @@ fn validate_mount_uri(raw: &str) -> Result<&str, StoreError> {
 
 fn normalize_legacy_artifact_uri(raw_path: &str) -> Result<String, StoreError> {
     let trimmed = validate_non_empty_text(raw_path, "legacy artifact path", MAX_URI_LEN)?;
-    let normalized = trimmed.replace('\\', "/");
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "file" {
+            validate_mount_uri(trimmed)?;
+            let path_part = if let Some(stripped) = rest.strip_prefix("localhost/") {
+                format!("/{stripped}")
+            } else {
+                rest.to_owned()
+            };
+            let normalized = path_part.replace('\\', "/");
+            let mut decoded_segments = Vec::new();
+            for seg in normalized.split('/') {
+                decoded_segments.push(strict_percent_decode_file_uri_segment(seg)?);
+            }
+            let decoded_path = decoded_segments.join("/");
+            let decoded_bytes = decoded_path.as_bytes();
+            let clean_local = if decoded_bytes.len() == 3
+                && decoded_bytes[0] == b'/'
+                && decoded_bytes[1].is_ascii_alphabetic()
+                && decoded_bytes[2] == b':'
+            {
+                format!("{}/", &decoded_path[1..])
+            } else if decoded_bytes.len() >= 4
+                && decoded_bytes[0] == b'/'
+                && decoded_bytes[1].is_ascii_alphabetic()
+                && decoded_bytes[2] == b':'
+                && decoded_bytes[3] == b'/'
+            {
+                decoded_path[1..].to_owned()
+            } else {
+                decoded_path
+            };
+            let canonical = local_path_to_file_uri(Path::new(&clean_local));
+            validate_mount_uri(&canonical)?;
+            return Ok(canonical);
+        }
+        validate_mount_uri(trimmed)?;
+        return Ok(trimmed.to_owned());
+    }
+
+    let stripped = match classify_and_strip_windows_verbatim(trimmed) {
+        WindowsPathClassification::Local(local) => local,
+        WindowsPathClassification::Unc => {
+            return Err(StoreError::invalid(
+                "legacy artifact path must not use a UNC share path",
+            ));
+        }
+        WindowsPathClassification::DeviceNamespace => {
+            return Err(StoreError::invalid(
+                "legacy artifact path must not use a Windows device namespace path",
+            ));
+        }
+    };
+
+    let normalized = stripped.replace('\\', "/");
     let is_abs = normalized.starts_with('/');
+    let bytes = normalized.as_bytes();
+    let (win_drive, rest) = if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        (Some(&normalized[..2]), &normalized[2..])
+    } else {
+        (None, normalized.as_str())
+    };
+
     let mut stack: Vec<&str> = Vec::new();
-    for seg in normalized.split('/') {
+    for seg in rest.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -2347,14 +2839,24 @@ fn normalize_legacy_artifact_uri(raw_path: &str) -> Result<String, StoreError> {
         }
         stack.push(seg);
     }
-    if stack.is_empty() {
-        return Err(StoreError::invalid("legacy artifact path is empty"));
-    }
-    let clean = if is_abs {
-        format!("/{}", stack.join("/"))
+
+    let clean = if let Some(drive) = win_drive {
+        if stack.is_empty() {
+            format!("{drive}/")
+        } else {
+            format!("{drive}/{}", stack.join("/"))
+        }
     } else {
-        stack.join("/")
+        if stack.is_empty() {
+            return Err(StoreError::invalid("legacy artifact path is empty"));
+        }
+        if is_abs {
+            format!("/{}", stack.join("/"))
+        } else {
+            stack.join("/")
+        }
     };
+
     let uri = local_path_to_file_uri(Path::new(&clean));
     validate_mount_uri(&uri)?;
     Ok(uri)
@@ -2657,4 +3159,94 @@ fn parse_toml_time_range(raw: &str) -> Result<WorkspaceManifestTimeRange, StoreE
         start: start.ok_or_else(|| StoreError::invalid("spatial.time_range missing start"))?,
         end: end.ok_or_else(|| StoreError::invalid("spatial.time_range missing end"))?,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn local_path_to_file_uri_percent_encodes_cjk_spaces_and_special_chars() {
+        assert_eq!(
+            local_path_to_file_uri(Path::new(
+                "/mnt/researcher/林芝滑坡研究区/My EO Research/data#1?v=2_100%.tif"
+            )),
+            "file:///mnt/researcher/%E6%9E%97%E8%8A%9D%E6%BB%91%E5%9D%A1%E7%A0%94%E7%A9%B6%E5%8C%BA/My%20EO%20Research/data%231%3Fv%3D2_100%25.tif"
+        );
+        assert_eq!(
+            local_path_to_file_uri(Path::new(r"\\?\C:\科研\武汉 2026\dem.tif")),
+            "file:///C:/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026/dem.tif"
+        );
+    }
+
+    #[test]
+    fn normalize_legacy_artifact_uri_strips_windows_verbatim_and_rejects_unc_and_traversal() {
+        assert_eq!(
+            normalize_legacy_artifact_uri(r"\\?\C:\科研\武汉 2026\scene.tif").unwrap(),
+            "file:///C:/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026/scene.tif"
+        );
+        assert_eq!(
+            normalize_legacy_artifact_uri(r"//?/D:/My Research/sub/../dem.tif").unwrap(),
+            "file:///D:/My%20Research/dem.tif"
+        );
+        assert_eq!(
+            normalize_legacy_artifact_uri("file:///mnt/researcher/My Research/林芝.tif").unwrap(),
+            "file:///mnt/researcher/My%20Research/%E6%9E%97%E8%8A%9D.tif"
+        );
+        assert_eq!(
+            normalize_legacy_artifact_uri(
+                "file:///mnt/researcher/My%20Research/%E6%9E%97%E8%8A%9D.tif"
+            )
+            .unwrap(),
+            "file:///mnt/researcher/My%20Research/%E6%9E%97%E8%8A%9D.tif"
+        );
+        // Must reject UNC, verbatim UNC, device paths, and drive-root escape.
+        for bad in [
+            r"\\?\UNC\server\share\scene.tif",
+            r"//?/UNC/server/share/scene.tif",
+            r"\\server\share\scene.tif",
+            r"\\.\PhysicalDrive0",
+            r"C:\..\Windows\evil.tif",
+            "../../escape.tif",
+            "   ",
+        ] {
+            assert!(
+                normalize_legacy_artifact_uri(bad).is_err(),
+                "expected rejection for legacy artifact path: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_mount_uri_rejects_double_encoded_traversal_and_malformed_percent() {
+        for bad in [
+            "file:///safe/%252e%252e/etc/passwd",
+            "file:///safe/%252fetc/passwd",
+            "file:///safe/%2500.tif",
+            "file:///safe/bad%2.tif",
+            "file:///safe/bad%ZZ.tif",
+            "file:///safe/%FF%FE.tif",
+        ] {
+            assert!(
+                validate_mount_uri(bad).is_err(),
+                "expected rejection for mount URI: {bad}"
+            );
+        }
+        assert!(validate_mount_uri("file:///safe/report_100%25.tif").is_ok());
+        assert!(
+            validate_mount_uri("file:///C:/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026/data")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn migrate_v46_to_v47_in_memory_does_not_fail_or_create_relative_dir() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        migrate_v46_to_v47(&tx, None).unwrap();
+        verify_workspace_schema(&tx).unwrap();
+        tx.commit().unwrap();
+    }
 }

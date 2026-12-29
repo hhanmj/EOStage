@@ -7,8 +7,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use insar_application_service::{
@@ -139,6 +139,207 @@ impl ExternalTaskSnapshot {
             total_bytes,
             bps,
         );
+    }
+
+    fn enter_verifying(&self, bytes_completed: u64) {
+        if bytes_completed > 0 {
+            // Reporting `bytes_completed == total_bytes > 0` with `0.0 B/s`
+            // immediately transitions Download Center's active item & task
+            // state into `"校验中"` before local SHA-256 / archive validation runs.
+            self.report_progress(bytes_completed, Some(bytes_completed), 0.0);
+        }
+    }
+}
+
+/// Lifecycle phase emitted by [`download_direct_validated_inner`] for telemetry
+/// and verify-slot handoff observability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectBridgeTransferPhase {
+    Downloading,
+    Verifying,
+    Completed,
+}
+
+impl DirectBridgeTransferPhase {
+    #[allow(dead_code)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+const DEFAULT_DIRECT_BRIDGE_MAX_NETWORK_SLOTS: usize = 4;
+
+fn max_verifying_slots_for_concurrency(max_network: usize) -> usize {
+    // Matches `VerifySlotState::max_verifying_for_concurrency` in insar-download:
+    // keep at least 2 concurrent verify slots so disk hashing never starves
+    // queued network transfers while bounding peak disk I/O.
+    max_network.max(2)
+}
+
+#[derive(Debug, Default)]
+struct DirectBridgeSlotInner {
+    active_network: usize,
+    active_verifying: usize,
+}
+
+/// Two-phase concurrency gate separating active HTTP network transfers from
+/// local disk verification (SHA-256 / NetCDF / ZIP / GeoTIFF validation).
+///
+/// Resource acquisition is strictly acyclic: a caller MUST drop its
+/// [`NetworkSlotGuard`] before acquiring a [`VerifySlotGuard`], so no thread
+/// ever holds both permits simultaneously and queued network scenes can begin
+/// immediately when an active scene enters `"verifying"`.
+pub(crate) struct DirectBridgeSlotGate {
+    max_network: usize,
+    max_verifying: usize,
+    state: Mutex<DirectBridgeSlotInner>,
+    cvar: Condvar,
+}
+
+impl DirectBridgeSlotGate {
+    pub(crate) fn global() -> &'static Arc<Self> {
+        static GLOBAL: OnceLock<Arc<DirectBridgeSlotGate>> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            Self::new(
+                DEFAULT_DIRECT_BRIDGE_MAX_NETWORK_SLOTS,
+                max_verifying_slots_for_concurrency(DEFAULT_DIRECT_BRIDGE_MAX_NETWORK_SLOTS),
+            )
+        })
+    }
+
+    pub(crate) fn new(max_network: usize, max_verifying: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_network: max_network.max(1),
+            max_verifying: max_verifying.max(1),
+            state: Mutex::new(DirectBridgeSlotInner::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.active_network, guard.active_verifying)
+    }
+
+    fn acquire_network_slot(
+        self: &Arc<Self>,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> Result<NetworkSlotGuard, DirectTransferError> {
+        loop {
+            // Evaluate control state strictly OUTSIDE `self.state` so the global
+            // slot gate mutex remains a nanosecond leaf lock and never nests
+            // with ApplicationService / SQLite locks.
+            if cancelled() {
+                return Err(DirectTransferError {
+                    code: "CANCELLED".to_owned(),
+                    reason_zh: "下载已取消".to_owned(),
+                    retryable: false,
+                    cancelled: true,
+                    paused: false,
+                    http_status: None,
+                    bytes_written: 0,
+                });
+            }
+            if paused() {
+                return Err(DirectTransferError {
+                    code: "PAUSED".to_owned(),
+                    reason_zh: "下载已暂停".to_owned(),
+                    retryable: false,
+                    cancelled: false,
+                    paused: true,
+                    http_status: None,
+                    bytes_written: 0,
+                });
+            }
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.active_network < self.max_network {
+                let mut guard = guard;
+                guard.active_network += 1;
+                return Ok(NetworkSlotGuard {
+                    gate: Arc::clone(self),
+                });
+            }
+            let (next_guard, _) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(next_guard);
+        }
+    }
+
+    /// Acquires a bounded local verification slot. Intentionally does NOT abort
+    /// on `paused()` because `DirectTransferFacade` deletes the 100%-downloaded
+    /// staging file if the validator returns `Err(_)`.
+    fn acquire_verify_slot(
+        self: &Arc<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<VerifySlotGuard, ()> {
+        loop {
+            // Check cancellation outside `self.state` so the gate mutex stays a leaf lock.
+            if cancelled() {
+                return Err(());
+            }
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.active_verifying < self.max_verifying {
+                let mut guard = guard;
+                guard.active_verifying += 1;
+                return Ok(VerifySlotGuard {
+                    gate: Arc::clone(self),
+                });
+            }
+            let (next_guard, _) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(next_guard);
+        }
+    }
+}
+
+struct NetworkSlotGuard {
+    gate: Arc<DirectBridgeSlotGate>,
+}
+
+impl Drop for NetworkSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_network = guard.active_network.saturating_sub(1);
+        self.gate.cvar.notify_all();
+    }
+}
+
+struct VerifySlotGuard {
+    gate: Arc<DirectBridgeSlotGate>,
+}
+
+impl Drop for VerifySlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_verifying = guard.active_verifying.saturating_sub(1);
+        self.gate.cvar.notify_all();
     }
 }
 
@@ -367,6 +568,32 @@ fn download_direct_validated_inner<'a, F>(
 where
     F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
 {
+    download_direct_validated_with_slot_gate(
+        params,
+        auth,
+        resign_url,
+        url_allowlist,
+        redirect_host_allowlist,
+        DirectBridgeSlotGate::global(),
+        &|_| {},
+        validator,
+    )
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn download_direct_validated_with_slot_gate<'a, F>(
+    params: DirectBridgeParams<'_>,
+    auth: &TransferAuth,
+    resign_url: Option<Box<dyn FnOnce() -> Result<String, String> + 'a>>,
+    url_allowlist: Option<HostAllowlistFn>,
+    redirect_host_allowlist: Option<HostAllowlistFn>,
+    slot_gate: &Arc<DirectBridgeSlotGate>,
+    on_phase: &(dyn Fn(DirectBridgeTransferPhase) + Sync),
+    validator: F,
+) -> Result<DirectTransferResult, DirectTransferError>
+where
+    F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
+{
     let effective_allow_loopback = check_host_allowlist(
         params.app_data_dir,
         params.url,
@@ -395,6 +622,33 @@ where
     let meta_path = ext_snapshot
         .as_ref()
         .and_then(ExternalTaskSnapshot::meta_path);
+
+    let ext_for_cancel = ext_snapshot.clone();
+    let ext_for_pause = ext_snapshot.clone();
+    let cancelled = move || {
+        if params
+            .cancel_flag
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return true;
+        }
+        ext_for_cancel
+            .as_ref()
+            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Cancelled)
+    };
+    let paused = move || {
+        ext_for_pause
+            .as_ref()
+            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Paused)
+    };
+
+    // Acquire an active network transfer slot before touching disk/network.
+    // The guard is moved into `wrapped_validator` and explicitly dropped before
+    // local SHA-256 / archive verification so the next queued scene can start
+    // downloading immediately while this scene verifies.
+    let network_guard = slot_gate.acquire_network_slot(&cancelled, &paused)?;
+    on_phase(DirectBridgeTransferPhase::Downloading);
+
     if let Some(mp) = meta_path.as_deref() {
         if let Some(parent) = mp.parent() {
             if fs::create_dir_all(parent).is_ok() {
@@ -448,27 +702,11 @@ where
             accepted_poll_timeout: Duration::from_secs(600),
         }));
 
-    let ext_for_cancel = ext_snapshot.clone();
-    let ext_for_pause = ext_snapshot.clone();
-    let cancelled = move || {
-        if params
-            .cancel_flag
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            return true;
-        }
-        ext_for_cancel
-            .as_ref()
-            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Cancelled)
-    };
-    let paused = move || {
-        ext_for_pause
-            .as_ref()
-            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Paused)
-    };
-
+    let last_observed_bytes = Arc::new(AtomicU64::new(0));
+    let last_observed_for_progress = Arc::clone(&last_observed_bytes);
     let mut last_progress_push = Instant::now() - Duration::from_secs(1);
     let mut progress_cb = |p: insar_download::DirectTransferProgress| {
+        last_observed_for_progress.store(p.bytes_completed, Ordering::Relaxed);
         if let Some(ref snap) = ext_snapshot {
             if p.stalled || last_progress_push.elapsed() >= Duration::from_millis(250) {
                 snap.report_progress(p.bytes_completed, p.total_bytes, p.bytes_per_second);
@@ -478,7 +716,45 @@ where
     };
 
     let context_tag = params.context_tag;
-    let wrapped_validator = |staging_file_path: &Path| -> Result<(), String> {
+    let expected_size = params.expected_size;
+    let ext_for_verify = ext_snapshot.clone();
+    let slot_gate_for_verify = Arc::clone(slot_gate);
+    let verify_cancelled = Arc::new(AtomicBool::new(false));
+    let verify_cancelled_flag = Arc::clone(&verify_cancelled);
+    let cancelled_ref: &dyn Fn() -> bool = &cancelled;
+    let wrapped_validator = move |staging_file_path: &Path| -> Result<(), String> {
+        // 1. Hand off the network concurrency slot BEFORE local hashing/validation
+        //    so the next queued scene begins downloading immediately.
+        drop(network_guard);
+
+        // 2. Emit `"verifying"` / EnterVerifying telemetry immediately so Download
+        //    Center renders `"校验中"` instead of stalling at `100% / 0 B/s`.
+        on_phase(DirectBridgeTransferPhase::Verifying);
+        if let Some(ref snap) = ext_for_verify {
+            let staged_bytes = fs::metadata(staging_file_path)
+                .ok()
+                .map(|m| m.len())
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    let seen = last_observed_bytes.load(Ordering::Relaxed);
+                    (seen > 0).then_some(seen)
+                })
+                .or_else(|| expected_size.filter(|&n| n > 0));
+            if let Some(bytes) = staged_bytes {
+                snap.enter_verifying(bytes);
+            }
+        }
+
+        // 3. Acquire a bounded local verification permit (never holding network
+        //    and verify slots concurrently -> acyclic / deadlock-free).
+        let _verify_guard = match slot_gate_for_verify.acquire_verify_slot(cancelled_ref) {
+            Ok(guard) => guard,
+            Err(()) => {
+                verify_cancelled_flag.store(true, Ordering::Release);
+                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
+            }
+        };
+
         let mut f = fs::OpenOptions::new()
             .read(true)
             .open(staging_file_path)
@@ -506,8 +782,23 @@ where
             wrapped_validator,
         ),
     };
+    let res = match res {
+        Err(err) if verify_cancelled.load(Ordering::Acquire) && !err.cancelled => {
+            Err(DirectTransferError {
+                code: "CANCELLED".to_owned(),
+                reason_zh: "下载已取消".to_owned(),
+                retryable: false,
+                cancelled: true,
+                paused: false,
+                http_status: None,
+                bytes_written: err.bytes_written,
+            })
+        }
+        other => other,
+    };
     match &res {
         Ok(done) => {
+            on_phase(DirectBridgeTransferPhase::Completed);
             if let Some(ref snap) = ext_snapshot {
                 snap.report_progress(done.bytes_written, Some(done.bytes_written), 0.0);
             }
@@ -650,6 +941,365 @@ mod tests {
         .expect_err("cancelled flag must return cancelled error");
         assert!(err.cancelled);
         assert!(format_direct_error("TEST_CLEANUP", err).contains("EXTERNAL_DOWNLOAD_CANCELLED"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn spawn_single_response_http_server(payload: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            for stream_res in listener.incoming().take(4) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut stream, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    continue;
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+                break;
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn verify_slot_decoupling_releases_network_slot_and_emits_verifying_telemetry_before_validator()
+    {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_verify_slot_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let db_path = tmp.join("tasks.sqlite3");
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+
+        let payload1 = vec![0x5Au8; 4096];
+        let payload2 = vec![0xA5u8; 2048];
+        let addr1 = spawn_single_response_http_server(payload1.clone());
+        let addr2 = spawn_single_response_http_server(payload2.clone());
+
+        let reqs = vec![
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "swot_l2_hr_pixc".to_owned(),
+                provider_label: "NASA PO.DAAC".to_owned(),
+                item_id: "SWOT_SCENE_1".to_owned(),
+                display_name: "SWOT_SCENE_1.nc".to_owned(),
+                acquisition_datetime: None,
+                bbox: None,
+                output_root: tmp.clone(),
+                estimated_bytes: payload1.len() as u64,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "swot_l2_hr_pixc".to_owned(),
+                provider_label: "NASA PO.DAAC".to_owned(),
+                item_id: "SWOT_SCENE_2".to_owned(),
+                display_name: "SWOT_SCENE_2.nc".to_owned(),
+                acquisition_datetime: None,
+                bbox: None,
+                output_root: tmp.clone(),
+                estimated_bytes: payload2.len() as u64,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
+                band: None,
+                product_level: None,
+                cache_key: None,
+                mosaic_adjacent_frames: false,
+            },
+        ];
+        let recorded = service
+            .record_pending_external_download_batch(&reqs)
+            .expect("record 2-scene batch");
+        let task_id = recorded.task_id;
+
+        // Strictly 1 network slot and 2 verify slots: scene 2 can ONLY start
+        // downloading over HTTP if scene 1 releases its network slot BEFORE
+        // entering its blocking validator!
+        let gate = DirectBridgeSlotGate::new(1, 2);
+        let (tx_verify_entered, rx_verify_entered) = std::sync::mpsc::channel::<()>();
+        let (tx_scene2_entered_verify, rx_scene2_entered_verify) = std::sync::mpsc::channel::<()>();
+
+        let phases_1 = Arc::new(Mutex::new(Vec::<DirectBridgeTransferPhase>::new()));
+        let phases_2 = Arc::new(Mutex::new(Vec::<DirectBridgeTransferPhase>::new()));
+
+        let tmp1 = tmp.clone();
+        let svc1 = Arc::clone(&service);
+        let task_id_1 = task_id.clone();
+        let gate1 = Arc::clone(&gate);
+        let phases_1_cb = Arc::clone(&phases_1);
+        let expected_len_1 = payload1.len() as u64;
+        let t1 = thread::spawn(move || {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&svc1),
+                "swot_l2_hr_pixc".to_owned(),
+                task_id_1.clone(),
+                "SWOT_SCENE_1".to_owned(),
+                tmp1.clone(),
+            );
+            let dest = tmp1.join("scene1.nc");
+            let on_phase = move |phase: DirectBridgeTransferPhase| {
+                phases_1_cb.lock().unwrap().push(phase);
+            };
+            download_direct_validated_with_slot_gate(
+                DirectBridgeParams {
+                    app_data_dir: &tmp1,
+                    url: &format!("http://{addr1}/scene1.nc"),
+                    dest: &dest,
+                    domain_profile: DomainProfile::AsfEarthdata,
+                    max_bytes: 1024 * 1024,
+                    expected_size: Some(expected_len_1),
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: true,
+                    timeout_secs: 30,
+                    context_tag: "SWOT_TEST_1",
+                    host_allowlist_fn: None,
+                    cancel_flag: None,
+                },
+                &TransferAuth::None,
+                None,
+                None,
+                None,
+                &gate1,
+                &on_phase,
+                |_, _| {
+                    // While inside validator, scene 1 must already have emitted
+                    // `"verifying"` telemetry (`active_bytes == total && 0 B/s`)
+                    // and hold a verify slot (not the network slot).
+                    let (_, active_verify) = gate1.snapshot();
+                    assert!(active_verify >= 1, "expected verify slot held during validator");
+                    let overview = svc1.task_overview().expect("task overview during verify");
+                    let row = overview
+                        .queue
+                        .iter()
+                        .find(|t| t.task_id == task_id_1)
+                        .expect("task visible in overview");
+                    assert_eq!(row.active_bytes, expected_len_1);
+                    assert_eq!(row.bytes_per_second, 0.0);
+
+                    tx_verify_entered.send(()).unwrap();
+                    // Wait for scene 2 to acquire the freed network slot and finish
+                    // its network transfer while scene 1 is STILL validating!
+                    rx_scene2_entered_verify
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("scene 2 must download concurrently while scene 1 verifies (no deadlock)");
+                    Ok(())
+                },
+            )
+            .expect("scene 1 transfer must succeed")
+        });
+
+        // Wait until scene 1 is actively blocked inside its validator.
+        rx_verify_entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("scene 1 must enter validator");
+
+        let tmp2 = tmp.clone();
+        let svc2 = Arc::clone(&service);
+        let task_id_2 = task_id.clone();
+        let gate2 = Arc::clone(&gate);
+        let phases_2_cb = Arc::clone(&phases_2);
+        let expected_len_2 = payload2.len() as u64;
+        let t2 = thread::spawn(move || {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&svc2),
+                "swot_l2_hr_pixc".to_owned(),
+                task_id_2,
+                "SWOT_SCENE_2".to_owned(),
+                tmp2.clone(),
+            );
+            let dest = tmp2.join("scene2.nc");
+            let on_phase = move |phase: DirectBridgeTransferPhase| {
+                phases_2_cb.lock().unwrap().push(phase);
+            };
+            download_direct_validated_with_slot_gate(
+                DirectBridgeParams {
+                    app_data_dir: &tmp2,
+                    url: &format!("http://{addr2}/scene2.nc"),
+                    dest: &dest,
+                    domain_profile: DomainProfile::AsfEarthdata,
+                    max_bytes: 1024 * 1024,
+                    expected_size: Some(expected_len_2),
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: true,
+                    timeout_secs: 30,
+                    context_tag: "SWOT_TEST_2",
+                    host_allowlist_fn: None,
+                    cancel_flag: None,
+                },
+                &TransferAuth::None,
+                None,
+                None,
+                None,
+                &gate2,
+                &on_phase,
+                |_, _| {
+                    // Scene 2 finished downloading over the freed network slot
+                    // and entered verification while scene 1 was still verifying!
+                    let _ = tx_scene2_entered_verify.send(());
+                    Ok(())
+                },
+            )
+            .expect("scene 2 transfer must succeed")
+        });
+
+        let res1 = t1.join().expect("thread 1 join");
+        let res2 = t2.join().expect("thread 2 join");
+        assert_eq!(res1.bytes_written, payload1.len() as u64);
+        assert_eq!(res2.bytes_written, payload2.len() as u64);
+        assert_eq!(
+            *phases_1.lock().unwrap(),
+            vec![
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Completed,
+            ]
+        );
+        assert_eq!(
+            *phases_2.lock().unwrap(),
+            vec![
+                DirectBridgeTransferPhase::Downloading,
+                DirectBridgeTransferPhase::Verifying,
+                DirectBridgeTransferPhase::Completed,
+            ]
+        );
+        assert_eq!(DirectBridgeTransferPhase::Verifying.as_str(), "verifying");
+        assert_eq!(
+            gate.snapshot(),
+            (0, 0),
+            "all network and verify slots must be released"
+        );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slot_gate_releases_slots_on_validator_failure_and_cancel_while_queued() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_slot_release_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let gate = DirectBridgeSlotGate::new(1, 1);
+
+        // 1. Validator failure releases both network and verify slots cleanly.
+        let addr = spawn_single_response_http_server(b"corrupt-data".to_vec());
+        let dest = tmp.join("bad.tif");
+        let err = download_direct_validated_with_slot_gate(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{addr}/bad.tif"),
+                dest: &dest,
+                domain_profile: DomainProfile::Generic,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(12),
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "VAL_FAIL_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &|_| {},
+            |_, _| Err("CORRUPT_ARCHIVE".to_owned()),
+        )
+        .expect_err("validator failure must propagate");
+        assert_eq!(err.code, "VALIDATION_FAILED");
+        assert_eq!(
+            gate.snapshot(),
+            (0, 0),
+            "validator failure must not leak slots"
+        );
+
+        // 2. Cancel while queued for a full verify slot maps back to CANCELLED (not VALIDATION_FAILED)
+        //    and leaks zero slots.
+        let held_verify = gate
+            .acquire_verify_slot(&|| false)
+            .expect("hold sole verify slot");
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let addr2 = spawn_single_response_http_server(b"good-bytes".to_vec());
+        let dest2 = tmp.join("cancel_verify.tif");
+        let err2 = download_direct_validated_with_slot_gate(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{addr2}/cancel_verify.tif"),
+                dest: &dest2,
+                domain_profile: DomainProfile::Generic,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(10),
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "CANCEL_VERIFY_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: Some(&cancel_flag),
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &move |phase| {
+                if phase == DirectBridgeTransferPhase::Verifying {
+                    cancel_trigger.store(true, Ordering::Release);
+                }
+            },
+            |_, _| Ok(()),
+        )
+        .expect_err("cancel during verify queue wait must return cancelled error");
+        assert!(err2.cancelled, "expected cancelled=true, got {err2:?}");
+        assert!(
+            format_direct_error("CANCEL_VERIFY_TEST", err2).contains("EXTERNAL_DOWNLOAD_CANCELLED")
+        );
+        drop(held_verify);
+        assert_eq!(
+            gate.snapshot(),
+            (0, 0),
+            "cancelled verify wait must not leak slots"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
