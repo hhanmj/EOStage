@@ -9748,8 +9748,11 @@ fn compute_percentile_stretch_bounds(vals: &[f32], is_valid: impl Fn(f32) -> boo
             samples.push(v);
         }
     }
-    if samples.is_empty() || !min_v.is_finite() || (max_v - min_v).abs() < 1e-9 {
+    if samples.is_empty() || !min_v.is_finite() || !max_v.is_finite() {
         return (0.0, 1.0);
+    }
+    if (max_v - min_v).abs() < 1e-9 {
+        return (min_v, min_v);
     }
     if samples.len() >= 16 {
         let last = samples.len() - 1;
@@ -9932,7 +9935,7 @@ pub fn infer_single_band_scientific_style(
     vmin: f64,
     vmax: f64,
 ) -> SingleBandScientificStyle {
-    let (mut lo, mut hi) = if vmin.is_finite() && vmax.is_finite() {
+    let (lo, hi) = if vmin.is_finite() && vmax.is_finite() {
         if vmin <= vmax {
             (vmin, vmax)
         } else {
@@ -9941,10 +9944,6 @@ pub fn infer_single_band_scientific_style(
     } else {
         (0.0, 1.0)
     };
-    if (hi - lo).abs() < 1e-12 {
-        lo -= 0.5;
-        hi += 0.5;
-    }
 
     let mut tokens = extract_semantic_tokens(file_stem);
     tokens.extend(extract_semantic_tokens(band_description));
@@ -10232,6 +10231,7 @@ fn render_single_band_crameri_rgba(
     rgba: &mut [u8],
 ) {
     let lut = insar_colormap::lut_256(&style.colormap_id);
+    let is_constant = (style.stretch_vmax - style.stretch_vmin).abs() < 1e-12;
     let stretch = if style.zero_anchored && style.stretch_vmin < 0.0 && style.stretch_vmax > 0.0 {
         insar_colormap::ZeroAnchoredStretch::asymmetric(style.stretch_vmin, style.stretch_vmax)
     } else {
@@ -10250,7 +10250,11 @@ fn render_single_band_crameri_rgba(
             rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
             continue;
         }
-        let u = stretch.normalize(f64::from(v));
+        let u = if is_constant {
+            0.5
+        } else {
+            stretch.normalize(f64::from(v))
+        };
         let [r, g, b] = insar_colormap::sample_lut_rgb(&lut, u);
         rgba[i * 4] = r;
         rgba[i * 4 + 1] = g;
@@ -10941,7 +10945,12 @@ pub(crate) fn render_raster_preview_png_with_meta(
                     let vf = f64::from(v);
                     if v.is_finite() && !nds[c].is_some_and(|nd| (vf - nd).abs() <= 1e-5) {
                         any_valid = true;
-                        let norm = ((vf - mins[c]) / (maxs[c] - mins[c])).clamp(0.0, 1.0);
+                        let span = maxs[c] - mins[c];
+                        let norm = if span.abs() < 1e-12 {
+                            0.5
+                        } else {
+                            ((vf - mins[c]) / span).clamp(0.0, 1.0)
+                        };
                         rgba[i * 4 + c] = (norm * 255.0).round() as u8;
                     }
                 }
@@ -13780,11 +13789,11 @@ mod tests {
             "expected ~98% quantile, got {hi}"
         );
 
-        // Constant raster falls back safely without NaN or divide-by-zero.
+        // Constant raster preserves its actual physical value instead of fabricating (0.0, 1.0).
         let flat = vec![42.0_f32; 64];
         assert_eq!(
             compute_percentile_stretch_bounds(&flat, |v| v.is_finite()),
-            (0.0, 1.0)
+            (42.0, 42.0)
         );
         // Empty valid mask falls back safely.
         let nans = vec![f32::NAN; 16];
@@ -14285,5 +14294,58 @@ mod tests {
             infer_single_band_scientific_style("landsat_st_b10_lst", "", true, lst_lo, lst_hi);
         assert_eq!(lst_style.colormap_id, "lajolla");
         assert!(lst_style.stretch_vmin > 280.0 && lst_style.stretch_vmax < 320.0);
+    }
+
+    #[test]
+    fn constant_rasters_preserve_physical_colorbar_bounds_and_safe_rendering() {
+        // Constant DEM at 1200.0 m preserves 1200.0 instead of fabricating (0.0, 1.0).
+        let raw_dem = [-9999.0_f32, 1200.0, 1200.0, 1200.0];
+        let phys_dem = apply_single_band_scale_offset(&raw_dem, Some(-9999.0), 1.0, 0.0);
+        let (dem_lo, dem_hi) = compute_percentile_stretch_bounds(&phys_dem, |v| v.is_finite());
+        assert_eq!((dem_lo, dem_hi), (1200.0, 1200.0));
+        let dem_style =
+            infer_single_band_scientific_style("cop30_dem_plateau", "", false, dem_lo, dem_hi);
+        assert_eq!(dem_style.colormap_id, "batlowW");
+        assert!(!dem_style.zero_anchored);
+        assert!((dem_style.stretch_vmin - 1200.0).abs() < 1e-9);
+        assert!((dem_style.stretch_vmax - 1200.0).abs() < 1e-9);
+        let mut dem_rgba = vec![0u8; phys_dem.len() * 4];
+        render_single_band_crameri_rgba(&phys_dem, None, &dem_style, &mut dem_rgba);
+        let batlow_w = insar_colormap::lut_256("batlowW");
+        assert_eq!(&dem_rgba[0..4], &[0, 0, 0, 0]);
+        assert_eq!(
+            &dem_rgba[4..7],
+            &insar_colormap::sample_lut_rgb(&batlow_w, 0.5)
+        );
+        assert_eq!(dem_rgba[7], 235);
+
+        // Constant signed LOS velocity at -25.0 preserves symmetric [-25.0, 25.0] scale (not [-1.0, 1.0]).
+        let vel_vals = [f32::NAN, -25.0, -25.0, -25.0];
+        let (vel_lo, vel_hi) = compute_percentile_stretch_bounds(&vel_vals, |v| v.is_finite());
+        assert_eq!((vel_lo, vel_hi), (-25.0, -25.0));
+        let vel_style =
+            infer_single_band_scientific_style("los_velocity_constant", "", false, vel_lo, vel_hi);
+        assert_eq!(vel_style.colormap_id, "roma");
+        assert!(vel_style.zero_anchored);
+        assert!((vel_style.stretch_vmin - (-25.0)).abs() < 1e-9);
+        assert!((vel_style.stretch_vmax - 25.0).abs() < 1e-9);
+        let mut vel_rgba = vec![0u8; vel_vals.len() * 4];
+        render_single_band_crameri_rgba(&vel_vals, None, &vel_style, &mut vel_rgba);
+        let roma = insar_colormap::lut_256("roma");
+        assert_eq!(&vel_rgba[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&vel_rgba[4..7], &insar_colormap::sample_lut_rgb(&roma, 0.0));
+        assert_eq!(vel_rgba[7], 235);
+
+        // All-NoData / empty samples remain safe without panic or NaN.
+        let empty_vals: [f32; 4] = [f32::NAN; 4];
+        let (empty_lo, empty_hi) =
+            compute_percentile_stretch_bounds(&empty_vals, |v| v.is_finite());
+        assert_eq!((empty_lo, empty_hi), (0.0, 1.0));
+        let empty_style =
+            infer_single_band_scientific_style("cop30_dem_empty", "", false, empty_lo, empty_hi);
+        assert!(empty_style.stretch_vmin.is_finite() && empty_style.stretch_vmax.is_finite());
+        let mut empty_rgba = vec![0u8; empty_vals.len() * 4];
+        render_single_band_crameri_rgba(&empty_vals, None, &empty_style, &mut empty_rgba);
+        assert!(empty_rgba.iter().all(|&b| b == 0));
     }
 }
