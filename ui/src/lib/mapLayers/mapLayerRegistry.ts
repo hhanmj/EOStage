@@ -520,8 +520,7 @@ export function updateLayer(
       colormapSymmetricMaxMmYr,
       ...basePatch
     } = patch;
-    const nextLayer: MapLayerRecord = {
-      ...existing,
+    const sharedUpdates = {
       ...basePatch,
       renderKind: nextRenderSpec.renderKind,
       renderSpec: nextRenderSpec,
@@ -533,16 +532,30 @@ export function updateLayer(
         visible: nextVisible,
         opacity: nextOpacity,
       },
-      ...(existing.sourceKind === "insar_deck"
+    };
+    const nextLayer: MapLayerRecord =
+      existing.sourceKind === "insar_deck"
         ? {
-            ...(colormapId !== undefined ? { colormapId } : {}),
+            ...existing,
+            ...sharedUpdates,
+            ...(colormapId !== undefined && colormapId !== null ? { colormapId } : {}),
             ...(stretchMode !== undefined ? { stretchMode } : {}),
             ...(stretchVmin !== undefined ? { stretchVmin } : {}),
             ...(stretchVmax !== undefined ? { stretchVmax } : {}),
             ...(colormapSymmetricMaxMmYr !== undefined ? { colormapSymmetricMaxMmYr } : {}),
           }
-        : {}),
-    };
+        : existing.sourceKind === "local_file" || existing.sourceKind === "geo_compute"
+          ? {
+              ...existing,
+              ...sharedUpdates,
+              ...(colormapId !== undefined ? { colormapId } : {}),
+              ...(stretchVmin !== undefined ? { stretchVmin } : {}),
+              ...(stretchVmax !== undefined ? { stretchVmax } : {}),
+            }
+          : {
+              ...existing,
+              ...sharedUpdates,
+            };
     return {
       ...bucket,
       layersById: {

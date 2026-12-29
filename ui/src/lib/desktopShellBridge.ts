@@ -272,6 +272,9 @@ export type DesktopLocalGisInspectResult =
       crs?: string | null;
       wgs84_bbox?: [number, number, number, number] | null;
       preview_data_url?: string | null;
+      colormap_id?: string | null;
+      stretch_vmin?: number | null;
+      stretch_vmax?: number | null;
       vector_geojson?: DesktopJsonObject | null;
       aoi_geometry?: DesktopJsonObject | null;
       aoi_geometry_deferred?: boolean;

@@ -185,6 +185,9 @@ export interface CloudMapLayerItem {
   visMin: number;
   visMax: number;
   palette: string[];
+  colormapId?: string | null;
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
   unit: string;
   stats?: Record<string, any>;
   /** Event sequence in an Agent session that created this cloud/analysis layer (for atomic turn-revert). */

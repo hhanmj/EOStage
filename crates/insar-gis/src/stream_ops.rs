@@ -390,6 +390,7 @@ const GDAL_ACCESS_READ_ONLY: c_uint = 0x00;
 const GDAL_READ: c_int = 0;
 const GDAL_WRITE: c_int = 1;
 const GDAL_BYTE: c_int = 1;
+const GDAL_INT32: c_int = 5;
 const GDAL_FLOAT32: c_int = 6;
 const GDAL_FLOAT64: c_int = 7;
 const GCI_RED_BAND: c_int = 3;
@@ -9860,18 +9861,387 @@ fn external_ovr_dimensions_compatible(
     (rx - ry).abs() <= 0.02
 }
 
+/// Semantic Crameri v8.0.1 rendering style inferred for a single-band raster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SingleBandScientificStyle {
+    pub colormap_id: String,
+    pub stretch_vmin: f64,
+    pub stretch_vmax: f64,
+    pub zero_anchored: bool,
+}
+
+/// Rendered preview PNG with geographic extent and optional continuous colorbar metadata.
+#[derive(Debug, Clone)]
+pub struct RasterPreviewRenderOutput {
+    pub png_bytes: Vec<u8>,
+    pub wgs84_bbox: [f64; 4],
+    pub colormap_id: Option<String>,
+    pub stretch_vmin: Option<f64>,
+    pub stretch_vmax: Option<f64>,
+    pub zero_anchored: bool,
+}
+
+fn extract_semantic_tokens(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let split_camel = !current.is_empty()
+            && ch.is_ascii_uppercase()
+            && (chars
+                .get(idx.wrapping_sub(1))
+                .is_some_and(char::is_ascii_lowercase)
+                || (chars
+                    .get(idx.wrapping_sub(1))
+                    .is_some_and(char::is_ascii_uppercase)
+                    && chars.get(idx + 1).is_some_and(char::is_ascii_lowercase)));
+        if split_camel {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn has_semantic_token(tokens: &[String], exacts: &[&str], prefixes: &[&str]) -> bool {
+    tokens.iter().any(|token| {
+        exacts.contains(&token.as_str()) || prefixes.iter().any(|prefix| token.starts_with(prefix))
+    })
+}
+
+/// Infer a Crameri v8.0.1 scientific colormap and physical stretch range for a
+/// single-band raster from its filename stem, band description, integer flag,
+/// and robust `[vmin, vmax]` range.
+///
+/// DEM / elevation layers strictly use pure perceptual hypsometric ramps
+/// (`batlowW` for single-sign elevations, `oleron` for topo-bathymetry crossing
+/// sea level `0.0`) with zero automatic or MDOW hillshade.
+pub fn infer_single_band_scientific_style(
+    file_stem: &str,
+    band_description: &str,
+    _dtype_is_integer: bool,
+    vmin: f64,
+    vmax: f64,
+) -> SingleBandScientificStyle {
+    let (mut lo, mut hi) = if vmin.is_finite() && vmax.is_finite() {
+        if vmin <= vmax {
+            (vmin, vmax)
+        } else {
+            (vmax, vmin)
+        }
+    } else {
+        (0.0, 1.0)
+    };
+    if (hi - lo).abs() < 1e-12 {
+        lo -= 0.5;
+        hi += 0.5;
+    }
+
+    let mut tokens = extract_semantic_tokens(file_stem);
+    tokens.extend(extract_semantic_tokens(band_description));
+
+    // 1. Wrapped interferometric phase within [-pi, +pi] -> cyclic Crameri `romaO`.
+    let is_unwrapped = has_semantic_token(&tokens, &["unw", "unwrap", "unwrapped"], &["unwrap"]);
+    let is_phase = has_semantic_token(
+        &tokens,
+        &[
+            "wrap",
+            "wrapped",
+            "wrapphase",
+            "phase",
+            "phs",
+            "ifg",
+            "interferogram",
+        ],
+        &["wrap", "interferogram"],
+    );
+    if is_phase && !is_unwrapped && lo >= -3.2 && hi <= 3.2 {
+        return SingleBandScientificStyle {
+            colormap_id: insar_colormap::DEFAULT_WRAPPED_PHASE_COLORMAP.to_owned(),
+            stretch_vmin: -std::f64::consts::PI,
+            stretch_vmax: std::f64::consts::PI,
+            zero_anchored: false,
+        };
+    }
+
+    // 2. Coherence / correlation within [0.0, 1.05] -> sequential Crameri `oslo`.
+    let is_coherence = has_semantic_token(
+        &tokens,
+        &[
+            "coh",
+            "coherence",
+            "corr",
+            "correlation",
+            "cc",
+            "tcoh",
+            "tempcoh",
+            "spatialcoh",
+        ],
+        &["coh", "corr"],
+    );
+    if is_coherence && lo >= -0.05 && hi <= 1.05 {
+        return SingleBandScientificStyle {
+            colormap_id: insar_colormap::DEFAULT_COHERENCE_COLORMAP.to_owned(),
+            stretch_vmin: 0.0,
+            stretch_vmax: 1.0,
+            zero_anchored: false,
+        };
+    }
+
+    // 3. Signed deformation / velocity / difference / anomaly / residual ->
+    //    diverging Crameri `roma` with zero-anchored symmetric bounds [-M, +M].
+    let is_signed_deformation = has_semantic_token(
+        &tokens,
+        &[
+            "vel",
+            "velocity",
+            "disp",
+            "displacement",
+            "los",
+            "diff",
+            "difference",
+            "ddem",
+            "anom",
+            "anomaly",
+            "resid",
+            "residual",
+            "deform",
+            "deformation",
+            "subside",
+            "subsidence",
+            "uplift",
+            "unw",
+            "unwrap",
+            "unwrapped",
+        ],
+        &["veloc", "displac", "deform", "subsid", "anom", "resid"],
+    );
+    if is_signed_deformation && lo < 0.0 && hi > 0.0 {
+        let sym_max = lo.abs().max(hi.abs()).max(1e-6);
+        return SingleBandScientificStyle {
+            colormap_id: insar_colormap::DEFAULT_DEFORMATION_COLORMAP.to_owned(),
+            stretch_vmin: -sym_max,
+            stretch_vmax: sym_max,
+            zero_anchored: true,
+        };
+    }
+
+    // 4. DEM / Elevation / Bathymetry -> pure Crameri hypsometric ramp (`batlowW`
+    //    or sea-level zero-anchored `oleron`), strictly zero MDOW hillshade.
+    let is_dem = has_semantic_token(
+        &tokens,
+        &[
+            "dem",
+            "cop30",
+            "cop90",
+            "glo30",
+            "glo90",
+            "srtm",
+            "nasadem",
+            "aw3d",
+            "aw3d30",
+            "fabdem",
+            "aster",
+            "astergdem",
+            "gdem",
+            "merit",
+            "elev",
+            "elevation",
+            "dtm",
+            "dsm",
+            "hgt",
+            "topo",
+            "topography",
+            "bathy",
+            "bathymetry",
+            "gebco",
+            "etopo",
+        ],
+        &[
+            "cop30", "cop90", "glo30", "glo90", "srtm", "nasadem", "aw3d", "fabdem", "elev",
+            "bathy", "gebco", "etopo",
+        ],
+    );
+    if is_dem {
+        if lo < 0.0 && hi > 0.0 {
+            return SingleBandScientificStyle {
+                colormap_id: insar_colormap::DEFAULT_TOPO_BATHY_COLORMAP.to_owned(),
+                stretch_vmin: lo,
+                stretch_vmax: hi,
+                zero_anchored: true,
+            };
+        }
+        return SingleBandScientificStyle {
+            colormap_id: "batlowW".to_owned(),
+            stretch_vmin: lo,
+            stretch_vmax: hi,
+            zero_anchored: false,
+        };
+    }
+
+    // 5. Vegetation / Water / Slope & Thermal indices using official Crameri v8.0.1 LUTs.
+    let is_vegetation = has_semantic_token(
+        &tokens,
+        &["ndvi", "evi", "lai", "savi", "msavi", "gndvi"],
+        &[],
+    );
+    if is_vegetation {
+        if lo < 0.0 && hi > 0.0 {
+            return SingleBandScientificStyle {
+                colormap_id: "cork".to_owned(),
+                stretch_vmin: lo,
+                stretch_vmax: hi,
+                zero_anchored: true,
+            };
+        }
+        return SingleBandScientificStyle {
+            colormap_id: "glasgow".to_owned(),
+            stretch_vmin: lo,
+            stretch_vmax: hi,
+            zero_anchored: false,
+        };
+    }
+
+    let is_water_index = has_semantic_token(&tokens, &["ndwi", "mndwi", "awei", "ndmi"], &[]);
+    if is_water_index {
+        if lo < 0.0 && hi > 0.0 {
+            return SingleBandScientificStyle {
+                colormap_id: "cork_r".to_owned(),
+                stretch_vmin: lo,
+                stretch_vmax: hi,
+                zero_anchored: true,
+            };
+        }
+        return SingleBandScientificStyle {
+            colormap_id: "oslo_r".to_owned(),
+            stretch_vmin: lo,
+            stretch_vmax: hi,
+            zero_anchored: false,
+        };
+    }
+
+    let is_slope_or_thermal = has_semantic_token(
+        &tokens,
+        &[
+            "slope",
+            "roughness",
+            "tri",
+            "tpi",
+            "lst",
+            "temp",
+            "temperature",
+            "thermal",
+        ],
+        &["rough", "temperat", "thermal"],
+    );
+    if is_slope_or_thermal {
+        return SingleBandScientificStyle {
+            colormap_id: "lajolla".to_owned(),
+            stretch_vmin: lo,
+            stretch_vmax: hi,
+            zero_anchored: false,
+        };
+    }
+
+    // 6. Default perceptual sequential fallback -> Crameri `batlow` over [p2, p98].
+    SingleBandScientificStyle {
+        colormap_id: insar_colormap::DEFAULT_SCALAR_COLORMAP.to_owned(),
+        stretch_vmin: lo,
+        stretch_vmax: hi,
+        zero_anchored: false,
+    }
+}
+
+fn render_palette_indices_rgba(
+    indices: &[i32],
+    palette: &[[u8; 4]],
+    nodata: Option<f64>,
+    rgba: &mut [u8],
+) {
+    let nodata_i32 = nodata
+        .filter(|nd| nd.is_finite() && (nd.fract().abs() <= 1e-6))
+        .map(|nd| nd.round() as i32);
+    for (i, &val) in indices.iter().enumerate() {
+        if nodata_i32.is_some_and(|nd| val == nd) {
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if val >= 0 {
+            if let Some(color) = palette.get(val as usize) {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(color);
+                continue;
+            }
+        }
+        rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+    }
+}
+
+fn render_single_band_crameri_rgba(
+    vals: &[f32],
+    nodata: Option<f64>,
+    style: &SingleBandScientificStyle,
+    rgba: &mut [u8],
+) {
+    let lut = insar_colormap::lut_256(&style.colormap_id);
+    let stretch = if style.zero_anchored && style.stretch_vmin < 0.0 && style.stretch_vmax > 0.0 {
+        insar_colormap::ZeroAnchoredStretch::asymmetric(style.stretch_vmin, style.stretch_vmax)
+    } else {
+        insar_colormap::ZeroAnchoredStretch::linear(style.stretch_vmin, style.stretch_vmax)
+    };
+    for (i, &v) in vals.iter().enumerate() {
+        let valid = v.is_finite()
+            && !nodata.is_some_and(|nd| {
+                if nd.is_nan() {
+                    v.is_nan()
+                } else {
+                    (f64::from(v) - nd).abs() <= 1e-5
+                }
+            });
+        if !valid {
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let u = stretch.normalize(f64::from(v));
+        let [r, g, b] = insar_colormap::sample_lut_rgb(&lut, u);
+        rgba[i * 4] = r;
+        rgba[i * 4 + 1] = g;
+        rgba[i * 4 + 2] = b;
+        rgba[i * 4 + 3] = 235;
+    }
+}
+
 /// Render a lightweight RGBA PNG preview (`<= max_dim` on longest axis) and return
-/// `(png_bytes, wgs84_bbox_[west, south, east, north])` for Leaflet `<ImageOverlay>`.
-/// Validates the input via `O_NOFOLLOW | O_NONBLOCK` regular-file opens, streams pixels
-/// directly via GDAL read-only open + overview/stride `GDALRasterIO` (supporting >1 GiB
-/// GeoTIFF/COGs with bounded RAM), and only falls back to `/vsimem/` for small sidecar-
-/// dependent rasters (<= 256 MiB). On Unix, both the raster and any external `.ovr`
-/// pyramid stay strictly bound to verified file descriptors via `/dev/fd/<fd>`.
+/// `(png_bytes, wgs84_bbox_[west, south, east, north])` for map image overlays.
 pub(crate) fn render_raster_preview_png(
     runtime: &NativeGisRuntime,
     raster_path: &Path,
     max_dim: u32,
 ) -> Result<(Vec<u8>, [f64; 4]), NativeGisError> {
+    let rendered = render_raster_preview_png_with_meta(runtime, raster_path, max_dim)?;
+    Ok((rendered.png_bytes, rendered.wgs84_bbox))
+}
+
+/// Render a lightweight RGBA PNG preview (`<= max_dim` on longest axis) together with
+/// semantic Crameri v8.0.1 colormap and physical stretch metadata for colorbar legends.
+/// Validates the input via `O_NOFOLLOW | O_NONBLOCK` regular-file opens, streams pixels
+/// directly via GDAL read-only open + overview/stride `GDALRasterIO` (supporting >1 GiB
+/// GeoTIFF/COGs with bounded RAM), and only falls back to `/vsimem/` for small sidecar-
+/// dependent rasters (<= 256 MiB). On Unix, both the raster and any external `.ovr`
+/// pyramid stay strictly bound to verified file descriptors via `/dev/fd/<fd>`.
+pub(crate) fn render_raster_preview_png_with_meta(
+    runtime: &NativeGisRuntime,
+    raster_path: &Path,
+    max_dim: u32,
+) -> Result<RasterPreviewRenderOutput, NativeGisError> {
     use std::io::{Read, Seek, SeekFrom};
     #[cfg(unix)]
     let (verified_file, mut verified_ovr_file) = open_raster_and_optional_ovr_unix(raster_path)
@@ -9949,6 +10319,22 @@ pub(crate) fn render_raster_preview_png(
             .map(|sym| *sym);
         let get_band_y = runtime
             .gdal_symbol::<GdalGetRasterBandYSize>(b"GDALGetRasterBandYSize\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_desc = runtime
+            .gdal_symbol::<GdalGetDescription>(b"GDALGetDescription\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_color_table = runtime
+            .gdal_symbol::<GdalGetRasterColorTable>(b"GDALGetRasterColorTable\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_color_entry_count = runtime
+            .gdal_symbol::<GdalGetColorEntryCount>(b"GDALGetColorEntryCount\0")
+            .ok()
+            .map(|sym| *sym);
+        let get_color_entry = runtime
+            .gdal_symbol::<GdalGetColorEntry>(b"GDALGetColorEntry\0")
             .ok()
             .map(|sym| *sym);
 
@@ -10305,6 +10691,11 @@ pub(crate) fn render_raster_preview_png(
             None => (guard.raw(), src_w, src_h),
         };
 
+        let mut colormap_id: Option<String> = None;
+        let mut stretch_vmin: Option<f64> = None;
+        let mut stretch_vmax: Option<f64> = None;
+        let mut zero_anchored = false;
+
         if band_cnt >= 3 && dtype1 == GDAL_BYTE {
             let mut r_buf = vec![0u8; npx];
             let mut g_buf = vec![0u8; npx];
@@ -10530,67 +10921,135 @@ pub(crate) fn render_raster_preview_png(
                 get_band_x,
                 get_band_y,
             );
-            let mut vals = vec![0.0f32; npx];
-            if raster_io(
-                rb1,
-                GDAL_READ,
-                0,
-                0,
-                rw1,
-                rh1,
-                vals.as_mut_ptr().cast(),
-                out_w,
-                out_h,
-                GDAL_FLOAT32,
-                0,
-                0,
-            ) != 0
-            {
-                return Err(error(
-                    NativeGisErrorCode::DemInvalidRaster,
-                    "读取单波段预览像元失败",
-                ));
-            }
-            let is_valid = |v: f32| -> bool {
-                v.is_finite()
-                    && !nodata.is_some_and(|nd| {
-                        if nd.is_nan() {
-                            v.is_nan()
+            let dtype_is_integer = (1..=5).contains(&dtype1);
+            let embedded_palette: Option<Vec<[u8; 4]>> = if dtype_is_integer {
+                match (get_color_table, get_color_entry_count, get_color_entry) {
+                    (Some(get_ct), Some(get_ct_len), Some(get_ct_entry)) => {
+                        let ct = get_ct(b1);
+                        if !ct.is_null() {
+                            let count = get_ct_len(ct);
+                            if count > 0 {
+                                let capped = (count as usize).min(65_536);
+                                let mut entries = Vec::with_capacity(capped);
+                                for idx in 0..capped {
+                                    let entry_ptr = get_ct_entry(ct, idx as c_int);
+                                    if entry_ptr.is_null() {
+                                        entries.push([0, 0, 0, 0]);
+                                    } else {
+                                        let e = *entry_ptr;
+                                        entries.push([
+                                            e.c1.clamp(0, 255) as u8,
+                                            e.c2.clamp(0, 255) as u8,
+                                            e.c3.clamp(0, 255) as u8,
+                                            e.c4.clamp(0, 255) as u8,
+                                        ]);
+                                    }
+                                }
+                                Some(entries)
+                            } else {
+                                None
+                            }
                         } else {
-                            (f64::from(v) - nd).abs() <= 1e-5
+                            None
                         }
-                    })
-            };
-            let (min_v, max_v) = compute_percentile_stretch_bounds(&vals, is_valid);
-            let span = (max_v - min_v).max(1e-9);
-            // Scientific Viridis-inspired 5-stop perceptual color ramp
-            const STOPS: [[f64; 3]; 5] = [
-                [68.0, 1.0, 84.0],
-                [59.0, 82.0, 139.0],
-                [33.0, 145.0, 140.0],
-                [94.0, 201.0, 98.0],
-                [253.0, 231.0, 37.0],
-            ];
-            for (i, &v) in vals.iter().enumerate() {
-                if !is_valid(v) {
-                    rgba[i * 4 + 3] = 0;
-                    continue;
+                    }
+                    _ => None,
                 }
-                let t = ((f64::from(v) - min_v) / span).clamp(0.0, 1.0) * 4.0;
-                let idx = (t.floor() as usize).min(3);
-                let frac = t - (idx as f64);
-                let r = STOPS[idx][0] + (STOPS[idx + 1][0] - STOPS[idx][0]) * frac;
-                let g = STOPS[idx][1] + (STOPS[idx + 1][1] - STOPS[idx][1]) * frac;
-                let b = STOPS[idx][2] + (STOPS[idx + 1][2] - STOPS[idx][2]) * frac;
-                rgba[i * 4] = r.round().clamp(0.0, 255.0) as u8;
-                rgba[i * 4 + 1] = g.round().clamp(0.0, 255.0) as u8;
-                rgba[i * 4 + 2] = b.round().clamp(0.0, 255.0) as u8;
-                rgba[i * 4 + 3] = 235;
+            } else {
+                None
+            };
+
+            if let Some(palette) = embedded_palette {
+                let mut indices = vec![0i32; npx];
+                if raster_io(
+                    rb1,
+                    GDAL_READ,
+                    0,
+                    0,
+                    rw1,
+                    rh1,
+                    indices.as_mut_ptr().cast(),
+                    out_w,
+                    out_h,
+                    GDAL_INT32,
+                    0,
+                    0,
+                ) != 0
+                {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "读取单波段调色板预览像元失败",
+                    ));
+                }
+                render_palette_indices_rgba(&indices, &palette, nodata, &mut rgba);
+                colormap_id = Some("gdal_palette".to_owned());
+            } else {
+                let mut vals = vec![0.0f32; npx];
+                if raster_io(
+                    rb1,
+                    GDAL_READ,
+                    0,
+                    0,
+                    rw1,
+                    rh1,
+                    vals.as_mut_ptr().cast(),
+                    out_w,
+                    out_h,
+                    GDAL_FLOAT32,
+                    0,
+                    0,
+                ) != 0
+                {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "读取单波段预览像元失败",
+                    ));
+                }
+                let is_valid = |v: f32| -> bool {
+                    v.is_finite()
+                        && !nodata.is_some_and(|nd| {
+                            if nd.is_nan() {
+                                v.is_nan()
+                            } else {
+                                (f64::from(v) - nd).abs() <= 1e-5
+                            }
+                        })
+                };
+                let (min_v, max_v) = compute_percentile_stretch_bounds(&vals, is_valid);
+                let file_stem = raster_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let band_desc = get_desc
+                    .and_then(|f| {
+                        let ptr = f(b1);
+                        (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default();
+                let style = infer_single_band_scientific_style(
+                    file_stem,
+                    &band_desc,
+                    dtype_is_integer,
+                    min_v,
+                    max_v,
+                );
+                render_single_band_crameri_rgba(&vals, nodata, &style, &mut rgba);
+                colormap_id = Some(style.colormap_id);
+                stretch_vmin = Some(style.stretch_vmin);
+                stretch_vmax = Some(style.stretch_vmax);
+                zero_anchored = style.zero_anchored;
             }
         }
 
         let png_bytes = encode_rgba_png(out_w as u32, out_h as u32, &rgba)?;
-        Ok((png_bytes, wgs84_bbox))
+        Ok(RasterPreviewRenderOutput {
+            png_bytes,
+            wgs84_bbox,
+            colormap_id,
+            stretch_vmin,
+            stretch_vmax,
+            zero_anchored,
+        })
     }
 }
 
@@ -13543,5 +14002,178 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_single_band_scientific_style_covers_all_physical_domains_and_zero_hillshade() {
+        // 1. Signed deformation / velocity / diff -> Crameri `roma` with zero-anchored symmetric [-M, +M].
+        for (stem, desc, vmin, vmax, expected_m) in [
+            ("los_velocity_2024", "", -42.5, 18.0, 42.5),
+            ("subsidence_disp_mm", "", -12.0, 35.0, 35.0),
+            ("dsm_diff_2020_2024", "", -15.0, 8.0, 15.0),
+            ("surface_anom", "", -3.5, 2.0, 3.5),
+            ("model_resid", "", -0.8, 1.2, 1.2),
+            ("unwrapped_phase_los", "", -2.5, 2.1, 2.5),
+        ] {
+            let style = infer_single_band_scientific_style(stem, desc, false, vmin, vmax);
+            assert_eq!(style.colormap_id, "roma", "{stem}");
+            assert!(style.zero_anchored, "{stem} must be zero-anchored");
+            assert!((style.stretch_vmin - (-expected_m)).abs() < 1e-9, "{stem}");
+            assert!((style.stretch_vmax - expected_m).abs() < 1e-9, "{stem}");
+        }
+
+        // 2. Wrapped interferometric phase within [-3.2, 3.2] -> cyclic Crameri `romaO` [-pi, +pi].
+        for (stem, desc) in [
+            ("wrapped_phase_20240101", ""),
+            ("ifg_20240101_20240113", ""),
+            ("band1", "wrapped phase (rad)"),
+        ] {
+            let style = infer_single_band_scientific_style(stem, desc, false, -3.1, 3.1);
+            assert_eq!(style.colormap_id, "romaO", "{stem}");
+            assert!(!style.zero_anchored, "{stem}");
+            assert!((style.stretch_vmin - (-std::f64::consts::PI)).abs() < 1e-9);
+            assert!((style.stretch_vmax - std::f64::consts::PI).abs() < 1e-9);
+        }
+
+        // 3. Coherence / correlation within [0.0, 1.05] -> sequential Crameri `oslo` [0.0, 1.0].
+        for (stem, desc) in [
+            ("temporal_coherence", ""),
+            ("avgSpatialCoh", ""),
+            ("corr_map", ""),
+            ("band1", "interferometric coherence"),
+        ] {
+            let style = infer_single_band_scientific_style(stem, desc, false, 0.05, 0.98);
+            assert_eq!(style.colormap_id, "oslo", "{stem}");
+            assert!(!style.zero_anchored, "{stem}");
+            assert!((style.stretch_vmin - 0.0).abs() < 1e-9);
+            assert!((style.stretch_vmax - 1.0).abs() < 1e-9);
+        }
+
+        // 4. DEM / Elevation -> pure Crameri hypsometric `batlowW` (single-sign) or `oleron` (topo-bathy),
+        //    with ZERO MDOW hillshade.
+        for stem in [
+            "cop30_dem_hefei",
+            "cop90_elevation",
+            "SRTMGL1_hgt",
+            "NASADEM_tile",
+            "AW3D30_dsm",
+            "FABDEM_N31E117",
+            "ASTER_GDEM_v3",
+            "site_dtm",
+        ] {
+            let land = infer_single_band_scientific_style(stem, "", false, 120.0, 2850.0);
+            assert_eq!(land.colormap_id, "batlowW", "{stem} land DEM");
+            assert!(!land.zero_anchored);
+            assert!((land.stretch_vmin - 120.0).abs() < 1e-9);
+            assert!((land.stretch_vmax - 2850.0).abs() < 1e-9);
+
+            let topo_bathy = infer_single_band_scientific_style(stem, "", false, -250.0, 1400.0);
+            assert_eq!(topo_bathy.colormap_id, "oleron", "{stem} topo-bathy DEM");
+            assert!(topo_bathy.zero_anchored);
+            assert!((topo_bathy.stretch_vmin - (-250.0)).abs() < 1e-9);
+            assert!((topo_bathy.stretch_vmax - 1400.0).abs() < 1e-9);
+        }
+
+        // 5. Vegetation / Water / Slope & Thermal indices -> official Crameri v8.0.1 LUTs.
+        let ndvi_signed = infer_single_band_scientific_style("s2_ndvi_2025", "", false, -0.2, 0.88);
+        assert_eq!(ndvi_signed.colormap_id, "cork");
+        assert!(ndvi_signed.zero_anchored);
+        let lai_pos = infer_single_band_scientific_style("modis_lai", "", false, 0.0, 6.2);
+        assert_eq!(lai_pos.colormap_id, "glasgow");
+        assert!(!lai_pos.zero_anchored);
+
+        let ndwi_signed = infer_single_band_scientific_style("s2_ndwi", "", false, -0.45, 0.62);
+        assert_eq!(ndwi_signed.colormap_id, "cork_r");
+        assert!(ndwi_signed.zero_anchored);
+        let mndwi_pos = infer_single_band_scientific_style("mndwi_lake", "", false, 0.0, 0.75);
+        assert_eq!(mndwi_pos.colormap_id, "oslo_r");
+        assert!(!mndwi_pos.zero_anchored);
+
+        for stem in [
+            "terrain_slope_deg",
+            "surface_roughness",
+            "landsat_lst",
+            "skin_temp",
+        ] {
+            let thermal = infer_single_band_scientific_style(stem, "", false, 5.0, 48.0);
+            assert_eq!(thermal.colormap_id, "lajolla", "{stem}");
+            assert!(!thermal.zero_anchored);
+        }
+
+        // 6. Default fallback + token-boundary protection (`master` != `aster`, `level` != `vel`).
+        for stem in [
+            "generic_scalar_grid",
+            "master_backscatter",
+            "sea_level_index",
+        ] {
+            let fallback = infer_single_band_scientific_style(stem, "", false, 10.0, 200.0);
+            assert_eq!(fallback.colormap_id, "batlow", "{stem}");
+            assert!(!fallback.zero_anchored);
+            assert!((fallback.stretch_vmin - 10.0).abs() < 1e-9);
+            assert!((fallback.stretch_vmax - 200.0).abs() < 1e-9);
+        }
+
+        // 7. Every inferred colormap ID must resolve natively inside Crameri v8.0.1 SSOT
+        //    (never silently degrading to an unrelated fallback).
+        let samples = [
+            "roma", "romaO", "oslo", "batlowW", "oleron", "cork", "glasgow", "cork_r", "oslo_r",
+            "lajolla", "batlow",
+        ];
+        for id in samples {
+            let resolved = insar_colormap::resolve_colormap_id(Some(id), "bilbao");
+            assert_eq!(resolved, id, "{id} must resolve natively in insar-colormap");
+        }
+    }
+
+    #[test]
+    fn render_single_band_crameri_and_gdal_palette_helpers_preserve_exact_physics() {
+        // Embedded GDAL palette lookup renders exact RGBA and keeps nodata transparent.
+        let palette = vec![[0, 0, 0, 0], [10, 140, 40, 255], [20, 80, 210, 200]];
+        let indices = [0, 1, 2, 255, -1];
+        let mut pal_rgba = vec![0u8; indices.len() * 4];
+        render_palette_indices_rgba(&indices, &palette, Some(255.0), &mut pal_rgba);
+        assert_eq!(&pal_rgba[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&pal_rgba[4..8], &[10, 140, 40, 255]);
+        assert_eq!(&pal_rgba[8..12], &[20, 80, 210, 200]);
+        assert_eq!(&pal_rgba[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&pal_rgba[16..20], &[0, 0, 0, 0]);
+
+        // Zero-anchored `roma` pins 0.0 to exact LUT midpoint (0.5) and stays opaque (alpha=235).
+        let vel_style = infer_single_band_scientific_style("los_vel", "", false, -40.0, 10.0);
+        let vel_vals = [-40.0f32, 0.0, 40.0, -9999.0];
+        let mut vel_rgba = vec![0u8; vel_vals.len() * 4];
+        render_single_band_crameri_rgba(&vel_vals, Some(-9999.0), &vel_style, &mut vel_rgba);
+        let roma_lut = insar_colormap::lut_256("roma");
+        assert_eq!(
+            &vel_rgba[0..3],
+            &insar_colormap::sample_lut_rgb(&roma_lut, 0.0)
+        );
+        assert_eq!(
+            &vel_rgba[4..7],
+            &insar_colormap::sample_lut_rgb(&roma_lut, 0.5)
+        );
+        assert_eq!(vel_rgba[7], 235, "0.0 deformation pixel must remain opaque");
+        assert_eq!(
+            &vel_rgba[8..11],
+            &insar_colormap::sample_lut_rgb(&roma_lut, 1.0)
+        );
+        assert_eq!(vel_rgba[15], 0, "nodata pixel must be transparent");
+
+        // Pure Crameri DEM rendering (`batlowW`) has ZERO MDOW hillshade: identical elevation
+        // pixels on a steep ramp produce exact 1D LUT RGB with zero slope/aspect darkening.
+        let dem_style = infer_single_band_scientific_style("cop30_dem", "", false, 0.0, 1000.0);
+        let dem_vals = [0.0f32, 500.0, 500.0, 1000.0];
+        let mut dem_rgba = vec![0u8; dem_vals.len() * 4];
+        render_single_band_crameri_rgba(&dem_vals, None, &dem_style, &mut dem_rgba);
+        let batlow_w = insar_colormap::lut_256("batlowW");
+        assert_eq!(
+            &dem_rgba[4..7],
+            &insar_colormap::sample_lut_rgb(&batlow_w, 0.5)
+        );
+        assert_eq!(
+            &dem_rgba[4..8],
+            &dem_rgba[8..12],
+            "DEM preview must be pure hypsometric LUT with zero hillshade modulation"
+        );
     }
 }

@@ -35,6 +35,9 @@ export interface LegacyCloudLayerLike {
   visMin: number;
   visMax: number;
   palette: string[];
+  colormapId?: string | null;
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
   unit: string;
   stats?: Record<string, any> | null;
   createdAtEventSeq?: number | null;
@@ -199,6 +202,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       legacyAoiGeometry: layer.aoiGeometry ?? null,
       legacyAoiGeometryDeferred: Boolean(layer.aoiGeometryDeferred),
       legacySourceKind: layer.sourceKind ?? null,
+      ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
+      ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
+      ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
     },
   };
 
@@ -212,6 +218,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       sourceKind: "local_file",
       localSubkind,
       localPath: layer.localPath ?? null,
+      ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
+      ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
+      ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
     };
   }
 
@@ -222,6 +231,9 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
       operation: layer.operation,
       outputPath: layer.localPath ?? null,
       stats: layer.stats ?? null,
+      ...(layer.colormapId !== undefined ? { colormapId: layer.colormapId } : {}),
+      ...(layer.stretchVmin !== undefined ? { stretchVmin: layer.stretchVmin } : {}),
+      ...(layer.stretchVmax !== undefined ? { stretchVmax: layer.stretchVmax } : {}),
     };
   }
 
@@ -326,6 +338,30 @@ export function registryRecordToLegacyCloudLayer(record: MapLayerRecord): Legacy
     visMin: record.style.visMin ?? record.legend.continuous?.min ?? 0,
     visMax: record.style.visMax ?? record.legend.continuous?.max ?? 1,
     palette: record.style.palette ?? record.legend.continuous?.palette ?? [],
+    colormapId:
+      (record.sourceKind === "local_file" ||
+      record.sourceKind === "geo_compute" ||
+      record.sourceKind === "insar_deck"
+        ? record.colormapId
+        : undefined) ??
+      (meta.colormapId as string | null | undefined) ??
+      null,
+    stretchVmin:
+      (record.sourceKind === "local_file" ||
+      record.sourceKind === "geo_compute" ||
+      record.sourceKind === "insar_deck"
+        ? record.stretchVmin
+        : undefined) ??
+      (meta.stretchVmin as number | null | undefined) ??
+      null,
+    stretchVmax:
+      (record.sourceKind === "local_file" ||
+      record.sourceKind === "geo_compute" ||
+      record.sourceKind === "insar_deck"
+        ? record.stretchVmax
+        : undefined) ??
+      (meta.stretchVmax as number | null | undefined) ??
+      null,
     unit,
     stats,
     createdAtEventSeq: record.provenance.agentTurnSeq ?? null,

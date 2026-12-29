@@ -361,6 +361,11 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   arcgisSatellite: "panels.map.basemapLabelArcgisSatellite",
   arcgisTopo: "panels.map.basemapLabelArcgisTopo",
   arcgisStreet: "panels.map.basemapLabelArcgisStreet",
+  arcgisHillshade: "panels.map.basemapLabelArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapLabelArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapLabelArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapLabelArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapLabelArcgisOcean",
   openTopoMap: "panels.map.basemapLabelOpenTopoMap",
   googleSatellite: "panels.map.basemapLabelGoogleSatellite",
   googleMap: "panels.map.basemapLabelGoogleMap",
@@ -371,10 +376,13 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   tiandituVector: "panels.map.basemapLabelTiandituVector",
   tiandituTerrain: "panels.map.basemapLabelTiandituTerrain",
   eoxSentinel2: "panels.map.basemapLabelEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapLabelEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapLabelNasaBlueMarble",
 };
 
 const BASEMAP_CATEGORY_NOTE_KEYS: Partial<Record<MapProviderKey, Parameters<typeof translateNow>[0]>> = {
+  cartoLight: "panels.map.categoryNoteCartoLightDeprecated",
+  cartoDark: "panels.map.categoryNoteCartoDarkDeprecated",
   googleSatellite: "panels.map.categoryNoteProxyRequired",
   googleMap: "panels.map.categoryNoteProxyRequired",
   googleHybrid: "panels.map.categoryNoteProxyRequired",
@@ -389,6 +397,11 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   arcgisSatellite: "panels.map.basemapDescArcgisSatellite",
   arcgisTopo: "panels.map.basemapDescArcgisTopo",
   arcgisStreet: "panels.map.basemapDescArcgisStreet",
+  arcgisHillshade: "panels.map.basemapDescArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapDescArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapDescArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapDescArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapDescArcgisOcean",
   openTopoMap: "panels.map.basemapDescOpenTopoMap",
   googleSatellite: "panels.map.basemapDescGoogleSatellite",
   googleMap: "panels.map.basemapDescGoogleMap",
@@ -399,6 +412,7 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   tiandituVector: "panels.map.basemapDescTiandituVector",
   tiandituTerrain: "panels.map.basemapDescTiandituTerrain",
   eoxSentinel2: "panels.map.basemapDescEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapDescEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapDescNasaBlueMarble",
 };
 
@@ -434,10 +448,10 @@ const MAP_LAYERS = Object.fromEntries(
   ]),
 ) as Record<MapLayerKey, MapLayerConfig>;
 
-const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
+const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Partial<Record<
   MapAnnotationZIndexRole,
   keyof AnnotationOverlayPreference
-> = {
+>> = {
   imageAnnotation: "image",
   vectorAnnotation: "vector",
   terrainAnnotation: "terrain",
@@ -453,7 +467,7 @@ const PLACE_LABEL_OPTIONS: ReadonlyArray<{
   { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
 ];
 
-const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
+const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> = {
   osm: "osm",
   cartoLight: "carto_light",
   cartoDark: "carto_dark",
@@ -3722,9 +3736,10 @@ function WorkbenchMapComponent({
       legend: {},
       source: {},
     });
-    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) =>
-      effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]],
-    );
+    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) => {
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      return Boolean(prefKey && effectiveAnnotations[prefKey]);
+    });
     inputs.push({
       id: "system:place-labels",
       kind: "place_labels",
@@ -4523,7 +4538,8 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
-      const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      const enabled = Boolean(prefKey && effectiveAnnotations[prefKey]);
       if (enabled && hasTiandituToken && annotation.attribution) {
         const cleaned = clean(annotation.attribution);
         if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);

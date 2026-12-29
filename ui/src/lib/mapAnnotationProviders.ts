@@ -4,13 +4,15 @@ export const MAP_ANNOTATION_PROVIDER_KEYS = [
   "tiandituImageLabels",
   "tiandituVectorLabels",
   "tiandituTerrainLabels",
+  "tiandituWorldBoundary",
 ] as const;
 
 export type MapAnnotationProviderKey = (typeof MAP_ANNOTATION_PROVIDER_KEYS)[number];
 export type MapAnnotationZIndexRole =
   | "imageAnnotation"
   | "vectorAnnotation"
-  | "terrainAnnotation";
+  | "terrainAnnotation"
+  | "boundaryAnnotation";
 
 export type MapAnnotationProviderDefinition = {
   key: MapAnnotationProviderKey;
@@ -21,8 +23,8 @@ export type MapAnnotationProviderDefinition = {
   requires_token: boolean;
   enabled_in_preview: boolean;
   production_available: boolean;
-  layer: "cia" | "cva" | "cta";
-  source_key: "cia_w" | "cva_w" | "cta_w";
+  layer: "cia" | "cva" | "cta" | "ibo";
+  source_key: "cia_w" | "cva_w" | "cta_w" | "ibo_w";
   csp_origins: string[];
   z_index_role: MapAnnotationZIndexRole;
   max_zoom?: number;

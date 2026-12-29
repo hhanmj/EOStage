@@ -5,6 +5,11 @@ import {
   getDesktopShellBridge,
   type DesktopLocalGisInspectResult,
 } from "@/lib/desktopShellBridge";
+import {
+  CRAMERI_BASE_STOPS,
+  CRAMERI_CANONICAL_BASES,
+  CRAMERI_LEGACY_ALIASES,
+} from "./crameriColormaps.ts";
 import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
 
 export const LOCAL_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -218,6 +223,18 @@ export function requiresDeferredVectorAoiResolution(
   return Boolean(layer.aoiGeometryDeferred || hasPolygonalVectorFeatures(layer.vectorGeoJson));
 }
 
+export function resolveCrameriPaletteStops(colormapId: string | null | undefined): string[] {
+  const raw = typeof colormapId === "string" ? colormapId.trim() : "";
+  if (!raw || raw.toLowerCase() === "gdal_palette") return [];
+  const aliased = CRAMERI_LEGACY_ALIASES[raw.toLowerCase()] ?? raw;
+  const isReversed = aliased.endsWith("_r") || aliased.endsWith("_R");
+  const candidate = isReversed ? aliased.slice(0, -2) : aliased;
+  const base = CRAMERI_CANONICAL_BASES[candidate.toLowerCase()];
+  if (!base) return [];
+  const stops = CRAMERI_BASE_STOPS[base];
+  return isReversed ? [...stops].reverse() : [...stops];
+}
+
 export function pushLocalGisResultToMapLayer(
   result: DesktopLocalGisInspectResult,
   workspaceId: MapWorkspaceId = "manual",
@@ -249,6 +266,24 @@ export function pushLocalGisResultToMapLayer(
       error: result.map_preview_reason || t("errors.bridgeText.localGisVectorGeometryMissing"),
     };
   }
+  const colormapId =
+    result.kind === "raster" && typeof result.colormap_id === "string" && result.colormap_id.trim()
+      ? result.colormap_id.trim()
+      : null;
+  const stretchVmin =
+    result.kind === "raster" &&
+    typeof result.stretch_vmin === "number" &&
+    Number.isFinite(result.stretch_vmin)
+      ? result.stretch_vmin
+      : null;
+  const stretchVmax =
+    result.kind === "raster" &&
+    typeof result.stretch_vmax === "number" &&
+    Number.isFinite(result.stretch_vmax)
+      ? result.stretch_vmax
+      : null;
+  const palette =
+    stretchVmin !== null && stretchVmax !== null ? resolveCrameriPaletteStops(colormapId) : [];
   const layer = pushGeeMapLayer(
     {
       id: `local-gis:${result.path}`,
@@ -266,9 +301,12 @@ export function pushLocalGisResultToMapLayer(
         result.kind === "vector" &&
         !result.aoi_geometry &&
         Boolean(result.aoi_geometry_deferred || hasPolygonalVectorFeatures(result.vector_geojson)),
-      visMin: 0,
-      visMax: 1,
-      palette: [],
+      visMin: stretchVmin ?? 0,
+      visMax: stretchVmax ?? 1,
+      palette,
+      colormapId,
+      stretchVmin,
+      stretchVmax,
       unit: "",
       opacity: result.kind === "raster" ? 0.9 : 0.95,
       pinned: false,
