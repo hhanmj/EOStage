@@ -173,50 +173,136 @@ def _segments_intersect(
     return (o1 * o2 <= 0.0) and (o3 * o4 <= 0.0)
 
 
-def _extract_outer_rings(geojson_obj: dict[str, Any]) -> list[list[list[float]]]:
+def _ring_edges(ring: Sequence[Sequence[float]]) -> list[tuple[Sequence[float], Sequence[float]]]:
+    n = len(ring)
+    if n < 2:
+        return []
+    edges: list[tuple[Sequence[float], Sequence[float]]] = []
+    for i in range(n):
+        a = ring[i]
+        b = ring[(i + 1) % n]
+        if float(a[0]) == float(b[0]) and float(a[1]) == float(b[1]):
+            continue
+        edges.append((a, b))
+    return edges
+
+
+def _point_on_segment(
+    x: float,
+    y: float,
+    a: Sequence[float],
+    b: Sequence[float],
+    eps: float = 1e-12,
+) -> bool:
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    if (
+        x < min(ax, bx) - eps
+        or x > max(ax, bx) + eps
+        or y < min(ay, by) - eps
+        or y > max(ay, by) + eps
+    ):
+        return False
+    cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+    scale = max(1.0, abs(bx - ax) + abs(by - ay))
+    return abs(cross) <= eps * scale
+
+
+def _point_on_ring(
+    x: float,
+    y: float,
+    ring: Sequence[Sequence[float]],
+    eps: float = 1e-12,
+) -> bool:
+    return any(_point_on_segment(x, y, a, b, eps=eps) for a, b in _ring_edges(ring))
+
+
+def _point_strictly_in_ring(x: float, y: float, ring: Sequence[Sequence[float]]) -> bool:
+    return _point_in_ring(x, y, ring) and not _point_on_ring(x, y, ring)
+
+
+def _point_in_polygon(
+    x: float,
+    y: float,
+    outer: Sequence[Sequence[float]],
+    holes: Sequence[Sequence[Sequence[float]]],
+) -> bool:
+    if not (_point_in_ring(x, y, outer) or _point_on_ring(x, y, outer)):
+        return False
+    for hole in holes:
+        if _point_strictly_in_ring(x, y, hole):
+            return False
+    return True
+
+
+def _extract_polygons(
+    geojson_obj: dict[str, Any],
+) -> list[tuple[list[list[float]], list[list[list[float]]]]]:
+    """Extract (outer_ring, hole_rings) tuples from GeoJSON Polygon/MultiPolygon/Feature*."""
     gtype = geojson_obj.get("type")
     if gtype == "Feature":
         geom = geojson_obj.get("geometry")
-        return _extract_outer_rings(geom) if isinstance(geom, dict) else []
+        return _extract_polygons(geom) if isinstance(geom, dict) else []
     if gtype == "FeatureCollection":
-        rings: list[list[list[float]]] = []
+        polys: list[tuple[list[list[float]], list[list[list[float]]]]] = []
         for feat in geojson_obj.get("features", []):
             if isinstance(feat, dict):
-                rings.extend(_extract_outer_rings(feat))
-        return rings
+                polys.extend(_extract_polygons(feat))
+        return polys
     if gtype == "Polygon":
         coords = geojson_obj.get("coordinates") or []
-        return [coords[0]] if coords else []
+        if not coords:
+            return []
+        return [(coords[0], list(coords[1:]))]
     if gtype == "MultiPolygon":
-        rings = []
+        polys = []
         for poly in geojson_obj.get("coordinates") or []:
             if poly:
-                rings.append(poly[0])
-        return rings
+                polys.append((poly[0], list(poly[1:])))
+        return polys
     return []
 
 
+def _extract_outer_rings(geojson_obj: dict[str, Any]) -> list[list[list[float]]]:
+    return [outer for outer, _ in _extract_polygons(geojson_obj)]
+
+
 def polygons_intersect(aoi_geom: dict[str, Any], item_geom: dict[str, Any] | None) -> bool:
-    """Return True when two GeoJSON Polygon/MultiPolygon geometries intersect."""
+    """Return True when two GeoJSON Polygon/MultiPolygon geometries (with holes) intersect."""
     if not item_geom:
         return True
-    aoi_rings = _extract_outer_rings(aoi_geom)
-    item_rings = _extract_outer_rings(item_geom)
-    if not aoi_rings or not item_rings:
+    aoi_polys = _extract_polygons(aoi_geom)
+    item_polys = _extract_polygons(item_geom)
+    if not aoi_polys or not item_polys:
         return True
-    for r1 in aoi_rings:
-        b1 = _ring_bbox(r1)
-        for r2 in item_rings:
-            b2 = _ring_bbox(r2)
+    for o1, h1s in aoi_polys:
+        b1 = _ring_bbox(o1)
+        rings1 = [o1, *h1s]
+        for o2, h2s in item_polys:
+            b2 = _ring_bbox(o2)
             if not _bboxes_intersect(b1, b2):
                 continue
-            if any(_point_in_ring(float(pt[0]), float(pt[1]), r2) for pt in r1):
+            rings2 = [o2, *h2s]
+            # Any vertex on polygon 1's exterior or hole boundary lying in polygon 2 (outside its holes)
+            if any(
+                _point_in_polygon(float(pt[0]), float(pt[1]), o2, h2s)
+                for ring in rings1
+                for pt in ring
+            ):
                 return True
-            if any(_point_in_ring(float(pt[0]), float(pt[1]), r1) for pt in r2):
+            # Any vertex on polygon 2's exterior or hole boundary lying in polygon 1 (outside its holes)
+            if any(
+                _point_in_polygon(float(pt[0]), float(pt[1]), o1, h1s)
+                for ring in rings2
+                for pt in ring
+            ):
                 return True
-            for i in range(len(r1) - 1):
-                for j in range(len(r2) - 1):
-                    if _segments_intersect(r1[i], r1[i + 1], r2[j], r2[j + 1]):
+            # Any boundary edge intersection (exterior or hole rings)
+            edges1 = [edge for ring in rings1 for edge in _ring_edges(ring)]
+            edges2 = [edge for ring in rings2 for edge in _ring_edges(ring)]
+            for a1, a2 in edges1:
+                for b1_pt, b2_pt in edges2:
+                    if _segments_intersect(a1, a2, b1_pt, b2_pt):
                         return True
     return False
 

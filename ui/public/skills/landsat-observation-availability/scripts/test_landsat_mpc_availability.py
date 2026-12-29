@@ -154,6 +154,60 @@ class LandsatMpcAvailabilityTests(unittest.TestCase):
         self.assertTrue(any("max_pages=2" in w for w in capped["warnings"]))
         self.assertEqual(capped["total_archive_scene_count"], 4)
 
+    def test_polygon_with_hole_excludes_scene_strictly_inside_hole_and_includes_shell(
+        self,
+    ) -> None:
+        # Outer square 0..10 with interior hole 2..8
+        aoi_with_hole = {
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+                [[2.0, 2.0], [8.0, 2.0], [8.0, 8.0], [2.0, 8.0], [2.0, 2.0]],
+            ],
+        }
+        scene_in_hole = {
+            "type": "Polygon",
+            "coordinates": [[[3.0, 3.0], [4.0, 3.0], [4.0, 4.0], [3.0, 4.0], [3.0, 3.0]]],
+        }
+        scene_in_shell = {
+            "type": "Polygon",
+            "coordinates": [[[0.5, 0.5], [1.5, 0.5], [1.5, 1.5], [0.5, 1.5], [0.5, 0.5]]],
+        }
+        scene_crossing_hole_edge = {
+            "type": "Polygon",
+            "coordinates": [[[1.5, 1.5], [2.5, 1.5], [2.5, 2.5], [1.5, 2.5], [1.5, 1.5]]],
+        }
+        scene_spanning_across_shell = {
+            "type": "Polygon",
+            "coordinates": [[[-1.0, 4.0], [11.0, 4.0], [11.0, 6.0], [-1.0, 6.0], [-1.0, 4.0]]],
+        }
+
+        self.assertFalse(lma.polygons_intersect(aoi_with_hole, scene_in_hole))
+        self.assertFalse(lma.polygons_intersect(scene_in_hole, aoi_with_hole))
+        self.assertTrue(lma.polygons_intersect(aoi_with_hole, scene_in_shell))
+        self.assertTrue(lma.polygons_intersect(aoi_with_hole, scene_crossing_hole_edge))
+        self.assertTrue(lma.polygons_intersect(aoi_with_hole, scene_spanning_across_shell))
+
+        # Verify end-to-end query_window_scene_count filters out scene strictly inside hole
+        def hole_search(_payload: dict) -> dict:
+            return {
+                "features": [
+                    {"id": "LC08_IN_HOLE", "geometry": scene_in_hole},
+                    {"id": "LC08_IN_SHELL", "geometry": scene_in_shell},
+                    {"id": "LC08_CROSS_EDGE", "geometry": scene_crossing_hole_edge},
+                ],
+                "links": [],
+            }
+
+        res = lma.query_window_scene_count(
+            bbox=[0.0, 0.0, 10.0, 10.0],
+            mission="landsat-8",
+            datetime_range="2022-01-01T00:00:00Z/2022-12-31T23:59:59Z",
+            aoi_geom=aoi_with_hole,
+            search_fn=hole_search,
+        )
+        self.assertEqual(res["count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

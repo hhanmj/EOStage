@@ -1,33 +1,60 @@
 #!/usr/bin/env python3
-"""Offline unit tests for opgd_analysis.py (stdlib + numpy)."""
+"""Offline unit tests for opgd_analysis.py (pure Python stdlib, zero third-party deps)."""
 
 from __future__ import annotations
 
 import csv
 import json
+import math
+import random
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-import numpy as np
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opgd_analysis as opgd  # noqa: E402
 
 
+class _FakeRasterDataset:
+    """Minimal stdlib stub matching rasterio dataset context-manager interface."""
+
+    def __init__(
+        self,
+        data: list[list[float]],
+        crs: str,
+        transform: tuple[float, float, float, float, float, float],
+        nodata: float | None = None,
+    ) -> None:
+        self._data = data
+        self.crs = crs
+        self.transform = transform
+        self.nodata = nodata
+
+    def __enter__(self) -> "_FakeRasterDataset":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+    def read(self, band: int) -> list[list[float]]:
+        assert band == 1
+        return self._data
+
+
 class OpgdAnalysisTests(unittest.TestCase):
     def test_factor_detector_separates_strong_signal_and_rejects_singleton_stratum(self) -> None:
         # 3 clean strata with tight within-stratum variance -> high q and tiny p-value
-        y = np.array([1.0, 1.1, 0.9, 1.05, 5.0, 5.1, 4.9, 5.05, 10.0, 9.9, 10.1, 10.05])
-        strata = np.array(["A", "A", "A", "A", "B", "B", "B", "B", "C", "C", "C", "C"])
+        y = [1.0, 1.1, 0.9, 1.05, 5.0, 5.1, 4.9, 5.05, 10.0, 9.9, 10.1, 10.05]
+        strata = ["A", "A", "A", "A", "B", "B", "B", "B", "C", "C", "C", "C"]
         res = opgd.factor_detector(y, strata, min_stratum_size=2)
         self.assertTrue(res["valid"])
         self.assertGreater(res["q"], 0.99)
         self.assertLess(res["p_value"], 1e-4)
 
         # Singleton stratum must be rejected when min_stratum_size=2
-        strata_singleton = np.array(["A", "A", "A", "A", "B", "B", "B", "B", "C", "C", "C", "SOLO"])
+        strata_singleton = ["A", "A", "A", "A", "B", "B", "B", "B", "C", "C", "C", "SOLO"]
         rejected = opgd.factor_detector(y, strata_singleton, min_stratum_size=2)
         self.assertFalse(rejected["valid"])
         self.assertEqual(rejected["reason"], "STRATUM_BELOW_MIN_SIZE")
@@ -41,12 +68,20 @@ class OpgdAnalysisTests(unittest.TestCase):
         self.assertEqual(opgd.classify_interaction(0.3, 0.5, 0.92), "nonlinear-enhance")
 
     def test_end_to_end_opgd_pipeline_and_preflight_gate_and_manifest(self) -> None:
-        rng = np.random.default_rng(7)
+        rng = random.Random(7)
         n = 90
-        x_strong = np.concatenate([rng.normal(10.0, 1.0, 30), rng.normal(50.0, 1.0, 30), rng.normal(90.0, 1.0, 30)])
-        x_weak = rng.uniform(0.0, 100.0, n)
+        x_strong = (
+            [rng.gauss(10.0, 1.0) for _ in range(30)]
+            + [rng.gauss(50.0, 1.0) for _ in range(30)]
+            + [rng.gauss(90.0, 1.0) for _ in range(30)]
+        )
+        x_weak = [rng.uniform(0.0, 100.0) for _ in range(n)]
         litho = ["clay"] * 30 + ["sand"] * 30 + ["rock"] * 30
-        y = np.concatenate([rng.normal(-40.0, 2.0, 30), rng.normal(-15.0, 2.0, 30), rng.normal(0.0, 2.0, 30)])
+        y = (
+            [rng.gauss(-40.0, 2.0) for _ in range(30)]
+            + [rng.gauss(-15.0, 2.0) for _ in range(30)]
+            + [rng.gauss(0.0, 2.0) for _ in range(30)]
+        )
 
         records = [
             {
@@ -58,7 +93,10 @@ class OpgdAnalysisTests(unittest.TestCase):
             for i in range(n)
         ]
         # Add one missing row to verify confirmation gate
-        records_with_missing = [*records, {"vel": "", "gw_drop": "10.0", "noise_var": "5.0", "lithology": "clay"}]
+        records_with_missing = [
+            *records,
+            {"vel": "", "gw_drop": "10.0", "noise_var": "5.0", "lithology": "clay"},
+        ]
 
         blocked = opgd.run_opgd_from_records(
             records_with_missing,
@@ -89,7 +127,9 @@ class OpgdAnalysisTests(unittest.TestCase):
         self.assertTrue(all(pair["significant"] for pair in litho_risk["pairwise"]))
         # Ecological detector must record explicit method & df
         eco_pair = next(
-            e for e in res["ecological_detector"] if {e["factor_1"], e["factor_2"]} == {"gw_drop", "noise_var"}
+            e
+            for e in res["ecological_detector"]
+            if {e["factor_1"], e["factor_2"]} == {"gw_drop", "noise_var"}
         )
         self.assertEqual(eco_pair["method"], "wang_ssw_ratio")
         self.assertTrue(eco_pair["significant"])
@@ -99,7 +139,9 @@ class OpgdAnalysisTests(unittest.TestCase):
             tmp_dir = Path(tmp)
             csv_path = tmp_dir / "sample.csv"
             with csv_path.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=["vel", "gw_drop", "noise_var", "lithology"])
+                writer = csv.DictWriter(
+                    handle, fieldnames=["vel", "gw_drop", "noise_var", "lithology"]
+                )
                 writer.writeheader()
                 writer.writerows(records)
             out_dir = tmp_dir / "out"
@@ -126,41 +168,90 @@ class OpgdAnalysisTests(unittest.TestCase):
             self.assertEqual(len(manifest["output_results_sha256"]), 64)
             self.assertEqual(manifest["parameters"]["ecological_method"], "gd_q_ratio")
 
-    def test_raster_array_sampler_preserves_zero_and_excludes_nodata(self) -> None:
-        target = np.array(
-            [
-                [0.0, -9999.0, 5.0, 5.1],
-                [0.1, 0.2, 5.2, np.nan],
-                [10.0, 10.1, 10.2, 10.3],
-            ],
-            dtype=np.float64,
-        )
-        elev = np.array(
-            [
-                [100.0, 100.0, 200.0, 200.0],
-                [105.0, 110.0, 205.0, 210.0],
-                [300.0, 305.0, 310.0, 315.0],
-            ],
-            dtype=np.float64,
-        )
+    def test_raster_array_sampler_preserves_zero_excludes_nodata_and_validates_transforms(
+        self,
+    ) -> None:
+        target = [
+            [0.0, -9999.0, 5.0, 5.1],
+            [0.1, 0.2, 5.2, math.nan],
+            [10.0, 10.1, 10.2, 10.3],
+        ]
+        elev = [
+            [100.0, 100.0, 200.0, 200.0],
+            [105.0, 110.0, 205.0, 210.0],
+            [300.0, 305.0, 310.0, 315.0],
+        ]
+        aligned_transform = (30.0, 0.0, 500000.0, 0.0, -30.0, 3400000.0)
         recs = opgd.sample_arrays_to_records(
             target,
             {"elev": elev},
             target_col="disp",
             target_nodata=-9999.0,
             stride=1,
+            target_transform=aligned_transform,
+            factor_transforms={"elev": aligned_transform},
         )
         # 12 cells minus 1 (-9999.0) and 1 (NaN) = 10 valid cells; 0.0 is strictly preserved!
         self.assertEqual(len(recs), 10)
         self.assertTrue(any(r["disp"] == 0.0 for r in recs))
         self.assertTrue(all(r["disp"] != -9999.0 for r in recs))
 
-    def test_small_magnitude_mintpy_meters_per_year_noise_never_false_triggers_ecological(self) -> None:
-        rng = np.random.default_rng(123)
+        # Identical CRS & shape but shifted origin / pixel size / rotation must be rejected
+        shifted_origin = (30.0, 0.0, 500015.0, 0.0, -30.0, 3400000.0)
+        with self.assertRaisesRegex(ValueError, "Affine transform mismatch"):
+            opgd.sample_arrays_to_records(
+                target,
+                {"elev": elev},
+                target_col="disp",
+                target_transform=aligned_transform,
+                factor_transforms={"elev": shifted_origin},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            t_path = tmp_dir / "target.tif"
+            f_good = tmp_dir / "elev_good.tif"
+            f_shifted = tmp_dir / "elev_shifted.tif"
+            f_rotated = tmp_dir / "elev_rotated.tif"
+            for p in (t_path, f_good, f_shifted, f_rotated):
+                p.write_bytes(b"stub-geotiff")
+
+            datasets = {
+                t_path: _FakeRasterDataset(target, "EPSG:32648", aligned_transform, nodata=-9999.0),
+                f_good: _FakeRasterDataset(elev, "EPSG:32648", aligned_transform, nodata=None),
+                f_shifted: _FakeRasterDataset(elev, "EPSG:32648", shifted_origin, nodata=None),
+                f_rotated: _FakeRasterDataset(
+                    elev,
+                    "EPSG:32648",
+                    (30.0, 0.5, 500000.0, 0.0, -30.0, 3400000.0),
+                    nodata=None,
+                ),
+            }
+
+            good_recs, meta = opgd.load_raster_stack_records(
+                t_path, {"elev": f_good}, target_col="disp", open_fn=datasets.__getitem__
+            )
+            self.assertEqual(len(good_recs), 10)
+            self.assertEqual(meta["transform"], list(aligned_transform))
+
+            with self.assertRaisesRegex(ValueError, "Affine transform mismatch"):
+                opgd.load_raster_stack_records(
+                    t_path, {"elev": f_shifted}, target_col="disp", open_fn=datasets.__getitem__
+                )
+
+            with self.assertRaisesRegex(ValueError, "Affine transform mismatch"):
+                opgd.load_raster_stack_records(
+                    t_path, {"elev": f_rotated}, target_col="disp", open_fn=datasets.__getitem__
+                )
+
+    def test_small_magnitude_mintpy_meters_per_year_noise_never_false_triggers_ecological(
+        self,
+    ) -> None:
+        rng = random.Random(123)
         n = 50
-        y = rng.normal(-0.002, 0.00008, size=n)
-        f1 = rng.uniform(0.0, 1.0, size=n)
-        f2 = rng.uniform(0.0, 1.0, size=n)
+        y = [rng.gauss(-0.002, 0.00008) for _ in range(n)]
+        f1 = [rng.uniform(0.0, 1.0) for _ in range(n)]
+        f2 = [rng.uniform(0.0, 1.0) for _ in range(n)]
         records = [
             {"vel_m_yr": f"{y[i]:.9f}", "f1": f"{f1[i]:.6f}", "f2": f"{f2[i]:.6f}"}
             for i in range(n)

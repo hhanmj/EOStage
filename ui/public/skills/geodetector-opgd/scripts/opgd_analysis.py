@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Clean-room Optimal Parameter Geodetector (OPGD) using pure NumPy (+ optional SciPy).
+"""Clean-room Optimal Parameter Geodetector (OPGD) with pure-Python stdlib fallback.
+
+Uses Python standard library math by default (so tabular CSV/GeoJSON OPGD and
+unit tests run cleanly without third-party dependencies) and optionally uses
+NumPy/SciPy/rasterio when installed for accelerated CDFs and GeoTIFF sampling.
 
 Implements Wang et al. (2010, 2016) & Song et al. (2020) OPGD:
 - Optimal continuous discretization across equal, quantile, natural breaks (1D
@@ -15,17 +19,22 @@ Implements Wang et al. (2010, 2016) & Song et al. (2020) OPGD:
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import datetime
 import hashlib
 import json
 import math
 import platform
+import random
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 try:
     from scipy import stats as _SCIPY_STATS
@@ -34,6 +43,67 @@ except ImportError:
 
 SUPPORTED_DISCRETIZATION_METHODS = ("equal", "quantile", "natural", "sd")
 SUPPORTED_ECOLOGICAL_METHODS = ("wang_ssw_ratio", "gd_q_ratio")
+DEFAULT_TRANSFORM_TOL = 1e-9
+
+
+def _to_float_list(values: Any) -> list[float]:
+    if hasattr(values, "tolist"):
+        raw = values.tolist()
+    else:
+        raw = list(values)
+    return [float(v) for v in raw]
+
+
+def _to_label_list(values: Any) -> list[Any]:
+    if hasattr(values, "tolist"):
+        return list(values.tolist())
+    return list(values)
+
+
+def _linspace(start: float, stop: float, num: int) -> list[float]:
+    if num <= 1:
+        return [float(start)]
+    step = (stop - start) / (num - 1)
+    out = [start + step * i for i in range(num - 1)]
+    out.append(float(stop))
+    return out
+
+
+def _quantiles_sorted(sorted_vals: Sequence[float], probs: Sequence[float]) -> list[float]:
+    n = len(sorted_vals)
+    if n == 0:
+        return []
+    out: list[float] = []
+    last = n - 1
+    for p in probs:
+        pos = p * last
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        if lo == hi:
+            out.append(float(sorted_vals[lo]))
+        else:
+            frac = pos - lo
+            out.append(float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac))
+    return out
+
+
+def _mean(vals: Sequence[float]) -> float:
+    return sum(vals) / len(vals)
+
+
+def _variance(vals: Sequence[float], ddof: int = 0) -> float:
+    n = len(vals)
+    if n <= ddof:
+        return 0.0
+    mu = _mean(vals)
+    return sum((v - mu) ** 2 for v in vals) / (n - ddof)
+
+
+def _has_non_increasing_step(edges: Sequence[float]) -> bool:
+    for i in range(len(edges) - 1):
+        if edges[i + 1] <= edges[i]:
+            return True
+    return False
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -171,41 +241,75 @@ def noncentral_f_sf(x: float, df1: float, df2: float, nc: float) -> float:
     return min(1.0, max(0.0, sf))
 
 
-def _weighted_fisher_jenks_edges(values: np.ndarray, k: int, max_bins: int = 128) -> np.ndarray | None:
+def _weighted_fisher_jenks_edges(
+    values: Sequence[float], k: int, max_bins: int = 128
+) -> list[float] | None:
     """1D Fisher-Jenks optimal variance-minimizing break edges via DP."""
-    arr = np.sort(np.asarray(values, dtype=np.float64))
-    uniq, counts = np.unique(arr, return_counts=True)
+    arr = sorted(_to_float_list(values))
+    if not arr:
+        return None
+    uniq: list[float] = []
+    counts: list[int] = []
+    for v in arr:
+        if uniq and v == uniq[-1]:
+            counts[-1] += 1
+        else:
+            uniq.append(v)
+            counts.append(1)
+
     if len(uniq) < k:
         return None
     if len(uniq) > max_bins:
         # Quantile-compressed weighted centers preserve exact order while bounding O(k * M^2).
-        q_edges = np.quantile(arr, np.linspace(0.0, 1.0, max_bins + 1))
-        q_edges = np.unique(q_edges)
-        if len(q_edges) - 1 < k:
-            return None
-        bin_idx = np.clip(np.searchsorted(q_edges[1:-1], arr, side="right"), 0, len(q_edges) - 2)
+        raw_q = _quantiles_sorted(arr, _linspace(0.0, 1.0, max_bins + 1))
+        q_edges: list[float] = []
+        for qv in raw_q:
+            if not q_edges or qv > q_edges[-1]:
+                q_edges.append(qv)
         n_bins = len(q_edges) - 1
-        w = np.bincount(bin_idx, minlength=n_bins).astype(np.float64)
-        s = np.bincount(bin_idx, weights=arr, minlength=n_bins).astype(np.float64)
-        s2 = np.bincount(bin_idx, weights=arr * arr, minlength=n_bins).astype(np.float64)
-        keep = w > 0
-        w, s, s2 = w[keep], s[keep], s2[keep]
-        centers = s / w
-        upper_bounds = q_edges[1:][keep]
+        if n_bins < k:
+            return None
+        w_bins = [0.0] * n_bins
+        s_bins = [0.0] * n_bins
+        s2_bins = [0.0] * n_bins
+        internal_q = q_edges[1:-1]
+        for v in arr:
+            b = bisect.bisect_right(internal_q, v)
+            if b >= n_bins:
+                b = n_bins - 1
+            w_bins[b] += 1.0
+            s_bins[b] += v
+            s2_bins[b] += v * v
+        w: list[float] = []
+        s: list[float] = []
+        s2: list[float] = []
+        centers: list[float] = []
+        upper_bounds: list[float] = []
+        for b in range(n_bins):
+            if w_bins[b] > 0.0:
+                w.append(w_bins[b])
+                s.append(s_bins[b])
+                s2.append(s2_bins[b])
+                centers.append(s_bins[b] / w_bins[b])
+                upper_bounds.append(q_edges[b + 1])
     else:
-        w = counts.astype(np.float64)
-        centers = uniq.astype(np.float64)
-        s = w * centers
-        s2 = w * centers * centers
-        upper_bounds = centers
+        w = [float(c) for c in counts]
+        centers = list(uniq)
+        s = [wi * ci for wi, ci in zip(w, centers)]
+        s2 = [wi * ci * ci for wi, ci in zip(w, centers)]
+        upper_bounds = list(centers)
 
     m = len(w)
     if m < k:
         return None
 
-    cw = np.concatenate(([0.0], np.cumsum(w)))
-    cs = np.concatenate(([0.0], np.cumsum(s)))
-    cs2 = np.concatenate(([0.0], np.cumsum(s2)))
+    cw = [0.0] * (m + 1)
+    cs = [0.0] * (m + 1)
+    cs2 = [0.0] * (m + 1)
+    for idx in range(m):
+        cw[idx + 1] = cw[idx] + w[idx]
+        cs[idx + 1] = cs[idx] + s[idx]
+        cs2[idx + 1] = cs2[idx] + s2[idx]
 
     def seg_cost(i: int, j: int) -> float:
         tw = cw[j] - cw[i]
@@ -216,65 +320,71 @@ def _weighted_fisher_jenks_edges(values: np.ndarray, k: int, max_bins: int = 128
         return max(0.0, ts2 - (ts * ts) / tw)
 
     inf = float("inf")
-    dp = np.full((k + 1, m + 1), inf, dtype=np.float64)
-    split = np.zeros((k + 1, m + 1), dtype=np.int64)
-    dp[0, 0] = 0.0
+    dp = [[inf] * (m + 1) for _ in range(k + 1)]
+    split = [[0] * (m + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
 
     for c in range(1, k + 1):
+        prev_dp = dp[c - 1]
+        cur_dp = dp[c]
+        cur_split = split[c]
         for j in range(c, m + 1):
             best_cost = inf
             best_i = c - 1
             for i in range(c - 1, j):
-                cand = dp[c - 1, i] + seg_cost(i, j)
+                cand = prev_dp[i] + seg_cost(i, j)
                 if cand < best_cost:
                     best_cost = cand
                     best_i = i
-            dp[c, j] = best_cost
-            split[c, j] = best_i
+            cur_dp[j] = best_cost
+            cur_split[j] = best_i
 
-    if not math.isfinite(dp[k, m]):
+    if not math.isfinite(dp[k][m]):
         return None
 
     cut_indices: list[int] = []
     cur = m
     for c in range(k, 1, -1):
-        prev = int(split[c, cur])
+        prev = split[c][cur]
         cut_indices.append(prev)
         cur = prev
     cut_indices.reverse()
 
     internal = [float(0.5 * (upper_bounds[idx - 1] + centers[idx])) for idx in cut_indices]
-    edges = np.asarray([float(arr[0]), *internal, float(arr[-1])], dtype=np.float64)
-    if np.any(np.diff(edges) <= 0.0):
+    edges = [float(arr[0]), *internal, float(arr[-1])]
+    if _has_non_increasing_step(edges):
         return None
     return edges
 
 
 def discretize_series(
-    values: np.ndarray,
+    values: Sequence[float],
     method: str,
     k: int,
-) -> tuple[np.ndarray, list[float]] | None:
+) -> tuple[list[int], list[float]] | None:
     """Discretize a 1D continuous vector into k strata using the named method."""
-    arr = np.asarray(values, dtype=np.float64)
-    vmin = float(np.min(arr))
-    vmax = float(np.max(arr))
-    if not (math.isfinite(vmin) and math.isfinite(vmax)) or vmin == vmax or k < 2:
+    arr = _to_float_list(values)
+    if not arr or k < 2:
+        return None
+    vmin = min(arr)
+    vmax = max(arr)
+    if not (math.isfinite(vmin) and math.isfinite(vmax)) or vmin == vmax:
         return None
 
     if method == "equal":
-        edges = np.linspace(vmin, vmax, k + 1)
+        edges = _linspace(vmin, vmax, k + 1)
     elif method == "quantile":
-        edges = np.quantile(arr, np.linspace(0.0, 1.0, k + 1))
-        if np.any(np.diff(edges) <= 0.0):
+        edges = _quantiles_sorted(sorted(arr), _linspace(0.0, 1.0, k + 1))
+        if _has_non_increasing_step(edges):
             return None
     elif method == "natural":
-        edges = _weighted_fisher_jenks_edges(arr, k)
-        if edges is None:
+        fj = _weighted_fisher_jenks_edges(arr, k)
+        if fj is None:
             return None
+        edges = fj
     elif method == "sd":
-        mu = float(np.mean(arr))
-        sd = float(np.std(arr, ddof=0))
+        mu = _mean(arr)
+        sd = math.sqrt(_variance(arr, ddof=0))
         if sd <= 0.0:
             return None
         half = (k - 1) / 2.0
@@ -285,35 +395,44 @@ def discretize_series(
             # Fall back to half-SD scaling so breaks stay inside data support
             step = (vmax - vmin) / (k * sd * 1.1)
             internal = [mu + (i - half + 0.5) * step * sd for i in range(k - 1)]
-        edges = np.asarray([vmin, *internal, vmax], dtype=np.float64)
-        if np.any(np.diff(edges) <= 0.0):
+        edges = [vmin, *internal, vmax]
+        if _has_non_increasing_step(edges):
             return None
     else:
         raise ValueError(f"Unsupported discretization method: {method!r}")
 
-    labels = np.searchsorted(edges[1:-1], arr, side="right").astype(np.int64)
+    internal_edges = edges[1:-1]
+    labels = [bisect.bisect_right(internal_edges, v) for v in arr]
     return labels, [float(e) for e in edges]
 
 
 def factor_detector(
-    y: np.ndarray,
-    strata: np.ndarray,
+    y: Sequence[float],
+    strata: Sequence[Any],
     min_stratum_size: int = 2,
 ) -> dict[str, Any]:
     """Compute Factor Detector q-statistic and Wang et al. (2016) non-central F p-value."""
-    y_arr = np.asarray(y, dtype=np.float64)
-    s_arr = np.asarray(strata)
+    y_arr = _to_float_list(y)
+    s_arr = _to_label_list(strata)
     n = len(y_arr)
     if n < 3:
         raise ValueError("Need at least 3 observations for factor detector")
-    sst = float(np.sum((y_arr - np.mean(y_arr)) ** 2))
+    y_mean = _mean(y_arr)
+    sst = sum((v - y_mean) ** 2 for v in y_arr)
     if sst <= 0.0:
         raise ValueError("Target variable has zero variance")
 
-    uniq_labels, inverse = np.unique(s_arr, return_inverse=True)
-    num_strata = len(uniq_labels)
-    stratum_counts = np.bincount(inverse)
-    min_count = int(np.min(stratum_counts))
+    grouped: dict[str, list[float]] = {}
+    for y_val, lbl in zip(y_arr, s_arr):
+        key = str(lbl)
+        if key not in grouped:
+            grouped[key] = []
+        grouped[key].append(y_val)
+
+    ordered_keys = sorted(grouped.keys())
+    num_strata = len(ordered_keys)
+    counts_list = [len(grouped[key]) for key in ordered_keys]
+    min_count = min(counts_list)
     if num_strata < 2:
         return {
             "valid": False,
@@ -331,13 +450,11 @@ def factor_detector(
 
     ssw = 0.0
     means: list[float] = []
-    counts_list: list[int] = []
-    for idx in range(num_strata):
-        grp = y_arr[inverse == idx]
-        mu_h = float(np.mean(grp))
+    for key in ordered_keys:
+        grp = grouped[key]
+        mu_h = _mean(grp)
         means.append(mu_h)
-        counts_list.append(int(len(grp)))
-        ssw += float(np.sum((grp - mu_h) ** 2))
+        ssw += sum((v - mu_h) ** 2 for v in grp)
 
     q = max(0.0, min(1.0, 1.0 - ssw / sst))
     sigma2 = sst / n
@@ -373,13 +490,13 @@ def factor_detector(
         "n": n,
         "n_strata": num_strata,
         "min_stratum_count": min_count,
-        "stratum_counts": {str(lbl): int(cnt) for lbl, cnt in zip(uniq_labels, counts_list)},
+        "stratum_counts": {key: cnt for key, cnt in zip(ordered_keys, counts_list)},
     }
 
 
 def optimize_discretization(
-    y: np.ndarray,
-    x: np.ndarray,
+    y: Sequence[float],
+    x: Sequence[float],
     methods: Sequence[str] = SUPPORTED_DISCRETIZATION_METHODS,
     k_min: int = 3,
     k_max: int = 8,
@@ -388,7 +505,7 @@ def optimize_discretization(
     """Search (method, k) grid maximizing valid Factor Detector q with singleton guard."""
     candidates: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
-    best_labels: np.ndarray | None = None
+    best_labels: list[int] | None = None
 
     for method in methods:
         for k in range(k_min, k_max + 1):
@@ -446,28 +563,33 @@ def classify_interaction(q1: float, q2: float, q12: float, tol: float = 1e-9) ->
 
 
 def interaction_detector(
-    y: np.ndarray,
-    factor_strata: dict[str, np.ndarray],
+    y: Sequence[float],
+    factor_strata: dict[str, Sequence[Any]],
     factor_q: dict[str, float],
 ) -> list[dict[str, Any]]:
     """Evaluate all pairwise factor interactions X_i cap X_j."""
     names = sorted(factor_strata.keys())
-    y_arr = np.asarray(y, dtype=np.float64)
-    sst = float(np.sum((y_arr - np.mean(y_arr)) ** 2))
+    y_arr = _to_float_list(y)
+    y_mean = _mean(y_arr)
+    sst = sum((v - y_mean) ** 2 for v in y_arr)
     results: list[dict[str, Any]] = []
 
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             f1, f2 = names[i], names[j]
-            s1, s2 = factor_strata[f1], factor_strata[f2]
-            joint = np.array([f"{a}|{b}" for a, b in zip(s1, s2)], dtype=object)
-            uniq, inv = np.unique(joint, return_inverse=True)
-            counts = np.bincount(inv)
-            singleton_count = int(np.sum(counts < 2))
+            s1 = _to_label_list(factor_strata[f1])
+            s2 = _to_label_list(factor_strata[f2])
+            joint_groups: dict[tuple[str, str], list[float]] = {}
+            for y_val, a, b in zip(y_arr, s1, s2):
+                key = (str(a), str(b))
+                if key not in joint_groups:
+                    joint_groups[key] = []
+                joint_groups[key].append(y_val)
+            singleton_count = sum(1 for grp in joint_groups.values() if len(grp) < 2)
             ssw12 = 0.0
-            for idx in range(len(uniq)):
-                grp = y_arr[inv == idx]
-                ssw12 += float(np.sum((grp - np.mean(grp)) ** 2))
+            for grp in joint_groups.values():
+                mu_g = _mean(grp)
+                ssw12 += sum((v - mu_g) ** 2 for v in grp)
             q12 = max(0.0, min(1.0, 1.0 - ssw12 / sst))
             q1 = factor_q[f1]
             q2 = factor_q[f2]
@@ -479,7 +601,7 @@ def interaction_detector(
                     "q_2": round(q2, 6),
                     "q_interaction": round(q12, 6),
                     "interaction_type": classify_interaction(q1, q2, q12),
-                    "joint_strata": int(len(uniq)),
+                    "joint_strata": len(joint_groups),
                     "singleton_joint_strata": singleton_count,
                 }
             )
@@ -487,26 +609,33 @@ def interaction_detector(
 
 
 def risk_detector(
-    y: np.ndarray,
-    strata: np.ndarray,
+    y: Sequence[float],
+    strata: Sequence[Any],
     alpha: float = 0.05,
 ) -> dict[str, Any]:
     """Per-stratum summary stats and pairwise Welch's t-test matrix."""
-    y_arr = np.asarray(y, dtype=np.float64)
-    s_arr = np.asarray(strata)
-    uniq, inv = np.unique(s_arr, return_inverse=True)
-    stratum_stats: list[dict[str, Any]] = []
-    groups: list[np.ndarray] = []
+    y_arr = _to_float_list(y)
+    s_arr = _to_label_list(strata)
+    grouped: dict[str, list[float]] = {}
+    for y_val, lbl in zip(y_arr, s_arr):
+        key = str(lbl)
+        if key not in grouped:
+            grouped[key] = []
+        grouped[key].append(y_val)
 
-    for idx, lbl in enumerate(uniq):
-        grp = y_arr[inv == idx]
+    ordered_keys = sorted(grouped.keys())
+    stratum_stats: list[dict[str, Any]] = []
+    groups: list[list[float]] = []
+
+    for key in ordered_keys:
+        grp = grouped[key]
         groups.append(grp)
-        n_h = int(len(grp))
-        mean_h = float(np.mean(grp))
-        std_h = float(np.std(grp, ddof=1)) if n_h > 1 else 0.0
+        n_h = len(grp)
+        mean_h = _mean(grp)
+        std_h = math.sqrt(_variance(grp, ddof=1)) if n_h > 1 else 0.0
         stratum_stats.append(
             {
-                "stratum": str(lbl),
+                "stratum": key,
                 "count": n_h,
                 "mean": round(mean_h, 6),
                 "std": round(std_h, 6),
@@ -514,13 +643,13 @@ def risk_detector(
         )
 
     pairwise: list[dict[str, Any]] = []
-    for i in range(len(uniq)):
-        for j in range(i + 1, len(uniq)):
+    for i in range(len(ordered_keys)):
+        for j in range(i + 1, len(ordered_keys)):
             g1, g2 = groups[i], groups[j]
             n1, n2 = len(g1), len(g2)
-            m1, m2 = float(np.mean(g1)), float(np.mean(g2))
-            v1 = float(np.var(g1, ddof=1)) if n1 > 1 else 0.0
-            v2 = float(np.var(g2, ddof=1)) if n2 > 1 else 0.0
+            m1, m2 = _mean(g1), _mean(g2)
+            v1 = _variance(g1, ddof=1) if n1 > 1 else 0.0
+            v2 = _variance(g2, ddof=1) if n2 > 1 else 0.0
             se2 = (v1 / n1 if n1 > 0 else 0.0) + (v2 / n2 if n2 > 0 else 0.0)
             if se2 <= 0.0:
                 t_val = 0.0 if abs(m1 - m2) < 1e-15 else float("inf")
@@ -533,8 +662,8 @@ def risk_detector(
                 p_val = t_two_sided_p(t_val, df)
             pairwise.append(
                 {
-                    "stratum_1": str(uniq[i]),
-                    "stratum_2": str(uniq[j]),
+                    "stratum_1": ordered_keys[i],
+                    "stratum_2": ordered_keys[j],
                     "mean_diff": round(m1 - m2, 6),
                     "t_stat": round(t_val, 6) if math.isfinite(t_val) else None,
                     "welch_df": round(df, 4),
@@ -628,47 +757,108 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _normalize_affine6(transform: Any, label: str) -> tuple[float, float, float, float, float, float]:
+    """Extract the 6 affine coefficients (a, b, c, d, e, f) and verify finiteness."""
+    raw = tuple(transform)
+    if len(raw) < 6:
+        raise ValueError(f"Affine transform for {label} must contain at least 6 coefficients")
+    coeffs = tuple(float(v) for v in raw[:6])
+    if not all(math.isfinite(v) for v in coeffs):
+        raise ValueError(f"Affine transform for {label} contains non-finite coefficients: {coeffs}")
+    return coeffs  # type: ignore[return-value]
+
+
+def validate_affine_transform(
+    name: str,
+    factor_transform: Any,
+    target_transform: Any,
+    tol: float = DEFAULT_TRANSFORM_TOL,
+) -> None:
+    """Reject misaligned factor grids (origin, pixel size, or rotation) before cell pairing."""
+    t_affine = _normalize_affine6(target_transform, "target")
+    f_affine = _normalize_affine6(factor_transform, f"factor {name!r}")
+    for idx, (f_val, t_val) in enumerate(zip(f_affine, t_affine)):
+        if abs(f_val - t_val) > tol:
+            raise ValueError(
+                f"Affine transform mismatch for factor {name!r} at coeff[{idx}]: "
+                f"{f_affine} != {t_affine} (tol={tol})"
+            )
+
+
+def _as_2d_grid(arr: Any, label: str) -> tuple[list[list[Any]], tuple[int, int]]:
+    rows_raw = arr.tolist() if hasattr(arr, "tolist") else list(arr)
+    if not rows_raw or not isinstance(rows_raw[0], (list, tuple)):
+        raise ValueError(f"{label} must be a non-empty 2D array")
+    n_rows = len(rows_raw)
+    n_cols = len(rows_raw[0])
+    grid: list[list[Any]] = []
+    for row in rows_raw:
+        r_list = list(row)
+        if len(r_list) != n_cols:
+            raise ValueError(f"{label} must be rectangular")
+        grid.append(r_list)
+    return grid, (n_rows, n_cols)
+
+
 def sample_arrays_to_records(
-    target_array: np.ndarray,
-    factor_arrays: dict[str, np.ndarray],
+    target_array: Any,
+    factor_arrays: dict[str, Any],
     target_col: str = "target",
     target_nodata: float | None = None,
     factor_nodata: dict[str, float | None] | None = None,
     stride: int = 1,
+    target_transform: Any | None = None,
+    factor_transforms: dict[str, Any] | None = None,
+    transform_tol: float = DEFAULT_TRANSFORM_TOL,
 ) -> list[dict[str, Any]]:
     """Sample aligned 2D raster arrays on a regular grid, preserving 0.0 != NoData."""
-    t_arr = np.asarray(target_array, dtype=np.float64)
-    if t_arr.ndim != 2:
-        raise ValueError("target_array must be a 2D array")
     if stride < 1:
         raise ValueError("stride must be >= 1")
-    for name, f_arr in factor_arrays.items():
-        if np.asarray(f_arr).shape != t_arr.shape:
-            raise ValueError(
-                f"Factor raster {name!r} shape {np.asarray(f_arr).shape} != target shape {t_arr.shape}"
-            )
-    nodata_map = factor_nodata or {}
-    sub_t = t_arr[::stride, ::stride]
-    valid = np.isfinite(sub_t)
-    if target_nodata is not None and math.isfinite(target_nodata):
-        valid &= sub_t != target_nodata
-    sub_factors: dict[str, np.ndarray] = {}
-    for name, f_arr in factor_arrays.items():
-        arr_2d = np.asarray(f_arr)[::stride, ::stride]
-        sub_factors[name] = arr_2d
-        nd = nodata_map.get(name)
-        if np.issubdtype(arr_2d.dtype, np.floating):
-            valid &= np.isfinite(arr_2d)
-        if nd is not None:
-            valid &= arr_2d != nd
+    t_grid, t_shape = _as_2d_grid(target_array, "target_array")
 
-    ys, xs = np.nonzero(valid)
+    if target_transform is not None or factor_transforms:
+        if target_transform is None:
+            raise ValueError("target_transform is required when factor_transforms is supplied")
+        f_tmap = factor_transforms or {}
+        for name in sorted(factor_arrays.keys()):
+            if name not in f_tmap or f_tmap[name] is None:
+                raise ValueError(f"Missing affine transform for factor {name!r}")
+            validate_affine_transform(name, f_tmap[name], target_transform, tol=transform_tol)
+
+    f_grids: dict[str, list[list[Any]]] = {}
+    for name, f_arr in factor_arrays.items():
+        grid, shape = _as_2d_grid(f_arr, f"factor {name!r}")
+        if shape != t_shape:
+            raise ValueError(f"Factor raster {name!r} shape {shape} != target shape {t_shape}")
+        f_grids[name] = grid
+
+    nodata_map = factor_nodata or {}
+    t_nd_finite = target_nodata is not None and math.isfinite(target_nodata)
+    n_rows, n_cols = t_shape
     records: list[dict[str, Any]] = []
-    for r, c in zip(ys.tolist(), xs.tolist()):
-        rec: dict[str, Any] = {target_col: float(sub_t[r, c])}
-        for name, arr_2d in sub_factors.items():
-            rec[name] = arr_2d[r, c].item()
-        records.append(rec)
+
+    for r in range(0, n_rows, stride):
+        t_row = t_grid[r]
+        for c in range(0, n_cols, stride):
+            t_val = float(t_row[c])
+            if not math.isfinite(t_val):
+                continue
+            if t_nd_finite and t_val == target_nodata:
+                continue
+            rec: dict[str, Any] = {target_col: t_val}
+            valid_cell = True
+            for name, grid in f_grids.items():
+                val = grid[r][c]
+                nd = nodata_map.get(name)
+                if isinstance(val, float) and not math.isfinite(val):
+                    valid_cell = False
+                    break
+                if nd is not None and val == nd:
+                    valid_cell = False
+                    break
+                rec[name] = val
+            if valid_cell:
+                records.append(rec)
     return records
 
 
@@ -677,37 +867,48 @@ def load_raster_stack_records(
     factor_paths: dict[str, Path],
     target_col: str = "target",
     stride: int = 1,
+    transform_tol: float = DEFAULT_TRANSFORM_TOL,
+    open_fn: Callable[[Path], Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Sample aligned single-band GeoTIFF rasters into tabular OPGD records."""
-    try:
-        import rasterio
-    except ImportError as exc:
-        raise RuntimeError(
-            "Raster stack sampling requires 'rasterio' in the active geo_compute environment."
-        ) from exc
+    if open_fn is None:
+        try:
+            import rasterio
+        except ImportError as exc:
+            raise RuntimeError(
+                "Raster stack sampling requires 'rasterio' in the active geo_compute environment."
+            ) from exc
+        opener: Callable[[Path], Any] = rasterio.open
+    else:
+        opener = open_fn
 
-    with rasterio.open(target_path) as src:
+    with opener(target_path) as src:
         target_arr = src.read(1)
         target_crs = str(src.crs) if src.crs else None
         target_nodata = src.nodata
-        target_shape = target_arr.shape
-        target_transform = tuple(src.transform)[:6]
+        _, target_shape = _as_2d_grid(target_arr, "target raster")
+        target_transform = _normalize_affine6(src.transform, "target")
 
-    factor_arrays: dict[str, np.ndarray] = {}
+    factor_arrays: dict[str, Any] = {}
     factor_nodata: dict[str, float | None] = {}
+    factor_transforms: dict[str, tuple[float, float, float, float, float, float]] = {}
     factor_digests: dict[str, str] = {}
     for name, fpath in sorted(factor_paths.items()):
-        with rasterio.open(fpath) as fsrc:
+        with opener(fpath) as fsrc:
             f_crs = str(fsrc.crs) if fsrc.crs else None
-            if target_crs and f_crs and f_crs != target_crs:
+            if (target_crs or f_crs) and f_crs != target_crs:
                 raise ValueError(f"CRS mismatch for factor {name!r}: {f_crs} != {target_crs}")
+            f_transform = _normalize_affine6(fsrc.transform, f"factor {name!r}")
+            validate_affine_transform(name, f_transform, target_transform, tol=transform_tol)
             f_arr = fsrc.read(1)
-            if f_arr.shape != target_shape:
+            _, f_shape = _as_2d_grid(f_arr, f"factor {name!r}")
+            if f_shape != target_shape:
                 raise ValueError(
-                    f"Grid shape mismatch for factor {name!r}: {f_arr.shape} != {target_shape}"
+                    f"Grid shape mismatch for factor {name!r}: {f_shape} != {target_shape}"
                 )
             factor_arrays[name] = f_arr
             factor_nodata[name] = fsrc.nodata
+            factor_transforms[name] = f_transform
             factor_digests[name] = _file_sha256(fpath)
 
     records = sample_arrays_to_records(
@@ -717,6 +918,9 @@ def load_raster_stack_records(
         target_nodata=target_nodata,
         factor_nodata=factor_nodata,
         stride=stride,
+        target_transform=target_transform,
+        factor_transforms=factor_transforms,
+        transform_tol=transform_tol,
     )
     meta = {
         "crs": target_crs,
@@ -836,20 +1040,20 @@ def run_opgd_from_records(
 
     subsampled = False
     if needs_subsample:
-        rng = np.random.default_rng(seed)
-        idx = np.sort(rng.choice(len(clean_rows), size=max_rows, replace=False))
-        clean_rows = [clean_rows[int(i)] for i in idx]
+        rng = random.Random(seed)
+        idx = sorted(rng.sample(range(len(clean_rows)), max_rows))
+        clean_rows = [clean_rows[i] for i in idx]
         subsampled = True
 
-    y = np.asarray([r[target_col] for r in clean_rows], dtype=np.float64)
+    y = [float(r[target_col]) for r in clean_rows]
     factor_outputs: dict[str, dict[str, Any]] = {}
     discretization_outputs: dict[str, dict[str, Any]] = {}
-    selected_strata: dict[str, np.ndarray] = {}
+    selected_strata: dict[str, Sequence[Any]] = {}
     selected_q: dict[str, float] = {}
     warnings: list[str] = []
 
     for col in continuous_factors:
-        x = np.asarray([r[col] for r in clean_rows], dtype=np.float64)
+        x = [float(r[col]) for r in clean_rows]
         opt = optimize_discretization(
             y,
             x,
@@ -873,8 +1077,8 @@ def run_opgd_from_records(
         selected_strata[col] = opt["labels"]
 
     for col in discrete_factors:
-        labels = np.asarray([r[col] for r in clean_rows], dtype=object)
-        n_groups = len(np.unique(labels))
+        labels = [str(r[col]) for r in clean_rows]
+        n_groups = len(set(labels))
         if n_groups > len(clean_rows) // 2:
             warnings.append(f"{col}: high-cardinality discrete factor ({n_groups} groups)")
         fd = factor_detector(y, labels, min_stratum_size=min_stratum_size)
@@ -1025,7 +1229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "raster_sampling": raster_meta,
             "runtime": {
                 "python": platform.python_version(),
-                "numpy": np.__version__,
+                "numpy": np.__version__ if np is not None else None,
+                "numpy_available": np is not None,
                 "scipy_available": _SCIPY_STATS is not None,
             },
         }

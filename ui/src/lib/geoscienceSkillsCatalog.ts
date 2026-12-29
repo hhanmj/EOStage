@@ -2083,7 +2083,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "在已配置 CloudGEE 环境下计算研究区 QA_PIXEL 逐像元晴空有效观测次数栅格"
     ],
     "fileCount": 3,
-    "totalBytes": 32949,
+    "totalBytes": 37984,
     "files": [
       {
         "path": "SKILL.md",
@@ -2092,12 +2092,12 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/landsat_mpc_availability.py",
-        "sizeBytes": 19325,
+        "sizeBytes": 22039,
         "kind": "script"
       },
       {
         "path": "scripts/test_landsat_mpc_availability.py",
-        "sizeBytes": 6792,
+        "sizeBytes": 9113,
         "kind": "script"
       }
     ]
@@ -2125,7 +2125,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "从对齐的多源环境因子 GeoTIFF 栈采样并计算 InSAR 速率场的 OPGD 归因与 JSON 血缘清单"
     ],
     "fileCount": 3,
-    "totalBytes": 53525,
+    "totalBytes": 63349,
     "files": [
       {
         "path": "SKILL.md",
@@ -2134,12 +2134,12 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/opgd_analysis.py",
-        "sizeBytes": 38083,
+        "sizeBytes": 44594,
         "kind": "script"
       },
       {
         "path": "scripts/test_opgd_analysis.py",
-        "sizeBytes": 9963,
+        "sizeBytes": 13276,
         "kind": "script"
       }
     ]
