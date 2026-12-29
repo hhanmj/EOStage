@@ -24,7 +24,6 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
 import {
-  getMultiSourceBatchColor,
   getResultBatchViewStateStoreVersion,
   peekResultBatchViewState,
   setResultBatchScrollTop,
@@ -113,7 +112,7 @@ export function AgentMultiBatchPillBar({
       role="tablist"
       aria-label={t("agent.multiBatch.datasetTabsAria")}
       className={cn(
-        "flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar select-none",
+        "flex flex-wrap shrink-0 items-center gap-1 select-none",
         compact ? "py-0.5" : "px-3 py-1.5 border-b border-sp-divider bg-sp-surface",
         className
       )}
@@ -134,11 +133,15 @@ export function AgentMultiBatchPillBar({
         {t("agent.multiBatch.allDatasets", { count: combinedCount })}
       </button>
 
-      {batches.map((b, idx) => {
+      {batches.map((b) => {
         const isSelected = !isAllActive && activeFilter === b.batchId;
+        // Agent split-screen renders native solid outlines for every visible source
+        // (all sources in "all" mode, or only the selected source in single-source mode;
+        // it never renders background dashed overlay layers).
+        const isVisibleOnMap = isAllActive || isSelected;
         const count = Math.max(b.totalCount, b.scenes.length);
         const name = resolveAgentBatchShortName(b, sourceNames, batchLabelsById);
-        const dotColor = getMultiSourceBatchColor(idx);
+        const label = t("agent.multiBatch.datasetCount", { name, count });
         return (
           <button
             key={b.batchId}
@@ -146,9 +149,10 @@ export function AgentMultiBatchPillBar({
             role="tab"
             data-testid={`agent-batch-pill-${b.batchId}`}
             aria-selected={isSelected}
+            title={label}
             onClick={() => onSelectFilter(b.batchId)}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
+              "inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
               isSelected
                 ? "bg-sp-text text-sp-surface shadow-xs"
                 : "bg-sp-surface-muted text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text border border-sp-line"
@@ -156,17 +160,18 @@ export function AgentMultiBatchPillBar({
           >
             <span
               data-testid={`agent-batch-dot-${b.batchId}`}
-              data-indicator-kind={isSelected ? "active-solid" : "overlay-dashed"}
+              data-indicator-kind={isVisibleOnMap ? "active-solid" : "inactive-hidden"}
               className={cn(
-                "shrink-0",
-                isSelected
-                  ? "h-2 w-2 rounded-full bg-current"
-                  : "w-3 h-0 border-t-[2px] border-dashed",
+                "h-2 w-2 shrink-0 rounded-full",
+                isVisibleOnMap
+                  ? "bg-current"
+                  : "border border-current opacity-45",
               )}
-              style={isSelected ? undefined : { borderColor: dotColor }}
               aria-hidden="true"
             />
-            <span>{t("agent.multiBatch.datasetCount", { name, count })}</span>
+            <span className="max-w-[10.5rem] truncate" title={label}>
+              {label}
+            </span>
           </button>
         );
       })}

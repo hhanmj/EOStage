@@ -10,6 +10,7 @@ import {
   getResultBatchViewState,
   getResultBatchViewStateStoreSize,
   peekResultBatchViewState,
+  pickNextMultiSourceBatchColor,
   removeResultBatchViewState,
   setResultBatchCheckedIds,
   setResultBatchCollapsedKeys,
@@ -107,7 +108,52 @@ test("resultBatchViewStateStore copies state to new adopted batchId and enforces
   assert.equal(peekResultBatchViewState("batch-11"), null);
 });
 
-test("getMultiSourceBatchColor is deterministic, wraps cleanly, and never collides with Asc blue / Desc orange / Optical purple", () => {
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function srgbChannelToLinear(c: number): number {
+  const v = c / 255;
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map(srgbChannelToLinear);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function wcagContrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function rgbToLab(hex: string): [number, number, number] {
+  const [r, g, b] = hexToRgb(hex).map(srgbChannelToLinear);
+  const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+  const y = (r * 0.2126729 + g * 0.7151522 + b * 0.072175) / 1.0;
+  const z = (r * 0.0193339 + g * 0.119192 + b * 0.9503041) / 1.08883;
+  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+function cie76DeltaE(hexA: string, hexB: string): number {
+  const [l1, a1, b1] = rgbToLab(hexA);
+  const [l2, a2, b2] = rgbToLab(hexB);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
+test("MULTI_SOURCE_BATCH_COLORS meets WCAG >= 3.0:1 on light & dark/satellite maps, high CIE76 deltaE separation, and unused-color dedupe", () => {
   assert.equal(getMultiSourceBatchColor(0), MULTI_SOURCE_BATCH_COLORS[0]);
   assert.equal(getMultiSourceBatchColor(1), MULTI_SOURCE_BATCH_COLORS[1]);
   assert.equal(
@@ -116,21 +162,68 @@ test("getMultiSourceBatchColor is deterministic, wraps cleanly, and never collid
   );
   assert.equal(getMultiSourceBatchColor(-1), MULTI_SOURCE_BATCH_COLORS[MULTI_SOURCE_BATCH_COLORS.length - 1]);
 
-  const forbiddenSemanticColors = new Set([
-    "#2563eb", // Ascending blue-600
-    "#3b82f6", // Ascending blue-500
-    "#ea580c", // Descending orange-600
-    "#f97316", // Descending orange-500
-    "#8b5cf6", // Optical violet-500
-    "#7c3aed", // Optical violet-600
-  ]);
+  const reservedSemanticColors: Record<string, string> = {
+    ascBlue: "#2563eb",
+    descOrange: "#f97316",
+    opticalPurple: "#8b5cf6",
+    generalCyan: "#22d3ee",
+  };
+  const darkBasemaps = ["#1e1e1e", "#2b2b2b", "#1c3124", "#0b1d26"];
+  const lightBasemaps = ["#f8fafc", "#eaeaea", "#ffffff"];
+
   for (const hex of MULTI_SOURCE_BATCH_COLORS) {
-    assert.equal(
-      forbiddenSemanticColors.has(hex.toLowerCase()),
-      false,
-      `Overlay color ${hex} must never collide with native Asc/Desc/Optical semantic colors`,
-    );
+    for (const [name, reservedHex] of Object.entries(reservedSemanticColors)) {
+      const dE = cie76DeltaE(hex, reservedHex);
+      assert.ok(
+        dE >= 35,
+        `Overlay color ${hex} is too close to ${name} (${reservedHex}): CIE76 deltaE=${dE.toFixed(1)} < 35`,
+      );
+    }
+    for (const bg of darkBasemaps) {
+      const cr = wcagContrastRatio(hex, bg);
+      assert.ok(
+        cr >= 3.0,
+        `Overlay color ${hex} fails 3.0:1 WCAG contrast on dark/satellite bg ${bg}: ${cr.toFixed(2)}:1`,
+      );
+    }
+    for (const bg of lightBasemaps) {
+      const cr = wcagContrastRatio(hex, bg);
+      assert.ok(
+        cr >= 3.0,
+        `Overlay color ${hex} fails 3.0:1 WCAG contrast on light bg ${bg}: ${cr.toFixed(2)}:1`,
+      );
+    }
   }
+
+  // Pairwise CIE76 perceptual distinctness across all palette slots (no duplicate teal/gray)
+  for (let i = 0; i < MULTI_SOURCE_BATCH_COLORS.length; i++) {
+    for (let j = i + 1; j < MULTI_SOURCE_BATCH_COLORS.length; j++) {
+      const a = MULTI_SOURCE_BATCH_COLORS[i];
+      const b = MULTI_SOURCE_BATCH_COLORS[j];
+      const dE = cie76DeltaE(a, b);
+      assert.ok(
+        dE >= 25,
+        `Palette slots [${i}] ${a} and [${j}] ${b} lack perceptual separation: CIE76 deltaE=${dE.toFixed(1)} < 25`,
+      );
+    }
+  }
+
+  // Unused-color dedupe when deleting an earlier capsule and adding a new batch
+  const afterDeletingSlot0 = [MULTI_SOURCE_BATCH_COLORS[1], MULTI_SOURCE_BATCH_COLORS[2]];
+  assert.equal(
+    pickNextMultiSourceBatchColor(afterDeletingSlot0),
+    MULTI_SOURCE_BATCH_COLORS[0],
+    "Deleting slot 0 and adding a batch must reuse freed slot 0 instead of colliding with slot 2",
+  );
+  assert.equal(
+    pickNextMultiSourceBatchColor([MULTI_SOURCE_BATCH_COLORS[0], MULTI_SOURCE_BATCH_COLORS[2]]),
+    MULTI_SOURCE_BATCH_COLORS[1],
+  );
+  assert.equal(
+    pickNextMultiSourceBatchColor(MULTI_SOURCE_BATCH_COLORS),
+    MULTI_SOURCE_BATCH_COLORS[0],
+    "Wraps deterministically only once all palette slots are occupied",
+  );
 });
 
 test("resolveAllAgentReverseSyncBatches keeps all non-empty heterogeneous batches and drops 0-scene placeholder", () => {

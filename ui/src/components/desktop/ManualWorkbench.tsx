@@ -718,17 +718,6 @@ export function ManualWorkbench({
       }));
   }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatch]);
 
-  const multiSourceActiveLegend = useMemo(() => {
-    if (!hasMultiSourceBatches || !activeMultiSourceBatch) return null;
-    return {
-      batchId: activeMultiSourceBatch.batchId,
-      sourceLabel: activeMultiSourceBatch.sourceLabel,
-      color: activeMultiSourceBatch.color,
-      sceneCount: activeMultiSourceBatch.scenes.length,
-      visible: activeMultiSourceBatch.visible,
-    };
-  }, [hasMultiSourceBatches, activeMultiSourceBatch]);
-
   // Canonical batch key for SSOT per-batch view-state persistence (grouping, collapse, sort, filter, scroll).
   const activeBatchViewKey = (
     activeMultiSourceBatch?.batchId ??
@@ -1532,6 +1521,18 @@ export function ManualWorkbench({
     handleToggleGroupMapSolo,
     handleRestoreAllMapGroups,
   } = grouping;
+
+  const multiSourceActiveLegend = useMemo(() => {
+    if (!hasMultiSourceBatches || !activeMultiSourceBatch) return null;
+    if (!activeMultiSourceBatch.visible || mapVisibleScenes.length === 0) return null;
+    return {
+      batchId: activeMultiSourceBatch.batchId,
+      sourceLabel: activeMultiSourceBatch.sourceLabel,
+      color: activeMultiSourceBatch.color,
+      sceneCount: mapVisibleScenes.length,
+      visible: activeMultiSourceBatch.visible,
+    };
+  }, [hasMultiSourceBatches, activeMultiSourceBatch, mapVisibleScenes.length]);
 
   const {
     mapPreviewEnabled,

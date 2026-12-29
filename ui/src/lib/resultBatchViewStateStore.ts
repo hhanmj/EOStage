@@ -17,28 +17,48 @@ export const MAX_RESULT_BATCH_VIEW_STATES = 64;
 
 /**
  * Shared non-active overlay palette used identically by:
- * - Agent split-screen non-selected multi-batch tabs (`AgentMultiBatchPillBar`)
  * - Map Workbench non-active background capsules (`ManualWorkbench`)
  * - Background dashed map overlays and bottom-left dashed legend swatches (`WorkbenchMap`)
  *
  * Strictly excludes Ascending blue (`#2563eb` / `#3b82f6`), Descending orange
- * (`#ea580c` / `#f97316`), and Optical purple (`#8b5cf6` / `#7c3aed`) so the
- * active source always preserves native SAR/Optical solid color semantics
- * without hue collision.
+ * (`#ea580c` / `#f97316`), Optical purple (`#8b5cf6` / `#7c3aed`), and General
+ * cyan (`#22d3ee`) while maintaining >= 3.0:1 WCAG contrast on both dark/satellite
+ * (`#1e1e1e`, `#2b2b2b`, `#1c3124`, `#0b1d26`) and light (`#f8fafc`, `#eaeaea`)
+ * basemaps, with high pairwise CIE76 perceptual separation (>= 35 deltaE).
  */
 export const MULTI_SOURCE_BATCH_COLORS = [
-  "#64748b", // slate-500 (neutral scientific slate)
-  "#0d9488", // teal-600
-  "#be185d", // pink-700 (rose-mauve)
-  "#4d7c0f", // lime-700 (olive-slate)
-  "#78716c", // stone-500
-  "#0f766e", // teal-700
+  "#737e8c", // cool scientific slate
+  "#059669", // emerald
+  "#e11d74", // rose-magenta
+  "#9c7d1c", // ochre-gold
+  "#5d8f1d", // olive-lime
+  "#c06860", // terracotta-coral
 ] as const;
 
 export function getMultiSourceBatchColor(index: number): string {
   const len = MULTI_SOURCE_BATCH_COLORS.length;
   const safeIdx = ((Math.trunc(index) % len) + len) % len;
   return MULTI_SOURCE_BATCH_COLORS[safeIdx];
+}
+
+/**
+ * Pick the first palette color not currently used by any existing batch capsule.
+ * Prevents duplicate colors when an earlier capsule is deleted and a new batch is added.
+ */
+export function pickNextMultiSourceBatchColor(usedColors: Iterable<string>): string {
+  const used = new Set<string>();
+  let count = 0;
+  for (const color of usedColors) {
+    const normalized = color.trim().toLowerCase();
+    if (normalized) used.add(normalized);
+    count += 1;
+  }
+  for (const candidate of MULTI_SOURCE_BATCH_COLORS) {
+    if (!used.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return getMultiSourceBatchColor(count);
 }
 
 export interface ResultBatchViewState {

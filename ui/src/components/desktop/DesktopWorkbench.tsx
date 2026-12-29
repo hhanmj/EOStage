@@ -195,7 +195,7 @@ import {
 } from "@/lib/lastDownloadDir";
 import {
   copyResultBatchViewState,
-  getMultiSourceBatchColor,
+  pickNextMultiSourceBatchColor,
   peekResultBatchViewState,
   removeResultBatchViewState,
   setResultBatchCheckedIds,
@@ -3518,7 +3518,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           totalCount: Math.max(page.total_count, page.scenes.length),
           rowStates: nextRows,
           visible: true,
-          color: getMultiSourceBatchColor(prevList.length),
+          color: pickNextMultiSourceBatchColor(prevList.map((b) => b.color)),
           searchParams: inferSearchParamsFromSyncedScenes(targetResId, page.scenes),
           updatedAtMs: Date.now(),
         };
@@ -3780,7 +3780,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     totalCount: nextTotal,
                     rowStates: new Map(),
                     visible: true,
-                    color: getMultiSourceBatchColor(prevList.length),
+                    color: pickNextMultiSourceBatchColor(prevList.map((b) => b.color)),
                     searchParams: inferSearchParamsFromSyncedScenes(resourceId, mappedScenes),
                     updatedAtMs: Date.now(),
                   };

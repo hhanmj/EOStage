@@ -319,7 +319,7 @@ test("ManualWorkbench hides multi-source bar for single source and renders capsu
   assert.equal(s1Dot.getAttribute("data-indicator-kind"), "active-solid");
   assert.equal(s1Dot.style.backgroundColor, "", "active capsule must use neutral solid indicator, not blue/orange dot");
   assert.equal(nisarDot.getAttribute("data-indicator-kind"), "overlay-dashed");
-  assert.equal(nisarDot.style.borderColor, "rgb(13, 148, 136)"); // #0d9488 non-blue/non-orange dashed swatch
+  assert.equal(nisarDot.style.borderColor, "rgb(5, 150, 105)"); // #059669 non-blue/non-orange dashed swatch
 
   // Toggle eye on non-active NISAR capsule -> active batch stays Sentinel-1
   const nisarEye = multiView.getByTestId("btn-toggle-multi-source-eye-b-nisar");
@@ -397,13 +397,23 @@ test("Per-batch view state persists across AgentUnifiedResultsDeck tab switches 
   }
 
   const view = render(<AgentDeckHarness />);
-  // Selected pill uses solid neutral indicator; non-selected pill uses non-blue/non-orange dashed swatch
+  const agentBar = view.getByTestId("agent-multi-batch-bar");
+  assert.ok(agentBar.className.includes("flex-wrap"), "agent-multi-batch-bar must wrap on narrow panes");
+  assert.equal(agentBar.className.includes("overflow-x-auto"), false, "agent-multi-batch-bar must not clip behind horizontal scroll");
+  assert.equal(agentBar.className.includes("no-scrollbar"), false);
+  // Single-source mode in Agent split-screen: selected source is active-solid, hidden source is inactive-hidden (never misleading overlay-dashed)
   const agentS1Dot = view.getByTestId("agent-batch-dot-b-s1") as HTMLElement;
   const agentNisarDot = view.getByTestId("agent-batch-dot-b-nisar") as HTMLElement;
   assert.equal(agentS1Dot.getAttribute("data-indicator-kind"), "active-solid");
   assert.equal(agentS1Dot.style.backgroundColor, "");
-  assert.equal(agentNisarDot.getAttribute("data-indicator-kind"), "overlay-dashed");
-  assert.equal(agentNisarDot.style.borderColor, "rgb(13, 148, 136)"); // #0d9488
+  assert.equal(agentNisarDot.getAttribute("data-indicator-kind"), "inactive-hidden");
+  assert.equal(agentNisarDot.style.borderColor, "");
+
+  // Default "all" mode: every dataset pill is visible on map with neutral active-solid indicator
+  fireEvent.click(view.getByTestId("agent-batch-pill-all"));
+  assert.equal(view.getByTestId("agent-batch-dot-b-s1").getAttribute("data-indicator-kind"), "active-solid");
+  assert.equal(view.getByTestId("agent-batch-dot-b-nisar").getAttribute("data-indicator-kind"), "active-solid");
+  fireEvent.click(view.getByTestId("agent-batch-pill-b-s1"));
 
   // Switch Sentinel-1 to "同轨" and collapse Track 113
   const s1TrackKey = trackKey(S1_SCENES[0])!;
@@ -489,11 +499,19 @@ test("WorkbenchMap renders simultaneous non-active multi-source overlay layers w
   assert.ok(legendText.includes("降轨"), "Legend must show native Descending swatch for active source");
   assert.ok(legendText.includes("Sentinel-1 SLC (3)"));
   assert.ok(legendText.includes("NISAR RSLC (1)"));
+  // Orbit swatches render as solid lines matching map outlines, separated by a divider from multi-source rows
+  const ascSwatch = document.querySelector('[data-testid="legend-orbit-asc-swatch"]') as HTMLElement | null;
+  const descSwatch = document.querySelector('[data-testid="legend-orbit-desc-swatch"]') as HTMLElement | null;
+  assert.ok(ascSwatch && ascSwatch.className.includes("border-solid"), "Asc legend swatch must be a solid line");
+  assert.ok(descSwatch && descSwatch.className.includes("border-solid"), "Desc legend swatch must be a solid line");
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-primary-section"]'), "Expected primary legend section");
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-multisource-divider"]'), "Expected divider before multi-source section");
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-multisource-section"]'), "Expected multi-source legend section");
   assert.ok(document.querySelector('[data-testid="legend-ms-active-swatch"]'), "Expected solid neutral active-source swatch");
   const overlayLegendSwatch = document.querySelector('[data-testid="legend-ms-overlay-swatch-b-nisar"]') as HTMLElement | null;
   assert.ok(overlayLegendSwatch, "Expected dashed overlay legend swatch");
   assert.ok(overlayLegendSwatch.className.includes("border-dashed"));
-  assert.equal(overlayLegendSwatch.style.borderColor, "rgb(13, 148, 136)");
+  assert.equal(overlayLegendSwatch.style.borderColor, "rgb(5, 150, 105)");
 });
 
 test("AgentComposer respects smart referenceMode labels and hides cleanly when mode is hidden", () => {
@@ -1281,4 +1299,164 @@ test("Codex P1: two capsules sharing the same resourceId (NISAR A & B) prefer ex
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     HTMLElement.prototype.scrollTo = originalScrollTo;
   }
+});
+
+test("Carbon delta P1-1 / P2-1 / P2-2: Agent default all mode wraps with neutral indicators, optical active source keeps #8b5cf6 solid swatch, and empty visible scenes hides active legend row", async () => {
+  const s2Scene: SceneRow = {
+    scene_id: "S2A_MSIL2A_20261205T030000_001",
+    file_name: "S2A_MSIL2A_20261205T030000_001.SAFE",
+    platform: "Sentinel-2A",
+    product_type: "L2A",
+    acquisition_datetime: "2026-12-05T03:00:00Z",
+    has_url: true,
+    file_size_remote: 800_000_000,
+    native_metadata: { "eo:cloud_cover": 8.2 },
+    footprint_bbox: { west: 114.0, south: 30.2, east: 114.6, north: 30.8, crs: "EPSG:4326" },
+    footprint_geojson: WUHAN_GEO,
+  };
+  const agentBatches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-s2",
+      resourceId: "science.sentinel-2.l2a.v1",
+      revision: 1,
+      scenes: [s2Scene],
+      rowStates: new Map(),
+      totalCount: 1,
+      updatedAtMs: 1,
+    },
+    {
+      batchId: "b-nisar",
+      resourceId: "science.nisar.l.rslc.provisional.v1",
+      revision: 1,
+      scenes: NISAR_SCENES,
+      rowStates: new Map(),
+      totalCount: NISAR_SCENES.length,
+      updatedAtMs: 2,
+    },
+  ];
+
+  // 1. Agent default "all" mode: wraps cleanly (no overflow-x-auto), all pills show active-solid (never overlay-dashed), labels have truncate + title
+  const deck = render(
+    <I18nProvider>
+      <AgentUnifiedResultsDeck
+        scenes={[s2Scene, ...NISAR_SCENES]}
+        totalCount={2}
+        batches={agentBatches}
+        activeFilter="all"
+        combinedCount={2}
+        onSelectFilter={() => {}}
+        checkedSceneIds={new Set()}
+        creatingItemIds={new Set()}
+      />
+    </I18nProvider>,
+  );
+  const bar = deck.getByTestId("agent-multi-batch-bar");
+  assert.ok(bar.className.includes("flex-wrap"));
+  assert.equal(bar.className.includes("overflow-x-auto"), false);
+  assert.equal(deck.getByTestId("agent-batch-dot-b-s2").getAttribute("data-indicator-kind"), "active-solid");
+  assert.equal(deck.getByTestId("agent-batch-dot-b-nisar").getAttribute("data-indicator-kind"), "active-solid");
+  assert.equal(deck.container.querySelector('[data-indicator-kind="overlay-dashed"]'), null);
+  const s2Pill = deck.getByTestId("agent-batch-pill-b-s2");
+  assert.ok(Boolean(s2Pill.getAttribute("title")));
+  assert.ok(s2Pill.querySelector(".truncate") !== null);
+  cleanup();
+
+  // 2. Multi-source optical active source preserves #8b5cf6 solid footprints + solid-line optical legend swatch + split divider
+  const fakeOptical = createMapLibreRuntime();
+  render(
+    <I18nProvider>
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          isVisible={true}
+          declutter
+          chrome="panel"
+          bbox={WUHAN_BBOX}
+          aoiBbox={WUHAN_BBOX}
+          aoiGeometry={WUHAN_GEO}
+          aoiName="武汉市"
+          scenes={[s2Scene]}
+          globeRuntimeLoader={async () => fakeOptical.runtime}
+          multiSourceActiveLegend={{
+            batchId: "b-s2",
+            sourceLabel: "Sentinel-2 L2A",
+            color: MULTI_SOURCE_BATCH_COLORS[0],
+            sceneCount: 1,
+            visible: true,
+          }}
+          multiSourceOverlayLayers={[
+            {
+              batchId: "b-nisar",
+              resourceId: "science.nisar.l.rslc.provisional.v1",
+              sourceLabel: "NISAR RSLC",
+              color: MULTI_SOURCE_BATCH_COLORS[1],
+              scenes: NISAR_SCENES,
+              visible: true,
+            },
+          ]}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const scenesSource = fakeOptical.sources.get("globe-scenes");
+    assert.ok(scenesSource);
+    const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
+    assert.equal(features[0]?.properties.color, "#8b5cf6", "Optical active source must keep native #8b5cf6");
+    const overlayLayer = fakeOptical.layers.get("globe-extra-multisource-overlay-b-nisar-line");
+    assert.ok(overlayLayer);
+    assert.ok((overlayLayer.paint["line-opacity"] as number) >= 0.85, "Overlay line opacity must stay >= 0.85 for strong contrast");
+  });
+  const optSwatch = document.querySelector('[data-testid="legend-optical-swatch"]') as HTMLElement | null;
+  assert.ok(optSwatch && optSwatch.className.includes("border-solid"));
+  assert.equal(optSwatch.style.borderColor, "rgb(139, 92, 246)"); // #8b5cf6
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-primary-section"]') !== null);
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-multisource-divider"]') !== null);
+  assert.ok(document.querySelector('[data-testid="map-dock-legend-multisource-section"]') !== null);
+  cleanup();
+
+  // 3. Empty visible scenes (all orbit groups hidden) hides active-source legend row while keeping background dashed overlay
+  const fakeEmpty = createMapLibreRuntime();
+  render(
+    <I18nProvider>
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          isVisible={true}
+          declutter
+          chrome="panel"
+          bbox={WUHAN_BBOX}
+          aoiBbox={WUHAN_BBOX}
+          aoiGeometry={WUHAN_GEO}
+          aoiName="武汉市"
+          scenes={[]}
+          globeRuntimeLoader={async () => fakeEmpty.runtime}
+          multiSourceActiveLegend={{
+            batchId: "b-s1",
+            sourceLabel: "Sentinel-1 SLC",
+            color: MULTI_SOURCE_BATCH_COLORS[0],
+            sceneCount: S1_SCENES.length,
+            visible: true,
+          }}
+          multiSourceOverlayLayers={[
+            {
+              batchId: "b-nisar",
+              resourceId: "science.nisar.l.rslc.provisional.v1",
+              sourceLabel: "NISAR RSLC",
+              color: MULTI_SOURCE_BATCH_COLORS[1],
+              scenes: NISAR_SCENES,
+              visible: true,
+            },
+          ]}
+        />
+      </div>
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    const legendGrid = document.querySelector('[data-testid="map-dock-legend-grid"]');
+    assert.ok(legendGrid);
+    const text = legendGrid.textContent ?? "";
+    assert.equal(text.includes("Sentinel-1 SLC"), false, "Active source legend must be hidden when mapVisibleScenes is empty");
+    assert.equal(document.querySelector('[data-testid="legend-ms-active-swatch"]'), null);
+    assert.ok(text.includes("NISAR RSLC (1)"), "Visible background overlay legend must remain visible");
+  });
 });
