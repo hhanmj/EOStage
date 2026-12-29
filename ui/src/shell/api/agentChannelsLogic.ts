@@ -323,11 +323,24 @@ export function reasoningSwitchUnsupportedZh(view: { reasoning_switch_unsupporte
   return view?.reasoning_switch_unsupported === true ? t("agent.channels.reasoningSwitchUnsupported") : null;
 }
 
-export type ChannelAuthKind = "official" | "subscription" | "api";
+import type { AcpAdapterId, AcpHealthStatus } from "../../lib/acpClient.ts";
+
+export type AgentExecutionTrack = "native_harness" | "acp_local";
+
+export type ChannelAuthKind = "official" | "subscription" | "api" | "acp_local";
+
+export interface AcpChannelMeta {
+  adapterId: AcpAdapterId;
+  status: AcpHealthStatus;
+  protocolVersion?: string;
+  customId?: string;
+}
 
 export interface ChannelAuthMeta {
   channel_id: string;
   auth_kind: ChannelAuthKind;
+  execution_track?: AgentExecutionTrack;
+  acp_meta?: AcpChannelMeta;
   oauth_provider?: string | null;
   account_id?: string | null;
 }

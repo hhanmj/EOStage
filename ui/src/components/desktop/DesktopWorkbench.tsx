@@ -252,6 +252,7 @@ import {
   setSavedCompanionDemExportOptions,
   getSavedCompanionGacosPreference,
   setSavedCompanionGacosPreference,
+  buildAllMatchUnionEnvelopeScene,
   getSavedCompanionExtentMode,
   isSentinel1Resource,
   mergeCompanionWarnings,
@@ -269,6 +270,8 @@ import {
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
+import { resolveFinalCompanionBurstScenes } from "@/lib/s1BurstSafePlanFallback";
+import { projectExtraS1EsdBurstInputs } from "@/lib/extraS1EsdBurstInput";
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft, type DownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { DesktopBhoonidhiAccountPanel, DesktopCdseAccountPanel, DesktopEarthdataAccountPanel, DesktopUsgsAccountPanel } from "./DesktopAccountPanels";
@@ -9252,10 +9255,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       demOptions?: {
         convertToWgs84Ellipsoid?: boolean;
         exportSarscape?: boolean;
+        allowExplicitBboxOverride?: boolean;
       },
     ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
       const wantWgs84 = demOptions?.convertToWgs84Ellipsoid ?? true;
       const wantSarscape = demOptions?.exportSarscape ?? true;
+      const allowExplicitBboxOverride = demOptions?.allowExplicitBboxOverride === true;
       const handleCop30Outcome = async (res: {
         ok: boolean;
         prompted?: boolean;
@@ -9298,7 +9303,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const res = await startCompanionDemForExplicitBbox(
             bbox,
             outputDir,
-            opts,
+            { ...opts, ...(allowExplicitBboxOverride ? { allowExplicitBboxOverride: true } : {}) },
             startDemDownloadBbox,
           );
           if (res && res.ok) {
@@ -9369,6 +9374,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaGeometry,
     gacosStudyAreaBbox,
     scope,
+    allMatchPredicate,
+    allMatchCompanionUnionBbox,
     excludedItemIds,
     selectionDigest,
     admissibleCount,
@@ -9376,6 +9383,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery,
     reacquireRequested,
     reconstructSafe,
+    groupByTrackSubdir,
+    extraS1EsdBursts,
     preparationId,
     managedByConfirmation,
   }: {
@@ -9399,6 +9408,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     gacosStudyAreaGeometry?: Record<string, unknown> | null;
     gacosStudyAreaBbox?: Bbox | null;
     scope: "row" | "checked" | "all_matching";
+    allMatchPredicate?: import("@/shell/api/types").BatchSelectionPredicate | null;
+    allMatchCompanionUnionBbox?: readonly [number, number, number, number] | null;
     excludedItemIds?: string[];
     selectionDigest?: string;
     admissibleCount?: number;
@@ -9406,6 +9417,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
     reconstructSafe?: boolean;
+    groupByTrackSubdir?: boolean;
+    extraS1EsdBursts?: readonly import("@/shell/api/types").ExtraS1EsdBurstInput[];
     preparationId?: string;
     managedByConfirmation?: boolean;
   }) => {
@@ -9548,6 +9561,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         gacosStudyAreaGeometry: effectiveGacosStudyAreaGeometry,
         gacosStudyAreaBbox: effectiveGacosStudyAreaBbox,
         scope,
+        allMatchPredicate,
+        allMatchCompanionUnionBbox,
         excludedItemIds,
         selectionDigest,
         admissibleCount,
@@ -9555,6 +9570,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         opticalDelivery,
         reacquireRequested,
         reconstructSafe,
+        groupByTrackSubdir,
+        extraS1EsdBursts,
         preparationId: prepId,
       };
       const initialBaselineTaskIds = snapshotBaselineTaskIds();
@@ -9794,7 +9811,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? await createAllMatchTask({
               batch_id: batchId,
               expected_revision: revision,
-              predicate: { version: 1 },
+              predicate: allMatchPredicate ?? { version: 1 },
               excluded_item_ids: excludedItemIds ?? [],
               expected_selection_digest: selectionDigest ?? "",
               expected_admissible_count: admissibleCount ?? 0,
@@ -9804,6 +9821,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
               ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
               ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
+              ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
+              ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
+                ? { extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(extraS1EsdBursts) }
+                : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
@@ -9812,6 +9833,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
           ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
           ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
+          ...(groupByTrackSubdir === true ? { group_by_track_subdir: true } : {}),
+          ...(extraS1EsdBursts && extraS1EsdBursts.length > 0
+            ? { extra_s1_esd_bursts: projectExtraS1EsdBurstInputs(extraS1EsdBursts) }
+            : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -9842,17 +9867,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (includeGacos === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
+        const extraEsdIds = (extraS1EsdBursts ?? [])
+          .map((b) => b.product_id.trim())
+          .filter(Boolean);
         const gacosItemIds = scope === "all_matching"
           ? effectiveGacosScenes
               .filter((s) => !excludedSet.has(s.scene_id))
               .map((s) => s.scene_id)
-          : itemIds;
+          : Array.from(new Set([...itemIds, ...extraEsdIds]));
         const gacosOutcome = await executeCompanionGacosRequest({
           outputRoot,
           batchId,
+          selectionScope: scope === "all_matching" ? "all_matching" : "selected",
+          allMatchPredicate: allMatchPredicate
+            ? (allMatchPredicate as unknown as Record<string, unknown>)
+            : null,
+          allMatchCompanionUnionBbox:
+            scope === "all_matching" ? (allMatchCompanionUnionBbox ?? null) : null,
+          excludedItemIds,
+          extraS1EsdBursts: extraS1EsdBursts ? [...extraS1EsdBursts] : undefined,
           itemIds: gacosItemIds,
           scenes: effectiveGacosScenes,
           extentMode: effectiveGacosExtentMode,
+          envelopeScenes: reconstructSafe === true,
           studyAreaName: effectiveGacosStudyAreaName,
           studyAreaGeometry: effectiveGacosStudyAreaGeometry,
           studyAreaBbox: effectiveGacosStudyAreaBbox,
@@ -9893,14 +9930,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (includeDem === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
-        const targetIdSet = new Set(itemIds);
-        const demScenes = scope === "all_matching"
+        const extraEsdIds = (extraS1EsdBursts ?? [])
+          .map((b) => b.product_id.trim())
+          .filter(Boolean);
+        const targetIdSet = new Set([...itemIds, ...extraEsdIds]);
+        const baseDemScenes = scope === "all_matching"
           ? effectiveDemScenes.filter((s) => !excludedSet.has(s.scene_id))
-          : effectiveDemScenes.filter((s) => targetIdSet.has(s.scene_id));
+          : effectiveDemScenes.filter(
+              (s) => targetIdSet.has(s.scene_id) || (s.product_key ? targetIdSet.has(s.product_key) : false),
+            );
+        const demUnionEnvelopeScene =
+          scope === "all_matching"
+            ? buildAllMatchUnionEnvelopeScene(allMatchCompanionUnionBbox)
+            : null;
+        const demScenes = demUnionEnvelopeScene
+          ? [...baseDemScenes, demUnionEnvelopeScene]
+          : baseDemScenes;
         const demBbox = resolveAuxiliaryExtent(
           effectiveDemExtentMode,
           effectiveDemTargetAoi,
-          demScenes
+          demScenes,
+          undefined,
+          { envelopeScenes: reconstructSafe === true }
         );
         if (demBbox) {
           const demRes = await runCompanionCop30DemWithPrompt(
@@ -9915,6 +9966,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             {
               convertToWgs84Ellipsoid: effectiveDemWgs84,
               exportSarscape: effectiveDemSarscape,
+              allowExplicitBboxOverride:
+                reconstructSafe === true ||
+                effectiveDemExtentMode === "scene_coverage" ||
+                effectiveDemExtentMode === "redraw_on_map",
             },
           );
           if (demRes.ok && notice) {
@@ -15016,6 +15071,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDuplicatePolicy: setDownloadDuplicatePolicy,
     targetOutputDir: downloadTargetOutputDir,
     setTargetOutputDir: setDownloadTargetOutputDir,
+    setGroupByTrackSubdir: setDownloadGroupByTrackSubdir,
+    setSelectedIdsOverride: setDownloadPrecheckSelectedIdsOverride,
+    setPredicateOverride: setDownloadPrecheckPredicateOverride,
     getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   } = useDownloadPrecheck({
@@ -15146,6 +15204,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             {
               convertToWgs84Ellipsoid: curCompanion.demConvertToWgs84Ellipsoid ?? true,
               exportSarscape: curCompanion.demExportSarscape ?? true,
+              allowExplicitBboxOverride:
+                curCompanion.extentMode === "scene_coverage" ||
+                curCompanion.extentMode === "redraw_on_map",
             },
           );
           if (demRes.ok) {
@@ -16761,6 +16822,53 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
+          onGroupByTrackSubdirChange={setDownloadGroupByTrackSubdir}
+          onPrecheckFilterChange={({ selectedIds, predicate }) => {
+            setDownloadPrecheckSelectedIdsOverride(selectedIds);
+            setDownloadPrecheckPredicateOverride(predicate);
+          }}
+          onAllMatchPredicateChange={(predicate) => {
+            if (!downloadConfirmationDraft || downloadConfirmationDraft.selectionScope !== "all_matching") return;
+            const previewSeq = ++allMatchPreviewSeqRef.current;
+            const targetBatchId = downloadConfirmationDraft.sourceBatchId;
+            const targetRevision = downloadConfirmationDraft.sourceBatchRevision;
+            const excludedIds = downloadConfirmationDraft.excludedProductIds
+              ? [...downloadConfirmationDraft.excludedProductIds]
+              : [];
+            setDownloadConfirmationDraft((prev) =>
+              prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                ? { ...prev, allMatchPredicate: predicate, allMatchPreviewLoading: true }
+                : prev,
+            );
+            void previewAllMatchTask({
+              batch_id: targetBatchId,
+              expected_revision: targetRevision,
+              predicate: predicate ?? { version: 1 },
+              excluded_item_ids: excludedIds,
+            })
+              .then((resolved) => {
+                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                setDownloadConfirmationDraft((prev) =>
+                  prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                    ? {
+                        ...prev,
+                        allMatchPreview: resolved,
+                        allMatchPredicate: predicate,
+                        allMatchPreviewLoading: false,
+                        selectedProductCount: resolved.admissible_count,
+                      }
+                    : prev,
+                );
+              })
+              .catch(() => {
+                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                setDownloadConfirmationDraft((prev) =>
+                  prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
+                    ? { ...prev, allMatchPreviewLoading: false }
+                    : prev,
+                );
+              });
+          }}
           onCancel={() => {
             opticalDraftRequestSeqRef.current += 1;
             allMatchPreviewSeqRef.current += 1;
@@ -16815,8 +16923,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               downloadConfirmationDraft?.frozenAoiBbox !== undefined
                 ? downloadConfirmationDraft.frozenAoiBbox
                 : workingAoi;
+            const companionExtentMode = companionStateRef.current.extentMode;
             const demBbox = resolveAuxiliaryExtent(
-              companionStateRef.current.extentMode,
+              companionExtentMode,
               demTargetAoi,
               allKnownScenes
             );
@@ -16833,6 +16942,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 {
                   convertToWgs84Ellipsoid: resolvedWgs84,
                   exportSarscape: resolvedSarscape,
+                  allowExplicitBboxOverride:
+                    companionExtentMode === "scene_coverage" ||
+                    companionExtentMode === "redraw_on_map",
                 },
               );
               void taskOverviewSource.refreshNow().catch(() => {});
@@ -17488,6 +17600,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lastCheckedTargetDir: getLastCheckedTargetDir(),
               batchId: confirmed.sourceBatchId,
               allMatching: confirmed.selectionScope === "all_matching",
+              groupByTrackSubdir: confirmed.groupByTrackSubdir === true,
             };
             const agentConfirmBatchMatch =
               effectivePageRouteRef.current === "agent"
@@ -17513,22 +17626,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ...scenesRef.current,
                   ...Array.from(checkedScenesRef.current.values()),
                 ];
-            const frozenScenesSnapshot = confirmed.autoCompletedScenes?.length
-              ? (() => {
-                  const seen = new Set(
-                    baseFrozenScenesSnapshot.map((s) => s.product_key?.trim() || s.scene_id.trim()),
-                  );
-                  const merged = [...baseFrozenScenesSnapshot];
-                  for (const extra of confirmed.autoCompletedScenes) {
-                    const key = extra.product_key?.trim() || extra.scene_id.trim();
-                    if (key && !seen.has(key)) {
-                      seen.add(key);
-                      merged.push(extra);
-                    }
-                  }
-                  return merged;
-                })()
-              : baseFrozenScenesSnapshot;
+            const frozenScenesSnapshot = confirmed.finalCompanionScenes?.length
+              ? [...confirmed.finalCompanionScenes]
+              : resolveFinalCompanionBurstScenes({
+                  baseScenes: baseFrozenScenesSnapshot,
+                  reconstructSafe: confirmed.reconstructSafe === true,
+                  selectedProductIds: confirmed.selectedProductIds,
+                  selectionScope: confirmed.selectionScope,
+                  allMatchPredicate: confirmed.allMatchPredicate ?? null,
+                  autoCompletedScenes: confirmed.autoCompletedScenes,
+                  extraS1EsdBursts: confirmed.extraS1EsdBursts,
+                });
             const includePreciseOrbit = confirmed.includePreciseOrbit
               ?? (typeof confirmed.acquisition.frozenParameters?.download_orbit === "boolean"
                 ? confirmed.acquisition.frozenParameters.download_orbit
@@ -17636,7 +17744,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const prepCount =
               confirmed.selectionScope === "all_matching"
                 ? (confirmed.allMatchPreview?.admissible_count ?? 1)
-                : (candidateProductIds.length || 1);
+                : ((candidateProductIds.length + (confirmed.extraS1EsdBursts?.length ?? 0)) || 1);
             const initialCreatedAtMs = Date.now();
             const initialDeferredBaselineIds = snapshotBaselineTaskIds();
             let deferredOptimisticDirToken: OptimisticLastDownloadDirToken | null = null;
@@ -17686,7 +17794,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const duplicateResolution = await resolveDownloadIdsAfterDuplicatePolicy(
                   candidateProductIds,
                   confirmed.outputRoot,
-                  precheckSnapshot,
+                  {
+                    ...precheckSnapshot,
+                    predicate: confirmed.allMatchPredicate ?? null,
+                  },
                 );
                 // When Sentinel-1 .SAFE reconstruction is enabled with duplicatePolicy === "skip",
                 // keep ALL selected bursts in itemIds (with reacquireRequested: false) so scheduler
@@ -17768,6 +17879,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : confirmed.selectionScope === "checked"
                     ? "checked"
                     : "row",
+                  allMatchPredicate: confirmed.allMatchPredicate ?? null,
+                  allMatchCompanionUnionBbox: confirmed.allMatchPreview?.companion_union_bbox ?? null,
                   excludedItemIds: mergedExcludedIds.length > 0 ? mergedExcludedIds : undefined,
                   selectionDigest: confirmed.allMatchPreview?.selection_digest,
                   admissibleCount: confirmed.allMatchPreview?.admissible_count,
@@ -17775,6 +17888,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   opticalDelivery,
                   reacquireRequested: precheckSnapshot.duplicatePolicy === "overwrite",
                   reconstructSafe: confirmed.reconstructSafe === true,
+                  groupByTrackSubdir: confirmed.groupByTrackSubdir === true,
+                  extraS1EsdBursts: confirmed.extraS1EsdBursts,
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });

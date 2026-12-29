@@ -299,8 +299,288 @@ pub struct SessionNewRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AcpModelInfo {
+    #[serde(alias = "id")]
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub available_models: Vec<AcpModelInfo>,
+}
+
+impl SessionModelState {
+    pub fn is_empty(&self) -> bool {
+        self.current_model_id.is_none() && self.available_models.is_empty()
+    }
+}
+
+fn normalize_model_state(
+    nested: Option<&SessionModelState>,
+    flat_current: Option<&str>,
+    flat_available: &[AcpModelInfo],
+) -> Option<SessionModelState> {
+    let mut state = nested.cloned().unwrap_or_default();
+    if state.current_model_id.is_none() {
+        if let Some(id) = flat_current {
+            if !id.trim().is_empty() {
+                state.current_model_id = Some(id.to_owned());
+            }
+        }
+    }
+    if state.available_models.is_empty() && !flat_available.is_empty() {
+        state.available_models = flat_available.to_vec();
+    }
+    (!state.is_empty()).then_some(state)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionNewResponse {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub available_models: Vec<AcpModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+}
+
+impl SessionNewResponse {
+    pub fn normalized_models(&self) -> Option<SessionModelState> {
+        normalize_model_state(
+            self.models.as_ref(),
+            self.current_model_id.as_deref(),
+            &self.available_models,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoadRequest {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoadResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub available_models: Vec<AcpModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+}
+
+impl SessionLoadResponse {
+    pub fn normalized_models(&self) -> Option<SessionModelState> {
+        normalize_model_state(
+            self.models.as_ref(),
+            self.current_model_id.as_deref(),
+            &self.available_models,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSetModelRequest {
+    pub session_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSetModelResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub available_models: Vec<AcpModelInfo>,
+}
+
+impl SessionSetModelResponse {
+    pub fn normalized_models(&self) -> Option<SessionModelState> {
+        normalize_model_state(
+            self.models.as_ref(),
+            self.current_model_id.as_deref(),
+            &self.available_models,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    #[serde(alias = "optionId", alias = "value", default)]
+    pub id: String,
+    #[serde(alias = "name", alias = "text", default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(alias = "prompt", alias = "text", default)]
+    pub question: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true")]
+    pub allow_free_text: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<QuestionOption>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionRequestParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(alias = "question", alias = "message", default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true")]
+    pub allow_free_text: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub questions: Vec<QuestionItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnswerItem {
+    #[serde(default)]
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionResponse {
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_text: Option<String>,
+    #[serde(default)]
+    pub answers: Vec<QuestionAnswerItem>,
+}
+
+impl QuestionResponse {
+    pub fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Returns `true` when an inbound JSON-RPC request method represents a
+/// structured user question (`ask_user` / `request_user_input`).
+pub fn is_question_request_method(method: &str) -> bool {
+    matches!(
+        method,
+        "session/ask_user" | "session/request_user_input" | "ask_user" | "ask_user_question"
+    )
+}
+
+fn validate_question_options(
+    options: &[QuestionOption],
+    allow_free_text: bool,
+) -> Result<(), String> {
+    if !allow_free_text && options.is_empty() {
+        return Err("question has no selectable options and free text is disabled".to_owned());
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for opt in options {
+        let id = opt.id.trim();
+        let label = opt.label.trim();
+        if id.is_empty() {
+            return Err("question option id must not be empty".to_owned());
+        }
+        if label.is_empty() {
+            return Err(format!("question option '{id}' label must not be empty"));
+        }
+        if !seen_ids.insert(id) {
+            return Err(format!("duplicate question option id '{id}'"));
+        }
+    }
+    Ok(())
+}
+
+impl QuestionRequestParams {
+    /// Validates structural soundness and answerability of an inbound question payload.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.prompt.trim().is_empty() && self.questions.is_empty() {
+            return Err("question payload requires non-empty prompt or questions".to_owned());
+        }
+        if self.questions.is_empty() {
+            validate_question_options(&self.options, self.allow_free_text)?;
+        } else {
+            let mut seen_q = std::collections::HashSet::new();
+            for item in &self.questions {
+                let qid = item.id.trim();
+                if qid.is_empty() {
+                    return Err("question item id must not be empty".to_owned());
+                }
+                if !seen_q.insert(qid) {
+                    return Err(format!("duplicate question item id '{qid}'"));
+                }
+                if item.question.trim().is_empty() {
+                    return Err(format!("question item '{qid}' text must not be empty"));
+                }
+                validate_question_options(&item.options, item.allow_free_text)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +724,28 @@ pub enum SessionUpdate {
         )]
         available_commands: Vec<AvailableCommand>,
     },
+    #[serde(
+        rename = "current_model_update",
+        alias = "models_update",
+        alias = "model_update"
+    )]
+    CurrentModelUpdate {
+        #[serde(
+            rename = "currentModelId",
+            alias = "modelId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        current_model_id: Option<String>,
+        #[serde(
+            rename = "availableModels",
+            default,
+            deserialize_with = "deserialize_null_default"
+        )]
+        available_models: Vec<AcpModelInfo>,
+    },
+    #[serde(rename = "ask_user", alias = "user_question", alias = "question")]
+    Question(QuestionRequestParams),
     #[serde(other)]
     Unknown,
 }
@@ -611,5 +913,127 @@ mod tests {
         let future: ContentBlock =
             serde_json::from_value(serde_json::json!({"type": "hologram"})).expect("unknown");
         assert_eq!(future, ContentBlock::Unknown);
+    }
+
+    #[test]
+    fn session_new_and_load_parse_nested_flat_and_missing_models() {
+        let missing: SessionNewResponse =
+            serde_json::from_value(serde_json::json!({ "sessionId": "s-none" })).unwrap();
+        assert!(missing.normalized_models().is_none());
+
+        let nested: SessionNewResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-nested",
+            "models": {
+                "currentModelId": "sonnet-4",
+                "availableModels": [
+                    { "modelId": "sonnet-4", "name": "Sonnet 4" },
+                    { "id": "opus-4", "name": "Opus 4", "description": "Deep reasoning" }
+                ]
+            }
+        }))
+        .unwrap();
+        let state = nested.normalized_models().expect("nested models");
+        assert_eq!(state.current_model_id.as_deref(), Some("sonnet-4"));
+        assert_eq!(state.available_models.len(), 2);
+        assert_eq!(state.available_models[1].model_id, "opus-4");
+
+        let flat: SessionNewResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-flat",
+            "currentModelId": "gemini-2.5-pro",
+            "availableModels": [
+                { "modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" }
+            ]
+        }))
+        .unwrap();
+        let flat_state = flat.normalized_models().expect("flat models");
+        assert_eq!(
+            flat_state.current_model_id.as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(flat_state.available_models.len(), 1);
+
+        let loaded: SessionLoadResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-loaded",
+            "models": {
+                "currentModelId": "gpt-5",
+                "availableModels": [{ "modelId": "gpt-5" }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            loaded
+                .normalized_models()
+                .unwrap()
+                .current_model_id
+                .as_deref(),
+            Some("gpt-5")
+        );
+    }
+
+    #[test]
+    fn model_update_and_question_events_deserialize() {
+        let model_notif: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "current_model_update",
+                "currentModelId": "opus-4",
+                "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            model_notif.update,
+            SessionUpdate::CurrentModelUpdate { current_model_id: Some(ref id), ref available_models }
+            if id == "opus-4" && available_models.len() == 1
+        ));
+
+        let q_notif: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "ask_user",
+                "title": "Select orbit",
+                "prompt": "Which pass direction should I search?",
+                "multiSelect": false,
+                "options": [
+                    { "id": "asc", "label": "Ascending" },
+                    { "id": "desc", "label": "Descending" }
+                ]
+            }
+        }))
+        .unwrap();
+        match q_notif.update {
+            SessionUpdate::Question(q) => {
+                assert_eq!(q.title.as_deref(), Some("Select orbit"));
+                assert_eq!(q.options.len(), 2);
+                assert_eq!(q.options[0].id, "asc");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert!(is_question_request_method("session/ask_user"));
+        assert!(is_question_request_method("ask_user_question"));
+        assert!(!is_question_request_method("session/cancel"));
+
+        let valid_q = QuestionRequestParams {
+            prompt: "Pick DEM".into(),
+            options: vec![QuestionOption {
+                id: "cop30".into(),
+                label: "Copernicus 30m".into(),
+                description: None,
+            }],
+            allow_free_text: false,
+            ..Default::default()
+        };
+        assert!(valid_q.validate().is_ok());
+
+        let empty_q = QuestionRequestParams::default();
+        assert!(empty_q.validate().is_err());
+
+        let unanswerable = QuestionRequestParams {
+            prompt: "Pick something".into(),
+            allow_free_text: false,
+            ..Default::default()
+        };
+        assert!(unanswerable.validate().is_err());
     }
 }

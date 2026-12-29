@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod acp_history;
 pub mod acp_host;
 pub mod acp_mcp_bridge;
 mod agent;
@@ -57,6 +58,7 @@ pub mod qgis_interop;
 mod remote_compute_agent_tools;
 mod remote_compute_commands;
 mod remote_pullback_bridge;
+pub mod s1_burst_esd;
 pub mod terrain_shading;
 mod transfer_engine_commands;
 pub mod ui_smoke;
@@ -2875,6 +2877,7 @@ fn run_desktop_with_application_service(
             commands::application_create_task_from_historical_source_batch,
             commands::application_create_burst_asset_task,
             commands::application_plan_s1_burst_safe,
+            s1_burst_esd::lookup_s1_burst_esd_neighbors,
             commands::application_plan_local_s1_burst_safe,
             commands::application_reconstruct_local_s1_burst_safe,
             commands::application_append_burst_asset_task,
@@ -2953,11 +2956,19 @@ fn run_desktop_with_application_service(
             code_runner_commands::code_runner_rollback,
             acp_host::acp_discover_adapters,
             acp_host::acp_probe_adapter,
+            acp_host::acp_install_adapter,
             acp_host::acp_session_start,
             acp_host::acp_session_prompt,
             acp_host::acp_session_cancel,
+            acp_host::acp_session_set_model,
             acp_host::acp_respond_permission,
+            acp_host::acp_respond_question,
             acp_host::acp_session_close,
+            acp_host::acp_history_list,
+            acp_host::acp_history_load,
+            acp_host::acp_history_delete,
+            acp_host::acp_session_resume,
+            acp_host::acp_external_mcp_config,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

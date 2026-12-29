@@ -234,7 +234,7 @@ pub(crate) fn index_task_items(
         .iter()
         .filter(|item| wanted.contains(item.item_id.as_str()))
     {
-        let backlink = item.metadata.get("source_item_id").and_then(Value::as_str);
+        let backlink = crate::repository::batch_bound_source_item_id(item);
         let direct = if explicit {
             backlink
         } else {

@@ -29,6 +29,7 @@ pub struct AcpAdapterSpec {
     pub fallback_cli_names: &'static [&'static str],
     pub default_args: &'static [&'static str],
     pub legacy_args: &'static [&'static str],
+    pub npm_package: Option<&'static str>,
     pub install_hint: &'static str,
 }
 
@@ -41,6 +42,7 @@ pub fn builtin_adapters() -> Vec<AcpAdapterSpec> {
             fallback_cli_names: &[],
             default_args: &["--acp"],
             legacy_args: &["--experimental-acp"],
+            npm_package: Some("@google/gemini-cli"),
             install_hint: "npm i -g @google/gemini-cli",
         },
         AcpAdapterSpec {
@@ -50,6 +52,7 @@ pub fn builtin_adapters() -> Vec<AcpAdapterSpec> {
             fallback_cli_names: &["claude"],
             default_args: &[],
             legacy_args: &[],
+            npm_package: Some("@agentclientprotocol/claude-agent-acp"),
             install_hint: "npm i -g @agentclientprotocol/claude-agent-acp",
         },
         AcpAdapterSpec {
@@ -59,6 +62,7 @@ pub fn builtin_adapters() -> Vec<AcpAdapterSpec> {
             fallback_cli_names: &["codex"],
             default_args: &[],
             legacy_args: &[],
+            npm_package: Some("@agentclientprotocol/codex-acp"),
             install_hint: "npm i -g @agentclientprotocol/codex-acp",
         },
         AcpAdapterSpec {
@@ -68,9 +72,42 @@ pub fn builtin_adapters() -> Vec<AcpAdapterSpec> {
             fallback_cli_names: &[],
             default_args: &["acp"],
             legacy_args: &[],
-            install_hint: "https://opencode.ai/docs",
+            npm_package: Some("opencode-ai"),
+            install_hint: "npm i -g opencode-ai",
         },
     ]
+}
+
+/// Strictly validates that an installation request targets one of the built-in
+/// official adapter packages. Never returns caller-supplied strings; always
+/// returns the static allowlisted `&'static str` package spec.
+pub fn validate_installable_package(
+    adapter_id: AcpAdapterId,
+    requested_package: Option<&str>,
+) -> AcpResult<&'static str> {
+    if adapter_id == AcpAdapterId::Custom {
+        return Err(AcpError::InvalidExecutable(
+            "custom adapters cannot be auto-installed".to_owned(),
+        ));
+    }
+    let spec = builtin_adapters()
+        .into_iter()
+        .find(|s| s.id == adapter_id)
+        .ok_or_else(|| AcpError::InvalidExecutable(format!("unknown adapter '{adapter_id:?}'")))?;
+    let allowed = spec.npm_package.ok_or_else(|| {
+        AcpError::InvalidExecutable(format!(
+            "adapter '{adapter_id:?}' does not have an installable npm package"
+        ))
+    })?;
+    if let Some(raw) = requested_package {
+        let trimmed = raw.trim();
+        if trimmed != allowed {
+            return Err(AcpError::InvalidExecutable(format!(
+                "package '{raw}' is not in the built-in allowlist for '{adapter_id:?}'"
+            )));
+        }
+    }
+    Ok(allowed)
 }
 
 const DISALLOWED_EXACT_STEMS: &[&str] = &[

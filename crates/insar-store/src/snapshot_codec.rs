@@ -265,12 +265,8 @@ fn validate_compact_snapshot(snapshot: &CompactTaskSnapshotV2) -> Result<(), Sto
         }
         let mut referenced = std::collections::HashSet::new();
         for item in &snapshot.selected_products {
-            let source_item_id = item
-                .metadata
-                .get("source_item_id")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
+            let source_item_id =
+                crate::repository::batch_bound_source_item_id(item).ok_or_else(|| {
                     StoreError::invalid("explicit task item lacks its source item ID")
                 })?;
             if !source_ids.contains(source_item_id) {

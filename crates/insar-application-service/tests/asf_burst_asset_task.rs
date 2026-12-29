@@ -252,6 +252,7 @@ fn request(task_id: &str, policy: BurstAssetPolicy) -> BurstCreateAssetTaskReque
         created_at: "2026-08-26T01:00:00Z".to_owned(),
         reconstruct_safe: false,
         enforce_esd_min_bursts: false,
+        group_by_track_subdir: false,
     }
 }
 
@@ -767,6 +768,8 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
                 reacquire_requested: false,
                 reconstruct_safe: false,
                 enforce_esd_min_bursts: false,
+                group_by_track_subdir: false,
+                extra_s1_esd_bursts: Vec::new(),
             },
         )
         .unwrap();
@@ -918,6 +921,8 @@ fn unified_create_task_rejects_reconstruct_safe_on_non_burst_selection() {
                 reacquire_requested: false,
                 reconstruct_safe: true,
                 enforce_esd_min_bursts: false,
+                group_by_track_subdir: false,
+                extra_s1_esd_bursts: Vec::new(),
             },
         )
         .expect_err("reconstruct_safe=true must fail closed on non-burst selections");

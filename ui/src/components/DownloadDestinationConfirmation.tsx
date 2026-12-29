@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
 
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
@@ -11,7 +11,13 @@ import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
-import { planApplicationS1BurstSafe, preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
+import {
+  lookupApplicationS1BurstEsdNeighbors,
+  planApplicationS1BurstSafe,
+  preflightNisarSubsetBatchV2,
+  type Bbox,
+  type SceneRow,
+} from "@/lib/bridge";
 import {
   landsatContentSelectionLabel,
   landsatHasSurfaceTemperature,
@@ -21,12 +27,20 @@ import {
 import { landsatAssetDisplayName, landsatAssetRoleLabel } from "@/lib/landsatAssetDetails";
 import type {
   AccountId,
+  BatchSelectionPredicate,
   ExistingDownloadFileProblem,
   ExistingDownloadFileState,
   ExistingDownloadPrecheckResult,
 } from "@/shell/api/types";
 import { truncateMiddle } from "@/shell/api/rowProjection";
-import type { DesktopLandsatAssetDetail, DesktopS1BurstSafePlanReport } from "@/lib/desktopShellBridge";
+import type {
+  DesktopApplicationError,
+  DesktopLandsatAssetDetail,
+  DesktopS1BurstEsdNeighborLookupRequest,
+  DesktopS1BurstEsdNeighborLookupResponse,
+  DesktopS1BurstSafePlanReport,
+  DesktopS1BurstSafePlanRequest,
+} from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
   SENTINEL2_REFLECTANCE_BANDS,
@@ -42,12 +56,23 @@ import {
   isSentinel1CompanionEligible,
   type ConfirmedDownloadTaskDraft,
   type DownloadAcquisitionDraft,
+  type DownloadAllMatchTrackSummary,
 } from "@/lib/downloadDestinationConfirmation";
 import {
   estimateNisarSubsetBatch,
   formatNisarSubsetEstimateSummary,
 } from "@/lib/nisarSubsetEstimate";
-import { autoCompleteS1BurstSafeEsdNeighbors } from "@/lib/s1BurstSafePlanFallback";
+import {
+  autoCompleteS1BurstSafeEsdNeighbors,
+  buildS1BurstEsdAnchorsFromGroups,
+  formatS1TrackSubdir,
+  joinPreviewSubdirPath,
+  resolveFinalCompanionBurstScenes,
+  type S1BurstTrackGroupSummary,
+  normalizeS1PassDirection,
+  s1BurstEsdNeighborToSceneRow,
+  summarizeS1BurstTracks,
+} from "@/lib/s1BurstSafePlanFallback";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import {
   formatHumanSceneLabel,
@@ -255,6 +280,8 @@ export interface DownloadDestinationConfirmationProps {
     demConvertToWgs84Ellipsoid?: boolean;
     demExportSarscape?: boolean;
     outputDir: string;
+    scenes?: readonly SceneRow[];
+    envelopeScenes?: boolean;
   }) => Promise<void>;
   /** When true, the regular `onConfirm` branch owns deferred companion execution (non-blocking handoff). */
   deferCompanionsToOnConfirm?: boolean;
@@ -264,6 +291,18 @@ export interface DownloadDestinationConfirmationProps {
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (p: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
+  onGroupByTrackSubdirChange?: (enabled: boolean) => void;
+  onPrecheckFilterChange?: (filter: {
+    selectedIds: readonly string[] | null;
+    predicate: BatchSelectionPredicate | null;
+  }) => void;
+  onAllMatchPredicateChange?: (predicate: BatchSelectionPredicate | null) => void;
+  lookupS1BurstEsdNeighbors?: (
+    request: DesktopS1BurstEsdNeighborLookupRequest,
+  ) => Promise<DesktopS1BurstEsdNeighborLookupResponse | DesktopApplicationError>;
+  planS1BurstSafe?: (
+    request: DesktopS1BurstSafePlanRequest,
+  ) => Promise<DesktopS1BurstSafePlanReport>;
   onOpenAccountSettings?: (accountId?: AccountId) => void;
 }
 
@@ -294,6 +333,11 @@ export function DownloadDestinationConfirmation({
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
+  onGroupByTrackSubdirChange,
+  onPrecheckFilterChange,
+  onAllMatchPredicateChange,
+  lookupS1BurstEsdNeighbors,
+  planS1BurstSafe,
   onOpenAccountSettings,
 }: DownloadDestinationConfirmationProps) {
   const { t } = useI18n();
@@ -320,12 +364,23 @@ export function DownloadDestinationConfirmation({
   const userEditedOutputRootRef = useRef(false);
   const prevDraftPrefillRef = useRef(draft.destinationPrefill);
   const prevDraftIdentityRef = useRef(computeDraftIdentity(draft));
+  const lastAppliedAllMatchRef = useRef<{
+    preview: DownloadAcquisitionDraft["allMatchPreview"];
+    predicate: DownloadAcquisitionDraft["allMatchPredicate"];
+  }>({
+    preview: draft.allMatchPreview,
+    predicate: draft.allMatchPredicate ?? null,
+  });
   useEffect(() => {
     const nextIdentity = computeDraftIdentity(draft);
     if (prevDraftIdentityRef.current !== nextIdentity) {
       prevDraftIdentityRef.current = nextIdentity;
       userEditedOutputRootRef.current = false;
       prevDraftPrefillRef.current = draft.destinationPrefill;
+      lastAppliedAllMatchRef.current = {
+        preview: draft.allMatchPreview,
+        predicate: draft.allMatchPredicate ?? null,
+      };
       return;
     }
     if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
@@ -343,23 +398,78 @@ export function DownloadDestinationConfirmation({
       onOutputRootChange?.(draft.destinationPrefill);
     }
   }, [draft, state.status, onOutputRootChange]);
+  const isAllMatchPreviewLoading =
+    state.status !== "idle" ? Boolean(state.draft.allMatchPreviewLoading) : false;
+  const incomingAllMatchPreviewLoading =
+    draft.selectionScope === "all_matching" && Boolean(draft.allMatchPreviewLoading);
   useEffect(() => {
     if (
-      draft.selectionScope === "all_matching" &&
-      draft.allMatchPreview &&
-      state.status !== "idle" &&
-      state.status !== "submitting" &&
-      (state.draft.allMatchPreviewLoading || state.draft.allMatchPreview !== draft.allMatchPreview)
+      draft.selectionScope !== "all_matching" ||
+      !draft.allMatchPreview ||
+      incomingAllMatchPreviewLoading ||
+      state.status === "idle" ||
+      state.status === "submitting"
     ) {
-      dispatch({ type: "all_match_preview_resolved", preview: draft.allMatchPreview });
+      return;
     }
-  }, [draft.selectionScope, draft.allMatchPreview, state]);
+    const nextPredicate = draft.allMatchPredicate ?? null;
+    const prev = lastAppliedAllMatchRef.current;
+    if (
+      isAllMatchPreviewLoading ||
+      prev.preview !== draft.allMatchPreview ||
+      prev.predicate !== nextPredicate
+    ) {
+      lastAppliedAllMatchRef.current = {
+        preview: draft.allMatchPreview,
+        predicate: nextPredicate,
+      };
+      dispatch({
+        type: "all_match_preview_resolved",
+        preview: draft.allMatchPreview,
+        predicate: nextPredicate,
+      });
+    }
+  }, [
+    draft.selectionScope,
+    draft.allMatchPreview,
+    draft.allMatchPredicate,
+    incomingAllMatchPreviewLoading,
+    state.status,
+    isAllMatchPreviewLoading,
+  ]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
   const [s1SafePlan, setS1SafePlan] = useState<DesktopS1BurstSafePlanReport | null>(null);
+  const [selectedTrackKey, setSelectedTrackKey] = useState<string | null>(null);
+  const [groupByTrackSubdir, setGroupByTrackSubdir] = useState<boolean>(true);
+  const [esdDetailsOpen, setEsdDetailsOpen] = useState<boolean>(false);
+  const [asfEsdLookupEnabled, setAsfEsdLookupEnabled] = useState<boolean>(false);
+  const [asfEsdLookupLoading, setAsfEsdLookupLoading] = useState<boolean>(false);
+  const [asfEsdLookupError, setAsfEsdLookupError] = useState<string | null>(null);
+  const [asfEsdLookupResult, setAsfEsdLookupResult] = useState<DesktopS1BurstEsdNeighborLookupResponse | null>(null);
+  const [unfilteredAllMatchTracks, setUnfilteredAllMatchTracks] = useState<
+    readonly DownloadAllMatchTrackSummary[]
+  >(() =>
+    draft.selectionScope === "all_matching" && draft.allMatchPreview?.track_summaries?.length
+      ? draft.allMatchPreview.track_summaries
+      : [],
+  );
+  const isAllMatchingScope =
+    (state.status !== "idle" ? state.draft.selectionScope : draft.selectionScope) === "all_matching";
+  const incomingAllMatchTracks = draft.allMatchPreview?.track_summaries;
+  useEffect(() => {
+    if (
+      isAllMatchingScope &&
+      selectedTrackKey === null &&
+      Array.isArray(incomingAllMatchTracks) &&
+      incomingAllMatchTracks.length > 0
+    ) {
+      setUnfilteredAllMatchTracks(incomingAllMatchTracks);
+    }
+  }, [isAllMatchingScope, selectedTrackKey, incomingAllMatchTracks]);
   const isBurstAcquisition = state.status !== "idle" && state.draft.acquisition.kind === "burst";
   const isHistoricalSuccessorDraft =
     state.status !== "idle" &&
@@ -370,34 +480,285 @@ export function DownloadDestinationConfirmation({
     showS1SafeReconstructToggle &&
     state.draft.acquisition.frozenParameters.reconstruct_safe === true;
 
+  const s1TrackGroups = useMemo<S1BurstTrackGroupSummary[]>(() => {
+    if (!showS1SafeReconstructToggle) return [];
+    const localGroups = summarizeS1BurstTracks(effSelectedScenes ?? []);
+    if (isAllMatchingScope && unfilteredAllMatchTracks.length > 0) {
+      const localByKey = new Map(localGroups.map((g) => [g.trackKey, g]));
+      return unfilteredAllMatchTracks
+        .map((entry): S1BurstTrackGroupSummary => {
+          const passDirection = normalizeS1PassDirection(entry.pass_direction);
+          const trackKey = `${entry.relative_orbit}|${passDirection}`;
+          const local = localByKey.get(trackKey);
+          return {
+            trackKey,
+            trackNumber: entry.relative_orbit,
+            passDirection,
+            subdirName: formatS1TrackSubdir(entry.relative_orbit, passDirection),
+            burstCount: entry.count,
+            predictedSafeCount: local?.predictedSafeCount ?? 0,
+            productIds: local?.productIds ?? [],
+            scenes: local?.scenes ?? [],
+          };
+        })
+        .sort((a, b) => {
+          if (b.burstCount !== a.burstCount) return b.burstCount - a.burstCount;
+          if (a.trackNumber !== b.trackNumber) return a.trackNumber - b.trackNumber;
+          return a.passDirection.localeCompare(b.passDirection);
+        });
+    }
+    return localGroups;
+  }, [showS1SafeReconstructToggle, isAllMatchingScope, unfilteredAllMatchTracks, effSelectedScenes]);
+  const hasMixedTracks = showS1SafeReconstructToggle && s1TrackGroups.length >= 2;
+  const activeTrackGroup = useMemo(
+    () => (selectedTrackKey ? s1TrackGroups.find((g) => g.trackKey === selectedTrackKey) ?? null : null),
+    [selectedTrackKey, s1TrackGroups],
+  );
+  const activeAllMatchPredicate = useMemo<BatchSelectionPredicate | null>(() => {
+    if (!isAllMatchingScope || !activeTrackGroup || activeTrackGroup.trackNumber <= 0) return null;
+    return {
+      version: 1,
+      relative_orbit: activeTrackGroup.trackNumber,
+      ...(activeTrackGroup.passDirection === "ASCENDING"
+        ? { orbit_direction: "ascending" as const }
+        : activeTrackGroup.passDirection === "DESCENDING"
+          ? { orbit_direction: "descending" as const }
+          : {}),
+    };
+  }, [isAllMatchingScope, activeTrackGroup]);
+  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
+  const allMatchPreviewLoading =
+    activeDraftForDisplay.selectionScope === "all_matching" &&
+    (Boolean(activeDraftForDisplay.allMatchPreviewLoading) || incomingAllMatchPreviewLoading);
+  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
+  const allMatchAuthoritativeBurstScenes = useMemo<SceneRow[]>(() => {
+    if (!isAllMatchingScope || !activeAllMatchPreview?.s1_burst_items?.length) {
+      return [];
+    }
+    const localById = new Map<string, SceneRow>();
+    for (const scene of effSelectedScenes ?? []) {
+      if (scene.product_key?.trim()) localById.set(scene.product_key.trim(), scene);
+      if (scene.scene_id?.trim()) localById.set(scene.scene_id.trim(), scene);
+    }
+    const predicateOrbit =
+      typeof activeAllMatchPredicate?.relative_orbit === "number"
+        ? activeAllMatchPredicate.relative_orbit
+        : null;
+    const predicateDir = activeAllMatchPredicate?.orbit_direction
+      ? normalizeS1PassDirection(activeAllMatchPredicate.orbit_direction)
+      : null;
+    return activeAllMatchPreview.s1_burst_items
+      .filter((item) => {
+        if (predicateOrbit !== null && item.relative_orbit !== predicateOrbit) {
+          return false;
+        }
+        if (predicateDir) {
+          const itemDir = normalizeS1PassDirection(item.pass_direction);
+          if (itemDir !== predicateDir) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((item) => {
+        const existing = localById.get(item.item_id) ?? localById.get(item.scene_id);
+        if (existing) {
+          return existing;
+        }
+        return {
+          scene_id: item.scene_id,
+          product_key: item.item_id,
+          product_id: item.scene_id,
+          acquisition_datetime: item.acquisition_datetime ?? undefined,
+          relative_orbit: item.relative_orbit ?? undefined,
+          orbit_direction: item.pass_direction ?? undefined,
+          polarization: item.polarization ?? undefined,
+          platform: item.platform ?? undefined,
+          ...(Array.isArray(item.bbox) && item.bbox.length === 4
+            ? {
+                footprint_bbox: {
+                  west: item.bbox[0],
+                  south: item.bbox[1],
+                  east: item.bbox[2],
+                  north: item.bbox[3],
+                  crs: "EPSG:4326",
+                },
+              }
+            : {}),
+        } as SceneRow;
+      });
+  }, [isAllMatchingScope, activeAllMatchPreview, effSelectedScenes, activeAllMatchPredicate]);
+  const activeSelectedScenes = useMemo(() => {
+    if (isAllMatchingScope && allMatchAuthoritativeBurstScenes.length > 0) {
+      return allMatchAuthoritativeBurstScenes;
+    }
+    return activeTrackGroup ? activeTrackGroup.scenes : effSelectedScenes;
+  }, [isAllMatchingScope, allMatchAuthoritativeBurstScenes, activeTrackGroup, effSelectedScenes]);
+  const activeSelectedProductIds = useMemo(() => {
+    if (isAllMatchingScope && allMatchAuthoritativeBurstScenes.length > 0) {
+      return allMatchAuthoritativeBurstScenes
+        .map((s) => s.product_key || s.scene_id)
+        .filter((id): id is string => Boolean(id));
+    }
+    return activeTrackGroup
+      ? activeTrackGroup.productIds
+      : (state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds);
+  }, [isAllMatchingScope, allMatchAuthoritativeBurstScenes, activeTrackGroup, state, draft.selectedProductIds]);
+  const activeTrackCount = activeTrackGroup ? 1 : s1TrackGroups.length;
+  const effectiveGroupByTrackSubdir = hasMixedTracks && activeTrackCount >= 2 && groupByTrackSubdir;
+
+  const onGroupByTrackSubdirChangeRef = useRef(onGroupByTrackSubdirChange);
+  onGroupByTrackSubdirChangeRef.current = onGroupByTrackSubdirChange;
+  const onAllMatchPredicateChangeRef = useRef(onAllMatchPredicateChange);
+  onAllMatchPredicateChangeRef.current = onAllMatchPredicateChange;
+  const onPrecheckFilterChangeRef = useRef(onPrecheckFilterChange);
+  onPrecheckFilterChangeRef.current = onPrecheckFilterChange;
+
+  useEffect(() => {
+    onGroupByTrackSubdirChangeRef.current?.(effectiveGroupByTrackSubdir);
+  }, [effectiveGroupByTrackSubdir]);
+
+  const activePrecheckSelectedIds =
+    !isAllMatchingScope && activeTrackGroup ? activeTrackGroup.productIds : null;
+  const trackFilterSig = JSON.stringify({
+    isAllMatchingScope,
+    selectedIds: activePrecheckSelectedIds,
+    predicate: activeAllMatchPredicate,
+  });
+  const lastTrackFilterSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastTrackFilterSigRef.current === null) {
+      lastTrackFilterSigRef.current = trackFilterSig;
+      return;
+    }
+    if (lastTrackFilterSigRef.current === trackFilterSig) {
+      return;
+    }
+    lastTrackFilterSigRef.current = trackFilterSig;
+    if (isAllMatchingScope) {
+      onAllMatchPredicateChangeRef.current?.(activeAllMatchPredicate);
+    }
+    onPrecheckFilterChangeRef.current?.({
+      selectedIds: activePrecheckSelectedIds,
+      predicate: activeAllMatchPredicate,
+    });
+  }, [trackFilterSig, isAllMatchingScope, activePrecheckSelectedIds, activeAllMatchPredicate]);
+
   const s1EsdAutoCompletion = useMemo(
     () =>
       autoCompleteS1BurstSafeEsdNeighbors({
         reconstructSafe,
-        selectedScenes: effSelectedScenes,
-        selectedProductIds: state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds,
+        selectedScenes: activeSelectedScenes,
+        selectedProductIds: activeSelectedProductIds,
         candidateScenes: candidateScenes ?? [],
       }),
-    [reconstructSafe, effSelectedScenes, state, draft.selectedProductIds, candidateScenes],
+    [reconstructSafe, activeSelectedScenes, activeSelectedProductIds, candidateScenes],
+  );
+  const asfEsdNeighborScenes = useMemo(
+    () =>
+      reconstructSafe && asfEsdLookupEnabled && asfEsdLookupResult?.neighbors.length
+        ? asfEsdLookupResult.neighbors.map(s1BurstEsdNeighborToSceneRow)
+        : [],
+    [reconstructSafe, asfEsdLookupEnabled, asfEsdLookupResult],
   );
   const effectiveScenesForModal = useMemo(() => {
-    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedScenes.length > 0) {
-      return s1EsdAutoCompletion.effectiveScenes;
+    const base =
+      reconstructSafe && s1EsdAutoCompletion.autoCompletedScenes.length > 0
+        ? s1EsdAutoCompletion.effectiveScenes
+        : (activeSelectedScenes ?? []);
+    if (asfEsdNeighborScenes.length > 0) {
+      return [...base, ...asfEsdNeighborScenes];
     }
-    return effSelectedScenes;
-  }, [reconstructSafe, s1EsdAutoCompletion, effSelectedScenes]);
-  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
-  const allMatchPreviewLoading =
-    activeDraftForDisplay.selectionScope === "all_matching" &&
-    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
-  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
+    return base;
+  }, [reconstructSafe, s1EsdAutoCompletion, activeSelectedScenes, asfEsdNeighborScenes]);
   const effectiveProductCount = useMemo(() => {
-    const baseCount = activeDraftForDisplay.selectedProductCount;
-    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0) {
-      return baseCount + s1EsdAutoCompletion.autoCompletedProductIds.length;
+    const baseCount = activeTrackGroup
+      ? activeTrackGroup.burstCount
+      : activeDraftForDisplay.selectedProductCount;
+    const localAutoCount =
+      reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
+        ? s1EsdAutoCompletion.autoCompletedProductIds.length
+        : 0;
+    const asfAutoCount = asfEsdNeighborScenes.length;
+    return baseCount + localAutoCount + asfAutoCount;
+  }, [
+    activeTrackGroup,
+    activeDraftForDisplay.selectedProductCount,
+    reconstructSafe,
+    s1EsdAutoCompletion.autoCompletedProductIds.length,
+    asfEsdNeighborScenes.length,
+  ]);
+
+  const formatTrackLabel = (trackNumber: number, passDirection?: string | null): string => {
+    if (!trackNumber || trackNumber <= 0) {
+      return t("panels.downloadDestination.s1TrackUnknown");
     }
-    return baseCount;
-  }, [reconstructSafe, s1EsdAutoCompletion.autoCompletedProductIds.length, activeDraftForDisplay.selectedProductCount]);
+    const normalizedPass = normalizeS1PassDirection(passDirection);
+    if (normalizedPass === "ASCENDING") {
+      return t("panels.downloadDestination.s1TrackWithPassLabel", {
+        track: trackNumber,
+        pass: t("panels.downloadDestination.s1PassAscending"),
+      });
+    }
+    if (normalizedPass === "DESCENDING") {
+      return t("panels.downloadDestination.s1TrackWithPassLabel", {
+        track: trackNumber,
+        pass: t("panels.downloadDestination.s1PassDescending"),
+      });
+    }
+    return t("panels.downloadDestination.s1TrackLabel", { track: trackNumber });
+  };
+
+  useEffect(() => {
+    if (!reconstructSafe || !asfEsdLookupEnabled) {
+      setAsfEsdLookupLoading(false);
+      setAsfEsdLookupError(null);
+      setAsfEsdLookupResult(null);
+      return;
+    }
+    const anchors = buildS1BurstEsdAnchorsFromGroups(
+      activeSelectedScenes ?? [],
+      s1EsdAutoCompletion.unresolvedSingleBurstGroups,
+    );
+    if (anchors.length === 0) {
+      setAsfEsdLookupLoading(false);
+      setAsfEsdLookupError(null);
+      setAsfEsdLookupResult(null);
+      return;
+    }
+    let cancelled = false;
+    setAsfEsdLookupLoading(true);
+    setAsfEsdLookupError(null);
+    const lookupFn = lookupS1BurstEsdNeighbors ?? lookupApplicationS1BurstEsdNeighbors;
+    void lookupFn({ anchors })
+      .then((res) => {
+        if (cancelled) return;
+        if ("ok" in res && res.ok === false) {
+          setAsfEsdLookupError(res.error || res.code);
+          setAsfEsdLookupResult(null);
+        } else {
+          setAsfEsdLookupError(null);
+          setAsfEsdLookupResult(res as DesktopS1BurstEsdNeighborLookupResponse);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAsfEsdLookupError(err instanceof Error ? err.message : String(err));
+        setAsfEsdLookupResult(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAsfEsdLookupLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    reconstructSafe,
+    asfEsdLookupEnabled,
+    activeSelectedScenes,
+    s1EsdAutoCompletion.unresolvedSingleBurstGroups,
+    lookupS1BurstEsdNeighbors,
+  ]);
 
   useEffect(() => {
     if (!showS1SafeReconstructToggle || !reconstructSafe) {
@@ -412,7 +773,7 @@ export function DownloadDestinationConfirmation({
       if (pk) sceneById.set(pk, scene);
       if (sid) sceneById.set(sid, scene);
     }
-    const selectedInputs =
+    const baseSelectedInputs =
       s1EsdAutoCompletion.effectiveProductIds.length > 0
         ? s1EsdAutoCompletion.effectiveProductIds.map((id) => {
             const scene = sceneById.get(id);
@@ -428,7 +789,7 @@ export function DownloadDestinationConfirmation({
                 }
               : { burst_id: id };
           })
-        : (effectiveScenesForModal ?? []).map((scene) => ({
+        : (activeSelectedScenes ?? []).map((scene) => ({
             burst_id: scene.scene_id,
             acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
             subswath: null,
@@ -437,6 +798,20 @@ export function DownloadDestinationConfirmation({
             platform: scene.platform ?? null,
             pass_direction: scene.orbit_direction ?? null,
           }));
+    const asfNeighborInputs = (
+      reconstructSafe && asfEsdLookupEnabled && asfEsdLookupResult?.neighbors.length
+        ? asfEsdLookupResult.neighbors
+        : []
+    ).map((item) => ({
+      burst_id: item.product_id,
+      acquisition_date: item.acquisition_date || item.acquisition_datetime?.slice(0, 10) || null,
+      subswath: item.subswath || null,
+      polarization: item.polarization || null,
+      relative_orbit: item.relative_orbit,
+      platform: item.platform ?? null,
+      pass_direction: item.pass_direction || null,
+    }));
+    const selectedInputs = [...baseSelectedInputs, ...asfNeighborInputs];
     const candidateInputs = (candidateScenes ?? []).map((scene) => ({
       burst_id: scene.scene_id,
       acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
@@ -446,7 +821,8 @@ export function DownloadDestinationConfirmation({
       platform: scene.platform ?? null,
       pass_direction: scene.orbit_direction ?? null,
     }));
-    void planApplicationS1BurstSafe({
+    const planFn = planS1BurstSafe ?? planApplicationS1BurstSafe;
+    void planFn({
       selected_bursts: selectedInputs,
       ...(candidateInputs.length > 0 ? { candidate_batch_bursts: candidateInputs } : {}),
       source_batch_id: state.draft.sourceBatchId || null,
@@ -460,7 +836,17 @@ export function DownloadDestinationConfirmation({
     return () => {
       cancelled = true;
     };
-  }, [showS1SafeReconstructToggle, reconstructSafe, effectiveScenesForModal, s1EsdAutoCompletion.effectiveProductIds, candidateScenes, state]);
+  }, [
+    showS1SafeReconstructToggle,
+    reconstructSafe,
+    effectiveScenesForModal,
+    activeSelectedScenes,
+    asfEsdNeighborScenes,
+    s1EsdAutoCompletion.effectiveProductIds,
+    candidateScenes,
+    planS1BurstSafe,
+    state.status === "idle" ? "" : state.draft.sourceBatchId,
+  ]);
 
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
   const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
@@ -704,6 +1090,7 @@ export function DownloadDestinationConfirmation({
   const confirmDisabled =
     busy ||
     allMatchPreviewLoading ||
+    (reconstructSafe && asfEsdLookupEnabled && asfEsdLookupLoading) ||
     !state.outputRoot.trim() ||
     landsatDeliveryUnavailable ||
     sentinel2DeliveryUnavailable ||
@@ -714,14 +1101,40 @@ export function DownloadDestinationConfirmation({
     if (submittingRef.current || state.status !== "reviewing" || confirmDisabled) return;
     submittingRef.current = true;
     setCancelError(null); setCancelPending(false);
-    const confirmEvent =
-      reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
-        ? ({
-            type: "confirm",
+    const activeExtraEsdBursts =
+      reconstructSafe && asfEsdLookupEnabled && asfEsdLookupResult?.neighbors.length
+        ? asfEsdLookupResult.neighbors
+        : [];
+    const finalCompanionScenes = isBurstAcquisition
+      ? resolveFinalCompanionBurstScenes({
+          baseScenes: activeSelectedScenes ?? [],
+          reconstructSafe,
+          selectedProductIds: isAllMatchingScope
+            ? undefined
+            : (activeTrackGroup ? activeTrackGroup.productIds : activeSelectedProductIds),
+          selectionScope: isAllMatchingScope ? "all_matching" : state.draft.selectionScope,
+          allMatchPredicate: isAllMatchingScope ? activeAllMatchPredicate : null,
+          autoCompletedScenes: reconstructSafe ? s1EsdAutoCompletion.autoCompletedScenes : [],
+          extraS1EsdBursts: activeExtraEsdBursts,
+        })
+      : undefined;
+    const confirmEvent = {
+      type: "confirm" as const,
+      ...(isAllMatchingScope
+        ? (activeAllMatchPredicate ? { allMatchPredicate: activeAllMatchPredicate } : {})
+        : (activeTrackGroup ? { filteredProductIds: activeTrackGroup.productIds } : {})),
+      ...(effectiveGroupByTrackSubdir ? { groupByTrackSubdir: true } : {}),
+      ...(activeExtraEsdBursts.length > 0 ? { extraS1EsdBursts: activeExtraEsdBursts } : {}),
+      ...(reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
+        ? {
             autoCompletedProductIds: s1EsdAutoCompletion.autoCompletedProductIds,
             autoCompletedScenes: s1EsdAutoCompletion.autoCompletedScenes,
-          } as const)
-        : ({ type: "confirm" } as const);
+          }
+        : {}),
+      ...(finalCompanionScenes && finalCompanionScenes.length > 0
+        ? { finalCompanionScenes }
+        : {}),
+    };
     const submitting = downloadDestinationConfirmationReducer(state, confirmEvent);
     dispatch(confirmEvent);
     if (submitting.status !== "submitting") {
@@ -768,6 +1181,10 @@ export function DownloadDestinationConfirmation({
             demConvertToWgs84Ellipsoid: demConvertToWgs84,
             demExportSarscape,
             outputDir: submitting.confirmedDraft.outputRoot,
+            ...(finalCompanionScenes && finalCompanionScenes.length > 0
+              ? { scenes: finalCompanionScenes }
+              : {}),
+            ...(reconstructSafe ? { envelopeScenes: true } : {}),
           });
         }
       }
@@ -862,19 +1279,24 @@ export function DownloadDestinationConfirmation({
           <div>
             <span className="text-muted-foreground">{t("panels.downloadDestination.layout")}</span>
             <span
+              data-testid="confirm-summary-layout"
               title={
-                draft.layout === "direct"
-                  ? t("panels.downloadDestination.layoutDirectTitle")
-                  : draft.layout === "sar_dataset_processing"
-                    ? t("panels.downloadDestination.layoutStructuredTitle")
-                    : undefined
+                effectiveGroupByTrackSubdir
+                  ? t("panels.downloadDestination.layoutSplitByTrackTitle")
+                  : draft.layout === "direct"
+                    ? t("panels.downloadDestination.layoutDirectTitle")
+                    : draft.layout === "sar_dataset_processing"
+                      ? t("panels.downloadDestination.layoutStructuredTitle")
+                      : undefined
               }
             >
-              {draft.layout === "direct"
-                ? t("panels.downloadDestination.layoutDirectLabel")
-                : draft.layout === "sar_dataset_processing"
-                  ? t("panels.downloadDestination.layoutStructuredLabel")
-                  : draft.layout}
+              {effectiveGroupByTrackSubdir
+                ? t("panels.downloadDestination.layoutSplitByTrackLabel")
+                : draft.layout === "direct"
+                  ? t("panels.downloadDestination.layoutDirectLabel")
+                  : draft.layout === "sar_dataset_processing"
+                    ? t("panels.downloadDestination.layoutStructuredLabel")
+                    : draft.layout}
             </span>
           </div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.concurrency")}</span>{draft.concurrency}</div>
@@ -1233,8 +1655,153 @@ export function DownloadDestinationConfirmation({
         {showS1SafeReconstructToggle && (
           <div
             data-testid="confirm-s1-safe-section"
-            className="mt-4 space-y-2 text-sm border-t border-sp-line pt-3"
+            className="mt-4 space-y-2.5 text-sm border-t border-sp-line pt-3"
           >
+            {hasMixedTracks && (
+              <div
+                data-testid="confirm-s1-mixed-track-warning"
+                data-state={activeTrackGroup ? "resolved" : "warning"}
+                className={
+                  activeTrackGroup
+                    ? "rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-3 py-2.5 text-xs space-y-2"
+                    : "rounded-sp-sm border border-sp-warning-line/70 bg-sp-warning-surface/60 px-3 py-2.5 text-xs space-y-2"
+                }
+              >
+                <div
+                  className={
+                    activeTrackGroup
+                      ? "flex items-start gap-2 text-sp-text font-medium"
+                      : "flex items-start gap-2 text-sp-warning-text font-medium"
+                  }
+                >
+                  {activeTrackGroup ? (
+                    <CheckCircle2
+                      data-testid="confirm-s1-mixed-track-resolved-icon"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-accent"
+                    />
+                  ) : (
+                    <AlertTriangle
+                      data-testid="confirm-s1-mixed-track-warning-icon"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                    />
+                  )}
+                  <span>
+                    {activeTrackGroup
+                      ? t("panels.downloadDestination.s1MixedTrackResolvedTitle", {
+                          count: s1TrackGroups.length,
+                          trackLabel: formatTrackLabel(
+                            activeTrackGroup.trackNumber,
+                            activeTrackGroup.passDirection,
+                          ),
+                          sceneCount: activeTrackGroup.burstCount,
+                        })
+                      : t("panels.downloadDestination.s1MixedTrackWarningTitle", {
+                          trackCount: s1TrackGroups.length,
+                        })}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-sp-text-secondary pl-5">
+                  {s1TrackGroups.map((group) => (
+                    <span key={group.trackKey}>
+                      {t("panels.downloadDestination.s1MixedTrackItemSummary", {
+                        trackLabel: formatTrackLabel(group.trackNumber, group.passDirection),
+                        burstCount: group.burstCount,
+                        safeCount: group.predictedSafeCount,
+                      })}
+                    </span>
+                  ))}
+                </div>
+                <div
+                  data-testid="confirm-s1-track-filter-pills"
+                  className="flex flex-wrap items-center gap-1.5 pl-5"
+                >
+                  <button
+                    type="button"
+                    data-testid="confirm-s1-track-filter-all"
+                    disabled={busy}
+                    onClick={() => {
+                      setSelectedTrackKey(null);
+                      setAsfEsdLookupResult(null);
+                      setAsfEsdLookupError(null);
+                    }}
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                      selectedTrackKey === null
+                        ? "border-sp-accent bg-sp-accent text-white"
+                        : "border-sp-line bg-sp-surface text-sp-text hover:bg-sp-surface-muted"
+                    }`}
+                  >
+                    {t("panels.downloadDestination.s1TrackFilterAll", {
+                      trackCount: s1TrackGroups.length,
+                      burstCount: effSelectedScenes?.length ?? activeDraftForDisplay.selectedProductCount,
+                    })}
+                  </button>
+                  {s1TrackGroups.map((group) => {
+                    const active = selectedTrackKey === group.trackKey;
+                    return (
+                      <button
+                        key={group.trackKey}
+                        type="button"
+                        data-testid={`confirm-s1-track-filter-${group.subdirName}`}
+                        disabled={busy}
+                        onClick={() => {
+                          setSelectedTrackKey(group.trackKey);
+                          setAsfEsdLookupResult(null);
+                          setAsfEsdLookupError(null);
+                        }}
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? "border-sp-accent bg-sp-accent text-white"
+                            : "border-sp-line bg-sp-surface text-sp-text hover:bg-sp-surface-muted"
+                        }`}
+                      >
+                        {t("panels.downloadDestination.s1TrackFilterOnly", {
+                          trackLabel: formatTrackLabel(group.trackNumber, group.passDirection),
+                          burstCount: group.burstCount,
+                        })}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeTrackCount >= 2 && (
+                  <div
+                    data-testid="confirm-s1-track-subdir-section"
+                    className="space-y-1 border-t border-sp-warning-line/40 pt-2 pl-5"
+                  >
+                    <label className="group flex w-full items-center gap-2 cursor-pointer">
+                      <Checkbox
+                        data-testid="confirm-checkbox-s1-group-by-track-subdir"
+                        checked={groupByTrackSubdir}
+                        disabled={busy}
+                        onChange={(event) => {
+                          setGroupByTrackSubdir(event.target.checked);
+                        }}
+                      />
+                      <span className="font-medium text-sp-text">
+                        {t("panels.downloadDestination.s1GroupByTrackSubdirLabel", {
+                          examples: s1TrackGroups
+                            .slice(0, 3)
+                            .map((g) => `${g.subdirName}/`)
+                            .join(", "),
+                        })}
+                      </span>
+                    </label>
+                    {effectiveGroupByTrackSubdir && (
+                      <div
+                        data-testid="confirm-s1-track-subdir-preview"
+                        className="pl-6 font-mono text-[11px] text-sp-text-secondary break-all"
+                      >
+                        {t("panels.downloadDestination.s1GroupByTrackSubdirPreview", {
+                          paths: s1TrackGroups
+                            .slice(0, 3)
+                            .map((g) => joinPreviewSubdirPath(state.outputRoot, g.subdirName))
+                            .join(", "),
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
               <Checkbox
                 data-testid="confirm-checkbox-s1-reconstruct-safe"
@@ -1293,22 +1860,139 @@ export function DownloadDestinationConfirmation({
                     ))}
                   </div>
                 )}
-                {s1EsdAutoCompletion.unresolvedSingleBurstGroups.length > 0 && (
-                  <div
-                    data-testid="confirm-s1-safe-esd-unavailable"
-                    className="rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-2.5 py-2 text-sp-text-secondary space-y-1"
-                  >
-                    {s1EsdAutoCompletion.unresolvedSingleBurstGroups.map((group) => (
-                      <div key={`${group.group_key}:${group.subswath}:${group.polarization}`}>
-                        {t("panels.downloadDestination.s1SafeEsdUnavailableItem", {
-                          date: group.acquisition_date,
-                          subswath: group.subswath,
-                          pol: group.polarization,
+                {s1EsdAutoCompletion.unresolvedSingleBurstGroups.length > 0 && (() => {
+                  const unresolvedGroups = s1EsdAutoCompletion.unresolvedSingleBurstGroups;
+                  const unresolvedSubswathCount = new Set(
+                    unresolvedGroups.map((g) => `${g.subswath}:${g.polarization}`),
+                  ).size;
+                  const asfDirectionsText = asfEsdLookupResult
+                    ? asfEsdLookupResult.stacks
+                        .filter((s) => s.covered_dates > 0)
+                        .map((s) => {
+                          const ids = s.chosen_neighbor_burst_ids.slice(0, 3).join(",");
+                          return ids ? `${s.chosen_direction} (${ids})` : s.chosen_direction;
+                        })
+                        .join(", ") || "+1"
+                    : "";
+                  const asfSizeSuffix =
+                    asfEsdLookupResult && asfEsdLookupResult.estimated_added_bytes > 0
+                      ? t("panels.downloadDestination.s1SafeEsdAsfLookupSizeSuffix", {
+                          size: formatByteSize(asfEsdLookupResult.estimated_added_bytes),
+                        })
+                      : "";
+                  return (
+                    <div
+                      data-testid="confirm-s1-safe-esd-unavailable"
+                      className="rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-2.5 py-2 text-sp-text-secondary space-y-1.5"
+                    >
+                      <div data-testid="confirm-s1-safe-esd-single-burst-summary">
+                        {t("panels.downloadDestination.s1SafeEsdSingleBurstSummary", {
+                          count: unresolvedGroups.length,
+                          subswathCount: unresolvedSubswathCount,
                         })}
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <div>
+                        <button
+                          type="button"
+                          data-testid="confirm-s1-safe-esd-details-toggle"
+                          onClick={() => setEsdDetailsOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-sp-accent hover:underline cursor-pointer"
+                        >
+                          {esdDetailsOpen ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                          <span>
+                            {esdDetailsOpen
+                              ? t("panels.downloadDestination.s1SafeEsdDetailsToggleHide")
+                              : t("panels.downloadDestination.s1SafeEsdDetailsToggleShow", {
+                                  count: unresolvedGroups.length,
+                                })}
+                          </span>
+                        </button>
+                        {esdDetailsOpen && (
+                          <div
+                            data-testid="confirm-s1-safe-esd-details-list"
+                            className="mt-1 max-h-32 overflow-y-auto space-y-0.5 border-l border-sp-line pl-2 text-[11px]"
+                          >
+                            {unresolvedGroups.map((group) => (
+                              <div key={`${group.group_key}:${group.subswath}:${group.polarization}`}>
+                                {t("panels.downloadDestination.s1SafeEsdWarningItem", {
+                                  date: group.acquisition_date,
+                                  subswath: group.subswath,
+                                  pol: group.polarization,
+                                  count: group.burst_count,
+                                })}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="border-t border-sp-line/60 pt-1.5 space-y-1">
+                        <label className="group flex w-full items-center gap-2 cursor-pointer">
+                          <Checkbox
+                            data-testid="confirm-checkbox-s1-esd-asf-lookup"
+                            checked={asfEsdLookupEnabled}
+                            disabled={busy}
+                            onChange={(event) => {
+                              setAsfEsdLookupEnabled(event.target.checked);
+                            }}
+                          />
+                          <span className="font-medium text-sp-text">
+                            {t("panels.downloadDestination.s1SafeEsdAsfLookupToggle")}
+                          </span>
+                        </label>
+                        {asfEsdLookupEnabled && asfEsdLookupLoading && (
+                          <div
+                            data-testid="confirm-s1-safe-esd-asf-loading"
+                            className="flex items-center gap-1.5 pl-6 text-sp-text-secondary"
+                          >
+                            <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                            <span>{t("panels.downloadDestination.s1SafeEsdAsfLookupLoading")}</span>
+                          </div>
+                        )}
+                        {asfEsdLookupEnabled && !asfEsdLookupLoading && asfEsdLookupError && (
+                          <div
+                            data-testid="confirm-s1-safe-esd-asf-error"
+                            className="pl-6 text-sp-warning-text"
+                          >
+                            {t("panels.downloadDestination.s1SafeEsdAsfLookupError", {
+                              error: asfEsdLookupError,
+                            })}
+                          </div>
+                        )}
+                        {asfEsdLookupEnabled && !asfEsdLookupLoading && asfEsdLookupResult && (
+                          <div
+                            data-testid="confirm-s1-safe-esd-asf-summary"
+                            className="pl-6 text-sp-accent font-medium"
+                          >
+                            {asfEsdLookupResult.covered_dates === 0
+                              ? t("panels.downloadDestination.s1SafeEsdAsfLookupSummaryNone", {
+                                  total: asfEsdLookupResult.total_single_burst_dates,
+                                })
+                              : asfEsdLookupResult.missing_boundary_dates > 0
+                                ? t("panels.downloadDestination.s1SafeEsdAsfLookupSummaryPartial", {
+                                    completed: asfEsdLookupResult.covered_dates,
+                                    total: asfEsdLookupResult.total_single_burst_dates,
+                                    missing: asfEsdLookupResult.missing_boundary_dates,
+                                    addedCount: asfEsdLookupResult.neighbors.length,
+                                    directions: asfDirectionsText,
+                                    sizeSuffix: asfSizeSuffix,
+                                  })
+                                : t("panels.downloadDestination.s1SafeEsdAsfLookupSummaryComplete", {
+                                    completed: asfEsdLookupResult.covered_dates,
+                                    total: asfEsdLookupResult.total_single_burst_dates,
+                                    addedCount: asfEsdLookupResult.neighbors.length,
+                                    directions: asfDirectionsText,
+                                    sizeSuffix: asfSizeSuffix,
+                                  })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
                 {s1SafePlan && s1SafePlan.sbas_tracks.length > 0 && (
                   <div
                     data-testid="confirm-s1-safe-sbas-summary"
@@ -1318,15 +2002,26 @@ export function DownloadDestinationConfirmation({
                       {t("panels.downloadDestination.s1SafeSbasTitle")}
                     </div>
                     {s1SafePlan.sbas_tracks.map((track) => (
-                      <div key={`${track.track_number}:${track.subswath}:${track.polarization}`} className="space-y-0.5">
+                      <div
+                        key={`${track.track_number}:${track.pass_direction ?? ""}:${track.subswath}:${track.polarization}`}
+                        className="space-y-0.5"
+                      >
                         <div>
                           {t("panels.downloadDestination.s1SafeSbasTrackSummary", {
+                            trackLabel: formatTrackLabel(track.track_number, track.pass_direction),
                             subswath: track.subswath,
                             pol: track.polarization,
                             bursts: track.recommended_common_burst_ids.join(", ") || "—",
-                            complete: track.complete_date_count,
-                            total: track.total_dates,
-                          })}
+                          })}{" "}
+                          <span
+                            data-testid="confirm-s1-safe-sbas-complete-dates"
+                            className="whitespace-nowrap tabular-nums"
+                          >
+                            · {t("panels.downloadDestination.s1SafeSbasCompleteDates", {
+                              complete: track.complete_date_count,
+                              total: track.total_dates,
+                            })}
+                          </span>
                         </div>
                         {track.incomplete_dates.length > 0 && (
                           <div className="text-sp-warning-text">

@@ -13,6 +13,8 @@ import { cn } from "@/lib/utils";
 import { isTauriDesktopHost } from "@/lib/bridge";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import { InsarRemoteComputePanel } from "./InsarRemoteComputePanel";
+import type { RemotePullbackLandReceipt } from "@/shell/api/remoteCompute";
 import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
@@ -31,6 +33,7 @@ import {
   type LocalSbasEpochSubswath,
   type LocalSbasPreflightResponse,
   type LocalSbasStackInputs,
+  type RemoteComputeProjectBinding,
   type StageQcReport,
   type StageQcStatus,
 } from "@/shell/api/insarProject";
@@ -118,6 +121,11 @@ export interface InsarNodeInspectorProps {
   onCancelLocalSbas?: () => Promise<void> | void;
   localSbasRunning?: boolean;
   mintpyRunning?: boolean;
+  projectRoot?: string | null;
+  projectAoiBbox?: [number, number, number, number] | null;
+  activeRecipeId?: string | null;
+  remoteComputeBinding?: RemoteComputeProjectBinding | null;
+  onRemotePullbackComplete?: (receipt: RemotePullbackLandReceipt) => void;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -631,6 +639,11 @@ export function InsarNodeInspector({
   onCancelLocalSbas,
   localSbasRunning = false,
   mintpyRunning = false,
+  projectRoot = null,
+  projectAoiBbox = null,
+  activeRecipeId = null,
+  remoteComputeBinding = null,
+  onRemotePullbackComplete,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
@@ -1408,7 +1421,24 @@ export function InsarNodeInspector({
     new Set([...node.locked_params, ...Object.keys(node.default_params), ...node.affected_param_keys]),
   ).filter((k) => !(isPlanned && k === "engine_support_state"));
 
+  const isRemoteComputeMounted =
+    activeL2Engine === "remote_ssh_slurm" && node.layer === "L2";
+
   const renderNodeActionCta = () => {
+    if (isRemoteComputeMounted) {
+      return (
+        <InsarRemoteComputePanel
+          key={projectId ?? "no-project"}
+          projectId={projectId}
+          projectRoot={projectRoot}
+          projectAoiBbox={projectAoiBbox}
+          activeRecipeId={activeRecipeId ?? recipe.recipe_id}
+          remoteComputeBinding={remoteComputeBinding}
+          onPullbackComplete={onRemotePullbackComplete}
+        />
+      );
+    }
+
     if (isPlanned) {
       return (
         <div
@@ -2809,11 +2839,11 @@ export function InsarNodeInspector({
 
             {nodeParamKeys.length > 0 ? (
               <div>{nodeParamKeys.map((k) => renderParamControl(k))}</div>
-            ) : (
+            ) : !isRemoteComputeMounted ? (
               <p className="text-xs text-sp-text-muted leading-relaxed">
                 {t("panels.insarWorkbench.noEditableParamsHint")}
               </p>
-            )}
+            ) : null}
 
             {nodeOverridesCount > 0 && !isPlanned && (
               <button

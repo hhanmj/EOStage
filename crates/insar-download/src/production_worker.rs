@@ -5094,11 +5094,21 @@ fn plan_work_target(
         if work.task.layout != DownloadLayout::Direct {
             return Err(invalid_burst_target("Burst 资产只支持直接目录布局"));
         }
-        return plan_download_target(
-            &work.task.output_root.join(directory),
-            &DownloadLayout::Direct,
-            file_name,
-        );
+        let base_dir = match work
+            .item
+            .metadata
+            .get(insar_core::S1_TRACK_SUBDIR_KEY)
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(track_subdir) => {
+                if !insar_core::is_valid_s1_track_subdir(track_subdir) {
+                    return Err(invalid_burst_target("Burst 轨道子目录名未通过安全校验"));
+                }
+                work.task.output_root.join(track_subdir).join(directory)
+            }
+            None => work.task.output_root.join(directory),
+        };
+        return plan_download_target(&base_dir, &DownloadLayout::Direct, file_name);
     }
     if work
         .task

@@ -12,15 +12,30 @@ import {
 } from "./bridge.ts";
 import {
   type AuxiliaryExtentMode,
+  buildAllMatchUnionEnvelopeScene,
   resolveAuxiliaryExtentGeojson,
 } from "./companionDownloadLogic.ts";
+
+export interface ExtraCompanionEsdBurst {
+  product_id: string;
+  anchor_source_item_id?: string | null;
+  acquisition_datetime?: string | null;
+  acquisition_date?: string | null;
+  bbox?: [number, number, number, number] | null;
+}
 
 export interface ExecuteCompanionGacosParams {
   outputRoot: string;
   batchId?: string | null;
+  selectionScope?: "selected" | "all_matching";
+  allMatchPredicate?: Record<string, unknown> | null;
+  excludedItemIds?: string[];
+  extraS1EsdBursts?: ExtraCompanionEsdBurst[];
+  allMatchCompanionUnionBbox?: readonly [number, number, number, number] | null;
   itemIds: string[];
   scenes: SceneRow[];
   extentMode: AuxiliaryExtentMode;
+  envelopeScenes?: boolean;
   studyAreaName?: string | null;
   studyAreaGeometry?: Record<string, unknown> | null;
   studyAreaBbox?: Bbox | number[] | null;
@@ -55,7 +70,10 @@ export function canonicalSentinel1SceneId(scene: SceneRow): string {
     return sarSceneId.trim();
   }
   if (typeof scene.file_name === "string" && scene.file_name.trim()) {
-    return scene.file_name.trim().replace(/\.(zip|safe)$/i, "");
+    const trimmedFileName = scene.file_name.trim();
+    if (/\.(zip|safe)$/i.test(trimmedFileName)) {
+      return trimmedFileName.replace(/\.(zip|safe)$/i, "");
+    }
   }
   const raw = (scene.scene_id || "").trim();
   if (raw.includes("::ITEM::")) {
@@ -72,10 +90,35 @@ export function canonicalSentinel1SceneId(scene: SceneRow): string {
 export async function executeCompanionGacosRequest(
   params: ExecuteCompanionGacosParams
 ): Promise<ExecuteCompanionGacosOutcome> {
+  const extraScenesPayload = (params.extraS1EsdBursts ?? [])
+    .filter(
+      (b) =>
+        typeof b.product_id === "string" &&
+        b.product_id.trim().length > 0 &&
+        typeof b.anchor_source_item_id === "string" &&
+        b.anchor_source_item_id.trim().length > 0
+    )
+    .map((b) => ({
+      scene_id: b.product_id.trim(),
+      s1_esd_asf_neighbor: true,
+      anchor_source_item_id: b.anchor_source_item_id!.trim(),
+      ...(b.acquisition_datetime?.trim()
+        ? { acquisition_datetime: b.acquisition_datetime.trim() }
+        : b.acquisition_date?.trim()
+          ? { date: b.acquisition_date.trim() }
+          : {}),
+      ...(Array.isArray(b.bbox) && b.bbox.length === 4 ? { bbox: b.bbox } : {}),
+    }));
+  const extraEsdAnchorById = new Map<string, string>(
+    extraScenesPayload.map((s) => [s.scene_id, s.anchor_source_item_id])
+  );
+  const useAllMatchingBatch =
+    params.selectionScope === "all_matching" && Boolean(params.batchId?.trim());
+
   const uniqueIds = Array.from(
     new Set(params.itemIds.map((id) => id.trim()).filter(Boolean))
   );
-  if (uniqueIds.length === 0) {
+  if (!useAllMatchingBatch && uniqueIds.length === 0) {
     return {
       ok: false,
       error: "未找到可用于 GACOS 申请的影像场景 ID",
@@ -106,35 +149,64 @@ export async function executeCompanionGacosRequest(
     const canonicalId = canonicalSentinel1SceneId(matched);
     if (!canonicalId) continue;
     if (!normalizedMap.has(canonicalId)) {
+      const extraAnchorId = extraEsdAnchorById.get(canonicalId);
       normalizedMap.set(canonicalId, {
         ...matched,
         scene_id: canonicalId,
-      });
+        ...(extraAnchorId
+          ? {
+              s1_esd_asf_neighbor: true,
+              anchor_source_item_id: extraAnchorId,
+            }
+          : {}),
+      } as SceneRow);
     }
   }
   const matchedScenes = Array.from(normalizedMap.values());
 
-  if (matchedScenes.length === 0) {
+  if (!useAllMatchingBatch && matchedScenes.length === 0) {
     return {
       ok: false,
       error: "所选影像缺少采集时间快照，无法规划 GACOS 申请日期",
     };
   }
 
+  const unionEnvelopeScene =
+    params.selectionScope === "all_matching"
+      ? buildAllMatchUnionEnvelopeScene(params.allMatchCompanionUnionBbox)
+      : null;
+  const extentScenes: SceneRow[] = unionEnvelopeScene
+    ? [...matchedScenes, unionEnvelopeScene]
+    : matchedScenes;
   const resolvedGeojson = resolveAuxiliaryExtentGeojson(
     params.extentMode,
     params.studyAreaGeometry,
     params.studyAreaBbox,
-    matchedScenes
+    extentScenes,
+    { envelopeScenes: params.envelopeScenes }
   );
   const safeAoiName = (params.studyAreaName || "").trim() || "GACOS_StudyArea";
 
   try {
     const planned = await planGacosRequest(params.outputRoot, {
-      source_kind: "online_selected",
-      source_batch_id: params.batchId ?? undefined,
-      selected_scene_ids: matchedScenes.map((s) => s.scene_id),
-      snapshot_scenes: matchedScenes,
+      ...(useAllMatchingBatch
+        ? {
+            source_kind: "online_batch",
+            import_scope: "all" as const,
+            source_batch_id: params.batchId!.trim(),
+            ...(params.allMatchPredicate ? { predicate: params.allMatchPredicate } : {}),
+            ...(params.excludedItemIds?.length ? { excluded_item_ids: params.excludedItemIds } : {}),
+          }
+        : {
+            source_kind: "online_selected",
+            source_batch_id: params.batchId ?? undefined,
+            selected_scene_ids: matchedScenes.map((s) => s.scene_id),
+            snapshot_scenes: matchedScenes,
+          }),
+      ...(extraScenesPayload.length > 0 ? { extra_scenes: extraScenesPayload } : {}),
+      ...(params.envelopeScenes === true || params.extentMode === "scene_coverage"
+        ? { expand_aoi_to_scenes: true }
+        : {}),
       ...(resolvedGeojson
         ? {
             aoi_source: "frozen_import" as const,

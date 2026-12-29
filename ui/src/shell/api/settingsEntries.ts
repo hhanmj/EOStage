@@ -5,6 +5,7 @@ import {
   Globe,
   Bot,
   Cpu,
+  Server,
   BarChart3,
   HardDrive,
   ArrowDownUp,
@@ -41,6 +42,7 @@ export function normalizeSettingsCategory(
     case "auth":
     case "network_proxy":
     case "runtime_tools":
+    case "remote_compute":
     case "web_search":
     case "network":
     case "usage_stats":
@@ -109,6 +111,13 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryItem[] = [
     labelKey: "settings.categories.runtimeTools",
     fallbackLabel: "运行环境与工具",
     icon: Cpu,
+    group: "agent",
+  },
+  {
+    key: "remote_compute",
+    labelKey: "settings.categories.remoteCompute",
+    fallbackLabel: "远端算力 (SSH/SLURM)",
+    icon: Server,
     group: "agent",
   },
   {

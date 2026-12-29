@@ -62,44 +62,20 @@ pub fn build_deterministic_search_dirs(
     current_path: Option<&OsStr>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut cands: Vec<PathBuf> = current_path
-        .map(|raw| {
-            std::env::split_paths(raw)
-                .filter(|d| is_safe_dir(d))
-                .collect()
-        })
-        .unwrap_or_default();
-    #[cfg(unix)]
-    cands.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ]);
-    if let Some(h) = home {
-        cands.extend([
-            h.join(".volta/bin"),
-            h.join("Library/Application Support/fnm/aliases/default/bin"),
-            h.join(".local/share/fnm/aliases/default/bin"),
-            h.join(".npm-global/bin"),
-            h.join("Library/pnpm"),
-            h.join(".local/bin"),
-            h.join(".cargo/bin"),
-        ]);
-        if let Some(nvm) = resolve_nvm_default_bin(h) {
-            cands.push(nvm);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(a) = std::env::var_os("APPDATA") {
-            cands.push(PathBuf::from(a).join("npm"));
-        }
-        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-            let lp = PathBuf::from(l);
-            cands.extend([lp.join("Volta/bin"), lp.join("fnm_multishells")]);
-        }
-    }
+    let appdata = std::env::var_os("APPDATA");
+    let local_appdata = std::env::var_os("LOCALAPPDATA");
+    let program_files = std::env::var_os("ProgramFiles");
+    let candidates = collect_search_dir_candidates(
+        current_path,
+        home,
+        appdata.as_deref(),
+        local_appdata.as_deref(),
+        program_files.as_deref(),
+        cfg!(unix),
+        cfg!(windows),
+    );
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    for dir in cands {
+    for dir in candidates {
         if is_safe_dir(&dir) && dir.is_dir() && !is_world_writable(&dir) {
             let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             if seen.insert(key) {
@@ -108,6 +84,70 @@ pub fn build_deterministic_search_dirs(
         }
     }
     out
+}
+
+/// Pure candidate generator for cross-platform PATH probing (unit-testable on any OS).
+pub fn collect_search_dir_candidates(
+    current_path: Option<&OsStr>,
+    home: Option<&Path>,
+    appdata: Option<&OsStr>,
+    local_appdata: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+    include_unix_defaults: bool,
+    include_windows_defaults: bool,
+) -> Vec<PathBuf> {
+    let mut cands: Vec<PathBuf> = current_path
+        .map(|raw| {
+            std::env::split_paths(raw)
+                .filter(|d| is_safe_dir(d))
+                .collect()
+        })
+        .unwrap_or_default();
+    if include_unix_defaults {
+        cands.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+    }
+    if let Some(h) = home {
+        cands.extend([
+            h.join(".volta/bin"),
+            h.join("Library/Application Support/fnm/aliases/default/bin"),
+            h.join(".local/share/fnm/aliases/default/bin"),
+            h.join(".npm-global/bin"),
+            h.join("Library/pnpm"),
+            h.join(".local/share/pnpm"),
+            h.join(".local/bin"),
+            h.join(".cargo/bin"),
+        ]);
+        if include_windows_defaults {
+            // On Windows, `npm install -g --prefix <USERPROFILE>\.npm-global`
+            // writes shims directly to the prefix root rather than `bin/`.
+            cands.push(h.join(".npm-global"));
+        }
+        if let Some(nvm_default) = resolve_nvm_default_bin(h) {
+            cands.push(nvm_default);
+        }
+        cands.extend(resolve_all_nvm_bins(h));
+    }
+    if include_windows_defaults {
+        if let Some(a) = appdata {
+            cands.push(PathBuf::from(a).join("npm"));
+        }
+        if let Some(l) = local_appdata {
+            let lp = PathBuf::from(l);
+            cands.extend([
+                lp.join("Programs"),
+                lp.join("Programs").join("nodejs"),
+                lp.join("Volta").join("bin"),
+                lp.join("fnm_multishells"),
+            ]);
+        }
+        if let Some(pf) = program_files {
+            cands.push(PathBuf::from(pf).join("nodejs"));
+        }
+    }
+    cands
 }
 
 fn is_safe_dir(dir: &Path) -> bool {
@@ -132,7 +172,7 @@ fn is_safe_dir(dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn is_world_writable(path: &Path) -> bool {
+pub(crate) fn is_world_writable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(lmeta) = std::fs::symlink_metadata(path) else {
         return true;
@@ -155,7 +195,7 @@ fn is_world_writable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_world_writable(_path: &Path) -> bool {
+pub(crate) fn is_world_writable(_path: &Path) -> bool {
     false
 }
 
@@ -173,8 +213,18 @@ fn resolve_nvm_default_bin(home: &Path) -> Option<PathBuf> {
             }
         }
     }
-    std::fs::read_dir(&vdir)
-        .ok()?
+    resolve_all_nvm_bins(home).into_iter().next()
+}
+
+fn resolve_all_nvm_bins(home: &Path) -> Vec<PathBuf> {
+    let vdir = home.join(".nvm/versions/node");
+    if !vdir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&vdir) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<((u64, u64, u64), PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let s = e.file_name().to_string_lossy().into_owned();
@@ -187,8 +237,9 @@ fn resolve_nvm_default_bin(home: &Path) -> Option<PathBuf> {
             let bin = e.path().join("bin");
             (it.next().is_none() && bin.is_dir()).then_some((ver, bin))
         })
-        .max_by_key(|(v, _)| *v)
-        .map(|(_, p)| p)
+        .collect();
+    versions.sort_by_key(|b| std::cmp::Reverse(b.0));
+    versions.into_iter().map(|(_, p)| p).collect()
 }
 
 pub fn parse_windows_npm_cmd_shim(shim_path: &Path, content: &str) -> AcpResult<PathBuf> {
@@ -289,28 +340,65 @@ pub fn resolve_windows_cmd_launch(
     Ok((node_exe, argv))
 }
 
+/// Returns ordered executable candidate filenames for a binary lookup.
+pub fn binary_candidate_names(name: &str, is_windows: bool) -> Vec<String> {
+    if is_windows {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            vec![name.to_owned()]
+        } else {
+            // Omit bare extensionless names on Windows so POSIX shell shims
+            // without `.exe`/`.cmd` never shadow real executables or fail with
+            // CreateProcessW os error 193.
+            vec![format!("{name}.exe"), format!("{name}.cmd")]
+        }
+    } else {
+        vec![name.to_owned()]
+    }
+}
+
+fn is_executable_bit_set(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn is_valid_executable_candidate(cand: &Path) -> bool {
+    let Ok(canon) = std::fs::canonicalize(cand) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canon) else {
+        return false;
+    };
+    meta.is_file() && !is_world_writable(cand) && is_executable_bit_set(&meta)
+}
+
 pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let names = binary_candidate_names(name, cfg!(windows));
     for dir in dirs {
-        #[cfg(windows)]
-        let names = [
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-            name.to_owned(),
-        ];
-        #[cfg(not(windows))]
-        let names = [name.to_owned()];
         for n in &names {
             let cand = dir.join(n);
-            if cand.is_file() && !is_world_writable(&cand) {
-                return Some(
-                    std::fs::canonicalize(&cand)
-                        .map(|p| strip_verbatim_prefix(&p))
-                        .unwrap_or(cand),
-                );
+            if is_valid_executable_candidate(&cand) {
+                // Preserve the clean directory entry path (not canonical target)
+                // so multi-call symlinks like Volta `~/.volta/bin/npm -> volta-shim`
+                // keep their expected `argv[0]`.
+                return Some(strip_verbatim_prefix(&cand));
             }
         }
     }
     None
+}
+
+/// Locates the `npm` executable (`npm.cmd`/`npm.exe` on Windows) across `dirs`.
+pub fn find_npm_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_binary_in_dirs("npm", dirs)
 }
 
 pub fn discover_builtin_adapters(search_dirs: &[PathBuf]) -> Vec<DiscoveredAdapter> {
@@ -570,4 +658,97 @@ pub async fn probe_discovered_adapter(
 
 pub fn join_search_dirs_as_path(dirs: &[PathBuf]) -> Option<OsString> {
     std::env::join_paths(dirs).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_candidate_names_prioritize_exe_then_cmd_on_windows() {
+        assert_eq!(
+            binary_candidate_names("gemini", true),
+            vec!["gemini.exe", "gemini.cmd"]
+        );
+        assert_eq!(
+            binary_candidate_names("npm", true),
+            vec!["npm.exe", "npm.cmd"]
+        );
+        assert_eq!(
+            binary_candidate_names("claude-agent-acp.cmd", true),
+            vec!["claude-agent-acp.cmd"]
+        );
+        assert_eq!(binary_candidate_names("gemini", false), vec!["gemini"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_binary_in_dirs_preserves_symlink_argv0_and_checks_exec_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        let nonexec_dir = tmp.path().join("nonexec");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&nonexec_dir).unwrap();
+
+        // Non-executable file in earlier dir must not shadow real binary.
+        let fake = nonexec_dir.join("volta-tool");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let shim_target = bin_dir.join("volta-shim");
+        std::fs::write(&shim_target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shim_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let symlink_path = bin_dir.join("volta-tool");
+        std::os::unix::fs::symlink(&shim_target, &symlink_path).unwrap();
+
+        let found = find_binary_in_dirs("volta-tool", &[nonexec_dir, bin_dir]).expect("found");
+        assert_eq!(found, strip_verbatim_prefix(&symlink_path));
+    }
+
+    #[test]
+    fn collect_search_dir_candidates_covers_unix_and_windows_locations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let v18 = home.join(".nvm/versions/node/v18.20.0/bin");
+        let v22 = home.join(".nvm/versions/node/v22.11.0/bin");
+        std::fs::create_dir_all(&v18).unwrap();
+        std::fs::create_dir_all(&v22).unwrap();
+
+        let unix_cands =
+            collect_search_dir_candidates(None, Some(home), None, None, None, true, false);
+        assert!(unix_cands.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(unix_cands.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(unix_cands.contains(&home.join(".npm-global/bin")));
+        assert!(unix_cands.contains(&home.join(".local/bin")));
+        assert!(unix_cands.contains(&home.join(".volta/bin")));
+        assert!(unix_cands.contains(&v22));
+        assert!(unix_cands.contains(&v18));
+        let pos_v22 = unix_cands.iter().position(|p| p == &v22).unwrap();
+        let pos_v18 = unix_cands.iter().position(|p| p == &v18).unwrap();
+        assert!(pos_v22 < pos_v18, "newer nvm version must be probed first");
+
+        let appdata = OsStr::new("/win/appdata");
+        let local_appdata = OsStr::new("/win/localappdata");
+        let program_files = OsStr::new("/win/programfiles");
+        let win_cands = collect_search_dir_candidates(
+            None,
+            Some(home),
+            Some(appdata),
+            Some(local_appdata),
+            Some(program_files),
+            false,
+            true,
+        );
+        assert!(win_cands.contains(&home.join(".npm-global")));
+        assert!(win_cands.contains(&PathBuf::from("/win/appdata").join("npm")));
+        assert!(win_cands.contains(&PathBuf::from("/win/localappdata").join("Programs")));
+        assert!(win_cands.contains(
+            &PathBuf::from("/win/localappdata")
+                .join("Programs")
+                .join("nodejs")
+        ));
+        assert!(win_cands.contains(&PathBuf::from("/win/programfiles").join("nodejs")));
+    }
 }
