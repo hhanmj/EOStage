@@ -161,23 +161,33 @@ export function InsarVelocityColorbar({
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight">
-        {polarityKeys ? (
-          <>
-            <span className="truncate">{t(polarityKeys.neg)}</span>
-            {showNeutralMid && (
-              <span className="truncate text-center">
-                {t("panels.insarWorkbench.colorbarStableClassic")}
-              </span>
-            )}
-            <span className="truncate text-right">{t(polarityKeys.pos)}</span>
-          </>
-        ) : (
-          <span className="truncate font-mono text-xs text-sp-text-muted">
-            {resolvedColormap} · {t("panels.insarWorkbench.cmapAttribution")}
-          </span>
-        )}
-      </div>
+      {(() => {
+        const straddlesZero = !useAsymmetric || zeroPct !== null;
+        if (polarityKeys) {
+          if (!straddlesZero) return null;
+          return (
+            <div
+              data-testid={`${dataTestId}-polarity-caption`}
+              className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight"
+            >
+              <span className="truncate">{t(polarityKeys.neg)}</span>
+              {showNeutralMid && (
+                <span className="truncate text-center">
+                  {t("panels.insarWorkbench.colorbarStableClassic")}
+                </span>
+              )}
+              <span className="truncate text-right">{t(polarityKeys.pos)}</span>
+            </div>
+          );
+        }
+        return (
+          <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight">
+            <span className="truncate font-mono text-xs text-sp-text-muted">
+              {resolvedColormap} · {t("panels.insarWorkbench.cmapAttribution")}
+            </span>
+          </div>
+        );
+      })()}
     </div>
   );
 }

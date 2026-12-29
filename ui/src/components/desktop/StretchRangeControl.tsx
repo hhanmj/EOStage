@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Anchor, RotateCcw } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -60,6 +60,11 @@ export function StretchRangeControl({
     formatInputNum(value.vmax ?? seedAbs, String(seedAbs)),
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+  const requestedModeRef = useRef<InsarStretchMode>(value.mode);
+
+  useEffect(() => {
+    requestedModeRef.current = value.mode;
+  }, [value.mode]);
 
   useEffect(() => {
     if (value.mode === "symmetric" && typeof value.vabs === "number" && value.vabs > 0) {
@@ -97,7 +102,9 @@ export function StretchRangeControl({
     : null;
 
   const handleModeSwitch = (mode: InsarStretchMode) => {
-    if (disabled || mode === value.mode) return;
+    if (disabled) return;
+    if (mode === value.mode && mode === requestedModeRef.current) return;
+    requestedModeRef.current = mode;
     setValidationError(null);
     if (mode === "auto") {
       onChange({ mode: "auto", vabs: null, vmin: null, vmax: null });
@@ -151,6 +158,7 @@ export function StretchRangeControl({
 
   const handleResetAuto = () => {
     if (disabled) return;
+    requestedModeRef.current = "auto";
     setValidationError(null);
     onChange({ mode: "auto", vabs: null, vmin: null, vmax: null });
   };

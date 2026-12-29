@@ -1010,23 +1010,29 @@ export function InsarMapHudAndInspector({
                           ? "panels.insarWorkbench.colorbarUpliftOlive"
                           : "panels.insarWorkbench.colorbarUpliftClassic";
                 const showNeutralMid = resolvedColormap === "roma" && !useAsymmetric;
+                const straddlesZero = !useAsymmetric || zeroPct !== null;
+                if (negKey && posKey) {
+                  if (!straddlesZero) return null;
+                  return (
+                    <div
+                      data-testid="insar-map-colorbar-polarity-caption"
+                      className="flex items-center justify-between text-xs text-sp-text-muted leading-tight"
+                    >
+                      <span className="truncate">{t(negLabel)}</span>
+                      {showNeutralMid && (
+                        <span className="truncate text-center">
+                          {t("panels.insarWorkbench.colorbarStableClassic")}
+                        </span>
+                      )}
+                      <span className="truncate text-right">{t(posLabel)}</span>
+                    </div>
+                  );
+                }
                 return (
                   <div className="flex items-center justify-between text-xs text-sp-text-muted leading-tight">
-                    {negKey && posKey ? (
-                      <>
-                        <span className="truncate">{t(negLabel)}</span>
-                        {showNeutralMid && (
-                          <span className="truncate text-center">
-                            {t("panels.insarWorkbench.colorbarStableClassic")}
-                          </span>
-                        )}
-                        <span className="truncate text-right">{t(posLabel)}</span>
-                      </>
-                    ) : (
-                      <span className="truncate font-mono text-xs text-sp-text-muted">
-                        {resolvedColormap} · {t("panels.insarWorkbench.cmapAttribution")}
-                      </span>
-                    )}
+                    <span className="truncate font-mono text-xs text-sp-text-muted">
+                      {resolvedColormap} · {t("panels.insarWorkbench.cmapAttribution")}
+                    </span>
                   </div>
                 );
               })()}

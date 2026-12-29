@@ -1090,8 +1090,45 @@ test("Carbon R1 P1-1: InsarMapOverlay renders real [vmin, vmax] endpoints for al
     assert.equal(cardText.includes("+80.0"), false, "must NOT fabricate symmetric +80.0 bound");
     assert.equal(negView.queryByTestId("insar-map-colorbar-zero-tick"), null, "must NOT render 0 tick for all-negative interval");
     assert.equal(negView.queryByTestId("insar-map-colorbar-zero-marker"), null);
+    assert.equal(negView.queryByTestId("insar-map-colorbar-polarity-caption"), null, "must NOT render signed polarity caption for all-negative interval");
+    assert.equal(cardText.includes("Subsidence") || cardText.includes("沉降"), false);
+    assert.equal(cardText.includes("Uplift") || cardText.includes("抬升"), false);
   } finally {
     negView.unmount();
+    cleanup();
+  }
+
+  // 1b) All-positive asymmetric range [5, 20] with diverging roma must also suppress signed polarity captions
+  const posLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    colormap: "roma",
+    stretchMode: "asymmetric",
+    vminMmYr: 5,
+    vmaxMmYr: 20,
+    p98AbsMmYr: 20,
+  };
+  const posView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: posLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const posText = posView.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.ok(posText.includes("5.0") && posText.includes("20.0"));
+    assert.equal(posView.queryByTestId("insar-map-colorbar-zero-tick"), null);
+    assert.equal(posView.queryByTestId("insar-map-colorbar-polarity-caption"), null, "must NOT render signed polarity caption for all-positive interval");
+    assert.equal(posText.includes("Subsidence") || posText.includes("沉降"), false);
+    assert.equal(posText.includes("Uplift") || posText.includes("抬升"), false);
+  } finally {
+    posView.unmount();
     cleanup();
   }
 

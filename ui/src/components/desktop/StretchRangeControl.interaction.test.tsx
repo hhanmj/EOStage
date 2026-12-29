@@ -168,3 +168,82 @@ test("Carbon R1 P1-2: clearing Min or Max in asymmetric mode does NOT coerce emp
   assert.equal(view.queryByTestId("stretch-clear-error"), null);
   assert.equal(view.queryByTestId("stretch-clear-nonzero-hint"), null);
 });
+
+test("Codex PR254 P2-1: mode switch auto -> symmetric -> auto while value.mode stays auto emits auto to cancel pending request", () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const view = render(
+    React.createElement(StretchRangeControl, {
+      value: { mode: "auto", vabs: null, vmin: null, vmax: null },
+      autoVabs: 22,
+      unit: "mm/yr",
+      zeroAnchored: true,
+      testIdPrefix: "stretch-cancel",
+      onChange: (next) => emitted.push(next as unknown as Record<string, unknown>),
+    }),
+  );
+
+  // Settled auto click is a no-op.
+  fireEvent.click(view.getByTestId("stretch-cancel-mode-auto"));
+  assert.equal(emitted.length, 0);
+
+  // Switch to symmetric (parent has NOT updated value.mode yet during debounce/worker render).
+  fireEvent.click(view.getByTestId("stretch-cancel-mode-symmetric"));
+  assert.deepEqual(emitted[0], { mode: "symmetric", vabs: 22, vmin: -22, vmax: 22 });
+
+  // Clicking auto back while value.mode is still auto MUST emit auto to cancel the pending request.
+  fireEvent.click(view.getByTestId("stretch-cancel-mode-auto"));
+  assert.deepEqual(emitted[1], { mode: "auto", vabs: null, vmin: null, vmax: null });
+
+  // Now that request is back on settled auto, a redundant click is a no-op again.
+  fireEvent.click(view.getByTestId("stretch-cancel-mode-auto"));
+  assert.equal(emitted.length, 2);
+});
+
+test("Codex PR254 P2-2: InsarVelocityColorbar suppresses diverging signed polarity captions for same-sign ranges", () => {
+  // All-positive [5, 20] with diverging roma must hide subsidence/uplift caption.
+  const posView = render(
+    React.createElement(InsarVelocityColorbar, {
+      vabs: 20,
+      colormap: "roma",
+      stretchMode: "asymmetric",
+      vmin: 5,
+      vmax: 20,
+      "data-testid": "cb-pos",
+    }),
+  );
+  assert.equal(posView.queryByTestId("cb-pos-polarity-caption"), null);
+  const posText = posView.getByTestId("cb-pos").textContent ?? "";
+  assert.equal(posText.includes("Subsidence") || posText.includes("沉降"), false);
+  assert.equal(posText.includes("Uplift") || posText.includes("抬升"), false);
+  cleanup();
+
+  // All-negative [-80, -10] with diverging roma must hide subsidence/uplift caption.
+  const negView = render(
+    React.createElement(InsarVelocityColorbar, {
+      vabs: 80,
+      colormap: "roma",
+      stretchMode: "asymmetric",
+      vmin: -80,
+      vmax: -10,
+      "data-testid": "cb-neg",
+    }),
+  );
+  assert.equal(negView.queryByTestId("cb-neg-polarity-caption"), null);
+  const negText = negView.getByTestId("cb-neg").textContent ?? "";
+  assert.equal(negText.includes("Subsidence") || negText.includes("沉降"), false);
+  assert.equal(negText.includes("Uplift") || negText.includes("抬升"), false);
+  cleanup();
+
+  // Zero-straddling [-80, +15] keeps signed polarity captions intact.
+  const crossView = render(
+    React.createElement(InsarVelocityColorbar, {
+      vabs: 80,
+      colormap: "roma",
+      stretchMode: "asymmetric",
+      vmin: -80,
+      vmax: 15,
+      "data-testid": "cb-cross",
+    }),
+  );
+  assert.ok(crossView.getByTestId("cb-cross-polarity-caption"));
+});
