@@ -251,6 +251,19 @@ test("ManualWorkbench hides multi-source bar for single source and renders capsu
   const multiView = render(<WorkbenchHarness initialBatches={makeInitialMultiBatches()} />);
   const bar = multiView.getByTestId("workbench-multi-source-bar");
   assert.ok(bar !== null);
+  assert.ok(bar.className.includes("flex-wrap"), "multi-source bar must wrap instead of scrolling horizontally");
+  assert.equal(bar.className.includes("overflow-x-auto"), false, "multi-source bar must not introduce horizontal scrollbar");
+  assert.equal(bar.className.includes("no-scrollbar"), false);
+  const s1Capsule = multiView.getByTestId("workbench-multi-source-capsule-b-s1");
+  assert.ok(s1Capsule.className.includes("px-2 py-1"));
+  const s1Tab = multiView.getByTestId("btn-select-multi-source-b-s1");
+  assert.equal(s1Tab.getAttribute("title"), "Sentinel-1 SLC");
+  const s1Label = within(s1Tab).getByText("Sentinel-1 SLC");
+  assert.ok(s1Label.className.includes("max-w-[10.5rem]"));
+  assert.ok(s1Label.className.includes("truncate"));
+  assert.equal(s1Label.getAttribute("title"), "Sentinel-1 SLC");
+  assert.ok(multiView.getByTestId("btn-toggle-multi-source-eye-b-s1").className.includes("shrink-0"));
+  assert.ok(multiView.getByTestId("btn-remove-multi-source-b-s1").className.includes("shrink-0"));
   assert.ok((bar.textContent ?? "").includes("Sentinel-1 SLC"));
   assert.ok((bar.textContent ?? "").includes("NISAR RSLC"));
   assert.equal(

@@ -2264,7 +2264,7 @@ export function ManualWorkbench({
             data-testid="workbench-multi-source-bar"
             role="tablist"
             aria-label={t("mapWorkbench.map.multiSourceBarAria")}
-            className="shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 border-b border-sp-line bg-sp-surface overflow-x-auto no-scrollbar select-none"
+            className="shrink-0 flex flex-wrap items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 border-b border-sp-line bg-sp-surface select-none"
           >
             {multiSourceBatches.map((batch) => {
               const isActive = activeMultiSourceBatch?.batchId === batch.batchId;
@@ -2275,7 +2275,7 @@ export function ManualWorkbench({
                   data-testid={`workbench-multi-source-capsule-${batch.batchId}`}
                   data-active={isActive ? "true" : "false"}
                   className={cn(
-                    "inline-flex shrink-0 items-center gap-1 rounded-full border pl-2 pr-1 py-0.5 text-xs transition-colors",
+                    "inline-flex min-w-0 max-w-full shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-xs transition-colors",
                     isActive
                       ? "border-sp-text/30 bg-sp-selected text-sp-text font-semibold shadow-2xs"
                       : "border-sp-line bg-sp-surface-muted text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
@@ -2287,8 +2287,9 @@ export function ManualWorkbench({
                     role="tab"
                     data-testid={`btn-select-multi-source-${batch.batchId}`}
                     aria-selected={isActive}
+                    title={batch.sourceLabel}
                     onClick={() => onSelectMultiSourceBatch?.(batch.batchId)}
-                    className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="inline-flex min-w-0 items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
                     <span
                       data-testid={`multi-source-dot-${batch.batchId}`}
@@ -2296,8 +2297,10 @@ export function ManualWorkbench({
                       style={{ backgroundColor: batch.color }}
                       aria-hidden="true"
                     />
-                    <span className="max-w-[10rem] truncate">{batch.sourceLabel}</span>
-                    <span className="font-mono text-xs tabular-nums opacity-80">
+                    <span className="max-w-[10.5rem] truncate" title={batch.sourceLabel}>
+                      {batch.sourceLabel}
+                    </span>
+                    <span className="shrink-0 font-mono text-xs tabular-nums opacity-80">
                       · {displayCount}
                     </span>
                   </button>
@@ -2320,7 +2323,7 @@ export function ManualWorkbench({
                       onToggleMultiSourceBatchVisibility?.(batch.batchId);
                     }}
                     className={cn(
-                      "inline-flex h-5 w-5 items-center justify-center rounded-full cursor-pointer transition-colors",
+                      "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full cursor-pointer transition-colors",
                       batch.visible
                         ? "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
                         : "text-sp-text-muted hover:bg-sp-hover hover:text-sp-text",
@@ -2342,7 +2345,7 @@ export function ManualWorkbench({
                         e.stopPropagation();
                         onRemoveMultiSourceBatch(batch.batchId);
                       }}
-                      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
                     >
                       <X className="h-3 w-3 shrink-0" />
                     </button>
