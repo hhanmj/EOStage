@@ -148,6 +148,24 @@ test("per-channel Smart Split defaults route GEE, Bhoonidhi, PublicData, and COM
   assert.equal(resolveEffectiveChannelMode("direct", normalized.earthdata), "direct");
 });
 
+test("fresh clean profile defaults comet_licsar to system proxy with smart_split preset active", () => {
+  const defaults = getDefaultNetworkProxySettings();
+  assert.equal(defaults.global_mode, "direct");
+  assert.equal(defaults.source_overrides.comet_licsar, "system");
+  assert.equal(
+    resolveEffectiveChannelMode(defaults.global_mode, defaults.source_overrides.comet_licsar),
+    "system",
+  );
+  assert.equal(
+    detectActiveNetworkScenePreset(defaults.global_mode, defaults.source_overrides),
+    "smart_split",
+  );
+
+  const normalizedEmpty = normalizeSourceOverrides(undefined);
+  assert.equal(normalizedEmpty.comet_licsar, "system");
+  assert.equal(detectActiveNetworkScenePreset("direct", normalizedEmpty), "smart_split");
+});
+
 test("three one-click network scene presets apply and detect cleanly", () => {
   const smart = applyNetworkScenePreset("smart_split");
   assert.equal(detectActiveNetworkScenePreset(smart.global_mode, smart.source_overrides), "smart_split");

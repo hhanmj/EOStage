@@ -537,3 +537,23 @@ test("three one-click scene presets switch all 10 channels cleanly while preserv
     assert.match(view.getByTestId("network-channel-effective-cdse").textContent || "", /直连/);
   });
 });
+
+test("fresh clean profile shows COMET-LiCSAR as system proxy with smart_split preset active", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      getNetworkSettings: async () => ({
+        ...directSettings,
+        global_mode: "direct",
+      }),
+      saveNetworkSettings: async (settings: Record<string, unknown>) => settings,
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  await waitFor(() => {
+    assert.equal(view.getByTestId("network-preset-smart_split").getAttribute("aria-pressed"), "true");
+    assert.match(view.getByTestId("network-channel-select-comet_licsar").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /当前生效：系统代理/);
+  });
+});

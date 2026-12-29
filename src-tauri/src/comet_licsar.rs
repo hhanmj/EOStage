@@ -97,6 +97,7 @@ pub(crate) fn parse_licsar_product_kind(raw: Option<&str>) -> LicsarProductKind 
 pub(crate) struct FetchFailureSummary {
     pub(crate) total_failures: usize,
     pub(crate) timeout_count: usize,
+    pub(crate) not_found_count: usize,
     pub(crate) sample_errors: Vec<String>,
 }
 
@@ -105,6 +106,9 @@ impl FetchFailureSummary {
         self.total_failures = self.total_failures.saturating_add(1);
         if is_timeout_error(err) {
             self.timeout_count = self.timeout_count.saturating_add(1);
+        }
+        if is_not_found_error(err) {
+            self.not_found_count = self.not_found_count.saturating_add(1);
         }
         let concise = concise_error_sample(err);
         if !concise.is_empty()
@@ -158,18 +162,32 @@ fn concise_error_sample(raw: &str) -> String {
     }
 }
 
+fn is_not_found_error(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    upper.contains("(HTTP 404")
+        && !upper.contains("(HTTP 5")
+        && !upper.contains("(HTTP 403")
+        && !is_timeout_error(err)
+}
+
 pub(crate) fn classify_licsar_fetch_error(failures: &FetchFailureSummary) -> String {
+    let sample = if failures.sample_errors.is_empty() {
+        "unknown JASMIN error".to_owned()
+    } else {
+        failures.sample_errors.join("; ")
+    };
+    if failures.total_failures > 0 && failures.not_found_count == failures.total_failures {
+        return format!(
+            "LICSAR_JASMIN_UNAVAILABLE: JASMIN LiCSAR 上游目录或产品不存在（HTTP 404，共 {} 次失败，示例: {sample}）。该轨道/Frame 可能尚未在 JASMIN 公开归档中发布或目录结构已迁移，请稍后重试或切换其他区域/时间窗口",
+            failures.total_failures
+        );
+    }
     let is_timeout = failures.timeout_count > 0
         && failures.timeout_count.saturating_mul(2) >= failures.total_failures;
     let code = if is_timeout {
         "LICSAR_UPSTREAM_TIMEOUT"
     } else {
         "LICSAR_JASMIN_UNAVAILABLE"
-    };
-    let sample = if failures.sample_errors.is_empty() {
-        "unknown JASMIN error".to_owned()
-    } else {
-        failures.sample_errors.join("; ")
     };
     format!(
         "{code}: JASMIN LiCSAR 上游请求失败（共 {} 次失败，示例: {sample}）。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试",
@@ -234,6 +252,38 @@ fn extract_requested_frame_id(tag: &str) -> Option<&str> {
 fn is_http_path_fallback_error(err: &str) -> bool {
     let upper = err.to_ascii_uppercase();
     upper.contains("(HTTP 404") || upper.contains("(HTTP 403")
+}
+
+fn alternate_jasmin_base(base: &'static str) -> &'static str {
+    if base == JASMIN_PRODUCTS_PUBLIC_BASE {
+        JASMIN_PRODUCTS_BASE
+    } else {
+        JASMIN_PRODUCTS_PUBLIC_BASE
+    }
+}
+
+fn fetch_jasmin_path_with_fallback(
+    rel_path: &str,
+    preferred_base: &'static str,
+    fetch_text_retry: &(dyn Fn(&str) -> Result<String, String> + Sync),
+) -> Result<(String, &'static str, String), String> {
+    let primary_url = format!("{preferred_base}/{rel_path}");
+    match fetch_text_retry(&primary_url) {
+        Ok(body) => Ok((body, preferred_base, primary_url)),
+        Err(primary_err) => {
+            if is_cancelled_error(&primary_err) || !is_http_path_fallback_error(&primary_err) {
+                return Err(primary_err);
+            }
+            let fallback_base = alternate_jasmin_base(preferred_base);
+            let fallback_url = format!("{fallback_base}/{rel_path}");
+            match fetch_text_retry(&fallback_url) {
+                Ok(body) => Ok((body, fallback_base, fallback_url)),
+                Err(fallback_err) => Err(format!(
+                    "primary failed: {primary_err}; fallback failed: {fallback_err}"
+                )),
+            }
+        }
+    }
 }
 
 pub(crate) fn licsar_frame_matches(frame_id: &str, req_frame: &str) -> bool {
@@ -465,25 +515,11 @@ fn parse_interferogram_pairs(
 fn fetch_ifg_index_with_fallback(
     track: i32,
     frame_id: &str,
+    preferred_base: &'static str,
     fetch_text_retry: &(dyn Fn(&str) -> Result<String, String> + Sync),
-) -> Result<(String, String), String> {
-    let primary_url = format!("{JASMIN_PRODUCTS_BASE}/{track}/{frame_id}/interferograms/");
-    match fetch_text_retry(&primary_url) {
-        Ok(html) => Ok((html, primary_url)),
-        Err(primary_err) => {
-            if is_cancelled_error(&primary_err) || !is_http_path_fallback_error(&primary_err) {
-                return Err(primary_err);
-            }
-            let fallback_url =
-                format!("{JASMIN_PRODUCTS_PUBLIC_BASE}/{track}/{frame_id}/interferograms/");
-            match fetch_text_retry(&fallback_url) {
-                Ok(html) => Ok((html, fallback_url)),
-                Err(fallback_err) => Err(format!(
-                    "primary failed: {primary_err}; fallback failed: {fallback_err}"
-                )),
-            }
-        }
-    }
+) -> Result<(String, &'static str, String), String> {
+    let rel = format!("{track}/{frame_id}/interferograms/");
+    fetch_jasmin_path_with_fallback(&rel, preferred_base, fetch_text_retry)
 }
 
 struct SelectedPairProduct {
@@ -577,6 +613,7 @@ fn select_browse_png(pngs: &[String], prefs: &[&str]) -> Option<String> {
 struct AcceptedFrame {
     track: i32,
     frame_id: String,
+    base_url: &'static str,
     frame_bbox: [f64; 4],
     polygon_ring: Vec<[f64; 2]>,
     meta_mli_png: String,
@@ -612,25 +649,30 @@ pub(crate) fn collect_licsar_verified_scenes(
     let mut failures = FetchFailureSummary::default();
     let primary_endpoint = tracks
         .first()
-        .map(|t| format!("{JASMIN_PRODUCTS_BASE}/{t}/"))
+        .map(|t| format!("{JASMIN_PRODUCTS_PUBLIC_BASE}/{t}/"))
         .unwrap_or_default();
 
-    // Stage 1: Fetch track directory listings concurrently (bounded).
-    let track_results: Vec<Result<Vec<(f64, String)>, String>> =
+    // Stage 1: Fetch track directory listings concurrently (LiCSAR_products.public primary, LiCSAR_products fallback).
+    type TrackFramesOutcome = Result<(&'static str, Vec<(f64, String)>), String>;
+    let track_results: Vec<TrackFramesOutcome> =
         run_bounded(&tracks, MAX_FETCH_WORKERS, |_, &track| {
-            let track_url = format!("{JASMIN_PRODUCTS_BASE}/{track}/");
-            fetch_text_retry(&track_url).map(|html| {
-                parse_track_frame_candidates(
-                    track,
-                    &html,
-                    min_lat,
-                    max_lat,
-                    cy,
-                    requested_item_tag,
-                    req_frame,
-                    req_orbit,
-                )
-            })
+            let rel = format!("{track}/");
+            fetch_jasmin_path_with_fallback(&rel, JASMIN_PRODUCTS_PUBLIC_BASE, fetch_text_retry)
+                .map(|(html, winning_base, _)| {
+                    (
+                        winning_base,
+                        parse_track_frame_candidates(
+                            track,
+                            &html,
+                            min_lat,
+                            max_lat,
+                            cy,
+                            requested_item_tag,
+                            req_frame,
+                            req_orbit,
+                        ),
+                    )
+                })
         });
 
     // Stage 2: Resolve exact intersecting frame polygons in bounded waves per track
@@ -640,8 +682,8 @@ pub(crate) fn collect_licsar_verified_scenes(
         if accepted_frames.len() >= max_scenes {
             break;
         }
-        let candidates = match res {
-            Ok(list) => list,
+        let (track_base, candidates) = match res {
+            Ok(pair) => pair,
             Err(err) => {
                 failures.record(&err);
                 continue;
@@ -656,18 +698,16 @@ pub(crate) fn collect_licsar_verified_scenes(
             let end = (cursor + MAX_FETCH_WORKERS).min(candidates.len());
             let wave = &candidates[cursor..end];
             let poly_results = run_bounded(wave, MAX_FETCH_WORKERS, |_, (_, frame_id)| {
-                let poly_url = format!(
-                    "{JASMIN_PRODUCTS_BASE}/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
-                );
-                fetch_text_retry(&poly_url)
+                let rel = format!("{track}/{frame_id}/metadata/{frame_id}-poly.txt");
+                fetch_jasmin_path_with_fallback(&rel, track_base, fetch_text_retry)
             });
             for ((_, frame_id), poly_res) in wave.iter().zip(poly_results) {
                 if accepted_for_track >= MAX_FRAMES_PER_TRACK || accepted_frames.len() >= max_scenes
                 {
                     break;
                 }
-                let poly_txt = match poly_res {
-                    Ok(txt) => txt,
+                let (poly_txt, frame_base, _) = match poly_res {
+                    Ok(res) => res,
                     Err(err) => {
                         failures.record(&err);
                         continue;
@@ -676,12 +716,12 @@ pub(crate) fn collect_licsar_verified_scenes(
                 if let Some((frame_bbox, polygon_ring)) =
                     parse_frame_polygon(&poly_txt, bbox, exact_aoi)
                 {
-                    let meta_mli_png = format!(
-                        "{JASMIN_PRODUCTS_BASE}/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
-                    );
+                    let meta_mli_png =
+                        format!("{frame_base}/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png");
                     accepted_frames.push(AcceptedFrame {
                         track,
                         frame_id: frame_id.clone(),
+                        base_url: frame_base,
                         frame_bbox,
                         polygon_ring,
                         meta_mli_png,
@@ -708,8 +748,8 @@ pub(crate) fn collect_licsar_verified_scenes(
             .take(max_scenes)
             .map(|frame| {
                 let hgt_url = format!(
-                    "{JASMIN_PRODUCTS_BASE}/{}/{}/metadata/{}.geo.hgt.tif",
-                    frame.track, frame.frame_id, frame.frame_id
+                    "{}/{}/{}/metadata/{}.geo.hgt.tif",
+                    frame.base_url, frame.track, frame.frame_id, frame.frame_id
                 );
                 VerifiedLicsarScene {
                     item_id: format!("LiCSAR_{}", frame.frame_id),
@@ -736,15 +776,22 @@ pub(crate) fn collect_licsar_verified_scenes(
         };
     }
 
-    // Stage 3: Fetch interferograms/ index concurrently (fast LiCSAR_products/ with .public fallback).
+    // Stage 3: Fetch interferograms/ index concurrently (LiCSAR_products.public primary, LiCSAR_products fallback).
     let ifg_results = run_bounded(&accepted_frames, MAX_FETCH_WORKERS, |_, frame| {
-        fetch_ifg_index_with_fallback(frame.track, &frame.frame_id, fetch_text_retry)
+        fetch_ifg_index_with_fallback(
+            frame.track,
+            &frame.frame_id,
+            frame.base_url,
+            fetch_text_retry,
+        )
     });
 
     struct PairJob {
         frame_idx: usize,
+        track: i32,
+        frame_id: String,
         pair: String,
-        pair_dir: String,
+        ifg_base: &'static str,
     }
 
     let mut pair_jobs: Vec<PairJob> = Vec::new();
@@ -752,8 +799,8 @@ pub(crate) fn collect_licsar_verified_scenes(
     let max_pair_jobs = max_scenes.saturating_mul(2).max(max_pairs_per_frame);
 
     for (frame_idx, (frame, res)) in accepted_frames.iter().zip(ifg_results).enumerate() {
-        let (ifg_html, winning_ifg_url) = match res {
-            Ok(pair) => pair,
+        let (ifg_html, winning_ifg_base, _) = match res {
+            Ok(res) => res,
             Err(err) => {
                 failures.record(&err);
                 continue;
@@ -779,16 +826,21 @@ pub(crate) fn collect_licsar_verified_scenes(
             }
             pair_jobs.push(PairJob {
                 frame_idx,
-                pair_dir: format!("{winning_ifg_url}{pair}/"),
+                track: frame.track,
+                frame_id: frame.frame_id.clone(),
                 pair,
+                ifg_base: winning_ifg_base,
             });
         }
-        let _ = frame;
     }
 
-    // Stage 4: Fetch candidate pair directories concurrently (bounded).
+    // Stage 4: Fetch candidate pair directories concurrently (with HTTP 404/403 fallback across JASMIN roots).
     let pair_results = run_bounded(&pair_jobs, MAX_FETCH_WORKERS, |_, job| {
-        fetch_text_retry(&job.pair_dir)
+        let rel = format!(
+            "{}/{}/interferograms/{}/",
+            job.track, job.frame_id, job.pair
+        );
+        fetch_jasmin_path_with_fallback(&rel, job.ifg_base, fetch_text_retry)
     });
 
     let mut scenes: Vec<VerifiedLicsarScene> = Vec::new();
@@ -796,8 +848,8 @@ pub(crate) fn collect_licsar_verified_scenes(
         if scenes.len() >= max_scenes {
             break;
         }
-        let pair_html = match res {
-            Ok(html) => html,
+        let (pair_html, _, winning_pair_dir) = match res {
+            Ok(res) => res,
             Err(err) => {
                 failures.record(&err);
                 continue;
@@ -834,7 +886,7 @@ pub(crate) fn collect_licsar_verified_scenes(
             }
             let item_id = format!("LiCSAR_{}_{}_{}", frame.frame_id, job.pair, prod.id_suffix);
             let browse_png_url = select_browse_png(&pngs, prod.png_prefs)
-                .map(|f| format!("{}{f}", job.pair_dir))
+                .map(|f| format!("{winning_pair_dir}{f}"))
                 .unwrap_or_else(|| frame.meta_mli_png.clone());
             scenes.push(VerifiedLicsarScene {
                 item_id,
@@ -844,7 +896,7 @@ pub(crate) fn collect_licsar_verified_scenes(
                 datetime_iso: sec_dt.clone(),
                 frame_bbox: frame.frame_bbox,
                 polygon_ring: frame.polygon_ring.clone(),
-                tif_url: format!("{}{}", job.pair_dir, prod.tif_fn),
+                tif_url: format!("{winning_pair_dir}{}", prod.tif_fn),
                 browse_png_url: Some(browse_png_url),
                 preview_data_url: None,
                 product_type: prod.product_type.to_owned(),
@@ -859,8 +911,8 @@ pub(crate) fn collect_licsar_verified_scenes(
             }
             let frame = &accepted_frames[frame_idx];
             let hgt_url = format!(
-                "{JASMIN_PRODUCTS_BASE}/{}/{}/metadata/{}.geo.hgt.tif",
-                frame.track, frame.frame_id, frame.frame_id
+                "{}/{}/{}/metadata/{}.geo.hgt.tif",
+                frame.base_url, frame.track, frame.frame_id, frame.frame_id
             );
             scenes.push(VerifiedLicsarScene {
                 item_id: format!("LiCSAR_{}", frame.frame_id),
@@ -901,7 +953,7 @@ fn attach_previews_parallel(
         .iter()
         .map(|s| {
             let fallback = format!(
-                "{JASMIN_PRODUCTS_BASE}/{}/{}/metadata/{}.geo.mli.png",
+                "{JASMIN_PRODUCTS_PUBLIC_BASE}/{}/{}/metadata/{}.geo.mli.png",
                 s.track, s.frame_id, s.frame_id
             );
             let primary = s.browse_png_url.clone().unwrap_or_else(|| fallback.clone());
@@ -1555,7 +1607,7 @@ mod tests {
         frame_links.push_str(&format!("<a href=\"{genuine_fid}/\">{genuine_fid}/</a>\n"));
 
         let fetch_text = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/42/") {
+            if url.ends_with("/LiCSAR_products.public/42/") {
                 return Ok(frame_links.clone());
             }
             if url.contains(genuine_fid) && url.ends_with("-poly.txt") {
@@ -1601,14 +1653,14 @@ mod tests {
         assert_eq!(out.scenes[0].product_type, "GEOCODED_COHERENCE_GEOTIFF");
         assert!(out.scenes[0]
             .tif_url
-            .contains("/LiCSAR_products/42/042A_07000_131313/interferograms/"));
+            .contains("/LiCSAR_products.public/42/042A_07000_131313/interferograms/"));
         assert_eq!(out.failures.total_failures, 0);
     }
 
     #[test]
     fn subproduct_selection_maps_all_four_types_and_all_mode_accurately() {
         let fetch_text = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/142/") {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
             }
             if url.ends_with("-poly.txt") {
@@ -1734,29 +1786,29 @@ mod tests {
     }
 
     #[test]
-    fn prefers_fast_products_path_and_falls_back_to_public_on_error() {
-        let public_calls = AtomicUsize::new(0);
-        let fetch_fast_ok = |url: &str| -> Result<String, String> {
-            if url.contains("LiCSAR_products.public") {
-                public_calls.fetch_add(1, Ordering::Relaxed);
+    fn prefers_public_products_path_and_falls_back_to_legacy_products_on_http_404_or_403() {
+        let legacy_calls = AtomicUsize::new(0);
+        let fetch_public_ok = |url: &str| -> Result<String, String> {
+            if url.contains("/LiCSAR_products/") {
+                legacy_calls.fetch_add(1, Ordering::Relaxed);
             }
-            if url.ends_with("/LiCSAR_products/142/") {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
             }
-            if url.ends_with("-poly.txt") {
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("-poly.txt") {
                 return Ok(
                     "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
                 );
             }
-            if url.contains("/LiCSAR_products/") && url.ends_with("/interferograms/") {
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("/interferograms/") {
                 return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
             }
-            if url.contains("/LiCSAR_products/") && url.ends_with("/20240507_20240519/") {
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("/20240507_20240519/") {
                 return Ok(SAMPLE_PAIR_HTML.to_owned());
             }
             Err(format!("unexpected URL: {url}"))
         };
-        let fast_out = collect_licsar_verified_scenes(
+        let public_out = collect_licsar_verified_scenes(
             &[142],
             [116.8, 31.4, 117.7, 32.2],
             31.8,
@@ -1772,15 +1824,21 @@ mod tests {
             12,
             4,
             false,
-            &fetch_fast_ok,
+            &fetch_public_ok,
             &|_| None,
         );
-        assert_eq!(public_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(fast_out.scenes.len(), 1);
-        assert!(fast_out.scenes[0].tif_url.contains("/LiCSAR_products/142/"));
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 0);
+        assert!(public_out
+            .primary_endpoint
+            .contains("/LiCSAR_products.public/142/"));
+        assert_eq!(public_out.scenes.len(), 1);
+        assert!(public_out.scenes[0]
+            .tif_url
+            .contains("/LiCSAR_products.public/142/"));
 
-        let fetch_fallback = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/142/") {
+        // Fallback at interferograms/ index level on HTTP 404 from LiCSAR_products.public -> LiCSAR_products
+        let fetch_ifg_fallback = |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
             }
             if url.ends_with("-poly.txt") {
@@ -1788,13 +1846,13 @@ mod tests {
                     "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
                 );
             }
-            if url.contains("/LiCSAR_products/") && url.ends_with("/interferograms/") {
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("/interferograms/") {
                 return Err(format!("{url} (HTTP 404 Not Found)"));
             }
-            if url.contains("/LiCSAR_products.public/") && url.ends_with("/interferograms/") {
+            if url.contains("/LiCSAR_products/") && url.ends_with("/interferograms/") {
                 return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
             }
-            if url.contains("/LiCSAR_products.public/") && url.ends_with("/20240507_20240519/") {
+            if url.contains("/LiCSAR_products/") && url.ends_with("/20240507_20240519/") {
                 return Ok(SAMPLE_PAIR_HTML.to_owned());
             }
             Err(format!("unexpected URL: {url}"))
@@ -1815,13 +1873,91 @@ mod tests {
             12,
             4,
             false,
-            &fetch_fallback,
+            &fetch_ifg_fallback,
             &|_| None,
         );
         assert_eq!(fallback_out.scenes.len(), 1);
         assert!(fallback_out.scenes[0]
             .tif_url
-            .contains("/LiCSAR_products.public/142/"));
+            .contains("/LiCSAR_products/142/"));
+
+        // Fallback at per-pair directory level on HTTP 403 from LiCSAR_products.public -> LiCSAR_products
+        let fetch_pair_fallback = |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products.public/142/") {
+                return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
+            }
+            if url.ends_with("-poly.txt") {
+                return Ok(
+                    "116.5 31.2\n117.8 31.2\n117.8 32.5\n116.5 32.5\n116.5 31.2\n".to_owned(),
+                );
+            }
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("/interferograms/") {
+                return Ok("<a href=\"20240507_20240519/\">p</a>".to_owned());
+            }
+            if url.contains("/LiCSAR_products.public/") && url.ends_with("/20240507_20240519/") {
+                return Err(format!("{url} (HTTP 403 Forbidden)"));
+            }
+            if url.contains("/LiCSAR_products/") && url.ends_with("/20240507_20240519/") {
+                return Ok(SAMPLE_PAIR_HTML.to_owned());
+            }
+            Err(format!("unexpected URL: {url}"))
+        };
+        let pair_fallback_out = collect_licsar_verified_scenes(
+            &[142],
+            [116.8, 31.4, 117.7, 32.2],
+            31.8,
+            None,
+            None,
+            None,
+            LicsarProductKind::Coherence,
+            None,
+            "20241231",
+            "2024-12-31",
+            false,
+            None,
+            12,
+            4,
+            false,
+            &fetch_pair_fallback,
+            &|_| None,
+        );
+        assert_eq!(pair_fallback_out.scenes.len(), 1);
+        assert!(pair_fallback_out.scenes[0]
+            .tif_url
+            .contains("/LiCSAR_products/142/"));
+
+        // All-HTTP-404 failures must NOT misleadingly blame proxy configuration
+        let fetch_all_404 =
+            |url: &str| -> Result<String, String> { Err(format!("{url} (HTTP 404 Not Found)")) };
+        let out_404 = collect_licsar_verified_scenes(
+            &[128],
+            [103.5, 30.2, 104.5, 31.1],
+            30.65,
+            None,
+            None,
+            None,
+            LicsarProductKind::Coherence,
+            None,
+            "20261231",
+            "2026-12-31",
+            false,
+            None,
+            12,
+            4,
+            false,
+            &fetch_all_404,
+            &|_| None,
+        );
+        assert!(out_404.scenes.is_empty());
+        assert_eq!(out_404.failures.total_failures, 1);
+        assert_eq!(out_404.failures.not_found_count, 1);
+        let msg_404 = classify_licsar_fetch_error(&out_404.failures);
+        assert!(
+            msg_404.starts_with("LICSAR_JASMIN_UNAVAILABLE:"),
+            "{msg_404}"
+        );
+        assert!(msg_404.contains("HTTP 404"), "{msg_404}");
+        assert!(!msg_404.contains("代理"), "{msg_404}");
     }
 
     #[test]
@@ -1889,10 +2025,10 @@ mod tests {
 
         // Partial failure: one track fails, another track succeeds -> keep valid scenes & failure count.
         let fetch_partial = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/40/") {
+            if url.ends_with("/LiCSAR_products.public/40/") {
                 return Err(format!("{url} (operation timed out)"));
             }
-            if url.ends_with("/LiCSAR_products/142/") {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok("<a href=\"142A_05897_131313/\">f</a>".to_owned());
             }
             if url.ends_with("-poly.txt") {
@@ -2080,26 +2216,31 @@ mod tests {
     }
 
     #[test]
-    fn timeout_does_not_cascade_to_public_fallback_and_dem_target_download_skips_previews() {
-        let public_calls = AtomicUsize::new(0);
+    fn timeout_does_not_cascade_to_legacy_fallback_and_dem_target_download_skips_previews() {
+        let legacy_calls = AtomicUsize::new(0);
         let timeout_fetch = |url: &str| -> Result<String, String> {
-            if url.contains("LiCSAR_products.public") {
-                public_calls.fetch_add(1, Ordering::Relaxed);
+            if url.contains("/LiCSAR_products/") {
+                legacy_calls.fetch_add(1, Ordering::Relaxed);
             }
             Err(format!(
                 "{url} (error sending request: operation timed out)"
             ))
         };
-        let err = fetch_ifg_index_with_fallback(142, "142A_05897_131313", &timeout_fetch)
-            .expect_err("timeout must propagate without cascading");
-        assert_eq!(public_calls.load(Ordering::Relaxed), 0);
+        let err = fetch_ifg_index_with_fallback(
+            142,
+            "142A_05897_131313",
+            JASMIN_PRODUCTS_PUBLIC_BASE,
+            &timeout_fetch,
+        )
+        .expect_err("timeout must propagate without cascading");
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 0);
         assert!(is_timeout_error(&err));
 
         // Targeted DEM fallback download in `all` mode must succeed even when sibling frame has pairs,
         // and skip Stage-5 quicklook previews.
         let preview_calls = AtomicUsize::new(0);
         let fetch_mixed = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/142/") {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok(
                     "<a href=\"142A_05897_131313/\">a</a><a href=\"142A_05898_131313/\">b</a>"
                         .to_owned(),
@@ -2159,7 +2300,7 @@ mod tests {
             "<a href=\"20240507_20240519.geo.unw.tif\">ok</a>"
         );
         let evil_fetch = |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/142/") {
+            if url.ends_with("/LiCSAR_products.public/142/") {
                 return Ok("<a href=\"142A_05897_131313/\">a</a>".to_owned());
             }
             if url.ends_with("-poly.txt") {
