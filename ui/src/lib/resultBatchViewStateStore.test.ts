@@ -10,6 +10,7 @@ import {
   getResultBatchViewState,
   getResultBatchViewStateStoreSize,
   peekResultBatchViewState,
+  removeResultBatchViewState,
   setResultBatchCheckedIds,
   setResultBatchCollapsedKeys,
   setResultBatchFilterText,
@@ -22,6 +23,7 @@ import {
   buildWorkbenchSelectionSignature,
   computeManualWorkbenchHandoffAvailability,
   computeSmartWorkbenchReferenceState,
+  geometriesOrBboxesIntersect,
   resolveAllAgentReverseSyncBatches,
 } from "../shell/api/workbenchAgentHandoff.ts";
 
@@ -305,4 +307,90 @@ test("bboxesIntersect and smart workbench reference visibility rules", () => {
     hasActiveHandoffChip: false,
   });
   assert.equal(afterAttachSelection.visible, false);
+});
+
+test("Round 1 regression: removeResultBatchViewState, NISAR multi-level preservation, antimeridian & diagonal polygon overlap, and non-batch guard", () => {
+  // P2-2: delete removes batch entry cleanly
+  setResultBatchGroupMode("del-batch", "track");
+  assert.equal(peekResultBatchViewState("del-batch")?.groupMode, "track");
+  assert.equal(removeResultBatchViewState("del-batch"), true);
+  assert.equal(peekResultBatchViewState("del-batch"), null);
+  assert.equal(removeResultBatchViewState("del-batch"), false);
+
+  // P1-1: distinct NISAR product levels sharing the same coarse workbench resourceId stay separate
+  const rslc = makeScene("NISAR_L1_PR_RSLC_001", "NISAR", "RSLC", "2026-02-01");
+  const gunw = makeScene("NISAR_L2_PR_GUNW_001", "NISAR", "GUNW", "2026-02-02");
+  const multiNisar = resolveAllAgentReverseSyncBatches({
+    sessionId: "sess-nisar",
+    batches: [
+      {
+        batchId: "b-nisar-rslc",
+        resourceId: "science.nisar.l.rslc.provisional.v1",
+        revision: 1,
+        scenes: [rslc],
+        totalCount: 1,
+        updatedAtMs: 1,
+      },
+      {
+        batchId: "b-nisar-gunw",
+        resourceId: "science.nisar.l.gunw.provisional.v1",
+        revision: 1,
+        scenes: [gunw],
+        totalCount: 1,
+        updatedAtMs: 2,
+      },
+    ],
+  });
+  assert.equal(multiNisar.batches.length, 2);
+  assert.deepEqual(
+    multiNisar.batches.map((b) => b.batchId),
+    ["b-nisar-rslc", "b-nisar-gunw"],
+  );
+
+  // P1-4: antimeridian-crossing Fiji bbox matches itself and does NOT overlap Wuhan
+  const fijiA: Bbox = { west: 179.0, south: -18.0, east: -179.0, north: -16.0, crs: "EPSG:4326" };
+  const fijiB: Bbox = { west: 179.5, south: -17.5, east: -179.5, north: -16.5, crs: "EPSG:4326" };
+  assert.equal(bboxesIntersect(fijiA, fijiB), true);
+  assert.equal(bboxesIntersect(fijiA, WUHAN_AOI), false);
+
+  const fijiPoly = {
+    type: "Polygon",
+    coordinates: [[[179.2, -17.5], [-179.2, -17.5], [-179.2, -16.5], [179.2, -16.5], [179.2, -17.5]]],
+  };
+  assert.equal(geometriesOrBboxesIntersect(null, fijiPoly, WUHAN_AOI, null), false);
+
+  // P1-4: diagonal non-overlapping triangles whose bounding boxes overlap return false
+  const triA = {
+    type: "Polygon",
+    coordinates: [[[114.0, 30.0], [114.4, 30.0], [114.0, 30.4], [114.0, 30.0]]],
+  };
+  const triB = {
+    type: "Polygon",
+    coordinates: [[[114.6, 30.6], [115.0, 30.6], [115.0, 31.0], [114.6, 30.6]]],
+  };
+  assert.equal(geometriesOrBboxesIntersect(WUHAN_AOI, triA, WUHAN_AOI, triB), false);
+
+  // P1-4: hasImportableBatch === false hides dead reference button
+  const avail = computeManualWorkbenchHandoffAvailability({
+    sourceId: "science.sentinel-1.standard.v1",
+    sourceLabel: "Sentinel-1",
+    loadedCount: 5,
+    totalCount: 5,
+    selectedCount: 0,
+  });
+  assert.equal(
+    computeSmartWorkbenchReferenceState({
+      availability: avail,
+      workbenchBatchIds: [],
+      workbenchSelectionSignature: "",
+      workbenchAoi: WUHAN_AOI,
+      isNewEmptyConversation: true,
+      conversationAoi: null,
+      hasImportableBatch: false,
+      conversationKnownBatchIds: new Set(),
+      conversationKnownReferenceKeys: new Set(),
+      hasActiveHandoffChip: false,
+    }).visible,
+    false,
+  );
 });

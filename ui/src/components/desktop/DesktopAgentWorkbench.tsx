@@ -2466,8 +2466,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (effectiveBatchCollection.batches.length === 1) {
       return effectiveBatchCollection.batches[0].batchId;
     }
+    if (effectiveBatchCollection.batches.length >= 2) {
+      // Dedicated merged-tab key so the "全部" tab never collides with or clobbers
+      // the latest single batch's grouping/collapse/sort/scroll state.
+      return `agent-all:${activeSessionId || "draft"}`;
+    }
     return effectiveActiveBatchId;
-  }, [effectiveBatchCollection.activeFilter, effectiveBatchCollection.batches, effectiveActiveBatchId]);
+  }, [
+    effectiveBatchCollection.activeFilter,
+    effectiveBatchCollection.batches,
+    effectiveActiveBatchId,
+    activeSessionId,
+  ]);
   const agentSortResetKey = `${activeSessionId || "draft"}:${newChatNonce ?? 0}::${agentActiveDomain ?? "mixed"}::${agentGroupingBatchId ?? ""}`;
   const prevAgentSortResetKeyRef = useRef(agentSortResetKey);
   useEffect(() => {
@@ -9561,6 +9571,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       }
                       onCollapseSplit={() => setDockMode("collapsed")}
                       grouping={agentGrouping}
+                      batchViewKey={agentGroupingBatchId}
                       sortState={agentResultsSortState}
                       onSortStateChange={setAgentResultsSortState}
                     />
@@ -9635,6 +9646,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : undefined
                   }
                   grouping={agentGrouping}
+                  batchViewKey={agentGroupingBatchId}
                   sortState={agentResultsSortState}
                   onSortStateChange={setAgentResultsSortState}
                 />

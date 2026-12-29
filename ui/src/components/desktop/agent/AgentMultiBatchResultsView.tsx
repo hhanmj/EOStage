@@ -6,7 +6,7 @@
  * - 统一接入排序（数据源 / 日期 / 大小）、左图/右图卷帘对比、行内下载任务状态与「在地图工作台打开」。
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   CheckSquare,
   ChevronDown,
@@ -25,9 +25,11 @@ import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
 import {
   getMultiSourceBatchColor,
+  getResultBatchViewStateStoreVersion,
   peekResultBatchViewState,
   setResultBatchScrollTop,
   setResultBatchSort,
+  subscribeResultBatchViewState,
 } from "@/lib/resultBatchViewStateStore";
 import type { ApplicationTask, RowAction, RowTaskState } from "@/shell/api/types";
 import {
@@ -206,6 +208,8 @@ export interface AgentUnifiedResultsDeckProps {
   onCollapseSplit?: () => void;
   /** Optional controlled SSOT grouping state owned by `DesktopAgentWorkbench` so map Eye/Solo stays live. */
   grouping?: SceneResultGroupingState;
+  /** Optional explicit per-batch view-state key (e.g. isolated `agent-all:<sessionId>` for merged tab). */
+  batchViewKey?: string | null;
   /** Optional controlled sort state (`null` means use the active domain default) so sort order survives split-dock collapse/tab switches. */
   sortState?: SortState | null;
   onSortStateChange?: (next: SortState | null) => void;
@@ -247,6 +251,7 @@ export function AgentUnifiedResultsDeck({
   onToggleFullscreenDock,
   onCollapseSplit,
   grouping: controlledGrouping,
+  batchViewKey: explicitBatchViewKey = null,
   sortState: controlledSortState,
   onSortStateChange,
   className,
@@ -267,66 +272,49 @@ export function AgentUnifiedResultsDeck({
     [activeDomain]
   );
   const activeBatchViewKey = useMemo(() => {
+    if (explicitBatchViewKey && explicitBatchViewKey.trim().length > 0) {
+      return explicitBatchViewKey.trim();
+    }
     if (activeFilter !== "all" && batches.some((b) => b.batchId === activeFilter)) {
       return activeFilter;
     }
     if (batches.length === 1) return batches[0].batchId;
-    return defaultBatchId?.trim() || "";
-  }, [activeFilter, batches, defaultBatchId]);
-  const [internalSortState, setInternalSortState] = useState<SortState>(() => {
-    if (activeBatchViewKey) {
-      const saved = peekResultBatchViewState(activeBatchViewKey);
-      if (saved?.sortBy && saved?.sortDir) {
-        return { key: saved.sortBy, dir: saved.sortDir };
-      }
+    if (batches.length >= 2) {
+      return `agent-all:${batches.map((b) => b.batchId).sort().join(",")}`;
     }
-    return domainDefaultSort;
-  });
+    return defaultBatchId?.trim() || "";
+  }, [explicitBatchViewKey, activeFilter, batches, defaultBatchId]);
+  const viewStoreVersion = useSyncExternalStore(
+    subscribeResultBatchViewState,
+    getResultBatchViewStateStoreVersion,
+    getResultBatchViewStateStoreVersion
+  );
+  const storedBatchView = useMemo(
+    () => (activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null),
+    [activeBatchViewKey, viewStoreVersion]
+  );
+  const [internalSortState, setInternalSortState] = useState<SortState | null>(null);
   const isControlledSort = onSortStateChange !== undefined;
-  const sortState = isControlledSort
+  const sortState: SortState = isControlledSort
     ? (controlledSortState ?? domainDefaultSort)
-    : internalSortState;
-  const rawSetSortState = onSortStateChange ?? setInternalSortState;
+    : storedBatchView?.sortBy && storedBatchView?.sortDir
+      ? { key: storedBatchView.sortBy, dir: storedBatchView.sortDir }
+      : (internalSortState ?? domainDefaultSort);
   const setSortState = (next: SortState | null) => {
     if (next && activeBatchViewKey) {
       setResultBatchSort(activeBatchViewKey, next.key, next.dir);
     }
     if (isControlledSort) {
       onSortStateChange(next);
-    } else if (next) {
+    } else {
       setInternalSortState(next);
     }
   };
-  const prevActiveBatchViewKeyRef = useRef(activeBatchViewKey);
-  const prevActiveDomainRef = useRef(activeDomain);
-  useEffect(() => {
-    const batchChanged = prevActiveBatchViewKeyRef.current !== activeBatchViewKey;
-    const domainChanged = prevActiveDomainRef.current !== activeDomain;
-    if (!batchChanged && !domainChanged) return;
-    prevActiveBatchViewKeyRef.current = activeBatchViewKey;
-    prevActiveDomainRef.current = activeDomain;
-    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
-    if (saved?.sortBy && saved?.sortDir) {
-      if (isControlledSort) {
-        onSortStateChange({ key: saved.sortBy, dir: saved.sortDir });
-      } else {
-        setInternalSortState({ key: saved.sortBy, dir: saved.sortDir });
-      }
-      return;
-    }
-    if (domainChanged) {
-      if (isControlledSort) {
-        onSortStateChange(null);
-      } else {
-        setInternalSortState(domainDefaultSort);
-      }
-    }
-  }, [activeBatchViewKey, activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
   const restoringScrollRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = resultsScrollRef.current;
     if (!el) return;
     const targetScroll = activeBatchViewKey
@@ -409,11 +397,6 @@ export function AgentUnifiedResultsDeck({
     () => resolveEffectiveSortState(sortState, availableSortKeys, domainDefaultSort),
     [availableSortKeys, sortState, domainDefaultSort]
   );
-  useEffect(() => {
-    if (sortState.key !== effectiveSort.key || sortState.dir !== effectiveSort.dir) {
-      setSortState(effectiveSort);
-    }
-  }, [sortState.key, sortState.dir, effectiveSort]);
 
   const toggleFailureExpand = (id: string) => {
     setExpandedFailureIds((prev) => {

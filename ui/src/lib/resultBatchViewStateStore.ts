@@ -223,6 +223,14 @@ class ResultBatchViewStateStore {
     return cloneViewState(cloned);
   }
 
+  delete(batchId: string | null | undefined): boolean {
+    const key = normalizeBatchId(batchId);
+    if (!key) return false;
+    const removed = this.entries.delete(key);
+    if (removed) this.emit();
+    return removed;
+  }
+
   size(): number {
     return this.entries.size;
   }
@@ -310,6 +318,10 @@ export function copyResultBatchViewState(
   toBatchId: string | null | undefined,
 ): ResultBatchViewState | null {
   return singletonStore.copy(fromBatchId, toBatchId);
+}
+
+export function removeResultBatchViewState(batchId: string | null | undefined): boolean {
+  return singletonStore.delete(batchId);
 }
 
 export function subscribeResultBatchViewState(listener: () => void): () => void {

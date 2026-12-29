@@ -4135,7 +4135,7 @@ function WorkbenchMapComponent({
       });
     }
 
-    if (footprintCount > 0) {
+    if (footprintCount > 0 && !multiSourceActiveLegend) {
       let hasAsc = false;
       let hasDesc = false;
       let hasUnknown = false;
@@ -5004,6 +5004,7 @@ function WorkbenchMapComponent({
       casingWidth?: number;
       casingOpacity?: number;
       opacity?: number;
+      beforeAnchor?: string;
     }> = [];
     const bboxToGeom = (b: Bbox) => ({
       type: "Polygon" as const,
@@ -5129,11 +5130,12 @@ function WorkbenchMapComponent({
           geojson: { type: "FeatureCollection", features },
           strokeColor: overlay.color,
           fillColor: overlay.color,
-          // Subtle hollow/near-hollow outlines so overlapping footprints stay crisp and legible.
+          // Subtle hollow/near-hollow outlines strictly beneath active footprints & selected highlights.
           fillOpacity: 0,
           lineWidth: 1.4,
           dashArray: [3, 2],
           opacity: 0.65,
+          beforeAnchor: "globe-hovered-halo",
         });
       }
     }
@@ -5286,6 +5288,7 @@ function WorkbenchMapComponent({
       scenesVisible: footprintsVisible,
       aoiOpacity: gisLayerOpacity("aoi:active", 1),
       scenesOpacity: gisLayerOpacity("workbench:scene-footprints", 1),
+      activeBatchColor: multiSourceActiveLegend?.visible ? multiSourceActiveLegend.color : null,
     });
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
@@ -5296,6 +5299,7 @@ function WorkbenchMapComponent({
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
+    multiSourceActiveLegend?.visible, multiSourceActiveLegend?.color,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
     insarMapBinding?.layer,

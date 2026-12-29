@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback, useEffect, useSyncExternalStore } from "react";
 import {
   Download,
   AlertTriangle,
@@ -64,9 +64,12 @@ import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
 import {
+  getResultBatchViewStateStoreVersion,
   peekResultBatchViewState,
+  setResultBatchFilterText,
   setResultBatchScrollTop,
   setResultBatchSort,
+  subscribeResultBatchViewState,
 } from "@/lib/resultBatchViewStateStore";
 import type { WorkbenchMultiSourceBatch } from "@/shell/api/workbenchAgentHandoff";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
@@ -698,7 +701,7 @@ export function ManualWorkbench({
       const exact = multiSourceBatches.find((b) => b.batchId === activeMultiSourceBatchId);
       if (exact) return exact;
     }
-    return multiSourceBatches.find((b) => b.resourceId === activeResourceId) ?? multiSourceBatches[0] ?? null;
+    return multiSourceBatches.find((b) => b.resourceId === activeResourceId) ?? null;
   }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatchId, activeResourceId]);
 
   const multiSourceOverlayLayers = useMemo(() => {
@@ -726,7 +729,7 @@ export function ManualWorkbench({
     };
   }, [hasMultiSourceBatches, activeMultiSourceBatch]);
 
-  // Canonical batch key for SSOT per-batch view-state persistence (grouping, collapse, sort, scroll).
+  // Canonical batch key for SSOT per-batch view-state persistence (grouping, collapse, sort, filter, scroll).
   const activeBatchViewKey = (
     activeMultiSourceBatch?.batchId ??
     activeSourceView?.batch_id ??
@@ -734,20 +737,27 @@ export function ManualWorkbench({
     ""
   ).trim();
 
-  // 排序与分页状态（按 batchId 从 SSOT 仓库读写，切换数据集不重置排序）
-  const [sortState, setSortStateRaw] = useState<SortState>(() => {
-    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
-    if (saved?.sortBy && saved?.sortDir) {
-      return { key: saved.sortBy, dir: saved.sortDir };
-    }
-    return defaultSortForDomain(resolveResultListDomain(activeResourceId, null, scientificMode));
-  });
+  const viewStoreVersion = useSyncExternalStore(
+    subscribeResultBatchViewState,
+    getResultBatchViewStateStoreVersion,
+    getResultBatchViewStateStoreVersion,
+  );
+  const storedBatchView = useMemo(
+    () => (activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null),
+    [activeBatchViewKey, viewStoreVersion],
+  );
+
+  // 排序与分页状态（与 useSceneResultGrouping 同源：按 batchId 同步派生，仅显式点击排序时写入 SSOT，杜绝切批首帧竞态覆盖）
+  const [localSortFallback, setLocalSortFallback] = useState<SortState>(() =>
+    defaultSortForDomain(resolveResultListDomain(activeResourceId, null, scientificMode))
+  );
   const setSortState = useCallback(
     (next: SortState) => {
       if (activeBatchViewKey) {
         setResultBatchSort(activeBatchViewKey, next.key, next.dir);
+        return;
       }
-      setSortStateRaw(next);
+      setLocalSortFallback(next);
     },
     [activeBatchViewKey],
   );
@@ -1373,33 +1383,39 @@ export function ManualWorkbench({
     sortKeys: availableSortKeys,
     quickFilters,
   } = resultListCapabilities;
-  const [resultQuickFilter, setResultQuickFilter] = useState<ResultQuickFilterId>("all");
+  const [localQuickFilter, setLocalQuickFilter] = useState<ResultQuickFilterId>("all");
   const prevSortDomainRef = React.useRef(resultListCapabilities.domain);
-  const prevSortBatchKeyRef = React.useRef(activeBatchViewKey);
-
   React.useEffect(() => {
-    const batchChanged = prevSortBatchKeyRef.current !== activeBatchViewKey;
-    const domainChanged = prevSortDomainRef.current !== resultListCapabilities.domain;
-    if (!batchChanged && !domainChanged) return;
-    prevSortBatchKeyRef.current = activeBatchViewKey;
-    prevSortDomainRef.current = resultListCapabilities.domain;
-    const saved = activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null;
-    if (saved?.sortBy && saved?.sortDir) {
-      setSortStateRaw({ key: saved.sortBy, dir: saved.sortDir });
-      return;
-    }
-    if (domainChanged) {
-      setSortStateRaw(defaultSort);
+    if (prevSortDomainRef.current !== resultListCapabilities.domain) {
+      prevSortDomainRef.current = resultListCapabilities.domain;
+      if (!activeBatchViewKey) {
+        setLocalSortFallback(defaultSort);
+      }
     }
   }, [activeBatchViewKey, resultListCapabilities.domain, defaultSort]);
 
-  React.useEffect(() => {
-    setResultQuickFilter("all");
-  }, [activeResourceId, shownBatchId]);
+  const rawResultQuickFilter: ResultQuickFilterId = activeBatchViewKey
+    ? ((storedBatchView?.filterText as ResultQuickFilterId | undefined) ?? "all")
+    : localQuickFilter;
+
+  const setResultQuickFilter = useCallback(
+    (nextOrUpdater: ResultQuickFilterId | ((prev: ResultQuickFilterId) => ResultQuickFilterId)) => {
+      const currentVal: ResultQuickFilterId = activeBatchViewKey
+        ? ((peekResultBatchViewState(activeBatchViewKey)?.filterText as ResultQuickFilterId | undefined) ?? "all")
+        : localQuickFilter;
+      const nextVal = typeof nextOrUpdater === "function" ? nextOrUpdater(currentVal) : nextOrUpdater;
+      if (activeBatchViewKey) {
+        setResultBatchFilterText(activeBatchViewKey, nextVal);
+      } else {
+        setLocalQuickFilter(nextVal);
+      }
+    },
+    [activeBatchViewKey, localQuickFilter],
+  );
 
   const activeQuickFilter: ResultQuickFilterId =
-    resultQuickFilter !== "all" && quickFilters.some((f) => f.id === resultQuickFilter)
-      ? resultQuickFilter
+    rawResultQuickFilter !== "all" && quickFilters.some((f) => f.id === rawResultQuickFilter)
+      ? rawResultQuickFilter
       : "all";
 
   const filteredScenes = useMemo(
@@ -1407,17 +1423,17 @@ export function ManualWorkbench({
     [scenes, activeQuickFilter]
   );
 
-  // 客户端排序与分页
+  const sortState: SortState = activeBatchViewKey
+    ? storedBatchView?.sortBy && storedBatchView?.sortDir
+      ? { key: storedBatchView.sortBy, dir: storedBatchView.sortDir }
+      : defaultSort
+    : localSortFallback;
+
+  // 客户端排序与分页（绝不自动回写 store 覆盖目标批次已存排序）
   const effectiveSort = useMemo(
     () => resolveEffectiveSortState(sortState, availableSortKeys, defaultSort),
     [sortState, availableSortKeys, defaultSort]
   );
-
-  React.useEffect(() => {
-    if (sortState.key !== effectiveSort.key || sortState.dir !== effectiveSort.dir) {
-      setSortState(effectiveSort);
-    }
-  }, [sortState.key, sortState.dir, effectiveSort]);
 
   const sortedScenes = useMemo(() => {
     return sortScenes(filteredScenes, effectiveSort.key, effectiveSort.dir);
@@ -1690,13 +1706,26 @@ export function ManualWorkbench({
   }, [resultsVirtualList.virtualItems, virtualResultRows, columnLayout.collapsed.results]);
 
   const restoringScrollRef = React.useRef(false);
+  const lastRestoredScrollBatchKeyRef = React.useRef<string>("");
   React.useLayoutEffect(() => {
+    if (!isVisible) return;
     const el = resultsScrollRef.current;
     if (!el) return;
     const savedScrollTop = activeBatchViewKey
       ? (peekResultBatchViewState(activeBatchViewKey)?.scrollTop ?? 0)
       : 0;
+    const targetKey = `${activeBatchResetKey}::${activeBatchViewKey}`;
+    // Wait until the virtual list has measured/expanded enough height when restoring a non-zero scrollTop.
+    if (
+      savedScrollTop > 0 &&
+      virtualResultRows.length > 0 &&
+      resultsVirtualList.totalSize === 0 &&
+      lastRestoredScrollBatchKeyRef.current !== targetKey
+    ) {
+      return;
+    }
     restoringScrollRef.current = true;
+    lastRestoredScrollBatchKeyRef.current = targetKey;
     el.scrollTop = savedScrollTop;
     const timer = window.setTimeout(() => {
       restoringScrollRef.current = false;
@@ -1705,7 +1734,7 @@ export function ManualWorkbench({
       window.clearTimeout(timer);
       restoringScrollRef.current = false;
     };
-  }, [activeBatchResetKey, activeBatchViewKey]);
+  }, [isVisible, activeBatchResetKey, activeBatchViewKey, virtualResultRows.length, resultsVirtualList.totalSize]);
 
   const prevScrolledSelectedSceneIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {

@@ -755,7 +755,7 @@ function syncExtraVectorLayers(
   activeIds: Set<string>,
 ) {
   const nextIds = new Set<string>();
-  const anchor = map.getLayer(ANCHOR_VECTOR_TOP)
+  const defaultAnchor = map.getLayer(ANCHOR_VECTOR_TOP)
     ? ANCHOR_VECTOR_TOP
     : map.getLayer("globe-aoi-fill")
       ? "globe-aoi-fill"
@@ -766,6 +766,10 @@ function syncExtraVectorLayers(
     const fillId = `${sourceId}-fill`;
     const casingId = `${sourceId}-casing`;
     const lineId = `${sourceId}-line`;
+    const anchor =
+      layer.beforeAnchor && map.getLayer(layer.beforeAnchor)
+        ? layer.beforeAnchor
+        : defaultAnchor;
     nextIds.add(sourceId);
     const data = normalizeVectorGeoJson(layer.geojson);
     const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
@@ -847,6 +851,15 @@ function syncExtraVectorLayers(
       map.setPaintProperty(lineId, "line-color", layer.strokeColor);
       map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
       map.setPaintProperty(lineId, "line-opacity", opacity);
+      if (layer.beforeAnchor && anchor && typeof map.moveLayer === "function") {
+        try {
+          if (map.getLayer(fillId)) map.moveLayer(fillId, anchor);
+          if (map.getLayer(casingId)) map.moveLayer(casingId, anchor);
+          map.moveLayer(lineId, anchor);
+        } catch {
+          // Ignore ordering errors during style transitions.
+        }
+      }
     }
   }
 
@@ -1699,6 +1712,7 @@ export function WorkbenchGlobeMap({
         { fill: "#38bdf8", line: "#0284c7", point: "#0ea5e9" },
       );
       syncExtraVectorLayers(map, cur.extraVectorLayers ?? [], activeExtraVectorIdsRef.current);
+      ensureAoiOnTop(map);
 
       if (swipeControllerRef.current) {
         const swipe = cur.swipe;

@@ -10,7 +10,9 @@ import {
   MULTI_SOURCE_BATCH_COLORS,
   clearResultBatchViewStateStoreForTest,
   peekResultBatchViewState,
+  setResultBatchFilterText,
   setResultBatchGroupMode,
+  setResultBatchSort,
 } from "@/lib/resultBatchViewStateStore";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { trackKey } from "@/shell/api/mapLinkLogic";
@@ -485,4 +487,148 @@ test("AgentComposer respects smart referenceMode labels and hides cleanly when m
   );
   const newSelBtn = newSelView.getByTestId("btn-pull-workbench-handoff");
   assert.ok((newSelBtn.textContent ?? "").includes("引用工作台已选 5 景"));
+});
+
+test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCover, merged 'all' tab never collides with single batch, active multi-source legend hides orbit dots, and overlay renders below active footprints", async () => {
+  // P0-2: pre-seed b-s1 with relativeOrbit asc and b-s2 (optical) with cloudCover asc
+  setResultBatchSort("b-s1", "relativeOrbit", "asc");
+  setResultBatchSort("b-s2", "cloudCover", "asc");
+  setResultBatchGroupMode("b-nisar", "track");
+  setResultBatchFilterText("b-s1", "asc");
+
+  const s2Scene: SceneRow = {
+    scene_id: "s2-cloud-1",
+    file_name: "S2A_MSIL2A_20261205T030000_001.SAFE",
+    platform: "Sentinel-2A",
+    product_type: "L2A",
+    acquisition_datetime: "2026-12-05T03:00:00Z",
+    has_url: true,
+    file_size_remote: 800_000_000,
+    native_metadata: { "eo:cloud_cover": 12.5 },
+    footprint_bbox: { west: 114.0, south: 30.2, east: 114.6, north: 30.8, crs: "EPSG:4326" },
+    footprint_geojson: WUHAN_GEO,
+  };
+  const batches: AgentSessionBatchEntry[] = [
+    {
+      batchId: "b-s1",
+      resourceId: "science.sentinel-1.standard.v1",
+      revision: 1,
+      scenes: S1_SCENES,
+      rowStates: new Map(),
+      totalCount: S1_SCENES.length,
+      updatedAtMs: 1,
+    },
+    {
+      batchId: "b-s2",
+      resourceId: "science.sentinel-2.l2a.v1",
+      revision: 1,
+      scenes: [s2Scene],
+      rowStates: new Map(),
+      totalCount: 1,
+      updatedAtMs: 2,
+    },
+    {
+      batchId: "b-nisar",
+      resourceId: "science.nisar.l.rslc.provisional.v1",
+      revision: 1,
+      scenes: NISAR_SCENES,
+      rowStates: new Map(),
+      totalCount: NISAR_SCENES.length,
+      updatedAtMs: 3,
+    },
+  ];
+
+  function SortIsolationHarness() {
+    const [filter, setFilter] = useState<"all" | string>("b-s1");
+    const active = batches.find((b) => b.batchId === filter);
+    return (
+      <I18nProvider>
+        <AgentUnifiedResultsDeck
+          scenes={active ? active.scenes : batches.flatMap((b) => b.scenes)}
+          totalCount={active ? active.totalCount : 5}
+          batches={batches}
+          activeFilter={filter}
+          combinedCount={5}
+          onSelectFilter={setFilter}
+          defaultBatchId="b-nisar"
+          checkedSceneIds={new Set()}
+          creatingItemIds={new Set()}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const deckView = render(<SortIsolationHarness />);
+  // Switch b-s1 (relativeOrbit) -> b-s2 (cloudCover): b-s2 MUST keep cloudCover in store!
+  fireEvent.click(deckView.getByTestId("agent-batch-pill-b-s2"));
+  assert.equal(peekResultBatchViewState("b-s2")?.sortBy, "cloudCover");
+  assert.equal(peekResultBatchViewState("b-s2")?.sortDir, "asc");
+
+  // Switch to merged "all" tab and change grouping to flat: b-nisar MUST keep "track"!
+  fireEvent.click(deckView.getByTestId("agent-batch-pill-all"));
+  fireEvent.click(deckView.getByTestId("grouping-mode-flat"));
+  assert.equal(peekResultBatchViewState("b-nisar")?.groupMode, "track");
+  cleanup();
+
+  // P1-3: active multi-source legend suppresses conflicting orbit/optical dots and overlay stays below active footprints
+  const fake = createMapLibreRuntime();
+  render(
+    <I18nProvider>
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          isVisible={true}
+          declutter
+          chrome="panel"
+          bbox={WUHAN_BBOX}
+          aoiBbox={WUHAN_BBOX}
+          aoiGeometry={WUHAN_GEO}
+          aoiName="武汉市"
+          scenes={S1_SCENES}
+          globeRuntimeLoader={async () => fake.runtime}
+          multiSourceActiveLegend={{
+            batchId: "b-s1",
+            sourceLabel: "Sentinel-1 SLC",
+            color: MULTI_SOURCE_BATCH_COLORS[0],
+            sceneCount: S1_SCENES.length,
+            visible: true,
+          }}
+          multiSourceOverlayLayers={[
+            {
+              batchId: "b-nisar",
+              resourceId: "science.nisar.l.rslc.provisional.v1",
+              sourceLabel: "NISAR RSLC",
+              color: MULTI_SOURCE_BATCH_COLORS[1],
+              scenes: NISAR_SCENES,
+              visible: true,
+            },
+          ]}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const overlayId = "globe-extra-multisource-overlay-b-nisar-line";
+    const activeId = "globe-scene-fill-outline";
+    assert.ok(fake.layers.has(overlayId));
+    const overlayIdx = fake.state.layerOrder.indexOf(overlayId);
+    const activeIdx = fake.state.layerOrder.indexOf(activeId);
+    if (overlayIdx >= 0 && activeIdx >= 0) {
+      assert.ok(
+        overlayIdx < activeIdx,
+        `Inactive overlay (${overlayIdx}) must render strictly below active footprints (${activeIdx})`,
+      );
+    }
+  });
+
+  const legendGrid = document.querySelector('[data-testid="map-dock-legend-grid"]');
+  assert.ok(legendGrid);
+  const legendText = legendGrid.textContent ?? "";
+  assert.ok(legendText.includes("Sentinel-1 SLC (3)"));
+  assert.ok(legendText.includes("NISAR RSLC (1)"));
+  assert.equal(legendText.includes("升轨"), false, "Conflicting single-source orbit legend must be hidden in multi-source mode");
+  assert.equal(legendText.includes("降轨"), false, "Conflicting single-source orbit legend must be hidden in multi-source mode");
+
+  // P2-1: filterText remains intact in SSOT store
+  assert.equal(peekResultBatchViewState("b-s1")?.filterText, "asc");
 });
