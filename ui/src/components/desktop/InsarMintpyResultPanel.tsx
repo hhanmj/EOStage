@@ -88,7 +88,11 @@ export interface MintpyOverviewData {
     max_mm_yr?: number | null;
     mean_mm_yr?: number | null;
     p95_abs_mm_yr?: number | null;
+    sigma_mad_mm_yr?: number | null;
     display_vabs_mm_yr?: number | null;
+    display_vmin_mm_yr?: number | null;
+    display_vmax_mm_yr?: number | null;
+    stretch_mode?: "auto" | "symmetric" | "asymmetric" | string | null;
     p98_abs_mm_yr?: number | null;
     vabs_applied_mm_yr?: number | null;
     vabs_override_mm_yr?: number | null;
@@ -843,6 +847,15 @@ export function InsarMintpyResultPanel({
             <InsarVelocityColorbar
               vabs={p98Abs}
               colormap={overview.colormap}
+              stretchMode={
+                overview.stats?.stretch_mode === "asymmetric"
+                  ? "asymmetric"
+                  : overview.stats?.stretch_mode === "symmetric"
+                    ? "symmetric"
+                    : "auto"
+              }
+              vmin={overview.stats?.display_vmin_mm_yr}
+              vmax={overview.stats?.display_vmax_mm_yr}
               data-testid="insar-result-panel-colorbar"
             />
 

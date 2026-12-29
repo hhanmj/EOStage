@@ -85,6 +85,7 @@ import {
 } from "@/lib/insarMapOverlay";
 import {
   normalizeVelocityColormap,
+  type InsarStretchMode,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 import {
@@ -154,6 +155,9 @@ export interface InsarInversionRuntimeSummary {
   velocityColormap?: InsarVelocityColormap;
   velocityMinSpatialCoh?: number;
   velocityVabsOverride?: number | null;
+  velocityStretchMode?: InsarStretchMode;
+  velocityVminOverride?: number | null;
+  velocityVmaxOverride?: number | null;
   logsTail?: string[];
   logsByStep?: Array<{ step: string; line: string }>;
   runId?: string | null;
@@ -205,6 +209,9 @@ export interface InsarInversionWorkbenchController {
       colormap?: InsarVelocityColormap;
       minSpatialCoh?: number;
       vabsOverrideMmYr?: number | null;
+      stretchMode?: InsarStretchMode;
+      vminOverrideMmYr?: number | null;
+      vmaxOverrideMmYr?: number | null;
     },
     workspaceDirOverride?: string | null,
   ) => Promise<void>;
@@ -410,12 +417,25 @@ export function InsarInversionTab({
   const [velocityColormap, setVelocityColormap] = useState<InsarVelocityColormap>("roma");
   const [velocityMinSpatialCoh, setVelocityMinSpatialCoh] = useState<number>(0.4);
   const [velocityVabsOverride, setVelocityVabsOverride] = useState<number | null>(null);
+  const [velocityStretchMode, setVelocityStretchMode] = useState<InsarStretchMode>("auto");
+  const [velocityVminOverride, setVelocityVminOverride] = useState<number | null>(null);
+  const [velocityVmaxOverride, setVelocityVmaxOverride] = useState<number | null>(null);
   const velocityDisplayGenRef = useRef<number>(0);
   const requestedVelocityDisplayRef = useRef<{
     colormap: InsarVelocityColormap;
     minSpatialCoh: number;
     vabsOverrideMmYr: number | null;
-  }>({ colormap: "roma", minSpatialCoh: 0.4, vabsOverrideMmYr: null });
+    stretchMode: InsarStretchMode;
+    vminOverrideMmYr: number | null;
+    vmaxOverrideMmYr: number | null;
+  }>({
+    colormap: "roma",
+    minSpatialCoh: 0.4,
+    vabsOverrideMmYr: null,
+    stretchMode: "auto",
+    vminOverrideMmYr: null,
+    vmaxOverrideMmYr: null,
+  });
   const activeWorkspaceRef = useRef<string>("");
   useEffect(() => {
     return () => {
@@ -885,6 +905,22 @@ export function InsarInversionTab({
         overviewData?.stats?.vabs_override_mm_yr !== undefined
           ? (overviewData.stats.vabs_override_mm_yr ?? null)
           : velocityVabsOverride,
+      velocityStretchMode:
+        overviewData?.stats?.stretch_mode === "asymmetric"
+          ? "asymmetric"
+          : overviewData?.stats?.stretch_mode === "symmetric"
+            ? "symmetric"
+            : overviewData?.stats?.stretch_mode === "auto"
+              ? "auto"
+              : velocityStretchMode,
+      velocityVminOverride:
+        overviewData?.stats?.display_vmin_mm_yr !== undefined
+          ? (overviewData.stats.display_vmin_mm_yr ?? null)
+          : velocityVminOverride,
+      velocityVmaxOverride:
+        overviewData?.stats?.display_vmax_mm_yr !== undefined
+          ? (overviewData.stats.display_vmax_mm_yr ?? null)
+          : velocityVmaxOverride,
       logsTail: pipelineStatus?.logs_tail ?? [],
       logsByStep: pipelineStatus?.logs_by_step ?? [],
       runId: pipelineStatus?.run_id ?? null,
@@ -913,6 +949,9 @@ export function InsarInversionTab({
     velocityColormap,
     velocityMinSpatialCoh,
     velocityVabsOverride,
+    velocityStretchMode,
+    velocityVminOverride,
+    velocityVmaxOverride,
     pipelineStatus?.mintpy_dir,
     pipelineStatus?.stages,
     pipelineStatus?.state,
@@ -1555,12 +1594,16 @@ export function InsarInversionTab({
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
 
+      const reqOpts = requestedVelocityDisplayRef.current;
       const ov = (await insarMintpyQueryResult({
         workspace_dir: targetWsDir,
         conda_env_path: effectiveCondaPrefix,
-        colormap: velocityColormap,
-        min_spatial_coh: velocityMinSpatialCoh,
-        vabs_override_mm_yr: velocityVabsOverride,
+        colormap: reqOpts.colormap,
+        min_spatial_coh: reqOpts.minSpatialCoh,
+        vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+        stretch_mode: reqOpts.stretchMode,
+        vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
+        vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
       })) as MintpyOverviewData;
       if (!mountedRef.current) return;
       setOverviewData(ov);
@@ -1675,7 +1718,16 @@ export function InsarInversionTab({
           colormap: "roma",
           minSpatialCoh: 0.4,
           vabsOverrideMmYr: null,
+          stretchMode: "auto",
+          vminOverrideMmYr: null,
+          vmaxOverrideMmYr: null,
         };
+        setVelocityColormap("roma");
+        setVelocityMinSpatialCoh(0.4);
+        setVelocityVabsOverride(null);
+        setVelocityStretchMode("auto");
+        setVelocityVminOverride(null);
+        setVelocityVmaxOverride(null);
 
         // Always clear previous project results/logs immediately on switch.
         pixelQueryTrackerRef.current.resetOverlay();
@@ -1729,6 +1781,9 @@ export function InsarInversionTab({
                 colormap: reqOpts.colormap,
                 min_spatial_coh: reqOpts.minSpatialCoh,
                 vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+                stretch_mode: reqOpts.stretchMode,
+                vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
+                vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
               })) as MintpyOverviewData;
               if (
                 mountedRef.current &&
@@ -1736,6 +1791,14 @@ export function InsarInversionTab({
                 velocityDisplayGenRef.current === dGen &&
                 activeWorkspaceRef.current === trimmed
               ) {
+                const resolvedMode: InsarStretchMode =
+                  ov.stats?.stretch_mode === "asymmetric"
+                    ? "asymmetric"
+                    : ov.stats?.stretch_mode === "symmetric"
+                      ? "symmetric"
+                      : ov.stats?.stretch_mode === "auto"
+                        ? "auto"
+                        : reqOpts.stretchMode;
                 requestedVelocityDisplayRef.current = {
                   colormap: normalizeVelocityColormap(ov.colormap ?? reqOpts.colormap),
                   minSpatialCoh: ov.stats?.applied_min_spatial_coh ?? reqOpts.minSpatialCoh,
@@ -1743,10 +1806,22 @@ export function InsarInversionTab({
                     ov.stats?.vabs_override_mm_yr !== undefined
                       ? (ov.stats.vabs_override_mm_yr ?? null)
                       : reqOpts.vabsOverrideMmYr,
+                  stretchMode: resolvedMode,
+                  vminOverrideMmYr:
+                    ov.stats?.display_vmin_mm_yr !== undefined
+                      ? (ov.stats.display_vmin_mm_yr ?? null)
+                      : reqOpts.vminOverrideMmYr,
+                  vmaxOverrideMmYr:
+                    ov.stats?.display_vmax_mm_yr !== undefined
+                      ? (ov.stats.display_vmax_mm_yr ?? null)
+                      : reqOpts.vmaxOverrideMmYr,
                 };
                 setVelocityColormap(requestedVelocityDisplayRef.current.colormap);
                 setVelocityMinSpatialCoh(requestedVelocityDisplayRef.current.minSpatialCoh);
                 setVelocityVabsOverride(requestedVelocityDisplayRef.current.vabsOverrideMmYr);
+                setVelocityStretchMode(requestedVelocityDisplayRef.current.stretchMode);
+                setVelocityVminOverride(requestedVelocityDisplayRef.current.vminOverrideMmYr);
+                setVelocityVmaxOverride(requestedVelocityDisplayRef.current.vmaxOverrideMmYr);
                 setOverviewData(ov);
                 setPipelineStatus((prev) =>
                   prev
@@ -1827,6 +1902,9 @@ export function InsarInversionTab({
               colormap: reqOpts.colormap,
               min_spatial_coh: reqOpts.minSpatialCoh,
               vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+              stretch_mode: reqOpts.stretchMode,
+              vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
+              vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
             })) as MintpyOverviewData;
             if (
               !mountedRef.current ||
@@ -1877,6 +1955,11 @@ export function InsarInversionTab({
         }
       },
       updateVelocityDisplay: async (patch, workspaceDirOverride) => {
+        const overrideTrimmed = workspaceDirOverride?.trim() ?? "";
+        const activeTrimmed = activeWorkspaceRef.current.trim();
+        if (overrideTrimmed && activeTrimmed && overrideTrimmed !== activeTrimmed) {
+          return;
+        }
         const baseReq = requestedVelocityDisplayRef.current;
         const nextColormap =
           patch.colormap !== undefined
@@ -1884,20 +1967,48 @@ export function InsarInversionTab({
             : baseReq.colormap;
         const nextMinCoh =
           patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+        const nextStretchMode: InsarStretchMode =
+          patch.stretchMode !== undefined
+            ? patch.stretchMode
+            : patch.vabsOverrideMmYr !== undefined
+              ? patch.vabsOverrideMmYr === null
+                ? "auto"
+                : "symmetric"
+              : baseReq.stretchMode;
         const nextVabsOverride =
           patch.vabsOverrideMmYr !== undefined
             ? patch.vabsOverrideMmYr
-            : baseReq.vabsOverrideMmYr;
+            : nextStretchMode === "auto" || nextStretchMode === "asymmetric"
+              ? null
+              : baseReq.vabsOverrideMmYr;
+        const nextVminOverride =
+          patch.vminOverrideMmYr !== undefined
+            ? patch.vminOverrideMmYr
+            : nextStretchMode === "asymmetric"
+              ? baseReq.vminOverrideMmYr
+              : null;
+        const nextVmaxOverride =
+          patch.vmaxOverrideMmYr !== undefined
+            ? patch.vmaxOverrideMmYr
+            : nextStretchMode === "asymmetric"
+              ? baseReq.vmaxOverrideMmYr
+              : null;
         requestedVelocityDisplayRef.current = {
           colormap: nextColormap,
           minSpatialCoh: nextMinCoh,
           vabsOverrideMmYr: nextVabsOverride,
+          stretchMode: nextStretchMode,
+          vminOverrideMmYr: nextVminOverride,
+          vmaxOverrideMmYr: nextVmaxOverride,
         };
         const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
         if (!trimmed) {
           setVelocityColormap(nextColormap);
           setVelocityMinSpatialCoh(nextMinCoh);
           setVelocityVabsOverride(nextVabsOverride);
+          setVelocityStretchMode(nextStretchMode);
+          setVelocityVminOverride(nextVminOverride);
+          setVelocityVmaxOverride(nextVmaxOverride);
           return;
         }
         // Carbon Major-1 / Codex M3 + R2-1 + R2-m2: merge rapid clicks against
@@ -1912,6 +2023,9 @@ export function InsarInversionTab({
             colormap: nextColormap,
             min_spatial_coh: nextMinCoh,
             vabs_override_mm_yr: nextVabsOverride,
+            stretch_mode: nextStretchMode,
+            vmin_override_mm_yr: nextStretchMode === "asymmetric" ? nextVminOverride : null,
+            vmax_override_mm_yr: nextStretchMode === "asymmetric" ? nextVmaxOverride : null,
           })) as MintpyOverviewData;
           if (
             !mountedRef.current ||
@@ -1927,6 +2041,25 @@ export function InsarInversionTab({
             ov.stats?.vabs_override_mm_yr !== undefined
               ? (ov.stats.vabs_override_mm_yr ?? null)
               : nextVabsOverride,
+          );
+          setVelocityStretchMode(
+            ov.stats?.stretch_mode === "asymmetric"
+              ? "asymmetric"
+              : ov.stats?.stretch_mode === "symmetric"
+                ? "symmetric"
+                : ov.stats?.stretch_mode === "auto"
+                  ? "auto"
+                  : nextStretchMode,
+          );
+          setVelocityVminOverride(
+            ov.stats?.display_vmin_mm_yr !== undefined
+              ? (ov.stats.display_vmin_mm_yr ?? null)
+              : nextVminOverride,
+          );
+          setVelocityVmaxOverride(
+            ov.stats?.display_vmax_mm_yr !== undefined
+              ? (ov.stats.display_vmax_mm_yr ?? null)
+              : nextVmaxOverride,
           );
           setOverviewData(ov);
         } catch {
@@ -2057,6 +2190,9 @@ export function InsarInversionTab({
         colormap: reqOpts.colormap,
         min_spatial_coh: reqOpts.minSpatialCoh,
         vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+        stretch_mode: reqOpts.stretchMode,
+        vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
+        vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
       })) as MintpyOverviewData;
       if (
         !mountedRef.current ||

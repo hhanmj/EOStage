@@ -8,7 +8,11 @@ import {
   CRAMERI_CANONICAL_BASES,
   CRAMERI_LEGACY_ALIASES,
   getCrameriLegendGradient,
+  getCrameriPresetMeta,
+  isCrameriZeroAnchored,
+  toggleCrameriReverse,
   type CrameriBaseName,
+  type CrameriCategory,
 } from "./crameriColormaps.ts";
 
 export const MINTPY_PLOT_COLORS = {
@@ -69,6 +73,85 @@ export const TURBO_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
 export const JET_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
 export const RDBU_R_LEGEND_GRADIENT = VIK_R_LEGEND_GRADIENT;
 
+export type InsarStretchMode = "auto" | "symmetric" | "asymmetric";
+
+export interface InsarStretchSpec {
+  mode: InsarStretchMode;
+  vabs?: number | null;
+  vmin?: number | null;
+  vmax?: number | null;
+}
+
+export interface InsarColormapPolarityInfo {
+  canonicalId: InsarVelocityColormap;
+  base: CrameriBaseName;
+  category: CrameriCategory;
+  isReversed: boolean;
+  zeroAnchored: boolean;
+  recommendedDarkMode: boolean;
+  negativeColorKey: string | null;
+  neutralColorKey: string | null;
+  positiveColorKey: string | null;
+}
+
+export function isValidAsymmetricRange(
+  vmin?: number | null,
+  vmax?: number | null,
+): boolean {
+  return (
+    typeof vmin === "number" &&
+    typeof vmax === "number" &&
+    Number.isFinite(vmin) &&
+    Number.isFinite(vmax) &&
+    vmin < vmax
+  );
+}
+
+/**
+ * Returns the exact CSS horizontal percentage position of value `0` for a
+ * straddling asymmetric range (`vmin < 0 < vmax`), or `null` otherwise.
+ */
+export function computeAsymmetricZeroPct(
+  vmin?: number | null,
+  vmax?: number | null,
+): number | null {
+  if (!isValidAsymmetricRange(vmin, vmax)) return null;
+  const lo = vmin as number;
+  const hi = vmax as number;
+  if (!(lo < 0 && hi > 0)) return null;
+  return (-lo / (hi - lo)) * 100;
+}
+
+export function isReversedVelocityColormap(raw?: string | null): boolean {
+  return normalizeVelocityColormap(raw).endsWith("_r");
+}
+
+export function toggleVelocityColormapReverse(raw?: string | null): InsarVelocityColormap {
+  return normalizeVelocityColormap(toggleCrameriReverse(normalizeVelocityColormap(raw)));
+}
+
+export function getColormapPolarityInfo(raw?: string | null): InsarColormapPolarityInfo {
+  const canonicalId = normalizeVelocityColormap(raw);
+  const meta = getCrameriPresetMeta(canonicalId);
+  const isReversed = canonicalId.endsWith("_r");
+  const pol = meta.polarity;
+  // preset.polarity describes the canonical preset direction (which may itself be reversed, e.g. vik_r).
+  const flippedFromPreset = Boolean(isReversed !== meta.reversed);
+  const negKey = pol ? (flippedFromPreset ? pol.positiveColorKey : pol.negativeColorKey) : null;
+  const posKey = pol ? (flippedFromPreset ? pol.negativeColorKey : pol.positiveColorKey) : null;
+  return {
+    canonicalId,
+    base: meta.base,
+    category: meta.category,
+    isReversed,
+    zeroAnchored: meta.zeroAnchored,
+    recommendedDarkMode: meta.recommendedDarkMode,
+    negativeColorKey: negKey,
+    neutralColorKey: pol?.neutralColorKey ?? null,
+    positiveColorKey: posKey,
+  };
+}
+
 export function normalizeVelocityColormap(raw?: string | null): InsarVelocityColormap {
   const key = (raw ?? DEFAULT_VELOCITY_COLORMAP).trim().toLowerCase();
   if (!key) return DEFAULT_VELOCITY_COLORMAP;
@@ -83,8 +166,21 @@ export function normalizeVelocityColormap(raw?: string | null): InsarVelocityCol
   return DEFAULT_VELOCITY_COLORMAP;
 }
 
-export function getVelocityColormapGradient(raw?: string | null): string {
+export function getVelocityColormapGradient(
+  raw?: string | null,
+  stretchSpec?: InsarStretchSpec | null,
+): string {
   const cmap = normalizeVelocityColormap(raw);
+  if (
+    stretchSpec?.mode === "asymmetric" &&
+    isCrameriZeroAnchored(cmap) &&
+    isValidAsymmetricRange(stretchSpec.vmin, stretchSpec.vmax)
+  ) {
+    const zeroPct = computeAsymmetricZeroPct(stretchSpec.vmin, stretchSpec.vmax);
+    if (zeroPct !== null) {
+      return getCrameriLegendGradient(cmap, zeroPct);
+    }
+  }
   return getCrameriLegendGradient(cmap);
 }
 

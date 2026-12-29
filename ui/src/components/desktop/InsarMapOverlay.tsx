@@ -41,13 +41,19 @@ import {
 import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import {
   buildMintpyTimeSeriesGeometry,
+  computeAsymmetricZeroPct,
+  getColormapPolarityInfo,
   getVelocityColormapGradient,
+  isValidAsymmetricRange,
   MINTPY_PLOT_COLORS,
   normalizeVelocityColormap,
   OSLO_LEGEND_GRADIENT,
   ROMAO_LEGEND_GRADIENT,
+  type InsarStretchMode,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
+import { ColormapPickerPopover } from "./ColormapPickerPopover";
+import { StretchRangeControl } from "./StretchRangeControl";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import type {
   GlobeExternalVectorLabelStyle,
@@ -120,6 +126,9 @@ export interface InsarMapOverlayBinding {
     colormap?: InsarVelocityColormap;
     minSpatialCoh?: number;
     vabsOverrideMmYr?: number | null;
+    stretchMode?: InsarStretchMode;
+    vminOverrideMmYr?: number | null;
+    vmaxOverrideMmYr?: number | null;
   }) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
@@ -212,6 +221,9 @@ export interface InsarMapHudAndInspectorProps {
     colormap?: InsarVelocityColormap;
     minSpatialCoh?: number;
     vabsOverrideMmYr?: number | null;
+    stretchMode?: InsarStretchMode;
+    vminOverrideMmYr?: number | null;
+    vmaxOverrideMmYr?: number | null;
   }) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
@@ -375,25 +387,42 @@ export function InsarMapHudAndInspector({
   const dstCrsLabel = providerCrs === "GCJ-02" ? "EPSG:3857/GCJ-02" : layer.overlayCrs;
   const cleanTitle = layer.title.replace(/\s*·\s*$/, "");
 
+  const resolvedColormap = normalizeVelocityColormap(layer.colormap);
+  const polarityInfo = getColormapPolarityInfo(resolvedColormap);
+  const useAsymmetric =
+    layer.stretchMode === "asymmetric" &&
+    isValidAsymmetricRange(layer.vminMmYr, layer.vmaxMmYr);
+  const zeroPct = useAsymmetric
+    ? computeAsymmetricZeroPct(layer.vminMmYr, layer.vmaxMmYr)
+    : null;
   const colorbarGradient =
     layer.layerKind === "wrapped_phase"
       ? ROMAO_LEGEND_GRADIENT
       : layer.layerKind === "coherence"
         ? OSLO_LEGEND_GRADIENT
-        : getVelocityColormapGradient(layer.colormap);
+        : getVelocityColormapGradient(
+            resolvedColormap,
+            useAsymmetric
+              ? { mode: "asymmetric", vmin: layer.vminMmYr, vmax: layer.vmaxMmYr }
+              : undefined,
+          );
 
   const miniTickMin =
     layer.layerKind === "wrapped_phase"
       ? "-π"
       : layer.layerKind === "coherence"
         ? "0"
-        : `-${p98.toFixed(0)}`;
+        : useAsymmetric
+          ? String(Number((layer.vminMmYr as number).toFixed(1)))
+          : `-${p98.toFixed(0)}`;
   const miniTickMax =
     layer.layerKind === "wrapped_phase"
       ? "+π"
       : layer.layerKind === "coherence"
         ? "1"
-        : `+${p98.toFixed(0)}`;
+        : useAsymmetric
+          ? String(Number((layer.vmaxMmYr as number).toFixed(1)))
+          : `+${p98.toFixed(0)}`;
 
   const inspectorNode = showInspector ? (
     <div
@@ -904,10 +933,21 @@ export function InsarMapHudAndInspector({
           <div
             data-testid="insar-map-colorbar"
             data-layer-kind={layer.layerKind ?? "los_displacement"}
-            data-colormap={normalizeVelocityColormap(layer.colormap)}
-            className="h-2 w-full rounded-sp-sm border border-sp-line"
+            data-colormap={resolvedColormap}
+            data-stretch-mode={useAsymmetric ? "asymmetric" : (layer.stretchMode ?? "auto")}
+            data-zero-pct={zeroPct !== null ? zeroPct.toFixed(2) : undefined}
+            className="relative h-2 w-full rounded-sp-sm border border-sp-line"
             style={{ background: colorbarGradient }}
-          />
+          >
+            {useAsymmetric && zeroPct !== null && polarityInfo.zeroAnchored && (
+              <span
+                aria-hidden="true"
+                data-testid="insar-map-colorbar-zero-marker"
+                className="absolute top-0 bottom-0 w-px bg-sp-text/70"
+                style={{ left: `${zeroPct}%` }}
+              />
+            )}
+          </div>
           {layer.layerKind === "wrapped_phase" ? (
             <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
               <span>-π</span>
@@ -922,39 +962,76 @@ export function InsarMapHudAndInspector({
             </div>
           ) : (
             <>
-              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
-                <span>-{p98.toFixed(1)}</span>
-                <span>0 {layer.unit}</span>
-                <span>+{p98.toFixed(1)}</span>
-              </div>
-              {!isSinglePairLocal && (() => {
-                const resolved = normalizeVelocityColormap(layer.colormap);
-                const isClassic =
-                  resolved !== "vik" &&
-                  resolved !== "roma_r" &&
-                  resolved !== "berlin" &&
-                  resolved !== "broc" &&
-                  resolved !== "cork";
-                return (
-                  <div className="flex items-center justify-between text-xs text-sp-text-muted leading-tight">
-                    <span className="truncate">
-                      {t(
-                        isClassic
-                          ? "panels.insarWorkbench.colorbarSubsidenceClassic"
-                          : "panels.insarWorkbench.colorbarSubsidence",
-                      )}
-                    </span>
-                    {isClassic && (
-                      <span className="truncate text-center">
-                        {t("panels.insarWorkbench.colorbarStableClassic")}
+              {useAsymmetric ? (
+                <div className="relative flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                  <span>{(layer.vminMmYr as number).toFixed(1)}</span>
+                  {zeroPct !== null &&
+                    polarityInfo.zeroAnchored &&
+                    zeroPct >= 10 &&
+                    zeroPct <= 90 && (
+                      <span
+                        data-testid="insar-map-colorbar-zero-tick"
+                        className="absolute top-0 -translate-x-1/2"
+                        style={{ left: `${zeroPct}%` }}
+                      >
+                        0
                       </span>
                     )}
-                    <span className="truncate text-right">
-                      {t(
-                        isClassic
-                          ? "panels.insarWorkbench.colorbarUpliftClassic"
-                          : "panels.insarWorkbench.colorbarUplift",
+                  <span>{(layer.vmaxMmYr as number).toFixed(1)}</span>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                  <span>-{p98.toFixed(1)}</span>
+                  <span>0 {layer.unit}</span>
+                  <span>+{p98.toFixed(1)}</span>
+                </div>
+              )}
+              {!isSinglePairLocal && (() => {
+                const negKey = polarityInfo.negativeColorKey;
+                const posKey = polarityInfo.positiveColorKey;
+                const negLabel =
+                  negKey === "blue"
+                    ? "panels.insarWorkbench.colorbarSubsidenceBlue"
+                    : negKey === "magenta"
+                      ? "panels.insarWorkbench.colorbarSubsidenceMagenta"
+                      : negKey === "green"
+                        ? "panels.insarWorkbench.colorbarSubsidenceGreen"
+                        : negKey === "olive_brown"
+                          ? "panels.insarWorkbench.colorbarSubsidenceOlive"
+                          : "panels.insarWorkbench.colorbarSubsidenceClassic";
+                const posLabel =
+                  posKey === "red"
+                    ? "panels.insarWorkbench.colorbarUpliftRed"
+                    : posKey === "green"
+                      ? "panels.insarWorkbench.colorbarUpliftGreen"
+                      : posKey === "magenta"
+                        ? "panels.insarWorkbench.colorbarUpliftMagenta"
+                        : posKey === "olive_brown"
+                          ? "panels.insarWorkbench.colorbarUpliftOlive"
+                          : "panels.insarWorkbench.colorbarUpliftClassic";
+                const showNeutralMid = resolvedColormap === "roma" && !useAsymmetric;
+                const straddlesZero = !useAsymmetric || zeroPct !== null;
+                if (negKey && posKey) {
+                  if (!straddlesZero) return null;
+                  return (
+                    <div
+                      data-testid="insar-map-colorbar-polarity-caption"
+                      className="flex items-center justify-between text-xs text-sp-text-muted leading-tight"
+                    >
+                      <span className="truncate">{t(negLabel)}</span>
+                      {showNeutralMid && (
+                        <span className="truncate text-center">
+                          {t("panels.insarWorkbench.colorbarStableClassic")}
+                        </span>
                       )}
+                      <span className="truncate text-right">{t(posLabel)}</span>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="flex items-center justify-between text-xs text-sp-text-muted leading-tight">
+                    <span className="truncate font-mono text-xs text-sp-text-muted">
+                      {resolvedColormap} · {t("panels.insarWorkbench.cmapAttribution")}
                     </span>
                   </div>
                 );
@@ -964,74 +1041,90 @@ export function InsarMapHudAndInspector({
           {!isSinglePairLocal && onChangeDisplayOptions && (
             <div
               data-testid="insar-map-display-controls"
-              className="flex flex-wrap items-center gap-1.5 pt-1 text-xs"
+              className="space-y-1.5 pt-1 text-xs"
             >
-              <div
-                role="tablist"
-                aria-label={t("panels.insarWorkbench.colormapLabel")}
-                className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
-              >
-                {(
-                  [
-                    ["roma", "panels.insarWorkbench.colormapTurboR"],
-                    ["vik_r", "panels.insarWorkbench.colormapRdbuR"],
-                  ] as const
-                ).map(([id, labelKey]) => {
-                  const active = normalizeVelocityColormap(layer.colormap) === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      data-testid={`insar-map-cmap-${id}`}
-                      aria-selected={active}
-                      onClick={() => onChangeDisplayOptions({ colormap: id })}
-                      className={cn(
-                        "h-6 rounded-sp-sm px-1.5 cursor-pointer whitespace-nowrap",
-                        active
-                          ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
-                          : "text-sp-text-muted hover:text-sp-text",
-                      )}
-                    >
-                      {t(labelKey)}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ColormapPickerPopover
+                  value={resolvedColormap}
+                  compact={true}
+                  testIdPrefix="insar-map-cmap"
+                  onChange={(cmap) => onChangeDisplayOptions({ colormap: cmap })}
+                />
+                <div
+                  role="tablist"
+                  aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
+                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
+                      [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
+                      [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
+                    ] as const
+                  ).map(([val, slug, labelKey]) => {
+                    const cur = layer.minSpatialCoh ?? 0.4;
+                    const active = Math.abs(cur - val) < 0.01;
+                    return (
+                      <button
+                        key={slug}
+                        type="button"
+                        role="tab"
+                        data-testid={`insar-map-filter-${slug}`}
+                        aria-selected={active}
+                        onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
+                        className={cn(
+                          "h-6 rounded-sp-sm px-1.5 cursor-pointer whitespace-nowrap",
+                          active
+                            ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                            : "text-sp-text-muted hover:text-sp-text",
+                        )}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div
-                role="tablist"
-                aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
-                className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
-              >
-                {(
-                  [
-                    [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
-                    [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
-                    [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
-                  ] as const
-                ).map(([val, slug, labelKey]) => {
-                  const cur = layer.minSpatialCoh ?? 0.4;
-                  const active = Math.abs(cur - val) < 0.01;
-                  return (
-                    <button
-                      key={slug}
-                      type="button"
-                      role="tab"
-                      data-testid={`insar-map-filter-${slug}`}
-                      aria-selected={active}
-                      onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
-                      className={cn(
-                        "h-6 rounded-sp-sm px-1.5 cursor-pointer whitespace-nowrap",
-                        active
-                          ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
-                          : "text-sp-text-muted hover:text-sp-text",
-                      )}
-                    >
-                      {t(labelKey)}
-                    </button>
-                  );
-                })}
-              </div>
+              <StretchRangeControl
+                value={{
+                  mode:
+                    layer.stretchMode ??
+                    (layer.vabsOverrideMmYr != null && layer.vabsOverrideMmYr > 0
+                      ? "symmetric"
+                      : "auto"),
+                  vabs: layer.vabsOverrideMmYr ?? p98,
+                  vmin: layer.vminMmYr ?? -p98,
+                  vmax: layer.vmaxMmYr ?? p98,
+                }}
+                autoVabs={p98}
+                unit={layer.unit || "mm/yr"}
+                zeroAnchored={polarityInfo.zeroAnchored}
+                testIdPrefix="insar-map-stretch"
+                onChange={(next) => {
+                  if (next.mode === "auto") {
+                    onChangeDisplayOptions({
+                      stretchMode: "auto",
+                      vabsOverrideMmYr: null,
+                      vminOverrideMmYr: null,
+                      vmaxOverrideMmYr: null,
+                    });
+                  } else if (next.mode === "symmetric") {
+                    onChangeDisplayOptions({
+                      stretchMode: "symmetric",
+                      vabsOverrideMmYr: next.vabs ?? null,
+                      vminOverrideMmYr: null,
+                      vmaxOverrideMmYr: null,
+                    });
+                  } else {
+                    onChangeDisplayOptions({
+                      stretchMode: "asymmetric",
+                      vabsOverrideMmYr: null,
+                      vminOverrideMmYr: next.vmin ?? null,
+                      vmaxOverrideMmYr: next.vmax ?? null,
+                    });
+                  }
+                }}
+              />
             </div>
           )}
         </div>
@@ -1199,12 +1292,31 @@ export function InsarMapHudAndInspector({
                   <X className="h-3 w-3" />
                 </button>
               </div>
-              <div className="text-xs text-sp-text-secondary">
-                {t("panels.hyp3.mapQgisExportMeta", {
-                  count: qgisResult.included_layers.length,
-                  vmax: qgisResult.deformation_v_max.toFixed(1),
-                  unit: layer.unit || "mm/yr",
-                })}
+              <div
+                data-testid="insar-map-qgis-export-meta"
+                className="text-xs text-sp-text-secondary"
+              >
+                {(() => {
+                  const hasFiniteMin = Number.isFinite(qgisResult.deformation_v_min);
+                  const hasFiniteMax = Number.isFinite(qgisResult.deformation_v_max);
+                  const isAsymmetricExport =
+                    hasFiniteMin &&
+                    hasFiniteMax &&
+                    Math.abs(qgisResult.deformation_v_min + qgisResult.deformation_v_max) > 1e-6;
+                  return isAsymmetricExport
+                    ? t("panels.hyp3.mapQgisExportMetaRange", {
+                        count: qgisResult.included_layers.length,
+                        colormap: qgisResult.colormap_id || resolvedColormap,
+                        vmin: qgisResult.deformation_v_min.toFixed(1),
+                        vmax: qgisResult.deformation_v_max.toFixed(1),
+                        unit: layer.unit || "mm/yr",
+                      })
+                    : t("panels.hyp3.mapQgisExportMeta", {
+                        count: qgisResult.included_layers.length,
+                        vmax: qgisResult.deformation_v_max.toFixed(1),
+                        unit: layer.unit || "mm/yr",
+                      });
+                })()}
               </div>
               {(() => {
                 const qgzName =

@@ -16,8 +16,12 @@ import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarRunCompareView } from "./InsarRunCompareView";
 import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import { InsarBurstColorbar, type InsarBurstColorbarMode } from "./InsarBurstColorbar";
+import { ColormapPickerPopover } from "./ColormapPickerPopover";
+import { StretchRangeControl } from "./StretchRangeControl";
 import {
+  getColormapPolarityInfo,
   normalizeVelocityColormap,
+  type InsarStretchMode,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 import type { SceneRow } from "@/lib/bridge";
@@ -54,7 +58,11 @@ export interface InsarViewportVelocityStats {
   max_mm_yr?: number | null;
   mean_mm_yr?: number | null;
   p95_abs_mm_yr?: number | null;
+  sigma_mad_mm_yr?: number | null;
   display_vabs_mm_yr?: number | null;
+  display_vmin_mm_yr?: number | null;
+  display_vmax_mm_yr?: number | null;
+  stretch_mode?: InsarStretchMode | string | null;
   p98_abs_mm_yr?: number | null;
   vabs_applied_mm_yr?: number | null;
   vabs_override_mm_yr?: number | null;
@@ -69,6 +77,9 @@ export interface InsarVelocityDisplayPatch {
   colormap?: InsarVelocityColormap;
   minSpatialCoh?: number;
   vabsOverrideMmYr?: number | null;
+  stretchMode?: InsarStretchMode;
+  vminOverrideMmYr?: number | null;
+  vmaxOverrideMmYr?: number | null;
 }
 
 export interface InsarSyncedViewportProps {
@@ -94,6 +105,9 @@ export interface InsarSyncedViewportProps {
   velocityColormap?: InsarVelocityColormap;
   velocityMinSpatialCoh?: number;
   velocityVabsOverride?: number | null;
+  velocityStretchMode?: InsarStretchMode;
+  velocityVminOverride?: number | null;
+  velocityVmaxOverride?: number | null;
   onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logs: readonly string[];
   logsByStep?: ReadonlyArray<{ step: string; line: string }>;
@@ -134,6 +148,9 @@ export function InsarSyncedViewport({
   velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
+  velocityStretchMode = "auto",
+  velocityVminOverride = null,
+  velocityVmaxOverride = null,
   onChangeVelocityDisplay,
   logs,
   logsByStep,
@@ -705,6 +722,15 @@ export function InsarSyncedViewport({
                   <InsarVelocityColorbar
                     vabs={effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr}
                     colormap={velocityColormap}
+                    stretchMode={
+                      effectiveStats?.stretch_mode === "asymmetric"
+                        ? "asymmetric"
+                        : effectiveStats?.stretch_mode === "symmetric"
+                          ? "symmetric"
+                          : velocityStretchMode
+                    }
+                    vmin={effectiveStats?.display_vmin_mm_yr ?? velocityVminOverride}
+                    vmax={effectiveStats?.display_vmax_mm_yr ?? velocityVmaxOverride}
                     data-testid="insar-viewport-ws-colorbar"
                   />
                 </div>
@@ -789,117 +815,115 @@ export function InsarSyncedViewport({
             <InsarVelocityColorbar
               vabs={effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr}
               colormap={velocityColormap}
+              stretchMode={
+                effectiveStats?.stretch_mode === "asymmetric"
+                  ? "asymmetric"
+                  : effectiveStats?.stretch_mode === "symmetric"
+                    ? "symmetric"
+                    : velocityStretchMode
+              }
+              vmin={effectiveStats?.display_vmin_mm_yr ?? velocityVminOverride}
+              vmax={effectiveStats?.display_vmax_mm_yr ?? velocityVmaxOverride}
               data-testid="insar-viewport-velocity-colorbar"
             />
-            {onChangeVelocityDisplay && (
-              <div
-                data-testid="insar-viewport-display-controls"
-                className="flex flex-wrap items-center gap-2 pt-1 text-xs"
-              >
+            {onChangeVelocityDisplay && (() => {
+              const effAutoVabs = effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr ?? null;
+              const effMode: InsarStretchMode =
+                velocityStretchMode === "asymmetric"
+                  ? "asymmetric"
+                  : velocityStretchMode === "symmetric" || velocityVabsOverride !== null
+                    ? "symmetric"
+                    : effectiveStats?.stretch_mode === "asymmetric"
+                      ? "asymmetric"
+                      : effectiveStats?.stretch_mode === "symmetric"
+                        ? "symmetric"
+                        : "auto";
+              const polarity = getColormapPolarityInfo(velocityColormap);
+              return (
                 <div
-                  role="tablist"
-                  aria-label={t("panels.insarWorkbench.colormapLabel")}
-                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5 gap-0.5"
+                  data-testid="insar-viewport-display-controls"
+                  className="space-y-1.5 pt-1 text-xs"
                 >
-                  {(
-                    [
-                      ["roma", "panels.insarWorkbench.colormapTurboR"],
-                      ["vik_r", "panels.insarWorkbench.colormapRdbuR"],
-                    ] as const
-                  ).map(([id, labelKey]) => {
-                    const active = normalizeVelocityColormap(velocityColormap) === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        data-testid={`insar-viewport-cmap-${id}`}
-                        aria-selected={active}
-                        onClick={() => onChangeVelocityDisplay({ colormap: id })}
-                        className={cn(
-                          "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
-                          active
-                            ? "bg-sp-card font-medium text-sp-text border border-sp-line"
-                            : "text-sp-text-muted hover:text-sp-text",
-                        )}
-                      >
-                        {t(labelKey)}
-                      </button>
-                    );
-                  })}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ColormapPickerPopover
+                      value={normalizeVelocityColormap(velocityColormap)}
+                      compact={true}
+                      testIdPrefix="insar-viewport-cmap"
+                      onChange={(cmap) => onChangeVelocityDisplay({ colormap: cmap })}
+                    />
+                    <div
+                      role="tablist"
+                      aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
+                      className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5 gap-0.5"
+                    >
+                      {(
+                        [
+                          [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
+                          [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
+                          [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
+                        ] as const
+                      ).map(([val, slug, labelKey]) => {
+                        const active = Math.abs(velocityMinSpatialCoh - val) < 0.01;
+                        return (
+                          <button
+                            key={slug}
+                            type="button"
+                            role="tab"
+                            data-testid={`insar-viewport-filter-${slug}`}
+                            aria-selected={active}
+                            onClick={() => onChangeVelocityDisplay({ minSpatialCoh: val })}
+                            className={cn(
+                              "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
+                              active
+                                ? "bg-sp-card font-medium text-sp-text border border-sp-line"
+                                : "text-sp-text-muted hover:text-sp-text",
+                            )}
+                          >
+                            {t(labelKey)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <StretchRangeControl
+                    value={{
+                      mode: effMode,
+                      vabs: velocityVabsOverride ?? effAutoVabs,
+                      vmin: velocityVminOverride ?? effectiveStats?.display_vmin_mm_yr ?? (effAutoVabs != null ? -effAutoVabs : null),
+                      vmax: velocityVmaxOverride ?? effectiveStats?.display_vmax_mm_yr ?? effAutoVabs,
+                    }}
+                    autoVabs={effAutoVabs}
+                    unit="mm/yr"
+                    zeroAnchored={polarity.zeroAnchored}
+                    testIdPrefix="insar-viewport-stretch"
+                    onChange={(next) => {
+                      if (next.mode === "auto") {
+                        onChangeVelocityDisplay({
+                          stretchMode: "auto",
+                          vabsOverrideMmYr: null,
+                          vminOverrideMmYr: null,
+                          vmaxOverrideMmYr: null,
+                        });
+                      } else if (next.mode === "symmetric") {
+                        onChangeVelocityDisplay({
+                          stretchMode: "symmetric",
+                          vabsOverrideMmYr: next.vabs ?? null,
+                          vminOverrideMmYr: null,
+                          vmaxOverrideMmYr: null,
+                        });
+                      } else {
+                        onChangeVelocityDisplay({
+                          stretchMode: "asymmetric",
+                          vabsOverrideMmYr: null,
+                          vminOverrideMmYr: next.vmin ?? null,
+                          vmaxOverrideMmYr: next.vmax ?? null,
+                        });
+                      }
+                    }}
+                  />
                 </div>
-                <div
-                  role="tablist"
-                  aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
-                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5 gap-0.5"
-                >
-                  {(
-                    [
-                      [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
-                      [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
-                      [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
-                    ] as const
-                  ).map(([val, slug, labelKey]) => {
-                    const active = Math.abs(velocityMinSpatialCoh - val) < 0.01;
-                    return (
-                      <button
-                        key={slug}
-                        type="button"
-                        role="tab"
-                        data-testid={`insar-viewport-filter-${slug}`}
-                        aria-selected={active}
-                        onClick={() => onChangeVelocityDisplay({ minSpatialCoh: val })}
-                        className={cn(
-                          "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
-                          active
-                            ? "bg-sp-card font-medium text-sp-text border border-sp-line"
-                            : "text-sp-text-muted hover:text-sp-text",
-                        )}
-                      >
-                        {t(labelKey)}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div
-                  role="tablist"
-                  aria-label={t("panels.insarWorkbench.scaleRangeLabel")}
-                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5 gap-0.5"
-                >
-                  {(
-                    [
-                      [null, "auto", t("panels.insarWorkbench.scaleAuto")],
-                      [30, "30", "±30"],
-                      [50, "50", "±50"],
-                      [100, "100", "±100"],
-                    ] as const
-                  ).map(([val, slug, label]) => {
-                    const active =
-                      val === null
-                        ? velocityVabsOverride === null
-                        : velocityVabsOverride === val;
-                    return (
-                      <button
-                        key={slug}
-                        type="button"
-                        role="tab"
-                        data-testid={`insar-viewport-scale-${slug}`}
-                        aria-selected={active}
-                        onClick={() => onChangeVelocityDisplay({ vabsOverrideMmYr: val })}
-                        className={cn(
-                          "h-6 rounded-sp-sm px-2 font-mono cursor-pointer whitespace-nowrap transition-colors",
-                          active
-                            ? "bg-sp-card font-medium text-sp-text border border-sp-line"
-                            : "text-sp-text-muted hover:text-sp-text",
-                        )}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+              );
+            })()}
             {effectiveStats && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs tabular-nums">
                 <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">

@@ -222,6 +222,14 @@ export interface InsarDeckLayerRecord extends MapLayerRecordBase {
   referenceLatLon?: [number, number];
   /** Symmetric colormap ceiling in mm/yr for balanced red-blue ramps. */
   colormapSymmetricMaxMmYr?: number;
+  /** Canonical Crameri v8.0.1 colormap identifier synced from overlay controls. */
+  colormapId?: string;
+  /** Active stretch mode (`auto` | `symmetric` | `asymmetric`). */
+  stretchMode?: "auto" | "symmetric" | "asymmetric";
+  /** Active lower bound in mm/yr for asymmetric/symmetric stretch metadata. */
+  stretchVmin?: number | null;
+  /** Active upper bound in mm/yr for asymmetric/symmetric stretch metadata. */
+  stretchVmax?: number | null;
   /** MintPy workspace backing this deck layer (for time-series probes). */
   mintpyWorkspaceDir?: string;
 }
@@ -304,4 +312,9 @@ export type MapLayerUpdatePatch = Partial<
 > & {
   style?: Partial<MapLayerStyle>;
   renderSpec?: MapLayerRenderSpec;
+  colormapId?: string;
+  stretchMode?: "auto" | "symmetric" | "asymmetric";
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
+  colormapSymmetricMaxMmYr?: number;
 };

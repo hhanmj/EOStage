@@ -5363,15 +5363,17 @@ test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes
   );
   assert.ok((cbView.container.textContent ?? "").includes("850,000"));
   assert.ok((cbView.container.textContent ?? "").includes("Red: Subsidence / away"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-roma"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-vik_r"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-trigger"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-option-roma"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-trigger"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-option-vik_r"));
   fireEvent.click(cbView.getByTestId("insar-viewport-filter-0.55"));
-  fireEvent.click(cbView.getByTestId("insar-viewport-scale-30"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-stretch-mode-symmetric"));
   assert.deepEqual(displayPatches, [
     { colormap: "roma" },
     { colormap: "vik_r" },
     { minSpatialCoh: 0.55 },
-    { vabsOverrideMmYr: 30 },
+    { stretchMode: "symmetric", vabsOverrideMmYr: 14, vminOverrideMmYr: null, vmaxOverrideMmYr: null },
   ]);
   cbView.rerender(React.createElement(InsarVelocityColorbar, { vabs: 20, colormap: "vik_r" }));
   assert.equal(
@@ -6141,6 +6143,120 @@ test("Shot-02 polish: post_process has strictly one Open Full Analysis CTA and K
     view.getByTestId("insar-viewport-valid-pixels-label").textContent,
     "显示有效像元（未滤波）",
   );
+});
+
+test("Carbon R1 P1-3: hydrateWorkspace resets all 6 display states and blocks stale workspaceDirOverride calls across projects", async () => {
+  setCurrentLocale("en");
+  const { setInsarMintpyTestAdapterForTests } = await import("@/shell/api/insarMintpy");
+  const { InsarInversionTab } = await import("./InsarInversionTab");
+  type Ctrl = import("./InsarInversionTab").InsarInversionWorkbenchController;
+  type RuntimeStatus = import("./InsarInversionTab").InsarInversionRuntimeStatus;
+  const ctrlRef: { current: Ctrl | null } = { current: null };
+  const runtimeSnapshots: RuntimeStatus[] = [];
+  const queryCalls: Array<Record<string, unknown>> = [];
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async (ws) => ({
+      run_id: `run_${ws}`,
+      workspace_dir: ws,
+      mintpy_dir: `${ws}/mintpy`,
+      state: ws.includes("proj_a") ? "completed" : "running",
+      current_step: null,
+      stages: [],
+      cfg_path: `${ws}/mintpy/smallbaselineApp.cfg`,
+      timeseries_base_path: null,
+      timeseries_base_sha256: null,
+      peak_memory_bytes: null,
+      updated_at: "2026-12-28T00:00:00Z",
+      error: null,
+      logs_tail: [],
+    }),
+    queryResult: async (req) => {
+      queryCalls.push(req as unknown as Record<string, unknown>);
+      return {
+        ok: true,
+        colormap: req.colormap ?? "roma",
+        preview_png_data_url: "data:image/png;base64,AAAA",
+        dates: ["20260101", "20260113"],
+        stats: {
+          applied_min_spatial_coh: req.min_spatial_coh ?? 0.4,
+          stretch_mode: req.stretch_mode ?? "auto",
+          display_vmin_mm_yr: req.vmin_override_mm_yr ?? -20,
+          display_vmax_mm_yr: req.vmax_override_mm_yr ?? 20,
+          display_vabs_mm_yr: 80,
+          p98_abs_mm_yr: 80,
+        },
+      };
+    },
+  });
+
+  try {
+    render(
+      React.createElement(InsarInversionTab, {
+        active: true,
+        jobs: [],
+        selectedBatchName: null,
+        onSelectBatchName: () => undefined,
+        onOpenAccountSettings: () => undefined,
+        onRuntimeStatusChange: (status) => runtimeSnapshots.push(status),
+        workbenchControllerRef: ctrlRef,
+      }),
+    );
+
+    // 1) Hydrate Project A and switch to berlin_r + asymmetric [-80, 15] + strict 0.55.
+    await ctrlRef.current!.hydrateWorkspace("/tmp/proj_a");
+    await ctrlRef.current!.updateVelocityDisplay(
+      {
+        colormap: "berlin_r",
+        minSpatialCoh: 0.55,
+        stretchMode: "asymmetric",
+        vminOverrideMmYr: -80,
+        vmaxOverrideMmYr: 15,
+      },
+      "/tmp/proj_a",
+    );
+    await waitFor(() => {
+      const latest = runtimeSnapshots[runtimeSnapshots.length - 1];
+      assert.equal(latest?.velocityColormap, "berlin_r");
+      assert.equal(latest?.velocityStretchMode, "asymmetric");
+      assert.equal(latest?.velocityVminOverride, -80);
+      assert.equal(latest?.velocityVmaxOverride, 15);
+      assert.equal(latest?.velocityMinSpatialCoh, 0.55);
+    });
+
+    // 2) Switch to Project B (overviewData === null / running state): ALL 6 display states must reset.
+    const callsBeforeSwitch = queryCalls.length;
+    await ctrlRef.current!.hydrateWorkspace("/tmp/proj_b");
+    await waitFor(() => {
+      const latest = runtimeSnapshots[runtimeSnapshots.length - 1];
+      assert.equal(latest?.workspaceDir, "/tmp/proj_b");
+      assert.equal(latest?.velocityColormap, "roma");
+      assert.equal(latest?.velocityMinSpatialCoh, 0.4);
+      assert.equal(latest?.velocityVabsOverride, null);
+      assert.equal(latest?.velocityStretchMode, "auto");
+      assert.equal(latest?.velocityVminOverride, null);
+      assert.equal(latest?.velocityVmaxOverride, null);
+    });
+
+    // 3) Stale debounced call from Project A arriving AFTER switch must be dropped immediately.
+    await ctrlRef.current!.updateVelocityDisplay(
+      {
+        colormap: "berlin_r",
+        stretchMode: "asymmetric",
+        vminOverrideMmYr: -80,
+        vmaxOverrideMmYr: 15,
+      },
+      "/tmp/proj_a",
+    );
+    assert.equal(queryCalls.length, callsBeforeSwitch, "stale Project A call must NOT hit queryResult");
+    const latestAfterStale = runtimeSnapshots[runtimeSnapshots.length - 1];
+    assert.equal(latestAfterStale?.velocityColormap, "roma");
+    assert.equal(latestAfterStale?.velocityStretchMode, "auto");
+    assert.equal(latestAfterStale?.velocityVminOverride, null);
+    assert.equal(latestAfterStale?.velocityVmaxOverride, null);
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+  }
 });
 
 test("InsarAssetExplorer formats remote_hpc stack asset subtitles without raw manifest: prefix", () => {

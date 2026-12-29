@@ -91,6 +91,9 @@ export interface InsarStandardWorkbenchViewProps {
   velocityColormap?: InsarVelocityColormap;
   velocityMinSpatialCoh?: number;
   velocityVabsOverride?: number | null;
+  velocityStretchMode?: "auto" | "symmetric" | "asymmetric";
+  velocityVminOverride?: number | null;
+  velocityVmaxOverride?: number | null;
   onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
@@ -150,6 +153,9 @@ export function InsarStandardWorkbenchView({
   velocityColormap = "roma",
   velocityMinSpatialCoh = 0.4,
   velocityVabsOverride = null,
+  velocityStretchMode = "auto",
+  velocityVminOverride = null,
+  velocityVmaxOverride = null,
   onChangeVelocityDisplay,
   logsTail,
   logsByStep,
@@ -1862,6 +1868,9 @@ export function InsarStandardWorkbenchView({
             velocityColormap={velocityColormap}
             velocityMinSpatialCoh={velocityMinSpatialCoh}
             velocityVabsOverride={velocityVabsOverride}
+            velocityStretchMode={velocityStretchMode}
+            velocityVminOverride={velocityVminOverride}
+            velocityVmaxOverride={velocityVmaxOverride}
             onChangeVelocityDisplay={onChangeVelocityDisplay}
             logs={
               isSop01Local

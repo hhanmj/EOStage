@@ -22,6 +22,7 @@ import {
   setSwipeState,
   setBlendMode,
   setVisibility,
+  syncInsarOverlayToMapLayerRegistry,
   truncateWorkspaceFromSeq,
   updateLayer,
 } from "./mapLayerRegistry.ts";
@@ -1024,5 +1025,84 @@ describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
     assert.equal(bucket.swipe.rightLayerId, "c");
     assert.equal(bucket.swipe.positionPct, 48);
     assert.equal(bucket.probeLayerId, "b");
+  });
+
+  it("Carbon R1 P1-4: syncInsarOverlayToMapLayerRegistry updates top-level InsarDeckLayerRecord fields, metadata, legend, and style in lockstep", () => {
+    resetMapLayerRegistryForTest();
+    registerLayer("manual", {
+      id: "insar-vel:hefei:abc12345",
+      sourceKind: "insar_deck",
+      insarProjectId: "proj-hefei",
+      title: "Hefei LOS Velocity",
+      renderKind: "raster_image",
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl: "data:image/png;base64,AA==",
+        bounds: [117, 31, 118, 32],
+      },
+      bbox: [117, 31, 118, 32],
+      colormapId: "roma",
+      stretchMode: "auto",
+      stretchVmin: -20,
+      stretchVmax: 20,
+      colormapSymmetricMaxMmYr: 20,
+      legend: {
+        continuous: {
+          min: -20,
+          max: 20,
+          unit: "mm/yr",
+          palette: ["#7e1700", "#c1eac3", "#033198"],
+        },
+      },
+      style: {
+        opacity: 0.85,
+        visible: true,
+        visMin: -20,
+        visMax: 20,
+      },
+    });
+
+    const synced = syncInsarOverlayToMapLayerRegistry("manual", {
+      id: "insar-vel:hefei:abc12345",
+      colormap: "berlin_r",
+      stretchMode: "asymmetric",
+      vminMmYr: -80,
+      vmaxMmYr: 15,
+      p98AbsMmYr: 80,
+    });
+    assert.equal(synced, true);
+
+    const rec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+      "insar-vel:hefei:abc12345"
+    ];
+    assert.ok(rec && rec.sourceKind === "insar_deck");
+    assert.equal(rec.colormapId, "berlin_r");
+    assert.equal(rec.stretchMode, "asymmetric");
+    assert.equal(rec.stretchVmin, -80);
+    assert.equal(rec.stretchVmax, 15);
+    assert.equal(rec.colormapSymmetricMaxMmYr, 80);
+    assert.equal(rec.metadata?.colormapId, "berlin_r");
+    assert.equal(rec.metadata?.stretchMode, "asymmetric");
+    assert.equal(rec.metadata?.stretchVmin, -80);
+    assert.equal(rec.metadata?.stretchVmax, 15);
+    assert.equal(rec.legend.continuous?.min, -80);
+    assert.equal(rec.legend.continuous?.max, 15);
+    assert.equal(rec.style.visMin, -80);
+    assert.equal(rec.style.visMax, 15);
+
+    // Non-existent layer ID returns false safely without creating a ghost record.
+    assert.equal(
+      syncInsarOverlayToMapLayerRegistry("manual", {
+        id: "insar-vel:removed",
+        colormap: "vik_r",
+        stretchMode: "symmetric",
+        vabsOverrideMmYr: 50,
+      }),
+      false,
+    );
+    assert.equal(
+      selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["insar-vel:removed"],
+      undefined,
+    );
   });
 });

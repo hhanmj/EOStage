@@ -1059,3 +1059,161 @@ test("Crameri R2-P1-1 & R2-P1-2: InsarBurstColorbar polarity (0% #7e1700 -> 100%
     cleanup();
   }
 });
+
+test("Carbon R1 P1-1: InsarMapOverlay renders real [vmin, vmax] endpoints for all-negative and sequential asymmetric ranges without fake symmetric bounds or center 0", () => {
+  // 1) All-negative asymmetric range [-80, -10] with diverging roma
+  const negLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    colormap: "roma",
+    stretchMode: "asymmetric",
+    vminMmYr: -80,
+    vmaxMmYr: -10,
+    p98AbsMmYr: 80,
+  };
+  const negView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: negLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const cardText = negView.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.ok(cardText.includes("-80.0"), `expected -80.0 endpoint, got: ${cardText}`);
+    assert.ok(cardText.includes("-10.0"), `expected -10.0 endpoint, got: ${cardText}`);
+    assert.equal(cardText.includes("+80.0"), false, "must NOT fabricate symmetric +80.0 bound");
+    assert.equal(negView.queryByTestId("insar-map-colorbar-zero-tick"), null, "must NOT render 0 tick for all-negative interval");
+    assert.equal(negView.queryByTestId("insar-map-colorbar-zero-marker"), null);
+    assert.equal(negView.queryByTestId("insar-map-colorbar-polarity-caption"), null, "must NOT render signed polarity caption for all-negative interval");
+    assert.equal(cardText.includes("Subsidence") || cardText.includes("沉降"), false);
+    assert.equal(cardText.includes("Uplift") || cardText.includes("抬升"), false);
+  } finally {
+    negView.unmount();
+    cleanup();
+  }
+
+  // 1b) All-positive asymmetric range [5, 20] with diverging roma must also suppress signed polarity captions
+  const posLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    colormap: "roma",
+    stretchMode: "asymmetric",
+    vminMmYr: 5,
+    vmaxMmYr: 20,
+    p98AbsMmYr: 20,
+  };
+  const posView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: posLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const posText = posView.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.ok(posText.includes("5.0") && posText.includes("20.0"));
+    assert.equal(posView.queryByTestId("insar-map-colorbar-zero-tick"), null);
+    assert.equal(posView.queryByTestId("insar-map-colorbar-polarity-caption"), null, "must NOT render signed polarity caption for all-positive interval");
+    assert.equal(posText.includes("Subsidence") || posText.includes("沉降"), false);
+    assert.equal(posText.includes("Uplift") || posText.includes("抬升"), false);
+  } finally {
+    posView.unmount();
+    cleanup();
+  }
+
+  // 2) Sequential colormap batlow with cross-zero asymmetric range [-80, +15]
+  const seqLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    colormap: "batlow",
+    stretchMode: "asymmetric",
+    vminMmYr: -80,
+    vmaxMmYr: 15,
+    p98AbsMmYr: 80,
+  };
+  const seqView = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: seqLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+  try {
+    const cardText = seqView.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.ok(cardText.includes("-80.0"), `expected -80.0 endpoint, got: ${cardText}`);
+    assert.ok(cardText.includes("15.0"), `expected 15.0 endpoint, got: ${cardText}`);
+    assert.equal(cardText.includes("+80.0"), false, "must NOT fabricate symmetric +80.0 bound");
+    assert.equal(seqView.queryByTestId("insar-map-colorbar-zero-tick"), null, "sequential colormap must NOT render zero-anchored 0 tick");
+  } finally {
+    seqView.unmount();
+    cleanup();
+  }
+});
+
+test("Carbon R1 P2-1: QGIS export card displays asymmetric [vmin, vmax] range instead of ±-10.0", async () => {
+  const asymLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    deformationTifPath: "/tmp/mintpy_hefei/velocity.tif",
+    colormap: "vik_r",
+    stretchMode: "asymmetric",
+    vminMmYr: -80,
+    vmaxMmYr: -10,
+    p98AbsMmYr: 80,
+  };
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: asymLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      qgisInvoker: async <T,>() =>
+        ({
+          package_dir: "/tmp/mintpy_hefei/exports/qgis",
+          qgz_path: "/tmp/mintpy_hefei/exports/qgis/hefei.qgz",
+          deformation_layer_rel: "layers/velocity.tif",
+          deformation_qml_rel: "styles/velocity.qml",
+          deformation_v_min: -80,
+          deformation_v_max: -10,
+          colormap_id: "vik_r",
+          blend_mode: 6,
+          included_layers: ["velocity"],
+        }) as unknown as T,
+    }),
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("insar-map-qgis-export-card")));
+    const metaText = view.getByTestId("insar-map-qgis-export-meta").textContent ?? "";
+    assert.ok(metaText.includes("vik_r"), `expected colormap id vik_r, got: ${metaText}`);
+    assert.ok(
+      metaText.includes("量程") || metaText.includes("range") || metaText.includes("レンジ"),
+      `expected range/量程/レンジ label, got: ${metaText}`,
+    );
+    assert.ok(metaText.includes("[-80.0, -10.0]"), `expected [-80.0, -10.0], got: ${metaText}`);
+    assert.equal(metaText.includes("±-"), false, `must never render ±-, got: ${metaText}`);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
