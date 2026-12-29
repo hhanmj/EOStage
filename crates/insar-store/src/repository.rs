@@ -1444,6 +1444,26 @@ impl TaskStore {
         if task.runtime.revision != request.expected_revision {
             return Err(StoreError::RevisionConflict);
         }
+        let item_is_active = task
+            .runtime
+            .active_item_ids
+            .iter()
+            .any(|item_id| item_id == &request.item_id);
+        let item_is_queued_runnable = task
+            .runtime
+            .queued_item_ids
+            .iter()
+            .any(|item_id| item_id == &request.item_id)
+            && !task
+                .runtime
+                .paused_item_ids
+                .iter()
+                .any(|item_id| item_id == &request.item_id)
+            && !task
+                .runtime
+                .cancelled_item_ids
+                .iter()
+                .any(|item_id| item_id == &request.item_id);
         if task.runtime.status != TaskLifecycleStatus::Running
             || task.runtime.task_paused
             || !task
@@ -1451,11 +1471,7 @@ impl TaskStore {
                 .selected_item_ids
                 .iter()
                 .any(|item_id| item_id == &request.item_id)
-            || !task
-                .runtime
-                .active_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
+            || (!item_is_active && !item_is_queued_runnable)
         {
             return Err(StoreError::NisarSubsetSourceSizeStateInvalid);
         }
@@ -1627,6 +1643,26 @@ impl TaskStore {
         if task.runtime.revision != request.expected_revision {
             return Err(StoreError::RevisionConflict);
         }
+        let item_is_active = task
+            .runtime
+            .active_item_ids
+            .iter()
+            .any(|item_id| item_id == &request.item_id);
+        let item_is_queued_runnable = task
+            .runtime
+            .queued_item_ids
+            .iter()
+            .any(|item_id| item_id == &request.item_id)
+            && !task
+                .runtime
+                .paused_item_ids
+                .iter()
+                .any(|item_id| item_id == &request.item_id)
+            && !task
+                .runtime
+                .cancelled_item_ids
+                .iter()
+                .any(|item_id| item_id == &request.item_id);
         if !task
             .snapshot
             .candidates
@@ -1639,11 +1675,7 @@ impl TaskStore {
                 .selected_item_ids
                 .iter()
                 .any(|item_id| item_id == &request.item_id)
-            || !task
-                .runtime
-                .active_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
+            || (!item_is_active && !item_is_queued_runnable)
         {
             return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid);
         }

@@ -2137,6 +2137,21 @@ impl VerifySlotState {
         self.prefetch.contains(&key)
     }
 
+    fn is_current_prefetch(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        current_user_retry_seq: Option<u64>,
+    ) -> bool {
+        let key = (task_id.to_owned(), item_id.to_owned());
+        if !self.prefetch.contains(&key) {
+            return false;
+        }
+        self.prefetch_generations
+            .get(&key)
+            .is_none_or(|stored| *stored == current_user_retry_seq)
+    }
+
     fn has_deferred_result(&self, task_id: &str, item_id: &str) -> bool {
         let key = (task_id.to_owned(), item_id.to_owned());
         self.deferred_results.contains_key(&key)
@@ -3146,7 +3161,8 @@ fn coordinate(
                 }
                 let result = match store.lock() {
                     Ok(mut store) => {
-                        let result = freeze_nisar_execution_plan_v2(&mut store, *request);
+                        let result =
+                            freeze_nisar_execution_plan_v2(&mut store, &verify_slots, *request);
                         let _ = reconcile_live_controls(&store, &mut running);
                         result
                     }
@@ -3158,7 +3174,8 @@ fn coordinate(
             Ok(Message::NisarSourceSizeReady { request, response }) => {
                 let result = match store.lock() {
                     Ok(mut store) => {
-                        let result = freeze_nisar_source_size_v2(&mut store, *request);
+                        let result =
+                            freeze_nisar_source_size_v2(&mut store, &verify_slots, *request);
                         let _ = reconcile_live_controls(&store, &mut running);
                         result
                     }
@@ -4674,26 +4691,60 @@ fn reconcile_orbit_recheck_cancellations(store: &mut TaskStore, orbit_gate: &Orb
     }
 }
 
+fn item_admitted_for_nisar_freeze(
+    runtime: &TaskRuntimeSnapshot,
+    verify_slots: &VerifySlotState,
+    task_id: &str,
+    item_id: &str,
+    current_user_retry_seq: Option<u64>,
+) -> bool {
+    if runtime.status != insar_core::TaskLifecycleStatus::Running
+        || runtime.task_paused
+        || !runtime.selected_item_ids.iter().any(|id| id == item_id)
+    {
+        return false;
+    }
+    if runtime.active_item_ids.iter().any(|id| id == item_id) {
+        return true;
+    }
+    verify_slots.is_current_prefetch(task_id, item_id, current_user_retry_seq)
+        && runtime.queued_item_ids.iter().any(|id| id == item_id)
+        && !runtime.paused_item_ids.iter().any(|id| id == item_id)
+        && !runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+}
+
+fn is_legacy_nisar_v1_item(task: &FrozenTaskSnapshot, item_id: &str) -> bool {
+    task.candidates.iter().any(|item| {
+        item.item_id == item_id
+            && item
+                .metadata
+                .get("delivery_kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("remote_derived_subset")
+    })
+}
+
 fn freeze_nisar_source_size_v2(
     store: &mut TaskStore,
+    verify_slots: &VerifySlotState,
     request: NisarSourceSizeReadyV2,
 ) -> Result<u64, NisarSourceSizeFreezeError> {
     let current = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if current.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || current.runtime.task_paused
-        || !current
-            .runtime
-            .selected_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-        || !current
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    let current_user_retry_seq =
+        if verify_slots.is_prefetch_for_task(&request.task_id, &request.item_id) {
+            latest_user_retry_sequence(store, &request.task_id)
+        } else {
+            None
+        };
+    if !item_admitted_for_nisar_freeze(
+        &current.runtime,
+        verify_slots,
+        &request.task_id,
+        &request.item_id,
+        current_user_retry_seq,
+    ) {
         return Err(StoreError::NisarSubsetSourceSizeStateInvalid.into());
     }
     store.freeze_nisar_subset_source_size_v2(&StoreFreezeNisarSubsetSourceSizeV2Request {
@@ -4713,14 +4764,13 @@ fn freeze_nisar_source_size_v2(
     let reloaded = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if reloaded.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || reloaded.runtime.task_paused
-        || !reloaded
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !item_admitted_for_nisar_freeze(
+        &reloaded.runtime,
+        verify_slots,
+        &request.task_id,
+        &request.item_id,
+        current_user_retry_seq,
+    ) {
         return Err(StoreError::NisarSubsetSourceSizeStateInvalid.into());
     }
     reloaded
@@ -4736,19 +4786,25 @@ fn freeze_nisar_source_size_v2(
 
 fn freeze_nisar_execution_plan_v2(
     store: &mut TaskStore,
+    verify_slots: &VerifySlotState,
     request: NisarExecutionPlanReadyV2,
 ) -> Result<NisarSubsetPlanV2, NisarExecutionPlanFreezeError> {
     let current = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if current.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || current.runtime.task_paused
-        || !current
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    let current_user_retry_seq =
+        if verify_slots.is_prefetch_for_task(&request.task_id, &request.item_id) {
+            latest_user_retry_sequence(store, &request.task_id)
+        } else {
+            None
+        };
+    if !item_admitted_for_nisar_freeze(
+        &current.runtime,
+        verify_slots,
+        &request.task_id,
+        &request.item_id,
+        current_user_retry_seq,
+    ) {
         return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid.into());
     }
     let current_item = current
@@ -4777,14 +4833,13 @@ fn freeze_nisar_execution_plan_v2(
     let reloaded = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if reloaded.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || reloaded.runtime.task_paused
-        || !reloaded
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !item_admitted_for_nisar_freeze(
+        &reloaded.runtime,
+        verify_slots,
+        &request.task_id,
+        &request.item_id,
+        current_user_retry_seq,
+    ) {
         return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid.into());
     }
     let frozen_item = reloaded
@@ -5261,7 +5316,11 @@ fn schedule_stored_task(
         } else {
             None
         };
-        for item_id in prefetch_candidates.into_iter().take(prefetch_slots) {
+        for item_id in prefetch_candidates
+            .into_iter()
+            .filter(|item_id| !is_legacy_nisar_v1_item(&task, item_id))
+            .take(prefetch_slots)
+        {
             let key = (task.task_id.clone(), item_id.clone());
             if running.contains_key(&key)
                 || verify_slots.prefetch.contains(&key)
@@ -7984,5 +8043,165 @@ mod tests {
             preserved.layout,
             insar_core::DownloadLayout::SentinelOrbitAuxPoeorb
         );
+    }
+
+    #[test]
+    fn nisar_freeze_admission_allows_current_prefetch_and_excludes_legacy_v1_from_prefetch() {
+        let task_id = "task-nisar-prefetch";
+        let make_item = |id: &str, kind: Option<&str>| {
+            let mut metadata = serde_json::Map::new();
+            if let Some(k) = kind {
+                metadata.insert("delivery_kind".to_owned(), serde_json::json!(k));
+            }
+            insar_core::SnapshotItem {
+                item_id: id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: id.to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }
+        };
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-1".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: vec![
+                make_item("v2-active", Some("remote_derived_subset_v2")),
+                make_item("v2-prefetch", Some("remote_derived_subset_v2")),
+                make_item("v1-legacy", Some("remote_derived_subset")),
+                make_item("plain", None),
+            ],
+            initial_selected_item_ids: vec![
+                "v2-active".to_owned(),
+                "v2-prefetch".to_owned(),
+                "v1-legacy".to_owned(),
+                "plain".to_owned(),
+            ],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Sentinel1Slc,
+            operation: None,
+            orbit_association: None,
+        };
+        // Legacy V1 items must never enter verify-slot prefetch; V2 and ordinary items remain eligible.
+        assert!(is_legacy_nisar_v1_item(&snapshot, "v1-legacy"));
+        assert!(!is_legacy_nisar_v1_item(&snapshot, "v2-prefetch"));
+        assert!(!is_legacy_nisar_v1_item(&snapshot, "plain"));
+
+        let make_runtime = |active: &[&str],
+                            queued: &[&str],
+                            paused: &[&str],
+                            cancelled: &[&str],
+                            task_paused: bool| {
+            TaskRuntimeSnapshot {
+                task_id: task_id.to_owned(),
+                status: insar_core::TaskLifecycleStatus::Running,
+                selected_item_ids: vec![
+                    "v2-active".to_owned(),
+                    "v2-prefetch".to_owned(),
+                    "v1-legacy".to_owned(),
+                    "plain".to_owned(),
+                ],
+                checked_item_ids: Vec::new(),
+                page_index: 0,
+                page_size: 25,
+                active_item_ids: active.iter().map(|s| (*s).to_owned()).collect(),
+                paused_item_ids: paused.iter().map(|s| (*s).to_owned()).collect(),
+                queued_item_ids: queued.iter().map(|s| (*s).to_owned()).collect(),
+                completed_item_ids: Vec::new(),
+                failed_item_ids: Vec::new(),
+                skipped_item_ids: Vec::new(),
+                cancelled_item_ids: cancelled.iter().map(|s| (*s).to_owned()).collect(),
+                task_paused,
+                concurrency: 1,
+                revision: 2,
+                updated_at: "2026-12-29T00:00:01Z".to_owned(),
+            }
+        };
+
+        let mut slots = VerifySlotState::default();
+        let key_prefetch = (task_id.to_owned(), "v2-prefetch".to_owned());
+        slots.prefetch.insert(key_prefetch.clone());
+        slots.prefetch_generations.insert(key_prefetch, Some(3));
+
+        // Active item is always admitted.
+        assert!(item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &["v2-prefetch"], &[], &[], false),
+            &slots,
+            task_id,
+            "v2-active",
+            Some(3),
+        ));
+        // Current-generation prefetched queued item is admitted while Scene 1 verifies.
+        assert!(item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &["v2-prefetch"], &[], &[], false),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(3),
+        ));
+        // Non-prefetched queued item, stale-generation prefetch, paused, cancelled, completed, and task-paused are rejected.
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &["v2-prefetch", "plain"], &[], &[], false),
+            &slots,
+            task_id,
+            "plain",
+            Some(3),
+        ));
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &["v2-prefetch"], &[], &[], false),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(4),
+        ));
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(
+                &["v2-active"],
+                &["v2-prefetch"],
+                &["v2-prefetch"],
+                &[],
+                false
+            ),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(3),
+        ));
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(
+                &["v2-active"],
+                &["v2-prefetch"],
+                &[],
+                &["v2-prefetch"],
+                false
+            ),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(3),
+        ));
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &[], &[], &[], false),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(3),
+        ));
+        assert!(!item_admitted_for_nisar_freeze(
+            &make_runtime(&["v2-active"], &["v2-prefetch"], &[], &[], true),
+            &slots,
+            task_id,
+            "v2-prefetch",
+            Some(3),
+        ));
     }
 }

@@ -4068,8 +4068,6 @@ impl ProductionDownloadWorker {
         network_budget
             .validate_actual(total_requests, total_response_body_bytes)
             .map_err(map_nisar_range_error)?;
-        // Release the network concurrency slot before local HDF5 write/verify.
-        control.enter_verifying();
         let writer = OfflineNisarSubsetWriter::new(
             work.task.output_root.clone(),
             Arc::clone(&self.destination_lease),
