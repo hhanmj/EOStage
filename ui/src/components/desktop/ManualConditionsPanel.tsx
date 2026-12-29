@@ -4417,14 +4417,20 @@ export function ManualConditionsPanel({
                       )}
                       {((filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) ||
                         (filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame)) && (
-                        <div className="grid grid-cols-2 gap-2" data-testid="derived-sar-track-frame-row">
+                        <div className="grid grid-cols-2 gap-2 items-end" data-testid="derived-sar-track-frame-row">
                           {(filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) && (
-                            <div className="flex flex-col gap-1">
-                              <span className="text-xs text-sp-text-secondary">{T.trackLabel}</span>
+                            <div className="flex min-w-0 flex-col gap-1">
+                              <span
+                                className="text-xs text-sp-text-secondary whitespace-nowrap truncate"
+                                title={T.trackLabel}
+                              >
+                                {T.trackLabel}
+                              </span>
                               <input
                                 type="text"
                                 data-testid="derived-sar-track-input"
                                 aria-label={T.trackLabel}
+                                title={T.trackPlaceholder}
                                 value={toolOptions.derivedSarTrack || ""}
                                 placeholder={T.trackPlaceholder}
                                 onChange={(e) =>
@@ -4435,12 +4441,22 @@ export function ManualConditionsPanel({
                             </div>
                           )}
                           {(filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame) && (
-                            <div className="flex flex-col gap-1">
-                              <span className="text-xs text-sp-text-secondary">{T.frameLabel}</span>
+                            <div className="flex min-w-0 flex-col gap-1">
+                              <span
+                                className="text-xs text-sp-text-secondary whitespace-nowrap truncate"
+                                title={T.frameLabel}
+                              >
+                                {T.frameLabel}
+                              </span>
                               <input
                                 type="text"
                                 data-testid="derived-sar-frame-input"
                                 aria-label={T.frameLabel}
+                                title={
+                                  activeResourceId === "science.opera.rtc-s1.v1"
+                                    ? T.operaRtcBurstPlaceholder
+                                    : T.framePlaceholder
+                                }
                                 value={toolOptions.derivedSarFrame || ""}
                                 placeholder={
                                   activeResourceId === "science.opera.rtc-s1.v1"
@@ -5557,7 +5573,12 @@ export function ManualConditionsPanel({
                 ) : (
                   <ChevronRight className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                 )}
-                <span>{groupOrbitTitle(profile)}</span>
+                <span>
+                  {(filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) ||
+                  (filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame)
+                    ? t("mapWorkbench.conditions.orbitDirection")
+                    : groupOrbitTitle(profile)}
+                </span>
               </button>
               {groupState.orbit && (
                 <div id="group-orbit-body" className="p-3 pt-0 flex flex-col gap-3">
@@ -5594,8 +5615,10 @@ export function ManualConditionsPanel({
                     </div>
                   )}
 
-                  {/* Path 与 Frame 同行两列 */}
-                  {(profile?.relativeOrbit || profile?.path || profile?.frame) && (
+                  {/* Path 与 Frame 同行两列（若顶部来源区已渲染 derived-sar Track/Frame 输入，此处不再重复渲染） */}
+                  {!((filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) ||
+                    (filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame)) &&
+                    (profile?.relativeOrbit || profile?.path || profile?.frame) && (
                     <div className="grid grid-cols-2 gap-2">
                       {profile?.relativeOrbit ? (
                         <div className="flex flex-col gap-1">
@@ -6595,24 +6618,6 @@ export function ManualConditionsPanel({
       {/* 底部检索按钮与内联结果摘要（EOStage Concentric Shell 检索动作栏） */}
       {scientificMode !== "gee" && scientificMode !== "burst_safe" && (
       <div className="p-2.5 border-t border-sp-line bg-[#fafafa] dark:bg-[#141416] flex flex-col gap-2 shrink-0">
-        {/* SAR 模式显示检索错误 (Item 1) */}
-        {scientificMode === "sar" && searchError && (
-          <div className="flex flex-col items-start gap-1 px-1 text-xs text-sp-danger-text leading-tight break-words">
-            <span>{searchError}</span>
-            {onSwitchChannelToSystemProxyAndRetry && (
-              <button
-                type="button"
-                data-testid="conditions-switch-proxy-retry-btn"
-                disabled={searching || switchingChannelProxy}
-                onClick={onSwitchChannelToSystemProxyAndRetry}
-                className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
-              >
-                <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
-              </button>
-            )}
-          </div>
-        )}
-
         {/* 单行内联结果 (A3c) */}
         {inlineToolResult && (
           <div

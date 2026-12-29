@@ -247,6 +247,25 @@ test("GEM-15 routes to gee, FABDEM & Active Faults route to public_data, and tra
     }),
     true,
   );
+  // Regression for Bug #1: COMET-LiCSAR must map to comet_licsar even when stale demSource="COP30" is present,
+  // and must NOT offer "switch to system proxy" when comet_licsar is already set to "system".
+  assert.equal(
+    resolveNetworkChannelForContext({
+      resourceId: "science.comet.licsar.v1",
+      demSource: "COP30",
+      errorText: "无法连接 COMET-LiCSAR (JASMIN) 上游目录服务。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试。",
+    }),
+    "comet_licsar",
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: defaults.source_overrides,
+      channelId: "comet_licsar",
+      codes: ["LICSAR_JASMIN_UNAVAILABLE"],
+    }),
+    false,
+  );
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {

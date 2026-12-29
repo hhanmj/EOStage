@@ -8125,9 +8125,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setBatchDelivery(null);
                 setRowStates(new Map());
               }
-              setInlineToolResult({ ok: false, message: errMsg });
-              setTaskOutcomeNotice({ tone: "danger", text: errMsg });
-              setSearchError(errMsg);
+              if (isExplicitDownload) {
+                setInlineToolResult({ ok: false, message: errMsg });
+                setTaskOutcomeNotice({ tone: "danger", text: errMsg });
+              } else {
+                // Search errors render once in the right-hand results EmptyState card (avoid triple echo).
+                setInlineToolResult(null);
+                setTaskOutcomeNotice(null);
+                setSearchError(errMsg);
+              }
             }
             finishSearchBusy();
             return false;
@@ -16451,6 +16457,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   const { generation: _generation, ...retryRequest } = retry;
                   await executeDownloadTask(retryRequest);
                 }
+              }}
+              onOpenNetworkProxySettings={() => {
+                setSettingsCategory("network_proxy");
+                navigate("settings");
               }}
               onOpenSettings={(accountId) => {
                 const fromCompanion = Boolean(

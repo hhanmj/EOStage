@@ -692,17 +692,11 @@ export function resolveNetworkChannelForContext(
     const fromUrl = matchChannelByUrlOrHost(ctx.errorText);
     if (fromUrl) return fromUrl;
   }
-  for (const specific of [ctx.datasetId, ctx.resourceId, ctx.demSource]) {
-    const matched = matchChannelByToken(specific);
-    if (matched === "gee" || matched === "public_data") {
-      return matched;
-    }
-  }
   for (const candidate of [
-    ctx.demSource,
-    ctx.providerId,
     ctx.datasetId,
     ctx.resourceId,
+    ctx.demSource,
+    ctx.providerId,
   ]) {
     const matched = matchChannelByToken(candidate);
     if (matched) return matched;

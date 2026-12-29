@@ -677,6 +677,7 @@ export const settings = {
       comet_licsar: "全球 Sentinel-1 InSAR 干涉图、相干性与形变序列门户",
     },
     switchChannelToSystemProxyAndRetry: "切换该数据源为系统代理并重试",
+    checkNetworkProxySettings: "检查网络与代理设置",
     switchedChannelToSystemProxyToast: "已将「{channel}」切换为系统代理并正在重试",
     probeTitle: "连通性探测",
     probeDescription: "逐提供方探测各数据中心入口（按当前代理策略）。",

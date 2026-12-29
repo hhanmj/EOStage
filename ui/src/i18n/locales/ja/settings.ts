@@ -555,6 +555,7 @@ export const settings: Messages["settings"] = {
       comet_licsar: "Sentinel-1 InSAR 干渉画像・コヒーレンス・時系列ポータル",
     },
     switchChannelToSystemProxyAndRetry: "このデータソースをシステムプロキシに切り替えて再試行",
+    checkNetworkProxySettings: "ネットワークとプロキシ設定を確認",
     switchedChannelToSystemProxyToast: "「{channel}」をシステムプロキシに切り替えて再試行しています",
     probeTitle: "接続性の確認", probeDescription: "現在のプロキシポリシーで、プロバイダーごとにデータセンターの入口を確認します。",
     probing: "確認中…", testConnection: "接続をテスト", providerEndpoint: "プロバイダーのエンドポイント",

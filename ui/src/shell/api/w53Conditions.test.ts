@@ -424,16 +424,16 @@ test("W5-3a Conditions Logic - Pure Module Unit Tests", async (t) => {
       "ManualConditionsPanel must reuse AGENT_VECTOR_EXTENSIONS"
     );
 
-    // ManualConditionsPanel renders searchError prop
+    // ManualConditionsPanel declares searchError prop; SAR search errors render once in the right-hand EmptyState card (Bug #5 dedup)
     assert.match(
       panelContent,
       /searchError\?: string \| null/,
       "ManualConditionsPanel must declare searchError prop"
     );
-    assert.match(
+    assert.doesNotMatch(
       panelContent,
       /\{scientificMode === "sar" && searchError &&/,
-      "ManualConditionsPanel must render searchError for SAR mode"
+      "ManualConditionsPanel must not duplicate searchError in the left footer (right-hand EmptyState renders it once)"
     );
 
     // Group headers are accessible button elements

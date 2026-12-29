@@ -12,7 +12,7 @@ use super::{
     existing_valid_science_file_bytes, fetch_allowlisted_preview_data_url, file_dev_ino,
     filter_open_geodata_items_by_aoi, is_geodata_cancelled, is_trusted_builtin_geodata_host,
     is_trusted_stac_host, make_unique_tmp_path, open_file_readonly_nofollow,
-    read_json_response_bounded, read_text_response_bounded, safe_canonical_asset_stem,
+    read_bytes_response_bounded, read_json_response_bounded, safe_canonical_asset_stem,
     validate_and_promote_temp_file, validate_tiff_ifd_structure_from_file,
     with_geodata_cancel_scope, OpenGeodataQueryRequest, MAX_JSON_METADATA_BYTES,
     MAX_SCIENCE_DOWNLOAD_BYTES,
@@ -137,7 +137,11 @@ fn is_retryable_fetch_error(err: &str) -> bool {
     if lower.contains("http 404") || lower.contains("http 403") || lower.contains("http 401") {
         return false;
     }
-    if lower.contains("ssrf_blocked") || lower.contains("invalid_") {
+    if lower.contains("ssrf_blocked")
+        || lower.contains("invalid_")
+        || lower.contains("unexpected_content_type")
+        || lower.contains("unsupported_content_encoding")
+    {
         return false;
     }
     true
@@ -922,6 +926,48 @@ fn attach_previews_parallel(
     }
 }
 
+fn read_licsar_text_response_bounded(
+    resp: reqwest::blocking::Response,
+    max_bytes: u64,
+    context_tag: &str,
+) -> Result<String, String> {
+    if let Some(ce_raw) = resp.headers().get(reqwest::header::CONTENT_ENCODING) {
+        let ce_val = ce_raw
+            .to_str()
+            .map_err(|_| format!("{context_tag}: MALFORMED_CONTENT_ENCODING"))?;
+        let ce = ce_val.trim().to_ascii_lowercase();
+        if !ce.is_empty() && ce != "identity" {
+            return Err(format!(
+                "{context_tag}: UNSUPPORTED_CONTENT_ENCODING ({ce})"
+            ));
+        }
+    }
+    if let Some(ct_raw) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
+        let ct_val = ct_raw
+            .to_str()
+            .map_err(|_| format!("{context_tag}: MALFORMED_CONTENT_TYPE"))?;
+        let media = ct_val
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !media.is_empty()
+            && !matches!(
+                media.as_str(),
+                "text/html" | "application/xhtml+xml" | "text/plain" | "application/octet-stream"
+            )
+        {
+            return Err(format!("{context_tag}: UNEXPECTED_CONTENT_TYPE ({media})"));
+        }
+    }
+    // JASMIN Apache directory indexes return Content-Type: text/html;charset=UTF-8,
+    // which the generic read_text_response_bounded header guard rejects.
+    let buf = read_bytes_response_bounded(resp, max_bytes, context_tag, false, false)
+        .map_err(|e| e.replacen(": PAYLOAD_TOO_LARGE", ": TEXT_PAYLOAD_TOO_LARGE", 1))?;
+    String::from_utf8(buf).map_err(|e| format!("{context_tag}: TEXT_UTF8_FAILED ({e})"))
+}
+
 fn fetch_text_with_retry(
     app_data_dir: &Path,
     cancel_flag: Option<&AtomicBool>,
@@ -941,7 +987,11 @@ fn fetch_text_with_retry(
             "COMET_LICSAR_HTML",
         ) {
             Ok(r) if r.status().is_success() => {
-                match read_text_response_bounded(r, LICSAR_MAX_HTML_BYTES, "COMET_LICSAR_HTML") {
+                match read_licsar_text_response_bounded(
+                    r,
+                    LICSAR_MAX_HTML_BYTES,
+                    "COMET_LICSAR_HTML",
+                ) {
                     Ok(t) => return Ok(t),
                     Err(e) => last_e = e,
                 }
@@ -2159,5 +2209,58 @@ mod tests {
             "licsar_raw.tif",
         );
         assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn licsar_text_reader_accepts_jasmin_html_and_rejects_unsafe_types() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let spawn_once = |headers: &'static str, body: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}/public/nceo_geohazards/LiCSAR_products/62/")
+        };
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // Regression: JASMIN Apache directory index returns text/html;charset=UTF-8
+        let html_url = spawn_once(
+            "Content-Type: text/html;charset=UTF-8\r\n",
+            "<html><body><a href=\"062D_05831_131313/\">062D_05831_131313/</a></body></html>",
+        );
+        let html_resp = client.get(&html_url).send().expect("html resp");
+        let html = read_licsar_text_response_bounded(html_resp, 1024 * 1024, "COMET_LICSAR_HTML")
+            .expect("JASMIN text/html directory listing must be accepted");
+        assert!(html.contains("062D_05831_131313/"));
+
+        // Metadata -poly.txt returns text/plain
+        let txt_url = spawn_once("Content-Type: text/plain\r\n", "102.3 30.4\n105.4 32.9\n");
+        let txt_resp = client.get(&txt_url).send().expect("txt resp");
+        let txt = read_licsar_text_response_bounded(txt_resp, 1024 * 1024, "COMET_LICSAR_HTML")
+            .expect("text/plain polygon metadata must be accepted");
+        assert!(txt.contains("102.3 30.4"));
+
+        // Unsafe/unexpected types must still be rejected
+        let pdf_url = spawn_once("Content-Type: application/pdf\r\n", "%PDF-1.7");
+        let pdf_resp = client.get(&pdf_url).send().expect("pdf resp");
+        let pdf_err = read_licsar_text_response_bounded(pdf_resp, 1024 * 1024, "COMET_LICSAR_HTML")
+            .expect_err("application/pdf must be rejected");
+        assert!(pdf_err.contains("UNEXPECTED_CONTENT_TYPE"), "{pdf_err}");
+        assert!(!is_retryable_fetch_error(&pdf_err));
     }
 }

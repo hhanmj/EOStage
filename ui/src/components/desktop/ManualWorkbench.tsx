@@ -32,6 +32,7 @@ import {
   isContinentalPassSpan,
 } from "@/lib/asfFullSceneTask";
 import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
+import { isNetworkTransportFailure } from "@/shell/api/networkSettingsLogic";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
@@ -362,6 +363,7 @@ export interface ManualWorkbenchProps {
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
   onOpenSettings?: (accountId?: AccountId) => void;
+  onOpenNetworkProxySettings?: () => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -547,6 +549,7 @@ export function ManualWorkbench({
   onCloseInlineLogin,
   onSuccessInlineLogin,
   onOpenSettings,
+  onOpenNetworkProxySettings,
   onOpenCatalog,
   companionState: externalCompanionState,
   onCompanionStateChange,
@@ -640,12 +643,22 @@ export function ManualWorkbench({
       ),
     context: {
       resourceId: activeSourceView?.resource_id || activeResourceId,
-      demSource: demSource ?? null,
+      demSource:
+        scientificMode === "dem" || activeResourceId.startsWith("dem.")
+          ? (demSource ?? null)
+          : null,
       errorText: combinedSearchFailureMessage,
     },
     codes: searchFailureCodes,
     message: combinedSearchFailureMessage,
   });
+  const canCheckNetworkProxySettings =
+    !canSwitchToSystemProxyAndRetry &&
+    Boolean(onOpenNetworkProxySettings) &&
+    isNetworkTransportFailure({
+      codes: searchFailureCodes,
+      message: combinedSearchFailureMessage,
+    });
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
   const hasMoreResults = scenes.length < totalCount;
@@ -2754,7 +2767,7 @@ export function ManualWorkbench({
               <span className="whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
                 {t("mapWorkbench.results.continueBrowsing")}
               </span>
-              {canSwitchToSystemProxyAndRetry && onTriggerSearch && (
+              {canSwitchToSystemProxyAndRetry && onTriggerSearch ? (
                 <button
                   type="button"
                   data-testid="retained-search-switch-proxy-retry-btn"
@@ -2765,7 +2778,17 @@ export function ManualWorkbench({
                   <Globe className="h-3 w-3 shrink-0" />
                   <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
                 </button>
-              )}
+              ) : canCheckNetworkProxySettings && onOpenNetworkProxySettings ? (
+                <button
+                  type="button"
+                  data-testid="retained-search-check-proxy-settings-btn"
+                  onClick={onOpenNetworkProxySettings}
+                  className="h-6 shrink-0 whitespace-nowrap px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                >
+                  <Globe className="h-3 w-3 shrink-0" />
+                  <span>{t("settings.network.checkNetworkProxySettings")}</span>
+                </button>
+              ) : null}
               {onTriggerSearch && (
                 <button
                   type="button"
@@ -2891,7 +2914,14 @@ export function ManualWorkbench({
                       disabled: isSearching || switchingSearchProxy,
                       testId: "search-switch-proxy-retry-btn",
                     }
-                  : undefined
+                  : canCheckNetworkProxySettings && onOpenNetworkProxySettings
+                    ? {
+                        label: t("settings.network.checkNetworkProxySettings"),
+                        icon: <Globe aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />,
+                        onClick: onOpenNetworkProxySettings,
+                        testId: "search-check-proxy-settings-btn",
+                      }
+                    : undefined
               }
             />
           </div>

@@ -554,6 +554,7 @@ export const settings: Messages["settings"] = {
       comet_licsar: "Global Sentinel-1 InSAR interferograms, coherence & time-series portal",
     },
     switchChannelToSystemProxyAndRetry: "Switch to System Proxy & Retry",
+    checkNetworkProxySettings: "Check Network & Proxy Settings",
     switchedChannelToSystemProxyToast: "Switched {channel} to system proxy and retrying",
     probeTitle: "Connectivity probes", probeDescription: "Probe each data-center entry point by provider using the current proxy policy.",
     probing: "Probing…", testConnection: "Test connection", providerEndpoint: "Provider endpoint",
