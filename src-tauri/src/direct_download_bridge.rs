@@ -719,15 +719,19 @@ where
     let last_observed_bytes = Arc::new(AtomicU64::new(0));
     let verify_cancelled = Arc::new(AtomicBool::new(false));
     let retry_paused = Arc::new(AtomicBool::new(false));
+    // Fold `retry_paused` into `effective_cancelled` (never into `paused`) so a
+    // post-EnterVerifying retry paused during `acquire_network_slot` unwinds
+    // `HttpTransfer` cleanly with `.part` flushed/preserved instead of wedging in
+    // `HttpTransfer`'s `while paused()` spin loop.
     let effective_cancelled = {
         let verify_cancelled = Arc::clone(&verify_cancelled);
-        let cancelled_ref = &cancelled;
-        move || cancelled_ref() || verify_cancelled.load(Ordering::Acquire)
-    };
-    let effective_paused = {
         let retry_paused = Arc::clone(&retry_paused);
-        let paused_ref = &paused;
-        move || paused_ref() || retry_paused.load(Ordering::Acquire)
+        let cancelled_ref = &cancelled;
+        move || {
+            cancelled_ref()
+                || verify_cancelled.load(Ordering::Acquire)
+                || retry_paused.load(Ordering::Acquire)
+        }
     };
 
     let last_observed_for_progress = Arc::clone(&last_observed_bytes);
@@ -910,7 +914,7 @@ where
             auth,
             resign_fn,
             &effective_cancelled,
-            &effective_paused,
+            &paused,
             &mut progress_cb,
             wrapped_validator,
         ),
@@ -918,7 +922,7 @@ where
             &req,
             auth,
             &effective_cancelled,
-            &effective_paused,
+            &paused,
             &mut progress_cb,
             wrapped_validator,
         ),
@@ -934,6 +938,21 @@ where
         drop(verify_guard);
     }
     let res = match res {
+        Err(err)
+            if retry_paused.load(Ordering::Acquire)
+                && !verify_cancelled.load(Ordering::Acquire)
+                && !cancelled() =>
+        {
+            Err(DirectTransferError {
+                code: "PAUSED".to_owned(),
+                reason_zh: "下载已暂停".to_owned(),
+                retryable: true,
+                cancelled: false,
+                paused: true,
+                http_status: None,
+                bytes_written: err.bytes_written,
+            })
+        }
         Err(err) if verify_cancelled.load(Ordering::Acquire) && !err.cancelled => {
             Err(DirectTransferError {
                 code: "CANCELLED".to_owned(),
@@ -941,17 +960,6 @@ where
                 retryable: false,
                 cancelled: true,
                 paused: false,
-                http_status: None,
-                bytes_written: err.bytes_written,
-            })
-        }
-        Err(err) if retry_paused.load(Ordering::Acquire) && !err.paused && !err.cancelled => {
-            Err(DirectTransferError {
-                code: "PAUSED".to_owned(),
-                reason_zh: "下载已暂停".to_owned(),
-                retryable: false,
-                cancelled: false,
-                paused: true,
                 http_status: None,
                 bytes_written: err.bytes_written,
             })
@@ -1671,6 +1679,227 @@ mod tests {
             (0, 0),
             "no leaked or double-released slots"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enter_verifying_retry_pause_unwinds_cleanly_preserves_part_and_resumes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_ev_retry_pause_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let db_path = tmp.join("tasks.sqlite3");
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+
+        let corrupt_payload = vec![0x11u8; 8192];
+        let valid_payload = vec![0x22u8; 8192];
+        let valid_sha = sha256_hex(&valid_payload);
+
+        let recorded = service
+            .record_pending_external_download_batch(&[
+                insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "swot_l2_hr_pixc".to_owned(),
+                    provider_label: "NASA PO.DAAC".to_owned(),
+                    item_id: "RETRY_PAUSE_ITEM".to_owned(),
+                    display_name: "retry_pause.bin".to_owned(),
+                    acquisition_datetime: None,
+                    bbox: None,
+                    output_root: tmp.clone(),
+                    estimated_bytes: valid_payload.len() as u64,
+                    frequencies: Vec::new(),
+                    datasets: Vec::new(),
+                    band: None,
+                    product_level: None,
+                    cache_key: None,
+                    mosaic_adjacent_frames: false,
+                },
+            ])
+            .expect("record external download task");
+        let task_id = recorded.task_id;
+
+        // Server serves corrupt bytes on GET #1 (causing SHA-256 mismatch after
+        // EnterVerifying), then pauses the task right as GET #2 arrives so Attempt 2's
+        // `BodyStarted` hits `acquire_network_slot` while paused.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        let svc_for_srv = Arc::clone(&service);
+        let task_id_for_srv = task_id.clone();
+        let corrupt_for_srv = corrupt_payload.clone();
+        let valid_for_srv = valid_payload.clone();
+        thread::spawn(move || {
+            let mut get_idx = 0usize;
+            for stream_res in listener.incoming().take(6) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut stream, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let payload = if get_idx == 0 {
+                    &corrupt_for_srv
+                } else {
+                    &valid_for_srv
+                };
+                if !req_str.starts_with("HEAD ") && get_idx == 1 {
+                    let rev = svc_for_srv
+                        .task_overview()
+                        .expect("task overview before pause")
+                        .queue
+                        .into_iter()
+                        .find(|t| t.task_id == task_id_for_srv)
+                        .expect("task row before pause")
+                        .revision;
+                    svc_for_srv
+                        .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                            task_id: task_id_for_srv.clone(),
+                            expected_revision: rev,
+                            command: insar_core::StoreTaskCommand {
+                                kind: insar_core::TaskStateCommandKind::PauseTask,
+                                item_ids: vec![],
+                            },
+                            event_id: "evt-retry-pause-1".to_owned(),
+                            occurred_at: "2026-12-30T00:00:00Z".to_owned(),
+                        })
+                        .expect("pause task on retry GET #2");
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !req_str.starts_with("HEAD ") {
+                    let _ = stream.write_all(payload);
+                    get_idx += 1;
+                }
+                let _ = stream.flush();
+                if get_idx >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let dest = tmp.join("retry_pause.bin");
+        let staging = deterministic_staging_path_for(&dest, &task_id, "RETRY_PAUSE_ITEM");
+        let part_file = insar_download::part_path(&staging);
+        let gate = DirectBridgeSlotGate::new(1, 1);
+
+        let err = {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&service),
+                "swot_l2_hr_pixc".to_owned(),
+                task_id.clone(),
+                "RETRY_PAUSE_ITEM".to_owned(),
+                tmp.clone(),
+            );
+            download_direct_validated_with_slot_gate(
+                DirectBridgeParams {
+                    app_data_dir: &tmp,
+                    url: &format!("http://{addr}/retry_pause.bin"),
+                    dest: &dest,
+                    domain_profile: DomainProfile::Generic,
+                    max_bytes: 1024 * 1024,
+                    expected_size: Some(valid_payload.len() as u64),
+                    checksum: Some(
+                        ExpectedChecksum::new("sha256", &valid_sha).expect("valid sha256"),
+                    ),
+                    strict_part_context: false,
+                    allow_loopback: true,
+                    timeout_secs: 30,
+                    context_tag: "EV_RETRY_PAUSE_TEST",
+                    host_allowlist_fn: None,
+                    cancel_flag: None,
+                },
+                &TransferAuth::None,
+                None,
+                None,
+                None,
+                &gate,
+                &|_| {},
+                |_, _| Ok(()),
+            )
+            .expect_err("retry pause must unwind cleanly with PAUSED error")
+        };
+
+        assert!(err.paused, "expected paused=true, got {err:?}");
+        assert!(!err.cancelled, "expected cancelled=false, got {err:?}");
+        assert_eq!(err.code, "PAUSED");
+        assert_eq!(gate.snapshot(), (0, 0), "no leaked slots after retry pause");
+        assert!(
+            part_file.exists(),
+            "staging .part file must be preserved after retry pause"
+        );
+
+        // Resume the task and verify a subsequent call completes cleanly.
+        let rev_after_pause = service
+            .task_overview()
+            .expect("task overview before resume")
+            .queue
+            .into_iter()
+            .find(|t| t.task_id == task_id)
+            .expect("task row before resume")
+            .revision;
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev_after_pause,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::ResumeTask,
+                    item_ids: vec![],
+                },
+                event_id: "evt-retry-resume-1".to_owned(),
+                occurred_at: "2026-12-30T00:01:00Z".to_owned(),
+            })
+            .expect("resume task");
+
+        let addr_resume = spawn_sequence_http_server(vec![valid_payload.clone()]);
+        let done = {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&service),
+                "swot_l2_hr_pixc".to_owned(),
+                task_id,
+                "RETRY_PAUSE_ITEM".to_owned(),
+                tmp.clone(),
+            );
+            download_direct_validated_with_slot_gate(
+                DirectBridgeParams {
+                    app_data_dir: &tmp,
+                    url: &format!("http://{addr_resume}/retry_pause.bin"),
+                    dest: &dest,
+                    domain_profile: DomainProfile::Generic,
+                    max_bytes: 1024 * 1024,
+                    expected_size: Some(valid_payload.len() as u64),
+                    checksum: Some(
+                        ExpectedChecksum::new("sha256", &valid_sha).expect("valid sha256"),
+                    ),
+                    strict_part_context: false,
+                    allow_loopback: true,
+                    timeout_secs: 30,
+                    context_tag: "EV_RETRY_PAUSE_TEST",
+                    host_allowlist_fn: None,
+                    cancel_flag: None,
+                },
+                &TransferAuth::None,
+                None,
+                None,
+                None,
+                &gate,
+                &|_| {},
+                |_, _| Ok(()),
+            )
+            .expect("resumed transfer after retry pause must succeed")
+        };
+
+        assert_eq!(done.bytes_written, valid_payload.len() as u64);
+        assert_eq!(gate.snapshot(), (0, 0));
+        let _ = service.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
