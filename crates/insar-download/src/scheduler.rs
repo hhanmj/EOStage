@@ -4702,6 +4702,19 @@ pub(crate) fn notify_current_item_verifying() {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn with_verify_phase_notifier_for_test<R>(
+    notifier: impl FnMut() + 'static,
+    body: impl FnOnce() -> R,
+) -> R {
+    let previous = VERIFY_PHASE_NOTIFIER.with(|slot| slot.borrow_mut().replace(Box::new(notifier)));
+    let result = body();
+    VERIFY_PHASE_NOTIFIER.with(|slot| {
+        *slot.borrow_mut() = previous;
+    });
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schedule(
     store: &mut TaskStore,

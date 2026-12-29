@@ -10,6 +10,7 @@ EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜�
 - **行政区搜索离线优先、输入法防护与存储降级提示：** 检索中国地名（如「合肥」）时优先使用内置离线地名库而不依赖本地数据库启动；补充中文输入法组词态（IME `isComposing`）防护避免发送未上屏拼音；透传边界服务与存储降级错误上下文并补齐三语提示，同时为桌面端补齐 `dialog:allow-message` 权限。
 - **2D/3D 矩形几何投影修复：** 2D 平面（Mercator）模式下不再对矩形与多边形执行大圆测地加密以保持直线经纬边界；3D 地球（Globe）模式下对矩形东西向边界沿等纬线（平行圈）加密，消除高纬度大范围矩形的异常弧形畸变。
 - **分景明细刷新竞态修复：** 当下载分景完成导致后端任务版本单调前移时，接受更高版本快照并忽略过期旧响应，消除「分景明细刷新失败 [重试]」误报红条。
+- **凭据设置一键「登录」与标签统一：** 消除失焦自动保存与点击「登录」按钮的竞态吞点击问题，支持输入凭据后一次点击原子完成保存与在线验证，并将 CDSE、NASA Earthdata、ISRO Bhoonidhi 与 USGS M2M 主按钮统一为「登录」。
 - **下载任务创建零闪烁交接与目录回滚防护：** 在真实任务进入列表前保留已标记任务 ID 的占位卡片并在同一渲染帧原子切换（附带 10 秒安全兜底），消除任务卡片先消失再出现的闪烁与高度跳变；同时为上次确认下载目录的持久化回滚增加代次围栏，避免迟到的异步回滚覆盖用户最新选择。
 - **地图左下角图例防裁切：** 调整左下角图例容器贴合文案宽度，避免较宽的中文图例标签被截断。
 
@@ -19,7 +20,7 @@ EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜�
 - **配套 DEM / GACOS / 精密轨道覆盖最终重构 `.SAFE` 并集范围：** 扩展配套 DEM、GACOS 与精密轨道规划包络以完整覆盖最终重构 `.SAFE` 栈（含 ASF 自动补全的 ESD 邻近 Burst）的空间与时间并集，并在跨反日界线场景下于最小包裹经度空间展开后拆分为合法的 `[-180, 180]` 请求窗口。
 
 ## 体验优化
-- **下载网络槽与磁盘校验尾阶段解耦：** 在分段与单流下载完成网络传输、进入合并/校验/哈希/落盘阶段时立即释放网络并发槽并提前拉起下一景请求，显著缓解多景批量下载尾部速度骤降为 0 的停顿（任务仍严格等待全部校验完成后再标记完成）。
+- **下载网络槽与磁盘校验尾阶段解耦：** 在分段、单流及 NISAR 子集下载完成网络传输、进入合并/校验/哈希/落盘阶段时立即释放网络并发槽并提前拉起下一景请求，显著缓解多景批量下载尾部速度骤降为 0 的停顿（任务仍严格等待全部校验完成后再标记完成）。
 - **统一简洁的任务卡片标题：** 全面移除所有任务类型标题中的冗余 `(N个产品)` 后缀（同时自动清理历史任务已落盘的旧后缀），并去重标题与右侧产品类型徽章之间的重复词条。
 - **高对比度纯白研究区描边与统一青色瓦片范围显示：** 将研究区边界升级为纯白主线（`#ffffff`）配深炭灰底衬描边（`#0f172a`）并同步更新图层管理器与左下角图例色点，兼顾浅色与深色底图可读性；同时统一 XYZ 瓦片覆盖范围的青色线框样式并配套精简紧凑的图例标签（`瓦片覆盖范围`）。
 - **智能体模型选择器双卡片布局升级：** 重构模型选择器为顶部对齐的双卡片渠道切换布局，消除切换时的高度跳动；宽屏下支持悬停与点击展开渠道列表、新增「返回」操作，并配备清晰可见的 6px 滚动条。
@@ -34,6 +35,7 @@ EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror
 - **Offline-first boundary search, IME guard, and store-downgrade clarity:** Consulted the bundled China gazetteer before opening the local task store so domestic city searches work independently of store initialization, guarded `onChange` queries during IME composition, preserved diagnostic context with trilingual messages for boundary provider and newer-schema database errors, and added `dialog:allow-message` ACL permission.
 - **2D/3D rectangle geometry fix:** Skipped great-circle geodesic densification in 2D Mercator mode so rectangles and polygons keep straight edges, and densified east-west rectangle edges along constant-latitude parallels in 3D globe mode to prevent bowing distortion.
 - **Scene detail refresh race fix:** Accepted monotonic forward revisions when a burst or scene completes mid-flight and silently ignored strictly older responses, eliminating spurious scene-detail refresh failure banners.
+- **One-click account Sign in and label unification:** Fixed the blur auto-save race that swallowed the first click on primary account buttons so typing credentials and clicking once atomically saves and verifies online, and unified CDSE, NASA Earthdata, ISRO Bhoonidhi, and USGS M2M primary buttons to `Sign in`.
 - **Zero-flicker download card handoff and directory rollback fence:** Held `createdTaskId`-stamped placeholder cards until reconciliation atomically swaps in the real task row (with a 10-second safety fallback), aligned compact placeholder sizing, and added an epoch fence to last-download-directory rollback writes so late failures cannot overwrite newer selections.
 - **Bottom-left map legend label clipping:** Tightened the bottom-left legend container to hug content so wide localized legend labels are no longer clipped.
 
@@ -43,7 +45,7 @@ EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror
 - **Full-union companion DEM / GACOS / Orbit planning envelopes:** Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial and temporal union of the final reconstructed `.SAFE` stack (including ASF-added ESD neighbors) and wrapped antimeridian AOIs cleanly back into valid `[-180, 180]` capability windows.
 
 ## Improvements
-- **Decoupled download network slots from disk verification:** Released the active network transfer slot as soon as bytes finish and an item enters the merge/verify/hash/promote tail phase (with bounded verifying accounting) so queued scenes start immediately while task completion still waits for verification to finish.
+- **Decoupled download network slots from disk verification:** Released the active network transfer slot as soon as remote bytes finish (including NISAR subset transfers) and an item enters the merge/verify/hash/promote tail phase so queued scenes start immediately while task completion still waits for verification to finish.
 - **Unified deduplicated task card titles:** Removed redundant `(N products)` suffixes across all task types (and stripped legacy persisted suffixes on render) and deduplicated trailing product tokens that duplicate the adjacent product pill.
 - **High-contrast white AOI outline with dark casing and unified cyan XYZ tile extent:** Upgraded AOI outlines to pure white (`#ffffff`) over deep charcoal casing (`#0f172a`) with matching layer-manager and legend swatches, unified the cyan XYZ tile coverage extent styling, and paired it with a compact, tight legend label (`Tile coverage extent`).
 - **Dual-card assistant model picker layout:** Reworked the model picker into a top-aligned dual-card provider switching layout with zero-jump height stability, hover/click expansion on wide screens, a Back control, and a visible 6px scrollbar.

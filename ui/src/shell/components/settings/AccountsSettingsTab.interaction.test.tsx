@@ -1295,11 +1295,11 @@ test("Platform-tier silent account monitoring: static local hydrates once, sessi
   assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
   assert.equal(bhoonidhiProbeCalls, 0);
 
-  // 5. Only an explicit manual click on Bhoonidhi Verify calls checkBhoonidhiAuth once.
+  // 5. Only an explicit manual click on Bhoonidhi Sign in calls checkBhoonidhiAuth once.
   const bhoonidhiCard3 = mount3.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
   fireEvent.click(within(bhoonidhiCard3).getByRole("button", { name: "管理" }));
   const manualVerifyBtn = await waitFor(() => {
-    const btn = within(bhoonidhiCard3).getByRole("button", { name: /验证|Verify/ }) as HTMLButtonElement;
+    const btn = within(bhoonidhiCard3).getByRole("button", { name: /登录|Sign in|Log in/ }) as HTMLButtonElement;
     assert.equal(btn.disabled, false);
     return btn;
   });

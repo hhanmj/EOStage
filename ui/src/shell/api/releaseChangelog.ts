@@ -47,6 +47,7 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
           "中国行政区搜索优先使用内置离线地名库，补充中文输入法组词态防护、数据库降级与边界服务三语错误提示，并补齐桌面端 dialog:allow-message 权限。",
           "修复 2D 模式下矩形/多边形大圆弧形加密畸变，3D 地球下矩形东西边改沿等纬线加密以保持标准经纬矩形。",
           "修复分景完成导致任务版本前移时误报「分景明细刷新失败」的问题，并实现下载占位卡片到真实任务的零闪烁原子交接。",
+          "修复凭据设置失焦自动保存吞掉首次点击的问题，支持输入后一键「登录」（原子保存并验证），并统一 CDSE、Earthdata、Bhoonidhi 与 USGS 主按钮为「登录」。",
           "修复下载目录记忆在异步回滚时可能覆盖用户最新选择的问题，并避免地图左下角宽中文图例标签被裁切。",
         ],
         itemsEn: [
@@ -54,6 +55,7 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
           "Consulted the bundled China gazetteer before opening the task store, added IME composition guards, localized boundary and newer-schema store errors, and added dialog:allow-message ACL.",
           "Fixed great-circle bowing in 2D Mercator rectangles/polygons and densified 3D globe rectangle east-west edges along constant-latitude parallels.",
           "Fixed spurious scene-detail refresh failure banners on monotonic revision advances and enabled zero-flicker atomic handoff from placeholder cards to real task rows.",
+          "Fixed the blur auto-save race that swallowed the first click on account panels so clicking once saves and verifies atomically, unifying CDSE, Earthdata, Bhoonidhi, and USGS buttons to Sign in.",
           "Fixed download-directory persistence rollbacks overwriting newer user selections and prevented wide localized map legend labels from clipping.",
         ],
         itemsJa: [
@@ -61,6 +63,7 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
           "中国行政区の検索で内蔵オフライン地名辞書を優先し、IME 変換中ガード、境界サービスおよび新スキーマ DB の多言語エラー表示、dialog:allow-message 権限を追加しました。",
           "2D 平面での大圏曲線による矩形・ポリゴンの歪みを修正し、3D 地球では矩形の東西辺を等緯度線に沿って細分化するようにしました。",
           "シーン完了によるリビジョン進行時の誤った「詳細更新失敗」バナーを解消し、仮カードから実タスク行へのちらつきゼロ切り替えを実装しました。",
+          "認証設定のフォーカス外れ自動保存が初回クリックを吸収する問題を修正し、1 クリックで保存と検証を連続実行できるよう改善するとともに、CDSE・Earthdata・Bhoonidhi・USGS の主ボタンを「ログイン」に統一しました。",
           "ダウンロード先記憶の非同期ロールバックが新しい選択を上書きする問題と、地図左下の長い凡例ラベルが切れる問題を修正しました。",
         ],
       },
@@ -85,19 +88,19 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "improvements",
         items: [
-          "解耦下载网络并发槽与磁盘校验/合并/哈希尾阶段，缓解多景批量下载尾部速度骤降为 0 的停顿。",
+          "解耦下载网络并发槽与磁盘校验/合并/哈希尾阶段（含 NISAR 子集下载），缓解多景批量下载尾部速度骤降为 0 的停顿。",
           "统一移除所有任务类型标题中的冗余 (N个产品) 后缀（含历史任务），并去重标题与右侧产品徽章的重复词条。",
           "升级智能体模型选择器为顶部对齐的双卡片渠道切换布局（零跳动高度、宽屏悬停/点击展开、返回操作与 6px 可见滚动条）。",
           "研究区边界升级为纯白主线配深炭灰底衬描边并同步更新图例色点，统一青色 XYZ 瓦片覆盖范围样式与紧凑图例标签。",
         ],
         itemsEn: [
-          "Decoupled download network slots from the disk merge/verify/hash/promote tail phase to reduce end-of-file speed drops to 0.",
+          "Decoupled download network slots from the disk merge/verify/hash/promote tail phase (including NISAR subset transfers) to reduce end-of-file speed drops to 0.",
           "Removed redundant (N products) suffixes from all task card titles (including historical tasks) and deduplicated tokens shared with the product pill.",
           "Upgraded the assistant model picker to a top-aligned dual-card provider switching layout with zero-jump stability, wide-screen hover/click expansion, a Back control, and a visible 6px scrollbar.",
           "Upgraded AOI outlines to pure white over deep charcoal casing with synced legend swatches, and unified the cyan XYZ tile coverage extent style with a compact legend.",
         ],
         itemsJa: [
-          "ダウンロードのネットワーク枠とディスク検証・結合・ハッシュ処理を切り離し、末尾での速度 0 停滞を緩和しました。",
+          "ダウンロードのネットワーク枠とディスク検証・結合・ハッシュ処理（NISAR サブセット含む）を切り離し、末尾での速度 0 停滞を緩和しました。",
           "すべてのタスクカードタイトルから冗長な件数サフィックスを削除（過去タスク含む）し、右側の製品バッジと重複する語句を整理しました。",
           "アシスタントのモデル選択を上揃えのデュアルカード切替レイアウトに刷新し、高さの揺れ解消、ワイド画面でのホバー/クリック展開、戻る操作、6px の視認しやすいスクロールバーを備えました。",
           "解析領域アウトラインを白線と濃炭色の縁取りに強化して凡例色点を同期し、XYZ タイル範囲を統一シアン表示とコンパクトな凡例に整えました。",

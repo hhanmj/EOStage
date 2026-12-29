@@ -6,7 +6,7 @@ export const accounts: Messages["accounts"] = {
   username: "Username",
   password: "Password",
   otp: "One-time code (optional)",
-  login: "Log in",
+  login: "Sign in",
   verify: "Verify",
   verifying: "Verifying…",
   clear: "Clear",

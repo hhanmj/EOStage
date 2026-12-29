@@ -59,7 +59,7 @@ test("Earthdata token auto-saves after a short pause and verification calls the 
   const fixture = createAccountSettingsFixture();
   registerTestDesktopShellBridge(fixture.bridge);
   const view = render(<DesktopEarthdataAccountPanel />);
-  const initialVerify = view.getByRole("button", { name: "验证" }) as HTMLButtonElement;
+  const initialVerify = view.getByRole("button", { name: "登录" }) as HTMLButtonElement;
   await waitFor(() => assert.equal(initialVerify.disabled, false));
   fireEvent.click(view.getByRole("button", { name: "Token" }));
   await setupUser().type(view.getByLabelText("Earthdata Token"), "synthetic-token");
@@ -76,7 +76,7 @@ test("Earthdata token auto-saves after a short pause and verification calls the 
   );
   assert.equal(fixture.state.writes, 1);
   const verify = await waitFor(() => {
-    const button = view.getByRole("button", { name: "验证" }) as HTMLButtonElement;
+    const button = view.getByRole("button", { name: "登录" }) as HTMLButtonElement;
     assert.equal(button.disabled, false);
     return button;
   });
@@ -122,7 +122,7 @@ test("Earthdata reports detected netrc validity and keeps the replacement form v
   const view = render(<DesktopEarthdataAccountPanel />);
   await view.findByText("已检测到本机 .netrc 凭据");
   assert.ok(view.getByLabelText("Earthdata Token"));
-  fireEvent.click(view.getByRole("button", { name: "验证" }));
+  fireEvent.click(view.getByRole("button", { name: "登录" }));
 });
 
 test("Saved credential inputs display masked placeholder, keep-blank notice, and toggle reveal", async () => {
@@ -186,7 +186,7 @@ test("Earthdata unknown/unavailable probes do not block catalog sources while in
   registerTestDesktopShellBridge(fixture.bridge);
   const view = render(<DesktopEarthdataAccountPanel />);
   const verifyBtn = await waitFor(() => {
-    const btn = view.getByRole("button", { name: "验证" }) as HTMLButtonElement;
+    const btn = view.getByRole("button", { name: "登录" }) as HTMLButtonElement;
     assert.equal(btn.disabled, false);
     return btn;
   });
@@ -228,7 +228,7 @@ test("CDSE, USGS, Bhoonidhi, and Earthdata panels keep inline feedback on the ac
           error: "ISRO Bhoonidhi Portal verification failed with a very long diagnostic message",
         });
       },
-      verifyButtonName: /验证|Verify/,
+      verifyButtonName: /登录|Sign in|Log in/,
       errorText: "ISRO Bhoonidhi Portal verification failed with a very long diagnostic message",
     },
     {
@@ -273,7 +273,7 @@ test("CDSE, USGS, Bhoonidhi, and Earthdata panels keep inline feedback on the ac
           error: "Earthdata token unauthorized",
         });
       },
-      verifyButtonName: /验证|Verify/,
+      verifyButtonName: /登录|Sign in|Log in/,
       errorText: "Earthdata token unauthorized",
     },
   ];
@@ -312,6 +312,85 @@ test("CDSE, USGS, Bhoonidhi, and Earthdata panels keep inline feedback on the ac
       `${scenario.name} feedback must truncate cleanly`,
     );
     assert.equal(feedbackEl.getAttribute("title"), renderedText);
+
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Typing credentials and clicking 登录 once saves and verifies without swallowing the first click (CDSE & Bhoonidhi)", async () => {
+  const cases = [
+    {
+      name: "CDSE",
+      provider: "cdse",
+      renderPanel: () => <DesktopCdseAccountPanel />,
+      userLabel: "CDSE 用户名",
+      pwdLabel: "CDSE 密码",
+      userKey: "cdse_username",
+      pwdKey: "cdse_password",
+    },
+    {
+      name: "Bhoonidhi",
+      provider: "bhoonidhi",
+      renderPanel: () => <DesktopBhoonidhiAccountPanel />,
+      userLabel: "Bhoonidhi 用户名",
+      pwdLabel: "Bhoonidhi 密码",
+      userKey: "bhoonidhi_username",
+      pwdKey: "bhoonidhi_password",
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    const fixture = createAccountSettingsFixture();
+    // Simulate unconfigured fresh account and slow async save triggered by blur on mousedown.
+    let resolveSave!: () => void;
+    const origSaveCdse = fixture.bridge.credentials!.saveCdseLogin;
+    const origSaveBhoonidhi = fixture.bridge.credentials!.saveBhoonidhiLogin;
+    if (scenario.provider === "cdse") {
+      fixture.values.delete("cdse_username");
+      fixture.values.delete("cdse_password");
+      fixture.bridge.credentials!.saveCdseLogin = async (u, p) => {
+        await new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        });
+        return origSaveCdse(u, p);
+      };
+    } else {
+      fixture.values.delete("bhoonidhi_username");
+      fixture.values.delete("bhoonidhi_password");
+      fixture.bridge.credentials!.saveBhoonidhiLogin = async (u, p) => {
+        await new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        });
+        return origSaveBhoonidhi(u, p);
+      };
+    }
+    registerTestDesktopShellBridge(fixture.bridge);
+
+    const view = render(scenario.renderPanel());
+    const user = setupUser();
+    const userInput = view.getByLabelText(scenario.userLabel) as HTMLInputElement;
+    const pwdInput = view.getByLabelText(scenario.pwdLabel) as HTMLInputElement;
+    await user.type(userInput, "new-account");
+    await user.type(pwdInput, "new-secret");
+
+    const loginBtn = view.getByRole("button", { name: "登录" }) as HTMLButtonElement;
+    assert.equal(loginBtn.disabled, false, `${scenario.name} 登录 button must be enabled for a complete draft`);
+
+    // Simulate real mouse sequence: mousedown triggers input blur -> in-flight save,
+    // followed immediately by click on the same button before save resolves.
+    fireEvent.blur(pwdInput);
+    assert.equal(loginBtn.disabled, false, `${scenario.name} 登录 button must NOT disable during blur auto-save`);
+    fireEvent.click(loginBtn);
+
+    await waitFor(() => assert.ok(typeof resolveSave === "function", `${scenario.name} save must start`));
+    resolveSave();
+
+    await view.findByText("账号有效", undefined, { timeout: 2000 });
+    assert.equal(fixture.state.writes, 1, `${scenario.name} must save exactly once`);
+    assert.equal(fixture.values.get(scenario.userKey), "new-account");
+    assert.equal(fixture.values.get(scenario.pwdKey), "new-secret");
+    assert.deepEqual(fixture.state.checks, [scenario.provider], `${scenario.name} must verify on the first click`);
 
     cleanup();
     clearTestDesktopShellBridge();

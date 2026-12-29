@@ -454,7 +454,7 @@ const NISAR_SUBSET_PLANNING_WORKSPACE_CHECKPOINT_V2_SCHEMA_VERSION: u32 = 3;
 const NISAR_SUBSET_PHYSICAL_MAX_DATASETS: usize = 32;
 const NISAR_SUBSET_PHYSICAL_MAX_WINDOWS: usize = 256;
 const NISAR_SUBSET_PHYSICAL_MAX_DEPENDENCY_RANGES: usize = 8_192;
-const NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2: usize = 8_192;
+const NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2: usize = 32_768;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -832,9 +832,10 @@ impl NisarSubsetPhysicalExecutionPlanV2 {
         self.execution_transfer_ranges()?
             .iter()
             .try_fold(0_u64, |total, range| {
-                total
-                    .checked_add(range.len()?)
-                    .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)
+                total.checked_add(range.len()?).ok_or_else(|| {
+                    set_nisar_v2_planning_diagnostic("execution_transfer_bytes_overflow");
+                    NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                })
             })
     }
 
@@ -6251,7 +6252,10 @@ fn total_request_limit_v2(
         NisarScienceRoot::Lsar => Ok(NISAR_LIVE_MAX_REQUESTS),
         NisarScienceRoot::Ssar => NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2
             .checked_add(NISAR_LIVE_MAX_REQUESTS)
-            .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded),
+            .ok_or_else(|| {
+                set_nisar_v2_planning_diagnostic("ssar_request_limit_overflow");
+                NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+            }),
     }
 }
 const NISAR_SSAR_V1_DEFAULT_INDEXED_STORAGE_K_V2: usize = 32;
@@ -8652,26 +8656,34 @@ fn build_physical_execution_plan_v2(
     )?;
     let estimated_science_response_bytes =
         science_ranges.iter().try_fold(0_u64, |total, range| {
-            total
-                .checked_add(range.len()?)
-                .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)
+            total.checked_add(range.len()?).ok_or_else(|| {
+                set_nisar_v2_planning_diagnostic("science_range_bytes_overflow");
+                NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+            })
         })?;
     let estimated_execution_transfer_response_bytes =
         execution_transfer_ranges
             .iter()
             .try_fold(0_u64, |total, range| {
-                total
-                    .checked_add(range.len()?)
-                    .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)
+                total.checked_add(range.len()?).ok_or_else(|| {
+                    set_nisar_v2_planning_diagnostic("execution_transfer_bytes_overflow");
+                    NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                })
             })?;
     let combined_planning_request_count = statistics
         .total_planning_request_count()
         .checked_add(statistics.charged_failure_requests())
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            set_nisar_v2_planning_diagnostic("planning_request_count_overflow");
+            NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+        })?;
     let combined_planning_response_body_bytes = statistics
         .total_planning_response_body_bytes()
         .checked_add(statistics.charged_failure_response_bytes())
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            set_nisar_v2_planning_diagnostic("planning_response_bytes_overflow");
+            NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+        })?;
     let combined_budget = project_combined_budget_with_policy_v2(
         combined_planning_request_count,
         combined_planning_response_body_bytes,
@@ -9122,6 +9134,11 @@ fn canonicalize_physical_candidates_v2(
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
         }
         if end_exclusive - start > NISAR_LIVE_MAX_RESPONSE_BODY_BYTES {
+            set_nisar_v2_planning_diagnostic(format!(
+                "single_range_span_exceeded span_bytes={} limit={}",
+                end_exclusive - start,
+                NISAR_LIVE_MAX_RESPONSE_BODY_BYTES
+            ));
             return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
         }
         grouped
@@ -9130,6 +9147,11 @@ fn canonicalize_physical_candidates_v2(
             .push(owner);
     }
     if grouped.len() > maximum_ranges {
+        set_nisar_v2_planning_diagnostic(format!(
+            "range_count_exceeded range_count={} limit={}",
+            grouped.len(),
+            maximum_ranges
+        ));
         return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
     }
     let keys = grouped.keys().copied().collect::<Vec<_>>();
@@ -9373,10 +9395,22 @@ fn project_combined_budget_with_policy_v2(
     )?;
     let remaining_science_request_count = max_request_count
         .checked_sub(planning_request_count)
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            set_nisar_v2_planning_diagnostic(format!(
+                "planning_requests_exceeded planning_requests={} max_requests={}",
+                planning_request_count, max_request_count
+            ));
+            NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+        })?;
     let remaining_science_response_body_bytes = max_response_body_bytes
         .checked_sub(planning_response_body_bytes)
-        .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+        .ok_or_else(|| {
+            set_nisar_v2_planning_diagnostic(format!(
+                "planning_bytes_exceeded planning_bytes={} max_bytes={}",
+                planning_response_body_bytes, max_response_body_bytes
+            ));
+            NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+        })?;
     let max_science_request_count = match budget_policy {
         Some(
             NisarSubsetCombinedBudgetPolicyV2::PhysicalExecutionUnionV1
@@ -9388,6 +9422,13 @@ fn project_combined_budget_with_policy_v2(
         || science_request_count > remaining_science_request_count
         || science_response_body_bytes > remaining_science_response_body_bytes
     {
+        set_nisar_v2_planning_diagnostic(format!(
+            "science_budget_exceeded science_requests={} max_science_requests={} science_bytes={} remaining_bytes={}",
+            science_request_count,
+            max_science_request_count,
+            science_response_body_bytes,
+            remaining_science_response_body_bytes
+        ));
         return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
     }
     Ok(NisarSubsetCombinedBudgetProjectionV2 {
@@ -9415,11 +9456,26 @@ fn combined_budget_limits_v2(
 ) -> Result<(u64, u64), NisarSubsetPlanningErrorV2> {
     match budget_policy {
         Some(policy) => {
-            if science_request_count == 0
-                || science_request_count > NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64
-                || science_response_body_bytes == 0
-                || science_response_body_bytes > source_size
-            {
+            if science_request_count == 0 {
+                set_nisar_v2_planning_diagnostic("science_requests_zero");
+                return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+            }
+            if science_request_count > NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2 as u64 {
+                set_nisar_v2_planning_diagnostic(format!(
+                    "science_range_count_exceeded science_requests={} limit={}",
+                    science_request_count, NISAR_SUBSET_PHYSICAL_MAX_EXECUTION_RANGES_V2
+                ));
+                return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+            }
+            if science_response_body_bytes == 0 {
+                set_nisar_v2_planning_diagnostic("science_bytes_zero");
+                return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
+            }
+            if science_response_body_bytes > source_size {
+                set_nisar_v2_planning_diagnostic(format!(
+                    "science_bytes_exceed_source science_bytes={} source_size={}",
+                    science_response_body_bytes, source_size
+                ));
                 return Err(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded);
             }
             let request_multiplier = match policy {
@@ -9430,23 +9486,36 @@ fn combined_budget_limits_v2(
             };
             let science_request_budget = science_request_count
                 .checked_mul(request_multiplier)
-                .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
-            let science_response_body_budget = science_response_body_bytes
-                .checked_mul(2)
-                .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?;
+                .ok_or_else(|| {
+                    set_nisar_v2_planning_diagnostic("science_request_budget_overflow");
+                    NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                })?;
+            let science_response_body_budget =
+                science_response_body_bytes.checked_mul(2).ok_or_else(|| {
+                    set_nisar_v2_planning_diagnostic("science_byte_budget_overflow");
+                    NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                })?;
             Ok((
                 planning_request_count
                     .checked_add(science_request_budget)
-                    .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?,
+                    .ok_or_else(|| {
+                        set_nisar_v2_planning_diagnostic("combined_request_overflow");
+                        NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                    })?,
                 planning_response_body_bytes
                     .checked_add(science_response_body_budget)
-                    .ok_or(NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?,
+                    .ok_or_else(|| {
+                        set_nisar_v2_planning_diagnostic("combined_byte_overflow");
+                        NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+                    })?,
             ))
         }
         None => Ok((
             legacy_max_request_count,
-            nisar_live_budget_response_limit(source_size)
-                .map_err(|_| NisarSubsetPlanningErrorV2::CombinedBudgetExceeded)?,
+            nisar_live_budget_response_limit(source_size).map_err(|_| {
+                set_nisar_v2_planning_diagnostic("legacy_response_limit_failed");
+                NisarSubsetPlanningErrorV2::CombinedBudgetExceeded
+            })?,
         )),
     }
 }
