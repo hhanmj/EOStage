@@ -1662,3 +1662,60 @@ test("OpenTopography & GACOS expose explicit Save buttons, validate GACOS email 
     assert.deepEqual(savedOtgKeys, ["otg-key-explicit-123", "otg-key-flushed-on-esc"]);
   });
 });
+
+test("blurring GACOS email before unmount still executes onSaved, refreshes snapshot cache, and dispatches credentials-changed", async () => {
+  const fixture = createAccountSettingsFixture();
+  let resolveGacosSave: ((value: { ok: boolean }) => void) | null = null;
+  const savedEmails: string[] = [];
+  fixture.bridge.credentials!.saveGacosEmail = (email: string) =>
+    new Promise((resolve) => {
+      savedEmails.push(email);
+      fixture.values.set("gacos_email", email);
+      resolveGacosSave = resolve;
+    });
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const changedAccounts: string[] = [];
+  const onChanged = (event: Event) => {
+    const detail = (event as CustomEvent<{ accountId?: string }>).detail;
+    if (detail?.accountId) changedAccounts.push(detail.accountId);
+  };
+  window.addEventListener("eostage:credentials-changed", onChanged);
+  try {
+    const view = render(<AccountsSettingsTab />);
+    const gacosCard = view.container.querySelector("#account-card-gacos") as HTMLElement;
+    fireEvent.click(gacosCard.querySelector("button") as HTMLButtonElement);
+    const gacosInput = gacosCard.querySelector("#gacos-email") as HTMLInputElement;
+
+    // Type a valid email and blur to start an in-flight saveNow()
+    fireEvent.change(gacosInput, { target: { value: "blur-race@geo.edu.cn" } });
+    fireEvent.blur(gacosInput);
+    await waitFor(() => {
+      assert.deepEqual(savedEmails, ["blur-race@geo.edu.cn"]);
+      assert.ok(resolveGacosSave !== null);
+    });
+
+    // Immediately unmount (e.g., user hits Esc while IPC save is still in flight)
+    view.unmount();
+
+    // Now resolve the in-flight save IPC after unmount
+    resolveGacosSave!({ ok: true });
+    await waitFor(() => {
+      assert.ok(
+        changedAccounts.includes("gacos"),
+        "onSaved must still dispatch eostage:credentials-changed when save finishes after unmount",
+      );
+    });
+
+    // Remounting AccountsSettingsTab immediately reflects the saved GACOS email from cache
+    const remounted = render(<AccountsSettingsTab />);
+    const remountedGacosCard = remounted.container.querySelector("#account-card-gacos") as HTMLElement;
+    fireEvent.click(remountedGacosCard.querySelector("button") as HTMLButtonElement);
+    const remountedInput = remountedGacosCard.querySelector("#gacos-email") as HTMLInputElement;
+    await waitFor(() => {
+      assert.equal(remountedInput.value, "blur-race@geo.edu.cn");
+    });
+  } finally {
+    window.removeEventListener("eostage:credentials-changed", onChanged);
+  }
+});

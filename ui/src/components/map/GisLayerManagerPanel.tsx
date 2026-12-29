@@ -313,7 +313,12 @@ function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecor
     legend: record.legend,
     source: {
       bbox,
-      imageUrl: spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow" ? spec.imageUrl : null,
+      imageUrl:
+        spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
+          ? spec.imageUrl
+          : spec.renderKind === "raster_tiles"
+            ? (spec.previewDataUrl ?? null)
+            : null,
       tileUrlTemplate: spec.renderKind === "raster_tiles" ? spec.tileUrlTemplate : null,
       geojson: isVector ? (spec.data as Record<string, unknown>) : null,
     },
@@ -846,11 +851,17 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       if (!id) return null;
       const storeRow = workspace.layersById[id];
       if (storeRow?.source.geeLayerId) return storeRow.source.geeLayerId;
-      if (registryBucket.layersById[id]) return id;
+      if (!storeRow && registryBucket.layersById[id]) return id;
       return null;
     };
     const leftId = resolveBackendSwipeId(nextLeftId);
     const rightId = resolveBackendSwipeId(nextRightId);
+    // Never call onSwipeGeeChange with a nullified non-GEE slot (e.g. preview:*
+    // or geodata:active), because setGeeSwipeState writes back into workspace.swipe
+    // and would clobber the non-GEE slot.
+    if ((nextLeftId && !leftId) || (nextRightId && !rightId)) {
+      return;
+    }
     props.onSwipeGeeChange?.({
       enabled: Boolean(leftId && rightId && leftId !== rightId),
       leftLayerId: leftId,
@@ -976,9 +987,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         : layerId && effectiveSwipeRightId === layerId
           ? null
           : effectiveSwipeRightId;
-    const isRegistryNativeTarget = Boolean(
-      layerId && !workspace.layersById[layerId] && registryBucket.layersById[layerId],
-    );
+    const isRegistryNativeId = (id: string | null): boolean =>
+      Boolean(id && !workspace.layersById[id] && registryBucket.layersById[id]);
+    const isRegistryNativeTarget = isRegistryNativeId(layerId);
     const toRegSlot = (id: string | null): string | null => {
       if (!id) return null;
       if (id.startsWith("gee:")) return id.slice("gee:".length);
@@ -989,6 +1000,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       isRegistryNativeTarget ||
       (!layerId && !workspace.swipe.leftLayerId && !workspace.swipe.rightLayerId)
     ) {
+      // Clear any store-side slot on the side being replaced so workspace.swipe
+      // never shadows the newly selected registry-native layer.
+      if (side === "left" && workspace.swipe.leftLayerId) {
+        assignSwipeSlot(props.workspaceId, "left", null);
+      } else if (side === "right" && workspace.swipe.rightLayerId) {
+        assignSwipeSlot(props.workspaceId, "right", null);
+      }
       const regLeft = toRegSlot(nextLeft);
       const regRight = toRegSlot(nextRight);
       setRegistrySwipeState(props.workspaceId, {
@@ -999,19 +1017,32 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       });
     } else {
       assignSwipeSlot(props.workspaceId, side, layerId);
+      // Preserve an opposite registry-native slot that mirrorSwipeToRegistry
+      // cannot see inside workspace.swipe.
+      if (
+        isRegistryNativeId(nextLeft) ||
+        isRegistryNativeId(nextRight) ||
+        (layerId === null && (registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId))
+      ) {
+        const regLeft = toRegSlot(nextLeft);
+        const regRight = toRegSlot(nextRight);
+        setRegistrySwipeState(props.workspaceId, {
+          enabled: Boolean(regLeft && regRight && regLeft !== regRight),
+          leftLayerId: regLeft,
+          rightLayerId: regRight,
+          positionPct: effectiveSwipePos,
+        });
+      }
     }
     syncGeeSwipeIfApplicable(nextLeft, nextRight, effectiveSwipePos);
   };
 
   const handleSwipePos = (positionPct: number) => {
+    const prevRegSwipe = registryBucket.swipe;
     setSwipePosition(props.workspaceId, positionPct);
-    if (
-      !workspace.swipe.leftLayerId &&
-      !workspace.swipe.rightLayerId &&
-      (registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId)
-    ) {
+    if (prevRegSwipe.leftLayerId || prevRegSwipe.rightLayerId) {
       setRegistrySwipeState(props.workspaceId, {
-        ...registryBucket.swipe,
+        ...prevRegSwipe,
         positionPct,
       });
     }
@@ -1997,7 +2028,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 props.swipeSupported &&
                 Boolean(
                   layer.source.tileUrlTemplate ||
-                    layer.source.imageUrl ||
+                    (layer.source.imageUrl && layer.source.bbox) ||
                     layer.source.geeLayerId,
                 ) &&
                 layer.capabilities.flat && (

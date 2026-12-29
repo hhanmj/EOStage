@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, HardDrive, Loader2, Settings2, X } from "lucide-react";
 import { useI18n } from "@/i18n";
-import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import {
+  cancelRuntimeComponentInstall,
   fetchExtensionRegistry,
   getRuntimeComponents,
   installRuntimeComponent,
@@ -83,16 +83,6 @@ function isInstallCancelledError(err: unknown): boolean {
   return false;
 }
 
-async function defaultCancelRuntimeComponentInstall(componentId?: string): Promise<unknown> {
-  const appBridge = getDesktopShellBridge()?.application as
-    | { cancelRuntimeComponentInstall?: (id?: string) => Promise<unknown> }
-    | undefined;
-  if (typeof appBridge?.cancelRuntimeComponentInstall === "function") {
-    return await appBridge.cancelRuntimeComponentInstall(componentId);
-  }
-  return { ok: true, cancelled: false, component_id: componentId ?? null };
-}
-
 export function RuntimeComponentPromptModal({
   open,
   missingComponents,
@@ -122,7 +112,7 @@ export function RuntimeComponentPromptModal({
   const fetchReg = fetchRegistryOverride ?? fetchExtensionRegistry;
   const getRuntime = getRuntimeComponentsOverride ?? getRuntimeComponents;
   const runInstall = installRuntimeComponentOverride ?? installRuntimeComponent;
-  const runCancel = cancelRuntimeComponentInstallOverride ?? defaultCancelRuntimeComponentInstall;
+  const runCancel = cancelRuntimeComponentInstallOverride ?? cancelRuntimeComponentInstall;
 
   useEffect(() => {
     if (!open) return;

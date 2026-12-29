@@ -100,19 +100,25 @@ export function useAutoSaveDraft({
     const run = (async (): Promise<SaveResult> => {
       try {
         const result = await current.save();
-        if (!mounted.current || generation.current !== ticket) return result;
+        if (generation.current !== ticket) return result;
         if (!result.ok) {
-          setSavedNoticeVisible(false);
-          setState({ status: "error", error: formatBridgeErrorValue(result) });
+          if (mounted.current) {
+            setSavedNoticeVisible(false);
+            setState({ status: "error", error: formatBridgeErrorValue(result) });
+          }
           return result;
         }
         lastSavedDraft.current = current.draftKey;
-        setState({ status: "saved", error: null });
-        setSavedNoticeVisible(true);
-        noticeTimer.current = setTimeout(() => {
-          noticeTimer.current = null;
-          if (mounted.current) setSavedNoticeVisible(false);
-        }, ACCOUNT_SAVED_NOTICE_DURATION_MS);
+        if (mounted.current) {
+          setState({ status: "saved", error: null });
+          setSavedNoticeVisible(true);
+          noticeTimer.current = setTimeout(() => {
+            noticeTimer.current = null;
+            if (mounted.current) setSavedNoticeVisible(false);
+          }, ACCOUNT_SAVED_NOTICE_DURATION_MS);
+        }
+        // Always propagate cache refresh & credential-change notifications even
+        // if the component unmounted (e.g., blur immediately followed by Esc).
         await current.onSaved?.();
         return result;
       } catch (error) {

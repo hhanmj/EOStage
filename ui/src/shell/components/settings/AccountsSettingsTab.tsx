@@ -1242,8 +1242,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       return credentials ? credentials.saveOpentopographyKey(otgKey.trim()) : { ok: false, error: t("settings.accounts.credentialUnsupported") };
     },
     onSaved: async () => {
-      setOtgDraftVisible(false);
-      setOtgError(null);
+      if (accountsMountedRef.current) {
+        setOtgDraftVisible(false);
+        setOtgError(null);
+      }
       await loadStatuses(true);
       dispatchCredentialsChangedEvent("opentopography");
     },
@@ -1256,8 +1258,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       return credentials ? credentials.saveGacosEmail(gacosEmail.trim()) : { ok: false, error: t("settings.accounts.credentialUnsupported") };
     },
     onSaved: async () => {
-      setGacosDirty(false);
-      setGacosError(null);
+      if (accountsMountedRef.current) {
+        setGacosDirty(false);
+        setGacosError(null);
+      }
       ensureScopedMonitoringMeta().gacosStaticHydrated = true;
       updateAccountsSettingsCache({ gacosEmail: gacosEmail.trim() });
       await loadStatuses(true);

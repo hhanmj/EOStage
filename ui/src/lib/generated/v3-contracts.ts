@@ -369,6 +369,7 @@ export type TaskOverviewActiveProgress = {
   transferring: number;
   idle: number;
   waiting: number;
+  post_processing?: boolean;
 };
 
 export type TaskOverviewFailureCode = {

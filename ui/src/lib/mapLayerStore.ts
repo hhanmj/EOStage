@@ -393,10 +393,20 @@ function resolveSwipeMergeBaseline(
     regSwipe.enabled || regSwipe.leftLayerId || regSwipe.rightLayerId,
   );
   if (!hasRegistrySwipe) return currentSwipe;
+  const leftLayerId =
+    mapLayerIdFromCloudId(regSwipe.leftLayerId) ??
+    (currentSwipe.leftLayerId && !currentSwipe.leftLayerId.startsWith(GEE_LAYER_ID_PREFIX)
+      ? currentSwipe.leftLayerId
+      : null);
+  const rightLayerId =
+    mapLayerIdFromCloudId(regSwipe.rightLayerId) ??
+    (currentSwipe.rightLayerId && !currentSwipe.rightLayerId.startsWith(GEE_LAYER_ID_PREFIX)
+      ? currentSwipe.rightLayerId
+      : null);
   return {
-    enabled: regSwipe.enabled,
-    leftLayerId: mapLayerIdFromCloudId(regSwipe.leftLayerId),
-    rightLayerId: mapLayerIdFromCloudId(regSwipe.rightLayerId),
+    enabled: Boolean(leftLayerId && rightLayerId && leftLayerId !== rightLayerId) || regSwipe.enabled,
+    leftLayerId,
+    rightLayerId,
     positionPct: regSwipe.positionPct,
   };
 }
