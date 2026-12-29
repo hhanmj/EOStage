@@ -69,13 +69,19 @@ pub struct TrustedUpdateKey {
 /// 3. Replace the placeholder `public_key_bytes` below with the generated 32-byte
 ///    public key array and set `active: true`.
 ///
-/// While both slots remain placeholder all-zero keys (`active: false`), signature
-/// verification fails closed with `UPDATE_SIGNATURE_INVALID`.
+/// `KEY_ID_PRIMARY` is embedded and active; `KEY_ID_STANDBY` remains an
+/// unconfigured all-zero placeholder (`active: false`) reserved for key rotation.
+/// Verification always fails closed with `UPDATE_SIGNATURE_INVALID` for any
+/// inactive, placeholder, unknown, or mismatched signature.
 pub const TRUSTED_ED25519_KEYS: &[TrustedUpdateKey] = &[
     TrustedUpdateKey {
         key_id: KEY_ID_PRIMARY,
-        public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
-        active: false,
+        public_key_bytes: [
+            0x0c, 0x87, 0x66, 0x60, 0x54, 0x33, 0x9c, 0x8f, 0x24, 0x85, 0xd2, 0xed, 0xc9, 0x61,
+            0xc1, 0xb0, 0xfa, 0x5a, 0xc0, 0x95, 0x31, 0x2b, 0x8f, 0xaa, 0xe9, 0x15, 0x02, 0x62,
+            0xfe, 0x17, 0xce, 0xd7,
+        ],
+        active: true,
     },
     TrustedUpdateKey {
         key_id: KEY_ID_STANDBY,
@@ -685,12 +691,60 @@ mod tests {
             .expect_err("unknown key_id must fail closed");
         assert_eq!(err.code, ERR_UPDATE_SIGNATURE_INVALID);
 
-        // Default embedded placeholder keys must also fail closed.
-        let placeholder_payload = sample_manifest_bytes("eostage-release-2026-primary", "0.1.4");
+        // Explicit all-zero placeholder keys must fail closed.
+        let placeholder_keys = [TrustedUpdateKey {
+            key_id: KEY_ID_PRIMARY,
+            public_key_bytes: [0u8; ED25519_PUBLIC_KEY_LEN],
+            active: false,
+        }];
+        let placeholder_payload = sample_manifest_bytes(KEY_ID_PRIMARY, "0.1.4");
         let placeholder_sig = sign_bytes(&kp, &placeholder_payload);
-        let err_default = verify_release_manifest(&placeholder_payload, &placeholder_sig, "0.1.3")
-            .expect_err("placeholder keys must fail closed");
-        assert_eq!(err_default.code, ERR_UPDATE_SIGNATURE_INVALID);
+        let err_placeholder = verify_release_manifest_with_keys(
+            &placeholder_payload,
+            &placeholder_sig,
+            "0.1.3",
+            &placeholder_keys,
+        )
+        .expect_err("placeholder keys must fail closed");
+        assert_eq!(err_placeholder.code, ERR_UPDATE_SIGNATURE_INVALID);
+
+        // Forged signatures against the embedded TRUSTED_ED25519_KEYS must also fail closed.
+        let err_default_primary =
+            verify_release_manifest(&placeholder_payload, &placeholder_sig, "0.1.3")
+                .expect_err("forged primary signature must fail closed");
+        assert_eq!(err_default_primary.code, ERR_UPDATE_SIGNATURE_INVALID);
+
+        let standby_payload = sample_manifest_bytes(KEY_ID_STANDBY, "0.1.4");
+        let standby_sig = sign_bytes(&kp, &standby_payload);
+        let err_default_standby = verify_release_manifest(&standby_payload, &standby_sig, "0.1.3")
+            .expect_err("inactive standby slot must fail closed");
+        assert_eq!(err_default_standby.code, ERR_UPDATE_SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn embedded_primary_key_is_active_and_standby_remains_placeholder() {
+        assert!(has_active_trusted_keys(TRUSTED_ED25519_KEYS));
+        let primary = TRUSTED_ED25519_KEYS
+            .iter()
+            .find(|k| k.key_id == KEY_ID_PRIMARY)
+            .expect("primary key slot present");
+        assert!(primary.active);
+        assert!(!is_placeholder_public_key(&primary.public_key_bytes));
+        assert_eq!(
+            primary.public_key_bytes,
+            [
+                0x0c, 0x87, 0x66, 0x60, 0x54, 0x33, 0x9c, 0x8f, 0x24, 0x85, 0xd2, 0xed, 0xc9, 0x61,
+                0xc1, 0xb0, 0xfa, 0x5a, 0xc0, 0x95, 0x31, 0x2b, 0x8f, 0xaa, 0xe9, 0x15, 0x02, 0x62,
+                0xfe, 0x17, 0xce, 0xd7,
+            ]
+        );
+
+        let standby = TRUSTED_ED25519_KEYS
+            .iter()
+            .find(|k| k.key_id == KEY_ID_STANDBY)
+            .expect("standby key slot present");
+        assert!(!standby.active);
+        assert!(is_placeholder_public_key(&standby.public_key_bytes));
     }
 
     #[test]

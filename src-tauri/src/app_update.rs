@@ -3217,6 +3217,26 @@ thread_local! {
     static FORCE_MACOS_DMG_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static ALLOW_UNSIGNED_LEGACY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct AllowUnsignedLegacyInTestGuard(bool);
+
+#[cfg(test)]
+impl AllowUnsignedLegacyInTestGuard {
+    fn acquire() -> Self {
+        let prev = ALLOW_UNSIGNED_LEGACY_IN_TEST.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AllowUnsignedLegacyInTestGuard {
+    fn drop(&mut self) {
+        ALLOW_UNSIGNED_LEGACY_IN_TEST.with(|flag| flag.set(self.0));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3243,7 +3263,13 @@ fn signed_manifest_enforcement_enabled(
     let has_active = crate::app_update_trust::has_active_trusted_keys(trusted_keys);
     #[cfg(test)]
     {
-        has_active || REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+        if REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get()) {
+            return true;
+        }
+        if ALLOW_UNSIGNED_LEGACY_IN_TEST.with(|flag| flag.get()) {
+            return false;
+        }
+        has_active
     }
     #[cfg(not(test))]
     {
@@ -8910,6 +8936,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn release_check_rejects_untrusted_host_and_parses_assets_and_changelog() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-release");
         let app = test_application(tmp.path());
 
@@ -9005,6 +9032,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn download_update_rejects_caller_mismatch_html_gzip_sha_mismatch_and_stream_cap() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-negatives");
         let app = test_application(tmp.path());
         let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
@@ -9184,6 +9212,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn download_update_rejects_untrusted_redirects_and_succeeds_on_valid_binary() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-redirect-ok");
         let app = test_application(tmp.path());
         let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
@@ -9968,6 +9997,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
         // 6. Strict binary MIME rejection occurs before creating updates_dir/stage_dir
         {
+            let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
             let app = test_application(tmp.path());
             let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
             let sha_hex = format!("{:x}", Sha256::digest(&payload_bytes));
@@ -10395,6 +10425,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn direct_mode_falls_back_to_system_proxy_for_release_check_and_installer_download() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-direct-proxy-fallback");
         let app = test_application(tmp.path());
         let mut direct_settings = app.0.get_network_settings().expect("get network settings");
@@ -10495,6 +10526,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn direct_mode_proxy_fallback_respects_manual_mode_ssrf_and_sha256_invariants() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-proxy-fallback-neg");
         let app = test_application(tmp.path());
         let dead_port = reserve_closed_loopback_port();
@@ -10680,6 +10712,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn non_transport_errors_do_not_trigger_system_proxy_fallback() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         // Typed DirectFetchError & reqwest::Error predicate checks
         assert!(DirectFetchError::RetryableTransport("dns".to_owned()).is_retryable());
         assert!(
@@ -11279,6 +11312,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn cancel_token_aborts_in_flight_download_without_proxy_fallback_or_publish() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-cancel-inflight");
         let app = test_application(tmp.path());
         let mut direct_settings = app.0.get_network_settings().expect("get network settings");
@@ -11509,6 +11543,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn proxy_mode_stalled_body_stream_fails_cleanly_within_stall_budget() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-proxy-stall");
         let app = test_application(tmp.path());
         let (asset_name, payload_bytes) = match current_host_os_tag() {
@@ -11783,6 +11818,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn cancel_during_verifying_phase_cleans_up_part_file_without_publish() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-cancel-verifying");
         let app = test_application(tmp.path());
         if current_host_os_tag() != "macos" {
@@ -11884,6 +11920,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn download_emits_connecting_downloading_and_verifying_progress_events() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-progress-events");
         let app = test_application(tmp.path());
         if current_host_os_tag() != "macos" {
@@ -11999,6 +12036,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn stalled_direct_body_stream_falls_back_fast_to_system_proxy() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-stall-fallback");
         let app = test_application(tmp.path());
         if current_host_os_tag() != "macos" {
@@ -12136,6 +12174,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn cancelling_during_stalled_metadata_refresh_aborts_promptly_and_releases_guards() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("upd-meta-cancel");
         let app = test_application(tmp.path());
         let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
@@ -12245,6 +12284,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             launch_after_download: Some(false),
         };
         let worker_1 = std::thread::spawn(move || {
+            let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
             let started = Instant::now();
             let res = download_and_apply_app_update_inner_with_controls(
                 &app_1,
@@ -12648,6 +12688,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn multi_channel_discovery_uses_github_web_302_zero_quota_and_skips_api() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("multi-channel-gh-web");
         let app = test_application(tmp.path());
         let (asset_name, payload) = build_valid_host_installer_bytes();
@@ -12738,6 +12779,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn multi_channel_discovery_falls_back_to_gitcode_when_github_returns_403() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("multi-channel-gc-fallback");
         let app = test_application(tmp.path());
         let (asset_name, payload) = build_valid_host_installer_bytes();
@@ -12827,6 +12869,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn dual_mirror_download_gitcode_fast_path_succeeds_without_touching_github() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("dual-mirror-gc-fast");
         let app = test_application(tmp.path());
         let (asset_name, payload) = build_valid_host_installer_bytes();
@@ -12926,6 +12969,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[test]
     fn dual_mirror_download_fails_over_from_gitcode_404_and_sha_mismatch_to_github_cleaning_partial_file(
     ) {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         for (case_name, reason) in [
             ("http_404", "http_404"),
             ("sha256_mismatch", "sha256_mismatch"),
@@ -13067,6 +13111,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn dual_mirror_download_user_cancellation_never_retries_secondary_mirror() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("dual-mirror-cancel-no-retry");
         let app = test_application(tmp.path());
         let (asset_name, payload) = build_valid_host_installer_bytes();
@@ -13212,6 +13257,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gitcode_incomplete_or_unpublished_metadata_never_supplies_install_authority() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         let tmp = TestTempDir::new("gitcode-trust");
         let app = test_application(tmp.path());
         let (name, bytes) = build_valid_host_installer_bytes();
@@ -13869,8 +13915,23 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         })
         .to_string();
 
+        // Explicit all-zero inactive key slots exercise legacy SHA-256 fallback even when
+        // the production TRUSTED_ED25519_KEYS table has an active primary key.
+        let inactive_keys = [
+            crate::app_update_trust::TrustedUpdateKey {
+                key_id: crate::app_update_trust::KEY_ID_PRIMARY,
+                public_key_bytes: [0u8; crate::app_update_trust::ED25519_PUBLIC_KEY_LEN],
+                active: false,
+            },
+            crate::app_update_trust::TrustedUpdateKey {
+                key_id: crate::app_update_trust::KEY_ID_STANDBY,
+                public_key_bytes: [0u8; crate::app_update_trust::ED25519_PUBLIC_KEY_LEN],
+                active: false,
+            },
+        ];
+
         // Case 1: v0.1.5 publishes release-manifest.v1.json + .sig signed by a future key
-        // alongside SHA256SUMS.txt + latest-release.json. With inactive TRUSTED_ED25519_KEYS,
+        // alongside SHA256SUMS.txt + latest-release.json. With inactive keys,
         // v0.1.4 skips Ed25519 verification and discovers v0.1.5 cleanly via SHA-256.
         let sums_1 = sums_body.clone();
         let latest_1 = latest_json.clone();
@@ -13929,7 +13990,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            &inactive_keys,
         );
         assert_eq!(res_signed.status, "update_available", "{res_signed:?}");
         assert!(res_signed.has_update);
@@ -13988,7 +14049,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            &inactive_keys,
         );
         assert_eq!(res_unsigned.status, "update_available", "{res_unsigned:?}");
         assert!(res_unsigned.has_update);
@@ -14058,7 +14119,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             false,
             &SystemProxyLookup::Fixed(None),
             None,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+            &inactive_keys,
         );
         assert_eq!(res_json.status, "update_available", "{res_json:?}");
         assert!(res_json.has_update);
@@ -14152,6 +14213,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let untrusted_manifest = r#"{"schema_version":1,"key_id":"untrusted-key","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
         let untrusted_sig = base64::engine::general_purpose::STANDARD
             .encode(other_kp.sign(untrusted_manifest.as_bytes()).as_ref());
+        let sums_untrusted = sums_body.clone();
         let (base_untrusted, server_untrusted) =
             spawn_multi_route_http_server(6, move |path, base| {
                 if path == "/gh/latest" {
@@ -14179,7 +14241,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                     (
                         "200 OK".to_owned(),
                         vec![("Content-Type".to_owned(), "text/plain".to_owned())],
-                        sums_body.clone().into_bytes(),
+                        sums_untrusted.clone().into_bytes(),
                     )
                 } else {
                     ("404 Not Found".to_owned(), vec![], Vec::new())
@@ -14214,6 +14276,78 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
         let _ = std::net::TcpStream::connect(base_untrusted.trim_start_matches("http://"));
         let _ = server_untrusted.join();
+
+        // Case 3: Production TRUSTED_ED25519_KEYS is active and rejects forged signatures
+        // for KEY_ID_PRIMARY without needing REQUIRE_SIGNED_MANIFEST_IN_TEST.
+        assert!(signed_manifest_enforcement_enabled(
+            crate::app_update_trust::TRUSTED_ED25519_KEYS
+        ));
+        assert!(!allow_unsigned_legacy_fallback(
+            false,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS
+        ));
+        let forged_primary_manifest = r#"{"schema_version":1,"key_id":"eostage-release-2026-primary","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
+        let forged_primary_sig = base64::engine::general_purpose::STANDARD
+            .encode(other_kp.sign(forged_primary_manifest.as_bytes()).as_ref());
+        let (base_forged, server_forged) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    forged_primary_manifest.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json.sig" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    format!("{forged_primary_sig}\n").into_bytes(),
+                )
+            } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_body.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_forged = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_forged}/gh/latest"),
+            github_download_base_url: format!("{base_forged}/gh/download"),
+            gitcode_api_latest_url: format!("{base_forged}/gc/latest"),
+            gitcode_download_base_url: format!("{base_forged}/gc/download"),
+            github_api_latest_url: format!("{base_forged}/gh/api"),
+        };
+        let (res_forged, rec_forged) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_forged,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert!(rec_forged.is_none());
+        assert_eq!(res_forged.status, "offline_error");
+        assert!(
+            res_forged.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_forged.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_forged.trim_start_matches("http://"));
+        let _ = server_forged.join();
     }
 
     #[test]
@@ -14565,6 +14699,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn proxy_mode_hung_gitcode_headers_fail_fast_at_header_cap_and_failover_to_github() {
+        let _unsigned_guard = AllowUnsignedLegacyInTestGuard::acquire();
         for (mode_label, proxy_mode) in [
             ("system-auto", insar_core::GlobalProxyMode::System),
             ("manual", insar_core::GlobalProxyMode::Manual),
