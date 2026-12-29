@@ -1,0 +1,324 @@
+/**
+ * Regression tests for Item 240 Slice 1 (Bugs #1, #2, #3, #4, #5).
+ */
+import "../../test-utils/setup-dom";
+import test from "node:test";
+import assert from "node:assert/strict";
+import React from "react";
+import { cleanup, render } from "../../test-utils/render-harness";
+import { I18nProvider } from "@/i18n";
+import { DesktopTitlebar } from "./DesktopTitlebar";
+import { AgentPlanCard } from "./AgentPlanCard";
+import { AgentConfirmCard } from "./AgentConfirmCard";
+import { UnifiedTurnProcessHeader } from "./agent/AgentThinkingCard";
+import { WorkbenchMap } from "../WorkbenchMap";
+import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
+import {
+  AOI_BOUNDARY_SSOT,
+  AOI_BBOX_FALLBACK_STYLE,
+  normalizeBoundaryResolveTarget,
+} from "@/lib/spatial/aoiStyle";
+import {
+  classifyPlanKind,
+  extractLocalFileExportMeta,
+  isLocalFileExportSnapshot,
+} from "@/shell/api/agentConversationLogic";
+import { agent as zhAgent } from "@/i18n/locales/zh-CN/agent";
+import { agent as enAgent } from "@/i18n/locales/en/agent";
+import { agent as jaAgent } from "@/i18n/locales/ja/agent";
+import type { StreamConfirmCardItem, StreamPlanCardItem } from "@/shell/api/agentStreamLogic";
+import type { ApplicationTask } from "@/shell/api/types";
+
+test.afterEach(() => {
+  cleanup();
+});
+
+test("Bug #1: DesktopTitlebar never shows active badge count greater than downloadTasks length", () => {
+  const emptyView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={1}
+        downloadTasks={[]}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>
+  );
+  const trigger = emptyView.getByTestId("titlebar-download-trigger");
+  assert.ok(
+    trigger.textContent?.includes("0"),
+    `Expected badge 0 when downloadTasks is empty, got: ${trigger.textContent}`
+  );
+  assert.ok(
+    !trigger.getAttribute("title")?.includes("1 项进行中"),
+    `Expected idle tooltip when downloadTasks is empty, got: ${trigger.getAttribute("title")}`
+  );
+  emptyView.unmount();
+
+  const oneTask: ApplicationTask = {
+    task_id: "task-1",
+    revision: 1,
+    status: "running",
+    item_count: 1,
+    completed_count: 0,
+    failed_count: 0,
+    done_bytes: 0,
+    total_bytes: 1024,
+  } as unknown as ApplicationTask;
+  const clampedView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={5}
+        downloadTasks={[oneTask]}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(
+    clampedView.getByTestId("titlebar-download-trigger").textContent?.includes("1"),
+    "Expected active badge clamped to downloadTasks length"
+  );
+});
+
+test("Bug #2: normalizeBoundaryResolveTarget strips both datav: and nominatim: prefixes", () => {
+  assert.deepEqual(normalizeBoundaryResolveTarget("datav:540600", "datav"), {
+    provider: "datav",
+    providerObjectId: "540600",
+  });
+  assert.deepEqual(normalizeBoundaryResolveTarget("datav:540600"), {
+    provider: "datav",
+    providerObjectId: "540600",
+  });
+  assert.deepEqual(normalizeBoundaryResolveTarget("540600"), {
+    provider: "datav",
+    providerObjectId: "540600",
+  });
+  assert.deepEqual(normalizeBoundaryResolveTarget("nominatim:relation:12345", "nominatim"), {
+    provider: "nominatim",
+    providerObjectId: "relation:12345",
+  });
+  assert.deepEqual(
+    normalizeBoundaryResolveTarget("datav:540600", "datav", "540600"),
+    { provider: "datav", providerObjectId: "540600" }
+  );
+  assert.equal(normalizeBoundaryResolveTarget("datav:"), null);
+  assert.equal(normalizeBoundaryResolveTarget(""), null);
+});
+
+test("Bug #3: post-question continuation header suppresses 0s/+0.0s flash and dead step-count keys", () => {
+  const now = Date.now();
+  const view = render(
+    <I18nProvider>
+      <UnifiedTurnProcessHeader
+        turnKey="turn-1-seg-1"
+        isActive={true}
+        isContinuation={true}
+        isExpanded={false}
+        onToggle={() => {}}
+        startedAtMs={now}
+        durationMs={0}
+        toolStepCount={1}
+        runningToolHint={null}
+      />
+    </I18nProvider>
+  );
+  const text = view.getByTestId("agent-turn-elapsed-header").textContent ?? "";
+  assert.equal(text, "继续工作…");
+  assert.ok(!text.includes("0.0"), `Unexpected 0.0 flash: ${text}`);
+  assert.ok(!text.includes("+"), `Unexpected + prefix: ${text}`);
+  assert.ok(!text.includes("个步骤"), `Unexpected step count: ${text}`);
+
+  for (const [name, dict] of [
+    ["zh-CN", zhAgent],
+    ["en", enAgent],
+    ["ja", jaAgent],
+  ] as const) {
+    assert.ok(
+      !dict.thinking.continuingLiveDuration.includes("+"),
+      `${name}: continuingLiveDuration must not contain '+'`
+    );
+    assert.ok(
+      !("workedDurationWithSteps" in dict.thinking),
+      `${name}: dead workedDurationWithSteps key must be removed`
+    );
+    assert.ok(
+      !("continuedDurationWithSteps" in dict.thinking),
+      `${name}: dead continuedDurationWithSteps key must be removed`
+    );
+  }
+});
+
+test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing and WorkbenchMap legend reflects resolved preview", () => {
+  assert.equal(AOI_BOUNDARY_SSOT.fillOpacity, 0);
+  assert.equal(AOI_BOUNDARY_SSOT.casingColor, "#0f172a");
+  assert.equal(AOI_BOUNDARY_SSOT.casingWidth, 5);
+  assert.equal(AOI_BOUNDARY_SSOT.outlineColor, "#ffffff");
+  assert.equal(AOI_BOUNDARY_SSOT.outlineWidth, 2.5);
+  assert.equal(AOI_BOUNDARY_SSOT.lineCap, "round");
+  assert.equal(AOI_BOUNDARY_SSOT.lineJoin, "round");
+  assert.ok(Array.isArray(AOI_BBOX_FALLBACK_STYLE.dashArray));
+
+  const globe = createMapLibreRuntime();
+  const previewPolygon = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [114.1, 30.4],
+        [114.6, 30.4],
+        [114.6, 30.8],
+        [114.1, 30.8],
+        [114.1, 30.4],
+      ],
+    ],
+  };
+
+  const resolvedView = render(
+    <I18nProvider>
+      <WorkbenchMap
+        declutter
+        chrome="panel"
+        strictWorkspaceAoi
+        bbox={null}
+        aoiBbox={null}
+        aoiGeometry={null}
+        adminPreviewGeometry={previewPolygon}
+        adminPreviewIsBboxFallback={false}
+        scenes={[]}
+        selectedSceneId={null}
+        onSceneSelect={() => {}}
+        drawMode="rect"
+        drawActive={false}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        layerKey="cartoLight"
+        tiandituToken=""
+        onLayerChange={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+      />
+    </I18nProvider>
+  );
+  const resolvedLegend = resolvedView.getByTestId("map-dock-legend");
+  assert.ok(resolvedLegend.textContent?.includes("AOI 真实边界"));
+  resolvedView.unmount();
+
+  const fallbackView = render(
+    <I18nProvider>
+      <WorkbenchMap
+        declutter
+        chrome="panel"
+        strictWorkspaceAoi
+        bbox={null}
+        aoiBbox={null}
+        aoiGeometry={null}
+        adminPreviewGeometry={previewPolygon}
+        adminPreviewIsBboxFallback={true}
+        scenes={[]}
+        selectedSceneId={null}
+        onSceneSelect={() => {}}
+        drawMode="rect"
+        drawActive={false}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        layerKey="cartoLight"
+        tiandituToken=""
+        onLayerChange={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+      />
+    </I18nProvider>
+  );
+  const fallbackLegend = fallbackView.getByTestId("map-dock-legend");
+  assert.ok(fallbackLegend.textContent?.includes("边界外包框预览（在线轮廓暂不可用）"));
+});
+
+test("Bug #5: local file export plans and confirm cards never masquerade as download queue", () => {
+  assert.equal(classifyPlanKind([{ tool_id: "write_local_document" }]), "export");
+  assert.equal(
+    classifyPlanKind([
+      { tool_id: "search_start" },
+      { tool_id: "export_local_table" },
+    ]),
+    "mixed"
+  );
+  assert.equal(classifyPlanKind([{ tool_id: "search_start" }]), "retrieval");
+
+  const planItem: StreamPlanCardItem = {
+    kind: "plan_card",
+    seq: 1,
+    run_id: "run-1",
+    plan_id: "plan-1",
+    auto_executed: false,
+    steps: [
+      {
+        tool_id: "write_local_document",
+        label_zh: "导出 issue 报告为 Markdown 文件",
+        status: "pending",
+      },
+    ],
+  };
+  const planView = render(
+    <I18nProvider>
+      <AgentPlanCard item={planItem} />
+    </I18nProvider>
+  );
+  assert.ok(planView.getByText("本地文件导出计划"));
+  assert.equal(planView.queryByText("遥感检索与执行计划"), null);
+  planView.unmount();
+
+  const legacySnapshot = {
+    source: "local_files",
+    range: {
+      aoi_name: null,
+      area_km2: null,
+      time_range: null,
+      product: "issue-report.md (md)",
+    },
+    estimated_bytes: null,
+    output_dir: "/tmp/exports",
+    result_count: null,
+    already_queued_count: null,
+    orbit_directions: [],
+    selected_items_preview: [],
+  };
+  assert.equal(isLocalFileExportSnapshot(legacySnapshot), true);
+  assert.deepEqual(extractLocalFileExportMeta(legacySnapshot), {
+    exportKind: null,
+    filename: "issue-report.md",
+    format: "md",
+  });
+
+  const confirmItem: StreamConfirmCardItem = {
+    kind: "confirm_card",
+    seq: 2,
+    run_id: "run-1",
+    plan_id: "plan-1",
+    auto_executed: false,
+    snapshot: legacySnapshot as unknown as StreamConfirmCardItem["snapshot"],
+  };
+  const confirmView = render(
+    <I18nProvider>
+      <AgentConfirmCard
+        item={confirmItem}
+        sourceLabel="未知"
+        onApprove={() => {}}
+        onReject={() => {}}
+        onViewOnMap={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(confirmView.getByText("确认导出本地文件"));
+  assert.ok(confirmView.getByText("issue-report.md"));
+  assert.ok(confirmView.getByText("md"));
+  assert.ok(confirmView.getByText("确认导出"));
+  assert.equal(confirmView.queryByText("确认加入下载队列"), null);
+  assert.equal(confirmView.queryByText("加入下载队列"), null);
+  assert.equal(confirmView.queryByText("在地图上查看"), null);
+  assert.equal(confirmView.queryByText("未知"), null);
+  assert.equal(confirmView.queryByText("加入后可在下载中心暂停或取消。"), null);
+});

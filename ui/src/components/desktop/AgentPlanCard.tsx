@@ -12,6 +12,7 @@ import type { StreamPlanCardItem } from "../../shell/api/agentStreamLogic";
 import { projectApproval } from "../../shell/api/approvalLogic";
 import { disclosureLine } from "../../shell/api/planDisclosure";
 import {
+  classifyPlanKind,
   projectPlanStepStatus,
   planStepStatusLabelZh,
 } from "../../shell/api/agentConversationLogic";
@@ -52,6 +53,13 @@ export function AgentPlanCard({
   const isRunning = effectiveStepStatuses.some((status) => status === "running");
   const headerStatus = resolvePlanHeaderStatus(effectiveStepStatuses);
   const headerStatusLabel = t(resolveAgentStatusPresentation(headerStatus).labelKey);
+  const planKind = classifyPlanKind(item.steps);
+  const planTitle =
+    planKind === "export"
+      ? t("agent.plan.exportTitle")
+      : planKind === "mixed"
+        ? t("agent.plan.mixedTitle")
+        : t("agent.plan.retrievalTitle");
 
   return (
     <div
@@ -71,7 +79,7 @@ export function AgentPlanCard({
           animated={false}
         />
         <span className="text-xs font-semibold text-sp-text tracking-tight">
-          遥感检索与执行计划
+          {planTitle}
         </span>
         <span className="text-xs font-mono text-sp-text-muted">
           ({item.steps.length} 步)

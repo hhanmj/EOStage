@@ -1,3 +1,4 @@
+import { AOI_BOUNDARY_SSOT, AOI_BBOX_FALLBACK_STYLE } from "@/lib/spatial/aoiStyle";
 import { formatByteSize } from "@/lib/formatByteSize";
 import {
   isContinentalPassSwotFootprint,
@@ -1783,6 +1784,8 @@ export interface WorkbenchMapProps {
   topOverlayOffsetClass?: string;
   /** Disposable administrative candidate outline; never the working AOI. */
   adminPreviewGeometry?: Json | null;
+  /** True when adminPreviewGeometry is only a coarse bounding-box fallback (online resolve unavailable). */
+  adminPreviewIsBboxFallback?: boolean;
   /** Real raster overlay (stitched XYZ mosaic PNG/GeoTIFF preview or GEE/XYZ tile layer). */
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
   /** Offline local PMTiles archive loaded onto the map. */
@@ -2019,6 +2022,7 @@ function WorkbenchMapComponent({
   hasExternalTopRightToolbar = false,
   topOverlayOffsetClass = "top-3",
   adminPreviewGeometry = null,
+  adminPreviewIsBboxFallback = false,
   geodataRasterOverlay = null,
   localPmTiles,
   onLocalPmTilesChange,
@@ -4076,15 +4080,27 @@ function WorkbenchMapComponent({
     : copyLabel;
   const isKmlCopyDisabled = strictWorkspaceAoi && !hasAuthoritativeAoi;
   const effectiveKmlCopyText = isKmlCopyDisabled ? "" : kmlCopyText;
+  const hasResolvedAdminPreview = Boolean(
+    adminPreviewGeometry && typeof adminPreviewGeometry === "object" && !adminPreviewIsBboxFallback
+  );
+  const hasBboxFallbackPreview = Boolean(
+    adminPreviewGeometry && typeof adminPreviewGeometry === "object" && adminPreviewIsBboxFallback
+  );
   const declutterLegendItems = useMemo(() => {
     if (!declutter) return [];
     const items: { key: string; dot: ReactNode; label: string }[] = [];
 
-    if (aoiOverlayRendered) {
+    if (aoiOverlayRendered || hasResolvedAdminPreview) {
       items.push({
         key: "aoi",
         dot: <span className="w-2.5 h-2.5 rounded-full bg-white ring-[1.5px] ring-[#0f172a] shrink-0" />,
         label: t("panels.map.legendAoiBoundary"),
+      });
+    } else if (hasBboxFallbackPreview) {
+      items.push({
+        key: "aoi-fallback",
+        dot: <span className="w-2.5 h-2.5 rounded-full border border-dashed border-slate-500 shrink-0" />,
+        label: t("panels.map.legendBoundaryBboxFallback"),
       });
     }
 
@@ -5016,15 +5032,29 @@ function WorkbenchMapComponent({
             ? [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw.geometry }]
             : [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw }];
       if (features.length > 0) {
-        extraVectorLayers.push({
-          id: "admin-boundary-preview",
-          geojson: { type: "FeatureCollection", features },
-          strokeColor: "#0891b2",
-          fillColor: "#0891b2",
-          fillOpacity: 0.06,
-          lineWidth: 2,
-          dashArray: [6, 4],
-        });
+        if (adminPreviewIsBboxFallback) {
+          extraVectorLayers.push({
+            id: "admin-boundary-preview",
+            geojson: { type: "FeatureCollection", features },
+            strokeColor: AOI_BBOX_FALLBACK_STYLE.strokeColor,
+            fillColor: AOI_BBOX_FALLBACK_STYLE.fillColor,
+            fillOpacity: AOI_BBOX_FALLBACK_STYLE.fillOpacity,
+            lineWidth: AOI_BBOX_FALLBACK_STYLE.lineWidth,
+            dashArray: [...AOI_BBOX_FALLBACK_STYLE.dashArray],
+          });
+        } else {
+          extraVectorLayers.push({
+            id: "admin-boundary-preview",
+            geojson: { type: "FeatureCollection", features },
+            strokeColor: AOI_BOUNDARY_SSOT.outlineColor,
+            fillColor: AOI_BOUNDARY_SSOT.fillColor,
+            fillOpacity: AOI_BOUNDARY_SSOT.fillOpacity,
+            lineWidth: AOI_BOUNDARY_SSOT.outlineWidth,
+            casingColor: AOI_BOUNDARY_SSOT.casingColor,
+            casingWidth: AOI_BOUNDARY_SSOT.casingWidth,
+            casingOpacity: AOI_BOUNDARY_SSOT.casingOpacity,
+          });
+        }
       }
     }
     for (const extra of extraFootprintLayers) {

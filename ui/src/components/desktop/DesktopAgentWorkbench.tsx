@@ -210,7 +210,10 @@ import {
   projectPlanStepStatuses,
   progressStatusLineZh,
   exportedFilesByFinalReply,
+  isLocalFileExportSnapshot,
+  extractLocalFileExportMeta,
 } from "@/shell/api/agentConversationLogic";
+import { normalizeBoundaryResolveTarget } from "@/lib/spatial/aoiStyle";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import {
   confirmCardSource,
@@ -2934,6 +2937,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     geometry: Record<string, unknown>;
     bbox: Bbox;
     key: string;
+    isBboxFallback?: boolean;
   } | null>(null);
   const boundaryPreviewSeqRef = useRef(0);
   const workingGeometryRef = useRef(workingGeometry);
@@ -3172,18 +3176,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
           const previewKey = `${round.call_id}:${round.preview_admin_code ?? ""}`;
           const reqSeq = ++boundaryPreviewSeqRef.current;
           const rawCode = round.preview_admin_code?.trim();
-          if (rawCode && !isFixtureMode) {
-            const isNom = rawCode.startsWith("nominatim:") || rawCode.startsWith("relation:");
-            const provider = round.preview_provider?.trim() || (isNom ? "nominatim" : "datav");
-            const providerObjectId = rawCode.startsWith("nominatim:")
-              ? rawCode.slice("nominatim:".length)
-              : rawCode;
+          const explicitObjectId = (
+            round as { preview_provider_object_id?: string | null }
+          ).preview_provider_object_id;
+          const resolveTarget = normalizeBoundaryResolveTarget(
+            rawCode,
+            round.preview_provider,
+            explicitObjectId
+          );
+          if (resolveTarget && !isFixtureMode) {
             try {
               const resolved = await resolveAdminBoundary({
-                label: round.preview_display_name ?? rawCode,
-                name: round.preview_display_name ?? rawCode,
-                provider,
-                provider_object_id: providerObjectId,
+                label: round.preview_display_name ?? rawCode ?? resolveTarget.providerObjectId,
+                name: round.preview_display_name ?? rawCode ?? resolveTarget.providerObjectId,
+                provider: resolveTarget.provider,
+                provider_object_id: resolveTarget.providerObjectId,
                 display_name: round.preview_display_name ?? undefined,
                 bbox: previewBbox,
               });
@@ -3225,6 +3232,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   geometry: resolvedGeom as Record<string, unknown>,
                   bbox: resolvedBbox,
                   key: previewKey,
+                  isBboxFallback: false,
                 });
                 triggerFocusBounds(resolvedBbox);
                 return;
@@ -3245,6 +3253,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 geometry: buildBboxPolygonGeometry(previewBbox),
                 bbox: previewBbox,
                 key: previewKey,
+                isBboxFallback: true,
               });
             } else {
               setAdminBoundaryPreview(null);
@@ -6333,6 +6342,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         let segSumThinkingMs = 0;
         let segSumToolMs = 0;
         let segStartedAtMs: number | null = null;
+        let segLatestEndMs: number | null = null;
         let segRunningToolHint: string | null = null;
         if (!hasQuestionInTurn) {
           segToolStepCount = toolStepCount;
@@ -6345,13 +6355,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
               if (typeof sit.started_at_ms === "number" && sit.started_at_ms > 0) {
                 segStartedAtMs =
                   segStartedAtMs === null ? sit.started_at_ms : Math.min(segStartedAtMs, sit.started_at_ms);
+                if (typeof sit.thinking_ms === "number" && sit.thinking_ms > 0) {
+                  const endMs = sit.started_at_ms + sit.thinking_ms;
+                  segLatestEndMs = segLatestEndMs === null ? endMs : Math.max(segLatestEndMs, endMs);
+                }
               }
               if (typeof sit.thinking_ms === "number" && sit.thinking_ms > 0) {
                 segSumThinkingMs += sit.thinking_ms;
               }
             } else if (sit.kind === "tool_group") {
               for (const round of sit.rounds) {
-                const rec = round as unknown as { calls?: unknown[] };
+                const rec = round as unknown as {
+                  calls?: unknown[];
+                  started_at?: string | number | null;
+                  started_at_ms?: number | null;
+                };
+                const rawRoundStart =
+                  typeof rec.started_at_ms === "number" && Number.isFinite(rec.started_at_ms) && rec.started_at_ms > 0
+                    ? rec.started_at_ms
+                    : typeof rec.started_at === "string" && rec.started_at.trim()
+                      ? Date.parse(rec.started_at)
+                      : typeof rec.started_at === "number" && Number.isFinite(rec.started_at) && rec.started_at > 0
+                        ? rec.started_at
+                        : NaN;
+                if (Number.isFinite(rawRoundStart) && rawRoundStart > 0) {
+                  segStartedAtMs =
+                    segStartedAtMs === null ? rawRoundStart : Math.min(segStartedAtMs, rawRoundStart);
+                  if (typeof round.duration_ms === "number" && round.duration_ms > 0) {
+                    const endMs = rawRoundStart + round.duration_ms;
+                    segLatestEndMs = segLatestEndMs === null ? endMs : Math.max(segLatestEndMs, endMs);
+                  }
+                }
                 segToolStepCount += Array.isArray(rec.calls) ? Math.max(1, rec.calls.length) : 1;
                 if (typeof round.duration_ms === "number" && round.duration_ms > 0) {
                   segSumToolMs += round.duration_ms;
@@ -6370,7 +6404,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             }
           }
-          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion) {
+          // Only fall back to pre-question turn start for the FIRST (pre-question) segment;
+          // continuation segments after an answered question MUST keep their own segment clock
+          // so pre-question wait/work time never leaks in or clamps elapsed time to 0.
+          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion && segIdx === 0) {
             segStartedAtMs = startedAtMs;
           }
         }
@@ -6392,13 +6429,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const segIsCancelling = hasQuestionInTurn
           ? segIsAfterLastQuestion && isTurnCancelling
           : isTurnCancelling;
+        const segWallClockMs =
+          segStartedAtMs !== null && segLatestEndMs !== null && segLatestEndMs > segStartedAtMs
+            ? segLatestEndMs - segStartedAtMs
+            : 0;
         const segDurationMs = !hasQuestionInTurn
           ? durationMs
           : segments.length === 1 && segIsAfterLastQuestion
             ? durationMs
             : segIsContinuation
-              ? segSumThinkingMs + segSumToolMs
-              : Math.max(segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
+              ? Math.max(segWallClockMs, segSumThinkingMs + segSumToolMs)
+              : Math.max(segWallClockMs, segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
 
         // 提问后若无新工具调用（仅有简短思考），不渲染独立的「已工作 X.X 秒」新计时条；
         // 直接把思考块以轻量单行「思考 · 持续了 X.X 秒」内联在回答后的卡片下方，保持同一轮连贯感。
@@ -6433,14 +6474,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
 
+        const segPausedAccumMs =
+          segIsAfterLastQuestion && !segIsContinuation ? pausedAccumMs : 0;
+        const segPauseStartedAtMs =
+          segIsAfterLastQuestion && segIsPaused ? pauseStartedAtMs : null;
+        const segFrozenAtMs =
+          segIsAfterLastQuestion && segIsCancelling ? frozenAtMs : null;
+
         processGroupByFirstIdx.set(segFirstIdx, {
           turnKey: segKey,
           isActive: segIsActive,
           isPaused: segIsPaused,
           isCancelling: segIsCancelling,
-          pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
-          pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
-          frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+          pausedAccumMs: segPausedAccumMs,
+          pauseStartedAtMs: segPauseStartedAtMs,
+          frozenAtMs: segFrozenAtMs,
           isExpanded,
           startedAtMs: segStartedAtMs,
           durationMs: segDurationMs,
@@ -6494,9 +6542,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             isActive: segIsActive,
             isPaused: segIsPaused,
             isCancelling: segIsCancelling,
-            pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
-            pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
-            frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+            pausedAccumMs: segPausedAccumMs,
+            pauseStartedAtMs: segPauseStartedAtMs,
+            frozenAtMs: segFrozenAtMs,
             isExpanded,
             isFirst: cIdx === segFirstIdx,
             startedAtMs: segStartedAtMs,
@@ -9118,6 +9166,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   aoiGeometry={workingGeometry}
                   tiandituToken={tiandituToken}
                   adminPreviewGeometry={adminBoundaryPreview?.geometry ?? null}
+                  adminPreviewIsBboxFallback={Boolean(adminBoundaryPreview?.isBboxFallback)}
                   aoiName={aoiLabel}
                   geodataRasterOverlay={geodataRasterOverlay}
                   strictWorkspaceAoi={true}
@@ -10683,6 +10732,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             ? projectSearchCard(runSearchTool, ctx).conditionBadges
                             : undefined;
 
+                          const isLocalExportCard = isLocalFileExportSnapshot(item.snapshot);
+                          const localExportInfo = isLocalExportCard
+                            ? extractLocalFileExportMeta(item.snapshot)
+                            : null;
+                          const canShowMapForConfirm =
+                            !isLocalExportCard ||
+                            (localExportInfo?.exportKind === "export_spatial_vector" &&
+                              Boolean(confirmFocus.itemIds.length > 0 || confirmFocus.batchId));
+
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">
                               <AgentConfirmCard
@@ -10705,7 +10763,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onReject={(planId) => handleRejectPlan(planId)}
                                 onRegeneratePlan={handleRegeneratePlan}
                                 regenerateDisabled={regenerateBlocked}
-                                onViewOnMap={() => void handleFocusScenesOnMap(confirmFocus)}
+                                onViewOnMap={
+                                  canShowMapForConfirm
+                                    ? () => void handleFocusScenesOnMap(confirmFocus)
+                                    : undefined
+                                }
                                 onCancelAuto={(runId, createdIds) =>
                                   handleCancelAuto(item.plan_id, runId, createdIds)
                                 }

@@ -56,6 +56,7 @@ export const panels = {
     aoiCopyLabelMulti: "AOI {polygons}面 {vertices}点  {bbox}",
     globalViewUnrestricted: "全球视图 / 未设限",
     legendAoiBoundary: "AOI 真实边界",
+    legendBoundaryBboxFallback: "边界外包框预览（在线轮廓暂不可用）",
     legendDemExtent: "DEM 下载范围",
     legendXyzTileCoverageExtent: "瓦片覆盖范围",
     ascending: "升轨",

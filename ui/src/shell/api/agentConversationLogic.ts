@@ -20,6 +20,73 @@ import { mappedSourceName } from "./sourceDisplayName.ts";
 import { t } from "../../i18n/index.ts";
 import { dateOnly } from "./searchCardSource.ts";
 
+export const LOCAL_FILE_EXPORT_TOOLS = new Set([
+  "write_local_document",
+  "export_local_table",
+  "export_spatial_vector",
+]);
+
+export type AgentPlanKind = "export" | "mixed" | "retrieval";
+
+export function classifyPlanKind(
+  steps: ReadonlyArray<{ tool_id?: string | null }>
+): AgentPlanKind {
+  if (!steps || steps.length === 0) return "retrieval";
+  let exportCount = 0;
+  let otherCount = 0;
+  for (const step of steps) {
+    const toolId = typeof step?.tool_id === "string" ? step.tool_id.trim() : "";
+    if (LOCAL_FILE_EXPORT_TOOLS.has(toolId)) exportCount += 1;
+    else otherCount += 1;
+  }
+  if (exportCount > 0 && otherCount === 0) return "export";
+  if (exportCount > 0 && otherCount > 0) return "mixed";
+  return "retrieval";
+}
+
+export function isLocalFileExportSnapshot(snapshot: unknown): boolean {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return false;
+  }
+  const rec = snapshot as Record<string, unknown>;
+  if (rec.source === "local_files") return true;
+  if (typeof rec.export_kind === "string" && LOCAL_FILE_EXPORT_TOOLS.has(rec.export_kind)) {
+    return true;
+  }
+  return false;
+}
+
+export interface LocalFileExportMeta {
+  exportKind: string | null;
+  filename: string | null;
+  format: string | null;
+}
+
+export function extractLocalFileExportMeta(snapshot: unknown): LocalFileExportMeta {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return { exportKind: null, filename: null, format: null };
+  }
+  const rec = snapshot as Record<string, unknown>;
+  const nonEmpty = (val: unknown): string | null =>
+    typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+  const exportKind = nonEmpty(rec.export_kind);
+  let filename = nonEmpty(rec.filename);
+  let format = nonEmpty(rec.format);
+  if ((!filename || !format) && rec.range && typeof rec.range === "object") {
+    const product = nonEmpty((rec.range as Record<string, unknown>).product);
+    if (product) {
+      const m = /^(.+?)\s*\(([^()]+)\)$/.exec(product);
+      if (m) {
+        if (!filename) filename = m[1].trim() || null;
+        if (!format) format = m[2].trim() || null;
+      } else if (!filename) {
+        filename = product;
+      }
+    }
+  }
+  return { exportKind, filename, format };
+}
+
 function formatLocalTime(isoStr: string | null | undefined): string | null {
   if (!isoStr || typeof isoStr !== "string") return null;
   const d = new Date(isoStr);

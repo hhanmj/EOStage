@@ -55,6 +55,7 @@ import {
 } from "@/lib/spatial/maplibreRuntime";
 import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
 import type { MapLayerRecord } from "@/lib/mapLayers";
+import { AOI_BOUNDARY_SSOT } from "@/lib/spatial/aoiStyle";
 import {
   ANCHOR_AOI_TOP,
   ANCHOR_CATALOG_FOOTPRINTS,
@@ -254,7 +255,7 @@ function syncCollection(
     map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
   }
   if (isAoi) {
-    const casingOpacity = 0.88 * effectiveLineOpacity;
+    const casingOpacity = AOI_BOUNDARY_SSOT.casingOpacity * effectiveLineOpacity;
     if (!map.getLayer(casingId)) {
       map.addLayer({
         id: casingId,
@@ -262,12 +263,12 @@ function syncCollection(
         source: sourceId,
         layout: {
           visibility: vis,
-          "line-join": "round",
-          "line-cap": "round",
+          "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+          "line-cap": AOI_BOUNDARY_SSOT.lineCap,
         },
         paint: {
-          "line-color": "#0f172a",
-          "line-width": 5,
+          "line-color": AOI_BOUNDARY_SSOT.casingColor,
+          "line-width": AOI_BOUNDARY_SSOT.casingWidth,
           "line-opacity": casingOpacity,
         },
       });
@@ -282,11 +283,15 @@ function syncCollection(
       type: "line",
       source: sourceId,
       layout: isAoi
-        ? { visibility: vis, "line-join": "round", "line-cap": "round" }
+        ? {
+            visibility: vis,
+            "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+            "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+          }
         : { visibility: vis },
       paint: {
-        "line-color": style.line,
-        "line-width": style.width,
+        "line-color": isAoi ? AOI_BOUNDARY_SSOT.outlineColor : style.line,
+        "line-width": isAoi ? AOI_BOUNDARY_SSOT.outlineWidth : style.width,
         "line-opacity": effectiveLineOpacity,
       },
     });
