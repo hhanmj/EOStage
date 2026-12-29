@@ -485,14 +485,14 @@ export const settings: Messages["settings"] = {
     invalidProxy: "Invalid proxy URL", saveFailed: "Save failed: {error}", saved: "Global network settings saved",
     probeFailed: "Probe failed: {error}", probeServiceError: "Network probe service error",
     providerSiteFailed: "Could not open the provider website.", title: "Network and proxy policy",
-    description: "Apply a one-click routing preset or customize per-source channels. In Smart Split, high-bandwidth sources connect directly while GEE / Google GEM-15, ISRO Bhoonidhi, and Public Data Buckets use system proxy.",
+    description: "Apply a one-click routing preset or customize per-source channels. In Smart Split, high-bandwidth sources connect directly while GEE / Google GEM-15, ISRO Bhoonidhi, Public Data Buckets, and COMET-LiCSAR use system proxy.",
     presetsTitle: "Network scene presets",
     presetsDescription: "Apply a recommended routing preset in one click, or fine-tune individual data sources below.",
     presets: {
       smart_split: {
         title: "Smart Split",
         badge: "Mainland Recommended",
-        description: "High-bandwidth sources (ASF, CDSE, USGS, MPC, DEM, GACOS, LiCSAR) connect directly; GEE / GEM-15, Bhoonidhi, and GitHub / HuggingFace use system proxy",
+        description: "High-bandwidth sources (ASF, CDSE, USGS, MPC, DEM, GACOS) connect directly; GEE / GEM-15, Bhoonidhi, GitHub / HuggingFace, and COMET-LiCSAR use system proxy",
       },
       all_system: {
         title: "All System Proxy",

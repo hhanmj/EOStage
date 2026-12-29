@@ -4382,6 +4382,24 @@ export function ManualConditionsPanel({
                           />
                         </div>
                       )}
+                      {filterSpec.supportsLicsarProductType && (
+                        <div className="flex flex-col gap-1" data-testid="licsar-product-type-row">
+                          <span className="text-xs text-sp-text-secondary">{T.licsarProductLabel}</span>
+                          <SpSelect
+                            value={pickSubVal(["coherence", "unwrapped", "wrapped", "dem", "all"], "coherence")}
+                            onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                            options={[
+                              { value: "coherence", label: T.licsarCoherence },
+                              { value: "unwrapped", label: T.licsarUnwrapped },
+                              { value: "wrapped", label: T.licsarWrapped },
+                              { value: "dem", label: T.licsarDem },
+                              { value: "all", label: T.licsarAll },
+                            ]}
+                            aria-label={T.licsarProductAria}
+                            data-testid="licsar-product-type-select"
+                          />
+                        </div>
+                      )}
                       {activeResourceId === "atmospheric.era5.reanalysis.v1" && (
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.era5Label}</span>

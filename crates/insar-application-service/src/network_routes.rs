@@ -1024,7 +1024,7 @@ mod tests {
         );
         assert_eq!(
             policy_for_channel(insar_core::NetworkSourceChannel::CometLicsar, &direct),
-            ProviderNetworkPolicy::direct()
+            ProviderNetworkPolicy::system()
         );
     }
 
@@ -1186,14 +1186,11 @@ mod tests {
             probe_policy_for("public_data", &direct),
             insar_core::ProxyPolicy::System
         );
-        for id in [
-            "earthdata",
-            "usgs_m2m",
-            "mpc",
-            "opentopography",
-            "gacos",
-            "comet_licsar",
-        ] {
+        assert_eq!(
+            probe_policy_for("comet_licsar", &direct),
+            insar_core::ProxyPolicy::System
+        );
+        for id in ["earthdata", "usgs_m2m", "mpc", "opentopography", "gacos"] {
             assert_eq!(
                 probe_policy_for(id, &direct),
                 insar_core::ProxyPolicy::Direct,

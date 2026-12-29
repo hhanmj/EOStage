@@ -486,14 +486,14 @@ export const settings: Messages["settings"] = {
     invalidProxy: "プロキシアドレスが無効です", saveFailed: "保存に失敗しました: {error}", saved: "グローバルネットワーク設定を保存しました",
     probeFailed: "疎通確認に失敗しました: {error}", probeServiceError: "ネットワーク疎通サービスエラー",
     providerSiteFailed: "プロバイダーの公式サイトを開けませんでした。", title: "ネットワークとプロキシポリシー",
-    description: "ワンクリックのシーンプリセットまたはデータソース別の経路振り分けを設定します。スマート振り分けでは大容量ソースは直接接続し、GEE / Google GEM-15・ISRO Bhoonidhi・公開データバケットはシステムプロキシを使用します。",
+    description: "ワンクリックのシーンプリセットまたはデータソース別の経路振り分けを設定します。スマート振り分けでは大容量ソースは直接接続し、GEE / Google GEM-15・ISRO Bhoonidhi・公開データバケット・COMET-LiCSAR はシステムプロキシを使用します。",
     presetsTitle: "ネットワークシーンプリセット",
     presetsDescription: "プリセットで推奨経路を一括適用するか、下部でデータソースごとに個別設定できます。",
     presets: {
       smart_split: {
         title: "スマート振り分け",
         badge: "中国本土推奨",
-        description: "大容量ソース（ASF・CDSE・USGS・MPC・DEM・GACOS・LiCSAR）は直接接続し、GEE / GEM-15・Bhoonidhi・GitHub / HuggingFace はシステムプロキシを使用",
+        description: "大容量ソース（ASF・CDSE・USGS・MPC・DEM・GACOS）は直接接続し、GEE / GEM-15・Bhoonidhi・GitHub / HuggingFace・COMET-LiCSAR はシステムプロキシを使用",
       },
       all_system: {
         title: "すべてシステムプロキシ",

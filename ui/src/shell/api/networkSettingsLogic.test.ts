@@ -83,7 +83,7 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
   }
 });
 
-test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData through proxy while 7 direct-friendly channels stay direct (10/10 parity)", () => {
+test("per-channel Smart Split defaults route GEE, Bhoonidhi, PublicData, and COMET-LiCSAR through proxy while 6 direct-friendly channels stay direct (10/10 parity)", () => {
   assert.deepEqual(
     KNOWN_NETWORK_SOURCES.map((s) => s.id),
     [
@@ -117,7 +117,12 @@ test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData thro
       defaults.global_mode,
       defaults.source_overrides[src.id]!,
     );
-    if (src.id === "gee" || src.id === "bhoonidhi" || src.id === "public_data") {
+    if (
+      src.id === "gee" ||
+      src.id === "bhoonidhi" ||
+      src.id === "public_data" ||
+      src.id === "comet_licsar"
+    ) {
       assert.equal(eff, "system");
     } else {
       assert.equal(eff, "direct");

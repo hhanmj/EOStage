@@ -94,7 +94,7 @@ export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
     probeId: "comet_licsar",
     name_zh: "COMET-LiCSAR",
     site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
-    default_override: "follow_global",
+    default_override: "system",
   },
 ];
 

@@ -7597,7 +7597,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else if (effectiveResourceId === "science.aria.s1-gunw.v1") {
             keyword = `${openStartDate}..${openEndDate}|GUNW${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.comet.licsar.v1") {
-            keyword = `${openStartDate}..${openEndDate}|${pickSub(["GEOCODED_UNW_COH", "UNW_GEOTIFF", "COH_GEOTIFF"], "GEOCODED_UNW_COH")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+            keyword = `${openStartDate}..${openEndDate}|${pickSub(["coherence", "unwrapped", "wrapped", "dem", "all"], "coherence")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "event.usgs.earthquake.v1") {
             const minMag = sanitizeToken(toolOpts.usgsMinMagnitude) || "4.5";
             const cleanMaxMag = sanitizeToken(toolOpts.usgsMaxMagnitude);

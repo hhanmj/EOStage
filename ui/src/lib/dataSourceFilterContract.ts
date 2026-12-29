@@ -15,6 +15,7 @@ export interface DataSourceFilterSpec {
   supportsTrack?: boolean;
   supportsFrame?: boolean;
   supportsTrackFrame?: boolean;
+  supportsLicsarProductType?: boolean;
   supportsEarthquakeRange?: boolean;
   /** SWOT L2 HR Hydrology domain-specific filters (subproduct/subtype). */
   supportsSwotSubproduct?: boolean;
@@ -104,6 +105,15 @@ const TRACK_FRAME_RANGE_SPEC: DataSourceFilterSpec = {
   supportsTrackFrame: true,
 };
 
+const LICSAR_RANGE_SPEC: DataSourceFilterSpec = {
+  aoiMode: "required",
+  timeMode: "range",
+  supportsTrack: true,
+  supportsFrame: true,
+  supportsTrackFrame: true,
+  supportsLicsarProductType: true,
+};
+
 /**
  * 显式数据源三维筛选注册表（AOI / 时间维度 / 专域高级筛选）：
  * 所有现有与未来接入的数据源必须在此显式注册空间与时间粒度，
@@ -187,7 +197,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
     supportsFrame: false,
     supportsTrackFrame: false,
   },
-  "science.comet.licsar.v1": TRACK_FRAME_RANGE_SPEC,
+  "science.comet.licsar.v1": LICSAR_RANGE_SPEC,
   "science.opera.disp-s1.v1": TRACK_FRAME_RANGE_SPEC,
   "science.opera.rtc-s1.v1": TRACK_FRAME_RANGE_SPEC,
 

@@ -149,7 +149,7 @@ test("per-channel routing renders all 10 unified channels with subtitles, inline
     assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /直连/);
-    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /直连/);
+    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /系统代理/);
   });
 
   // External portal link on channel row opens official site cleanly
@@ -203,7 +203,7 @@ test("per-channel routing renders all 10 unified channels with subtitles, inline
     assert.equal(overrides.gee, "system");
     assert.equal(overrides.bhoonidhi, "system");
     assert.equal(overrides.earthdata, "follow_global");
-    assert.equal(overrides.comet_licsar, "follow_global");
+    assert.equal(overrides.comet_licsar, "system");
     assert.equal(savedPayloads[2]!.global_mode, "direct");
   });
 });
