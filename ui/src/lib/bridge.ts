@@ -1607,10 +1607,17 @@ function normalizeAdminBoundary(value: unknown, providerFallback: string): Admin
 function normalizeAdminBoundaryResult(value: unknown, providerFallback: string): AdminBoundaryResult {
   const record = recordValue(value);
   if (!record || record.ok !== true || !Array.isArray(record.results)) {
+    const context = typeof record?.context === "string" ? record.context : undefined;
+    const diagnostic =
+      record?.diagnostic && typeof record.diagnostic === "object"
+        ? (record.diagnostic as ApiError["diagnostic"])
+        : undefined;
     return {
       ok: false,
       error: String(record?.error ?? "ApplicationService 未返回有效行政区结果"),
       code: typeof record?.code === "string" ? record.code : "ADMIN_BOUNDARY_INVALID",
+      ...(context !== undefined ? { context } : {}),
+      ...(diagnostic !== undefined ? { diagnostic } : {}),
     };
   }
   const provider = typeof record.provider === "string" ? record.provider : providerFallback;

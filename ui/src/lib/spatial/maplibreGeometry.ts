@@ -1,4 +1,4 @@
-import type { Geometry, Position } from "geojson";
+import type { FeatureCollection, Geometry, Position } from "geojson";
 import type { Bbox } from "../bridge.ts";
 import { unwrapDatelineGeometry } from "./globeLayers.ts";
 
@@ -166,6 +166,169 @@ export function prepareGlobeGeometry(
       return geometry;
   }
   return unwrapDatelineGeometry(densified);
+}
+
+/**
+ * Returns `true` when `ring` is a closed 4-corner axis-aligned WGS84 rectangle
+ * (`[west,south], [east,south], [east,north], [west,north], [west,south]` in any
+ * winding order starting from any corner).
+ */
+export function isAxisAlignedRectRing(ring: readonly Position[]): boolean {
+  if (ring.length !== 5) return false;
+  const first = ring[0]!;
+  const last = ring[4]!;
+  if (Math.abs(Number(first[0]) - Number(last[0])) > EPS || Math.abs(Number(first[1]) - Number(last[1])) > EPS) {
+    return false;
+  }
+  const lons = new Set<string>();
+  const lats = new Set<string>();
+  for (let i = 0; i < 4; i += 1) {
+    const lon = Number(ring[i]![0]);
+    const lat = Number(ring[i]![1]);
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return false;
+    lons.add(lon.toFixed(9));
+    lats.add(lat.toFixed(9));
+  }
+  if (lons.size !== 2 || lats.size !== 2) return false;
+  // Consecutive edges must be horizontal or vertical (no diagonal crossings).
+  for (let i = 0; i < 4; i += 1) {
+    const a = ring[i]!;
+    const b = ring[i + 1]!;
+    const sameLon = Math.abs(Number(a[0]) - Number(b[0])) <= EPS;
+    const sameLat = Math.abs(Number(a[1]) - Number(b[1])) <= EPS;
+    if (sameLon === sameLat) return false;
+  }
+  return true;
+}
+
+function densifyParallelEdge(
+  a: Position,
+  b: Position,
+  maxSegmentDeg: number,
+): Position[] {
+  const stepDeg = Number.isFinite(maxSegmentDeg) && maxSegmentDeg > 0
+    ? maxSegmentDeg
+    : DEFAULT_GEODESIC_MAX_SEGMENT_DEG;
+  let dLon = Number(b[0]) - Number(a[0]);
+  if (dLon > 180) dLon -= 360;
+  if (dLon < -180) dLon += 360;
+  const dLat = Number(b[1]) - Number(a[1]);
+  const span = Math.max(Math.abs(dLon), Math.abs(dLat));
+  if (span <= stepDeg + EPS) return [a, b];
+  const segments = Math.max(2, Math.ceil(span / stepDeg));
+  const out: Position[] = [a];
+  for (let i = 1; i < segments; i += 1) {
+    const t = i / segments;
+    let lon = Number(a[0]) + dLon * t;
+    if (lon > 180) lon -= 360;
+    if (lon < -180) lon += 360;
+    out.push([lon, Number(a[1]) + dLat * t]);
+  }
+  out.push(b);
+  return out;
+}
+
+/**
+ * Densifies a closed geographic rectangle ring along constant-latitude parallels
+ * (east-west edges) and constant-longitude meridians (north-south edges) so
+ * rectangles stay true latitude/longitude boxes on MapLibre 3D globe projection
+ * instead of bowing along great circles.
+ */
+export function densifyParallelRectRing(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+  maxSegmentDeg = DEFAULT_GEODESIC_MAX_SEGMENT_DEG,
+): Position[] {
+  const corners: Position[] = [
+    [west, south],
+    [east, south],
+    [east, north],
+    [west, north],
+    [west, south],
+  ];
+  const result: Position[] = [];
+  for (let i = 0; i < corners.length - 1; i += 1) {
+    const seg = densifyParallelEdge(corners[i]!, corners[i + 1]!, maxSegmentDeg);
+    for (let j = 0; j < seg.length - 1; j += 1) {
+      result.push(seg[j]!);
+    }
+  }
+  result.push(corners[corners.length - 1]!);
+  return result;
+}
+
+function densifyParallelRing(ring: readonly Position[], maxSegmentDeg: number): Position[] {
+  const result: Position[] = [];
+  for (let i = 0; i < ring.length - 1; i += 1) {
+    const seg = densifyParallelEdge(ring[i]!, ring[i + 1]!, maxSegmentDeg);
+    for (let j = 0; j < seg.length - 1; j += 1) {
+      result.push(seg[j]!);
+    }
+  }
+  result.push(ring[ring.length - 1]!);
+  return result;
+}
+
+/**
+ * Prepares an AOI geometry for the active MapLibre projection:
+ * - `"mercator"`: preserves exact straight lat/lon edges (zero great-circle bowing).
+ * - `"globe"`: densifies axis-aligned rectangles along constant-latitude parallels
+ *   and constant-longitude meridians, and uses geodesic densification for arbitrary
+ *   polygons/lines.
+ */
+export function prepareAoiGeometryForProjection(
+  geometry: Geometry,
+  projection: "mercator" | "globe",
+  maxSegmentDeg = DEFAULT_GEODESIC_MAX_SEGMENT_DEG,
+): Geometry {
+  if (projection !== "globe") {
+    return unwrapDatelineGeometry(geometry);
+  }
+  if (geometry.type === "Polygon") {
+    const rings = geometry.coordinates.map((ring) =>
+      isAxisAlignedRectRing(ring)
+        ? densifyParallelRing(ring, maxSegmentDeg)
+        : densifyRing(ring, maxSegmentDeg),
+    );
+    return unwrapDatelineGeometry({ type: "Polygon", coordinates: rings });
+  }
+  if (geometry.type === "MultiPolygon") {
+    const polys = geometry.coordinates.map((poly) =>
+      poly.map((ring) =>
+        isAxisAlignedRectRing(ring)
+          ? densifyParallelRing(ring, maxSegmentDeg)
+          : densifyRing(ring, maxSegmentDeg),
+      ),
+    );
+    return unwrapDatelineGeometry({ type: "MultiPolygon", coordinates: polys });
+  }
+  return prepareGlobeGeometry(geometry, maxSegmentDeg);
+}
+
+/**
+ * Applies `prepareAoiGeometryForProjection` to every feature in an AOI `FeatureCollection`.
+ */
+export function prepareAoiCollectionForProjection(
+  collection: FeatureCollection,
+  projection: "mercator" | "globe",
+  maxSegmentDeg = DEFAULT_GEODESIC_MAX_SEGMENT_DEG,
+): FeatureCollection {
+  if (projection !== "globe" || !collection.features?.length) {
+    return collection;
+  }
+  return {
+    ...collection,
+    features: collection.features.map((feature) =>
+      feature.geometry
+        ? {
+            ...feature,
+            geometry: prepareAoiGeometryForProjection(feature.geometry, projection, maxSegmentDeg),
+          }
+        : feature,
+    ),
+  };
 }
 
 /** Computes the normalized spherical centroid `[lon, lat]` of a list of WGS84 positions. */

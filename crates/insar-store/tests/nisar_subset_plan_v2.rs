@@ -2767,3 +2767,184 @@ fn appended_nisar_items_keep_complete_frozen_source_total_across_lifecycle_and_r
         .all(|warning| warning.task_id != task_id));
     assert!(corrupted.load_scheduler_task(task_id).is_err());
 }
+
+#[test]
+fn queued_nisar_v2_item_can_freeze_source_size_and_execution_plan_while_paused_or_cancelled_rejected(
+) {
+    let database = TempDatabase::new("queued-prestart-freeze");
+    let task_id = "nisar-v2-queued-prestart-freeze";
+    let intent_one = prepared_intent();
+    let intent_two = prepared_intent_two();
+    let source_one = source_item();
+    let source_two = source_item_two();
+    let mut store = TaskStore::open(database.path()).unwrap();
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "nisar-source-batch".to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        created_at: "2026-09-04T00:00:00Z".to_owned(),
+        aoi_name: "Batch AOI".to_owned(),
+        aoi_geojson: Some(rectangle(0.0, 0.0, 10.0, 10.0)),
+        query: Map::new(),
+        search_stats: None,
+        candidates: vec![source_one.clone(), source_two.clone()],
+    };
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: batch.clone(),
+            workbench: SearchWorkbenchState {
+                batch_id: batch.batch_id,
+                checked_item_ids: vec![ITEM_ID.to_owned(), ITEM_ID_2.to_owned()],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    let mut request = task_request(database.path(), task_id);
+    request.selected_item_ids = vec![ITEM_ID.to_owned(), ITEM_ID_2.to_owned()];
+    request.checked_item_ids = request.selected_item_ids.clone();
+    let mut item_two = task_item_for(&intent_two, source_two);
+    let template_two = task_item_with_deferred_source_size(&intent_two);
+    item_two.asset_access = template_two.asset_access;
+    item_two.execution_policy = template_two.execution_policy;
+    let task_items = vec![task_item_for(&intent_one, source_one), item_two];
+    store
+        .create_paused_task_with_explicit_items(
+            &request,
+            0,
+            &[ITEM_ID.to_owned(), ITEM_ID_2.to_owned()],
+            &task_items,
+        )
+        .unwrap();
+
+    // Activate Scene 1 so task is Running while Scene 2 stays paused.
+    activate_intent_task(&mut store, task_id);
+    let item_two_size_req = |expected_revision| StoreFreezeNisarSubsetSourceSizeV2Request {
+        task_id: task_id.to_owned(),
+        item_id: ITEM_ID_2.to_owned(),
+        provider_id: intent_two.source_product_identity.provider_id.clone(),
+        collection_id: intent_two.source_product_identity.collection_id.clone(),
+        provider_product_id: intent_two
+            .source_product_identity
+            .provider_product_id
+            .clone(),
+        provider_product_key: intent_two
+            .source_product_identity
+            .provider_product_key
+            .clone(),
+        asset_key: intent_two.source_asset_identity.asset_key.clone(),
+        stable_asset_key: intent_two.source_asset_identity.stable_asset_key.clone(),
+        prepared_intent_sha256: intent_two.canonical_intent_sha256.clone(),
+        expected_revision,
+        occurred_at: "2026-10-16T00:00:01Z".to_owned(),
+        expected_size_bytes: 4096,
+    };
+    let item_two_plan = plan_with_graph(intent_two.clone(), graph());
+    assert!(matches!(
+        store.freeze_nisar_subset_source_size_v2(&item_two_size_req(3)),
+        Err(StoreError::NisarSubsetSourceSizeStateInvalid)
+    ));
+    assert!(matches!(
+        store.attach_nisar_subset_execution_plan_v2(
+            &StoreAttachNisarSubsetExecutionPlanV2Request {
+                task_id: task_id.to_owned(),
+                item_id: ITEM_ID_2.to_owned(),
+                prepared_intent_sha256: intent_two.canonical_intent_sha256.clone(),
+                expected_revision: 3,
+                occurred_at: "2026-10-16T00:00:02Z".to_owned(),
+                plan: item_two_plan.clone(),
+            }
+        ),
+        Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid)
+    ));
+
+    // Resume Scene 2 into queued_item_ids (NOT yet active_item_ids, matching verify-pool prestart).
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 3,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ResumeItems,
+                item_ids: vec![ITEM_ID_2.to_owned()],
+            },
+            event_id: format!("{task_id}:resume-item-2"),
+            occurred_at: "2026-10-16T00:00:03Z".to_owned(),
+        })
+        .unwrap();
+    let queued = store.load_task_record(task_id).unwrap().unwrap();
+    assert_eq!(queued.runtime.status, TaskLifecycleStatus::Running);
+    assert_eq!(queued.runtime.active_item_ids, vec![ITEM_ID.to_owned()]);
+    assert_eq!(queued.runtime.queued_item_ids, vec![ITEM_ID_2.to_owned()]);
+
+    // Prestarted queued Scene 2 can freeze source size AND execution plan while Scene 1 runs.
+    let sized = store
+        .freeze_nisar_subset_source_size_v2(&item_two_size_req(4))
+        .unwrap();
+    assert_eq!(sized.runtime.revision, 5);
+    assert_eq!(sized.runtime.active_item_ids, vec![ITEM_ID.to_owned()]);
+    assert_eq!(sized.runtime.queued_item_ids, vec![ITEM_ID_2.to_owned()]);
+    assert_eq!(
+        sized
+            .snapshot
+            .candidates
+            .iter()
+            .find(|item| item.item_id == ITEM_ID_2)
+            .and_then(|item| item.asset_access.as_ref())
+            .and_then(|access| access.expected_size_bytes),
+        Some(4096)
+    );
+
+    let planned = store
+        .attach_nisar_subset_execution_plan_v2(&StoreAttachNisarSubsetExecutionPlanV2Request {
+            task_id: task_id.to_owned(),
+            item_id: ITEM_ID_2.to_owned(),
+            prepared_intent_sha256: intent_two.canonical_intent_sha256.clone(),
+            expected_revision: 5,
+            occurred_at: "2026-10-16T00:00:04Z".to_owned(),
+            plan: item_two_plan.clone(),
+        })
+        .unwrap();
+    assert_eq!(planned.runtime.revision, 6);
+    let frozen_two = planned
+        .snapshot
+        .candidates
+        .iter()
+        .find(|item| item.item_id == ITEM_ID_2)
+        .unwrap();
+    assert!(parse_nisar_subset_plan_v2_envelope(&frozen_two.metadata)
+        .unwrap()
+        .is_some());
+
+    // Cancelled Scene 2 is strictly rejected.
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: 6,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelItems,
+                item_ids: vec![ITEM_ID_2.to_owned()],
+            },
+            event_id: format!("{task_id}:cancel-item-2"),
+            occurred_at: "2026-10-16T00:00:05Z".to_owned(),
+        })
+        .unwrap();
+    assert!(matches!(
+        store.freeze_nisar_subset_source_size_v2(&item_two_size_req(7)),
+        Err(StoreError::NisarSubsetSourceSizeStateInvalid)
+    ));
+    assert!(matches!(
+        store.attach_nisar_subset_execution_plan_v2(
+            &StoreAttachNisarSubsetExecutionPlanV2Request {
+                task_id: task_id.to_owned(),
+                item_id: ITEM_ID_2.to_owned(),
+                prepared_intent_sha256: intent_two.canonical_intent_sha256.clone(),
+                expected_revision: 7,
+                occurred_at: "2026-10-16T00:00:06Z".to_owned(),
+                plan: item_two_plan,
+            }
+        ),
+        Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid)
+    ));
+}

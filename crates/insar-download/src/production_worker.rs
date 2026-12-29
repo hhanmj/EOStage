@@ -2352,7 +2352,7 @@ impl ProductionDownloadWorker {
                 );
             }
         };
-        progress_reporter.mark_transfer_complete();
+        finish_nisar_v2_transfer_and_enter_verifying(&mut progress_reporter);
         if let Some(evidence) = self.live_evidence.as_deref() {
             if record_nisar_v2_science_evidence(evidence, &completed, &science).is_err() {
                 let (code, reason_zh, retryable) = nisar_live_evidence_write_failure();
@@ -3584,6 +3584,17 @@ fn nisar_live_sha256(value: &[u8]) -> String {
 }
 
 #[cfg(feature = "nisar-subset-production")]
+fn finish_nisar_v2_transfer_and_enter_verifying(
+    progress_reporter: &mut NisarSubsetTransferProgressReporter<'_>,
+) {
+    progress_reporter.mark_transfer_complete();
+    // Remote science transfers and final remote revalidation are complete;
+    // release the scheduler's network concurrency slot before local HDF5
+    // assembly, verification, fsync, and promotion.
+    crate::scheduler::notify_current_item_verifying();
+}
+
+#[cfg(feature = "nisar-subset-production")]
 impl ProductionDownloadWorker {
     fn execute_nisar_remote_subset(
         &self,
@@ -4063,6 +4074,9 @@ impl ProductionDownloadWorker {
         network_budget
             .validate_actual(total_requests, total_response_body_bytes)
             .map_err(map_nisar_range_error)?;
+        // Legacy NISAR V1 shares `.insar-nisar-range/<task_id>` across items
+        // in the same task, so it must NOT release its network slot early or
+        // allow concurrent prestart/prefetch before workspace cleanup finishes.
         let writer = OfflineNisarSubsetWriter::new(
             work.task.output_root.clone(),
             Arc::clone(&self.destination_lease),
@@ -4325,6 +4339,9 @@ impl ProductionDownloadWorker {
                         progress,
                     );
                 }
+            }
+            TransferUpdate::EnterVerifying { .. } => {
+                crate::scheduler::notify_current_item_verifying();
             }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
@@ -12313,5 +12330,33 @@ mod tests {
         worker.cancel_task_lookahead("task-basic-urs");
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_post_transfer_handoff_notifies_verifying_phase() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(AtomicUsize::new(0));
+        let notified = Arc::new(AtomicUsize::new(0));
+        let events_cb = Arc::clone(&events);
+        let mut emit = move |_event: super::DownloadItemProgress| {
+            events_cb.fetch_add(1, Ordering::SeqCst);
+        };
+        let mut reporter = super::NisarSubsetTransferProgressReporter::new(
+            "t-nisar-verify",
+            "i-nisar-verify",
+            &mut emit,
+        );
+        let notified_cb = Arc::clone(&notified);
+        crate::scheduler::with_verify_phase_notifier_for_test(
+            move || {
+                notified_cb.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                super::finish_nisar_v2_transfer_and_enter_verifying(&mut reporter);
+            },
+        );
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert_eq!(events.load(Ordering::SeqCst), 1);
     }
 }

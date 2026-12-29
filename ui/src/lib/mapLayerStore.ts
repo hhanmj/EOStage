@@ -34,6 +34,7 @@ export type MapLayerOrigin =
 export interface MapLayerLegendItem {
   label: string;
   color: string;
+  borderColor?: string;
 }
 
 export interface MapLayerContinuousLegend {

@@ -427,6 +427,9 @@ impl ApplicationService {
         &self,
         request: &AdminBoundarySearchRequest,
     ) -> Result<AdminBoundarySearchResult, ApplicationServiceError> {
+        if let Some(local) = self.boundary_service.try_local_gazetteer_search(request)? {
+            return Ok(local);
+        }
         let store = self.administrative_boundary_store()?;
         self.use_saved_boundary_route();
         self.boundary_service.search(request, store.as_ref())
@@ -955,5 +958,37 @@ mod tests {
         assert!(china_gazetteer_entry("999999")
             .expect("unknown rejected")
             .is_none());
+    }
+
+    #[test]
+    fn hefei_local_gazetteer_search_succeeds_even_when_store_is_unopenable() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-hefei-gazetteer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Put a directory at the sqlite file path so TaskStore::open would fail.
+        let bad_store_path = dir.join("tasks.sqlite3");
+        std::fs::create_dir_all(&bad_store_path).expect("create blocking dir");
+
+        let config = crate::ApplicationServiceConfig::store(bad_store_path);
+        let service = crate::ApplicationService::new(config);
+        let res = service
+            .admin_boundary_search(&crate::AdminBoundarySearchRequest {
+                query: "合肥".to_owned(),
+                province: String::new(),
+                city: String::new(),
+                district: String::new(),
+                provider_object_id: None,
+                limit: Some(8),
+            })
+            .expect("local China gazetteer must succeed without opening Store");
+        assert!(res.ok);
+        assert_eq!(res.provider, "datav");
+        assert_eq!(res.results[0].provider_object_id, "340100");
+        assert_eq!(res.results[0].name, "合肥市");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

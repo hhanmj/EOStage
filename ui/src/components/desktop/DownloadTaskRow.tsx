@@ -328,14 +328,14 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
         if (
           !result.ok ||
           result.page.task_id !== task.task_id ||
-          result.page.revision !== task.revision
+          result.page.revision < task.revision
         ) {
           await failed();
           return;
         }
         const nextPage: OrbitTaskPage = {
           taskId: task.task_id,
-          revision: task.revision,
+          revision: result.page.revision,
           items: taskPageToSceneItems(result.page),
           failed: false,
         };
@@ -555,11 +555,11 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   }, [task.status, task.revision, task.updated_at]);
   const hasCachedSingleScene =
     scenePage?.taskId === task.task_id &&
-    scenePage.revision === task.revision &&
+    scenePage.revision >= task.revision &&
     scenePage.items.length > 0;
   const hasLoadedNisarMeta =
     nisarMetaState?.taskId === task.task_id &&
-    nisarMetaState.revision === task.revision &&
+    nisarMetaState.revision >= task.revision &&
     nisarMetaState.status === task.status;
   const inlineItems: NisarHierarchyItemInput[] =
     (task as { items?: NisarHierarchyItemInput[] | null }).items ??
@@ -731,14 +731,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           recordSceneError(errText);
           return;
         }
-        if (
-          result.page.task_id !== taskId ||
-          result.page.revision !== revision
-        ) {
+        if (result.page.task_id !== taskId) {
           markAttemptedEmpty();
           recordSceneError(t("downloads.row.sceneRefreshFailed"));
           return;
         }
+        // Backend load_task_page observes and returns the latest revision
+        // monotonically when a burst/scene completes mid-flight. Ignore
+        // strictly older responses silently instead of flashing an error.
+        if (result.page.revision < revision) {
+          return;
+        }
+        const effectiveRevision = result.page.revision;
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
           .map((entry) => entry.item
             ? {
@@ -753,14 +757,16 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
         const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
-          revision,
+          revision: effectiveRevision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         };
         putCachedNisarMeta(nextNisarMeta, scopeAtStart);
-        setNisarMetaState(nextNisarMeta);
+        setNisarMetaState((prev) =>
+          prev?.taskId === taskId && prev.revision > effectiveRevision ? prev : nextNisarMeta,
+        );
         if (fetchFullPage) {
           const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
             const rawItemId = result.page.items[index]?.item?.item_id;
@@ -770,14 +776,16 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           const nextScenePage = putCachedTaskScenePage(
             {
               taskId,
-              revision,
+              revision: effectiveRevision,
               items: mappedItems,
               hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
             },
             scopeAtStart,
           );
           setScenePageError(null);
-          setScenePage(nextScenePage);
+          setScenePage((prev) =>
+            prev?.taskId === taskId && prev.revision > effectiveRevision ? prev : nextScenePage,
+          );
         }
       } catch {
         const current = latestTaskRef.current;
@@ -872,11 +880,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         ) {
           return;
         }
-        if (
-          !result.ok ||
-          result.page.task_id !== taskId ||
-          result.page.revision !== revision
-        ) {
+        if (!result.ok || result.page.task_id !== taskId) {
           evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
           setScenePageError({
             taskId,
@@ -889,6 +893,13 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           });
           return;
         }
+        // Accept monotonic forward revisions when a burst/scene finishes
+        // while the read-only detail refresh is in flight; ignore strictly
+        // older responses without flashing an error banner.
+        if (result.page.revision < revision) {
+          return;
+        }
+        const effectiveRevision = result.page.revision;
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
           .map((entry) => entry.item
             ? {
@@ -903,14 +914,16 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
         const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
-          revision,
+          revision: effectiveRevision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         };
         putCachedNisarMeta(nextNisarMeta, scopeAtRefresh);
-        setNisarMetaState(nextNisarMeta);
+        setNisarMetaState((prev) =>
+          prev?.taskId === taskId && prev.revision > effectiveRevision ? prev : nextNisarMeta,
+        );
         const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
@@ -918,14 +931,16 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         const nextScenePage = putCachedTaskScenePage(
           {
             taskId,
-            revision,
+            revision: effectiveRevision,
             items: mappedItems,
             hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
           },
           scopeAtRefresh,
         );
         setScenePageError(null);
-        setScenePage(nextScenePage);
+        setScenePage((prev) =>
+          prev?.taskId === taskId && prev.revision > effectiveRevision ? prev : nextScenePage,
+        );
       } catch {
         const current = latestTaskRef.current;
         if (
@@ -1013,7 +1028,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
 
   const currentScenePage =
     scenePage?.taskId === task.task_id &&
-    (scenePage.revision === task.revision ||
+    (scenePage.revision >= task.revision ||
       (expanded && !isCurrentScenePageError && scenePage.revision <= task.revision))
       ? scenePage
       : null;
@@ -1189,7 +1204,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
   const currentNisarState =
-    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
+    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision >= task.revision
       ? nisarMetaState
       : null;
   const currentNisarItems: readonly NisarHierarchyItemInput[] =
@@ -1493,16 +1508,58 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
     envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,
     metadata: currentNisarFirstItem?.metadata ?? null,
   });
-  const dataType =
+  const rawDataType =
     isGacosWebform && badgeMeta.label === displayTitle
       ? t("downloads.row.gacosTypeBadge")
       : badgeMeta.label;
+  const preliminaryShowProductBadge = Boolean(
+    rawDataType &&
+      rawDataType !== "—" &&
+      rawDataType !== displayTitle &&
+      !(isOrbitTask && displayTitle.toUpperCase().includes(rawDataType.toUpperCase())),
+  );
+  // Deduplicate redundant trailing product suffix when the product pill already shows it
+  // (e.g. "Sentinel-1 SLC" + [SLC] -> "Sentinel-1" + [SLC], "Sentinel-2 L2A" + [L2A] -> "Sentinel-2" + [L2A]).
+  const deduplicatedDisplayTitle = (() => {
+    if (!preliminaryShowProductBadge || isGacosWebform || isOrbitTask || !rawDataType) return displayTitle;
+    const suffix = ` ${rawDataType}`;
+    if (
+      displayTitle.length > suffix.length &&
+      displayTitle.toUpperCase().endsWith(suffix.toUpperCase())
+    ) {
+      return displayTitle.slice(0, displayTitle.length - suffix.length).trim();
+    }
+    return displayTitle;
+  })();
+  // Strip redundant leading title prefix from the product pill
+  // (e.g. title "Sentinel-1" + raw badge "Sentinel-1 SLC" -> pill "SLC"; never leave an empty pill).
+  const dataType = (() => {
+    if (!rawDataType || isGacosWebform || isOrbitTask) return rawDataType;
+    const prefix = `${deduplicatedDisplayTitle} `;
+    if (
+      rawDataType.length > prefix.length &&
+      rawDataType.toUpperCase().startsWith(prefix.toUpperCase())
+    ) {
+      const stripped = rawDataType.slice(prefix.length).trim();
+      return stripped || rawDataType;
+    }
+    return rawDataType;
+  })();
   const showProductBadge = Boolean(
     dataType &&
       dataType !== "—" &&
-      dataType !== displayTitle &&
-      !(isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase())),
+      dataType !== deduplicatedDisplayTitle &&
+      !(isOrbitTask && deduplicatedDisplayTitle.toUpperCase().includes(dataType.toUpperCase())),
   );
+  const hideRedundantDemResolutionLine =
+    isDem &&
+    Boolean(subsetPlanSummary) &&
+    /^\d+\s*m$/i.test(subsetPlanSummary!.trim()) &&
+    deduplicatedDisplayTitle
+      .toLowerCase()
+      .replace(/\s+/g, "")
+      .includes(subsetPlanSummary!.trim().toLowerCase().replace(/\s+/g, ""));
+  const visibleSubsetPlanSummary = hideRedundantDemResolutionLine ? null : subsetPlanSummary;
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const materializedSingleScene =
@@ -1672,13 +1729,20 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   // 拼接第二行摘要信息
   const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
   if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
-  if (
-    task.dataset &&
-    !shouldHideRedundantDatasetToken(task.dataset) &&
-    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST") &&
-    !isOrbitTask
-  ) {
-    line2Parts.push({ text: task.dataset });
+  if (task.dataset) {
+    const rawDatasetToken = task.dataset.trim();
+    const normDataset = rawDatasetToken.toLowerCase().replace(/[\s_-]+/g, "");
+    const normTitle = deduplicatedDisplayTitle.toLowerCase().replace(/[\s_-]+/g, "");
+    const datasetAlreadyInTitle =
+      normDataset.length > 0 && normTitle.includes(normDataset);
+    if (
+      !shouldHideRedundantDatasetToken(rawDatasetToken) &&
+      !datasetAlreadyInTitle &&
+      !(isBurstTask && rawDatasetToken.toUpperCase() === "SLC-BURST") &&
+      !isOrbitTask
+    ) {
+      line2Parts.push({ text: rawDatasetToken });
+    }
   }
   if (isGacosWebform) {
     if (isGacosSubmitted) {
@@ -1893,9 +1957,9 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <span
                 className="min-w-0 shrink truncate text-sm font-semibold text-sp-text cursor-default"
-                title={singleSceneName ? `${displayTitle} · ${singleSceneName}` : displayTitle}
+                title={singleSceneName ? `${deduplicatedDisplayTitle} · ${singleSceneName}` : deduplicatedDisplayTitle}
               >
-                {displayTitle}
+                {deduplicatedDisplayTitle}
               </span>
               {nisarMeta ? (
                 <>
@@ -1986,13 +2050,13 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           </div>
 
           {/* 行 1.5：NISAR 子集任务的脱敏计划摘要（频段/极化），可审计 */}
-          {subsetPlanSummary && (
+          {visibleSubsetPlanSummary && (
             <div
               data-testid="nisar-subset-plan-summary"
               className="text-xs text-sp-text-muted truncate"
-              title={subsetPlanSummary}
+              title={visibleSubsetPlanSummary}
             >
-              {subsetPlanSummary}
+              {visibleSubsetPlanSummary}
             </div>
           )}
 
@@ -2448,7 +2512,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                             />
                           )}
                         </div>
-                        <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right min-w-[7.75rem] whitespace-nowrap">
+                        <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right w-36 min-w-36 whitespace-nowrap">
                           {itemTotal ? (
                             <>
                               {formatBytes(item.done_bytes)} / {formatBytes(itemTotal)}
@@ -2480,15 +2544,29 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                         {!compact &&
                           !isGacosWebform &&
                           !isIndependentOrbit &&
+                          !isBurstTask &&
                           item.status === "completed" &&
                           typeof item.destination === "string" &&
                           item.destination.trim().length > 0 &&
-                          /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(item.destination.trim()) &&
-                          !/\.SAFE\.zip$/i.test(item.destination.trim()) &&
-                          !/^S1[ABCD]_IW_/i.test(item.destination.trim().split(/[\\/]/).pop() || "") && (() => {
+                          (() => {
+                            const destPath = item.destination!.trim();
+                            const fileName = destPath.split(/[\\/]/).pop() || "";
+                            const isSupportedExt =
+                              /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(
+                                destPath,
+                              );
+                            // Exclude slant-range complex Sentinel-1 SLC / Burst radar TIFFs
+                            // and .SAFE.zip archives that have no geographic CRS/bounds for direct map preview.
+                            const isNonGeoSarProduct =
+                              /\.SAFE\.zip$/i.test(destPath) ||
+                              /^S1[ABCD]_IW_/i.test(fileName) ||
+                              /^S1[ABCD]?_\d+_IW\d_/i.test(fileName) ||
+                              /-BURST\b/i.test(destPath) ||
+                              /_BURST(?:\.|_|$)/i.test(fileName) ||
+                              /(?:^|[_-])SLC(?:[_-]|$)/i.test(fileName);
+                            if (!isSupportedExt || isNonGeoSarProduct) return null;
                             const loadKey = item.item_id || item.scene_id;
                             const isLoadingToMap = loadingMapItemKey === loadKey;
-                            const destPath = item.destination!.trim();
                             return (
                               <button
                                 type="button"

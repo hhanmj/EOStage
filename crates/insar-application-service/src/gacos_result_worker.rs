@@ -576,6 +576,7 @@ impl GacosResultTransport for HttpTransferGacosResultTransport {
             }
             TransferUpdate::BodyStarted { .. }
             | TransferUpdate::BodyStopped { .. }
+            | TransferUpdate::EnterVerifying { .. }
             | TransferUpdate::StallReconnect { .. }
             | TransferUpdate::ThroughputStalled { .. } => {}
         };

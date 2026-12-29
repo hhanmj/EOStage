@@ -778,10 +778,10 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
   assert.equal(demLabel.title, "Copernicus DEM 30m (GLO-30)");
   assert.equal(demLabel.title.includes("SAR"), false);
 
-  // 3. taskDataTypeKey never returns "—"
+  // 3. taskDataTypeKey never returns "—" and unifies Sentinel-1 family
   assert.equal(
     taskDataTypeKey({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc", dataset: "—" }),
-    "Sentinel-1 SLC",
+    "Sentinel-1",
   );
   assert.equal(
     taskDataTypeKey({ source_provider_id: "dem.cop30.v1", dataset: "—" }),
@@ -1523,7 +1523,7 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
       (btn.textContent || "").replace(/\s+/g, " ").trim(),
     );
     assert.ok(filterButtons.some((txt) => txt === "NISAR2" || txt === "NISAR 2"), `Expected NISAR2 pill in ${JSON.stringify(filterButtons)}`);
-    assert.ok(filterButtons.some((txt) => txt.includes("Sentinel-1 SLC")), `Expected Sentinel-1 SLC pill in ${JSON.stringify(filterButtons)}`);
+    assert.ok(filterButtons.some((txt) => txt === "Sentinel-11" || txt === "Sentinel-1 1"), `Expected unified Sentinel-1 pill in ${JSON.stringify(filterButtons)}`);
 
     await waitFor(() => {
       const mixedRow = view.container.querySelector('[data-task-id="nisar-mixed-levels"]');
@@ -1802,7 +1802,9 @@ test("Card faces across Optical, DEM, GACOS, and Sentinel-1 omit internal catego
     );
   }
   const s1Row = view.container.querySelector('[data-task-id="card-s1-slc"]') as HTMLElement;
-  assert.ok(s1Row.textContent?.includes("Sentinel-1 SLC"));
+  assert.ok(s1Row.textContent?.includes("Sentinel-1"));
+  assert.ok(s1Row.textContent?.includes("SLC"));
+  assert.equal(s1Row.textContent?.includes("Sentinel-1 SLC"), false);
   assert.equal(s1Row.querySelector('[data-testid="subset-scissors-badge"]'), null);
 
   // Opening "i" on Optical task displays "光学影像"
@@ -2414,9 +2416,10 @@ test("Complete multi-scene NISAR RSLC scene_ids without inline metadata triggers
   }
 });
 
-test("Returned page with mismatched result.page.revision is discarded while task stays at original revision", async () => {
+test("Returned page with strictly older result.page.revision is discarded while monotonic forward revision is accepted", async () => {
   const base = createBrowserFixtureDesktopShellBridge();
   let calls = 0;
+  let returnedRevision = 1;
 
   registerTestDesktopShellBridge({
     ...base,
@@ -2428,7 +2431,7 @@ test("Returned page with mismatched result.page.revision is discarded while task
           ok: true,
           page: {
             task_id: request.task_id,
-            revision: 99,
+            revision: returnedRevision,
             page_index: 0,
             page_size: request.page_size,
             total_count: 2,
@@ -2473,8 +2476,47 @@ test("Returned page with mismatched result.page.revision is discarded while task
   });
 
   try {
-    const task = makeParentSarTask({
-      task_id: "s1-mismatched-page-rev",
+    // 1. Strictly older page.revision (1 < 2) must be discarded silently.
+    returnedRevision = 1;
+    const staleTask = makeParentSarTask({
+      task_id: "s1-stale-page-rev",
+      revision: 2,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      scene_ids: ["S1A_IW_SLC__1SDV_20261201", "S1B_IW_SLC__1SDV_20261207"],
+      scene_items: undefined,
+    });
+
+    const staleView = render(
+      <I18nProvider>
+        <DownloadTaskRow task={staleTask} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(calls, 1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(
+      staleView.getByTestId("nisar-subset-plan-summary").textContent,
+      "模式 IW · 极化 VV+VH",
+    );
+    assert.equal(staleView.container.textContent?.includes("降轨"), false);
+    assert.equal(staleView.container.textContent?.includes("Track 99"), false);
+    assert.equal(staleView.queryByTestId("scene-page-refresh-error"), null);
+    staleView.unmount();
+
+    // 2. Monotonic forward page.revision (99 >= 1) is accepted cleanly without error banner.
+    returnedRevision = 99;
+    const forwardTask = makeParentSarTask({
+      task_id: "s1-forward-page-rev",
       revision: 1,
       name: "Sentinel-1 SLC",
       provider: "ASF",
@@ -2488,24 +2530,18 @@ test("Returned page with mismatched result.page.revision is discarded while task
       scene_items: undefined,
     });
 
-    const view = render(
+    const forwardView = render(
       <I18nProvider>
-        <DownloadTaskRow task={task} />
+        <DownloadTaskRow task={forwardTask} />
       </I18nProvider>,
     );
 
     await waitFor(() => {
-      assert.equal(calls, 1);
+      assert.equal(calls, 2);
+      assert.ok(forwardView.container.textContent?.includes("Track 99"));
     });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-
-    assert.equal(calls, 1);
-    assert.equal(
-      view.getByTestId("nisar-subset-plan-summary").textContent,
-      "模式 IW · 极化 VV+VH",
-    );
-    assert.equal(view.container.textContent?.includes("降轨"), false);
-    assert.equal(view.container.textContent?.includes("Track 99"), false);
+    assert.equal(forwardView.queryByTestId("scene-page-refresh-error"), null);
+    forwardView.unmount();
   } finally {
     clearTestDesktopShellBridge();
   }

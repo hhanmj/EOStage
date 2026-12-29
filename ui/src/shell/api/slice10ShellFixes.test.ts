@@ -205,10 +205,10 @@ test("W4 Slice 10 Subtask 3: Shell Fixes Suite", async (t) => {
         dataset_id: "SENTINEL-1",
         selected_count: 3,
       });
-      assert.match(
+      assert.strictEqual(
         s3.title,
-        /Sentinel-1.*3.*个产品/,
-        "Batch download title includes product count"
+        "Sentinel-1",
+        "Batch download title omits redundant product count suffix across all task types"
       );
 
       // 绝不输出 task-unified 或 asf.catalog 原始实现名

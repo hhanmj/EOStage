@@ -10,8 +10,12 @@ import {
   computeGeodesicAreaSqKm,
   computeSphericalCentroid,
   densifyGeodesicSegment,
+  densifyParallelRectRing,
   formatGeodesicArea,
   greatCircleAngleDeg,
+  isAxisAlignedRectRing,
+  prepareAoiCollectionForProjection,
+  prepareAoiGeometryForProjection,
   prepareGlobeGeometry,
 } from "./maplibreGeometry.ts";
 import {
@@ -94,6 +98,83 @@ test("prepareGlobeGeometry densifies edges >5 deg and splits antimeridian-crossi
     assert.deepEqual(ring[0], ring.at(-1));
     for (const [lon] of ring) {
       assert.ok(lon! >= -180 && lon! <= 180, `lon out of RFC 7946 bounds: ${lon}`);
+    }
+  }
+});
+
+test("prepareAoiGeometryForProjection keeps straight edges in 2D mercator and constant parallels on 3D globe", () => {
+  const rect = {
+    type: "Polygon" as const,
+    coordinates: [[[0, 45], [30, 45], [30, 60], [0, 60], [0, 45]]],
+  };
+  assert.equal(isAxisAlignedRectRing(rect.coordinates[0]!), true);
+  assert.deepEqual(prepareAoiGeometryForProjection(rect, "mercator"), rect);
+
+  const globeRect = prepareAoiGeometryForProjection(rect, "globe", 5);
+  assert.equal(globeRect.type, "Polygon");
+  if (globeRect.type !== "Polygon") throw new Error("expected Polygon");
+  const ring = globeRect.coordinates[0]!;
+  assert.ok(ring.length > 5, "globe rectangle edges must be densified");
+  // Every vertex along north/south edges stays strictly on lat=60 or lat=45 (no great-circle bowing).
+  const southEdge = ring.filter((p) => Math.abs(Number(p[1]) - 45) < 1e-9);
+  const northEdge = ring.filter((p) => Math.abs(Number(p[1]) - 60) < 1e-9);
+  assert.ok(southEdge.length >= 6, `expected parallel south edge, got ${southEdge.length}`);
+  assert.ok(northEdge.length >= 6, `expected parallel north edge, got ${northEdge.length}`);
+  assert.equal(ring.length - 1, 18, "30x15 rect at 5deg step must yield 18 perimeter segments");
+  for (const [, lat] of ring) {
+    assert.ok(lat! >= 45 - 1e-9 && lat! <= 60 + 1e-9, `unexpected great-circle bowing lat=${lat}`);
+  }
+  const direct = densifyParallelRectRing(0, 45, 30, 60, 5);
+  assert.deepEqual(ring, direct);
+
+  const col = prepareAoiCollectionForProjection(
+    { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: rect }] },
+    "mercator",
+  );
+  assert.deepEqual(col.features[0]?.geometry, rect);
+});
+
+test("antimeridian rectangle (170E to -170W) never wraps 340 deg across 0 in mercator or globe", () => {
+  const crossingRect = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 10], [-170, 10], [-170, 20], [170, 20], [170, 10]]],
+  };
+
+  for (const projection of ["mercator", "globe"] as const) {
+    const prepared = prepareAoiGeometryForProjection(crossingRect, projection, 5);
+    assert.equal(prepared.type, "MultiPolygon", `${projection}: must split at ±180°`);
+    if (prepared.type !== "MultiPolygon") throw new Error("expected MultiPolygon");
+    assert.equal(prepared.coordinates.length, 2, `${projection}: expected east and west halves`);
+    for (const poly of prepared.coordinates) {
+      for (const [lon, lat] of poly[0]!) {
+        assert.ok(
+          Math.abs(lon!) >= 170 - 1e-9 && Math.abs(lon!) <= 180 + 1e-9,
+          `${projection}: vertex lon=${lon} wrapped across 0° instead of staying near ±180°`,
+        );
+        assert.ok(
+          lat! >= 10 - 1e-9 && lat! <= 20 + 1e-9,
+          `${projection}: vertex lat=${lat} bowed outside parallel rectangle`,
+        );
+      }
+    }
+  }
+
+  // Live draw_rect preview must also stay within ±170..±180° in both projections.
+  const machine = new AoiDrawStateMachine();
+  machine.setMode("draw_rect");
+  machine.pointerDown([170, 10]);
+  machine.pointerMove([-170, 20]);
+  for (const projection of ["mercator", "globe"] as const) {
+    const preview = machine.toGeoJson(projection).features[0]?.geometry;
+    assert.equal(preview?.type, "MultiPolygon", `${projection} preview: must split at ±180°`);
+    if (preview?.type !== "MultiPolygon") throw new Error("expected MultiPolygon preview");
+    for (const poly of preview.coordinates) {
+      for (const [lon] of poly[0]!) {
+        assert.ok(
+          Math.abs(lon!) >= 170 - 1e-9 && Math.abs(lon!) <= 180 + 1e-9,
+          `${projection} preview: lon=${lon} wrapped across 0°`,
+        );
+      }
     }
   }
 });

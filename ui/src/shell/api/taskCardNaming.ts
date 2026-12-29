@@ -133,17 +133,7 @@ export function humanTaskLabel(params: {
     providerLower === "asf.catalog" ||
     providerLower === "asf.sentinel1"
   ) {
-    if (taskType === "sentinel1_slc") {
-      datasetLabel = "Sentinel-1 SLC";
-    } else if (taskType === "sentinel1_grd") {
-      datasetLabel = "Sentinel-1 GRD";
-    } else if (taskType === "sentinel1_raw") {
-      datasetLabel = "Sentinel-1 RAW";
-    } else if (taskType === "sentinel1_ocn") {
-      datasetLabel = "Sentinel-1 OCN";
-    } else {
-      datasetLabel = "Sentinel-1";
-    }
+    datasetLabel = "Sentinel-1";
   } else if (rawUpper.includes("ALOS")) {
     datasetLabel = "ALOS PALSAR";
   } else if (rawLower === "optical.hls.l30.v2" || rawLower.includes("hls.l30")) {
@@ -164,13 +154,7 @@ export function humanTaskLabel(params: {
     datasetLabel = fromHelper && fromHelper !== "SAR" ? fromHelper : rawDataset || t("shared.taskCardNaming.sarImageryFallback");
   }
 
-  const count = params.scene_count ?? params.selected_count ?? 1;
-  const countSuffix =
-    datasetLabel !== "NISAR" && !isBurstDataset && count > 1
-      ? t("shared.taskCardNaming.productCountSuffix", { count })
-      : "";
-
-  const title = `${datasetLabel}${countSuffix}`;
+  const title = datasetLabel;
   const subtitle = providerInfo.label && providerInfo.label !== "—" ? providerInfo.label : (params.provider_id || t("shared.taskCardNaming.sarDataSubtitleFallback"));
 
   return { title, subtitle };

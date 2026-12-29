@@ -36,22 +36,26 @@ test("taskDataTypeKey 纯逻辑单元测试", async (t) => {
     );
   });
 
-  await t.test("Sentinel-1 家族细分 SLC 与 GRD", () => {
+  await t.test("Sentinel-1 家族（SLC / GRD / RAW / OCN / SLC-BURST）统一聚合为单一 'Sentinel-1' 筛选分类", () => {
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "Sentinel-1 SLC 5 景批次" }),
-      "Sentinel-1 SLC"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1 SLC", name: "下载任务" }),
-      "Sentinel-1 SLC"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "Sentinel-1 GRD 3 景批次" }),
-      "Sentinel-1 GRD"
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1 GRD", name: "GRD 下载" }),
-      "Sentinel-1 GRD"
+      "Sentinel-1"
+    );
+    assert.equal(
+      taskDataTypeKey({ category: "scene_download", dataset: "SLC-BURST", name: "Sentinel-1" }),
+      "Sentinel-1"
     );
     assert.equal(
       taskDataTypeKey({ category: "scene_download", dataset: "Sentinel-1", name: "通用观测" }),
@@ -120,7 +124,7 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
       dataset: "SENTINEL-1",
       task_type: "sentinel1_slc",
     }),
-    { label: "Sentinel-1 SLC", isSubset: false, modeLabel: null }
+    { label: "SLC", isSubset: false, modeLabel: null }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -128,7 +132,7 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
       dataset: "SENTINEL-1",
       task_type: "sentinel1_grd",
     }),
-    { label: "Sentinel-1 GRD", isSubset: false, modeLabel: null }
+    { label: "GRD", isSubset: false, modeLabel: null }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -487,7 +491,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1aNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1aNamedNisar), "Sentinel-1 SLC");
+  assert.equal(taskDataTypeKey(s1aNamedNisar), "Sentinel-1");
   assert.equal(nisarTaskHierarchyMeta(s1aNamedNisar), null);
 
   const s1bNamedNisar = {
@@ -497,7 +501,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1bNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1bNamedNisar), "Sentinel-1 GRD");
+  assert.equal(taskDataTypeKey(s1bNamedNisar), "Sentinel-1");
 
   const s1cNamedNisar = {
     category: "scene_download",
@@ -507,7 +511,7 @@ test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify
     name: "NISAR comparison",
   };
   assert.equal(isNisarRadarTask(s1cNamedNisar), false);
-  assert.equal(taskDataTypeKey(s1cNamedNisar), "Sentinel-1 SLC");
+  assert.equal(taskDataTypeKey(s1cNamedNisar), "Sentinel-1");
 });
 
 test("Partial-page (>100 items) NISAR task without authoritative task-level product type does not mislabel from page 0", () => {
@@ -1434,6 +1438,32 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
     selected_count: 132,
   });
   assert.equal(label.title, "Sentinel-1");
+
+  // All other dataset families omit "(N个产品)" too, and legacy stored suffixes are stripped on render.
+  for (const params of [
+    { provider_id: "asf.catalog", dataset_id: "SENTINEL-1", task_type: "sentinel1_slc", selected_count: 28, expected: "Sentinel-1" },
+    { provider_id: "asf.catalog", dataset_id: "SENTINEL-1", task_type: "sentinel1_grd", selected_count: 6, expected: "Sentinel-1" },
+    { provider_id: "nisar_hdf5_subset", dataset_id: "NISAR", selected_count: 4, expected: "NISAR" },
+    { provider_id: "podaac.swot", dataset_id: "SWOT", selected_count: 9, expected: "SWOT L2" },
+    { provider_id: "sentinel1.orbit", dataset_id: "POEORB", task_type: "orbit", selected_count: 12, expected: "Sentinel-1 精密轨道" },
+    { provider_id: "compat.dem", dataset_id: "COP30", selected_count: 4, expected: "Copernicus DEM 30m (GLO-30)" },
+    { provider_id: "cdse.odata", dataset_id: "optical.sentinel-2.l2a", selected_count: 5, expected: "Sentinel-2 L2A" },
+    { provider_id: "gacos.webform", dataset_id: "GACOS", selected_count: 8, expected: "GACOS 大气延迟申请" },
+  ]) {
+    assert.equal(humanTaskLabel(params).title, params.expected, `dataset=${params.dataset_id}`);
+  }
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-1 SLC (28个产品)", dataset: "SENTINEL-1" }),
+    "Sentinel-1 SLC",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "scene_download", name: "Sentinel-2 L2A (5 products)", dataset: "optical.sentinel-2.l2a" }),
+    "Sentinel-2 L2A",
+  );
+  assert.equal(
+    normalizeTaskDisplayName({ category: "dem_convert", name: "Copernicus DEM 30m (GLO-30) (4個のプロダクト)", dataset: "COP30" }),
+    "Copernicus DEM 30m (GLO-30)",
+  );
 
   // Legacy Store row where dataset is "SENTINEL-1" and only item metadata identifies Burst.
   const legacyTask = {

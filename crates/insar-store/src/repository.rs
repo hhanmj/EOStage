@@ -1403,6 +1403,19 @@ impl TaskStore {
         Ok(stored)
     }
 
+    fn item_eligible_for_nisar_v2_freeze(runtime: &TaskRuntimeSnapshot, item_id: &str) -> bool {
+        runtime.status == TaskLifecycleStatus::Running
+            && !runtime.task_paused
+            && runtime.selected_item_ids.iter().any(|id| id == item_id)
+            && (runtime.active_item_ids.iter().any(|id| id == item_id)
+                || (runtime.queued_item_ids.iter().any(|id| id == item_id)
+                    && !runtime.paused_item_ids.iter().any(|id| id == item_id)
+                    && !runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+                    && !runtime.completed_item_ids.iter().any(|id| id == item_id)
+                    && !runtime.failed_item_ids.iter().any(|id| id == item_id)
+                    && !runtime.skipped_item_ids.iter().any(|id| id == item_id)))
+    }
+
     pub fn freeze_nisar_subset_source_size_v2(
         &mut self,
         request: &StoreFreezeNisarSubsetSourceSizeV2Request,
@@ -1444,19 +1457,7 @@ impl TaskStore {
         if task.runtime.revision != request.expected_revision {
             return Err(StoreError::RevisionConflict);
         }
-        if task.runtime.status != TaskLifecycleStatus::Running
-            || task.runtime.task_paused
-            || !task
-                .runtime
-                .selected_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
-            || !task
-                .runtime
-                .active_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
-        {
+        if !Self::item_eligible_for_nisar_v2_freeze(&task.runtime, &request.item_id) {
             return Err(StoreError::NisarSubsetSourceSizeStateInvalid);
         }
 
@@ -1632,18 +1633,7 @@ impl TaskStore {
             .candidates
             .iter()
             .any(|item| item.item_id == request.item_id)
-            || task.runtime.status != TaskLifecycleStatus::Running
-            || task.runtime.task_paused
-            || !task
-                .runtime
-                .selected_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
-            || !task
-                .runtime
-                .active_item_ids
-                .iter()
-                .any(|item_id| item_id == &request.item_id)
+            || !Self::item_eligible_for_nisar_v2_freeze(&task.runtime, &request.item_id)
         {
             return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid);
         }

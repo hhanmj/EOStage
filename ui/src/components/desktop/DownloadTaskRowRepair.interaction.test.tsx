@@ -1424,18 +1424,98 @@ test("DownloadTaskRow scene refresh failure and mismatched revision surface erro
     assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
   });
 
-  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  // Strictly older revision 1 returned when expecting revision 3 is silently ignored without flashing an error banner or rendering stale data.
   mode = "wrong_rev";
   view.rerender(
     <I18nProvider>
       <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
     </I18nProvider>,
   );
-  await waitFor(() => {
-    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
-    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
-    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
   });
+  assert.equal(view.queryByTestId("scene-page-refresh-error"), null);
+  assert.equal(view.queryByText("STALE_REV_SCENE"), null);
+  assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
+});
+
+test("DownloadTaskRow accepts monotonic forward page.revision === revision + 1 without flashing refresh error", async () => {
+  const baseTask: ApplicationTask = {
+    task_id: "task-forward-rev",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    output_dir: "/tmp/s1-forward-rev",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+    done_bytes: 100,
+    total_bytes: 1_000,
+    scene_items: [],
+  };
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => ({
+        ok: true,
+        page: {
+          task_id: "task-forward-rev",
+          revision: 2,
+          page_index: 0,
+          page_size: 100,
+          total_count: 1,
+          source_total_bytes: 1_000,
+          network_bytes_received: 500,
+          items: [
+            {
+              ordinal: 0,
+              item: {
+                item_id: "burst-forward-1",
+                provider_id: "asf.catalog",
+                display_name: "BURST_FORWARD_REV2",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 500,
+              total_bytes: 500,
+              source_total_bytes: 500,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: "/tmp/s1-forward-rev/BURST_FORWARD_REV2.tiff",
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("BURST_FORWARD_REV2") !== null);
+  });
+  assert.equal(view.queryByTestId("scene-page-refresh-error"), null);
 });
 
 test("TaskDetailView keyed switch avoids cross-task flash and terminal refresh failure surfaces error + retry", async () => {
@@ -2286,4 +2366,234 @@ test("DownloadTaskRow renders real total size instead of 总量未知 for runnin
     `NISAR pre-plan subset card must never leak full-scene source_total_bytes: ${nisarText}`,
   );
   nisarView.unmount();
+});
+
+test("DownloadTaskRow hides Load-to-Map button on S1 Burst/SLC complex TIFFs while keeping it for DEM and vectors", async () => {
+  const burstTask: ApplicationTask = {
+    task_id: "burst-no-map-btn",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    status: "completed",
+    done_bytes: 150_000_000,
+    total_bytes: 150_000_000,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const nonBurstSlcTask: ApplicationTask = {
+    task_id: "slc-no-map-btn",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SENTINEL-1",
+    status: "completed",
+    done_bytes: 200_000_000,
+    total_bytes: 200_000_000,
+    items_count: 2,
+    completed_items_count: 2,
+  };
+  const demTask: ApplicationTask = {
+    task_id: "dem-with-map-btn",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "OpenTopography",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 12_000_000,
+    total_bytes: 12_000_000,
+    items_count: 2,
+    completed_items_count: 2,
+  };
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { task_id: string }) => {
+        const itemsByTask: Record<string, Array<{ id: string; name: string; dest: string }>> = {
+          "burst-no-map-btn": [
+            {
+              id: "burst-tiff-0",
+              name: "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST",
+              dest: "/downloads/T062_DESC/0.tiff",
+            },
+          ],
+          "slc-no-map-btn": [
+            {
+              id: "slc-burst-name",
+              name: "S1_083951_IW3_20261201T120000_VV_ABCD_BURST",
+              dest: "/downloads/S1_083951_IW3_20261201T120000_VV_ABCD_BURST.tiff",
+            },
+            {
+              id: "slc-dash-burst",
+              name: "SOME_SCENE_SLC_ITEM",
+              dest: "/downloads/S1A_20261201_SLC_VV.tiff",
+            },
+            {
+              id: "slc-safe-hyphen",
+              name: "S1A_SAFE_MEASUREMENT_SLC",
+              dest: "/downloads/S1A.SAFE/measurement/s1a-iw1-slc-vv-20261201t120000-001.tiff",
+            },
+          ],
+          "dem-with-map-btn": [
+            {
+              id: "dem-tif-1",
+              name: "COP30_N31_E117",
+              dest: "/downloads/COP30_N31_E117.tif",
+            },
+            {
+              id: "vec-geojson-1",
+              name: "study_area",
+              dest: "/downloads/study_area.geojson",
+            },
+          ],
+        };
+        const rows = itemsByTask[req.task_id] ?? [];
+        return {
+          ok: true,
+          page: {
+            task_id: req.task_id,
+            revision: 1,
+            page_index: 0,
+            page_size: 100,
+            total_count: rows.length,
+            source_total_bytes: rows.length * 10_000_000,
+            network_bytes_received: rows.length * 10_000_000,
+            items: rows.map((row, ordinal) => ({
+              ordinal,
+              item: {
+                item_id: row.id,
+                provider_id: "asf.catalog",
+                display_name: row.name,
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 10_000_000,
+              total_bytes: 10_000_000,
+              source_total_bytes: 10_000_000,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: row.dest,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+            })),
+          },
+        };
+      },
+    } as never,
+  });
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={burstTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(burstView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(burstView.queryAllByLabelText("S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST").length > 0);
+  });
+  assert.equal(burstView.queryByTestId("scene-load-to-map-btn"), null);
+  burstView.unmount();
+
+  const slcView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={nonBurstSlcTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(slcView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(slcView.queryAllByLabelText("SOME_SCENE_SLC_ITEM").length > 0);
+  });
+  assert.equal(slcView.queryAllByTestId("scene-load-to-map-btn").length, 0);
+  slcView.unmount();
+
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={demTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(demView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.equal(
+      demView.queryAllByTestId("scene-load-to-map-btn").length,
+      2,
+      `Expected 2 Load-to-Map buttons for DEM .tif + GeoJSON, got text: ${demView.container.textContent}`,
+    );
+  });
+  demView.unmount();
+});
+
+test("DownloadTaskRow eliminates Sentinel-1 triple repetition and suppresses redundant lonely DEM 30m subtitle", () => {
+  const s1SlcTask: ApplicationTask = {
+    task_id: "s1-slc-dedup",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    task_type: "sentinel1_slc",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: 200_000_000,
+    total_bytes: 2_800_000_000,
+    items_count: 28,
+    completed_items_count: 2,
+  };
+  const s1View = render(
+    <I18nProvider>
+      <DownloadTaskRow task={s1SlcTask} />
+    </I18nProvider>,
+  );
+  const summaryText = s1View.getByTestId("task-summary-line").textContent ?? "";
+  assert.ok(!/SENTINEL-1/i.test(summaryText), `meta line 2 must hide redundant SENTINEL-1 token: ${summaryText}`);
+  assert.ok(summaryText.includes("ASF"), `expected ASF in summary line: ${summaryText}`);
+  assert.ok(summaryText.includes("2/28"), `expected 2/28 count in summary line: ${summaryText}`);
+  const fullText = s1View.container.textContent ?? "";
+  const sentinelMatches = fullText.match(/Sentinel-1/gi) ?? [];
+  assert.equal(sentinelMatches.length, 1, `Sentinel-1 must appear once on card header, got: ${fullText}`);
+  assert.ok(s1View.queryByText("SLC") !== null, "product pill must render concise SLC");
+  assert.equal(s1View.queryByText("Sentinel-1 SLC"), null, "product pill must not repeat Sentinel-1 SLC");
+  s1View.unmount();
+
+  const demTask: ApplicationTask = {
+    task_id: "dem-30m-dedup",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "OpenTopography",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 12_000_000,
+    total_bytes: 12_000_000,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={demTask} />
+    </I18nProvider>,
+  );
+  assert.equal(
+    demView.queryByTestId("nisar-subset-plan-summary"),
+    null,
+    "lonely 30m subtitle must be suppressed when title already contains 30m",
+  );
+  demView.unmount();
 });

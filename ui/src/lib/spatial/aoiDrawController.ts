@@ -9,7 +9,7 @@ import {
 import type { MapLibreProjectionType } from "./globeProtocol.ts";
 import {
   computeGeodesicAreaSqKm,
-  prepareGlobeGeometry,
+  prepareAoiGeometryForProjection,
 } from "./maplibreGeometry.ts";
 import {
   computeSceneFocusCamera,
@@ -20,6 +20,7 @@ import { MAP_DRAG_PAN_OPTIONS } from "./maplibreRuntime.ts";
 
 export const AOI_SOURCE_ID = "aoi";
 export const AOI_FILL_LAYER_ID = "aoi-fill";
+export const AOI_LINE_CASING_LAYER_ID = "aoi-line-casing";
 export const AOI_LINE_LAYER_ID = "aoi-line";
 export const AOI_VERTICES_LAYER_ID = "aoi-vertices";
 export const AOI_MIDPOINTS_LAYER_ID = "aoi-midpoints";
@@ -512,22 +513,41 @@ export class AoiDrawStateMachine {
    * Builds a single RFC 7946 `FeatureCollection` backing the unified `"aoi"`
    * GeoJSON source and its native fill / line / vertex / midpoint layers.
    */
-  toGeoJson(): FeatureCollection {
+  toGeoJson(projection: MapLibreProjectionType = "mercator"): FeatureCollection {
     const features: Feature[] = [];
 
     if (this.mode === "draw_rect" && this.rectStart && this.rectCurrent) {
-      const west = Math.min(this.rectStart[0], this.rectCurrent[0]);
-      const east = Math.max(this.rectStart[0], this.rectCurrent[0]);
-      const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
-      const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
-      const rectGeom: Geometry = {
-        type: "Polygon",
-        coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
-      };
+      const canonical = canonicalizeLeafletRectangle(this.rectStart, this.rectCurrent);
+      let rectGeom: Geometry;
+      if (canonical?.kind === "polygon") {
+        rectGeom = {
+          type: "Polygon",
+          coordinates: [canonical.ring],
+        };
+      } else if (canonical?.kind === "bbox") {
+        const { west, south, east, north } = canonical.bbox;
+        rectGeom = {
+          type: "Polygon",
+          coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+        };
+      } else {
+        const startLon = canonicalLeafletLongitude(this.rectStart[0]) ?? this.rectStart[0];
+        let endLon = canonicalLeafletLongitude(this.rectCurrent[0]) ?? this.rectCurrent[0];
+        if (endLon - startLon > 180) endLon -= 360;
+        if (endLon - startLon < -180) endLon += 360;
+        const west = Math.min(startLon, endLon);
+        const east = Math.max(startLon, endLon);
+        const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
+        const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
+        rectGeom = {
+          type: "Polygon",
+          coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+        };
+      }
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: true },
-        geometry: prepareGlobeGeometry(rectGeom),
+        geometry: prepareAoiGeometryForProjection(rectGeom, projection),
       });
     } else if (this.mode === "draw_poly" && this.polyVertices.length > 0) {
       const chain = this.hover ? [...this.polyVertices, this.hover] : this.polyVertices;
@@ -535,17 +555,20 @@ export class AoiDrawStateMachine {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-line", sketch: true },
-          geometry: prepareGlobeGeometry({ type: "LineString", coordinates: chain }),
+          geometry: prepareAoiGeometryForProjection({ type: "LineString", coordinates: chain }, projection),
         });
       }
       if (this.polyVertices.length >= 3) {
         features.push({
           type: "Feature",
           properties: { kind: "aoi-fill", sketch: true },
-          geometry: prepareGlobeGeometry({
-            type: "Polygon",
-            coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
-          }),
+          geometry: prepareAoiGeometryForProjection(
+            {
+              type: "Polygon",
+              coordinates: [[...this.polyVertices, this.polyVertices[0]!]],
+            },
+            projection,
+          ),
         });
       }
       for (let i = 0; i < this.polyVertices.length; i += 1) {
@@ -559,7 +582,10 @@ export class AoiDrawStateMachine {
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: false },
-        geometry: prepareGlobeGeometry({ type: "Polygon", coordinates: [this.activePolygon] }),
+        geometry: prepareAoiGeometryForProjection(
+          { type: "Polygon", coordinates: [this.activePolygon] },
+          projection,
+        ),
       });
       if (this.mode === "edit_vertex") {
         const open = openRingFromClosed(this.activePolygon);
@@ -606,7 +632,24 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "fill",
       source: AOI_SOURCE_ID,
       filter: ["==", ["get", "kind"], "aoi-fill"],
-      paint: { "fill-color": "#0d9488", "fill-opacity": 0 },
+      paint: { "fill-color": "#0f172a", "fill-opacity": 0 },
+    });
+  }
+  if (!map.getLayer(AOI_LINE_CASING_LAYER_ID)) {
+    map.addLayer({
+      id: AOI_LINE_CASING_LAYER_ID,
+      type: "line",
+      source: AOI_SOURCE_ID,
+      filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
+      layout: {
+        "line-join": "round",
+        "line-cap": "round",
+      },
+      paint: {
+        "line-color": "#0f172a",
+        "line-width": 5,
+        "line-opacity": 0.88,
+      },
     });
   }
   if (!map.getLayer(AOI_LINE_LAYER_ID)) {
@@ -615,7 +658,11 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "line",
       source: AOI_SOURCE_ID,
       filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
-      paint: { "line-color": "#0d9488", "line-width": 2.5 },
+      layout: {
+        "line-join": "round",
+        "line-cap": "round",
+      },
+      paint: { "line-color": "#ffffff", "line-width": 2.5 },
     });
   }
   if (!map.getLayer(AOI_MIDPOINTS_LAYER_ID)) {
@@ -627,8 +674,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       paint: {
         "circle-radius": 4.5,
         "circle-color": "#ffffff",
-        "circle-opacity": 0.85,
-        "circle-stroke-color": "#0d9488",
+        "circle-opacity": 0.9,
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 1.5,
       },
     });
@@ -641,8 +688,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       filter: ["in", ["get", "kind"], ["literal", ["vertex", "point"]]],
       paint: {
         "circle-radius": 6,
-        "circle-color": "#0d9488",
-        "circle-stroke-color": "#ffffff",
+        "circle-color": "#ffffff",
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 2,
       },
     });
@@ -681,7 +728,7 @@ export function attachAoiDrawController(
 
   const syncVisuals = () => {
     if (!options.isStyleReady()) return;
-    syncAoiLayers(map, machine.toGeoJson());
+    syncAoiLayers(map, machine.toGeoJson(projection));
     options.callbacks.onAreaChange?.(machine.getAreaSqKm());
   };
 
@@ -887,6 +934,7 @@ export function attachAoiDrawController(
     },
     setProjection(next: MapLibreProjectionType) {
       projection = next;
+      syncVisuals();
     },
     focusBbox(bbox: Bbox, geojson?: unknown) {
       const isMercator = projection === "mercator";
