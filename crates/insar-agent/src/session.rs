@@ -2067,6 +2067,29 @@ fn classify_local_status_fast_path(text: &str) -> Option<LocalStatusFastPathKind
     }
 }
 
+fn project_local_status_fast_path_summary(kind: LocalStatusFastPathKind, raw: &Value) -> Value {
+    match kind {
+        LocalStatusFastPathKind::TaskOverview => {
+            crate::run::safe_value(&host::sanitize(raw)).unwrap_or_else(|_| json!({}))
+        }
+        LocalStatusFastPathKind::CredentialReadiness => {
+            let projected = if raw.is_array() {
+                host::account_categories(raw)
+            } else {
+                raw.clone()
+            };
+            crate::run::safe_value(&host::sanitize(&projected)).unwrap_or_else(|_| json!({}))
+        }
+        LocalStatusFastPathKind::ServiceReadiness => {
+            // Closed `AgentReadinessOutput` contract matching `host.rs:1122`.
+            let is_ready = raw.get("status").and_then(Value::as_str) == Some("store_ready")
+                || raw.get("category").and_then(Value::as_str) == Some("ready")
+                || raw.get("ready").and_then(Value::as_bool) == Some(true);
+            json!({ "category": if is_ready { "ready" } else { "failed" } })
+        }
+    }
+}
+
 fn format_local_status_fast_path_reply(
     kind: LocalStatusFastPathKind,
     summary: &Value,
@@ -2074,91 +2097,193 @@ fn format_local_status_fast_path_reply(
 ) -> String {
     match kind {
         LocalStatusFastPathKind::TaskOverview => {
-            let total = summary
-                .get("total_count")
-                .or_else(|| summary.get("total"))
-                .and_then(Value::as_u64)
-                .or_else(|| {
-                    summary
-                        .get("tasks")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len() as u64)
-                })
-                .unwrap_or(0);
-            let active = summary
-                .get("active_count")
-                .or_else(|| summary.get("running_count"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let failed = summary
-                .get("failed_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let completed = summary
-                .get("completed_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if prefer_english {
-                format!(
-                    "Local task overview (read-only): {total} total tasks ({active} active, {completed} completed, {failed} failed)."
-                )
+            let queue_arr = summary.get("queue").and_then(Value::as_array);
+            let history_arr = summary.get("history").and_then(Value::as_array);
+            if queue_arr.is_some() || history_arr.is_some() {
+                let queue = queue_arr.map(Vec::as_slice).unwrap_or(&[]);
+                let history = history_arr.map(Vec::as_slice).unwrap_or(&[]);
+                let mut active = 0usize;
+                let mut pending_or_paused = 0usize;
+                let mut queue_failed = 0usize;
+                for item in queue {
+                    let st = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    match st.as_str() {
+                        "running" | "in_progress" | "downloading" | "active" => active += 1,
+                        "failed" | "error" => queue_failed += 1,
+                        _ => pending_or_paused += 1,
+                    }
+                }
+                let mut recent_completed = 0usize;
+                let mut recent_failed = 0usize;
+                for item in history {
+                    let st = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    match st.as_str() {
+                        "completed" | "succeeded" | "done" => recent_completed += 1,
+                        "failed" | "error" => recent_failed += 1,
+                        _ => {}
+                    }
+                }
+                let queue_total = queue.len();
+                let history_total = history.len();
+                if prefer_english {
+                    if queue_failed > 0 {
+                        format!(
+                            "Local task overview (read-only): {queue_total} active queue tasks ({active} running, {pending_or_paused} queued/paused, {queue_failed} failed); {history_total} recent history records ({recent_completed} completed, {recent_failed} failed)."
+                        )
+                    } else {
+                        format!(
+                            "Local task overview (read-only): {queue_total} active queue tasks ({active} running, {pending_or_paused} queued/paused); {history_total} recent history records ({recent_completed} completed, {recent_failed} failed)."
+                        )
+                    }
+                } else if queue_failed > 0 {
+                    format!(
+                        "本机任务状态（只读快查）：当前队列 {queue_total} 个任务（进行中 {active} 个，排队/暂停 {pending_or_paused} 个，失败 {queue_failed} 个）；最近历史页 {history_total} 条记录（已完成 {recent_completed} 条，失败 {recent_failed} 条）。"
+                    )
+                } else {
+                    format!(
+                        "本机任务状态（只读快查）：当前队列 {queue_total} 个任务（进行中 {active} 个，排队/暂停 {pending_or_paused} 个）；最近历史页 {history_total} 条记录（已完成 {recent_completed} 条，失败 {recent_failed} 条）。"
+                    )
+                }
             } else {
-                format!(
-                    "本机任务状态（只读快查）：共 {total} 个任务（进行中 {active} 个，已完成 {completed} 个，失败 {failed} 个）。"
-                )
+                // Fallback for pre-aggregated overview payloads
+                let total = summary
+                    .get("total_count")
+                    .or_else(|| summary.get("total"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        summary
+                            .get("tasks")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
+                    .unwrap_or(0);
+                let active = summary
+                    .get("active_count")
+                    .or_else(|| summary.get("running_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let failed = summary
+                    .get("failed_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let completed = summary
+                    .get("completed_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if prefer_english {
+                    format!(
+                        "Local task overview (read-only): {total} total tasks ({active} active, {completed} completed, {failed} failed)."
+                    )
+                } else {
+                    format!(
+                        "本机任务状态（只读快查）：共 {total} 个任务（进行中 {active} 个，已完成 {completed} 个，失败 {failed} 个）。"
+                    )
+                }
             }
         }
         LocalStatusFastPathKind::CredentialReadiness => {
-            let entries = summary
-                .get("accounts")
-                .or_else(|| summary.get("providers"))
-                .or_else(|| summary.get("statuses"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_else(|| summary.as_array().cloned().unwrap_or_default());
-            let total = entries.len();
-            let configured = entries
-                .iter()
-                .filter(|item| {
-                    item.get("configured").and_then(Value::as_bool) == Some(true)
-                        || item.get("ready").and_then(Value::as_bool) == Some(true)
-                        || matches!(
-                            item.get("state").and_then(Value::as_str),
-                            Some("logged_in" | "configured" | "ready")
-                        )
-                })
-                .count();
+            // Canonical projected shape from `host::account_categories`: `{ "<provider>": "<state>" }`
+            let mut active_ready = 0usize;
+            let mut saved_login_required = 0usize;
+            let mut keyless = 0usize;
+            let mut missing = 0usize;
+            let mut unavailable = 0usize;
+
+            if let Some(obj) = summary.as_object() {
+                if !obj.contains_key("accounts")
+                    && !obj.contains_key("providers")
+                    && !obj.contains_key("statuses")
+                {
+                    for val in obj.values() {
+                        match val.as_str().unwrap_or("") {
+                            "logged_in" | "configured" | "ready" => active_ready += 1,
+                            "login_required" => saved_login_required += 1,
+                            "not_required" => keyless += 1,
+                            "credentials_missing" => missing += 1,
+                            _ => unavailable += 1,
+                        }
+                    }
+                } else {
+                    let entries = summary
+                        .get("accounts")
+                        .or_else(|| summary.get("providers"))
+                        .or_else(|| summary.get("statuses"))
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for item in entries {
+                        match item.get("state").and_then(Value::as_str).unwrap_or("") {
+                            "logged_in" | "configured" | "ready" => active_ready += 1,
+                            "login_required" => saved_login_required += 1,
+                            "not_required" => keyless += 1,
+                            "credentials_missing" => missing += 1,
+                            _ => unavailable += 1,
+                        }
+                    }
+                }
+            } else if let Some(arr) = summary.as_array() {
+                for item in arr {
+                    match item.get("state").and_then(Value::as_str).unwrap_or("") {
+                        "logged_in" | "configured" | "ready" => active_ready += 1,
+                        "login_required" => saved_login_required += 1,
+                        "not_required" => keyless += 1,
+                        "credentials_missing" => missing += 1,
+                        _ => unavailable += 1,
+                    }
+                }
+            }
+
+            let total = active_ready + saved_login_required + keyless + missing + unavailable;
+            let configured = active_ready + saved_login_required;
             if prefer_english {
                 format!(
-                    "Local credential readiness (read-only): {configured} of {total} provider accounts configured."
+                    "Local credential readiness (read-only): {total} providers checked — {configured} configured ({active_ready} active session, {saved_login_required} saved credentials), {keyless} keyless, {missing} missing."
                 )
             } else {
                 format!(
-                    "本机账号与凭据状态（只读快查）：已检测 {total} 个数据服务账号，其中 {configured} 个已配置可用。"
+                    "本机账号与凭据状态（只读快查）：共检测 {total} 个数据服务——{configured} 个已配置（{active_ready} 个会话就绪，{saved_login_required} 个已保存凭据待按需登录），{keyless} 个免登录可用，{missing} 个未配置。"
                 )
             }
         }
         LocalStatusFastPathKind::ServiceReadiness => {
-            let ready = summary
-                .get("ready")
-                .or_else(|| summary.get("ok"))
-                .and_then(Value::as_bool);
-            let status_label =
-                summary
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or(match ready {
-                        Some(true) => "ready",
-                        Some(false) => "degraded",
-                        None => "checked",
-                    });
+            let category = summary
+                .get("category")
+                .and_then(Value::as_str)
+                .or_else(|| summary.get("status").and_then(Value::as_str))
+                .or_else(|| match summary.get("ready").and_then(Value::as_bool) {
+                    Some(true) => Some("ready"),
+                    Some(false) => Some("failed"),
+                    None => None,
+                })
+                .unwrap_or("failed");
+            let normalized = match category {
+                "ready" | "ok" | "store_ready" => "ready",
+                "liveness_only" => "liveness_only",
+                "degraded" => "degraded",
+                _ => "failed",
+            };
             if prefer_english {
-                format!("Local service readiness (read-only): status is {status_label}.")
+                let label = match normalized {
+                    "ready" => "ready",
+                    "liveness_only" => "liveness only (store unavailable)",
+                    "degraded" => "degraded",
+                    _ => "not ready",
+                };
+                format!("Local service readiness (read-only): status is {label}.")
             } else {
-                let zh = match status_label {
-                    "ready" | "ok" => "正常就绪",
+                let zh = match normalized {
+                    "ready" => "正常就绪",
+                    "liveness_only" => "基础就绪（本地存储未就绪）",
                     "degraded" => "部分降级",
-                    other => other,
+                    _ => "未就绪",
                 };
                 format!("本机服务健康状态（只读快查）：当前状态为「{zh}」。")
             }
@@ -15290,8 +15415,7 @@ where
             }
         }
         .ok()?;
-        let safe_summary =
-            crate::run::safe_value(&host::sanitize(&raw_summary)).unwrap_or_else(|_| json!({}));
+        let safe_summary = project_local_status_fast_path_summary(kind, &raw_summary);
 
         let row = AgentRunRow {
             run_id: run_id.to_owned(),
@@ -15313,8 +15437,8 @@ where
             reproduces_run_id: None,
             reasoning_off_refused: false,
             truncated: false,
-            usage_prompt: Some(0),
-            usage_completion: Some(0),
+            usage_prompt: None,
+            usage_completion: None,
         };
         let run_writer = match self.service.with_store(|store| {
             if self.session_gone(&session_id)
@@ -15331,129 +15455,140 @@ where
         {
             let mut guard = lock(shared_writer);
             if force_sealed.load(Ordering::Acquire) {
+                drop(guard);
+                let _ = self
+                    .service
+                    .with_store(|store| run_writer.finish(store, run_id, "failed", &now_run(), 0));
                 return Some(Err(HostError::NotFound));
             }
             *guard = Some(run_writer);
         }
 
-        let trace_res = Self::with_shared_writer(shared_writer, force_sealed, |w| {
-            w.append(
-                "request",
-                &json!({
-                    "chars": text.chars().count(),
-                    "has_aoi": false,
-                    "attachment_count": 0,
-                    "fast_path": "local_status_readonly",
-                    "local_status_kind": kind.as_str(),
-                    "tool_count": 1,
-                }),
-            )?;
-            w.append(
-                "tool_call",
-                &json!({
-                    "tool_id": kind.tool_id(),
-                    "version": 1,
-                    "tier": "read",
-                    "input": {},
-                    "fast_path": "local_status_readonly",
-                }),
-            )?;
-            w.append(
-                "tool_result",
-                &json!({
-                    "tool_id": kind.tool_id(),
-                    "summary": safe_summary,
-                    "observed_at": now(),
-                    "source": "local_status_readonly",
-                }),
-            )
-        });
-        match trace_res {
-            None => return Some(Err(HostError::NotFound)),
-            Some(Err(err)) => return Some(Err(HostError::from(err))),
-            Some(Ok(_)) => {}
-        }
-
-        {
-            let files = lock(&self.files);
-            if truncated.load(Ordering::Acquire)
-                || files.get(&session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
-            {
-                return Some(Err(HostError::NotFound));
+        // Helper guaranteeing the SQLite `agent_runs` row is NEVER left orphaned
+        // in `status = "running"` on any mid-flight error after `RunWriter::start`.
+        let seal_writer = |status: &str| -> Result<(), HostError> {
+            let mut writer_guard = lock(shared_writer);
+            if force_sealed.load(Ordering::Acquire) {
+                return Err(HostError::NotFound);
             }
-            let mut current = match self.load_session(&session_id) {
-                Ok(c) => c,
-                Err(err) => return Some(Err(err)),
+            let Some(run_writer) = writer_guard.take() else {
+                return Err(HostError::NotFound);
             };
-            current.run_ids.push(run_id.to_owned());
-            current.updated_at = now();
-            if let Err(err) = self.save_session(&current) {
-                return Some(Err(err));
+            force_sealed.store(true, Ordering::Release);
+            let finish_res = self
+                .service
+                .with_store(|store| run_writer.finish(store, run_id, status, &now_run(), 0));
+            drop(writer_guard);
+            match finish_res {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(HostError::from(err)),
+                Err(err) => Err(err),
             }
-            *summary = current;
-        }
+        };
 
-        let superseded_now = std::mem::take(&mut *lock(superseded_slot));
-        for (_, mut entry) in superseded_now {
-            entry.cancel_flag.store(true, Ordering::Release);
-            entry.cancel.cancel();
-            if let Some(parked) = entry.parked.take() {
-                self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
+        let body_res: Result<(), HostError> = (|| {
+            let trace_res = Self::with_shared_writer(shared_writer, force_sealed, |w| {
+                w.append(
+                    "request",
+                    &json!({
+                        "chars": text.chars().count(),
+                        "has_aoi": false,
+                        "attachment_count": 0,
+                        "fast_path": "local_status_readonly",
+                        "local_status_kind": kind.as_str(),
+                        "tool_count": 1,
+                    }),
+                )?;
+                w.append(
+                    "tool_call",
+                    &json!({
+                        "tool_id": kind.tool_id(),
+                        "version": 1,
+                        "tier": "read",
+                        "input": {},
+                        "fast_path": "local_status_readonly",
+                    }),
+                )?;
+                w.append(
+                    "tool_result",
+                    &json!({
+                        "tool_id": kind.tool_id(),
+                        "summary": safe_summary,
+                        "observed_at": now(),
+                        "source": "local_status_readonly",
+                    }),
+                )
+            });
+            match trace_res {
+                None => return Err(HostError::NotFound),
+                Some(Err(err)) => return Err(HostError::from(err)),
+                Some(Ok(_)) => {}
             }
-        }
 
-        let persisted_context = SendContext {
-            aoi: None,
-            time_range: context.time_range.clone(),
-            source: context.source.clone(),
-            model: context.model.clone(),
-            attachments: Vec::new(),
-            insar_context: None,
-        };
-        if let Err(err) = self.append_event_for_run(
-            &session_id,
-            run_epoch,
-            truncated,
-            "message",
-            json!({"role": "user", "run_id": run_id, "text": text, "context": persisted_context}),
-        ) {
-            return Some(Err(err));
-        }
+            {
+                let files = lock(&self.files);
+                if truncated.load(Ordering::Acquire)
+                    || files.get(&session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+                {
+                    return Err(HostError::NotFound);
+                }
+                let mut current = self.load_session(&session_id)?;
+                current.run_ids.push(run_id.to_owned());
+                current.updated_at = now();
+                self.save_session(&current)?;
+                *summary = current;
+            }
 
-        let prefer_english = text.is_ascii();
-        let reply_text = format_local_status_fast_path_reply(kind, &safe_summary, prefer_english);
-        if let Err(err) = self.append_event_for_run(
-            &session_id,
-            run_epoch,
-            truncated,
-            "message",
-            json!({
-                "role": "assistant",
-                "run_id": run_id,
-                "text": reply_text,
-                "context": null,
-                "fast_path": "local_status_readonly",
-            }),
-        ) {
-            return Some(Err(err));
-        }
+            let superseded_now = std::mem::take(&mut *lock(superseded_slot));
+            for (_, mut entry) in superseded_now {
+                entry.cancel_flag.store(true, Ordering::Release);
+                entry.cancel.cancel();
+                if let Some(parked) = entry.parked.take() {
+                    self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
+                }
+            }
 
-        let mut writer_guard = lock(shared_writer);
-        if force_sealed.load(Ordering::Acquire) {
-            return Some(Err(HostError::NotFound));
-        }
-        let Some(run_writer) = writer_guard.take() else {
-            return Some(Err(HostError::NotFound));
-        };
-        force_sealed.store(true, Ordering::Release);
-        let finish_res = self
-            .service
-            .with_store(|store| run_writer.finish(store, run_id, "completed", &now_run(), 0));
-        drop(writer_guard);
-        match finish_res {
-            Ok(Ok(_)) => Some(Ok(())),
-            Ok(Err(err)) => Some(Err(HostError::from(err))),
-            Err(err) => Some(Err(err)),
+            let persisted_context = SendContext {
+                aoi: None,
+                time_range: context.time_range.clone(),
+                source: context.source.clone(),
+                model: context.model.clone(),
+                attachments: Vec::new(),
+                insar_context: None,
+            };
+            self.append_event_for_run(
+                &session_id,
+                run_epoch,
+                truncated,
+                "message",
+                json!({"role": "user", "run_id": run_id, "text": text, "context": persisted_context}),
+            )?;
+
+            let prefer_english = text.is_ascii();
+            let reply_text =
+                format_local_status_fast_path_reply(kind, &safe_summary, prefer_english);
+            self.append_event_for_run(
+                &session_id,
+                run_epoch,
+                truncated,
+                "message",
+                json!({
+                    "role": "assistant",
+                    "run_id": run_id,
+                    "text": reply_text,
+                    "context": null,
+                    "fast_path": "local_status_readonly",
+                }),
+            )?;
+            Ok(())
+        })();
+
+        match body_res {
+            Ok(()) => Some(seal_writer("completed")),
+            Err(err) => {
+                let _ = seal_writer("failed");
+                Some(Err(err))
+            }
         }
     }
 
@@ -22750,19 +22885,97 @@ mod ws1_contract_tests {
             );
         }
 
-        let zh = format_local_status_fast_path_reply(
+        // Real `application_task_overview()` shape: {"queue": [...], "history": [...]}
+        let real_overview = project_local_status_fast_path_summary(
             LocalStatusFastPathKind::TaskOverview,
-            &json!({"total_count": 3, "active_count": 1, "completed_count": 2, "failed_count": 0}),
+            &json!({
+                "queue": [
+                    {"task_id": "t1", "status": "running", "selected_count": 2},
+                    {"task_id": "t2", "status": "queued", "selected_count": 1},
+                    {"task_id": "t3", "status": "paused", "selected_count": 3},
+                ],
+                "history": [
+                    {"task_id": "h1", "status": "completed", "selected_count": 4},
+                    {"task_id": "h2", "status": "completed", "selected_count": 1},
+                    {"task_id": "h3", "status": "failed", "selected_count": 1},
+                ],
+            }),
+        );
+        let zh_tasks = format_local_status_fast_path_reply(
+            LocalStatusFastPathKind::TaskOverview,
+            &real_overview,
             false,
         );
-        assert!(zh.contains("共 3 个任务"));
-        assert!(zh.contains("进行中 1 个"));
+        assert!(zh_tasks.contains("当前队列 3 个任务"), "{zh_tasks}");
+        assert!(zh_tasks.contains("进行中 1 个"), "{zh_tasks}");
+        assert!(zh_tasks.contains("排队/暂停 2 个"), "{zh_tasks}");
+        assert!(zh_tasks.contains("最近历史页 3 条记录"), "{zh_tasks}");
+        assert!(zh_tasks.contains("已完成 2 条"), "{zh_tasks}");
+        assert!(zh_tasks.contains("失败 1 条"), "{zh_tasks}");
 
-        let en = format_local_status_fast_path_reply(
-            LocalStatusFastPathKind::ServiceReadiness,
-            &json!({"ready": true}),
+        let en_tasks = format_local_status_fast_path_reply(
+            LocalStatusFastPathKind::TaskOverview,
+            &real_overview,
             true,
         );
-        assert!(en.contains("ready"));
+        assert!(en_tasks.contains("3 active queue tasks"), "{en_tasks}");
+        assert!(en_tasks.contains("3 recent history records"), "{en_tasks}");
+
+        // Real `application_service_readiness()` shape: {"status": "store_ready"}
+        // Projects to closed {"category": "ready"} and never leaks raw "store_ready".
+        let real_service = project_local_status_fast_path_summary(
+            LocalStatusFastPathKind::ServiceReadiness,
+            &json!({"status": "store_ready", "credential_presence": {"cdse": true}}),
+        );
+        assert_eq!(real_service, json!({"category": "ready"}));
+        let zh_service = format_local_status_fast_path_reply(
+            LocalStatusFastPathKind::ServiceReadiness,
+            &real_service,
+            false,
+        );
+        assert!(zh_service.contains("正常就绪"), "{zh_service}");
+        assert!(!zh_service.contains("store_ready"), "{zh_service}");
+        let en_service = format_local_status_fast_path_reply(
+            LocalStatusFastPathKind::ServiceReadiness,
+            &real_service,
+            true,
+        );
+        assert!(en_service.contains("ready"), "{en_service}");
+        assert!(!en_service.contains("store_ready"), "{en_service}");
+
+        // Real `application_account_session_statuses()` array -> `host::account_categories`
+        let real_accounts = project_local_status_fast_path_summary(
+            LocalStatusFastPathKind::CredentialReadiness,
+            &json!([
+                {"provider": "earthdata", "state": "logged_in"},
+                {"provider": "cdse", "state": "login_required"},
+                {"provider": "usgs_m2m", "state": "login_required"},
+                {"provider": "mpc", "state": "not_required"},
+                {"provider": "bhoonidhi", "state": "credentials_missing"},
+            ]),
+        );
+        assert_eq!(
+            real_accounts,
+            json!({
+                "earthdata": "logged_in",
+                "cdse": "login_required",
+                "usgs_m2m": "login_required",
+                "mpc": "not_required",
+                "bhoonidhi": "credentials_missing",
+            })
+        );
+        let zh_accounts = format_local_status_fast_path_reply(
+            LocalStatusFastPathKind::CredentialReadiness,
+            &real_accounts,
+            false,
+        );
+        assert!(zh_accounts.contains("3 个已配置"), "{zh_accounts}");
+        assert!(zh_accounts.contains("1 个会话就绪"), "{zh_accounts}");
+        assert!(
+            zh_accounts.contains("2 个已保存凭据待按需登录"),
+            "{zh_accounts}"
+        );
+        assert!(zh_accounts.contains("1 个免登录可用"), "{zh_accounts}");
+        assert!(zh_accounts.contains("1 个未配置"), "{zh_accounts}");
     }
 }

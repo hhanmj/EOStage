@@ -3124,24 +3124,56 @@ pub fn verify_gee_account(
 
 const LOCAL_PROXY_CANDIDATE_PORTS: &[u16] = &[7890, 7897, 10808, 10809];
 
-/// Redacts embedded `user:pass@` credentials from proxy URLs before exposing
-/// them in diagnostic payloads or logs.
+/// Redacts embedded `user:pass@` credentials across ALL `scheme://` URLs in a
+/// string (including multi-URL transport errors) before exposing them in
+/// diagnostic payloads or logs.
 pub fn redact_proxy_url_credentials(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(scheme_end) = trimmed.find("://") {
-        let auth_start = scheme_end + 3;
-        let rest = &trimmed[auth_start..];
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let rem = &raw[cursor..];
+        let Some(rel_sep) = rem.find("://") else {
+            out.push_str(rem);
+            break;
+        };
+        let auth_start = cursor + rel_sep + 3;
+        out.push_str(&raw[cursor..auth_start]);
+        let rest = &raw[auth_start..];
+        let authority_end = rest
+            .find([
+                '/', '?', '#', ' ', '\t', '\n', '\r', '"', '\'', ')', ']', '>', ',', ';',
+            ])
+            .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
-            return format!(
-                "{}<redacted>@{}",
-                &trimmed[..auth_start],
-                &rest[at_pos + 1..]
-            );
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
         }
+        cursor = auth_start + authority_end;
     }
-    trimmed.to_owned()
+    out
+}
+
+fn sanitize_gee_diag_detail(raw: &str) -> String {
+    let redacted_urls = redact_proxy_url_credentials(raw);
+    crate::diagnostics::sanitize_diagnostic_text(&redacted_urls, 500)
+}
+
+fn is_valid_gee_project_id(project_id: &str) -> bool {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'_' | b'-'))
 }
 
 /// Runs bounded loopback TCP checks against common local proxy ports (only invoked
@@ -3225,7 +3257,7 @@ fn diagnose_gee_connection_with_base(
                 "ok": false,
                 "latency_ms": t1.elapsed().as_millis() as u64,
                 "error_code": "HTTP_CLIENT_INIT_FAILED",
-                "detail": err,
+                "detail": sanitize_gee_diag_detail(&err),
             }));
             return json!({
                 "ok": false,
@@ -3273,7 +3305,7 @@ fn diagnose_gee_connection_with_base(
             } else {
                 Vec::new()
             };
-            let redacted_detail = redact_proxy_url_credentials(&err_str);
+            let redacted_detail = sanitize_gee_diag_detail(&err_str);
             steps.push(json!({
                 "step": "network_proxy",
                 "ok": false,
@@ -3312,7 +3344,7 @@ fn diagnose_gee_connection_with_base(
                     "ok": false,
                     "latency_ms": t2.elapsed().as_millis() as u64,
                     "error_code": "INVALID_CREDENTIAL_PAYLOAD",
-                    "detail": err,
+                    "detail": sanitize_gee_diag_detail(&err),
                 }));
                 return json!({
                     "ok": false,
@@ -3351,7 +3383,7 @@ fn diagnose_gee_connection_with_base(
                     "ok": false,
                     "latency_ms": t2.elapsed().as_millis() as u64,
                     "error_code": "INVALID_CREDENTIAL_PAYLOAD",
-                    "detail": err,
+                    "detail": sanitize_gee_diag_detail(&err),
                 }));
                 return json!({
                     "ok": false,
@@ -3366,37 +3398,58 @@ fn diagnose_gee_connection_with_base(
         },
     };
 
-    let (project_id, access_token) =
-        match resolve_gee_access_token(app_data_dir, &client, override_mat.as_ref()) {
-            Ok(pair) => {
-                steps.push(json!({
-                    "step": "credentials",
-                    "ok": true,
-                    "latency_ms": t2.elapsed().as_millis() as u64,
-                    "project_id": pair.0,
-                    "error_code": Value::Null,
-                }));
-                pair
-            }
-            Err(err) => {
+    let (project_id, access_token) = match resolve_gee_access_token(
+        app_data_dir,
+        &client,
+        override_mat.as_ref(),
+    ) {
+        Ok(pair) => {
+            if !is_valid_gee_project_id(&pair.0) {
                 steps.push(json!({
                     "step": "credentials",
                     "ok": false,
                     "latency_ms": t2.elapsed().as_millis() as u64,
-                    "error_code": "TOKEN_EXCHANGE_FAILED",
-                    "detail": redact_proxy_url_credentials(&err),
+                    "error_code": "INVALID_PROJECT_ID",
+                    "detail": "GEE_INVALID_PROJECT_ID: project_id must match [A-Za-z0-9.:_-]+ without path traversal",
                 }));
                 return json!({
                     "ok": false,
                     "failed_step": "credentials",
-                    "error_code": "TOKEN_EXCHANGE_FAILED",
+                    "error_code": "INVALID_PROJECT_ID",
                     "effective_proxy_redacted": effective_proxy_redacted,
                     "candidate_local_proxy_ports": [],
                     "steps": steps,
-                    "message_zh": "GEE 访问令牌签发或刷新失败，请检查密钥有效性与代理连通性。",
+                    "message_zh": "GEE 项目 ID 格式非法（仅允许字母、数字、点、冒号、下划线与连字符，禁止路径穿越字符）。",
                 });
             }
-        };
+            steps.push(json!({
+                "step": "credentials",
+                "ok": true,
+                "latency_ms": t2.elapsed().as_millis() as u64,
+                "project_id": pair.0,
+                "error_code": Value::Null,
+            }));
+            pair
+        }
+        Err(err) => {
+            steps.push(json!({
+                "step": "credentials",
+                "ok": false,
+                "latency_ms": t2.elapsed().as_millis() as u64,
+                "error_code": "TOKEN_EXCHANGE_FAILED",
+                "detail": sanitize_gee_diag_detail(&err),
+            }));
+            return json!({
+                "ok": false,
+                "failed_step": "credentials",
+                "error_code": "TOKEN_EXCHANGE_FAILED",
+                "effective_proxy_redacted": effective_proxy_redacted,
+                "candidate_local_proxy_ports": [],
+                "steps": steps,
+                "message_zh": "GEE 访问令牌签发或刷新失败，请检查密钥有效性与代理连通性。",
+            });
+        }
+    };
 
     // Step 3: gee_rpc (`computeValue(1)`)
     let t3 = std::time::Instant::now();
@@ -3460,7 +3513,7 @@ fn diagnose_gee_connection_with_base(
                 "ok": false,
                 "latency_ms": t3.elapsed().as_millis() as u64,
                 "error_code": code,
-                "detail": redact_proxy_url_credentials(&err),
+                "detail": sanitize_gee_diag_detail(&err),
             }));
             let msg = match code {
                 "PROJECT_NOT_REGISTERED" => {
@@ -12254,6 +12307,39 @@ mod tests {
             redact_proxy_url_credentials("socks5h://bob:pass@proxy.local:10808/path"),
             "socks5h://<redacted>@proxy.local:10808/path"
         );
+        // Multi-URL reqwest error must redact credentials in the SECOND URL too and respect ')'/space bounds
+        let multi = redact_proxy_url_credentials(
+            "error sending request for url (https://earthengine.googleapis.com/) via proxy (http://alice:topsecret@127.0.0.1:7890) and fallback socks5://bob:pw2@127.0.0.1:10808",
+        );
+        assert!(!multi.contains("alice"), "{multi}");
+        assert!(!multi.contains("topsecret"), "{multi}");
+        assert!(!multi.contains("bob"), "{multi}");
+        assert!(!multi.contains("pw2"), "{multi}");
+        assert!(
+            multi.contains("https://earthengine.googleapis.com/")
+                && multi.contains("http://<redacted>@127.0.0.1:7890)")
+                && multi.contains("socks5://<redacted>@127.0.0.1:10808"),
+            "{multi}"
+        );
+
+        // Path-traversal / query-injection project_id must be rejected before Step 3 RPC
+        assert!(is_valid_gee_project_id("ee-my_project.1"));
+        assert!(is_valid_gee_project_id("example.com:my-project"));
+        for bad_pid in [
+            "../other",
+            "proj/evil",
+            "proj?a=1",
+            "proj#frag",
+            "a..b",
+            ".",
+            "..",
+            "proj with space",
+        ] {
+            assert!(
+                !is_valid_gee_project_id(bad_pid),
+                "must reject invalid project_id {bad_pid}"
+            );
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gee rpc");
         let addr = listener.local_addr().unwrap();
@@ -12331,6 +12417,19 @@ mod tests {
         assert_eq!(denied["failed_step"], "gee_rpc");
         assert_eq!(denied["error_code"], "IAM_PERMISSION_DENIED");
         assert_eq!(denied["steps"].as_array().unwrap().len(), 3);
+
+        // Invalid project_id short-circuits at step 2 before any RPC call
+        let bad_proj = diagnose_gee_connection_with_base(
+            &tmp,
+            &base,
+            Some("../evil/project?x=1"),
+            Some("ya29.test-oauth-token"),
+            false,
+        );
+        assert_eq!(bad_proj["ok"], false);
+        assert_eq!(bad_proj["failed_step"], "credentials");
+        assert_eq!(bad_proj["error_code"], "INVALID_PROJECT_ID");
+        assert_eq!(bad_proj["steps"].as_array().unwrap().len(), 2);
 
         // Full 3-step success
         let ok = diagnose_gee_connection_with_base(

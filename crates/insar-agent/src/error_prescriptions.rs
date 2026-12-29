@@ -35,10 +35,14 @@ static REGISTRY: OnceLock<RegistryIndex> = OnceLock::new();
 fn registry() -> &'static RegistryIndex {
     REGISTRY.get_or_init(|| {
         let parsed: ErrorPrescriptionRegistryFile = serde_json::from_str(PRESCRIPTIONS_JSON)
-            .expect("embedded contracts/v3/error-prescriptions.v1.json must be valid JSON");
+            .unwrap_or(ErrorPrescriptionRegistryFile {
+                prescriptions: Vec::new(),
+            });
         let mut by_code = HashMap::with_capacity(parsed.prescriptions.len());
         for (idx, entry) in parsed.prescriptions.iter().enumerate() {
-            by_code.insert(entry.code.to_ascii_uppercase(), idx);
+            if !entry.code.trim().is_empty() {
+                by_code.insert(entry.code.to_ascii_uppercase(), idx);
+            }
         }
         RegistryIndex {
             all: parsed.prescriptions,
@@ -106,6 +110,9 @@ pub fn infer_error_code_from_text(text: &str) -> Option<&'static str> {
 }
 
 fn is_failure_payload(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("ok").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     if obj.get("ok").and_then(Value::as_bool) == Some(false) {
         return true;
     }
@@ -116,7 +123,11 @@ fn is_failure_payload(obj: &serde_json::Map<String, Value>) -> bool {
     {
         return true;
     }
-    if obj.get("error").is_some_and(|v| !v.is_null()) {
+    if obj.get("error").is_some_and(|v| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }) {
         return true;
     }
     if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
@@ -282,14 +293,33 @@ mod tests {
         );
         assert_eq!(enriched_denied["prescription"]["retryable"], true);
 
-        // Healthy success payload must remain untouched
+        // Healthy success payload must remain untouched, even if carrying empty/false error fields
         let ok_payload = json!({
             "ok": true,
             "code": "DL004",
+            "error": "",
             "items": []
         });
         let untouched = enrich_tool_result_with_prescription(ok_payload.clone());
         assert_eq!(untouched, ok_payload);
         assert!(untouched.get("prescription").is_none());
+
+        let ok_false_err = json!({
+            "ok": true,
+            "error": false,
+            "detail": "DL004"
+        });
+        assert!(enrich_tool_result_with_prescription(ok_false_err)
+            .get("prescription")
+            .is_none());
+
+        let non_err_empty_str = json!({
+            "status": "ok",
+            "error": "",
+            "code": "DL004"
+        });
+        assert!(enrich_tool_result_with_prescription(non_err_empty_str)
+            .get("prescription")
+            .is_none());
     }
 }

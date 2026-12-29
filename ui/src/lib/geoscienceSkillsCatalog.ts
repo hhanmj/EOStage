@@ -301,7 +301,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "获取当前 AOI 中心坐标点的未来 5 天逐 6 小时降水与风速站点预报序列"
     ],
     "fileCount": 10,
-    "totalBytes": 86208,
+    "totalBytes": 97958,
     "files": [
       {
         "path": "LICENSE",
@@ -325,7 +325,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "references/catalog.md",
-        "sizeBytes": 3783,
+        "sizeBytes": 3801,
         "kind": "reference"
       },
       {
@@ -340,7 +340,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/odcatalog.py",
-        "sizeBytes": 25359,
+        "sizeBytes": 30663,
         "kind": "script"
       },
       {
@@ -350,7 +350,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/test_ecmwf_scripts.py",
-        "sizeBytes": 2164,
+        "sizeBytes": 8592,
         "kind": "script"
       }
     ]

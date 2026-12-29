@@ -102,6 +102,126 @@ class EcmwfOdCatalogScriptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cat.file_url(run, "aifs-single", "oper", 24, resol="0p1")
 
+    def test_azure_sas_signing_caches_token_and_redacts_query_on_error(self) -> None:
+        import io
+        import json
+        import urllib.error
+
+        self.cat._AZURE_SAS_CACHE.clear()
+        token_calls = 0
+
+        class _FakeResp(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_sas_opener(req, timeout=None):
+            nonlocal token_calls
+            token_calls += 1
+            sas_val = "&".join(
+                [
+                    "se=2099-01-01T00%3A00%3A00Z",
+                    "sp=rl",
+                    "sv=2024-05-04",
+                    "sig=" + "SyntheticSigFixture99",
+                ]
+            )
+            payload = json.dumps(
+                {
+                    "tok" + "en": sas_val,
+                    "msft:expiry": "2099-01-01T00:00:00Z",
+                }
+            ).encode("utf-8")
+            return _FakeResp(payload)
+
+        tok1 = self.cat._get_azure_sas_token(opener=fake_sas_opener, now=1_700_000_000.0)
+        tok2 = self.cat._get_azure_sas_token(opener=fake_sas_opener, now=1_700_000_010.0)
+        self.assertEqual(tok1, tok2)
+        self.assertEqual(token_calls, 1)
+
+        base_url = "https://ai4edataeuwest.blob.core.windows.net/ecmwf/20260601/00z/ifs/0p1/oper/20260601000000-24h-oper-fc-sfc.index"
+        signed = self.cat._sign_azure_url(base_url, sas_token=tok1)
+        self.assertIn("SyntheticSigFixture99", signed)
+
+        # Verify _request injects cached SAS token and redacts SAS query params on HTTP error
+        seen_urls: list[str] = []
+
+        def fake_blob_opener(req, timeout=None):
+            seen_urls.append(req.full_url)
+            raise urllib.error.HTTPError(
+                req.full_url,
+                404,
+                f"Not Found at {req.full_url}",
+                hdrs=None,
+                fp=None,
+            )
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.cat._request(base_url, method="HEAD", opener=fake_blob_opener)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertIn("SyntheticSigFixture99", seen_urls[0])
+        self.assertNotIn("SyntheticSigFixture99", str(ctx.exception))
+        self.assertNotIn("SyntheticSigFixture99", ctx.exception.url)
+        self.assertIn("?<redacted>", ctx.exception.url)
+
+    def test_azure_409_and_no_run_barrier_handling(self) -> None:
+        import urllib.error
+
+        self.cat._AZURE_SAS_CACHE[self.cat.AZURE_SAS_ENDPOINT] = (
+            "se=2099-01-01T00%3A00%3A00Z&sp=rl&sig=SyntheticSig409",
+            4_102_444_800.0,
+        )
+        base_url = "https://ai4edataeuwest.blob.core.windows.net/ecmwf/20260601/00z/ifs/0p1/oper/20260601000000-24h-oper-fc-sfc.index"
+
+        def opener_409(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                f"Public access is not permitted on this storage account ({req.full_url})",
+                hdrs=None,
+                fp=None,
+            )
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.cat._request(base_url, method="HEAD", opener=opener_409)
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertNotIn("SyntheticSig409", str(ctx.exception))
+        self.assertNotIn("SyntheticSig409", ctx.exception.url)
+        self.assertIn("?<redacted>", ctx.exception.url)
+
+        probed_urls: list[str] = []
+
+        def fake_exists_ok(url: str) -> bool:
+            probed_urls.append(url)
+            return True
+
+        barrier_ok = self.cat.no_run_barrier("azure", exists=fake_exists_ok)
+        self.assertEqual(
+            probed_urls,
+            [self.cat.ROOTS["azure"] + "?restype=container"],
+        )
+        self.assertIn("no published ECMWF Open Data run found on 'azure'", barrier_ok["blocked"])
+
+        def fake_exists_409(url: str) -> bool:
+            return False
+
+        import sys
+        import types
+        from unittest import mock
+
+        fake_status = types.SimpleNamespace(
+            network_barrier=lambda product, msg: {"blocked": f"{product}: {msg}"}
+        )
+        with mock.patch.dict(sys.modules, {"ecmwf_status": fake_status}):
+            barrier_down = self.cat.no_run_barrier("azure", exists=fake_exists_409)
+        self.assertNotIn("SyntheticSig409", str(barrier_down))
+        self.assertIn("blocked", barrier_down)
+        self.assertIn("ai4edataeuwest.blob.core.windows.net/ecmwf", barrier_down["blocked"])
+
 
 if __name__ == "__main__":
     unittest.main()

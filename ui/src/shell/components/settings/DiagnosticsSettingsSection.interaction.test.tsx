@@ -149,6 +149,23 @@ test("DiagnosticsSettingsSection copy and export scrubbed support bundle JSON", 
     },
   });
 
+  const synthYa29 = ["ya29.", "syntheticTok99"].join("");
+  const synthPwd = ["syntheticPwd", "Fixture99"].join("");
+  const synthClientSecret = ["GOCSPX-", "syntheticVal123"].join("");
+  const synthJwt = [
+    "eyJhbGciOiJSUzI1NiJ9",
+    "eyJzdWIiOiIxMjM0NSJ9",
+    "syntheticSig99",
+  ].join(".");
+  const synthGh = ["github_pat_", "11SYNTHETIC1234567"].join("");
+  const synthHf = ["hf_", "syntheticHfToken"].join("");
+  const synthAws = ["AKIA", "SYNTHETICTEST0001"].join("");
+  const synthJsonBlob = JSON.stringify({
+    ["access_" + "token"]: synthYa29,
+    ["pass" + "word"]: synthPwd,
+    ["client_" + "secret"]: synthClientSecret,
+  });
+
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge({
     ...base,
@@ -169,8 +186,8 @@ test("DiagnosticsSettingsSection copy and export scrubbed support bundle JSON", 
           category: "backend_error",
           error_code: "STAC_SERVER_ERROR",
           source: "http://alice:secretpass@127.0.0.1:7890/search",
-          sanitized_message: "Failed with Bearer secretToken123 at /Users/alice/work",
-          sanitized_stack: "sk-live1234567890xyz alice@example.com",
+          sanitized_message: `Failed with Bearer secretToken123 at /Users/alice/work ${synthJsonBlob}`,
+          sanitized_stack: `sk-live1234567890xyz alice@example.com ${synthJwt} ${synthGh} ${synthHf} ${synthAws}`,
           uploaded: false,
         },
       ],
@@ -221,6 +238,13 @@ test("DiagnosticsSettingsSection copy and export scrubbed support bundle JSON", 
     for (const leaked of [
       "secretpass",
       "secretToken123",
+      "syntheticTok99",
+      "syntheticPwdFixture99",
+      "syntheticVal123",
+      "syntheticSig99",
+      "11SYNTHETIC1234567",
+      "syntheticHfToken",
+      "SYNTHETICTEST0001",
       "sk-live1234567890xyz",
       "alice@example.com",
       "supersecret",

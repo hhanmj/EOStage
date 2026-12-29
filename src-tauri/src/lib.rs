@@ -3087,6 +3087,7 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_list,
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
+            diagnostics::shell_diagnostics_export_bundle,
             commands::shell_get_control_plane_status,
             commands::shell_refresh_control_plane,
             commands::shell_check_app_update,

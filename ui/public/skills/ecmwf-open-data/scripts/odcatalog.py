@@ -47,6 +47,10 @@ ROOTS = {
     "google": "https://storage.googleapis.com/ecmwf-open-data",
     "azure": "https://ai4edataeuwest.blob.core.windows.net/ecmwf",
 }
+AZURE_SAS_ENDPOINT = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
+_AZURE_SAS_CACHE: dict[str, tuple[str, float]] = {}
+_AZURE_SAS_DEFAULT_TTL_S = 1200.0
+_AZURE_SAS_REFRESH_MARGIN_S = 60.0
 RESOLUTIONS = ("0p25", "0p1")
 # IFS Cycle 50r1: scda/scwv discontinued, 06/18z moved to oper/wave out to 144 h.
 # 12 May 2026 per ECMWF's 50r1 implementation notice; on the AWS mirror 20260512 06z has oper, not scda.
@@ -253,13 +257,79 @@ def steps_in_listing(html: str, stream: str, type_: str) -> list[int]:
 # --- network ----------------------------------------------------------------------------------
 
 
+def _redact_url_query(text: str) -> str:
+    """Strip query parameters (such as Azure SAS tokens) from URLs before logging."""
+    return re.sub(r"(https?://[^\s'\"<>)\]]+)\?[^\s'\"<>)\]]+", r"\1?<redacted>", text)
+
+
+def _parse_iso_expiry(raw: str | None, now: float) -> float:
+    if not raw:
+        return now + _AZURE_SAS_DEFAULT_TTL_S
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return now + _AZURE_SAS_DEFAULT_TTL_S
+
+
+def _get_azure_sas_token(
+    endpoint: str = AZURE_SAS_ENDPOINT,
+    opener=None,
+    now: float | None = None,
+) -> str:
+    """Fetch and cache an anonymous read-only Planetary Computer SAS token for Azure ECMWF."""
+    ts = time.time() if now is None else now
+    cached = _AZURE_SAS_CACHE.get(endpoint)
+    if cached and cached[1] - _AZURE_SAS_REFRESH_MARGIN_S > ts:
+        return cached[0]
+    req = urllib.request.Request(endpoint, method="GET", headers={"User-Agent": USER_AGENT})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(req, timeout=INDEX_TIMEOUT_S) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    token = str(payload.get("token") or "").lstrip("?").strip()
+    if not token:
+        raise RuntimeError("Planetary Computer SAS endpoint returned an empty token")
+    expires_at = _parse_iso_expiry(payload.get("msft:expiry"), ts)
+    _AZURE_SAS_CACHE[endpoint] = (token, expires_at)
+    return token
+
+
+def _sign_azure_url(url: str, sas_token: str | None = None) -> str:
+    if not url.startswith(ROOTS["azure"]):
+        return url
+    token = (sas_token if sas_token is not None else _get_azure_sas_token()).lstrip("?").strip()
+    if not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{token}"
+
+
 def _request(
-    url: str, method: str = "GET", headers: dict | None = None, timeout: int = INDEX_TIMEOUT_S
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    timeout: int = INDEX_TIMEOUT_S,
+    opener=None,
 ):
+    target_url = _sign_azure_url(url) if url.startswith(ROOTS["azure"]) else url
     h = {"User-Agent": USER_AGENT, **(headers or {})}
-    return urllib.request.urlopen(
-        urllib.request.Request(url, method=method, headers=h), timeout=timeout
-    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        return open_fn(
+            urllib.request.Request(target_url, method=method, headers=h), timeout=timeout
+        )
+    except urllib.error.HTTPError as exc:
+        raise urllib.error.HTTPError(
+            _redact_url_query(exc.url or url),
+            exc.code,
+            _redact_url_query(str(exc.msg)),
+            exc.hdrs,
+            exc.fp,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise urllib.error.URLError(_redact_url_query(str(exc.reason))) from None
 
 
 def http_exists(url: str) -> bool:
@@ -394,7 +464,11 @@ def _network_error(e: BaseException) -> bool:
 def no_run_barrier(source: str, exists=None) -> dict:
     """No run found: an unreachable server gets a network report with ECMWF's status."""
     exists = exists or http_exists
-    if not exists(ROOTS[source] + ("/" if source == "ecmwf" else "")):
+    if source == "azure":
+        probe_url = ROOTS["azure"] + "?restype=container"
+    else:
+        probe_url = ROOTS[source] + ("/" if source == "ecmwf" else "")
+    if not exists(probe_url):
         import ecmwf_status  # sibling script
 
         return ecmwf_status.network_barrier("open-data", f"{ROOTS[source]} is unreachable")
@@ -775,11 +849,12 @@ def main(argv=None) -> int:
         )
         return 0
     except (ValueError, RuntimeError, urllib.error.URLError) as e:
+        safe_msg = _redact_url_query(str(e))
         if _network_error(e):
             import ecmwf_status
 
-            return blocked(ecmwf_status.network_barrier("open-data", str(e)), a.json, code=2)
-        print(f"error: {e}", file=sys.stderr)
+            return blocked(ecmwf_status.network_barrier("open-data", safe_msg), a.json, code=2)
+        print(f"error: {safe_msg}", file=sys.stderr)
         return 2
 
 

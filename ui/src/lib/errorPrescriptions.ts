@@ -41,14 +41,23 @@ interface ErrorPrescriptionRegistry {
   prescriptions: ErrorPrescription[];
 }
 
-const REGISTRY = registryJson as ErrorPrescriptionRegistry;
+const RAW_PRESCRIPTIONS = Array.isArray(
+  (registryJson as Partial<ErrorPrescriptionRegistry> | null | undefined)?.prescriptions,
+)
+  ? (registryJson as ErrorPrescriptionRegistry).prescriptions
+  : [];
+
+const PRESCRIPTIONS: readonly ErrorPrescription[] = RAW_PRESCRIPTIONS.filter(
+  (entry): entry is ErrorPrescription =>
+    Boolean(entry) && typeof entry.code === "string" && entry.code.trim().length > 0,
+);
 
 const BY_CODE: ReadonlyMap<string, ErrorPrescription> = new Map(
-  REGISTRY.prescriptions.map((entry) => [entry.code.toUpperCase(), entry]),
+  PRESCRIPTIONS.map((entry) => [entry.code.trim().toUpperCase(), entry]),
 );
 
 export function listAllErrorPrescriptions(): readonly ErrorPrescription[] {
-  return REGISTRY.prescriptions;
+  return PRESCRIPTIONS;
 }
 
 export function lookupErrorPrescription(code: string | null | undefined): ErrorPrescription | null {

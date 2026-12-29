@@ -21139,3 +21139,74 @@ fn geo_compute_plan_approve_maps_failed_timed_out_and_cancelled_tool_round_statu
         );
     }
 }
+
+#[test]
+fn local_status_fast_path_end_to_end_uses_real_payloads_and_seals_runs() {
+    let f = fixture("local_status_fast_path", vec![]);
+    {
+        let mut store = f.fake.store.lock().unwrap();
+        seed_task(&mut store, &f.root);
+    }
+
+    // 1. TaskOverview: real {"queue": [...]} payload from Fake::application_task_overview
+    let task_run_id = f
+        .host
+        .send(&f.session, "查看任务状态", SendContext::default())
+        .unwrap();
+    assert!(
+        f.replay.seen.lock().unwrap().is_empty(),
+        "0-LLM local status fast path must not invoke model"
+    );
+    let batch1 = f.host.stream_poll(&f.session, 0).unwrap();
+    let task_reply = batch1
+        .events
+        .iter()
+        .find(|ev| {
+            ev.kind == "message"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("assistant")
+                && ev.payload.get("run_id").and_then(Value::as_str) == Some(task_run_id.as_str())
+        })
+        .expect("assistant message for task overview fast path");
+    let task_text = task_reply.payload["text"].as_str().unwrap_or("");
+    assert!(task_text.contains("当前队列 1 个任务"), "{task_text}");
+    assert_eq!(
+        task_reply.payload.get("fast_path").and_then(Value::as_str),
+        Some("local_status_readonly")
+    );
+
+    // 2. ServiceReadiness: real {"status": "store_ready"} -> projects to {"category": "ready"}
+    let svc_run_id = f
+        .host
+        .send(&f.session, "检查服务状态", SendContext::default())
+        .unwrap();
+    assert!(
+        f.replay.seen.lock().unwrap().is_empty(),
+        "0-LLM service readiness fast path must not invoke model"
+    );
+    let batch2 = f.host.stream_poll(&f.session, 0).unwrap();
+    let svc_reply = batch2
+        .events
+        .iter()
+        .find(|ev| {
+            ev.kind == "message"
+                && ev.payload.get("role").and_then(Value::as_str) == Some("assistant")
+                && ev.payload.get("run_id").and_then(Value::as_str) == Some(svc_run_id.as_str())
+        })
+        .expect("assistant message for service readiness fast path");
+    let svc_text = svc_reply.payload["text"].as_str().unwrap_or("");
+    assert!(svc_text.contains("正常就绪"), "{svc_text}");
+    assert!(!svc_text.contains("store_ready"), "{svc_text}");
+
+    // 3. Verify SQLite agent_runs rows are sealed as "completed" (never orphaned "running")
+    let conn = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    for rid in [&task_run_id, &svc_run_id] {
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM agent_runs WHERE run_id = ?1",
+                [rid.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed", "run {rid} must be sealed");
+    }
+}

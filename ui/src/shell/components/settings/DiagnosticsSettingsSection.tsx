@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Copy, Download, FileText, Loader2, Trash2, Upload, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
-import { probeProviderConnectivity } from "@/lib/bridge";
+import { isTauriDesktopHost, probeProviderConnectivity } from "@/lib/bridge";
 import {
   clearDiagnosticReports,
   getDiagnosticsState,
@@ -35,13 +35,23 @@ interface SupportDiagnosticsBundlePayload {
 
 function scrubSupportText(raw: string): string {
   return raw
-    .replace(/(https?|socks5h?):\/\/[^/\s@"'`]+@/gi, "$1://<redacted>@")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "<redacted_private_key>")
+    .replace(/(https?|socks5h?):\/\/[^/\s@"'`)\]>]+@/gi, "$1://<redacted>@")
+    .replace(
+      /"(access_token|refresh_token|session_token|id_token|api_key|apikey|password|passwd|client_secret|private_key|secret|authorization|cookie|token)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
+      '"$1":"<redacted>"',
+    )
     .replace(/\b(bearer|basic)\s+[A-Za-z0-9._+/=-]+/gi, "$1 <redacted>")
     .replace(
-      /\b(api_key|apikey|access_token|refresh_token|session_token|token|password|secret|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[A-Za-z0-9._+/=-]+)/gi,
+      /\b(api_key|apikey|access_token|refresh_token|session_token|client_secret|private_key|token|password|passwd|secret|cookie|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[A-Za-z0-9._+/=-]+)/gi,
       "$1$2<redacted>",
     )
-    .replace(/\b(sk-ant-|sk-|eos_sess_|eos_|ghp_|gho_|aiza)[A-Za-z0-9_-]{8,}/gi, "<redacted_key>")
+    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, "<redacted_jwt>")
+    .replace(/\bya29\.[A-Za-z0-9._-]{5,}/gi, "<redacted_token>")
+    .replace(
+      /\b(sk-ant-|sk-|eos_sess_|eos_|github_pat_|ghp_|gho_|hf_|AKIA|AIza|GOCSPX-)[A-Za-z0-9_-]{6,}/gi,
+      "<redacted_key>",
+    )
     .replace(/(\/Users\/|\/home\/|[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/)[^/\s\\:"'),;]+/gi, "<HOME>")
     .replace(/(\S)\?[A-Za-z0-9][^ \t\n\r"'<>)\],]*/g, "$1?<redacted>")
     .replace(/[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<redacted_email>");
@@ -165,6 +175,21 @@ export function DiagnosticsSettingsSection() {
   };
 
   const assembleSupportBundleJson = useCallback(async (): Promise<string> => {
+    // Authoritative desktop SSOT: invoke Rust `shell_diagnostics_export_bundle`
+    // so app_version, os, arch, active_network_mode, and scrubbed diagnostics come
+    // directly from the backend even when 0 local error records exist.
+    if (isTauriDesktopHost() && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const bundleJson = await invoke<string>("shell_diagnostics_export_bundle");
+        if (typeof bundleJson === "string" && bundleJson.trim().startsWith("{")) {
+          return bundleJson;
+        }
+      } catch {
+        // Fall back to safe client-side assembly when native IPC is unavailable
+      }
+    }
+
     const [rawRecords, probeOutcome] = await Promise.all([
       listDiagnosticReports().catch(() => [] as SanitizedDiagnosticRecord[]),
       probeProviderConnectivity().catch(() => null),
