@@ -809,32 +809,44 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
     [registrySnapshot, props.workspaceId],
   );
-  const resolveSwipeSlotRow = (id: string | null | undefined): { id: string; title: string } | null => {
+  const normalizeSwipeSlotId = (id: string | null | undefined): string | null => {
     if (!id) return null;
-    const storeRow = workspace.layersById[id];
+    if (workspace.layersById[id]) return id;
+    if (registryBucket.layersById[id]) return id;
+    if (id.startsWith("gee:")) {
+      const bare = id.slice("gee:".length);
+      if (bare && registryBucket.layersById[bare]) return bare;
+    }
+    return null;
+  };
+  const resolveSwipeSlotRow = (id: string | null | undefined): { id: string; title: string } | null => {
+    const normalized = normalizeSwipeSlotId(id);
+    if (!normalized) return null;
+    const storeRow = workspace.layersById[normalized];
     if (storeRow) return storeRow;
-    const regRow = registryBucket.layersById[id];
+    const regRow = registryBucket.layersById[normalized];
     if (regRow) return { id: regRow.id, title: regRow.title };
     return null;
   };
-  const effectiveSwipeLeftId =
-    workspace.swipe.leftLayerId ??
-    (registryBucket.swipe.leftLayerId
-      ? workspace.layersById[`gee:${registryBucket.swipe.leftLayerId}`]
-        ? `gee:${registryBucket.swipe.leftLayerId}`
-        : registryBucket.layersById[registryBucket.swipe.leftLayerId]
-          ? registryBucket.swipe.leftLayerId
-          : null
-      : null);
-  const effectiveSwipeRightId =
-    workspace.swipe.rightLayerId ??
-    (registryBucket.swipe.rightLayerId
-      ? workspace.layersById[`gee:${registryBucket.swipe.rightLayerId}`]
-        ? `gee:${registryBucket.swipe.rightLayerId}`
-        : registryBucket.layersById[registryBucket.swipe.rightLayerId]
-          ? registryBucket.swipe.rightLayerId
-          : null
-      : null);
+  const resolveEffectiveSwipeSlot = (
+    storeSlotId: string | null | undefined,
+    registrySlotId: string | null | undefined,
+  ): string | null => {
+    const fromStore = normalizeSwipeSlotId(storeSlotId);
+    if (fromStore) return fromStore;
+    if (!registrySlotId) return null;
+    if (workspace.layersById[`gee:${registrySlotId}`]) return `gee:${registrySlotId}`;
+    if (registryBucket.layersById[registrySlotId]) return registrySlotId;
+    return null;
+  };
+  const effectiveSwipeLeftId = resolveEffectiveSwipeSlot(
+    workspace.swipe.leftLayerId,
+    registryBucket.swipe.leftLayerId,
+  );
+  const effectiveSwipeRightId = resolveEffectiveSwipeSlot(
+    workspace.swipe.rightLayerId,
+    registryBucket.swipe.rightLayerId,
+  );
   const effectiveSwipeEnabled = Boolean(
     effectiveSwipeLeftId && effectiveSwipeRightId && effectiveSwipeLeftId !== effectiveSwipeRightId,
   );
@@ -848,10 +860,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
   const syncGeeSwipeIfApplicable = (nextLeftId: string | null, nextRightId: string | null, nextPos: number) => {
     const resolveBackendSwipeId = (id: string | null): string | null => {
-      if (!id) return null;
-      const storeRow = workspace.layersById[id];
+      const normalized = normalizeSwipeSlotId(id);
+      if (!normalized) return null;
+      const storeRow = workspace.layersById[normalized];
       if (storeRow?.source.geeLayerId) return storeRow.source.geeLayerId;
-      if (!storeRow && registryBucket.layersById[id]) return id;
+      if (!storeRow && registryBucket.layersById[normalized]) return normalized;
       return null;
     };
     const leftId = resolveBackendSwipeId(nextLeftId);

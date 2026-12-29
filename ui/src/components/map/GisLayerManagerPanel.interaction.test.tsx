@@ -2087,3 +2087,99 @@ test("non-GEE DEM overlay and registry-native geo_compute raster expose working 
     "geo-compute:slope",
   );
 });
+
+test("two registry-native swipe slots retain selection badges, summary, and swipe bar with clear control after moving the swipe slider", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+
+  registerLayer("manual", {
+    id: "geo-compute:slope",
+    title: "Slope Raster",
+    sourceKind: "geo_compute",
+    renderKind: "raster_image",
+    bbox: [110, 30, 111, 31],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "data:image/png;base64,SLOPE==",
+      bounds: [110, 30, 111, 31],
+    },
+  });
+  registerLayer("manual", {
+    id: "local-raster:aspect",
+    title: "Aspect Raster",
+    sourceKind: "local_file",
+    renderKind: "raster_image",
+    localSubkind: "local_raster",
+    localPath: "/data/aspect.tif",
+    bbox: [110, 30, 111, 31],
+    renderSpec: {
+      renderKind: "raster_image",
+      imageUrl: "data:image/png;base64,ASPECT==",
+      bounds: [110, 30, 111, 31],
+    },
+  });
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" swipeSupported />);
+
+  // Assign L to slope and R to aspect (both registry-native, zero store rows)
+  const slopeRow = view.getByTestId("gis-layer-row-geo-compute:slope");
+  fireEvent.click(slopeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(slopeRow, "卷帘 L"));
+
+  const aspectRow = view.getByTestId("gis-layer-row-local-raster:aspect");
+  fireEvent.click(aspectRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(aspectRow, "卷帘 R"));
+
+  const swipeBarBefore = view.getByTestId("gis-layer-swipe-bar");
+  assert.ok(swipeBarBefore.textContent?.includes("Slope Raster"));
+  assert.ok(swipeBarBefore.textContent?.includes("Aspect Raster"));
+
+  // Move the swipe slider (invokes setSwipePosition -> resolveSwipeMergeBaseline)
+  const swipeSlider = swipeBarBefore.querySelector('input[type="range"]') as HTMLInputElement;
+  assert.ok(swipeSlider !== null, "swipe bar must render position slider");
+  fireEvent.change(swipeSlider, { target: { value: "68" } });
+
+  // Canonical bare IDs are preserved in both unified store and registry
+  const wsAfter = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.equal(wsAfter.swipe.leftLayerId, "geo-compute:slope");
+  assert.equal(wsAfter.swipe.rightLayerId, "local-raster:aspect");
+  assert.equal(wsAfter.swipe.positionPct, 68);
+  const regSwipeAfter = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").swipe;
+  assert.equal(regSwipeAfter.leftLayerId, "geo-compute:slope");
+  assert.equal(regSwipeAfter.rightLayerId, "local-raster:aspect");
+  assert.equal(regSwipeAfter.positionPct, 68);
+
+  // Swipe bar, summary, updated percentage, and clear button remain intact
+  const swipeBarAfter = view.getByTestId("gis-layer-swipe-bar");
+  assert.ok(swipeBarAfter.textContent?.includes("Slope Raster"));
+  assert.ok(swipeBarAfter.textContent?.includes("Aspect Raster"));
+  assert.ok(swipeBarAfter.textContent?.includes("68%"));
+  const clearBtn = swipeBarAfter.querySelector("button") as HTMLButtonElement | null;
+  assert.ok(clearBtn !== null, "swipe clear button must remain visible");
+
+  // Selection badges stay active on both registry-native rows
+  assert.equal(rowButton(view.getByTestId("gis-layer-row-local-raster:aspect"), "卷帘 R").getAttribute("aria-pressed"), "true");
+  fireEvent.click(view.getByTestId("gis-layer-row-geo-compute:slope").querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(rowButton(view.getByTestId("gis-layer-row-geo-compute:slope"), "卷帘 L").getAttribute("aria-pressed"), "true");
+
+  // Even if workspace.swipe carries prefixed gee:<registry-id> slots (e.g. from setWorkspaceCloudSwipeState),
+  // panel normalization still resolves the registry-native rows and keeps the swipe bar + badges intact.
+  React.act(() => {
+    setWorkspaceCloudSwipeState(
+      { enabled: true, leftLayerId: "geo-compute:slope", rightLayerId: "local-raster:aspect", positionPct: 34 },
+      "manual",
+    );
+  });
+  const swipeBarPrefixed = view.getByTestId("gis-layer-swipe-bar");
+  assert.ok(swipeBarPrefixed.textContent?.includes("Slope Raster"));
+  assert.ok(swipeBarPrefixed.textContent?.includes("Aspect Raster"));
+  assert.ok(swipeBarPrefixed.textContent?.includes("34%"));
+  assert.equal(rowButton(view.getByTestId("gis-layer-row-geo-compute:slope"), "卷帘 L").getAttribute("aria-pressed"), "true");
+
+  // Clear control cleanly resets swipe state
+  fireEvent.click(swipeBarPrefixed.querySelector("button") as HTMLButtonElement);
+  assert.equal(view.queryByTestId("gis-layer-swipe-bar"), null);
+  assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").swipe.enabled, false);
+});
