@@ -232,6 +232,7 @@ import {
   createWorkbenchHandoffOrchestrator,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
+  findMatchingMultiSourceBatchIndex,
   inferSearchParamsFromSyncedScenes,
   normalizeReverseSyncPolygonGeometry,
   normalizeReverseSyncResourceId,
@@ -3477,8 +3478,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (!switchingMultiSourceBatchRef.current && workbenchMultiBatchesRef.current.length >= 2) {
       const targetResId = activeResourceIdRef.current;
       const prevList = workbenchMultiBatchesRef.current;
-      const matchIdx = prevList.findIndex(
-        (b) => b.batchId === page.batch_id || b.resourceId === targetResId
+      const matchIdx = findMatchingMultiSourceBatchIndex(
+        prevList,
+        page.batch_id,
+        targetResId,
+        activeWorkbenchMultiBatchIdRef.current,
       );
       if (matchIdx >= 0) {
         const oldEntry = prevList[matchIdx];
@@ -3732,8 +3736,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               // Keep coexisting multi-source capsules in sync for dedicated NISAR/OpenGeodata/GEE searches.
               if (workbenchMultiBatchesRef.current.length >= 2) {
                 const prevList = workbenchMultiBatchesRef.current;
-                const matchIdx = prevList.findIndex(
-                  (b) => b.batchId === savedView.batch_id || b.resourceId === resourceId
+                const matchIdx = findMatchingMultiSourceBatchIndex(
+                  prevList,
+                  savedView.batch_id,
+                  resourceId,
+                  activeWorkbenchMultiBatchIdRef.current,
                 );
                 const nextTotal = Math.max(
                   typeof options.remoteTotal === "number" && Number.isFinite(options.remoteTotal)
@@ -3896,6 +3903,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       syncedAgentWorkbenchBatchRef.current = null;
     }
     const currView = sourceViewsRef.current.find((view) => view.resource_id === activeResourceId);
+    const priorDisplayedBatchId = displayedBatchRef.current;
     if (currView?.batch_id) {
       clearedSourceBatchesRef.current.set(
         activeResourceId,
@@ -3910,10 +3918,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setSearchProgress((prev) =>
       prev?.resource_id === activeResourceId ? null : prev,
     );
-    const clearedBatchId = currView?.batch_id ?? activeWorkbenchMultiBatchIdRef.current ?? displayedBatchRef.current;
+    const clearedBatchId = currView?.batch_id ?? activeWorkbenchMultiBatchIdRef.current ?? priorDisplayedBatchId;
+    if (clearedBatchId) {
+      removeResultBatchViewState(clearedBatchId);
+    }
     if (clearedBatchId && workbenchMultiBatchesRef.current.length >= 2) {
-      const remaining = workbenchMultiBatchesRef.current.filter(
-        (b) => b.batchId !== clearedBatchId && b.resourceId !== activeResourceId
+      const hasExactCleared = workbenchMultiBatchesRef.current.some((b) => b.batchId === clearedBatchId);
+      const remaining = workbenchMultiBatchesRef.current.filter((b) =>
+        hasExactCleared ? b.batchId !== clearedBatchId : b.resourceId !== activeResourceId
       );
       if (remaining.length <= 1) {
         workbenchMultiBatchesRef.current = [];
@@ -4917,9 +4929,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             setExcludedSceneIds(new Set());
             // Keep multi-source active capsule aligned when switching via left-panel selector.
             if (workbenchMultiBatchesRef.current.length >= 2) {
-              const matched = workbenchMultiBatchesRef.current.find(
-                (b) => b.batchId === page.batch_id || b.resourceId === newResourceId
+              const matchedIdx = findMatchingMultiSourceBatchIndex(
+                workbenchMultiBatchesRef.current,
+                page.batch_id,
+                newResourceId,
+                activeWorkbenchMultiBatchIdRef.current,
               );
+              const matched = matchedIdx >= 0 ? workbenchMultiBatchesRef.current[matchedIdx] : null;
               const nextActiveId = matched ? matched.batchId : null;
               activeWorkbenchMultiBatchIdRef.current = nextActiveId;
               setActiveWorkbenchMultiBatchId(nextActiveId);

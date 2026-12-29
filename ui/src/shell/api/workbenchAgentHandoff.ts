@@ -1541,3 +1541,36 @@ export function computeSmartWorkbenchReferenceState(
 
   return { visible: false, mode: "hidden", referenceKey };
 }
+
+/**
+ * Resolves the multi-source capsule index to update or activate for a batch page.
+ * Always prefers an exact `batchId` match first so coexisting capsules sharing a
+ * coarse `resourceId` (e.g. separate NISAR product-level searches A and B) never
+ * overwrite an earlier capsule or create duplicate batch IDs. Falls back to the
+ * active capsule on the same `resourceId`, and only then to the first capsule
+ * sharing `resourceId`.
+ */
+export function findMatchingMultiSourceBatchIndex(
+  batches: readonly WorkbenchMultiSourceBatch[],
+  batchId: string | null | undefined,
+  resourceId: string | null | undefined,
+  activeBatchId?: string | null,
+): number {
+  const cleanBatchId = typeof batchId === "string" ? batchId.trim() : "";
+  if (cleanBatchId) {
+    const exactIdx = batches.findIndex((b) => b.batchId === cleanBatchId);
+    if (exactIdx >= 0) return exactIdx;
+  }
+  const cleanResourceId = typeof resourceId === "string" ? resourceId.trim() : "";
+  if (cleanResourceId) {
+    const cleanActiveId = typeof activeBatchId === "string" ? activeBatchId.trim() : "";
+    if (cleanActiveId) {
+      const activeSameResourceIdx = batches.findIndex(
+        (b) => b.batchId === cleanActiveId && b.resourceId === cleanResourceId,
+      );
+      if (activeSameResourceIdx >= 0) return activeSameResourceIdx;
+    }
+    return batches.findIndex((b) => b.resourceId === cleanResourceId);
+  }
+  return -1;
+}

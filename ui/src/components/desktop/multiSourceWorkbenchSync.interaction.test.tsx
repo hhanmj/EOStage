@@ -2,10 +2,21 @@ import "../../test-utils/setup-dom.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { waitFor } from "@testing-library/react";
-import { I18nProvider } from "@/i18n";
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "@/i18n";
 import type { Bbox, SceneRow } from "@/lib/bridge";
+import type { SourceDescriptor } from "@/shell/api/types";
+import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import {
   MULTI_SOURCE_BATCH_COLORS,
   clearResultBatchViewStateStoreForTest,
@@ -16,19 +27,55 @@ import {
 } from "@/lib/resultBatchViewStateStore";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { trackKey } from "@/shell/api/mapLinkLogic";
-import type { WorkbenchMultiSourceBatch } from "@/shell/api/workbenchAgentHandoff";
+import {
+  findMatchingMultiSourceBatchIndex,
+  type WorkbenchMultiSourceBatch,
+} from "@/shell/api/workbenchAgentHandoff";
 import {
   buildDetachedWorkbenchHandoffPatch,
+  clearAgentSessionWorkspaceCache,
+  setAgentSessionWorkspaceState,
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
 import { AgentUnifiedResultsDeck } from "./agent/AgentMultiBatchResultsView";
 import { AgentComposer } from "./AgentComposer";
 import { WorkbenchMap } from "../WorkbenchMap";
 import { ManualWorkbench } from "./ManualWorkbench";
+import { updateWorkbenchToolOptions } from "./ManualConditionsPanel";
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+const hooks = registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+const { DesktopWorkbench } = await import("./DesktopWorkbench");
+hooks.deregister();
 
 test.afterEach(() => {
   cleanup();
+  clearTestDesktopShellBridge();
+  clearAgentSessionWorkspaceCache();
   clearResultBatchViewStateStoreForTest();
+  window.localStorage.clear();
+  window.location.hash = "";
+  setCurrentLocale("zh-CN");
+  updateWorkbenchToolOptions({
+    nisarProductLevel: "RSLC",
+    nisarReleaseTiers: ["validated", "provisional"],
+  });
 });
 
 const WUHAN_BBOX: Bbox = { west: 113.7, south: 29.9, east: 115.1, north: 31.3, crs: "EPSG:4326" };
@@ -824,4 +871,390 @@ test("Round 2 R2-P1-3: buildDetachedWorkbenchHandoffPatch atomically detaches mu
   assert.deepEqual(patch.batches?.map((b) => b.batchId), ["agent-own-1"]);
   assert.equal(patch.batchId, "agent-own-1");
   assert.equal(patch.aoiLabel, "合肥市");
+});
+
+test("Codex P1: two capsules sharing the same resourceId (NISAR A & B) prefer exact batchId match and never overwrite A when B reloads or updates", async () => {
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const s1ResourceId = "science.sentinel-1.standard.v1";
+  const nisarSceneA: SceneRow = {
+    ...NISAR_SCENES[0],
+    scene_id: "NISAR_L1_PR_RSLC_001_BATCH_A",
+    file_name: "NISAR_L1_PR_RSLC_001_BATCH_A.h5",
+    product_type: "RSLC",
+    acquisition_datetime: "2026-12-01T11:00:00Z",
+  };
+  const nisarSceneB: SceneRow = {
+    ...NISAR_SCENES[0],
+    scene_id: "NISAR_L2_PR_GSLC_001_BATCH_B",
+    file_name: "NISAR_L2_PR_GSLC_001_BATCH_B.h5",
+    product_type: "GSLC",
+    acquisition_datetime: "2026-12-10T11:00:00Z",
+  };
+
+  // 1. Direct helper contract: exact batchId beats earlier same-resourceId capsule
+  const twoSameResourceBatches: WorkbenchMultiSourceBatch[] = [
+    {
+      batchId: "batch-nisar-a",
+      resourceId: nisarResourceId,
+      sourceLabel: "NISAR RSLC",
+      revision: 1,
+      scenes: [nisarSceneA],
+      totalCount: 1,
+      rowStates: new Map(),
+      visible: true,
+      color: MULTI_SOURCE_BATCH_COLORS[0],
+      searchParams: { productType: "RSLC", nisarProductLevel: "RSLC", startDate: "2026-12-01", endDate: "2026-12-01" },
+      updatedAtMs: 1,
+    },
+    {
+      batchId: "batch-nisar-b",
+      resourceId: nisarResourceId,
+      sourceLabel: "NISAR GSLC",
+      revision: 1,
+      scenes: [nisarSceneB],
+      totalCount: 1,
+      rowStates: new Map(),
+      visible: true,
+      color: MULTI_SOURCE_BATCH_COLORS[1],
+      searchParams: { productType: "GSLC", nisarProductLevel: "GSLC", startDate: "2026-12-10", endDate: "2026-12-10" },
+      updatedAtMs: 2,
+    },
+  ];
+  assert.equal(
+    findMatchingMultiSourceBatchIndex(twoSameResourceBatches, "batch-nisar-b", nisarResourceId, null),
+    1,
+    "exact batchId B must match index 1 instead of earlier same-resource capsule A",
+  );
+  assert.equal(
+    findMatchingMultiSourceBatchIndex(twoSameResourceBatches, "batch-nisar-b", nisarResourceId, "batch-nisar-a"),
+    1,
+    "exact batchId B must win even when capsule A is active",
+  );
+  assert.equal(
+    findMatchingMultiSourceBatchIndex(twoSameResourceBatches, "batch-nisar-b-v2", nisarResourceId, "batch-nisar-b"),
+    1,
+    "brand-new batch for active same-resource capsule B must update B instead of A",
+  );
+  assert.equal(
+    findMatchingMultiSourceBatchIndex(twoSameResourceBatches, "batch-nisar-new", nisarResourceId, null),
+    0,
+    "resourceId fallback applies only when no exact batchId or active same-resource match exists",
+  );
+  assert.equal(
+    findMatchingMultiSourceBatchIndex(twoSameResourceBatches, "batch-s1-new", s1ResourceId, "batch-nisar-b"),
+    -1,
+    "unmatched batchId and resourceId returns -1 so caller appends a new capsule",
+  );
+
+  // 2. End-to-end DesktopWorkbench interaction: sync A & B -> switch away/back via source selector
+  //    (applyFirstBatchPage loads B) -> dedicated NISAR search updates B -> A remains intact!
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  const originalScrollTo = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  HTMLElement.prototype.scrollTo = () => {};
+  try {
+    const session = {
+      session_id: "sess-nisar-dual",
+      title: "NISAR 双产品检索",
+      created_at: "2026-12-20T05:00:00Z",
+      updated_at: "2026-12-20T05:10:00Z",
+      run_ids: ["run-1"],
+    };
+    const events = [
+      {
+        seq: 1,
+        ts: "2026-12-20T05:00:01Z",
+        kind: "message",
+        payload: { run_id: "run-1", role: "user", text: "检索 NISAR RSLC 和 GSLC", context: null },
+      },
+      {
+        seq: 2,
+        ts: "2026-12-20T05:00:10Z",
+        kind: "message",
+        payload: { run_id: "run-1", role: "assistant", text: "已检索两批 NISAR 数据。", context: null },
+      },
+    ];
+    const agentBridge = {
+      channelsGet: async () => [
+        {
+          id: "main",
+          protocol: "chat_completions",
+          base_url: "",
+          model: "test-model",
+          reasoning_mode: "default",
+          models: [{ id: "test-model", name: "Test Model", context_window: 128000, input_types: ["text"], reasoning_levels: [] }],
+          key_ready: true,
+          is_default: true,
+        },
+      ],
+      channelsModels: async () => ["test-model"],
+      channelsProbeDraft: async () => ({ result: { ok: true, code: null, status: null, model_count: 1 }, models: ["test-model"] }),
+      channelsSave: async () => [],
+      channelsTest: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+      channelsTestDraft: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+      channelsSetDefault: async () => [],
+      channelsDelete: async () => [],
+      sessionsList: async () => [session],
+      sessionsCreate: async () => session,
+      sessionsDelete: async () => {},
+      sessionsRename: async (sid: string, title: string) => ({ ...session, session_id: sid, title }),
+      sessionsSetPinned: async () => session,
+      sessionsSetArchived: async () => session,
+      sessionsMove: async () => session,
+      sessionsExport: async () => ({ format: "markdown", content: "", filename: "export.md" }),
+      sessionsExportTo: async () => "/tmp/export.md",
+      workspacesList: async () => [],
+      workspacesCreate: async (name: string) => ({ workspace_id: "ws-1", name, folder: null }),
+      workspacesUpdate: async (workspaceId: string) => ({ workspace_id: workspaceId, name: "ws", folder: null }),
+      workspacesDelete: async () => {},
+      sessionTruncate: async (_sid: string, beforeSeq: number) => ({ session, cursor: Math.max(0, beforeSeq - 1), aoi_restored: false }),
+      send: async () => "run-1",
+      runCancel: async () => true,
+      stopAll: async () => ({ requested_at: "2026-12-20T05:00:00Z", cancelled_runs: [], cancelled_tasks: [], errors: [] }),
+      streamPoll: async (_sid: string, cursor: number) => ({ events: events.filter((e) => e.seq > cursor), cursor: events.length }),
+      planApprove: async () => {},
+      planReject: async () => {},
+      runsList: async () => [],
+      runsOpen: async () => ({ run_id: "run-1", session_id: session.session_id, status: "completed", started_at: "2026-12-20T05:00:00Z", ended_at: "2026-12-20T05:00:12Z", steps: [] }),
+      sessionWork: async () => [],
+      permissionModeGet: async () => ({ effective: "auto_approve" }),
+      permissionModeSet: async () => ({ effective: "auto_approve" }),
+      answerQuestion: async () => ({ ok: true, question_id: "q-1" }),
+      skillsList: async () => [],
+      pluginsList: async () => [],
+      mcpList: async () => [],
+    } as unknown as DesktopAgentBridge;
+
+    const nisarSource: SourceDescriptor = {
+      resource_id: nisarResourceId,
+      group_id: "nisar",
+      display_name_zh: "NISAR L 波段 SAR",
+      family: "sar",
+      search_mode: "sar",
+      filter_schema_id: null,
+      filter_schema_revision: null,
+      result_cap: 250,
+      accounts: ["earthdata"],
+      network_default: "direct",
+      availability: "available",
+      availability_reason_zh: null,
+    };
+    const s1Source: SourceDescriptor = {
+      ...nisarSource,
+      resource_id: s1ResourceId,
+      group_id: "sentinel-1",
+      display_name_zh: "Sentinel-1 SAR",
+    };
+
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      agent: agentBridge,
+      application: {
+        ...base.application,
+        getWorkingAoi: async () => ({
+          state: "working",
+          source_kind: "drawn",
+          geometry: WUHAN_GEO,
+          bbox: [WUHAN_BBOX.west, WUHAN_BBOX.south, WUHAN_BBOX.east, WUHAN_BBOX.north],
+          crs: "EPSG:4326",
+          display_name: "武汉市",
+        }),
+        setWorkingAoi: async (req: any) => ({
+          state: "working",
+          source_kind: req.source_kind,
+          geometry: req.geometry,
+          bbox: req.bbox,
+          crs: req.crs,
+          display_name: req.display_name,
+        }),
+        openGeodataQuery: async (req: Record<string, unknown>) => {
+          if (req.dataset !== "nisar_products") {
+            return base.application.openGeodataQuery(req as never);
+          }
+          return {
+            ok: true,
+            dataset: "nisar_products",
+            count: 1,
+            items: [
+              {
+                id: "NISAR_L2_PR_GSLC_002_BATCH_B_UPDATED",
+                title: "NISAR_L2_PR_GSLC_002_BATCH_B_UPDATED",
+                datetime: "2026-12-18T11:00:00Z",
+                product_level: "GSLC",
+                product_type: "GSLC",
+                release_tier: "validated",
+                short_name: "NISAR_L2_GSLC_V1",
+                collection_concept_id: "C3622236985-ASF",
+                href: "",
+                size_bytes: 12_000_000_000,
+                bbox: [WUHAN_BBOX.west, WUHAN_BBOX.south, WUHAN_BBOX.east, WUHAN_BBOX.north],
+              },
+            ],
+          };
+        },
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [s1Source, nisarSource],
+          sourceViews: async () => [
+            {
+              resource_id: nisarResourceId,
+              batch_id: "batch-nisar-b",
+              revision: 1,
+              item_count: 1,
+              searched_at: "2026-12-20T05:10:00Z",
+              pending_request_id: null,
+              last_error: null,
+            },
+          ],
+          batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => {
+            const row = requestedBatchId === "batch-nisar-a" ? nisarSceneA : nisarSceneB;
+            return {
+              batch_id: requestedBatchId,
+              revision: requestedRevision,
+              page,
+              page_size: pageSize,
+              total_count: 1,
+              items: [
+                {
+                  item_id: row.scene_id,
+                  provider_id: "asf",
+                  display_name: row.scene_id,
+                  acquisition_datetime: row.acquisition_datetime,
+                  footprint_geojson: WUHAN_GEO,
+                  metadata: {
+                    logical_dataset: "sar.nisar.l.rslc.provisional.v1",
+                    product_kind: "sar_scene",
+                    product_type: row.product_type,
+                    platform: "NISAR",
+                    beam_mode: "LSAR",
+                    polarization: "HH+HV",
+                    orbit_direction: "ASCENDING",
+                    path: 84,
+                    frame: 50,
+                    properties: {},
+                  },
+                  payload: {},
+                  asset_access: { expected_size_bytes: 12_000_000_000 },
+                  execution_policy: null,
+                },
+              ],
+              rows: [],
+            };
+          },
+          recordSourceViewBatch: async (req: any) => ({
+            persisted: true,
+            view: {
+              resource_id: req.resource_id,
+              batch_id: "batch-nisar-b-v2",
+              revision: 2,
+              item_count: req.candidates.length,
+              searched_at: "2026-12-20T06:00:00Z",
+              pending_request_id: null,
+              last_error: null,
+            },
+          }),
+        },
+      },
+    });
+
+    await setAgentSessionWorkspaceState(session.session_id, {
+      workingAoi: WUHAN_BBOX,
+      workingGeometry: WUHAN_GEO,
+      aoiLabel: "武汉市",
+      resourceId: nisarResourceId,
+      batchId: "batch-nisar-b",
+      scenes: [nisarSceneA, nisarSceneB],
+      batchTotalCount: 2,
+      batches: [
+        {
+          batchId: "batch-nisar-a",
+          resourceId: nisarResourceId,
+          revision: 1,
+          scenes: [nisarSceneA],
+          rowStates: new Map(),
+          totalCount: 1,
+          updatedAtMs: 1,
+        },
+        {
+          batchId: "batch-nisar-b",
+          resourceId: nisarResourceId,
+          revision: 1,
+          scenes: [nisarSceneB],
+          rowStates: new Map(),
+          totalCount: 1,
+          updatedAtMs: 2,
+        },
+      ],
+    });
+
+    window.location.hash = "#/agent";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(await waitFor(() => view.getByText(/NISAR 双产品检索/)));
+    await waitFor(() => {
+      const pill = view.queryByTestId("agent-context-batch-pill");
+      if (pill) fireEvent.click(pill);
+      assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+    });
+    fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+
+    // Both NISAR capsules A and B coexist in Map Workbench.
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("workbench-multi-source-capsule-batch-nisar-a") !== null);
+      assert.ok(view.queryByTestId("workbench-multi-source-capsule-batch-nisar-b") !== null);
+    });
+
+    // Switch away to Sentinel-1 and back to NISAR via the left-panel source selector:
+    // handleSelectSource loads batch-nisar-b via applyFirstBatchPage.
+    const sourceSelect = view.getByLabelText("来源") as HTMLSelectElement;
+    fireEvent.change(sourceSelect, { target: { value: s1ResourceId } });
+    await waitFor(() => assert.equal(sourceSelect.value, s1ResourceId));
+    fireEvent.change(sourceSelect, { target: { value: nisarResourceId } });
+
+    await waitFor(() => {
+      assert.ok(view.container.querySelector('[data-scene-id="NISAR_L2_PR_GSLC_001_BATCH_B"]') !== null);
+      const capA = view.getByTestId("workbench-multi-source-capsule-batch-nisar-a");
+      const capB = view.getByTestId("workbench-multi-source-capsule-batch-nisar-b");
+      assert.equal(capA.getAttribute("data-active"), "false");
+      assert.equal(capB.getAttribute("data-active"), "true");
+    });
+    assert.equal(
+      view.container.querySelectorAll('[data-testid="workbench-multi-source-capsule-batch-nisar-b"]').length,
+      1,
+      "must never leave duplicate batch-nisar-b capsules",
+    );
+
+    // Clicking capsule A proves A's original results were NEVER overwritten by B.
+    fireEvent.click(view.getByTestId("btn-select-multi-source-batch-nisar-a"));
+    await waitFor(() => {
+      assert.ok(view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_001_BATCH_A"]') !== null);
+    });
+
+    // Select capsule B and run a dedicated NISAR search update (persistOrRetireNonBatchSourceView):
+    // must update B -> batch-nisar-b-v2 while preserving A intact!
+    fireEvent.click(view.getByTestId("btn-select-multi-source-batch-nisar-b"));
+    await waitFor(() => {
+      assert.ok(view.container.querySelector('[data-scene-id="NISAR_L2_PR_GSLC_001_BATCH_B"]') !== null);
+    });
+    fireEvent.click(view.getByTestId("btn-start-search"));
+    await waitFor(() => {
+      assert.ok(view.container.querySelector('[data-scene-id="NISAR_L2_PR_GSLC_002_BATCH_B_UPDATED"]') !== null);
+      assert.ok(view.queryByTestId("workbench-multi-source-capsule-batch-nisar-a") !== null);
+      assert.ok(view.queryByTestId("workbench-multi-source-capsule-batch-nisar-b-v2") !== null);
+    });
+    fireEvent.click(view.getByTestId("btn-select-multi-source-batch-nisar-a"));
+    await waitFor(() => {
+      assert.ok(view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_001_BATCH_A"]') !== null);
+    });
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    HTMLElement.prototype.scrollTo = originalScrollTo;
+  }
 });
