@@ -26,7 +26,7 @@ use insar_acp::permission_bridge::{
     evaluate_permission, validate_selected_option, PendingPermissionGuard, PermissionDecision,
     PermissionEvaluationContext, PermissionMode,
 };
-use insar_acp::process::AcpProcessSpec;
+use insar_acp::process::{AcpKillHandle, AcpProcessSpec};
 use insar_acp::protocol::{
     is_question_request_method, AcpModelInfo, ContentBlock, McpServerConfig, NameValue,
     PermissionOptionKind, QuestionAnswerItem, QuestionItem, QuestionOption, QuestionRequestParams,
@@ -94,7 +94,7 @@ pub struct AcpDiscoveredAdapterDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcpInstallAdapterRequest {
     pub adapter_id: AcpAdapterId,
     #[serde(default)]
@@ -197,7 +197,7 @@ pub struct AcpSessionStartResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcpSessionSetModelRequest {
     pub session_id: String,
     pub model_id: String,
@@ -266,7 +266,17 @@ pub struct AcpQuestionEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpQuestionAnswerDto {
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub free_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcpRespondQuestionRequest {
     pub session_id: String,
     pub request_id: String,
@@ -277,7 +287,7 @@ pub struct AcpRespondQuestionRequest {
     #[serde(default)]
     pub free_text: Option<String>,
     #[serde(default)]
-    pub answers: Vec<QuestionAnswerItem>,
+    pub answers: Vec<AcpQuestionAnswerDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,7 +298,7 @@ pub enum AcpResumeMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AcpSessionResumeRequest {
     pub history_session_id: String,
     #[serde(default)]
@@ -468,14 +478,25 @@ impl AcpEventSink for TauriAcpEventSink {
 // Session State & Pending Permission / Question Bridges
 // ---------------------------------------------------------------------------
 
+const MAX_QUESTION_FREE_TEXT_BYTES: usize = 8 * 1024;
+
 struct PendingQuestionGuard {
     tx: Option<tokio::sync::oneshot::Sender<QuestionResponse>>,
+    params: QuestionRequestParams,
 }
 
 impl PendingQuestionGuard {
-    fn new() -> (Self, tokio::sync::oneshot::Receiver<QuestionResponse>) {
+    fn new(
+        params: QuestionRequestParams,
+    ) -> (Self, tokio::sync::oneshot::Receiver<QuestionResponse>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self { tx: Some(tx) }, rx)
+        (
+            Self {
+                tx: Some(tx),
+                params,
+            },
+            rx,
+        )
     }
 
     fn resolve(mut self, response: QuestionResponse) {
@@ -490,6 +511,16 @@ impl Drop for PendingQuestionGuard {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(QuestionResponse::cancelled());
         }
+    }
+}
+
+struct PromptCleanupGuard {
+    session: Arc<AcpActiveSession>,
+}
+
+impl Drop for PromptCleanupGuard {
+    fn drop(&mut self) {
+        self.session.cancel_pending_interactions();
     }
 }
 
@@ -553,6 +584,7 @@ struct AcpActiveSession {
     closed: Arc<AtomicBool>,
     pending_permissions: Arc<StdMutex<HashMap<String, PendingPermissionEntry>>>,
     pending_questions: Arc<StdMutex<HashMap<String, PendingQuestionGuard>>>,
+    model_lock: AsyncMutex<()>,
     model_state: Arc<StdMutex<SessionModelState>>,
     stream_buf: Arc<StdMutex<StreamHistoryBuffer>>,
     history_store: Option<Arc<AcpHistoryStore>>,
@@ -567,6 +599,42 @@ impl AcpActiveSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         buf.flush(self.history_store.as_deref(), &self.history_session_id);
+    }
+
+    /// Cancels all pending `ask_user` / `request_permission` / MCP confirm
+    /// waiters and flushes any buffered streaming history chunks without
+    /// marking the session closed.
+    fn cancel_pending_interactions(&self) {
+        let drained_perms: Vec<PendingPermissionEntry> = {
+            let mut map = self
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let drained_questions: Vec<PendingQuestionGuard> = {
+            let mut map = self
+                .pending_questions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, v)| v).collect()
+        };
+        self.flush_stream_history();
+        for entry in drained_perms {
+            match entry {
+                PendingPermissionEntry::Acp { guard, .. } => {
+                    guard.resolve(RequestPermissionResponse::cancelled());
+                }
+                PendingPermissionEntry::Mcp { tx } => {
+                    let _ = tx.send(McpConfirmOutcome::Rejected {
+                        reason: "ACP turn cancelled".to_string(),
+                    });
+                }
+            }
+        }
+        for q in drained_questions {
+            q.resolve(QuestionResponse::cancelled());
+        }
     }
 
     fn abort_background_tasks(&self) {
@@ -642,6 +710,10 @@ pub struct AcpSessionManager {
     probed_launches: StdMutex<HashMap<AcpAdapterId, (PathBuf, Vec<String>)>>,
     /// Optional persistent conversation history store (`<app_data_dir>/v3/acp_history/`).
     history_store: StdMutex<Option<Arc<AcpHistoryStore>>>,
+    /// Serializes adapter installation so parallel `npm install -g` runs cannot collide.
+    install_lock: AsyncMutex<()>,
+    /// Tracks active installer process-tree kill handle for synchronous app teardown.
+    active_install_kill: Arc<StdMutex<Option<AcpKillHandle>>>,
 }
 
 impl Default for AcpSessionManager {
@@ -657,6 +729,8 @@ impl AcpSessionManager {
             sync_registry: StdMutex::new(HashMap::new()),
             probed_launches: StdMutex::new(HashMap::new()),
             history_store: StdMutex::new(None),
+            install_lock: AsyncMutex::new(()),
+            active_install_kill: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -719,17 +793,33 @@ impl AcpSessionManager {
         req: AcpInstallAdapterRequest,
         sink: Arc<dyn AcpEventSink>,
     ) -> Result<AcpInstallAdapterResponse, String> {
+        let _install_guard = self.install_lock.lock().await;
         let search_dirs = current_search_dirs();
         let path_override = join_search_dirs_as_path(&search_dirs);
         let mut options = InstallOptions::with_search_dirs(search_dirs, path_override);
         options.requested_package = req.package_name;
         options.timeout = clamp_install_timeout(req.timeout_ms);
+        options.kill_handle_slot = Some(Arc::clone(&self.active_install_kill));
 
         let result = install_builtin_adapter(req.adapter_id, &options, |ev| {
             sink.emit_install_progress(ev);
         })
         .await
         .map_err(|e| format!("ACP adapter install failed: {e}"))?;
+
+        if result.exit_code != 0 {
+            let detail = if !result.stderr_tail.trim().is_empty() {
+                result.stderr_tail.trim()
+            } else if !result.stdout_tail.trim().is_empty() {
+                result.stdout_tail.trim()
+            } else {
+                "npm exited with non-zero status"
+            };
+            return Err(format!(
+                "npm install for '{}' exited with code {}: {detail}",
+                result.package_name, result.exit_code
+            ));
+        }
 
         // Invalidate cached probe launch so subsequent start/probe uses newly installed binary.
         self.probed_launches
@@ -1102,6 +1192,7 @@ impl AcpSessionManager {
             closed: closed_flag,
             pending_permissions,
             pending_questions,
+            model_lock: AsyncMutex::new(()),
             model_state,
             stream_buf,
             history_store: history_store.clone(),
@@ -1147,6 +1238,8 @@ impl AcpSessionManager {
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
 
+        // Flush any buffered chunks from a previous turn before recording the new user prompt.
+        session.flush_stream_history();
         if let Some(store) = session.history_store.as_deref() {
             let _ = store.append_event(
                 &session.history_session_id,
@@ -1155,6 +1248,12 @@ impl AcpSessionManager {
                 None,
             );
         }
+
+        // Ensures pending questions/permissions are drained and stream_buf is flushed
+        // on Ok, Err, or task cancellation.
+        let _cleanup = PromptCleanupGuard {
+            session: Arc::clone(&session),
+        };
 
         let resp = session
             .client
@@ -1188,6 +1287,10 @@ impl AcpSessionManager {
             map.get(&req.session_id).cloned()
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
+
+        // Serialize per-session model switches so out-of-order responses cannot
+        // overwrite newer model state or persisted history.
+        let _model_guard = session.model_lock.lock().await;
 
         let resp = session
             .client
@@ -1240,25 +1343,42 @@ impl AcpSessionManager {
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
 
+        // Validate BEFORE removing the guard so invalid replies do not drop the
+        // guard and accidentally cancel the live question.
         let guard = {
             let mut map = session
                 .pending_questions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(&req.request_id)
-        }
-        .ok_or_else(|| {
-            format!(
-                "pending question '{}' not found for session '{}'",
-                req.request_id, req.session_id
-            )
-        })?;
+            let Some(pending) = map.get(&req.request_id) else {
+                return Err(format!(
+                    "pending question '{}' not found for session '{}'",
+                    req.request_id, req.session_id
+                ));
+            };
+            validate_question_response(&pending.params, &req)?;
+            map.remove(&req.request_id).ok_or_else(|| {
+                format!(
+                    "pending question '{}' not found for session '{}'",
+                    req.request_id, req.session_id
+                )
+            })?
+        };
 
+        let wire_answers: Vec<QuestionAnswerItem> = req
+            .answers
+            .iter()
+            .map(|a| QuestionAnswerItem {
+                question_id: a.question_id.clone(),
+                selected_option_ids: a.selected_option_ids.clone(),
+                free_text: a.free_text.clone(),
+            })
+            .collect();
         let response = QuestionResponse {
             cancelled: req.cancelled,
             selected_option_ids: req.selected_option_ids.clone(),
             free_text: req.free_text.clone(),
-            answers: req.answers.clone(),
+            answers: wire_answers,
         };
         if let Some(store) = session.history_store.as_deref() {
             let summary = if req.cancelled {
@@ -1302,6 +1422,20 @@ impl AcpSessionManager {
             .history_store()
             .ok_or_else(|| "ACP history store is not initialized".to_string())?;
         let history = store.load(&req.history_session_id)?;
+
+        // Guard against duplicate concurrent sessions bound to the same history record.
+        {
+            let map = self.sessions.lock().await;
+            if map
+                .values()
+                .any(|s| s.history_session_id == req.history_session_id)
+            {
+                return Err(format!(
+                    "ACP history session '{}' is already active",
+                    req.history_session_id
+                ));
+            }
+        }
 
         let read_only = |reason: String, hist: AcpHistorySessionRecord| AcpSessionResumeResponse {
             mode: AcpResumeMode::ReadOnlyTranscript,
@@ -1355,7 +1489,7 @@ impl AcpSessionManager {
         proc_spec.cwd = Some(validated_ws.clone());
         proc_spec.path_override = join_search_dirs_as_path(&search_dirs);
 
-        let (mut client, update_rx, inbound_rx) = match AcpClient::spawn(&proc_spec) {
+        let (mut client, mut update_rx, inbound_rx) = match AcpClient::spawn(&proc_spec) {
             Ok(t) => t,
             Err(e) => return Ok(read_only(format!("spawn_failed: {e}"), history)),
         };
@@ -1432,12 +1566,35 @@ impl AcpSessionManager {
             .session_id
             .clone()
             .unwrap_or_else(|| remote_session_id.clone());
-        let initial_models = load_resp
-            .normalized_models()
-            .unwrap_or_else(|| SessionModelState {
-                current_model_id: history.metadata.model_id.clone(),
-                available_models: Vec::new(),
-            });
+        let mut initial_models =
+            load_resp
+                .normalized_models()
+                .unwrap_or_else(|| SessionModelState {
+                    current_model_id: history.metadata.model_id.clone(),
+                    available_models: Vec::new(),
+                });
+
+        // Drain historical `session/load` replay notifications before spawning
+        // `update_task` so replayed chunks never duplicate persisted history or
+        // emit ghost live deltas. Apply only metadata updates (`CurrentModelUpdate`).
+        while let Ok(notif) = update_rx.try_recv() {
+            if notif.session_id != agent_session_id {
+                continue;
+            }
+            if let SessionUpdate::CurrentModelUpdate {
+                current_model_id,
+                available_models,
+            } = notif.update
+            {
+                if current_model_id.is_some() {
+                    initial_models.current_model_id = current_model_id;
+                }
+                if !available_models.is_empty() {
+                    initial_models.available_models = available_models;
+                }
+            }
+        }
+
         let model_state = Arc::new(StdMutex::new(initial_models.clone()));
         let history_session_id = history.metadata.id.clone();
 
@@ -1478,6 +1635,7 @@ impl AcpSessionManager {
             closed: closed_flag,
             pending_permissions,
             pending_questions,
+            model_lock: AsyncMutex::new(()),
             model_state,
             stream_buf,
             history_store: self.history_store(),
@@ -1525,6 +1683,11 @@ impl AcpSessionManager {
             map.get(&req.session_id).cloned()
         }
         .ok_or_else(|| format!("ACP session '{}' not found", req.session_id))?;
+
+        // Unblock any pending `ask_user` / `request_permission` / MCP confirm waiters
+        // BEFORE sending `session/cancel` so the agent can exit the turn cleanly
+        // instead of stalling until CANCEL_TIMEOUT kills the child process tree.
+        session.cancel_pending_interactions();
 
         session
             .client
@@ -1630,6 +1793,14 @@ impl AcpSessionManager {
     /// permissions, shuts down MCP loopback servers, and kills every active child
     /// process group/tree synchronously before process exit.
     pub fn shutdown_all(&self) {
+        if let Some(kill_handle) = self
+            .active_install_kill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            kill_handle.kill_process_tree_sync();
+        }
         let sessions: Vec<Arc<AcpActiveSession>> = self
             .sync_registry
             .lock()
@@ -1957,18 +2128,29 @@ fn spawn_session_background_tasks(ctx: SessionTaskContext) -> (JoinHandle<()>, J
                         continue;
                     }
                 };
+                if params
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| s != agent_sid_in)
+                    || params.validate().is_err()
+                {
+                    let _ = client_in
+                        .respond_question(inbound.id, &QuestionResponse::cancelled())
+                        .await;
+                    continue;
+                }
                 stream_buf_in
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .flush(history_in.as_deref(), &hist_id_in);
-                let req_id = params.request_id.clone().unwrap_or_else(|| {
-                    format!(
-                        "acp-q-{}-{}",
-                        sid_in,
-                        QUESTION_SEQ.fetch_add(1, Ordering::Relaxed)
-                    )
-                });
-                let (guard, rx) = PendingQuestionGuard::new();
+                // Always mint a host-authoritative unique request ID so untrusted or
+                // duplicate child `params.request_id` values can never clobber an active question.
+                let req_id = format!(
+                    "acp-q-{}-{}",
+                    sid_in,
+                    QUESTION_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                let (guard, rx) = PendingQuestionGuard::new(params.clone());
                 {
                     let mut map = pending_q
                         .lock()
@@ -2019,6 +2201,12 @@ fn spawn_session_background_tasks(ctx: SessionTaskContext) -> (JoinHandle<()>, J
                     continue;
                 }
             };
+            if params.session_id != agent_sid_in {
+                let _ = client_in
+                    .respond_permission(inbound.id, &RequestPermissionResponse::cancelled())
+                    .await;
+                continue;
+            }
             let perm_ctx = PermissionEvaluationContext {
                 workspace_root: ws_perm.clone(),
                 zone_r_roots: zone_r_perm.clone(),
@@ -2103,9 +2291,100 @@ fn spawn_session_background_tasks(ctx: SessionTaskContext) -> (JoinHandle<()>, J
                 }
             }
         }
+        // Drain any orphaned waiters when the child inbound channel closes.
+        let drained_perms: Vec<PendingPermissionEntry> = pending_perm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        let drained_q: Vec<PendingQuestionGuard> = pending_q
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for entry in drained_perms {
+            match entry {
+                PendingPermissionEntry::Acp { guard, .. } => {
+                    guard.resolve(RequestPermissionResponse::cancelled());
+                }
+                PendingPermissionEntry::Mcp { tx } => {
+                    let _ = tx.send(McpConfirmOutcome::Rejected {
+                        reason: "ACP agent disconnected".to_string(),
+                    });
+                }
+            }
+        }
+        for q in drained_q {
+            q.resolve(QuestionResponse::cancelled());
+        }
     });
 
     (update_task, inbound_task)
+}
+
+fn validate_single_question_answer(
+    options: &[QuestionOption],
+    multi_select: bool,
+    allow_free_text: bool,
+    selected_option_ids: &[String],
+    free_text: Option<&str>,
+) -> Result<(), String> {
+    if !multi_select && selected_option_ids.len() > 1 {
+        return Err("multiple option selections are not allowed for this question".to_owned());
+    }
+    let valid_ids: std::collections::HashSet<&str> =
+        options.iter().map(|o| o.id.as_str()).collect();
+    for sel in selected_option_ids {
+        if !valid_ids.contains(sel.as_str()) {
+            return Err(format!("unknown question option id '{sel}'"));
+        }
+    }
+    if let Some(text) = free_text {
+        if text.len() > MAX_QUESTION_FREE_TEXT_BYTES {
+            return Err("question free_text exceeds maximum allowed length".to_owned());
+        }
+        if !text.trim().is_empty() && !allow_free_text {
+            return Err("free-text answer is not allowed for this question".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn validate_question_response(
+    params: &QuestionRequestParams,
+    req: &AcpRespondQuestionRequest,
+) -> Result<(), String> {
+    if req.cancelled {
+        return Ok(());
+    }
+    if params.questions.is_empty() {
+        validate_single_question_answer(
+            &params.options,
+            params.multi_select,
+            params.allow_free_text,
+            &req.selected_option_ids,
+            req.free_text.as_deref(),
+        )?;
+        if !req.answers.is_empty() {
+            return Err("answers list is only valid for multi-question prompts".to_owned());
+        }
+        return Ok(());
+    }
+    for ans in &req.answers {
+        let Some(item) = params.questions.iter().find(|q| q.id == ans.question_id) else {
+            return Err(format!("unknown question id '{}'", ans.question_id));
+        };
+        validate_single_question_answer(
+            &item.options,
+            item.multi_select,
+            item.allow_free_text,
+            &ans.selected_option_ids,
+            ans.free_text.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 fn select_permission_response(
@@ -2409,20 +2688,43 @@ fn escape_toml_basic_string(value: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) <= 0x1F || (c as u32) == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
             c => out.push(c),
         }
     }
     out
 }
 
+fn is_windows_style_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.contains('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
 fn quote_cli_arg(value: &str) -> String {
-    if !value.is_empty()
+    if cfg!(windows) || is_windows_style_path(value) {
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        {
+            value.to_owned()
+        } else {
+            format!("\"{}\"", value.replace('"', "\\\""))
+        }
+    } else if !value.is_empty()
         && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'\\')
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
         })
     {
         value.to_owned()
@@ -2474,11 +2776,12 @@ pub fn build_external_mcp_configs(
     );
 
     let quoted_cmd = quote_cli_arg(&cli.path);
+    let quoted_env = format!("\"{token_env}={EXTERNAL_MCP_TOKEN_PLACEHOLDER}\"");
     let codex_cli_command = format!(
-        "codex mcp add {MCP_SERVER_NAME} --env {token_env}={EXTERNAL_MCP_TOKEN_PLACEHOLDER} -- {quoted_cmd} mcp-bridge --port {port_str}"
+        "codex mcp add {MCP_SERVER_NAME} --env {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
     );
     let claude_code_command = format!(
-        "claude mcp add {MCP_SERVER_NAME} -e {token_env}={EXTERNAL_MCP_TOKEN_PLACEHOLDER} -- {quoted_cmd} mcp-bridge --port {port_str}"
+        "claude mcp add {MCP_SERVER_NAME} -e {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
     );
 
     let mut notes = vec![format!(
@@ -3318,6 +3621,111 @@ for raw in sys.stdin:
         );
     }
 
+    fn assert_valid_toml_basic_string_snippet(toml_text: &str) {
+        for raw_line in toml_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                assert!(line.ends_with(']'), "unclosed TOML table header: {line}");
+                continue;
+            }
+            let (_, rhs) = line
+                .split_once('=')
+                .unwrap_or_else(|| panic!("invalid TOML assignment: {line}"));
+            let rhs = rhs.trim();
+            if let Some(inner) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    assert!(
+                        (c as u32) >= 0x20 && (c as u32) != 0x7F,
+                        "unescaped control char in TOML string: {inner:?}"
+                    );
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') => {}
+                            Some('u') => {
+                                for _ in 0..4 {
+                                    let h = chars.next().expect("short \\u escape");
+                                    assert!(h.is_ascii_hexdigit(), "bad hex escape: {h}");
+                                }
+                            }
+                            other => panic!("invalid TOML escape: {other:?}"),
+                        }
+                    }
+                }
+            } else {
+                assert!(
+                    rhs.starts_with('[') && rhs.ends_with(']'),
+                    "unexpected TOML value: {rhs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_ipc_requests_deny_unknown_fields_and_validate_question_answers() {
+        assert!(serde_json::from_value::<AcpInstallAdapterRequest>(json!({
+            "adapterId": "gemini_cli",
+            "package": "@google/gemini-cli"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpSessionSetModelRequest>(json!({
+            "sessionId": "s1",
+            "modelId": "m1",
+            "extra": true
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpRespondQuestionRequest>(json!({
+            "sessionId": "s1",
+            "requestId": "q1",
+            "optionIds": ["asc"]
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpSessionResumeRequest>(json!({
+            "historySessionId": "h1",
+            "unknownFlag": true
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AcpQuestionAnswerDto>(json!({
+            "questionId": "q1",
+            "selected": ["asc"]
+        }))
+        .is_err());
+
+        let params = QuestionRequestParams {
+            prompt: "Pick pass".into(),
+            multi_select: false,
+            allow_free_text: false,
+            options: vec![
+                QuestionOption {
+                    id: "asc".into(),
+                    label: "Ascending".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    id: "desc".into(),
+                    label: "Descending".into(),
+                    description: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mk = |sel: Vec<&str>, ft: Option<&str>| AcpRespondQuestionRequest {
+            session_id: "s1".into(),
+            request_id: "q1".into(),
+            cancelled: false,
+            selected_option_ids: sel.into_iter().map(str::to_owned).collect(),
+            free_text: ft.map(str::to_owned),
+            answers: vec![],
+        };
+        assert!(validate_question_response(&params, &mk(vec!["asc"], None)).is_ok());
+        assert!(validate_question_response(&params, &mk(vec!["unknown"], None)).is_err());
+        assert!(validate_question_response(&params, &mk(vec!["asc", "desc"], None)).is_err());
+        assert!(validate_question_response(&params, &mk(vec![], Some("custom"))).is_err());
+    }
+
     #[test]
     fn external_mcp_config_generates_all_five_valid_formats_without_secrets() {
         let cli = EostageCliResolution {
@@ -3347,6 +3755,7 @@ for raw in sys.stdin:
         }
 
         // Validate Codex CLI TOML structure and Windows path escaping.
+        assert_valid_toml_basic_string_snippet(&cfg.codex_cli_toml);
         assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs]"));
         assert!(cfg
             .codex_cli_toml
@@ -3357,12 +3766,12 @@ for raw in sys.stdin:
         assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs.env]"));
         assert!(cfg
             .codex_cli_command
-            .starts_with("codex mcp add eostage-rs"));
+            .contains("--env \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
         assert!(cfg
             .claude_code_command
-            .starts_with("claude mcp add eostage-rs"));
+            .contains("-e \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
 
-        // Verify Windows backslashes are properly escaped in TOML.
+        // Verify Windows backslashes are properly escaped in TOML and double-quoted in CLI commands.
         let win_cli = EostageCliResolution {
             path: r"C:\Program Files\EOStage\eostage-cli.exe".to_owned(),
             found: true,
@@ -3370,13 +3779,35 @@ for raw in sys.stdin:
         };
         let win_cfg = build_external_mcp_configs(&win_cli, None);
         assert!(win_cfg.uses_placeholder_port);
+        assert_valid_toml_basic_string_snippet(&win_cfg.codex_cli_toml);
         assert!(win_cfg
             .codex_cli_toml
             .contains(r#"command = "C:\\Program Files\\EOStage\\eostage-cli.exe""#));
+        assert!(win_cfg
+            .codex_cli_command
+            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
+        assert!(win_cfg
+            .claude_code_command
+            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
+        assert!(!win_cfg.codex_cli_command.contains("'C:\\Program Files"));
         let parsed_win: Value = serde_json::from_str(&win_cfg.cursor_json).unwrap();
         assert_eq!(
             parsed_win["mcpServers"][MCP_SERVER_NAME]["command"],
             r"C:\Program Files\EOStage\eostage-cli.exe"
+        );
+
+        // Verify TOML control character escaping (\b, \f, NUL, ESC, DEL).
+        let esc = escape_toml_basic_string("a\u{0008}\u{000C}\u{0000}\u{001B}\u{007F}z");
+        assert_eq!(esc, r"a\b\f\u0000\u001B\u007Fz");
+        assert_valid_toml_basic_string_snippet(&format!("command = \"{esc}\"\n"));
+        // Verify Windows paths without spaces are still double-quoted, and POSIX metachars single-quoted.
+        assert_eq!(
+            quote_cli_arg(r"C:\EOStage\eostage-cli.exe"),
+            r#""C:\EOStage\eostage-cli.exe""#
+        );
+        assert_eq!(
+            quote_cli_arg("/opt/foo$bar/eostage-cli"),
+            "'/opt/foo$bar/eostage-cli'"
         );
     }
 
@@ -3456,6 +3887,30 @@ while True:
             "result": {"currentModelId": params.get("modelId")}
         })
     elif method == "session/load":
+        # Replay historical chunk + model update before returning session/load result.
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": params.get("sessionId"),
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "REPLAYED_DUPLICATE"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": params.get("sessionId"),
+                "update": {
+                    "sessionUpdate": "current_model_update",
+                    "currentModelId": "replay-model",
+                    "availableModels": [{"modelId": "replay-model", "name": "Replay Model"}]
+                }
+            }
+        })
         send({
             "jsonrpc": "2.0",
             "id": mid,
@@ -3466,12 +3921,44 @@ while True:
             }
         })
     elif method == "session/prompt":
+        prompt_text = ""
+        for blk in params.get("prompt") or []:
+            if blk.get("type") == "text":
+                prompt_text += blk.get("text", "")
+        if "CANCEL_ME" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "session/ask_user",
+                "params": {
+                    "sessionId": session_id,
+                    "requestId": "dup-id",
+                    "prompt": "Wait for cancel",
+                    "options": [{"id": "yes", "label": "Yes"}]
+                }
+            })
+            reply = None
+            while True:
+                msg_in = recv()
+                if msg_in is None:
+                    break
+                if msg_in.get("id") == 902:
+                    reply = msg_in
+                    break
+            cancelled = bool(reply and (reply.get("result") or {}).get("cancelled"))
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"stopReason": "cancelled" if cancelled else "unexpected"}
+            })
+            continue
         send({
             "jsonrpc": "2.0",
             "id": 901,
             "method": "session/ask_user",
             "params": {
                 "sessionId": session_id,
+                "requestId": "dup-id",
                 "title": "Orbit preference",
                 "prompt": "Pick pass direction",
                 "options": [
@@ -3607,7 +4094,9 @@ while True:
             .iter()
             .any(|e| e.kind == AcpHistoryEventKind::Conclusion && e.text == "end_turn"));
 
-        // Resume via session/load succeeds.
+        // Resume via session/load succeeds, drains replayed historical chunks, and applies model update.
+        let events_before_resume = loaded.events.len();
+        let updates_before_resume = sink.updates.lock().unwrap().len();
         let resumed = manager
             .resume_session_with_backend(
                 AcpSessionResumeRequest {
@@ -3632,6 +4121,88 @@ while True:
         assert!(!resumed.new_session_required);
         let resumed_sess = resumed.session.expect("live resumed session");
         assert_eq!(resumed_sess.agent_session_id, "remote-a4a-1");
+        assert_eq!(
+            resumed_sess.current_model_id.as_deref(),
+            Some("replay-model")
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_resume = store.load(&hist_id).expect("reload after resume");
+        assert_eq!(
+            after_resume.events.len(),
+            events_before_resume,
+            "replayed session/load chunks must not duplicate history"
+        );
+        assert_eq!(
+            sink.updates.lock().unwrap().len(),
+            updates_before_resume,
+            "replayed session/load chunks must not re-emit live updates"
+        );
+
+        // Duplicate concurrent resume on the same history_session_id must be rejected.
+        let dup_err = manager
+            .resume_session_with_backend(
+                AcpSessionResumeRequest {
+                    history_session_id: hist_id.clone(),
+                    permission_mode: PermissionMode::ConfirmChanges,
+                    custom_executable: Some(which_python(python_bin).display().to_string()),
+                    custom_args: vec![script_path.display().to_string()],
+                    inject_builtin_mcp: false,
+                },
+                vec![],
+                sink.clone(),
+                |ws_root, confirm| {
+                    Arc::new(E2eMockBackend {
+                        workspace_root: ws_root,
+                        confirm,
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(dup_err.contains("already active"), "unexpected: {dup_err}");
+
+        // P0-2 regression: cancel unblocks a parked ask_user question without killing the session.
+        let mgr_cancel = Arc::clone(&manager);
+        let sink_cancel = Arc::clone(&sink);
+        let sid_cancel = resumed_sess.session_id.clone();
+        let q_before_cancel = sink.questions.lock().unwrap().len();
+        let canceller = tokio::spawn(async move {
+            for _ in 0..200 {
+                if sink_cancel.questions.lock().unwrap().len() > q_before_cancel {
+                    let q_req_id = sink_cancel
+                        .questions
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .request_id
+                        .clone();
+                    assert!(
+                        q_req_id.starts_with("acp-q-"),
+                        "host must mint authoritative request_id, got {q_req_id}"
+                    );
+                    mgr_cancel
+                        .cancel(AcpSessionCancelRequest {
+                            session_id: sid_cancel,
+                        })
+                        .await
+                        .expect("cancel must succeed without killing child");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for parked question before cancel");
+        });
+        let cancel_prompt_resp = manager
+            .prompt(AcpSessionPromptRequest {
+                session_id: resumed_sess.session_id.clone(),
+                text: "CANCEL_ME".to_owned(),
+            })
+            .await
+            .expect("cancelled prompt should return cleanly");
+        canceller.await.unwrap();
+        assert_eq!(cancel_prompt_resp.stop_reason, "cancelled");
 
         // History entry without loadSession falls back cleanly to read_only_transcript.
         store

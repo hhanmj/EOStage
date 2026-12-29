@@ -531,24 +531,56 @@ pub fn is_question_request_method(method: &str) -> bool {
     )
 }
 
-/// Typed high-level ACP event wrapper surfaced to hosts and UI bridges.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AcpEvent {
-    SessionUpdate {
-        session_id: String,
-        update: SessionUpdate,
-    },
-    ModelsChanged {
-        session_id: String,
-        models: SessionModelState,
-    },
-    Question {
-        session_id: String,
-        request_id: String,
-        expects_response: bool,
-        question: QuestionRequestParams,
-    },
+fn validate_question_options(
+    options: &[QuestionOption],
+    allow_free_text: bool,
+) -> Result<(), String> {
+    if !allow_free_text && options.is_empty() {
+        return Err("question has no selectable options and free text is disabled".to_owned());
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for opt in options {
+        let id = opt.id.trim();
+        let label = opt.label.trim();
+        if id.is_empty() {
+            return Err("question option id must not be empty".to_owned());
+        }
+        if label.is_empty() {
+            return Err(format!("question option '{id}' label must not be empty"));
+        }
+        if !seen_ids.insert(id) {
+            return Err(format!("duplicate question option id '{id}'"));
+        }
+    }
+    Ok(())
+}
+
+impl QuestionRequestParams {
+    /// Validates structural soundness and answerability of an inbound question payload.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.prompt.trim().is_empty() && self.questions.is_empty() {
+            return Err("question payload requires non-empty prompt or questions".to_owned());
+        }
+        if self.questions.is_empty() {
+            validate_question_options(&self.options, self.allow_free_text)?;
+        } else {
+            let mut seen_q = std::collections::HashSet::new();
+            for item in &self.questions {
+                let qid = item.id.trim();
+                if qid.is_empty() {
+                    return Err("question item id must not be empty".to_owned());
+                }
+                if !seen_q.insert(qid) {
+                    return Err(format!("duplicate question item id '{qid}'"));
+                }
+                if item.question.trim().is_empty() {
+                    return Err(format!("question item '{qid}' text must not be empty"));
+                }
+                validate_question_options(&item.options, item.allow_free_text)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -978,19 +1010,30 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        let ev = AcpEvent::Question {
-            session_id: "s1".into(),
-            request_id: "q-1".into(),
-            expects_response: true,
-            question: QuestionRequestParams {
-                prompt: "Pick DEM".into(),
-                ..Default::default()
-            },
-        };
-        let encoded = serde_json::to_value(&ev).unwrap();
-        assert_eq!(encoded["kind"], "question");
         assert!(is_question_request_method("session/ask_user"));
         assert!(is_question_request_method("ask_user_question"));
         assert!(!is_question_request_method("session/cancel"));
+
+        let valid_q = QuestionRequestParams {
+            prompt: "Pick DEM".into(),
+            options: vec![QuestionOption {
+                id: "cop30".into(),
+                label: "Copernicus 30m".into(),
+                description: None,
+            }],
+            allow_free_text: false,
+            ..Default::default()
+        };
+        assert!(valid_q.validate().is_ok());
+
+        let empty_q = QuestionRequestParams::default();
+        assert!(empty_q.validate().is_err());
+
+        let unanswerable = QuestionRequestParams {
+            prompt: "Pick something".into(),
+            allow_free_text: false,
+            ..Default::default()
+        };
+        assert!(unanswerable.validate().is_err());
     }
 }

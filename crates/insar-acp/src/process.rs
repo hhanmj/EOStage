@@ -157,6 +157,12 @@ impl AcpChildGuard {
         ))
     }
 
+    pub async fn wait_status(&mut self) -> AcpResult<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
     /// Synchronously force-kills the child process tree and attempts a
     /// non-blocking reap.
     pub fn terminate_immediately(&mut self) {

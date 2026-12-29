@@ -822,10 +822,13 @@ fn permission_matrix_confinement_raw_input_redaction_and_windows_shim() {
     for d in [&safe_bin, &nm_bin, &ww_bin] {
         std::fs::create_dir_all(d).expect("mkdir");
     }
-    std::fs::write(safe_bin.join("claude"), "#!/bin/sh\n").expect("claude");
+    let claude_mock = safe_bin.join("claude");
+    std::fs::write(&claude_mock, "#!/bin/sh\n").expect("claude");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude_mock, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod claude");
         std::fs::set_permissions(&ww_bin, std::fs::Permissions::from_mode(0o777)).expect("chmod");
         let ok_exe = safe_bin.join("my-agent");
         std::fs::write(&ok_exe, "#!/bin/sh\n").expect("my-agent");

@@ -2,16 +2,19 @@
 //!
 //! Security & durability guarantees:
 //! - Strict session ID allowlist (`[A-Za-z0-9_-]{1,96}`) to prevent path traversal.
-//! - Rejects symlinks on the history root and individual session files.
-//! - Atomic temp-file + `sync_all()` + rename writes with Unix `0700` dir / `0600` file modes.
-//! - Bounded events (`MAX_HISTORY_EVENTS_PER_SESSION`), bounded text size, and bounded
-//!   serialized file size (`MAX_HISTORY_FILE_BYTES`).
+//! - Rejects symlinks across all ancestor components (including `<app_data_dir>/v3`)
+//!   and individual session files, opening files with `O_NOFOLLOW` on Unix.
+//! - Atomic temp-file + `sync_all()` + rename writes with enforced Unix `0700` dir /
+//!   `0600` file modes (permission errors fail closed).
+//! - Bounded reads (`take(MAX_HISTORY_FILE_BYTES + 1)` + fd size check BEFORE allocation),
+//!   bounded events (`MAX_HISTORY_EVENTS_PER_SESSION`), bounded text size, and bounded
+//!   per-event metadata (`MAX_HISTORY_EVENT_METADATA_BYTES`).
 //! - Redacts sensitive text and strips secret-like metadata keys before persisting.
-//! - Resilient `list()`: skips unreadable/corrupted files without failing the entire listing.
+//! - Resilient `list()`: skips unreadable/corrupted/oversized files without failing listing.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,11 +22,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use insar_acp::adapters::AcpAdapterId;
 use insar_acp::transport::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub const ACP_HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY_EVENTS_PER_SESSION: usize = 2_000;
 pub const MAX_HISTORY_EVENT_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_HISTORY_EVENT_METADATA_BYTES: usize = 16 * 1024;
 pub const MAX_HISTORY_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HISTORY_LIST_LIMIT: usize = 200;
 pub const DEFAULT_HISTORY_LIST_LIMIT: usize = 50;
@@ -196,6 +200,16 @@ fn sanitize_metadata_value(val: &Value) -> Value {
     }
 }
 
+fn sanitize_and_bound_metadata(val: &Value) -> Value {
+    let sanitized = sanitize_metadata_value(val);
+    let byte_len = serde_json::to_vec(&sanitized).map_or(usize::MAX, |v| v.len());
+    if byte_len > MAX_HISTORY_EVENT_METADATA_BYTES {
+        json!({ "truncated": true })
+    } else {
+        sanitized
+    }
+}
+
 fn sanitize_event_text(text: &str) -> String {
     let redacted = redact_sensitive_text(text);
     truncate_utf8_bytes(&redacted, MAX_HISTORY_EVENT_TEXT_BYTES)
@@ -211,23 +225,74 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    reject_symlink(dir)?;
-    fs::create_dir_all(dir).map_err(|e| format!("failed to create ACP history dir: {e}"))?;
-    reject_symlink(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+/// Checks every path component under `base` (when present) or across `path` for symlinks.
+fn ensure_no_symlink_ancestors(path: &Path, base: Option<&Path>) -> Result<(), String> {
+    if let Some(root) = base {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| "ACP history path escaped app_data_dir".to_owned())?;
+        let mut cur = root.to_path_buf();
+        reject_symlink(&cur)?;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => {
+                    cur.push(s);
+                    reject_symlink(&cur)?;
+                }
+                Component::CurDir => {}
+                _ => return Err("ACP history path contains disallowed component".to_owned()),
+            }
+        }
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        // Skip OS-level root symlinks on macOS (`/var -> /private/var`, `/tmp -> /private/tmp`).
+        #[cfg(target_os = "macos")]
+        if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
+        reject_symlink(&cur)?;
     }
     Ok(())
 }
 
-fn write_file_atomic_private(target: &Path, bytes: &[u8]) -> Result<(), String> {
+fn ensure_private_dir(dir: &Path, base: Option<&Path>) -> Result<(), String> {
+    ensure_no_symlink_ancestors(dir, base)?;
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create ACP history dir: {e}"))?;
+    ensure_no_symlink_ancestors(dir, base)?;
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("failed to inspect ACP history dir: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("ACP history root must be a real directory".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0700 permissions on ACP history dir: {e}"))?;
+        let verified = fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to verify ACP history dir permissions: {e}"))?;
+        if verified.permissions().mode() & 0o077 != 0 {
+            return Err("ACP history dir permissions are too permissive".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn write_file_atomic_private(
+    target: &Path,
+    base: Option<&Path>,
+    bytes: &[u8],
+) -> Result<(), String> {
     let dir = target
         .parent()
         .ok_or_else(|| "ACP history target has no parent dir".to_owned())?;
-    ensure_private_dir(dir)?;
+    ensure_private_dir(dir, base)?;
     reject_symlink(target)?;
     let tmp = dir.join(format!(
         ".tmp-{}-{}.json.part",
@@ -254,13 +319,77 @@ fn write_file_atomic_private(target: &Path, bytes: &[u8]) -> Result<(), String> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to set 0600 permissions on ACP history file: {e}"
+            ));
+        }
     }
     reject_symlink(target)?;
     fs::rename(&tmp, target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed to commit ACP history file: {e}")
     })
+}
+
+fn read_bounded_no_symlink(
+    path: &Path,
+    base: Option<&Path>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    ensure_no_symlink_ancestors(path, base)?;
+    let lmeta =
+        fs::symlink_metadata(path).map_err(|e| format!("ACP history file unavailable: {e}"))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read symlinked ACP history file '{}'",
+            path.display()
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err("ACP history path is not a regular file".to_owned());
+    }
+    if lmeta.len() > max_bytes as u64 {
+        return Err("ACP history file exceeds max size".to_owned());
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file: File = opts
+        .open(path)
+        .map_err(|e| format!("failed to open ACP history file: {e}"))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect opened ACP history file: {e}"))?;
+    if !fd_meta.is_file() {
+        return Err("ACP history fd is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != lmeta.dev() || fd_meta.ino() != lmeta.ino() {
+            return Err("ACP history file changed during open".to_owned());
+        }
+    }
+    if fd_meta.len() > max_bytes as u64 {
+        return Err("ACP history file exceeds max size".to_owned());
+    }
+
+    let cap = (fd_meta.len() as usize).min(max_bytes).saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read ACP history file: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err("ACP history file exceeds max size".to_owned());
+    }
+    Ok(buf)
 }
 
 fn enforce_record_bounds(record: &mut AcpHistorySessionRecord) {
@@ -272,6 +401,7 @@ fn enforce_record_bounds(record: &mut AcpHistorySessionRecord) {
 
 /// Thread-safe persistent store for ACP session transcripts under `<app_data_dir>/v3/acp_history/`.
 pub struct AcpHistoryStore {
+    app_data_dir: Option<PathBuf>,
     root_dir: PathBuf,
     write_lock: Mutex<()>,
 }
@@ -279,11 +409,16 @@ pub struct AcpHistoryStore {
 impl AcpHistoryStore {
     /// Creates a store rooted at `<app_data_dir>/v3/acp_history/`.
     pub fn from_app_data_dir(app_data_dir: &Path) -> Self {
-        Self::new(app_data_dir.join("v3").join("acp_history"))
+        Self {
+            app_data_dir: Some(app_data_dir.to_path_buf()),
+            root_dir: app_data_dir.join("v3").join("acp_history"),
+            write_lock: Mutex::new(()),
+        }
     }
 
     pub fn new(root_dir: PathBuf) -> Self {
         Self {
+            app_data_dir: None,
             root_dir,
             write_lock: Mutex::new(()),
         }
@@ -314,20 +449,14 @@ impl AcpHistoryStore {
             return Err("ACP history record exceeds maximum allowed size".to_owned());
         }
         let path = self.session_path(&record.metadata.id)?;
-        write_file_atomic_private(&path, &bytes)
+        write_file_atomic_private(&path, self.app_data_dir.as_deref(), &bytes)
     }
 
     fn load_unlocked(&self, session_id: &str) -> Result<AcpHistorySessionRecord, String> {
         let path = self.session_path(session_id)?;
-        reject_symlink(&self.root_dir)?;
-        reject_symlink(&path)?;
-        let raw = fs::read(&path)
-            .map_err(|e| format!("ACP history session '{session_id}' unavailable: {e}"))?;
-        if raw.len() > MAX_HISTORY_FILE_BYTES {
-            return Err(format!(
-                "ACP history session '{session_id}' exceeds max size"
-            ));
-        }
+        let raw =
+            read_bounded_no_symlink(&path, self.app_data_dir.as_deref(), MAX_HISTORY_FILE_BYTES)
+                .map_err(|e| format!("ACP history session '{session_id}' unavailable: {e}"))?;
         let record: AcpHistorySessionRecord = serde_json::from_slice(&raw)
             .map_err(|e| format!("ACP history session '{session_id}' is corrupted: {e}"))?;
         if record.metadata.id != session_id {
@@ -390,7 +519,7 @@ impl AcpHistoryStore {
         let next_seq = record.events.last().map_or(1, |e| e.seq.saturating_add(1));
         let now = now_unix_ms();
         let safe_text = sanitize_event_text(text);
-        let safe_meta = metadata.as_ref().map(sanitize_metadata_value);
+        let safe_meta = metadata.as_ref().map(sanitize_and_bound_metadata);
         let event = AcpHistoryEvent {
             seq: next_seq,
             timestamp_ms: now,
@@ -459,10 +588,10 @@ impl AcpHistoryStore {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_no_symlink_ancestors(&self.root_dir, self.app_data_dir.as_deref())?;
         if !self.root_dir.exists() {
             return Ok(Vec::new());
         }
-        reject_symlink(&self.root_dir)?;
         let capped_limit = limit
             .unwrap_or(DEFAULT_HISTORY_LIST_LIMIT)
             .clamp(1, MAX_HISTORY_LIST_LIMIT);
@@ -480,16 +609,13 @@ impl AcpHistoryStore {
             if stem.starts_with(".tmp-") || validate_history_session_id(stem).is_err() {
                 continue;
             }
-            if reject_symlink(&path).is_err() {
-                continue;
-            }
-            // Corrupted-file resilience: skip invalid/truncated JSON files rather than failing list().
-            let Ok(raw) = fs::read(&path) else {
+            let Ok(raw) = read_bounded_no_symlink(
+                &path,
+                self.app_data_dir.as_deref(),
+                MAX_HISTORY_FILE_BYTES,
+            ) else {
                 continue;
             };
-            if raw.len() > MAX_HISTORY_FILE_BYTES {
-                continue;
-            }
             let Ok(record) = serde_json::from_slice::<AcpHistorySessionRecord>(&raw) else {
                 continue;
             };
@@ -518,7 +644,7 @@ impl AcpHistoryStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.session_path(session_id)?;
-        reject_symlink(&self.root_dir)?;
+        ensure_no_symlink_ancestors(&self.root_dir, self.app_data_dir.as_deref())?;
         if !path.exists() {
             return Ok(());
         }
@@ -601,10 +727,12 @@ mod tests {
             .update_model("sess_alpha_1", Some("opus-4".to_owned()))
             .expect("update model");
 
-        // Verify Unix 0600 permissions on stored file.
+        // Verify Unix 0700 dir and 0600 file permissions.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(store.root_dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "history dir must be 0700");
             let file_path = store.root_dir().join("sess_alpha_1.json");
             let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "history file must be 0600");
@@ -628,8 +756,32 @@ mod tests {
             .title
             .starts_with("Search Sentinel-1 scenes"));
 
-        // Inject a corrupted JSON file and verify list() skips it cleanly.
+        // Oversized metadata is replaced with {"truncated": true} instead of evicting prior turns.
+        let huge_meta = json!({ "items": vec!["x".repeat(500); 64] });
+        store
+            .append_event(
+                "sess_alpha_1",
+                AcpHistoryEventKind::Tool,
+                "Big output",
+                Some(huge_meta),
+            )
+            .expect("append huge meta");
+        let after_huge = store.load("sess_alpha_1").expect("load after huge");
+        assert_eq!(after_huge.events.len(), 4);
+        assert_eq!(
+            after_huge.events[3].metadata,
+            Some(json!({ "truncated": true }))
+        );
+
+        // Inject a corrupted JSON file and an oversized file; verify list() skips both cleanly.
         fs::write(store.root_dir().join("corrupt_99.json"), b"{not-valid-json").unwrap();
+        let oversized = File::create(store.root_dir().join("oversized_88.json")).unwrap();
+        oversized
+            .set_len(MAX_HISTORY_FILE_BYTES as u64 + 1024)
+            .unwrap();
+        drop(oversized);
+        assert!(store.load("oversized_88").is_err());
+
         let all = store.list(None, None).expect("list all");
         assert_eq!(all.len(), 2);
 
@@ -646,7 +798,39 @@ mod tests {
         assert_eq!(store.list(None, None).expect("list after delete").len(), 1);
         assert!(store.load("sess_beta_2").is_err());
 
-        // Clean up.
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_rejects_intermediate_symlink_ancestor() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "eostage-acp-history-sym-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real_outside = tmp_dir.join("outside");
+        let app_data = tmp_dir.join("appdata");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&real_outside).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        std::os::unix::fs::symlink(&real_outside, app_data.join("v3")).unwrap();
+
+        let store = AcpHistoryStore::from_app_data_dir(&app_data);
+        let res = store.create_session(NewAcpHistorySession {
+            id: "sym_sess".to_owned(),
+            adapter_id: AcpAdapterId::CodexCli,
+            adapter_label: "Codex CLI".to_owned(),
+            model_id: None,
+            title: None,
+            workspace_id: None,
+            workspace_root: None,
+            remote_agent_session_id: None,
+            supports_load_session: false,
+        });
+        assert!(res.is_err(), "symlinked v3 ancestor must be rejected");
+        assert!(store.list(None, None).is_err());
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
