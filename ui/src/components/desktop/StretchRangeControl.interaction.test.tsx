@@ -105,3 +105,53 @@ test("InsarVelocityColorbar renders asymmetric ticks with zero tick pinned at ex
   assert.equal(zeroMarker.style.left, "80%");
   assert.ok(view.getByTestId("cb-asym-zero-anchor-tag"));
 });
+
+test("Carbon R1 P1-2: clearing Min or Max in asymmetric mode does NOT coerce empty string to 0 or emit errors/hints", () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const view = render(
+    React.createElement(StretchRangeControl, {
+      value: { mode: "asymmetric", vabs: 80, vmin: -80, vmax: 20 },
+      autoVabs: 22,
+      unit: "mm/yr",
+      zeroAnchored: true,
+      testIdPrefix: "stretch-clear",
+      onChange: (next) => emitted.push(next as unknown as Record<string, unknown>),
+    }),
+  );
+
+  // Clearing Min in [-80, +20] must not trigger onChange, nonzero hint, or error.
+  fireEvent.change(view.getByTestId("stretch-clear-vmin-input"), { target: { value: "" } });
+  assert.equal(emitted.length, 0);
+  assert.equal(view.queryByTestId("stretch-clear-error"), null);
+  assert.equal(view.queryByTestId("stretch-clear-nonzero-hint"), null);
+
+  // Pressing Enter while empty shows validation error and still does not emit 0.
+  fireEvent.keyDown(view.getByTestId("stretch-clear-vmin-input"), { key: "Enter" });
+  assert.ok(view.getByTestId("stretch-clear-error"));
+  assert.equal(emitted.length, 0);
+
+  // Restore -80 and clear Max in [-80, +20].
+  fireEvent.change(view.getByTestId("stretch-clear-vmin-input"), { target: { value: "-80" } });
+  const countAfterRestore = emitted.length;
+  fireEvent.change(view.getByTestId("stretch-clear-vmax-input"), { target: { value: "" } });
+  assert.equal(emitted.length, countAfterRestore);
+  assert.equal(view.queryByTestId("stretch-clear-error"), null);
+  assert.equal(view.queryByTestId("stretch-clear-nonzero-hint"), null);
+
+  // Rerender with all-negative [-80, -10] and clear Min -> no false alert, no emit.
+  view.rerender(
+    React.createElement(StretchRangeControl, {
+      value: { mode: "asymmetric", vabs: 80, vmin: -80, vmax: -10 },
+      autoVabs: 22,
+      unit: "mm/yr",
+      zeroAnchored: true,
+      testIdPrefix: "stretch-clear",
+      onChange: (next) => emitted.push(next as unknown as Record<string, unknown>),
+    }),
+  );
+  const countBeforeNegClear = emitted.length;
+  fireEvent.change(view.getByTestId("stretch-clear-vmin-input"), { target: { value: "" } });
+  assert.equal(emitted.length, countBeforeNegClear);
+  assert.equal(view.queryByTestId("stretch-clear-error"), null);
+  assert.equal(view.queryByTestId("stretch-clear-nonzero-hint"), null);
+});

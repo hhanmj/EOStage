@@ -1594,15 +1594,16 @@ export function InsarInversionTab({
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
 
+      const reqOpts = requestedVelocityDisplayRef.current;
       const ov = (await insarMintpyQueryResult({
         workspace_dir: targetWsDir,
         conda_env_path: effectiveCondaPrefix,
-        colormap: velocityColormap,
-        min_spatial_coh: velocityMinSpatialCoh,
-        vabs_override_mm_yr: velocityVabsOverride,
-        stretch_mode: velocityStretchMode,
-        vmin_override_mm_yr: velocityStretchMode === "asymmetric" ? velocityVminOverride : null,
-        vmax_override_mm_yr: velocityStretchMode === "asymmetric" ? velocityVmaxOverride : null,
+        colormap: reqOpts.colormap,
+        min_spatial_coh: reqOpts.minSpatialCoh,
+        vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+        stretch_mode: reqOpts.stretchMode,
+        vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
+        vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
       })) as MintpyOverviewData;
       if (!mountedRef.current) return;
       setOverviewData(ov);
@@ -1721,6 +1722,12 @@ export function InsarInversionTab({
           vminOverrideMmYr: null,
           vmaxOverrideMmYr: null,
         };
+        setVelocityColormap("roma");
+        setVelocityMinSpatialCoh(0.4);
+        setVelocityVabsOverride(null);
+        setVelocityStretchMode("auto");
+        setVelocityVminOverride(null);
+        setVelocityVmaxOverride(null);
 
         // Always clear previous project results/logs immediately on switch.
         pixelQueryTrackerRef.current.resetOverlay();
@@ -1948,6 +1955,11 @@ export function InsarInversionTab({
         }
       },
       updateVelocityDisplay: async (patch, workspaceDirOverride) => {
+        const overrideTrimmed = workspaceDirOverride?.trim() ?? "";
+        const activeTrimmed = activeWorkspaceRef.current.trim();
+        if (overrideTrimmed && activeTrimmed && overrideTrimmed !== activeTrimmed) {
+          return;
+        }
         const baseReq = requestedVelocityDisplayRef.current;
         const nextColormap =
           patch.colormap !== undefined

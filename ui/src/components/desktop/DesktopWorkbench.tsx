@@ -125,11 +125,7 @@ import {
   type InsarStretchMode,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
-import {
-  getMapLayerRegistrySnapshot,
-  selectWorkspaceBucket,
-  updateLayer,
-} from "@/lib/mapLayers/mapLayerRegistry";
+import { syncInsarOverlayToMapLayerRegistry } from "@/lib/mapLayers/mapLayerRegistry";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
@@ -2098,7 +2094,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const insarMapDisplayGenRef = useRef(0);
-  const insarMapDisplayDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const insarMapOverlayActiveIdRef = useRef<string | null>(null);
+  const insarMapDisplayDebounceRef = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    flushCancel: () => void;
+  } | null>(null);
+  const cancelInsarMapDisplayDebounce = useCallback(() => {
+    const pending = insarMapDisplayDebounceRef.current;
+    if (pending) {
+      insarMapDisplayDebounceRef.current = null;
+      clearTimeout(pending.timer);
+      pending.flushCancel();
+    }
+  }, []);
   const requestedMapDisplayRef = useRef<{
     colormap: InsarVelocityColormap;
     minSpatialCoh: number;
@@ -2110,12 +2118,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   } | null>(null);
   useEffect(() => {
     return () => {
-      if (insarMapDisplayDebounceRef.current !== null) {
-        clearTimeout(insarMapDisplayDebounceRef.current);
-        insarMapDisplayDebounceRef.current = null;
-      }
+      cancelInsarMapDisplayDebounce();
+      insarMapDisplayGenRef.current += 1;
+      insarMapOverlayActiveIdRef.current = null;
+      requestedMapDisplayRef.current = null;
     };
-  }, []);
+  }, [cancelInsarMapDisplayDebounce]);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   const xyzTileCoverageBbox = useMemo(() => {
     if (activeResourceId !== "auxiliary.xyz-tiles.v1" || !workingAoi) return null;
@@ -4864,10 +4872,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         layer.unit === "mm";
       insarMapGenTrackerRef.current.resetOverlay();
       insarMapDisplayGenRef.current += 1;
-      if (insarMapDisplayDebounceRef.current !== null) {
-        clearTimeout(insarMapDisplayDebounceRef.current);
-        insarMapDisplayDebounceRef.current = null;
-      }
+      cancelInsarMapDisplayDebounce();
+      insarMapOverlayActiveIdRef.current = layer.id;
       requestedMapDisplayRef.current = {
         colormap: normalizeVelocityColormap(layer.colormap),
         minSpatialCoh: layer.minSpatialCoh ?? 0.4,
@@ -4878,21 +4884,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         vmaxOverrideMmYr: layer.vmaxMmYr ?? null,
       };
       setInsarMapOverlay(layer);
-      {
-        const manualBucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
-        const existing = manualBucket.layersById[layer.id];
-        if (existing) {
-          updateLayer("manual", layer.id, {
-            metadata: {
-              ...existing.metadata,
-              colormapId: normalizeVelocityColormap(layer.colormap),
-              stretchMode: layer.stretchMode ?? (layer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
-              stretchVmin: layer.vminMmYr ?? null,
-              stretchVmax: layer.vmaxMmYr ?? null,
-            },
-          });
-        }
-      }
+      syncInsarOverlayToMapLayerRegistry("manual", {
+        ...layer,
+        colormap: normalizeVelocityColormap(layer.colormap),
+      });
       setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
       setInsarMapInspectError(null);
@@ -5052,8 +5047,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             snapshotLayer.provenance.topographicResidual !== "false",
         });
         if (rebuilt) {
+          const mergedRefOverlay: InsarMapOverlayLayer = {
+            ...rebuilt,
+            id: snapshotLayer.id,
+            visible: snapshotLayer.visible,
+            opacity: snapshotLayer.opacity,
+            deformationTifPath: snapshotLayer.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
+            coherenceTifPath: snapshotLayer.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
+            provenance: snapshotLayer.provenance,
+          };
           setInsarMapOverlay((prev) =>
-            prev
+            prev && prev.id === snapshotLayer.id
               ? {
                   ...rebuilt,
                   id: prev.id,
@@ -5061,9 +5065,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   opacity: prev.opacity,
                   deformationTifPath: prev.deformationTifPath ?? rebuilt.deformationTifPath ?? null,
                   coherenceTifPath: prev.coherenceTifPath ?? rebuilt.coherenceTifPath ?? null,
+                  provenance: prev.provenance,
                 }
-              : null,
+              : prev,
           );
+          if (insarMapOverlayActiveIdRef.current === snapshotLayer.id) {
+            syncInsarOverlayToMapLayerRegistry("manual", {
+              ...mergedRefOverlay,
+              colormap: normalizeVelocityColormap(mergedRefOverlay.colormap),
+            });
+          }
         }
         setInsarMapCompareRefLalo(null);
         await queryInsarMapPixel(
@@ -5147,20 +5158,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         vminOverrideMmYr: nextVminOverride,
         vmaxOverrideMmYr: nextVmaxOverride,
       };
-      if (insarMapDisplayDebounceRef.current !== null) {
-        clearTimeout(insarMapDisplayDebounceRef.current);
-        insarMapDisplayDebounceRef.current = null;
-      }
+      cancelInsarMapDisplayDebounce();
       const gen = ++insarMapDisplayGenRef.current;
-      // Debounce rapid UI interactions (~250ms) and NEVER mutate rendered legend
-      // before the replacement PNG returns from the worker.
+      // Debounce rapid UI interactions (~250ms), cleanly resolve superseded waits,
+      // and NEVER mutate rendered legend before the replacement PNG returns from the worker.
       await new Promise<void>((resolve) => {
-        insarMapDisplayDebounceRef.current = setTimeout(() => {
+        const timer = setTimeout(() => {
           insarMapDisplayDebounceRef.current = null;
           resolve();
         }, 250);
+        insarMapDisplayDebounceRef.current = {
+          timer,
+          flushCancel: resolve,
+        };
       });
-      if (insarMapDisplayGenRef.current !== gen) return;
+      if (
+        insarMapDisplayGenRef.current !== gen ||
+        insarMapOverlayActiveIdRef.current !== snapshot.id
+      ) {
+        return;
+      }
       try {
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshot.workspaceDir,
@@ -5173,7 +5190,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           vmin_override_mm_yr: nextStretchMode === "asymmetric" ? nextVminOverride : null,
           vmax_override_mm_yr: nextStretchMode === "asymmetric" ? nextVmaxOverride : null,
         })) as MintpyOverviewData;
-        if (insarMapDisplayGenRef.current !== gen) return;
+        if (
+          insarMapDisplayGenRef.current !== gen ||
+          insarMapOverlayActiveIdRef.current !== snapshot.id
+        ) {
+          return;
+        }
         const rebuilt = buildInsarMapOverlayFromResult({
           overview: ov,
           workspaceDir: snapshot.workspaceDir,
@@ -5209,24 +5231,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             : prev,
         );
         // Sync Crameri colormap & stretch metadata into MapLayerRegistry if tracked.
-        const manualBucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
-        const existing = manualBucket.layersById[mergedOverlay.id];
-        if (existing) {
-          updateLayer("manual", mergedOverlay.id, {
-            metadata: {
-              ...existing.metadata,
-              colormapId: normalizeVelocityColormap(mergedOverlay.colormap),
-              stretchMode: mergedOverlay.stretchMode ?? "auto",
-              stretchVmin: mergedOverlay.vminMmYr ?? null,
-              stretchVmax: mergedOverlay.vmaxMmYr ?? null,
-            },
-          });
-        }
+        syncInsarOverlayToMapLayerRegistry("manual", {
+          ...mergedOverlay,
+          colormap: normalizeVelocityColormap(mergedOverlay.colormap),
+        });
       } catch {
         // Keep previous rendered overlay & legend in lockstep on worker failure.
       }
     },
-    [insarMapOverlay],
+    [cancelInsarMapDisplayDebounce, insarMapOverlay],
   );
 
   const insarMapBinding = useMemo<InsarMapOverlayBinding | null>(() => {
@@ -5255,10 +5268,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }));
       },
       onRemoveLayer: () => {
-        if (insarMapDisplayDebounceRef.current !== null) {
-          clearTimeout(insarMapDisplayDebounceRef.current);
-          insarMapDisplayDebounceRef.current = null;
-        }
+        cancelInsarMapDisplayDebounce();
+        insarMapDisplayGenRef.current += 1;
+        insarMapOverlayActiveIdRef.current = null;
+        requestedMapDisplayRef.current = null;
         insarMapGenTrackerRef.current.resetOverlay();
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
@@ -12638,6 +12651,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
+        cancelInsarMapDisplayDebounce();
+        insarMapDisplayGenRef.current += 1;
+        insarMapOverlayActiveIdRef.current = null;
+        requestedMapDisplayRef.current = null;
         insarMapGenTrackerRef.current.resetOverlay();
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");

@@ -253,14 +253,18 @@ export function InsarProcessingPage({
   const pendingVelocityDisplayPatchRef = useRef<
     Parameters<InsarInversionWorkbenchController["updateVelocityDisplay"]>[0]
   >({});
+  const clearPendingVelocityDisplay = useCallback(() => {
+    if (velocityDisplayDebounceRef.current !== null) {
+      clearTimeout(velocityDisplayDebounceRef.current);
+      velocityDisplayDebounceRef.current = null;
+    }
+    pendingVelocityDisplayPatchRef.current = {};
+  }, []);
   useEffect(() => {
     return () => {
-      if (velocityDisplayDebounceRef.current !== null) {
-        clearTimeout(velocityDisplayDebounceRef.current);
-        velocityDisplayDebounceRef.current = null;
-      }
+      clearPendingVelocityDisplay();
     };
-  }, []);
+  }, [clearPendingVelocityDisplay]);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
 
   const refreshEntryStackCount = useCallback(async () => {
@@ -1961,10 +1965,18 @@ export function InsarProcessingPage({
             if (velocityDisplayDebounceRef.current !== null) {
               clearTimeout(velocityDisplayDebounceRef.current);
             }
+            const targetProjId = activeProjectRef.current?.manifest.project_id ?? null;
             const targetWs =
               activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null;
             velocityDisplayDebounceRef.current = setTimeout(() => {
               velocityDisplayDebounceRef.current = null;
+              const currentProjId = activeProjectRef.current?.manifest.project_id ?? null;
+              const currentWs =
+                activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null;
+              if (currentProjId !== targetProjId || currentWs !== targetWs) {
+                pendingVelocityDisplayPatchRef.current = {};
+                return;
+              }
               const merged = pendingVelocityDisplayPatchRef.current;
               pendingVelocityDisplayPatchRef.current = {};
               void workbenchControllerRef.current?.updateVelocityDisplay(merged, targetWs);
@@ -1980,6 +1992,14 @@ export function InsarProcessingPage({
           onTriggerLocalL2Orchestrate={() => triggerAssistantScenario("local_l2_orchestrate")}
           projectRefreshNonce={projectRefreshNonce}
           onActiveProjectChange={(insp) => {
+            const prevProjId = activeProjectRef.current?.manifest.project_id ?? null;
+            const nextProjId = insp?.manifest.project_id ?? null;
+            const prevWs =
+              activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null;
+            const nextWs = insp?.manifest.linked_mintpy_workspace_dir ?? null;
+            if (prevProjId !== nextProjId || prevWs !== nextWs) {
+              clearPendingVelocityDisplay();
+            }
             activeProjectRef.current = insp;
           }}
           onRequestRunPipeline={(eff, linkedWs, linkedMid) => {
@@ -2002,6 +2022,7 @@ export function InsarProcessingPage({
             void workbenchControllerRef.current?.cancelPipeline(linkedWs);
           }}
           onHydrateWorkspace={(ws) => {
+            clearPendingVelocityDisplay();
             void workbenchControllerRef.current?.hydrateWorkspace(ws);
           }}
           onSyncEffectiveParams={(eff) => {

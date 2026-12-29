@@ -312,4 +312,9 @@ export type MapLayerUpdatePatch = Partial<
 > & {
   style?: Partial<MapLayerStyle>;
   renderSpec?: MapLayerRenderSpec;
+  colormapId?: string;
+  stretchMode?: "auto" | "symmetric" | "asymmetric";
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
+  colormapSymmetricMaxMmYr?: number;
 };

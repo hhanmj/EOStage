@@ -512,9 +512,17 @@ export function updateLayer(
     const nextOpacity =
       patch.opacity !== undefined ? clampOpacity(patch.opacity) : existing.opacity;
     const nextRenderSpec = patch.renderSpec ? deepCloneValue(patch.renderSpec) : existing.renderSpec;
+    const {
+      colormapId,
+      stretchMode,
+      stretchVmin,
+      stretchVmax,
+      colormapSymmetricMaxMmYr,
+      ...basePatch
+    } = patch;
     const nextLayer: MapLayerRecord = {
       ...existing,
-      ...patch,
+      ...basePatch,
       renderKind: nextRenderSpec.renderKind,
       renderSpec: nextRenderSpec,
       visible: nextVisible,
@@ -525,6 +533,15 @@ export function updateLayer(
         visible: nextVisible,
         opacity: nextOpacity,
       },
+      ...(existing.sourceKind === "insar_deck"
+        ? {
+            ...(colormapId !== undefined ? { colormapId } : {}),
+            ...(stretchMode !== undefined ? { stretchMode } : {}),
+            ...(stretchVmin !== undefined ? { stretchVmin } : {}),
+            ...(stretchVmax !== undefined ? { stretchVmax } : {}),
+            ...(colormapSymmetricMaxMmYr !== undefined ? { colormapSymmetricMaxMmYr } : {}),
+          }
+        : {}),
     };
     return {
       ...bucket,
@@ -535,6 +552,106 @@ export function updateLayer(
     };
   });
   return updated;
+}
+
+export interface InsarRegistryDisplaySyncInput {
+  id: string;
+  colormap?: string | null;
+  stretchMode?: "auto" | "symmetric" | "asymmetric";
+  vabsOverrideMmYr?: number | null;
+  p98AbsMmYr?: number | null;
+  vminMmYr?: number | null;
+  vmaxMmYr?: number | null;
+}
+
+/**
+ * Keeps an existing `insar_deck` record in MapLayerRegistry synchronized across
+ * top-level display fields (`colormapId`, `stretchMode`, `stretchVmin`, `stretchVmax`,
+ * `colormapSymmetricMaxMmYr`), `metadata.*`, and continuous legend/style bounds.
+ */
+export function syncInsarOverlayToMapLayerRegistry(
+  workspaceId: MapWorkspaceId,
+  layer: InsarRegistryDisplaySyncInput,
+): boolean {
+  const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = normalizeRegistryLayerId(layer.id);
+  const existing = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), key).layersById[normalizedId];
+  if (!existing || existing.sourceKind !== "insar_deck") {
+    return false;
+  }
+
+  const colormapId = (layer.colormap?.trim() || existing.colormapId || "roma");
+  const stretchMode: "auto" | "symmetric" | "asymmetric" =
+    layer.stretchMode ??
+    (layer.vabsOverrideMmYr != null &&
+    Number.isFinite(layer.vabsOverrideMmYr) &&
+    layer.vabsOverrideMmYr > 0
+      ? "symmetric"
+      : "auto");
+  const fallbackAbs =
+    typeof layer.vabsOverrideMmYr === "number" &&
+    Number.isFinite(layer.vabsOverrideMmYr) &&
+    layer.vabsOverrideMmYr > 0
+      ? layer.vabsOverrideMmYr
+      : typeof layer.p98AbsMmYr === "number" &&
+          Number.isFinite(layer.p98AbsMmYr) &&
+          layer.p98AbsMmYr > 0
+        ? layer.p98AbsMmYr
+        : null;
+  const hasAsym =
+    stretchMode === "asymmetric" &&
+    typeof layer.vminMmYr === "number" &&
+    Number.isFinite(layer.vminMmYr) &&
+    typeof layer.vmaxMmYr === "number" &&
+    Number.isFinite(layer.vmaxMmYr) &&
+    layer.vminMmYr < layer.vmaxMmYr;
+
+  const stretchVmin = hasAsym
+    ? (layer.vminMmYr as number)
+    : fallbackAbs !== null
+      ? -fallbackAbs
+      : null;
+  const stretchVmax = hasAsym
+    ? (layer.vmaxMmYr as number)
+    : fallbackAbs !== null
+      ? fallbackAbs
+      : null;
+  const symMax =
+    hasAsym
+      ? Math.max(Math.abs(stretchVmin as number), Math.abs(stretchVmax as number))
+      : fallbackAbs ?? existing.colormapSymmetricMaxMmYr;
+
+  const nextLegend =
+    existing.legend.continuous && stretchVmin !== null && stretchVmax !== null
+      ? {
+          ...existing.legend,
+          continuous: {
+            ...existing.legend.continuous,
+            min: stretchVmin,
+            max: stretchVmax,
+          },
+        }
+      : existing.legend;
+
+  return updateLayer(key, normalizedId, {
+    colormapId,
+    stretchMode,
+    stretchVmin,
+    stretchVmax,
+    ...(symMax !== undefined ? { colormapSymmetricMaxMmYr: symMax } : {}),
+    legend: nextLegend,
+    style: {
+      ...(stretchVmin !== null ? { visMin: stretchVmin } : {}),
+      ...(stretchVmax !== null ? { visMax: stretchVmax } : {}),
+    },
+    metadata: {
+      ...existing.metadata,
+      colormapId,
+      stretchMode,
+      stretchVmin,
+      stretchVmax,
+    },
+  });
 }
 
 export function setVisibility(

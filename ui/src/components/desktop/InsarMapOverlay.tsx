@@ -962,18 +962,21 @@ export function InsarMapHudAndInspector({
             </div>
           ) : (
             <>
-              {useAsymmetric && zeroPct !== null && polarityInfo.zeroAnchored ? (
+              {useAsymmetric ? (
                 <div className="relative flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
                   <span>{(layer.vminMmYr as number).toFixed(1)}</span>
-                  {zeroPct >= 10 && zeroPct <= 90 && (
-                    <span
-                      data-testid="insar-map-colorbar-zero-tick"
-                      className="absolute top-0 -translate-x-1/2"
-                      style={{ left: `${zeroPct}%` }}
-                    >
-                      0
-                    </span>
-                  )}
+                  {zeroPct !== null &&
+                    polarityInfo.zeroAnchored &&
+                    zeroPct >= 10 &&
+                    zeroPct <= 90 && (
+                      <span
+                        data-testid="insar-map-colorbar-zero-tick"
+                        className="absolute top-0 -translate-x-1/2"
+                        style={{ left: `${zeroPct}%` }}
+                      >
+                        0
+                      </span>
+                    )}
                   <span>{(layer.vmaxMmYr as number).toFixed(1)}</span>
                 </div>
               ) : (
@@ -1283,12 +1286,30 @@ export function InsarMapHudAndInspector({
                   <X className="h-3 w-3" />
                 </button>
               </div>
-              <div className="text-xs text-sp-text-secondary">
-                {t("panels.hyp3.mapQgisExportMeta", {
-                  count: qgisResult.included_layers.length,
-                  vmax: qgisResult.deformation_v_max.toFixed(1),
-                  unit: layer.unit || "mm/yr",
-                })}
+              <div
+                data-testid="insar-map-qgis-export-meta"
+                className="text-xs text-sp-text-secondary"
+              >
+                {(() => {
+                  const hasFiniteMin = Number.isFinite(qgisResult.deformation_v_min);
+                  const hasFiniteMax = Number.isFinite(qgisResult.deformation_v_max);
+                  const isAsymmetricExport =
+                    hasFiniteMin &&
+                    hasFiniteMax &&
+                    Math.abs(qgisResult.deformation_v_min + qgisResult.deformation_v_max) > 1e-6;
+                  return isAsymmetricExport
+                    ? t("panels.hyp3.mapQgisExportMetaRange", {
+                        count: qgisResult.included_layers.length,
+                        vmin: qgisResult.deformation_v_min.toFixed(1),
+                        vmax: qgisResult.deformation_v_max.toFixed(1),
+                        unit: layer.unit || "mm/yr",
+                      })
+                    : t("panels.hyp3.mapQgisExportMeta", {
+                        count: qgisResult.included_layers.length,
+                        vmax: qgisResult.deformation_v_max.toFixed(1),
+                        unit: layer.unit || "mm/yr",
+                      });
+                })()}
               </div>
               {(() => {
                 const qgzName =

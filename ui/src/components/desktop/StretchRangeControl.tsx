@@ -27,6 +27,13 @@ function formatInputNum(n: number | null | undefined, fallback: string): string 
   return String(Number(n.toFixed(2)));
 }
 
+function parseStrictFiniteNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
 export function StretchRangeControl({
   value,
   autoVabs = null,
@@ -79,10 +86,15 @@ export function StretchRangeControl({
     }
   }, [value.mode, value.vabs, value.vmin, value.vmax, seedAbs, t]);
 
-  const parsedVmin = Number(vminDraft.trim());
-  const parsedVmax = Number(vmaxDraft.trim());
-  const draftAsymValid = isValidAsymmetricRange(parsedVmin, parsedVmax);
-  const draftZeroPct = draftAsymValid ? computeAsymmetricZeroPct(parsedVmin, parsedVmax) : null;
+  const parsedVmin = parseStrictFiniteNumber(vminDraft);
+  const parsedVmax = parseStrictFiniteNumber(vmaxDraft);
+  const draftAsymValid =
+    parsedVmin !== null &&
+    parsedVmax !== null &&
+    isValidAsymmetricRange(parsedVmin, parsedVmax);
+  const draftZeroPct = draftAsymValid
+    ? computeAsymmetricZeroPct(parsedVmin, parsedVmax)
+    : null;
 
   const handleModeSwitch = (mode: InsarStretchMode) => {
     if (disabled || mode === value.mode) return;
@@ -92,9 +104,9 @@ export function StretchRangeControl({
       return;
     }
     if (mode === "symmetric") {
-      const candidate = Number(vabsDraft.trim());
+      const candidate = parseStrictFiniteNumber(vabsDraft);
       const vabs =
-        Number.isFinite(candidate) && candidate > 0 ? candidate : Math.max(2, seedAbs);
+        candidate !== null && candidate > 0 ? candidate : Math.max(2, seedAbs);
       setVabsDraft(formatInputNum(vabs, "25"));
       onChange({ mode: "symmetric", vabs, vmin: -vabs, vmax: vabs });
       return;
@@ -111,8 +123,8 @@ export function StretchRangeControl({
   };
 
   const applySymmetricValue = (raw: string) => {
-    const parsed = Number(raw.trim());
-    if (!Number.isFinite(parsed) || parsed <= 0) {
+    const parsed = parseStrictFiniteNumber(raw);
+    if (parsed === null || parsed <= 0) {
       setValidationError(t("panels.insarWorkbench.stretchInvalidRangeError"));
       return;
     }
@@ -122,9 +134,9 @@ export function StretchRangeControl({
   };
 
   const applyAsymmetricValues = (loStr: string, hiStr: string) => {
-    const lo = Number(loStr.trim());
-    const hi = Number(hiStr.trim());
-    if (!isValidAsymmetricRange(lo, hi)) {
+    const lo = parseStrictFiniteNumber(loStr);
+    const hi = parseStrictFiniteNumber(hiStr);
+    if (lo === null || hi === null || !isValidAsymmetricRange(lo, hi)) {
       setValidationError(t("panels.insarWorkbench.stretchInvalidRangeError"));
       return;
     }
@@ -257,11 +269,15 @@ export function StretchRangeControl({
               onChange={(e) => {
                 const next = e.target.value;
                 setVabsDraft(next);
-                const parsed = Number(next.trim());
-                if (Number.isFinite(parsed) && parsed > 0) {
+                const parsed = parseStrictFiniteNumber(next);
+                if (parsed === null) {
+                  setValidationError(null);
+                  return;
+                }
+                if (parsed > 0) {
                   setValidationError(null);
                   onChange({ mode: "symmetric", vabs: parsed, vmin: -parsed, vmax: parsed });
-                } else if (next.trim() !== "") {
+                } else {
                   setValidationError(t("panels.insarWorkbench.stretchInvalidRangeError"));
                 }
               }}
@@ -293,8 +309,12 @@ export function StretchRangeControl({
                 onChange={(e) => {
                   const next = e.target.value;
                   setVminDraft(next);
-                  const lo = Number(next.trim());
-                  const hi = Number(vmaxDraft.trim());
+                  const lo = parseStrictFiniteNumber(next);
+                  const hi = parseStrictFiniteNumber(vmaxDraft);
+                  if (lo === null || hi === null) {
+                    setValidationError(null);
+                    return;
+                  }
                   if (isValidAsymmetricRange(lo, hi)) {
                     setValidationError(null);
                     onChange({
@@ -328,8 +348,12 @@ export function StretchRangeControl({
                 onChange={(e) => {
                   const next = e.target.value;
                   setVmaxDraft(next);
-                  const lo = Number(vminDraft.trim());
-                  const hi = Number(next.trim());
+                  const lo = parseStrictFiniteNumber(vminDraft);
+                  const hi = parseStrictFiniteNumber(next);
+                  if (lo === null || hi === null) {
+                    setValidationError(null);
+                    return;
+                  }
                   if (isValidAsymmetricRange(lo, hi)) {
                     setValidationError(null);
                     onChange({
