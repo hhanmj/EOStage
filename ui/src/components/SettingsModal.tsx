@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   ArrowLeft,
   Sun,
   Moon,
   BarChart3,
   RefreshCw,
+  Share2,
 } from "lucide-react";
 import {
   SETTINGS_GROUPS,
@@ -45,11 +46,20 @@ import { markSettingsModalOpen } from "@/shell/api/settingsModalLayer";
 import {
   getApplicationUsageStatistics,
   type ApplicationUsageStatisticsResponse,
+  type UsageTimeWindow,
 } from "@/lib/bridge";
 import {
   UsageAnalyticsDashboard,
   type UsageAnalyticsDashboardStats,
 } from "@/components/settings/UsageAnalyticsDashboard";
+import { UsageShareCardModal } from "@/components/settings/UsageShareCardModal";
+import {
+  estimateModelReferenceCost,
+  formatReferenceCostUsd,
+  getUsageDisplayModePref,
+  setUsageDisplayModePref,
+  type UsageDisplayMode,
+} from "@/components/settings/usageAnalyticsModel";
 import { TransferEngineSettingsSection } from "@/components/settings/TransferEngineSettingsSection";
 import { RemoteComputeSettingsSection } from "@/components/settings/RemoteComputeSettingsSection";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
@@ -247,35 +257,63 @@ export function SettingsModal({
     useState<ApplicationUsageStatisticsResponse | null>(null);
   const [usageStatsLoading, setUsageStatsLoading] = useState(false);
   const [usageStatsError, setUsageStatsError] = useState(false);
+  const [usageTimeWindow, setUsageTimeWindow] = useState<UsageTimeWindow>("month");
+  const [usageDisplayMode, setUsageDisplayMode] = useState<UsageDisplayMode>(() =>
+    getUsageDisplayModePref()
+  );
+  const [usageShareCardOpen, setUsageShareCardOpen] = useState(false);
+  const usageRequestGenRef = useRef(0);
   const { spinClass: usageRefreshSpinClass } = useFullTurnSpin(usageStatsLoading);
   const showUsageStatsSkeleton = useDelayedFlag(usageStatsLoading && !usageStats);
 
-  const loadUsageStats = useCallback(async (manual = false) => {
-    setUsageStatsLoading(true);
-    setUsageStatsError(false);
-    try {
-      const res = await getApplicationUsageStatistics();
-      if (res) {
-        setUsageStats(res);
-        if (manual) {
-          emitTopToast({ text: t("settings.usageStats.toastUpdated"), tone: "success" });
+  const loadUsageStats = useCallback(
+    async (manual = false, targetWindow: UsageTimeWindow = "month") => {
+      const gen = usageRequestGenRef.current + 1;
+      usageRequestGenRef.current = gen;
+      setUsageStatsLoading(true);
+      setUsageStatsError(false);
+      try {
+        const res = await getApplicationUsageStatistics(targetWindow);
+        if (usageRequestGenRef.current !== gen) return;
+        if (res) {
+          setUsageStats(res);
+          if (manual) {
+            emitTopToast({ text: t("settings.usageStats.toastUpdated"), tone: "success" });
+          }
+        }
+      } catch {
+        if (usageRequestGenRef.current !== gen) return;
+        setUsageStatsError(true);
+        emitTopToast({ text: t("settings.usageStats.toastRefreshFailed"), tone: "danger" });
+      } finally {
+        if (usageRequestGenRef.current === gen) {
+          setUsageStatsLoading(false);
         }
       }
-    } catch {
-      setUsageStatsError(true);
-      if (manual) {
-        emitTopToast({ text: t("settings.usageStats.toastRefreshFailed"), tone: "danger" });
-      }
-    } finally {
-      setUsageStatsLoading(false);
-    }
-  }, [t]);
+    },
+    [t]
+  );
+
+  const handleUsageTimeWindowChange = useCallback((nextWindow: UsageTimeWindow) => {
+    setUsageTimeWindow(nextWindow);
+  }, []);
+
+  const handleUsageDisplayModeChange = useCallback((nextMode: UsageDisplayMode) => {
+    setUsageDisplayMode(nextMode);
+    setUsageDisplayModePref(nextMode);
+  }, []);
 
   useEffect(() => {
     if (open && activeCategory === "usage_stats") {
-      void loadUsageStats();
+      void loadUsageStats(false, usageTimeWindow);
     }
-  }, [open, activeCategory, loadUsageStats]);
+  }, [open, activeCategory, usageTimeWindow, loadUsageStats]);
+
+  useEffect(() => {
+    if (!open || activeCategory !== "usage_stats") {
+      setUsageShareCardOpen(false);
+    }
+  }, [open, activeCategory]);
 
   const formatUsageBytes = (bytes: number) => {
     if (!bytes || bytes <= 0) return "0 B";
@@ -291,7 +329,7 @@ export function SettingsModal({
     if (!open) return;
     const releaseLayer = markSettingsModalOpen();
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || usageShareCardOpen) return;
       // 标记已消费，后注册的下层 Esc 处理（如下载抽屉）据此跳过
       e.preventDefault();
       onClose();
@@ -301,7 +339,7 @@ export function SettingsModal({
       window.removeEventListener("keydown", handleKeyDown);
       releaseLayer();
     };
-  }, [open, onClose]);
+  }, [open, onClose, usageShareCardOpen]);
 
   if (!open) return null;
 
@@ -621,23 +659,35 @@ export function SettingsModal({
                 <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.categories.usageStats")}
                 </h2>
-                <button
-                  type="button"
-                  data-testid="refresh-usage-stats-btn"
-                  onClick={() => void loadUsageStats(true)}
-                  disabled={usageStatsLoading}
-                  aria-busy={usageStatsLoading}
-                  className="eo-settings-btn-secondary disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={cn(
-                      "h-3.5 w-3.5",
-                      usageRefreshSpinClass,
-                    )}
-                    strokeWidth={1.75}
-                  />
-                  <span>{t("settings.usageStats.refresh")}</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="open-usage-share-card-btn"
+                    onClick={() => setUsageShareCardOpen(true)}
+                    disabled={!usageStats}
+                    className="eo-settings-btn-secondary disabled:opacity-50"
+                  >
+                    <Share2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t("settings.usageStats.openShareCard")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="refresh-usage-stats-btn"
+                    onClick={() => void loadUsageStats(true, usageTimeWindow)}
+                    disabled={usageStatsLoading}
+                    aria-busy={usageStatsLoading}
+                    className="eo-settings-btn-secondary disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={cn(
+                        "h-3.5 w-3.5",
+                        usageRefreshSpinClass,
+                      )}
+                      strokeWidth={1.75}
+                    />
+                    <span>{t("settings.usageStats.refresh")}</span>
+                  </button>
+                </div>
               </div>
 
               {/* 核心真实指标卡片：首次等待 <=300ms 预留布局不闪白，>300ms 用骨架屏，失败原地退回 */}
@@ -657,7 +707,7 @@ export function SettingsModal({
                     description={t("settings.usageStats.loadFailedDescription")}
                     primaryAction={{
                       label: t("settings.usageStats.retry"),
-                      onClick: () => void loadUsageStats(true),
+                      onClick: () => void loadUsageStats(true, usageTimeWindow),
                       loading: usageStatsLoading,
                     }}
                   />
@@ -666,7 +716,7 @@ export function SettingsModal({
                 <>
               <div
                 data-testid="usage-stats-summary-cards"
-                className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
+                className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 tabular-nums"
               >
                 <div
                   data-testid="usage-stat-sessions"
@@ -735,14 +785,20 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {/* 可视化 SVG 趋势图、模型占比环形图、工具/数据源明细与 GEE 状态 */}
+              {/* Quiet Scientific Analytics Dashboard: Window Pills, 5-Way Taxonomy, Confluence Ribbon, Brushable Lens, Top-5 Sessions */}
               <UsageAnalyticsDashboard
                 stats={(usageStats as UsageAnalyticsDashboardStats | null) ?? null}
                 loading={usageStatsLoading}
+                timeWindow={usageTimeWindow}
+                onTimeWindowChange={handleUsageTimeWindowChange}
+                displayMode={usageDisplayMode}
+                onDisplayModeChange={handleUsageDisplayModeChange}
+                onOpenShareCard={() => setUsageShareCardOpen(true)}
+                dark={dark}
                 formatBytes={(bytes) => formatUsageBytes(bytes ?? 0)}
               />
 
-              {/* 按模型 / 渠道分组的真实调用与 Token 明细表 */}
+              {/* 按模型 / 渠道分组的真实调用与 5 类 Token / 参考费用明细表 */}
               <div
                 data-testid="usage-stats-model-table"
                 className="rounded-card border border-sp-line bg-sp-card p-5 shadow-card space-y-3"
@@ -751,14 +807,14 @@ export function SettingsModal({
                   <div className="text-sm font-semibold text-sp-text">
                     {t("settings.usageStats.tableTitle")}
                   </div>
-                  <span className="font-mono text-xs text-sp-text-muted">
+                  <span className="font-mono text-xs text-sp-text-muted tabular-nums">
                     {t("settings.usageStats.cachedTokens", {
                       tokens: (usageStats?.cached_tokens ?? 0).toLocaleString(),
                     })}
                   </span>
                 </div>
                 <div className="overflow-x-auto rounded-sp-sm border border-sp-line bg-sp-surface">
-                  <table className="w-full text-left text-xs border-collapse">
+                  <table className="w-full text-left text-xs border-collapse tabular-nums">
                     <thead>
                       <tr className="border-b border-sp-line bg-sp-card text-sp-text-secondary font-semibold">
                         <th className="py-2 px-3">{t("settings.usageStats.colRoute")}</th>
@@ -767,44 +823,69 @@ export function SettingsModal({
                         <th className="py-2 px-3 text-right">{t("settings.usageStats.colCompletion")}</th>
                         <th className="py-2 px-3 text-right">{t("settings.usageStats.colReasoning")}</th>
                         <th className="py-2 px-3 text-right">{t("settings.usageStats.colCached")}</th>
+                        <th className="py-2 px-3 text-right">{t("settings.usageStats.colCacheCreation")}</th>
                         <th className="py-2 px-3 text-right">{t("settings.usageStats.colTotal")}</th>
+                        {usageDisplayMode === "cost" && (
+                          <th className="py-2 px-3 text-right">{t("settings.usageStats.colRefCost")}</th>
+                        )}
                       </tr>
                     </thead>
                     <tbody>
                       {usageStats?.model_breakdown && usageStats.model_breakdown.length > 0 ? (
-                        usageStats.model_breakdown.map((m) => (
-                          <tr
-                            key={m.route}
-                            data-testid={`usage-model-row-${m.route}`}
-                            className="border-b border-sp-line/50 last:border-b-0"
-                          >
-                            <td className="py-2 px-3 font-mono font-semibold text-sp-text">
-                              {m.route}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
-                              {m.run_count}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
-                              {m.prompt_tokens.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
-                              {m.completion_tokens.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
-                              {m.reasoning_tokens.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
-                              {m.cached_tokens.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono font-semibold text-sp-text">
-                              {m.total_tokens.toLocaleString()}
-                            </td>
-                          </tr>
-                        ))
+                        usageStats.model_breakdown.map((m) => {
+                          const est = estimateModelReferenceCost(m);
+                          const costText = formatReferenceCostUsd(
+                            est.costUsd,
+                            t("settings.usageStats.unpricedBadge"),
+                          );
+                          return (
+                            <tr
+                              key={m.route}
+                              data-testid={`usage-model-row-${m.route}`}
+                              className="border-b border-sp-line/50 last:border-b-0"
+                            >
+                              <td className="py-2 px-3 font-mono font-semibold text-sp-text">
+                                {m.route}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {m.run_count}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {m.prompt_tokens.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {m.completion_tokens.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {m.reasoning_tokens.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {m.cached_tokens.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-sp-text-secondary">
+                                {(m.cache_creation_tokens ?? 0).toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-semibold text-sp-text">
+                                {m.total_tokens.toLocaleString()}
+                              </td>
+                              {usageDisplayMode === "cost" && (
+                                <td className="py-2 px-3 text-right font-mono">
+                                  <span
+                                    className={
+                                      est.priced ? "text-sp-text" : "eo-settings-badge"
+                                    }
+                                  >
+                                    {costText}
+                                  </span>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
                       ) : (
                         <tr>
                           <td
-                            colSpan={7}
+                            colSpan={usageDisplayMode === "cost" ? 9 : 8}
                             className="py-4 px-3 text-center text-sp-text-muted"
                           >
                             {t("settings.usageStats.tableEmpty")}
@@ -815,6 +896,16 @@ export function SettingsModal({
                   </table>
                 </div>
               </div>
+
+              <UsageShareCardModal
+                open={usageShareCardOpen}
+                onClose={() => setUsageShareCardOpen(false)}
+                stats={(usageStats as UsageAnalyticsDashboardStats | null) ?? null}
+                timeWindow={usageStats?.time_window ?? usageTimeWindow}
+                defaultIncludeCost={usageDisplayMode === "cost"}
+                defaultTheme={dark ? "dark" : "light"}
+                formatBytes={(bytes) => formatUsageBytes(bytes ?? 0)}
+              />
                 </>
               )}
             </div>
