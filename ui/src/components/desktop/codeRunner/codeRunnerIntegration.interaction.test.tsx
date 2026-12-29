@@ -827,3 +827,101 @@ test("inline GEE reruns reuse a stable layer_key so MapLayerRegistry updates one
     unsub();
   }
 });
+
+test("unregistered workspace scripts/*.py offers Register & Enable Editing and upgrades to backend_registered", async () => {
+  const registeredPayloads: Array<Record<string, unknown>> = [];
+  const registeredArtifact: ExecutableScriptArtifact = {
+    ...LOCAL_SCRIPT,
+    script_id: "adhoc_slope",
+    title: "adhoc_slope.py",
+    script_rel_path: "scripts/adhoc_slope.py",
+    current_version: 1,
+  };
+  const rev1: ScriptRevisionSnapshot = {
+    version: 1,
+    created_at_utc: "2026-12-29T00:00:00Z",
+    source: "agent_generated",
+    script_sha256: "deadbeef",
+    byte_len: 19,
+    line_count: 1,
+    parameters_snapshot: [],
+  };
+
+  setCodeRunnerInvokerForTest(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "code_runner_register_script") {
+      registeredPayloads.push((args?.payload as Record<string, unknown>) ?? {});
+      return {
+        artifact: registeredArtifact,
+        code: "print('hello slope')",
+        revisions: [rev1],
+      } as T;
+    }
+    if (cmd === "code_runner_get_script") {
+      return {
+        artifact: registeredArtifact,
+        code: "print('hello slope')",
+        revisions: [rev1],
+      } as T;
+    }
+    throw new Error(`Unexpected cmd: ${cmd}`);
+  });
+
+  let registeredCallbackId: string | null = null;
+  const adhocWorkspacePy: AgentExportCard = {
+    filename: "adhoc_slope.py",
+    format: "py",
+    path: "/tmp/ws/scripts/adhoc_slope.py",
+    size_bytes: 19,
+  };
+
+  function RegisterHarness() {
+    const [selectedPath, setSelectedPath] = useState<string | null>(adhocWorkspacePy.path);
+    const [selectedScriptId, setSelectedScriptId] = useState<string | null>(null);
+    return (
+      <I18nProvider initialLocale="en">
+        <ArtifactFilesPanel
+          workspaceId="ws_int"
+          sessionId="sess_reg_1"
+          files={[adhocWorkspacePy]}
+          scripts={[]}
+          selectedPath={selectedPath}
+          onSelectPath={setSelectedPath}
+          selectedScriptId={selectedScriptId}
+          onSelectScriptId={setSelectedScriptId}
+          onScriptRegistered={(art) => {
+            registeredCallbackId = art.script_id;
+          }}
+          onPreviewFile={async (path): Promise<FilePreviewPayloadResult> => ({
+            ok: true,
+            kind: "text",
+            path,
+            content: "print('hello slope')",
+            language_hint: "python",
+            truncated: false,
+            size_bytes: 20,
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<RegisterHarness />);
+  await waitFor(() => {
+    const panel = view.getByTestId("code-runner-panel");
+    assert.equal(panel.getAttribute("data-execution-mode"), "readonly_unregistered");
+    assert.ok(view.queryByTestId("code-runner-register-script-btn") !== null);
+  });
+
+  assert.equal((view.getByTestId("code-runner-run-btn") as HTMLButtonElement).disabled, true);
+  fireEvent.click(view.getByTestId("code-runner-register-script-btn"));
+
+  await waitFor(() => {
+    const panel = view.getByTestId("code-runner-panel");
+    assert.equal(panel.getAttribute("data-execution-mode"), "backend_registered");
+    assert.equal((view.getByTestId("code-runner-run-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  assert.equal(registeredPayloads.length, 1);
+  assert.equal(registeredPayloads[0].script_rel_path, "scripts/adhoc_slope.py");
+  assert.equal(registeredCallbackId, "adhoc_slope");
+});

@@ -35,11 +35,16 @@ import {
   extractLatestCompactionStatus,
 } from "@/shell/api/agentStreamLogic";
 import type {
+  GeoComputeOutput,
   SteerChannel,
   SteerItem,
   WorkspaceDetailView,
 } from "@/shell/api/workspaceComputeTypes";
-import { codeRunnerListScripts } from "@/lib/codeRunnerClient";
+import {
+  codeRunnerListScripts,
+  codeRunnerRegisterScript,
+  subscribeCodeRunnerArtifactUpdated,
+} from "@/lib/codeRunnerClient";
 import type {
   CodeRunnerArtifactUpdatedEvent,
   CodeRunnerFixContext,
@@ -4003,6 +4008,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
+  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
+  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
   inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
   const codeRunnerScriptRegistryRef = useRef<
@@ -4105,47 +4112,193 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, [activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
 
+  useEffect(() => {
+    return subscribeCodeRunnerArtifactUpdated((event) => {
+      const eventWsId = event.workspace_id || activeWorkspaceV2Id || "__inline__";
+      const embeddedArtifact = event.artifact ?? null;
+      if (embeddedArtifact) {
+        if (!activeWorkspaceV2Id || eventWsId === activeWorkspaceV2Id) {
+          setSessionScripts((prev) => [
+            embeddedArtifact,
+            ...prev.filter((s) => s.script_id !== embeddedArtifact.script_id),
+          ]);
+        }
+        codeRunnerScriptRegistryRef.current.set(`${eventWsId}::${embeddedArtifact.script_id}`, {
+          artifact: embeddedArtifact,
+          workspaceRootDir: activeWorkspaceRootDir,
+        });
+        handleCodeRunnerArtifactUpdated(embeddedArtifact, event, eventWsId, activeWorkspaceRootDir);
+        return;
+      }
+      const registered = codeRunnerScriptRegistryRef.current.get(`${eventWsId}::${event.script_id}`);
+      if (registered) {
+        handleCodeRunnerArtifactUpdated(
+          registered.artifact,
+          event,
+          eventWsId,
+          registered.workspaceRootDir
+        );
+        return;
+      }
+      if (!activeWorkspaceV2Id || eventWsId !== activeWorkspaceV2Id) return;
+      void codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))
+        .then((list) => {
+          if (!Array.isArray(list)) return;
+          setSessionScripts(list);
+          const matched = list.find((s) => s.script_id === event.script_id);
+          if (matched) {
+            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, activeWorkspaceRootDir);
+          }
+        })
+        .catch(() => {});
+    });
+  }, [activeSessionId, activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
+
+  const handleOpenGeoComputeInCodeRunner = useCallback(
+    (output: GeoComputeOutput) => {
+      const targetWsId = output.workspace_id || activeWorkspaceV2Id;
+      const normTargetPath = output.script.rel_path.replace(/\\/g, "/").replace(/^\.\//, "");
+      const findMatch = (list: readonly ExecutableScriptArtifact[]) =>
+        (output.script_id ? list.find((s) => s.script_id === output.script_id) : undefined) ??
+        list.find(
+          (s) => s.script_rel_path.replace(/\\/g, "/").replace(/^\.\//, "") === normTargetPath
+        ) ??
+        null;
+
+      const existing = findMatch(codeRunnerScriptsRef.current);
+      setInlineCodeRunnerScript(null);
+      if (existing) {
+        setFilesPanelSelectedScriptId(existing.script_id);
+        setFilesPanelSelectedPath(existing.script_rel_path);
+      } else {
+        setFilesPanelSelectedScriptId(output.script_id ?? null);
+        setFilesPanelSelectedPath(normTargetPath);
+      }
+      setPanelTab("files");
+      setDragPanelCollapsed(false);
+      setPanelIntent("file-preview");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+
+      if (targetWsId) {
+        const reqWsId = activeWorkspaceV2Id;
+        const reqSessionId = activeSessionId;
+        void codeRunnerListScripts(targetWsId, null)
+          .then((list) => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            if (!Array.isArray(list)) return;
+            const matched = findMatch(list);
+            if (matched) {
+              setSessionScripts((prev) => [
+                matched,
+                ...prev.filter((s) => s.script_id !== matched.script_id),
+              ]);
+              setFilesPanelSelectedScriptId(matched.script_id);
+              setFilesPanelSelectedPath(matched.script_rel_path);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [activeSessionId, activeWorkspaceV2Id, onPanelOpenChange]
+  );
+
   const handleOpenGeeInCodeRunner = useCallback(
     (payload: GeeOpenInCodeRunnerPayload) => {
-      const existing = payload.scriptId
-        ? codeRunnerScriptsRef.current.find((s) => s.script_id === payload.scriptId) ?? null
-        : null;
+      const rawScriptId =
+        payload.scriptId ||
+        (payload.approvalId ? `gee_${payload.approvalId}` : `gee_script_${Date.now()}`);
+      const sanitizedId = rawScriptId
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .replace(/^[^a-zA-Z0-9]+/, "");
+      const scriptId = (sanitizedId ? sanitizedId : `gee_${Date.now()}`).slice(0, 64);
+      const existing = codeRunnerScriptsRef.current.find((s) => s.script_id === scriptId) ?? null;
+      const ext = payload.language === "javascript" ? "js" : "py";
+      const relPath = `scripts/gee/${scriptId}.${ext}`;
+      const backendSessionId = toBackendSessionIdForAcp(activeSessionId);
+      const target = {
+        kind: "cloud_gee" as const,
+        language: payload.language,
+        project_id: payload.projectId ?? null,
+        bbox: payload.bbox ?? ([-180, -85, 180, 85] as [number, number, number, number]),
+        scale_m: payload.scaleM ?? null,
+      };
+      const fallbackArtifact: ExecutableScriptArtifact = {
+        schema_version: 1,
+        script_id: scriptId,
+        title: payload.title,
+        session_id: backendSessionId ?? activeSessionId,
+        target,
+        script_rel_path: relPath,
+        current_version: 1,
+        parameters: [],
+        zone_r_inputs: [],
+        zone_w_output: {
+          workspace_id: activeWorkspaceV2Id ?? "__inline__",
+          output_rel_dir: `outputs/code_runs/${scriptId}`,
+          expected_layers: [],
+        },
+        timeout_sec: 120,
+        created_at_utc: new Date().toISOString(),
+        updated_at_utc: new Date().toISOString(),
+      };
+
       if (existing) {
         setInlineCodeRunnerScript(null);
         setFilesPanelSelectedScriptId(existing.script_id);
         setFilesPanelSelectedPath(existing.script_rel_path);
-      } else {
-        const scriptId =
-          payload.scriptId ||
-          (payload.approvalId ? `gee_${payload.approvalId}` : `gee_inline_${Date.now()}`);
-        const ext = payload.language === "javascript" ? "js" : "py";
-        const relPath = `scripts/gee/${scriptId.replace(/[^a-zA-Z0-9_-]+/g, "_")}.${ext}`;
-        const artifact: ExecutableScriptArtifact = {
-          schema_version: 1,
+      } else if (activeWorkspaceV2Id) {
+        const reqWsId = activeWorkspaceV2Id;
+        const reqSessionId = activeSessionId;
+        setInlineCodeRunnerScript(null);
+        setFilesPanelSelectedScriptId(scriptId);
+        setFilesPanelSelectedPath(relPath);
+        void codeRunnerRegisterScript({
+          workspace_id: activeWorkspaceV2Id,
           script_id: scriptId,
           title: payload.title,
-          session_id: activeSessionId,
-          target: {
-            kind: "cloud_gee",
-            language: payload.language,
-            project_id: payload.projectId ?? null,
-            bbox: payload.bbox ?? [-180, -85, 180, 85],
-            scale_m: payload.scaleM ?? null,
-          },
+          session_id: backendSessionId,
+          target,
           script_rel_path: relPath,
-          current_version: 1,
+          code: payload.code,
           parameters: [],
-          zone_r_inputs: [],
-          zone_w_output: {
-            workspace_id: activeWorkspaceV2Id ?? "__inline__",
-            output_rel_dir: `outputs/code_runs/${scriptId}`,
-            expected_layers: [],
-          },
           timeout_sec: 120,
-          created_at_utc: new Date().toISOString(),
-          updated_at_utc: new Date().toISOString(),
-        };
-        setInlineCodeRunnerScript({ artifact, code: payload.code, revisions: [] });
+        })
+          .then((res) => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            setInlineCodeRunnerScript(null);
+            setSessionScripts((prev) => [
+              res.artifact,
+              ...prev.filter((s) => s.script_id !== res.artifact.script_id),
+            ]);
+            setFilesPanelSelectedScriptId(res.artifact.script_id);
+            setFilesPanelSelectedPath(res.artifact.script_rel_path);
+          })
+          .catch(() => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            // Graceful fallback to inline_gee outside Tauri runtime or in browser mock tests
+            setInlineCodeRunnerScript({ artifact: fallbackArtifact, code: payload.code, revisions: [] });
+            setFilesPanelSelectedScriptId(scriptId);
+            setFilesPanelSelectedPath(relPath);
+          });
+      } else {
+        setInlineCodeRunnerScript({ artifact: fallbackArtifact, code: payload.code, revisions: [] });
         setFilesPanelSelectedScriptId(scriptId);
         setFilesPanelSelectedPath(relPath);
       }
@@ -9710,6 +9863,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onArtifactUpdated={(art, ev) =>
                     handleCodeRunnerArtifactUpdated(art, ev, activeWorkspaceV2Id ?? "__inline__", activeWorkspaceRootDir)
                   }
+                  onScriptRegistered={(art) => {
+                    setSessionScripts((prev) => [
+                      art,
+                      ...prev.filter((s) => s.script_id !== art.script_id),
+                    ]);
+                  }}
                   onScriptVersionChanged={(scriptId, ver) => {
                     setSessionScripts((prev) =>
                       prev.map((s) => (s.script_id === scriptId ? { ...s, current_version: ver } : s))
@@ -10528,6 +10687,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onOpenLineage={(wsId, runId) =>
                                   setLineageDrawerState({ open: true, workspaceId: wsId, runId })
                                 }
+                                onOpenGeoComputeInCodeRunner={handleOpenGeoComputeInCodeRunner}
                               />
 
                               {mcpUiCards.length > 0 && (

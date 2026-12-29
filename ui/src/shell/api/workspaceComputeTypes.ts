@@ -174,6 +174,7 @@ export type GeoComputeEnvFingerprint = {
 export type GeoComputeOutput = {
   run_id: string;
   workspace_id: string;
+  script_id?: string | null;
   target_id: string;
   status: GeoComputeStatus;
   exit_code: number;

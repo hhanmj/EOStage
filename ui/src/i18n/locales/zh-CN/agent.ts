@@ -997,6 +997,7 @@ export const agent = {
     logsToggleHide: "收起日志",
     logsTruncated: "日志已截断，完整记录保存在 {path}",
     lineageBtn: "谱系与复现脚本",
+    openInCodeRunnerBtn: "在代码面板中打开",
     drawerTitle: "计算谱系与复现",
     drawerSubtitle: "核验 SHA-256 谱系链并导出可离线复现的 Python 脚本。",
     chainVerified: "谱系链已验证",
@@ -1115,6 +1116,9 @@ export const agent = {
     layerRefreshedGoMap: "已刷新地图图层 · 前往地图",
     jsCloudGeeUnsupported: "GEE 云端执行当前仅支持 Python 脚本",
     readonlyUnregisteredNotice: "只读预览（该脚本尚未注册到工作区 V2 代码运行库）",
+    registerAndEnableEditingBtn: "注册并启用编辑",
+    registeringScript: "正在注册…",
+    registerScriptFailed: "注册失败：{error}",
     historyUnavailableTooltip: "版本历史与 Diff 对比仅适用于工作区 V2 已注册脚本",
   },
   acp: {

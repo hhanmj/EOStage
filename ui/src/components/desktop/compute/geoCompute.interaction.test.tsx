@@ -601,3 +601,23 @@ test("GeoLineageDrawer uses independent operation generations and never strands 
   await Promise.resolve();
   assert.match(getByTestId("geo-lineage-chain-badge").textContent ?? "", /Verified|已验证|検証済み/i);
 });
+
+test("GeoComputeCard renders Open in Code Runner button and forwards output cleanly", () => {
+  let opened: GeoComputeOutput | null = null;
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <GeoComputeCard
+        output={SAMPLE_OUTPUT}
+        onOpenInCodeRunner={(out) => {
+          opened = out;
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const btn = view.getByTestId("geo-compute-open-in-code-runner-btn");
+  assert.match(btn.textContent ?? "", /在代码面板中打开/);
+  fireEvent.click(btn);
+  assert.ok(opened !== null);
+  assert.equal((opened as GeoComputeOutput).script.rel_path, SAMPLE_OUTPUT.script.rel_path);
+});

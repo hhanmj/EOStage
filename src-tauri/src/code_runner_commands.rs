@@ -612,7 +612,11 @@ fn load_ws(app: &AppHandle, ws_id: &str) -> Result<WsCtx, ShellError> {
             });
         }
     }
-    let aoi = sp.and_then(|s| serde_json::from_str(s.aoi_bbox_json.as_deref()?).ok());
+    let aoi = sp.and_then(|s| {
+        s.aoi_bbox_json
+            .as_deref()
+            .and_then(crate::agent::parse_workspace_aoi_bbox_json)
+    });
     Ok(WsCtx {
         root,
         mounts: mounts_out,
@@ -674,6 +678,325 @@ fn archive_gee_preview_to_workspace(
     }
     fs::write(&dest_path, &bytes).ok()?;
     Some((dest_rel, bytes.len() as u64, sha256_hex(&bytes)))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CodeRunnerRegisterScriptPayload {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub script_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub target: ScriptComputeTarget,
+    pub script_rel_path: String,
+    pub code: String,
+    #[serde(default)]
+    pub parameters: Vec<ScriptParameterBinding>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+/// Derives a deterministic, valid `script_id` from a validated workspace-relative script path.
+pub(crate) fn derive_code_runner_script_id(rel_path: &str) -> String {
+    let norm = rel_path.trim().replace('\\', "/");
+    let stripped = norm
+        .strip_prefix("scripts/gee/")
+        .or_else(|| norm.strip_prefix("scripts/"))
+        .or_else(|| norm.strip_prefix("scratch/"))
+        .unwrap_or(&norm);
+    let stem = stripped
+        .strip_suffix(".py")
+        .or_else(|| stripped.strip_suffix(".js"))
+        .unwrap_or(stripped);
+
+    let mut sanitized = String::with_capacity(stem.len().min(64));
+    let mut had_non_ascii_or_replaced = false;
+    let mut prev_underscore = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch == '_' {
+                if !prev_underscore && !sanitized.is_empty() {
+                    sanitized.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                sanitized.push(ch);
+                prev_underscore = false;
+            }
+        } else {
+            had_non_ascii_or_replaced = true;
+            if !prev_underscore && !sanitized.is_empty() {
+                sanitized.push('_');
+                prev_underscore = true;
+            }
+        }
+    }
+    let cleaned = sanitized.trim_matches(['_', '-']).to_owned();
+    let hash = sha256_hex(norm.as_bytes());
+    let short_hash = &hash[..8];
+
+    let mut candidate = if cleaned.is_empty() {
+        format!("scr_{short_hash}")
+    } else if !cleaned.as_bytes()[0].is_ascii_alphanumeric() {
+        format!("scr_{cleaned}")
+    } else if had_non_ascii_or_replaced {
+        format!("{cleaned}_{}", &hash[..6])
+    } else {
+        cleaned
+    };
+
+    if candidate.len() > 64 {
+        let prefix_len = 64 - 9;
+        let prefix = candidate[..prefix_len].trim_end_matches(['_', '-']);
+        candidate = if prefix.is_empty() {
+            format!("scr_{short_hash}")
+        } else {
+            format!("{prefix}_{short_hash}")
+        };
+    }
+    if validate_script_id(&candidate).is_err() {
+        return format!("scr_{short_hash}");
+    }
+    candidate
+}
+
+pub(crate) fn register_script_in_workspace(
+    ws_root: &Path,
+    workspace_id: &str,
+    payload: CodeRunnerRegisterScriptPayload,
+) -> Result<Value, ShellError> {
+    if workspace_id.trim().is_empty() {
+        return Err(err(
+            "CODE_RUNNER_INVALID_ARTIFACT",
+            "workspace_id must not be empty",
+        ));
+    }
+    let title = payload.title.trim().to_owned();
+    if title.is_empty() {
+        return Err(err(
+            "CODE_RUNNER_INVALID_ARTIFACT",
+            "script title must not be empty",
+        ));
+    }
+    if payload.code.trim().is_empty() || payload.code.contains('\0') {
+        return Err(err(
+            "CODE_RUNNER_INVALID_ARTIFACT",
+            "script code must be non-empty and free of NUL bytes",
+        ));
+    }
+
+    let mut target = payload.target;
+    match &mut target {
+        ScriptComputeTarget::LocalPythonGeoCompute {
+            env_name,
+            network_policy,
+        } => {
+            *network_policy = NetworkPolicy::Deny;
+            let trimmed = env_name.trim();
+            if trimmed.is_empty() || crate::compute_local::is_sentinel_python_env_alias(trimmed) {
+                *env_name = crate::compute_local::resolve_workspace_conda_env(ws_root)
+                    .unwrap_or_else(|| "auto".to_owned());
+            } else {
+                *env_name = trimmed.to_owned();
+            }
+        }
+        ScriptComputeTarget::CloudGee { bbox, scale_m, .. } => {
+            if !bbox.iter().all(|v| v.is_finite()) {
+                return Err(err(
+                    "CODE_RUNNER_INVALID_ARTIFACT",
+                    "cloud_gee bbox must contain finite coordinates",
+                ));
+            }
+            if let Some(s) = scale_m {
+                if !s.is_finite() || *s <= 0.0 {
+                    return Err(err(
+                        "CODE_RUNNER_INVALID_ARTIFACT",
+                        "cloud_gee scale_m must be finite and positive",
+                    ));
+                }
+            }
+        }
+        ScriptComputeTarget::CloudOpeneo { .. } => {
+            return Err(err(
+                "CODE_RUNNER_UNSUPPORTED_TARGET",
+                "cloud_openeo reserved",
+            ));
+        }
+    }
+
+    if payload.code.len() > target.max_script_bytes() {
+        return Err(err(
+            "CODE_RUNNER_INVALID_OR_TOO_LARGE",
+            format!(
+                "script exceeds {} byte limit for target",
+                target.max_script_bytes()
+            ),
+        ));
+    }
+
+    // Validate relative path confinement BEFORE touching disk.
+    let norm_rel = validate_script_rel_path_for_target(&payload.script_rel_path, &target)
+        .map_err(me("CODE_RUNNER_INVALID_PATH"))?;
+    if !ws_root.is_dir() || fs::symlink_metadata(ws_root).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(err(
+            "CODE_RUNNER_PATH_ESCAPE",
+            "workspace root is missing or symlinked",
+        ));
+    }
+    let pol = WorkspacePathPolicy::from_workspace_root(ws_root.to_path_buf(), Vec::new());
+    let target_abs = ws_root.join(&norm_rel);
+    match classify_workspace_path(&target_abs, &pol) {
+        Ok(WorkspaceZone::WritableScripts | WorkspaceZone::WritableScratch) => {}
+        Ok(_) => {
+            return Err(err(
+                "CODE_RUNNER_PATH_ESCAPE",
+                "script_rel_path must reside strictly inside Zone-W (scripts/ or scratch/)",
+            ));
+        }
+        Err(e) => {
+            return Err(err("CODE_RUNNER_PATH_ESCAPE", e));
+        }
+    }
+
+    let st = CodeRunnerStore::from_workspace_root(ws_root);
+    let script_id = match payload
+        .script_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => {
+            validate_script_id(explicit).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
+            explicit.to_owned()
+        }
+        None => {
+            // Reuse existing registered script_id for the exact same script_rel_path if present.
+            st.list_scripts()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|a| {
+                            a.script_rel_path.replace('\\', "/") == norm_rel
+                                && a.zone_w_output.workspace_id == workspace_id
+                        })
+                        .map(|a| a.script_id)
+                })
+                .unwrap_or_else(|| derive_code_runner_script_id(&norm_rel))
+        }
+    };
+
+    let session_id = payload
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let timeout_sec = payload.timeout_sec.unwrap_or(120).clamp(5, 1800);
+
+    if let Ok((mut existing_art, existing_snap, existing_code, existing_revs)) =
+        st.get_script(&script_id, None)
+    {
+        if existing_art.zone_w_output.workspace_id != workspace_id {
+            return Err(err(
+                "CODE_RUNNER_WORKSPACE_MISMATCH",
+                "artifact workspace_id mismatch",
+            ));
+        }
+        let next_sha = sha256_hex(payload.code.as_bytes());
+        if existing_snap.script_sha256 == next_sha
+            && existing_art.target == target
+            && existing_art.script_rel_path == norm_rel
+            && (payload.parameters.is_empty() || existing_art.parameters == payload.parameters)
+        {
+            return Ok(json!({
+                "artifact": existing_art,
+                "code": existing_code,
+                "revisions": existing_revs,
+            }));
+        }
+        existing_art.title = title;
+        if !session_id.is_empty() {
+            existing_art.session_id = session_id;
+        }
+        existing_art.target = target;
+        existing_art.script_rel_path = norm_rel;
+        if !payload.parameters.is_empty() {
+            existing_art.parameters = payload.parameters;
+        }
+        existing_art.timeout_sec = timeout_sec;
+        validate_script_artifact(&existing_art).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
+        let (saved_art, _) = st
+            .save_revision(
+                existing_art,
+                &payload.code,
+                ScriptRevisionSource::AgentGenerated,
+                None,
+            )
+            .map_err(me("CODE_RUNNER_STORE_ERROR"))?;
+        let revisions = st
+            .list_revisions(&saved_art.script_id)
+            .map_err(me("CODE_RUNNER_STORE_ERROR"))?;
+        return Ok(json!({
+            "artifact": saved_art,
+            "code": payload.code,
+            "revisions": revisions,
+        }));
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let artifact = ExecutableScriptArtifact {
+        schema_version: 1,
+        script_id: script_id.clone(),
+        title,
+        session_id,
+        origin_event_seq: None,
+        target,
+        script_rel_path: norm_rel,
+        current_version: 1,
+        parameters: payload.parameters,
+        zone_r_inputs: Vec::new(),
+        zone_w_output: ScriptOutputZoneW {
+            workspace_id: workspace_id.to_owned(),
+            output_rel_dir: format!("outputs/code_runs/{script_id}"),
+            expected_layers: Vec::new(),
+        },
+        timeout_sec,
+        created_at_utc: now.clone(),
+        updated_at_utc: now,
+        last_run_id: None,
+        last_run_status: None,
+    };
+    validate_script_artifact(&artifact).map_err(me("CODE_RUNNER_INVALID_ARTIFACT"))?;
+    let (saved_art, _) = st
+        .save_revision(
+            artifact,
+            &payload.code,
+            ScriptRevisionSource::AgentGenerated,
+            None,
+        )
+        .map_err(me("CODE_RUNNER_STORE_ERROR"))?;
+    let revisions = st
+        .list_revisions(&saved_art.script_id)
+        .map_err(me("CODE_RUNNER_STORE_ERROR"))?;
+    Ok(json!({
+        "artifact": saved_art,
+        "code": payload.code,
+        "revisions": revisions,
+    }))
+}
+
+#[tauri::command]
+pub fn code_runner_register_script(
+    w: WebviewWindow,
+    app: AppHandle,
+    payload: CodeRunnerRegisterScriptPayload,
+) -> Result<Value, ShellError> {
+    validate_application_window(&w)?;
+    let ctx = load_ws(&app, &payload.workspace_id)?;
+    let ws_id = payload.workspace_id.clone();
+    register_script_in_workspace(&ctx.root, &ws_id, payload)
 }
 
 #[tauri::command]
@@ -1185,11 +1508,16 @@ fn run_in_background(
 
     match &art.target {
         ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. } => {
+            let effective_env_name = crate::compute_local::resolve_default_env_name(
+                &dir,
+                &ctx.root,
+                (!env_name.trim().is_empty()).then_some(env_name.as_str()),
+            );
             let inp = GeoComputeInput {
                 workspace_id: workspace_id.clone(),
                 script_rel_path: art.script_rel_path.clone(),
                 script_content: Some(code),
-                env_name: (!env_name.trim().is_empty()).then(|| env_name.clone()),
+                env_name: effective_env_name,
                 args: cli_args.clone(),
                 input_mounts: art
                     .zone_r_inputs
@@ -1999,5 +2327,178 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn code_runner_register_script_supports_gee_and_python_and_enforces_zone_w_confinement() {
+        let tmp = std::env::temp_dir().join(format!("eostage-cr-register-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(ws_root.join(".eostage")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            ws_root.join(".eostage/workspace.toml"),
+            "schema_version = 1\n\n[workspace]\nid = \"ws-reg\"\nname = \"Reg\"\ndefault_target = \"local\"\n\n[compute.local]\nconda_env = \"geo-py312\"\n",
+        )
+        .unwrap();
+
+        // 1. Register CloudGee script -> persists under scripts/gee/ and is idempotent on identical code.
+        let gee_payload = CodeRunnerRegisterScriptPayload {
+            workspace_id: "ws-reg".to_owned(),
+            script_id: Some("gee_s2_composite".to_owned()),
+            title: "Sentinel-2 Composite".to_owned(),
+            session_id: Some("sess-gee-1".to_owned()),
+            target: ScriptComputeTarget::CloudGee {
+                language: GeeScriptLanguage::Python,
+                project_id: Some("demo-proj".to_owned()),
+                bbox: [116.2, 39.8, 116.6, 40.1],
+                scale_m: Some(10.0),
+            },
+            script_rel_path: "scripts/gee/gee_s2_composite.py".to_owned(),
+            code: "import ee\nprint('v1')\n".to_owned(),
+            parameters: Vec::new(),
+            timeout_sec: Some(90),
+        };
+        let res1 = register_script_in_workspace(&ws_root, "ws-reg", gee_payload.clone()).unwrap();
+        assert_eq!(res1["artifact"]["script_id"], "gee_s2_composite");
+        assert_eq!(res1["artifact"]["current_version"], 1);
+        assert_eq!(res1["artifact"]["target"]["kind"], "cloud_gee");
+        assert!(ws_root.join("scripts/gee/gee_s2_composite.py").is_file());
+
+        // Re-register identical code -> stays at v1 (idempotent).
+        let res1_dup =
+            register_script_in_workspace(&ws_root, "ws-reg", gee_payload.clone()).unwrap();
+        assert_eq!(res1_dup["artifact"]["current_version"], 1);
+
+        // Update code -> creates v2.
+        let mut gee_v2 = gee_payload;
+        gee_v2.code = "import ee\nprint('v2')\n".to_owned();
+        let res2 = register_script_in_workspace(&ws_root, "ws-reg", gee_v2).unwrap();
+        assert_eq!(res2["artifact"]["current_version"], 2);
+        assert_eq!(res2["revisions"].as_array().unwrap().len(), 2);
+
+        // 2. Register LocalPythonGeoCompute script -> forces NetworkPolicy::Deny & inherits workspace conda_env.
+        let py_payload = CodeRunnerRegisterScriptPayload {
+            workspace_id: "ws-reg".to_owned(),
+            script_id: None,
+            title: "Terrain Slope".to_owned(),
+            session_id: Some("sess-py-1".to_owned()),
+            target: ScriptComputeTarget::LocalPythonGeoCompute {
+                env_name: "default".to_owned(),
+                network_policy: NetworkPolicy::AllowLocalhost,
+            },
+            script_rel_path: "scripts/terrain_slope.py".to_owned(),
+            code: "print('slope')\n".to_owned(),
+            parameters: Vec::new(),
+            timeout_sec: None,
+        };
+        let py_res = register_script_in_workspace(&ws_root, "ws-reg", py_payload).unwrap();
+        assert_eq!(py_res["artifact"]["script_id"], "terrain_slope");
+        assert_eq!(py_res["artifact"]["target"]["env_name"], "geo-py312");
+        assert_eq!(py_res["artifact"]["target"]["network_policy"], "deny");
+
+        // 3. Negative confinement tests (zero side effects before rejection).
+        for bad_path in [
+            "../escape.py",
+            "scripts/../../escape.py",
+            "/tmp/abs.py",
+            ".eostage/evil.py",
+            "outputs/not_zone_w.py",
+        ] {
+            let bad = CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-reg".to_owned(),
+                script_id: Some("bad_path_script".to_owned()),
+                title: "Bad".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: bad_path.to_owned(),
+                code: "print(1)\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            };
+            assert!(
+                register_script_in_workspace(&ws_root, "ws-reg", bad).is_err(),
+                "must reject {bad_path}"
+            );
+        }
+        assert!(!ws_root
+            .join(".eostage/code_runner/bad_path_script")
+            .exists());
+
+        // CloudGee outside scripts/gee/ must be rejected.
+        let bad_gee = CodeRunnerRegisterScriptPayload {
+            workspace_id: "ws-reg".to_owned(),
+            script_id: Some("bad_gee_dir".to_owned()),
+            title: "Bad GEE".to_owned(),
+            session_id: None,
+            target: ScriptComputeTarget::CloudGee {
+                language: GeeScriptLanguage::Python,
+                project_id: None,
+                bbox: [116.0, 39.0, 117.0, 40.0],
+                scale_m: None,
+            },
+            script_rel_path: "scripts/not_gee.py".to_owned(),
+            code: "import ee\n".to_owned(),
+            parameters: Vec::new(),
+            timeout_sec: None,
+        };
+        assert!(register_script_in_workspace(&ws_root, "ws-reg", bad_gee).is_err());
+        assert!(!ws_root.join(".eostage/code_runner/bad_gee_dir").exists());
+
+        // Symlinked scripts/ escaping Zone-W must be rejected.
+        #[cfg(unix)]
+        {
+            let ws_sym = tmp.join("ws-sym");
+            fs::create_dir_all(&ws_sym).unwrap();
+            std::os::unix::fs::symlink(&outside, ws_sym.join("scripts")).unwrap();
+            let sym_payload = CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-sym".to_owned(),
+                script_id: Some("sym_escape".to_owned()),
+                title: "Symlink Escape".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/pwn.py".to_owned(),
+                code: "print(1)\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+            };
+            assert!(register_script_in_workspace(&ws_sym, "ws-sym", sym_payload).is_err());
+            assert!(!outside.join("pwn.py").exists());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn code_runner_parses_object_and_array_workspace_aoi_bbox_json() {
+        let obj = r#"{"west":116.2,"south":39.8,"east":116.6,"north":40.1,"crs":"EPSG:4326"}"#;
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(obj),
+            Some([116.2, 39.8, 116.6, 40.1])
+        );
+        let arr = "[116.2, 39.8, 116.6, 40.1]";
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(arr),
+            Some([116.2, 39.8, 116.6, 40.1])
+        );
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(
+                r#"{"west":116.2,"south":40.5,"east":116.6,"north":40.1}"#
+            ),
+            None
+        );
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(
+                r#"{"west":200.0,"south":39.8,"east":116.6,"north":40.1}"#
+            ),
+            None
+        );
     }
 }

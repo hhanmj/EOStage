@@ -46,6 +46,9 @@ export interface CodeRunnerPanelProps {
   onNavigateToMap?: (bounds?: [number, number, number, number] | null) => void;
   onArtifactUpdated?: (event: CodeRunnerArtifactUpdatedEvent) => void;
   onVersionChanged?: (version: number, code: string) => void;
+  onRegisterScript?: () => Promise<void> | void;
+  isRegisteringScript?: boolean;
+  registerScriptError?: string | null;
 }
 
 function resolveLanguage(artifact: ExecutableScriptArtifact): CodeLanguage {
@@ -54,7 +57,9 @@ function resolveLanguage(artifact: ExecutableScriptArtifact): CodeLanguage {
 }
 
 function targetSummaryOf(artifact: ExecutableScriptArtifact): string {
-  if (artifact.target.kind === "local_python_geo_compute") return `local_python:${artifact.target.env_name}`;
+  if (artifact.target.kind === "local_python_geo_compute") {
+    return `local_python:${artifact.target.env_name || "auto"}`;
+  }
   if (artifact.target.kind === "cloud_gee") return `cloud_gee:${artifact.target.language}`;
   return "cloud_openeo";
 }
@@ -137,6 +142,7 @@ export function CodeRunnerPanel({
   executionMode = "backend_registered", sessionId = null,
   isExpanded = false, onToggleExpand, onSendErrorToAgent,
   onNavigateToMap, onArtifactUpdated, onVersionChanged,
+  onRegisterScript, isRegisteringScript = false, registerScriptError = null,
 }: CodeRunnerPanelProps) {
   const { t } = useI18n();
   const editorRef = useRef<LiteCodeEditorHandle | null>(null);
@@ -752,10 +758,36 @@ export function CodeRunnerPanel({
       {modeNoticeText && (
         <div
           data-testid="code-runner-mode-notice"
-          className="flex shrink-0 items-center gap-1.5 border-b border-sp-line bg-sp-surface-muted/80 px-2.5 py-1 text-xs text-sp-text-secondary"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-sp-line bg-sp-surface-muted/80 px-2.5 py-1.5 text-xs text-sp-text-secondary"
         >
-          <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />
-          <span className="truncate">{modeNoticeText}</span>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />
+            <span className="truncate">{modeNoticeText}</span>
+          </div>
+          {isReadonlyUnregistered && onRegisterScript && (
+            <button
+              type="button"
+              disabled={isRegisteringScript}
+              onClick={() => void onRegisterScript()}
+              data-testid="code-runner-register-script-btn"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-accent/40 bg-sp-surface px-2 text-xs font-medium text-sp-accent hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+            >
+              {isRegisteringScript && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+              <span>
+                {isRegisteringScript
+                  ? t("agent.codeRunner.registeringScript")
+                  : t("agent.codeRunner.registerAndEnableEditingBtn")}
+              </span>
+            </button>
+          )}
+          {registerScriptError && (
+            <span
+              data-testid="code-runner-register-error"
+              className="w-full break-words text-xs text-sp-danger-text"
+            >
+              {t("agent.codeRunner.registerScriptFailed", { error: registerScriptError })}
+            </span>
+          )}
         </div>
       )}
 

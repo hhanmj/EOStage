@@ -30,10 +30,12 @@ import {
   type FileArtifactMeta,
   type FilePreviewPayloadResult,
 } from "@/lib/bridge";
-import { codeRunnerGetScript } from "@/lib/codeRunnerClient";
+import { codeRunnerGetScript, codeRunnerRegisterScript } from "@/lib/codeRunnerClient";
 import type {
   CodeRunnerArtifactUpdatedEvent,
   CodeRunnerFixContext,
+  CodeRunnerGetScriptResponse,
+  CodeRunnerRegisterScriptRequest,
   ExecutableScriptArtifact,
   ScriptRevisionSnapshot,
 } from "@/shell/api/codeRunnerTypes";
@@ -79,6 +81,10 @@ export interface ArtifactFilesPanelProps {
     code: string;
     revisions: ScriptRevisionSnapshot[];
   }>;
+  onRegisterScript?: (
+    payload: CodeRunnerRegisterScriptRequest,
+  ) => Promise<CodeRunnerGetScriptResponse>;
+  onScriptRegistered?: (artifact: ExecutableScriptArtifact) => void;
   onSendErrorToAgent?: (context: CodeRunnerFixContext) => void;
   onNavigateToMap?: (bounds?: [number, number, number, number] | null) => void;
   onArtifactUpdated?: (
@@ -136,6 +142,29 @@ function matchesCategory(
   }
 }
 
+function extractWorkspaceScriptRelPath(rawPath: string): string | null {
+  const norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!norm || !norm.toLowerCase().endsWith(".py")) return null;
+  let candidate: string | null = null;
+  if (norm.startsWith("scripts/") || norm.startsWith("scratch/")) {
+    candidate = norm;
+  } else {
+    const scriptsIdx = norm.lastIndexOf("/scripts/");
+    const scratchIdx = norm.lastIndexOf("/scratch/");
+    const bestIdx = Math.max(scriptsIdx, scratchIdx);
+    if (bestIdx >= 0) {
+      candidate = norm.slice(bestIdx + 1);
+    }
+  }
+  if (!candidate) return null;
+  const parts = candidate.split("/");
+  if (parts.length < 2) return null;
+  if (parts.some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("."))) {
+    return null;
+  }
+  return candidate;
+}
+
 function synthesizeScriptArtifactForFile(
   file: AgentExportCard,
   workspaceId: string,
@@ -150,7 +179,7 @@ function synthesizeScriptArtifactForFile(
     session_id: "",
     target: isJs
       ? { kind: "cloud_gee", language: "javascript", bbox: [-180, -85, 180, 85] }
-      : { kind: "local_python_geo_compute", env_name: "default", network_policy: "deny" },
+      : { kind: "local_python_geo_compute", env_name: "auto", network_policy: "deny" },
     script_rel_path: file.path,
     current_version: 1,
     parameters: [],
@@ -177,6 +206,8 @@ export function ArtifactFilesPanel({
   onSelectScriptId,
   inlineScriptOverride = null,
   onLoadScript = codeRunnerGetScript,
+  onRegisterScript = codeRunnerRegisterScript,
+  onScriptRegistered,
   onSendErrorToAgent,
   onNavigateToMap,
   onArtifactUpdated,
@@ -209,6 +240,11 @@ export function ArtifactFilesPanel({
   const [isCodeExpanded, setIsCodeExpanded] = useState(false);
   const [zoomFull, setZoomFull] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [localRegisteredScripts, setLocalRegisteredScripts] = useState<
+    Record<string, ExecutableScriptArtifact>
+  >({});
+  const [isRegisteringScript, setIsRegisteringScript] = useState(false);
+  const [registerScriptError, setRegisterScriptError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [menuState, setMenuState] = useState<{
@@ -218,14 +254,22 @@ export function ArtifactFilesPanel({
     item: ArtifactContextMenuItem | null;
   }>({ open: false, x: 0, y: 0, item: null });
 
+  useEffect(() => {
+    setLocalRegisteredScripts({});
+    setRegisterScriptError(null);
+  }, [workspaceId]);
+
   const allScripts = useMemo(() => {
     const map = new Map<string, ExecutableScriptArtifact>();
     for (const s of scripts) map.set(s.script_id, s);
+    for (const s of Object.values(localRegisteredScripts)) {
+      if (!map.has(s.script_id)) map.set(s.script_id, s);
+    }
     if (inlineScriptOverride && !map.has(inlineScriptOverride.artifact.script_id)) {
       map.set(inlineScriptOverride.artifact.script_id, inlineScriptOverride.artifact);
     }
     return Array.from(map.values());
-  }, [scripts, inlineScriptOverride]);
+  }, [scripts, localRegisteredScripts, inlineScriptOverride]);
 
   const normalizeRelPath = (p: string): string =>
     p.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -639,6 +683,70 @@ export function ArtifactFilesPanel({
     return null;
   }, [activeRegisteredScript, isInlineOverrideActive, workspaceId, loadedScript, activeFile, preview, effectiveWorkspaceId]);
 
+  const registrableScriptRelPath = useMemo(() => {
+    if (activeExecutionMode !== "readonly_unregistered" || !workspaceId || !activeFile) {
+      return null;
+    }
+    return extractWorkspaceScriptRelPath(activeFile.path);
+  }, [activeExecutionMode, workspaceId, activeFile]);
+
+  useEffect(() => {
+    setRegisterScriptError(null);
+  }, [activeFile?.path, activeRegisteredScript?.script_id]);
+
+  const handleRegisterUnregisteredScript = useCallback(async () => {
+    if (!workspaceId || !activeFile || !registrableScriptRelPath || !activeCodeRunnerPayload) {
+      return;
+    }
+    setIsRegisteringScript(true);
+    setRegisterScriptError(null);
+    try {
+      const normalizedSessionId = sessionId ? sessionId.replace(/^acp-ui-/, "") : null;
+      const res = await onRegisterScript({
+        workspace_id: workspaceId,
+        title: activeFile.filename || baseNameOf(registrableScriptRelPath),
+        session_id: normalizedSessionId,
+        target: {
+          kind: "local_python_geo_compute",
+          env_name: "auto",
+          network_policy: "deny",
+        },
+        script_rel_path: registrableScriptRelPath,
+        code: activeCodeRunnerPayload.code,
+        parameters: [],
+        timeout_sec: 120,
+      });
+      setLocalRegisteredScripts((prev) => ({
+        ...prev,
+        [res.artifact.script_id]: res.artifact,
+      }));
+      setLoadedScript({
+        status: "ready",
+        scriptId: res.artifact.script_id,
+        artifact: res.artifact,
+        code: res.code,
+        revisions: res.revisions ?? [],
+      });
+      onScriptRegistered?.(res.artifact);
+      onSelectScriptId?.(res.artifact.script_id);
+      onSelectPath(res.artifact.script_rel_path);
+    } catch (error) {
+      setRegisterScriptError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsRegisteringScript(false);
+    }
+  }, [
+    workspaceId,
+    activeFile,
+    registrableScriptRelPath,
+    activeCodeRunnerPayload,
+    sessionId,
+    onRegisterScript,
+    onScriptRegistered,
+    onSelectScriptId,
+    onSelectPath,
+  ]);
+
   return (
     <div
       data-testid="agent-files-panel"
@@ -829,6 +937,11 @@ export function ArtifactFilesPanel({
                     nextCode,
                   )
                 }
+                onRegisterScript={
+                  registrableScriptRelPath ? handleRegisterUnregisteredScript : undefined
+                }
+                isRegisteringScript={isRegisteringScript}
+                registerScriptError={registerScriptError}
               />
             ) : loadedScript.status === "error" ? (
               <div className="m-3 flex flex-col items-start gap-2 rounded-sp-card border border-sp-line bg-sp-surface p-3 text-xs">

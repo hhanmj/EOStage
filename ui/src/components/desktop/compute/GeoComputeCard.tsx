@@ -234,9 +234,14 @@ function ArtifactRow({
 export interface GeoComputeCardProps {
   output: GeoComputeOutput;
   onOpenLineage?: (workspaceId: string, runId: string) => void;
+  onOpenInCodeRunner?: (output: GeoComputeOutput) => void;
 }
 
-export function GeoComputeCard({ output, onOpenLineage }: GeoComputeCardProps) {
+export function GeoComputeCard({
+  output,
+  onOpenLineage,
+  onOpenInCodeRunner,
+}: GeoComputeCardProps) {
   const [logsExpanded, setLogsExpanded] = useState(false);
 
   const statusMeta =
@@ -292,6 +297,17 @@ export function GeoComputeCard({ output, onOpenLineage }: GeoComputeCardProps) {
           <span className="font-mono text-xs text-sp-text-muted">
             {t("agent.geoCompute.exitCode", { code: output.exit_code })}
           </span>
+          {onOpenInCodeRunner && output.script.rel_path && (
+            <button
+              type="button"
+              onClick={() => onOpenInCodeRunner(output)}
+              data-testid="geo-compute-open-in-code-runner-btn"
+              className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover cursor-pointer"
+            >
+              <FileCode2 className="h-3.5 w-3.5 text-sp-accent" />
+              {t("agent.geoCompute.openInCodeRunnerBtn")}
+            </button>
+          )}
           {onOpenLineage && (
             <button
               type="button"

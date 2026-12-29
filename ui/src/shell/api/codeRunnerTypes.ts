@@ -59,6 +59,18 @@ export interface CodeRunnerGetScriptResponse {
   artifact: ExecutableScriptArtifact; code: string; revisions: ScriptRevisionSnapshot[];
 }
 
+export interface CodeRunnerRegisterScriptRequest {
+  workspace_id: string;
+  script_id?: string | null;
+  title: string;
+  session_id?: string | null;
+  target: ScriptComputeTarget;
+  script_rel_path: string;
+  code: string;
+  parameters?: ScriptParameterBinding[];
+  timeout_sec?: number | null;
+}
+
 export interface CodeRunnerInspectResponse {
   findings: CodeRunnerReviewFinding[]; blocked_reasons: string[]; approval_id?: string | null;
 }
@@ -85,6 +97,8 @@ export interface CodeRunnerStatusEvent {
 
 export interface CodeRunnerArtifactUpdatedEvent {
   run_id: string; script_id: string; source_kind: "geo_compute" | "gee_cloud";
+  workspace_id?: string | null;
+  artifact?: ExecutableScriptArtifact | null;
   layer_records?: Array<Record<string, unknown>>;
   files?: Array<{ rel_path: string; kind?: string; title?: string }>;
   lineage_entry_id: string;
