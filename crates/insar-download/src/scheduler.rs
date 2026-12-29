@@ -2921,7 +2921,8 @@ fn coordinate(
                 }
                 let result = match store.lock() {
                     Ok(mut store) => {
-                        let result = freeze_nisar_execution_plan_v2(&mut store, *request);
+                        let result =
+                            freeze_nisar_execution_plan_v2(&mut store, *request, &verify_pool);
                         let _ = reconcile_live_controls(&store, &mut running);
                         result
                     }
@@ -2933,7 +2934,8 @@ fn coordinate(
             Ok(Message::NisarSourceSizeReady { request, response }) => {
                 let result = match store.lock() {
                     Ok(mut store) => {
-                        let result = freeze_nisar_source_size_v2(&mut store, *request);
+                        let result =
+                            freeze_nisar_source_size_v2(&mut store, *request, &verify_pool);
                         let _ = reconcile_live_controls(&store, &mut running);
                         result
                     }
@@ -4430,26 +4432,55 @@ fn reconcile_orbit_recheck_cancellations(store: &mut TaskStore, orbit_gate: &Orb
     }
 }
 
+fn is_legacy_nisar_subset_v1_item(task: &FrozenTaskSnapshot, item_id: &str) -> bool {
+    task.candidates
+        .iter()
+        .find(|item| item.item_id == item_id)
+        .and_then(|item| item.metadata.get("delivery_kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("remote_derived_subset")
+}
+
+fn is_active_or_prestarted_item_for_nisar_freeze(
+    runtime: &TaskRuntimeSnapshot,
+    verify_pool: &VerifyPoolState,
+    task_id: &str,
+    item_id: &str,
+) -> bool {
+    if runtime.status != insar_core::TaskLifecycleStatus::Running
+        || runtime.task_paused
+        || !runtime.selected_item_ids.iter().any(|id| id == item_id)
+    {
+        return false;
+    }
+    if runtime.active_item_ids.iter().any(|id| id == item_id) {
+        return true;
+    }
+    verify_pool
+        .prestarted
+        .contains(&(task_id.to_owned(), item_id.to_owned()))
+        && runtime.queued_item_ids.iter().any(|id| id == item_id)
+        && !runtime.paused_item_ids.iter().any(|id| id == item_id)
+        && !runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+        && !runtime.completed_item_ids.iter().any(|id| id == item_id)
+        && !runtime.failed_item_ids.iter().any(|id| id == item_id)
+        && !runtime.skipped_item_ids.iter().any(|id| id == item_id)
+}
+
 fn freeze_nisar_source_size_v2(
     store: &mut TaskStore,
     request: NisarSourceSizeReadyV2,
+    verify_pool: &VerifyPoolState,
 ) -> Result<u64, NisarSourceSizeFreezeError> {
     let current = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if current.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || current.runtime.task_paused
-        || !current
-            .runtime
-            .selected_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-        || !current
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !is_active_or_prestarted_item_for_nisar_freeze(
+        &current.runtime,
+        verify_pool,
+        &request.task_id,
+        &request.item_id,
+    ) {
         return Err(StoreError::NisarSubsetSourceSizeStateInvalid.into());
     }
     store.freeze_nisar_subset_source_size_v2(&StoreFreezeNisarSubsetSourceSizeV2Request {
@@ -4469,14 +4500,12 @@ fn freeze_nisar_source_size_v2(
     let reloaded = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if reloaded.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || reloaded.runtime.task_paused
-        || !reloaded
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !is_active_or_prestarted_item_for_nisar_freeze(
+        &reloaded.runtime,
+        verify_pool,
+        &request.task_id,
+        &request.item_id,
+    ) {
         return Err(StoreError::NisarSubsetSourceSizeStateInvalid.into());
     }
     reloaded
@@ -4493,18 +4522,17 @@ fn freeze_nisar_source_size_v2(
 fn freeze_nisar_execution_plan_v2(
     store: &mut TaskStore,
     request: NisarExecutionPlanReadyV2,
+    verify_pool: &VerifyPoolState,
 ) -> Result<NisarSubsetPlanV2, NisarExecutionPlanFreezeError> {
     let current = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if current.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || current.runtime.task_paused
-        || !current
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !is_active_or_prestarted_item_for_nisar_freeze(
+        &current.runtime,
+        verify_pool,
+        &request.task_id,
+        &request.item_id,
+    ) {
         return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid.into());
     }
     let current_item = current
@@ -4533,14 +4561,12 @@ fn freeze_nisar_execution_plan_v2(
     let reloaded = store
         .load_scheduler_task(&request.task_id)?
         .ok_or(StoreError::NotFound)?;
-    if reloaded.runtime.status != insar_core::TaskLifecycleStatus::Running
-        || reloaded.runtime.task_paused
-        || !reloaded
-            .runtime
-            .active_item_ids
-            .iter()
-            .any(|item_id| item_id == &request.item_id)
-    {
+    if !is_active_or_prestarted_item_for_nisar_freeze(
+        &reloaded.runtime,
+        verify_pool,
+        &request.task_id,
+        &request.item_id,
+    ) {
         return Err(StoreError::NisarSubsetExecutionPlanAttachStateInvalid.into());
     }
     let frozen_item = reloaded
@@ -5182,6 +5208,7 @@ fn schedule_stored_task(
                     || runtime.active_item_ids.contains(&item_id)
                     || running.contains_key(&key)
                     || verify_pool.prestarted.contains(&key)
+                    || is_legacy_nisar_subset_v1_item(&task, &item_id)
                 {
                     continue;
                 }
@@ -7983,6 +8010,293 @@ mod tests {
             rt
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prestarted_nisar_v2_freeze_eligibility_and_legacy_v1_skip() {
+        let mut pool = VerifyPoolState::default();
+        pool.prestarted
+            .insert(("t-nisar".to_owned(), "q-prestarted".to_owned()));
+        pool.prestarted
+            .insert(("t-nisar".to_owned(), "p-paused".to_owned()));
+        pool.prestarted
+            .insert(("t-nisar".to_owned(), "c-cancelled".to_owned()));
+
+        let base_runtime = TaskRuntimeSnapshot {
+            task_id: "t-nisar".to_owned(),
+            revision: 3,
+            status: TaskLifecycleStatus::Running,
+            concurrency: 1,
+            task_paused: false,
+            selected_item_ids: vec![
+                "a-active".to_owned(),
+                "q-prestarted".to_owned(),
+                "q-plain".to_owned(),
+                "p-paused".to_owned(),
+                "c-cancelled".to_owned(),
+                "done".to_owned(),
+            ],
+            checked_item_ids: vec![
+                "a-active".to_owned(),
+                "q-prestarted".to_owned(),
+                "q-plain".to_owned(),
+                "p-paused".to_owned(),
+                "c-cancelled".to_owned(),
+                "done".to_owned(),
+            ],
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: vec!["a-active".to_owned()],
+            queued_item_ids: vec!["q-prestarted".to_owned(), "q-plain".to_owned()],
+            paused_item_ids: vec!["p-paused".to_owned()],
+            cancelled_item_ids: vec!["c-cancelled".to_owned()],
+            completed_item_ids: vec!["done".to_owned()],
+            failed_item_ids: vec![],
+            skipped_item_ids: vec![],
+            updated_at: "2026-12-29T00:00:00Z".to_owned(),
+        };
+
+        assert!(is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "a-active"
+        ));
+        assert!(is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "q-prestarted"
+        ));
+        // Queued item NOT registered in verify_pool.prestarted stays rejected.
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "q-plain"
+        ));
+        // Paused, cancelled, completed items stay strictly rejected even if in prestarted.
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "p-paused"
+        ));
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "c-cancelled"
+        ));
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &base_runtime,
+            &pool,
+            "t-nisar",
+            "done"
+        ));
+        // Task pause rejects both active and prestarted items.
+        let mut paused_task = base_runtime.clone();
+        paused_task.task_paused = true;
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &paused_task,
+            &pool,
+            "t-nisar",
+            "q-prestarted"
+        ));
+        assert!(!is_active_or_prestarted_item_for_nisar_freeze(
+            &paused_task,
+            &pool,
+            "t-nisar",
+            "a-active"
+        ));
+
+        // Legacy V1 delivery_kind check matches only "remote_derived_subset", not V2.
+        let make_item = |id: &str, delivery_kind: Option<&str>| {
+            let mut metadata = serde_json::Map::new();
+            if let Some(kind) = delivery_kind {
+                metadata.insert("delivery_kind".to_owned(), serde_json::json!(kind));
+            }
+            insar_core::SnapshotItem {
+                item_id: id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: id.to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }
+        };
+        let task = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: "t-nisar".to_owned(),
+            batch_id: "b-nisar".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            aoi_name: "aoi".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            output_root: std::env::temp_dir(),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: None,
+            orbit_association: None,
+            candidates: vec![
+                make_item("v1", Some("remote_derived_subset")),
+                make_item("v2", Some("remote_derived_subset_v2")),
+                make_item("plain", None),
+            ],
+            initial_selected_item_ids: vec!["v1".to_owned(), "v2".to_owned(), "plain".to_owned()],
+        };
+        assert!(is_legacy_nisar_subset_v1_item(&task, "v1"));
+        assert!(!is_legacy_nisar_subset_v1_item(&task, "v2"));
+        assert!(!is_legacy_nisar_subset_v1_item(&task, "plain"));
+    }
+
+    #[test]
+    fn legacy_nisar_v1_does_not_prestart_concurrently_while_verifying() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-legacy-v1-no-prestart-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("tasks.sqlite");
+        let mut store = TaskStore::open(&db).unwrap();
+        let items: Vec<insar_core::SnapshotItem> = ["v1-1", "v1-2"]
+            .into_iter()
+            .map(|id| {
+                let mut metadata = serde_json::Map::new();
+                metadata.insert(
+                    "delivery_kind".to_owned(),
+                    serde_json::json!("remote_derived_subset"),
+                );
+                insar_core::SnapshotItem {
+                    item_id: id.to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    display_name: id.to_owned(),
+                    acquisition_datetime: None,
+                    footprint_geojson: None,
+                    metadata,
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                }
+            })
+            .collect();
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b-v1".to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    created_at: "2026-12-29T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: items,
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b-v1".to_owned(),
+                    checked_item_ids: vec!["v1-1".to_owned(), "v1-2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t-v1-serial".to_owned(),
+                batch_id: "b-v1".to_owned(),
+                selected_item_ids: vec!["v1-1".to_owned(), "v1-2".to_owned()],
+                checked_item_ids: vec!["v1-1".to_owned(), "v1-2".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-29T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        drop(store);
+
+        let active_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct SerialV1Worker {
+            active_count: Arc<std::sync::atomic::AtomicUsize>,
+            max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl DownloadWorker for SerialV1Worker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                let now = self.active_count.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+                if work.item.item_id == "v1-1" {
+                    // Even if notifying verifying, legacy V1 must NOT prestart v1-2.
+                    notify_current_item_verifying();
+                    thread::sleep(Duration::from_millis(250));
+                }
+                self.active_count.fetch_sub(1, Ordering::SeqCst);
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Completed,
+                    destination: work.task.output_root,
+                    bytes_written: 128,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-29T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let shared_store = Arc::new(Mutex::new(TaskStore::open(&db).unwrap()));
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::clone(&shared_store),
+            Arc::new(SerialV1Worker {
+                active_count: Arc::clone(&active_count),
+                max_concurrent: Arc::clone(&max_concurrent),
+            }),
+            Duration::from_millis(20),
+        );
+        scheduler.wake();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let completed = loop {
+            let rt = shared_store
+                .lock()
+                .unwrap()
+                .load_scheduler_control_runtime("t-v1-serial")
+                .unwrap();
+            if let Some(ref snap) = rt {
+                if snap.status == TaskLifecycleStatus::Completed {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        drop(scheduler);
+        assert!(completed, "legacy V1 task must complete");
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "legacy V1 task must never prestart concurrently"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

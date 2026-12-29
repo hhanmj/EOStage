@@ -4074,9 +4074,9 @@ impl ProductionDownloadWorker {
         network_budget
             .validate_actual(total_requests, total_response_body_bytes)
             .map_err(map_nisar_range_error)?;
-        // All remote Range transfers have finished; hand off the network slot
-        // before synchronous local HDF5 writing and scientific validation.
-        crate::scheduler::notify_current_item_verifying();
+        // Legacy NISAR V1 shares `.insar-nisar-range/<task_id>` across items
+        // in the same task, so it must NOT release its network slot early or
+        // allow concurrent prestart/prefetch before workspace cleanup finishes.
         let writer = OfflineNisarSubsetWriter::new(
             work.task.output_root.clone(),
             Arc::clone(&self.destination_lease),
