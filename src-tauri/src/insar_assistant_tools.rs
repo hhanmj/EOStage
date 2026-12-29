@@ -21,6 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use insar_agent::physics_guard::{evaluate_sar_preflight_metrics, GuardrailSeverity, SarSceneMeta};
 use insar_agent_model::ToolDescription;
 use insar_burst_l2::{
     preflight_burst_pair, preflight_local_sbas_stack as engine_preflight_sbas,
@@ -2302,6 +2303,240 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         }
     }
 
+    // --- 15. Sentinel-1 TOPS Burst Azimuth Timing Synchronization (PHY-SAR-005) ---
+    let s1_preflight_obj = metrics.get("s1_stack_preflight");
+    let burst_delta_ms = metrics
+        .get("burst_start_delta_ms")
+        .or_else(|| metrics.get("max_burst_start_delta_ms"))
+        .or_else(|| s1_preflight_obj.and_then(|p| p.get("max_burst_start_delta_ms")))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    if let Some(dt_ms) = burst_delta_ms {
+        let sync_guard = evaluate_sar_preflight_metrics(
+            &[SarSceneMeta {
+                scene_id: "s1_stack_burst_sync".to_owned(),
+                burst_start_delta_ms: Some(dt_ms),
+                ..SarSceneMeta::default()
+            }],
+            true,
+        );
+        if sync_guard
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block)
+        {
+            let mut ev = Map::new();
+            ev.insert("rule_id".to_owned(), json!("PHY-SAR-005"));
+            ev.insert("burst_start_delta_ms".to_owned(), json!(dt_ms));
+            ev.insert("threshold_ms".to_owned(), json!(5.0));
+            findings.push(QcFinding {
+                code: "INSAR_TOPS_BURST_SYNC_MISMATCH".to_owned(),
+                severity: "RISK".to_owned(),
+                summary: format!(
+                    "TOPS burst azimuth timing synchronization mismatch detected (|delta_t_burst| = {:.2} ms >= 5.0 ms; PHY-SAR-005).",
+                    dt_ms.abs()
+                ),
+                evidence: ev,
+            });
+            param_suggestions.push(QcParamSuggestion {
+                key: "maxBurstStartDeltaMs".to_owned(),
+                suggested_value: json!(5.0),
+                rationale: "Drop unsynchronized TOPS burst pairs with |delta_t_burst| >= 5.0 ms before download or interferogram formation."
+                    .to_owned(),
+            });
+        }
+    }
+
+    // --- 16. Wrapped Phase Triplet Closure QC (PHY-SAR-005) ---
+    let closure_obj = metrics.get("phase_closure_qc").unwrap_or(metrics);
+    let closure_median = closure_obj
+        .get("phase_closure_median_rad")
+        .or_else(|| metrics.get("phase_closure_median_rad"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let closure_max_triplet = closure_obj
+        .get("max_triplet_closure_median_rad")
+        .or_else(|| metrics.get("max_triplet_closure_median_rad"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let closure_valid_pixels = closure_obj
+        .get("phase_closure_valid_pixels")
+        .or_else(|| metrics.get("phase_closure_valid_pixels"))
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+    let triplets_evaluated = closure_obj
+        .get("triplets_evaluated")
+        .or_else(|| metrics.get("triplets_evaluated"))
+        .and_then(Value::as_u64);
+    let worst_triplets = closure_obj
+        .get("worst_triplets")
+        .or_else(|| metrics.get("worst_triplets"))
+        .and_then(Value::as_array);
+    let bad_pair_rankings = closure_obj
+        .get("bad_pair_rankings")
+        .or_else(|| metrics.get("bad_pair_rankings"))
+        .and_then(Value::as_array);
+
+    let mut closure_scenes: Vec<SarSceneMeta> = Vec::new();
+    let mut has_2pi_unwrapped_anomaly = false;
+    let mut max_worst_triplet_rad: Option<f64> = None;
+    let stack_vp_for_guard = match closure_valid_pixels {
+        Some(vp) => Some(vp),
+        None if triplets_evaluated == Some(0) => Some(0),
+        None => None,
+    };
+    if let Some(med) = closure_median {
+        closure_scenes.push(SarSceneMeta {
+            scene_id: "stack_phase_closure".to_owned(),
+            phase_closure_median_rad: Some(med),
+            phase_closure_valid_pixels: stack_vp_for_guard,
+            ..SarSceneMeta::default()
+        });
+    }
+    if worst_triplets.is_none_or(Vec::is_empty) {
+        if let Some(max_med) = closure_max_triplet {
+            closure_scenes.push(SarSceneMeta {
+                scene_id: "stack_max_triplet_closure".to_owned(),
+                phase_closure_median_rad: Some(max_med),
+                phase_closure_valid_pixels: stack_vp_for_guard,
+                ..SarSceneMeta::default()
+            });
+        }
+    }
+    if let Some(triplets) = worst_triplets {
+        for (idx, tr) in triplets.iter().enumerate() {
+            let tr_valid_px = tr
+                .get("valid_pixels")
+                .and_then(Value::as_u64)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+            let tr_med = tr
+                .get("median_abs_closure_rad")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let tr_2pi_ratio = tr
+                .get("unwrapped_2pi_error_ratio")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            if tr_valid_px.is_some_and(|vp| vp > 100) && tr_2pi_ratio.is_some_and(|r| r > 0.05) {
+                has_2pi_unwrapped_anomaly = true;
+            }
+            if let Some(med) = tr_med {
+                if tr_valid_px.unwrap_or(200) > 100 {
+                    max_worst_triplet_rad =
+                        Some(max_worst_triplet_rad.map_or(med.abs(), |cur| cur.max(med.abs())));
+                }
+                let scene_label = tr
+                    .get("epochs")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("_")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("triplet_{idx}"));
+                closure_scenes.push(SarSceneMeta {
+                    scene_id: scene_label,
+                    phase_closure_median_rad: Some(med),
+                    phase_closure_valid_pixels: tr_valid_px,
+                    ..SarSceneMeta::default()
+                });
+            }
+        }
+    }
+    if !closure_scenes.is_empty() || has_2pi_unwrapped_anomaly {
+        let closure_guard = evaluate_sar_preflight_metrics(&closure_scenes, true);
+        let phy_sar_005_warn = closure_guard
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "PHY-SAR-005");
+        if phy_sar_005_warn || has_2pi_unwrapped_anomaly {
+            let effective_rad = closure_max_triplet
+                .or(max_worst_triplet_rad)
+                .or(closure_median)
+                .unwrap_or(0.0);
+            let top_bad_pair = bad_pair_rankings
+                .and_then(|arr| arr.first())
+                .and_then(|entry| entry.get("pair_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut ev = Map::new();
+            ev.insert("rule_id".to_owned(), json!("PHY-SAR-005"));
+            if let Some(med) = closure_median {
+                ev.insert("phase_closure_median_rad".to_owned(), json!(med));
+            }
+            if let Some(max_med) = closure_max_triplet {
+                ev.insert("max_triplet_closure_median_rad".to_owned(), json!(max_med));
+            }
+            if let Some(vp) = closure_valid_pixels {
+                ev.insert("phase_closure_valid_pixels".to_owned(), json!(vp));
+            }
+            if let Some(te) = triplets_evaluated {
+                ev.insert("triplets_evaluated".to_owned(), json!(te));
+            }
+            if has_2pi_unwrapped_anomaly {
+                ev.insert("unwrapped_2pi_anomaly".to_owned(), json!(true));
+            }
+            if let Some(ref bp) = top_bad_pair {
+                ev.insert("top_bad_pair".to_owned(), json!(bp));
+            }
+            if let Some(rankings) = bad_pair_rankings {
+                if !rankings.is_empty() {
+                    ev.insert(
+                        "bad_pair_rankings".to_owned(),
+                        Value::Array(rankings.iter().take(5).cloned().collect()),
+                    );
+                }
+            }
+            let severity = if effective_rad > 1.0 || has_2pi_unwrapped_anomaly {
+                "RISK"
+            } else {
+                "WARN"
+            };
+            let pair_note = top_bad_pair
+                .as_deref()
+                .map(|p| format!(" Top suspect pair: {p}."))
+                .unwrap_or_default();
+            let summary = if has_2pi_unwrapped_anomaly && !phy_sar_005_warn {
+                format!(
+                    "Unwrapped 2*pi phase triplet closure anomaly detected before SBAS inversion (PHY-SAR-005).{pair_note}"
+                )
+            } else {
+                format!(
+                    "Elevated wrapped phase triplet closure residual detected before SBAS inversion (max triplet median = {:.3} rad > 0.50 rad; PHY-SAR-005).{pair_note}",
+                    effective_rad.abs()
+                )
+            };
+            findings.push(QcFinding {
+                code: "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY".to_owned(),
+                severity: severity.to_owned(),
+                summary,
+                evidence: ev,
+            });
+            if let Some(bp) = top_bad_pair {
+                param_suggestions.push(QcParamSuggestion {
+                    key: "dropInterferogramPairs".to_owned(),
+                    suggested_value: json!([bp]),
+                    rationale: "Inspect or drop the highest-ranked pair participating in high-closure triplets before SBAS inversion."
+                        .to_owned(),
+                });
+            }
+            if !no_closed_loops
+                && !param_suggestions
+                    .iter()
+                    .any(|s| s.key == "unwrapErrorMethod")
+            {
+                param_suggestions.push(QcParamSuggestion {
+                    key: "unwrapErrorMethod".to_owned(),
+                    suggested_value: json!("bridging_phase_closure"),
+                    rationale: "Enable bridging_phase_closure to resolve unwrapping/closure inconsistencies across closed interferogram triplets."
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
     QcDiagnosis {
         findings,
         param_suggestions,
@@ -2456,6 +2691,27 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                                 }
                             }
                         }
+                        let mut pc_candidates = Vec::with_capacity(3);
+                        if mintpy_dir_safe && is_safe_dir(&mintpy_dir.join(".eostage")) {
+                            pc_candidates.push(mintpy_dir.join(".eostage/phase_closure_qc.json"));
+                        }
+                        if is_safe_dir(&ws_dir.join(".eostage")) {
+                            pc_candidates.push(ws_dir.join(".eostage/phase_closure_qc.json"));
+                        }
+                        pc_candidates
+                            .push(ws_dir.join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME));
+                        for pc_path in pc_candidates {
+                            if let Some(raw) = read_safe_file(&pc_path) {
+                                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                    if val.is_object() {
+                                        merged_metrics
+                                            .entry("phase_closure_qc".to_owned())
+                                            .or_insert(val);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         let mut cfg_candidates = Vec::with_capacity(2);
                         if mintpy_dir_safe {
                             cfg_candidates.push(mintpy_dir.join("smallbaselineApp.cfg"));
@@ -2499,6 +2755,50 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                                     }
                                 }
                                 break;
+                            }
+                        }
+                    }
+                }
+                if !merged_metrics.contains_key("phase_closure_qc") {
+                    let proj_root = Path::new(&insp.manifest.root_dir);
+                    if is_safe_dir(proj_root) {
+                        let mut local_pc_candidates = vec![
+                            proj_root.join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
+                            proj_root
+                                .join("02_Interferograms")
+                                .join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
+                            proj_root
+                                .join("03_SBAS")
+                                .join(insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME),
+                        ];
+                        for parent_rel in ["02_Interferograms", "03_SBAS", "03_SBAS_Stacks"] {
+                            let parent_dir = proj_root.join(parent_rel);
+                            if is_safe_dir(&parent_dir) {
+                                if let Ok(entries) = fs::read_dir(&parent_dir) {
+                                    let mut subdirs: Vec<PathBuf> = entries
+                                        .filter_map(Result::ok)
+                                        .map(|e| e.path())
+                                        .filter(|p| is_safe_dir(p))
+                                        .collect();
+                                    subdirs.sort();
+                                    for sub in subdirs.into_iter().rev().take(8) {
+                                        local_pc_candidates.push(
+                                            sub.join(
+                                                insar_burst_l2::SBAS_PHASE_CLOSURE_QC_FILENAME,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for pc_path in local_pc_candidates {
+                            if let Some(raw) = read_safe_file(&pc_path) {
+                                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                    if val.is_object() {
+                                        merged_metrics.insert("phase_closure_qc".to_owned(), val);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -6525,6 +6825,196 @@ mod tests {
                 .any(|f| f["code"] == "INSAR_COSEISMIC_DERAMP_FORBIDDEN"));
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnose_qc_tops_burst_sync_phy_sar_005_blocks_at_5ms_and_passes_below() {
+        let pass = diagnose_insar_qc_metrics(&json!({
+            "max_burst_start_delta_ms": 2.35,
+        }));
+        assert!(!pass
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_TOPS_BURST_SYNC_MISMATCH"));
+
+        let blocked = diagnose_insar_qc_metrics(&json!({
+            "s1_stack_preflight": {
+                "max_burst_start_delta_ms": 6.4,
+            }
+        }));
+        let f = blocked
+            .findings
+            .iter()
+            .find(|f| f.code == "INSAR_TOPS_BURST_SYNC_MISMATCH")
+            .expect("expected TOPS burst sync mismatch finding");
+        assert_eq!(f.severity, "RISK");
+        assert_eq!(
+            f.evidence.get("rule_id").and_then(Value::as_str),
+            Some("PHY-SAR-005")
+        );
+        assert!(blocked
+            .param_suggestions
+            .iter()
+            .any(|s| s.key == "maxBurstStartDeltaMs"));
+    }
+
+    #[test]
+    fn diagnose_qc_wrapped_phase_triplet_closure_wired_to_phy_sar_005_and_bad_pair_locator() {
+        // 1. Clean zero-closure stack passes without findings
+        let clean = diagnose_insar_qc_metrics(&json!({
+            "phase_closure_qc": {
+                "phase_closure_median_rad": 0.04,
+                "max_triplet_closure_median_rad": 0.08,
+                "phase_closure_valid_pixels": 420,
+                "triplets_evaluated": 4,
+                "worst_triplets": [
+                    {
+                        "epochs": ["20250101", "20250113", "20250125"],
+                        "pairs": ["20250101_20250113", "20250113_20250125", "20250101_20250125"],
+                        "median_abs_closure_rad": 0.08,
+                        "valid_pixels": 420,
+                        "exceeds_threshold": false
+                    }
+                ],
+                "bad_pair_rankings": []
+            }
+        }));
+        assert!(!clean
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"));
+
+        // 2. High wrapped closure with valid_pixels <= 100 is strictly guarded
+        let guarded = diagnose_insar_qc_metrics(&json!({
+            "phase_closure_qc": {
+                "phase_closure_median_rad": 1.65,
+                "max_triplet_closure_median_rad": 1.65,
+                "phase_closure_valid_pixels": 100,
+                "triplets_evaluated": 0,
+                "worst_triplets": [],
+                "bad_pair_rankings": []
+            }
+        }));
+        assert!(!guarded
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"));
+
+        // 3. Real non-closure anomaly with > 100 valid pixels triggers PHY-SAR-005 + bad pair suggestion
+        let anomaly = diagnose_insar_qc_metrics(&json!({
+            "phase_closure_qc": {
+                "phase_closure_median_rad": 0.72,
+                "max_triplet_closure_median_rad": 1.35,
+                "phase_closure_valid_pixels": 256,
+                "triplets_evaluated": 4,
+                "worst_triplets": [
+                    {
+                        "epochs": ["20250101", "20250113", "20250125"],
+                        "pairs": ["20250101_20250113", "20250113_20250125", "20250101_20250125"],
+                        "median_abs_closure_rad": 1.35,
+                        "valid_pixels": 256,
+                        "exceeds_threshold": true
+                    }
+                ],
+                "bad_pair_rankings": [
+                    {
+                        "pair_id": "20250101_20250113",
+                        "high_closure_triplet_count": 2,
+                        "total_triplet_count": 2,
+                        "high_closure_fraction": 1.0,
+                        "max_triplet_closure_rad": 1.35
+                    }
+                ]
+            }
+        }));
+        let f = anomaly
+            .findings
+            .iter()
+            .find(|f| f.code == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY")
+            .expect("expected phase triplet closure anomaly finding");
+        assert_eq!(f.severity, "RISK");
+        assert_eq!(
+            f.evidence.get("rule_id").and_then(Value::as_str),
+            Some("PHY-SAR-005")
+        );
+        assert_eq!(
+            f.evidence.get("top_bad_pair").and_then(Value::as_str),
+            Some("20250101_20250113")
+        );
+        assert!(anomaly
+            .param_suggestions
+            .iter()
+            .any(|s| s.key == "dropInterferogramPairs"
+                && s.suggested_value == json!(["20250101_20250113"])));
+
+        // 4. End-to-end on-disk .eostage/phase_closure_qc.json is read by insar_project_inspect_qc
+        let base = temp_dir("e2e_phase_closure_qc");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(proj_dir.join("04_Inversion_Runs/mintpy/.eostage")).unwrap();
+        fs::write(
+            proj_dir.join("04_Inversion_Runs/mintpy/.eostage/phase_closure_qc.json"),
+            serde_json::to_vec_pretty(&json!({
+                "phase_closure_median_rad": 0.92,
+                "max_triplet_closure_median_rad": 1.28,
+                "phase_closure_valid_pixels": 320,
+                "triplets_evaluated": 2,
+                "worst_triplets": [
+                    {
+                        "epochs": ["20250101", "20250113", "20250125"],
+                        "pairs": ["20250101_20250113", "20250113_20250125", "20250101_20250125"],
+                        "median_abs_closure_rad": 1.28,
+                        "valid_pixels": 320,
+                        "exceeds_threshold": true
+                    }
+                ],
+                "bad_pair_rankings": [
+                    {
+                        "pair_id": "20250101_20250113",
+                        "high_closure_triplet_count": 2,
+                        "total_triplet_count": 2,
+                        "high_closure_fraction": 1.0,
+                        "max_triplet_closure_rad": 1.28
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let proj = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "ClosureQcProj".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(
+                    proj_dir
+                        .join("04_Inversion_Runs")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let res = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": proj.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(res["ok"], true);
+        assert!(res["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"));
         let _ = fs::remove_dir_all(&base);
     }
 }

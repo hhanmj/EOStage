@@ -83,9 +83,13 @@ pub use preview::{
 };
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
 pub use sbas::{
-    preflight_local_sbas_stack, run_local_sbas_stack, LocalEpochBurstInput, LocalSbasStackRequest,
-    LocalStackNetworkConfig, LocalSubswathBursts, SbasEpochSummary, SbasNetworkPlan,
-    SbasPairResultSummary, SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME,
+    compute_sbas_dir_phase_closure_qc, compute_wrapped_phase_triplet_closure,
+    preflight_local_sbas_stack, run_local_sbas_stack, BadPairClosureRank, LocalEpochBurstInput,
+    LocalSbasStackRequest, LocalStackNetworkConfig, LocalSubswathBursts, PhaseClosurePairInput,
+    PhaseClosureQcReport, PhaseClosureTripletSummary, PhaseGridSpec, SbasEpochSummary,
+    SbasNetworkPlan, SbasPairResultSummary, SbasPairSpec, SbasStackProgress, SbasStackReport,
+    PAIR_DONE_FILENAME, PHASE_CLOSURE_COHERENCE_MIN, PHASE_CLOSURE_MIN_VALID_PIXELS,
+    PHASE_CLOSURE_UNWRAPPED_2PI_RATIO_WARN, PHASE_CLOSURE_WARN_RAD, SBAS_PHASE_CLOSURE_QC_FILENAME,
     SBAS_STACK_QC_FILENAME, SBAS_STACK_SCHEMA_VERSION,
 };
 pub use stitch::{

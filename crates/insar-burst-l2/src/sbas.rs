@@ -6,7 +6,7 @@
 //! `prep_hyp3.py`-compatible `*_clip.tif` + `<stem>.txt` outputs with zero GDAL
 //! clip-alignment overhead.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +39,15 @@ use crate::xml_meta::{parse_burst_xml_file, parse_esa_pod_eof_full_file, BurstPh
 
 pub const PAIR_DONE_FILENAME: &str = ".eostage_pair_done.json";
 pub const SBAS_STACK_QC_FILENAME: &str = "sbas_stack_qc.json";
+pub const SBAS_PHASE_CLOSURE_QC_FILENAME: &str = "phase_closure_qc.json";
 pub const SBAS_STACK_SCHEMA_VERSION: u32 = 1;
+pub const PHASE_CLOSURE_COHERENCE_MIN: f32 = 0.3;
+pub const PHASE_CLOSURE_MIN_VALID_PIXELS: usize = 100;
+pub const PHASE_CLOSURE_WARN_RAD: f64 = 0.50;
+pub const PHASE_CLOSURE_UNWRAPPED_2PI_RATIO_WARN: f64 = 0.05;
+const MAX_PHASE_CLOSURE_TIFF_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PHASE_CLOSURE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_WORST_TRIPLETS_REPORTED: usize = 16;
 
 fn default_true() -> bool {
     true
@@ -343,6 +351,136 @@ pub struct SbasStackReport {
     pub total_elapsed_ms: u64,
     pub cancelled: bool,
     pub warnings: Vec<String>,
+}
+
+/// Grid geometry, CRS, and affine geotransform that must match strictly across
+/// interferogram pairs before computing pixel-level phase triplet closure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseGridSpec {
+    pub width: usize,
+    pub height: usize,
+    pub crs: String,
+    /// GDAL-style affine geotransform `[origin_x, pixel_width, rot_x, origin_y, rot_y, pixel_height]`.
+    pub geotransform: [f64; 6],
+}
+
+impl PhaseGridSpec {
+    pub fn from_target_grid(grid: &TargetGrid) -> Self {
+        Self {
+            width: grid.width,
+            height: grid.height,
+            crs: "EPSG:4326".to_string(),
+            geotransform: [
+                grid.west_deg,
+                grid.resolution_deg,
+                0.0,
+                grid.north_deg,
+                0.0,
+                -grid.resolution_deg,
+            ],
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), BurstL2Error> {
+        if self.width == 0 || self.height == 0 {
+            return Err(BurstL2Error::InvalidRequest(
+                "phase closure grid dimensions must be non-zero".to_string(),
+            ));
+        }
+        if self.crs.trim().is_empty() {
+            return Err(BurstL2Error::InvalidRequest(
+                "phase closure grid CRS must be explicitly specified".to_string(),
+            ));
+        }
+        if !self.geotransform.iter().all(|v| v.is_finite())
+            || self.geotransform[1].abs() <= 0.0
+            || self.geotransform[5].abs() <= 0.0
+        {
+            return Err(BurstL2Error::InvalidRequest(
+                "phase closure geotransform must have finite non-zero pixel spacing".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false;
+        }
+        if !self.crs.trim().eq_ignore_ascii_case(other.crs.trim()) {
+            return false;
+        }
+        for (idx, (a, b)) in self
+            .geotransform
+            .iter()
+            .zip(other.geotransform.iter())
+            .enumerate()
+        {
+            if !a.is_finite() || !b.is_finite() {
+                return false;
+            }
+            let tol = if idx == 1 || idx == 5 { 1e-12 } else { 1e-9 };
+            if (a - b).abs() > tol {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Borrowed phase and coherence grid for one interferogram pair in a triplet closure check.
+#[derive(Debug, Clone)]
+pub struct PhaseClosurePairInput<'a> {
+    pub pair_id: String,
+    pub reference_date: String,
+    pub secondary_date: String,
+    pub grid: PhaseGridSpec,
+    pub phase: &'a [f32],
+    pub coherence: &'a [f32],
+    /// Set true when `phase` contains unwrapped radians (enables additional integer `2*pi` jump detection).
+    pub is_unwrapped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseClosureTripletSummary {
+    pub epochs: [String; 3],
+    pub pairs: [String; 3],
+    pub median_abs_closure_rad: f64,
+    pub rms_closure_rad: f64,
+    pub valid_pixels: usize,
+    pub exceeds_threshold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrapped_closure_median_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrapped_2pi_error_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BadPairClosureRank {
+    pub pair_id: String,
+    pub high_closure_triplet_count: usize,
+    pub total_triplet_count: usize,
+    pub high_closure_fraction: f64,
+    pub max_triplet_closure_rad: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseClosureQcReport {
+    pub coherence_threshold: f64,
+    pub min_valid_pixels: usize,
+    pub closure_threshold_rad: f64,
+    pub triplets_found: usize,
+    pub triplets_evaluated: usize,
+    pub triplets_skipped_low_pixels: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_closure_median_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_triplet_closure_median_rad: Option<f64>,
+    pub phase_closure_valid_pixels: usize,
+    pub unwrapped_2pi_anomaly_triplets: usize,
+    pub exceeds_threshold: bool,
+    pub worst_triplets: Vec<PhaseClosureTripletSummary>,
+    pub bad_pair_rankings: Vec<BadPairClosureRank>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2282,6 +2420,24 @@ pub fn run_local_sbas_stack(
     let esd_metadata_present = !(stack_esd_eligible
         && !pair_results.is_empty()
         && pair_results.iter().all(|p| p.esd_qc.is_none()));
+    let phase_closure_qc = match compute_sbas_dir_phase_closure_qc(&ifg_root, &pair_results, &grid)
+    {
+        Ok(Some(qc)) => {
+            if qc.exceeds_threshold
+                && !all_warnings
+                    .iter()
+                    .any(|w| w == "SBAS_STACK_PHASE_CLOSURE_HIGH")
+            {
+                all_warnings.push("SBAS_STACK_PHASE_CLOSURE_HIGH".to_string());
+            }
+            Some(qc)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            all_warnings.push(format!("SBAS_STACK_PHASE_CLOSURE_SKIPPED: {err}"));
+            None
+        }
+    };
     let mut report = SbasStackReport {
         schema_version: SBAS_STACK_SCHEMA_VERSION,
         epoch_count: plan.epochs.len(),
@@ -2306,6 +2462,15 @@ pub fn run_local_sbas_stack(
         cancelled: false,
         warnings: all_warnings,
     };
+    if let Some(ref pc_qc) = phase_closure_qc {
+        check_cancel(cancel)?;
+        let pc_bytes = serde_json::to_vec_pretty(pc_qc)
+            .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
+        write_atomic_synced_file(
+            &req.output_dir.join(SBAS_PHASE_CLOSURE_QC_FILENAME),
+            &pc_bytes,
+        )?;
+    }
     let pruned = prune_and_publish_qc(
         &ifg_root,
         &expected_slugs,
@@ -2430,6 +2595,794 @@ fn aggregate_stack_subswath_qc(
         low_overlap_warning_pairs,
         max_post_merge_rewrap_rmse_rad,
     )
+}
+
+fn median_f64_in_place(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some(0.5 * (vals[mid - 1] + vals[mid]))
+    }
+}
+
+fn wrap_phase_rad(angle: f64) -> f64 {
+    angle.sin().atan2(angle.cos())
+}
+
+/// Computes pixel-level wrapped phase triplet closure `C_abc = wrap(phi_ab + phi_bc - phi_ac)`
+/// strictly on matching CRS/transform/grid, masking pixels with `coherence > 0.3` and requiring
+/// `valid_pixels > 100`. Ranks worst triplets and identifies the most likely corrupted pair(s).
+pub fn compute_wrapped_phase_triplet_closure(
+    pairs: &[PhaseClosurePairInput<'_>],
+) -> Result<PhaseClosureQcReport, BurstL2Error> {
+    if pairs.is_empty() {
+        return Ok(PhaseClosureQcReport {
+            coherence_threshold: f64::from(PHASE_CLOSURE_COHERENCE_MIN),
+            min_valid_pixels: PHASE_CLOSURE_MIN_VALID_PIXELS,
+            closure_threshold_rad: PHASE_CLOSURE_WARN_RAD,
+            triplets_found: 0,
+            triplets_evaluated: 0,
+            triplets_skipped_low_pixels: 0,
+            phase_closure_median_rad: None,
+            max_triplet_closure_median_rad: None,
+            phase_closure_valid_pixels: 0,
+            unwrapped_2pi_anomaly_triplets: 0,
+            exceeds_threshold: false,
+            worst_triplets: Vec::new(),
+            bad_pair_rankings: Vec::new(),
+        });
+    }
+
+    let ref_grid = &pairs[0].grid;
+    ref_grid.validate()?;
+    let pixel_count = ref_grid
+        .width
+        .checked_mul(ref_grid.height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("phase closure pixel count".to_string()))?;
+
+    // Map canonical ordered edge (epoch_lo, epoch_hi) -> (pair_index, sign: +1.0 or -1.0)
+    let mut edge_map: BTreeMap<(String, String), (usize, f64)> = BTreeMap::new();
+    let mut epoch_set: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, p) in pairs.iter().enumerate() {
+        p.grid.validate()?;
+        if !ref_grid.matches(&p.grid) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "phase closure grid/CRS/transform mismatch on pair '{}' (expected {}x{} {}, got {}x{} {})",
+                p.pair_id,
+                ref_grid.width,
+                ref_grid.height,
+                ref_grid.crs,
+                p.grid.width,
+                p.grid.height,
+                p.grid.crs
+            )));
+        }
+        if p.phase.len() != pixel_count || p.coherence.len() != pixel_count {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "phase closure buffer size mismatch on pair '{}' (expected {pixel_count} pixels, got phase={}, coherence={})",
+                p.pair_id,
+                p.phase.len(),
+                p.coherence.len()
+            )));
+        }
+        let d1 = p.reference_date.trim();
+        let d2 = p.secondary_date.trim();
+        if d1.is_empty() || d2.is_empty() || d1 == d2 {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "phase closure pair '{}' must connect two distinct epochs",
+                p.pair_id
+            )));
+        }
+        let (key, sign) = if d1 < d2 {
+            ((d1.to_owned(), d2.to_owned()), 1.0f64)
+        } else {
+            ((d2.to_owned(), d1.to_owned()), -1.0f64)
+        };
+        if edge_map.insert(key.clone(), (idx, sign)).is_some() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "duplicate interferogram edge ({}, {}) in phase closure stack",
+                key.0, key.1
+            )));
+        }
+        epoch_set.insert(key.0);
+        epoch_set.insert(key.1);
+    }
+
+    let epochs: Vec<String> = epoch_set.into_iter().collect();
+    let mut triplets_found = 0usize;
+    let mut triplets_skipped_low_pixels = 0usize;
+    let mut max_skipped_valid_pixels = 0usize;
+    let mut evaluated_summaries: Vec<PhaseClosureTripletSummary> = Vec::new();
+    let mut pair_total_triplets: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pair_high_triplets: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    let mut unwrapped_2pi_anomaly_triplets = 0usize;
+
+    let two_pi = 2.0 * std::f64::consts::PI;
+
+    for i in 0..epochs.len() {
+        for j in (i + 1)..epochs.len() {
+            let Some(&(idx_ab, sign_ab)) = edge_map.get(&(epochs[i].clone(), epochs[j].clone()))
+            else {
+                continue;
+            };
+            for k in (j + 1)..epochs.len() {
+                let Some(&(idx_bc, sign_bc)) =
+                    edge_map.get(&(epochs[j].clone(), epochs[k].clone()))
+                else {
+                    continue;
+                };
+                let Some(&(idx_ac, sign_ac)) =
+                    edge_map.get(&(epochs[i].clone(), epochs[k].clone()))
+                else {
+                    continue;
+                };
+
+                triplets_found += 1;
+                let p_ab = &pairs[idx_ab];
+                let p_bc = &pairs[idx_bc];
+                let p_ac = &pairs[idx_ac];
+                let all_unwrapped = p_ab.is_unwrapped && p_bc.is_unwrapped && p_ac.is_unwrapped;
+
+                let mut abs_closures = Vec::new();
+                let mut unw_abs_closures = Vec::new();
+                let mut sq_sum = 0.0f64;
+                let mut int_cycle_errs = 0usize;
+
+                for px in 0..pixel_count {
+                    let c_ab = p_ab.coherence[px];
+                    let c_bc = p_bc.coherence[px];
+                    let c_ac = p_ac.coherence[px];
+                    if !c_ab.is_finite()
+                        || !c_bc.is_finite()
+                        || !c_ac.is_finite()
+                        || c_ab <= PHASE_CLOSURE_COHERENCE_MIN
+                        || c_bc <= PHASE_CLOSURE_COHERENCE_MIN
+                        || c_ac <= PHASE_CLOSURE_COHERENCE_MIN
+                    {
+                        continue;
+                    }
+                    let ph_ab = p_ab.phase[px];
+                    let ph_bc = p_bc.phase[px];
+                    let ph_ac = p_ac.phase[px];
+                    if !ph_ab.is_finite() || !ph_bc.is_finite() || !ph_ac.is_finite() {
+                        continue;
+                    }
+                    let raw_diff = sign_ab * f64::from(ph_ab) + sign_bc * f64::from(ph_bc)
+                        - sign_ac * f64::from(ph_ac);
+                    let wrapped = wrap_phase_rad(raw_diff);
+                    abs_closures.push(wrapped.abs());
+                    sq_sum += wrapped * wrapped;
+
+                    if all_unwrapped {
+                        unw_abs_closures.push(raw_diff.abs());
+                        let cycles = ((raw_diff - wrapped) / two_pi).round().abs();
+                        if cycles >= 1.0 {
+                            int_cycle_errs += 1;
+                        }
+                    }
+                }
+
+                let valid_pixels = abs_closures.len();
+                if valid_pixels <= PHASE_CLOSURE_MIN_VALID_PIXELS {
+                    triplets_skipped_low_pixels += 1;
+                    max_skipped_valid_pixels = max_skipped_valid_pixels.max(valid_pixels);
+                    continue;
+                }
+
+                let median_abs_closure_rad = median_f64_in_place(&mut abs_closures).unwrap_or(0.0);
+                let rms_closure_rad = (sq_sum / (valid_pixels as f64)).sqrt();
+                let (unwrapped_closure_median_rad, unwrapped_2pi_error_ratio) = if all_unwrapped {
+                    let unw_med = median_f64_in_place(&mut unw_abs_closures).unwrap_or(0.0);
+                    let ratio = (int_cycle_errs as f64) / (valid_pixels as f64);
+                    (Some(unw_med), Some(ratio))
+                } else {
+                    (None, None)
+                };
+                let has_2pi_anomaly = unwrapped_2pi_error_ratio
+                    .is_some_and(|r| r > PHASE_CLOSURE_UNWRAPPED_2PI_RATIO_WARN);
+                if has_2pi_anomaly {
+                    unwrapped_2pi_anomaly_triplets += 1;
+                }
+                let exceeds_threshold =
+                    median_abs_closure_rad > PHASE_CLOSURE_WARN_RAD || has_2pi_anomaly;
+
+                let triplet_pairs = [
+                    p_ab.pair_id.clone(),
+                    p_bc.pair_id.clone(),
+                    p_ac.pair_id.clone(),
+                ];
+                let effective_severity_rad = unwrapped_closure_median_rad
+                    .filter(|_| has_2pi_anomaly)
+                    .map_or(median_abs_closure_rad, |u| median_abs_closure_rad.max(u));
+                for pid in &triplet_pairs {
+                    *pair_total_triplets.entry(pid.clone()).or_insert(0) += 1;
+                    if exceeds_threshold {
+                        let entry = pair_high_triplets.entry(pid.clone()).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.max(effective_severity_rad);
+                    }
+                }
+
+                evaluated_summaries.push(PhaseClosureTripletSummary {
+                    epochs: [epochs[i].clone(), epochs[j].clone(), epochs[k].clone()],
+                    pairs: triplet_pairs,
+                    median_abs_closure_rad,
+                    rms_closure_rad,
+                    valid_pixels,
+                    exceeds_threshold,
+                    unwrapped_closure_median_rad,
+                    unwrapped_2pi_error_ratio,
+                });
+            }
+        }
+    }
+
+    let triplets_evaluated = evaluated_summaries.len();
+    let mut triplet_medians: Vec<f64> = evaluated_summaries
+        .iter()
+        .map(|t| t.median_abs_closure_rad)
+        .collect();
+    let phase_closure_median_rad = median_f64_in_place(&mut triplet_medians);
+    let max_triplet_closure_median_rad = evaluated_summaries
+        .iter()
+        .map(|t| t.median_abs_closure_rad)
+        .reduce(f64::max);
+
+    evaluated_summaries.sort_by(|a, b| {
+        b.exceeds_threshold
+            .cmp(&a.exceeds_threshold)
+            .then_with(|| {
+                b.median_abs_closure_rad
+                    .total_cmp(&a.median_abs_closure_rad)
+            })
+            .then_with(|| {
+                b.unwrapped_2pi_error_ratio
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.unwrapped_2pi_error_ratio.unwrap_or(0.0))
+            })
+            .then_with(|| a.epochs.cmp(&b.epochs))
+    });
+    let exceeds_threshold = evaluated_summaries.iter().any(|t| t.exceeds_threshold);
+    let phase_closure_valid_pixels = evaluated_summaries
+        .first()
+        .map_or(max_skipped_valid_pixels, |t| t.valid_pixels);
+    evaluated_summaries.truncate(MAX_WORST_TRIPLETS_REPORTED);
+
+    let mut bad_pair_rankings: Vec<BadPairClosureRank> = pair_high_triplets
+        .into_iter()
+        .map(|(pair_id, (high_count, max_rad))| {
+            let total_count = pair_total_triplets
+                .get(&pair_id)
+                .copied()
+                .unwrap_or(high_count)
+                .max(1);
+            BadPairClosureRank {
+                pair_id,
+                high_closure_triplet_count: high_count,
+                total_triplet_count: total_count,
+                high_closure_fraction: (high_count as f64) / (total_count as f64),
+                max_triplet_closure_rad: max_rad,
+            }
+        })
+        .collect();
+    bad_pair_rankings.sort_by(|a, b| {
+        b.high_closure_triplet_count
+            .cmp(&a.high_closure_triplet_count)
+            .then_with(|| b.high_closure_fraction.total_cmp(&a.high_closure_fraction))
+            .then_with(|| {
+                b.max_triplet_closure_rad
+                    .total_cmp(&a.max_triplet_closure_rad)
+            })
+            .then_with(|| a.pair_id.cmp(&b.pair_id))
+    });
+
+    Ok(PhaseClosureQcReport {
+        coherence_threshold: f64::from(PHASE_CLOSURE_COHERENCE_MIN),
+        min_valid_pixels: PHASE_CLOSURE_MIN_VALID_PIXELS,
+        closure_threshold_rad: PHASE_CLOSURE_WARN_RAD,
+        triplets_found,
+        triplets_evaluated,
+        triplets_skipped_low_pixels,
+        phase_closure_median_rad,
+        max_triplet_closure_median_rad,
+        phase_closure_valid_pixels,
+        unwrapped_2pi_anomaly_triplets,
+        exceeds_threshold,
+        worst_triplets: evaluated_summaries,
+        bad_pair_rankings,
+    })
+}
+
+fn decode_tiff_f64_array(
+    f: &mut fs::File,
+    file_len: u64,
+    le: bool,
+    is_bigtiff: bool,
+    field_type: u16,
+    count: u64,
+    val_off_bytes: &[u8],
+) -> Option<Vec<f64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if field_type != 12 || count == 0 || count > 64 {
+        return None;
+    }
+    let total_bytes = count.checked_mul(8)?;
+    let raw = if is_bigtiff && total_bytes <= 8 {
+        val_off_bytes.get(..8)?.to_vec()
+    } else {
+        let min_off = if is_bigtiff { 16u64 } else { 8u64 };
+        let offset = if is_bigtiff {
+            read_u64_e(val_off_bytes, le)?
+        } else {
+            read_u32_e(val_off_bytes, le)? as u64
+        };
+        if offset < min_off
+            || offset
+                .checked_add(total_bytes)
+                .is_none_or(|end| end > file_len)
+        {
+            return None;
+        }
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; total_bytes as usize];
+        f.read_exact(&mut buf).ok()?;
+        buf
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    for chunk in raw.chunks_exact(8) {
+        let bits = read_u64_e(chunk, le)?;
+        out.push(f64::from_bits(bits));
+    }
+    Some(out)
+}
+
+fn read_north_up_float32_geotiff(path: &Path) -> Result<(PhaseGridSpec, Vec<f32>), BurstL2Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|e| BurstL2Error::io(format!("stat GeoTIFF '{}'", path.display()), e))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "GeoTIFF '{}' must be a real non-symlink regular file",
+            path.display()
+        )));
+    }
+    let mut f = fs::File::open(path)
+        .map_err(|e| BurstL2Error::io(format!("open GeoTIFF '{}'", path.display()), e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| BurstL2Error::io(format!("stat GeoTIFF '{}'", path.display()), e))?
+        .len();
+    if file_len < 8 || file_len > MAX_PHASE_CLOSURE_TIFF_BYTES as u64 {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "GeoTIFF '{}' size ({file_len} bytes) out of supported bounds",
+            path.display()
+        )));
+    }
+    let mut hdr = [0u8; 8];
+    f.read_exact(&mut hdr)
+        .map_err(|e| BurstL2Error::io("read GeoTIFF header", e))?;
+    let magic = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    let (le, is_bigtiff, ifd_off) = match magic {
+        [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] => {
+            let le = magic[0] == b'I';
+            let off = read_u32_e(&hdr[4..8], le).ok_or_else(|| {
+                BurstL2Error::InvalidRequest("invalid TIFF IFD offset".to_string())
+            })?;
+            (le, false, u64::from(off))
+        }
+        [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43] => {
+            if file_len < 16 {
+                return Err(BurstL2Error::InvalidRequest(
+                    "truncated BigTIFF header".to_string(),
+                ));
+            }
+            let le = magic[0] == b'I';
+            let offset_size = read_u16_e(&hdr[4..6], le).unwrap_or(0);
+            let zero = read_u16_e(&hdr[6..8], le).unwrap_or(u16::MAX);
+            if offset_size != 8 || zero != 0 {
+                return Err(BurstL2Error::InvalidRequest(
+                    "invalid BigTIFF header fields".to_string(),
+                ));
+            }
+            let mut off_buf = [0u8; 8];
+            f.read_exact(&mut off_buf)
+                .map_err(|e| BurstL2Error::io("read BigTIFF IFD offset", e))?;
+            let off = read_u64_e(&off_buf, le).ok_or_else(|| {
+                BurstL2Error::InvalidRequest("invalid BigTIFF offset".to_string())
+            })?;
+            (le, true, off)
+        }
+        _ => {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "unsupported TIFF magic in '{}'",
+                path.display()
+            )));
+        }
+    };
+    let (min_off, cnt_size, entry_size) = if is_bigtiff {
+        (16u64, 8u64, 20u64)
+    } else {
+        (8u64, 2u64, 12u64)
+    };
+    if ifd_off < min_off
+        || ifd_off
+            .checked_add(cnt_size)
+            .is_none_or(|end| end > file_len)
+    {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF IFD offset out of file bounds".to_string(),
+        ));
+    }
+    f.seek(SeekFrom::Start(ifd_off))
+        .map_err(|e| BurstL2Error::io("seek GeoTIFF IFD", e))?;
+    let entry_count = if is_bigtiff {
+        let mut b = [0u8; 8];
+        f.read_exact(&mut b)
+            .map_err(|e| BurstL2Error::io("read BigTIFF entry count", e))?;
+        read_u64_e(&b, le).unwrap_or(0)
+    } else {
+        let mut b = [0u8; 2];
+        f.read_exact(&mut b)
+            .map_err(|e| BurstL2Error::io("read TIFF entry count", e))?;
+        u64::from(read_u16_e(&b, le).unwrap_or(0))
+    };
+    if entry_count == 0 || entry_count > 1024 {
+        return Err(BurstL2Error::InvalidRequest(
+            "invalid TIFF IFD entry count".to_string(),
+        ));
+    }
+    let table_bytes = entry_count
+        .checked_mul(entry_size)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("TIFF IFD table size".to_string()))?;
+    if ifd_off
+        .checked_add(cnt_size)
+        .and_then(|o| o.checked_add(table_bytes))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(BurstL2Error::InvalidRequest(
+            "truncated TIFF IFD table".to_string(),
+        ));
+    }
+    let mut table = vec![0u8; table_bytes as usize];
+    f.read_exact(&mut table)
+        .map_err(|e| BurstL2Error::io("read TIFF IFD table", e))?;
+
+    let mut width: Option<usize> = None;
+    let mut height: Option<usize> = None;
+    let mut bits_per_sample: u64 = 0;
+    let mut compression: u64 = 1;
+    let mut sample_format: u64 = 1;
+    let mut strip_offsets: Option<Vec<u64>> = None;
+    let mut strip_byte_counts: Option<Vec<u64>> = None;
+    let mut pixel_scale: Option<Vec<f64>> = None;
+    let mut tiepoint: Option<Vec<f64>> = None;
+    let mut geokeys: Option<Vec<u64>> = None;
+
+    for raw in table.chunks_exact(entry_size as usize) {
+        let tag = read_u16_e(&raw[0..2], le).unwrap_or(0);
+        let field_type = read_u16_e(&raw[2..4], le).unwrap_or(0);
+        let (count, val_off) = if is_bigtiff {
+            (read_u64_e(&raw[4..12], le).unwrap_or(0), &raw[12..20])
+        } else {
+            (
+                u64::from(read_u32_e(&raw[4..8], le).unwrap_or(0)),
+                &raw[8..12],
+            )
+        };
+        match tag {
+            256 => {
+                width = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                )
+                .and_then(|v| v.first().copied())
+                .and_then(|v| usize::try_from(v).ok());
+            }
+            257 => {
+                height = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                )
+                .and_then(|v| v.first().copied())
+                .and_then(|v| usize::try_from(v).ok());
+            }
+            258 => {
+                bits_per_sample = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                )
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0);
+            }
+            259 => {
+                compression = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                )
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0);
+            }
+            273 => {
+                strip_offsets = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+            }
+            279 => {
+                strip_byte_counts = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+            }
+            339 => {
+                sample_format = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                )
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1);
+            }
+            33550 => {
+                pixel_scale = decode_tiff_f64_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+            }
+            33922 => {
+                tiepoint = decode_tiff_f64_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+            }
+            34735 => {
+                geokeys = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let (Some(w), Some(h)) = (width, height) else {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF missing image dimensions".to_string(),
+        ));
+    };
+    if bits_per_sample != 32 || sample_format != 3 || compression != 1 {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "GeoTIFF '{}' must be uncompressed Float32 (got bps={bits_per_sample}, fmt={sample_format}, comp={compression})",
+            path.display()
+        )));
+    }
+    let (Some(offs), Some(bcs)) = (strip_offsets.as_deref(), strip_byte_counts.as_deref()) else {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF missing strip layout".to_string(),
+        ));
+    };
+    if !validate_tiff_extents(file_len, offs, bcs) {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF strip extents exceed file bounds".to_string(),
+        ));
+    }
+    let total_px = w
+        .checked_mul(h)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("GeoTIFF pixels".to_string()))?;
+    let expected_bytes = total_px
+        .checked_mul(4)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("GeoTIFF bytes".to_string()))?;
+    if expected_bytes > MAX_PHASE_CLOSURE_TIFF_BYTES {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF exceeds phase closure memory budget".to_string(),
+        ));
+    }
+
+    let mut raw_bytes = Vec::with_capacity(expected_bytes);
+    for (&off, &bc) in offs.iter().zip(bcs.iter()) {
+        if raw_bytes.len().saturating_add(bc as usize) > expected_bytes {
+            return Err(BurstL2Error::InvalidRequest(
+                "GeoTIFF strip bytes exceed expected raster size".to_string(),
+            ));
+        }
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| BurstL2Error::io("seek GeoTIFF strip", e))?;
+        let start = raw_bytes.len();
+        raw_bytes.resize(start + (bc as usize), 0);
+        f.read_exact(&mut raw_bytes[start..])
+            .map_err(|e| BurstL2Error::io("read GeoTIFF strip", e))?;
+    }
+    if raw_bytes.len() != expected_bytes {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF decoded byte count does not match width*height*4".to_string(),
+        ));
+    }
+    let mut pixels = Vec::with_capacity(total_px);
+    for chunk in raw_bytes.chunks_exact(4) {
+        let arr: [u8; 4] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let val = if le {
+            f32::from_le_bytes(arr)
+        } else {
+            f32::from_be_bytes(arr)
+        };
+        pixels.push(val);
+    }
+
+    let mut epsg_code: Option<u64> = None;
+    if let Some(ref keys) = geokeys {
+        for chunk in keys.chunks_exact(4).skip(1) {
+            if (chunk[0] == 2048 || chunk[0] == 3072) && chunk[1] == 0 {
+                epsg_code = Some(chunk[3]);
+                if chunk[0] == 3072 {
+                    break;
+                }
+            }
+        }
+    }
+    let crs = epsg_code
+        .map(|code| format!("EPSG:{code}"))
+        .unwrap_or_default();
+    let (Some(scale), Some(tp)) = (pixel_scale.as_deref(), tiepoint.as_deref()) else {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF missing ModelPixelScaleTag / ModelTiepointTag".to_string(),
+        ));
+    };
+    if scale.len() < 2 || tp.len() < 6 {
+        return Err(BurstL2Error::InvalidRequest(
+            "GeoTIFF geotransform tags incomplete".to_string(),
+        ));
+    }
+    let origin_x = tp[3] - tp[0] * scale[0];
+    let origin_y = tp[4] + tp[1] * scale[1];
+    let grid = PhaseGridSpec {
+        width: w,
+        height: h,
+        crs,
+        geotransform: [origin_x, scale[0], 0.0, origin_y, 0.0, -scale[1]],
+    };
+    grid.validate()?;
+    Ok((grid, pixels))
+}
+
+/// Computes wrapped phase triplet closure QC from a completed local SBAS stack
+/// `interferograms/` directory, loading ONLY pairs that participate in at least
+/// one closed interferogram triangle and verifying exact grid/CRS/transform match.
+pub fn compute_sbas_dir_phase_closure_qc(
+    ifg_root: &Path,
+    pair_results: &[SbasPairResultSummary],
+    expected_grid: &TargetGrid,
+) -> Result<Option<PhaseClosureQcReport>, BurstL2Error> {
+    if pair_results.len() < 3 {
+        return Ok(None);
+    }
+    let mut edge_to_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut epoch_set: BTreeSet<String> = BTreeSet::new();
+    for (idx, pr) in pair_results.iter().enumerate() {
+        let (a, b) = if pr.reference_date < pr.secondary_date {
+            (pr.reference_date.clone(), pr.secondary_date.clone())
+        } else {
+            (pr.secondary_date.clone(), pr.reference_date.clone())
+        };
+        edge_to_idx.insert((a.clone(), b.clone()), idx);
+        epoch_set.insert(a);
+        epoch_set.insert(b);
+    }
+    let epochs: Vec<String> = epoch_set.into_iter().collect();
+    let mut active_indices: BTreeSet<usize> = BTreeSet::new();
+    for i in 0..epochs.len() {
+        for j in (i + 1)..epochs.len() {
+            let Some(&ab) = edge_to_idx.get(&(epochs[i].clone(), epochs[j].clone())) else {
+                continue;
+            };
+            for k in (j + 1)..epochs.len() {
+                if let (Some(&bc), Some(&ac)) = (
+                    edge_to_idx.get(&(epochs[j].clone(), epochs[k].clone())),
+                    edge_to_idx.get(&(epochs[i].clone(), epochs[k].clone())),
+                ) {
+                    active_indices.insert(ab);
+                    active_indices.insert(bc);
+                    active_indices.insert(ac);
+                }
+            }
+        }
+    }
+    if active_indices.is_empty() {
+        return Ok(None);
+    }
+
+    struct LoadedClosurePair {
+        pair_id: String,
+        reference_date: String,
+        secondary_date: String,
+        grid: PhaseGridSpec,
+        phase: Vec<f32>,
+        coherence: Vec<f32>,
+    }
+
+    let expected_spec = PhaseGridSpec::from_target_grid(expected_grid);
+    let per_pair_bytes = expected_grid
+        .width
+        .checked_mul(expected_grid.height)
+        .and_then(|px| px.checked_mul(8))
+        .ok_or_else(|| {
+            BurstL2Error::ArithmeticOverflow("phase closure buffer budget".to_string())
+        })?;
+    let total_estimated_bytes = per_pair_bytes
+        .checked_mul(active_indices.len())
+        .ok_or_else(|| {
+            BurstL2Error::ArithmeticOverflow("phase closure aggregate budget".to_string())
+        })?;
+    if total_estimated_bytes > MAX_PHASE_CLOSURE_TOTAL_BYTES {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "SBAS phase closure aggregate memory ({total_estimated_bytes} bytes across {} pairs) exceeds {} byte budget",
+            active_indices.len(),
+            MAX_PHASE_CLOSURE_TOTAL_BYTES
+        )));
+    }
+    let mut loaded: Vec<LoadedClosurePair> = Vec::with_capacity(active_indices.len());
+    for idx in active_indices {
+        let pr = &pair_results[idx];
+        let pair_dir = ifg_root.join(&pr.pair_slug);
+        let unw_path = pair_dir.join(format!("{}_unw_phase_clip.tif", pr.hyp3_stem));
+        let corr_path = pair_dir.join(format!("{}_corr_clip.tif", pr.hyp3_stem));
+        let (unw_grid, unw_data) = read_north_up_float32_geotiff(&unw_path)?;
+        let (corr_grid, corr_data) = read_north_up_float32_geotiff(&corr_path)?;
+        if !expected_spec.matches(&unw_grid) || !expected_spec.matches(&corr_grid) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "SBAS pair '{}' GeoTIFF grid/CRS/transform does not match stack TargetGrid",
+                pr.pair_slug
+            )));
+        }
+        loaded.push(LoadedClosurePair {
+            pair_id: pr.pair_slug.clone(),
+            reference_date: pr.reference_date.clone(),
+            secondary_date: pr.secondary_date.clone(),
+            grid: unw_grid,
+            phase: unw_data,
+            coherence: corr_data,
+        });
+    }
+
+    // Independently unwrapped local SBAS pairs each pick their own seed reference pixel;
+    // reference all loaded pairs to one shared highest-coherence finite pixel so harmless
+    // global 2*pi*k seed offsets do not cause false unwrapped 2*pi jump alerts.
+    let pixel_count = expected_grid.width * expected_grid.height;
+    let mut best_ref_px: Option<(usize, f32)> = None;
+    for px in 0..pixel_count {
+        let mut min_coh = f32::INFINITY;
+        let mut all_valid = true;
+        for entry in &loaded {
+            let ph = entry.phase[px];
+            let coh = entry.coherence[px];
+            if !ph.is_finite() || !coh.is_finite() || coh <= PHASE_CLOSURE_COHERENCE_MIN {
+                all_valid = false;
+                break;
+            }
+            min_coh = min_coh.min(coh);
+        }
+        if all_valid && best_ref_px.is_none_or(|(_, best)| min_coh > best) {
+            best_ref_px = Some((px, min_coh));
+        }
+    }
+    if let Some((ref_px, _)) = best_ref_px {
+        for entry in &mut loaded {
+            let ref_phase = entry.phase[ref_px];
+            for val in &mut entry.phase {
+                if val.is_finite() {
+                    *val -= ref_phase;
+                }
+            }
+        }
+    }
+
+    let borrowed: Vec<PhaseClosurePairInput<'_>> = loaded
+        .iter()
+        .map(|entry| PhaseClosurePairInput {
+            pair_id: entry.pair_id.clone(),
+            reference_date: entry.reference_date.clone(),
+            secondary_date: entry.secondary_date.clone(),
+            grid: entry.grid.clone(),
+            phase: entry.phase.as_slice(),
+            coherence: entry.coherence.as_slice(),
+            is_unwrapped: true,
+        })
+        .collect();
+    compute_wrapped_phase_triplet_closure(&borrowed).map(Some)
 }
 
 #[cfg(test)]
@@ -3058,5 +4011,311 @@ Unwrapping type: rust_costantini_mcf\n";
         }))
         .unwrap();
         assert!(!legacy_mqc.esd_metadata_present);
+    }
+
+    fn test_phase_grid(w: usize, h: usize) -> PhaseGridSpec {
+        PhaseGridSpec {
+            width: w,
+            height: h,
+            crs: "EPSG:4326".to_string(),
+            geotransform: [100.0, 0.001, 0.0, 30.0, 0.0, -0.001],
+        }
+    }
+
+    #[test]
+    fn wrapped_phase_triplet_closure_passes_zero_closure_and_2pi_wrapped_consistency() {
+        let grid = test_phase_grid(16, 16); // 256 pixels > 100
+        let n = grid.width * grid.height;
+        // True wrapped phases: phi_ab = 2.0, phi_bc = 2.0, phi_ac = wrap(4.0) = 4.0 - 2*pi
+        let two_pi = 2.0 * std::f32::consts::PI;
+        let phi_ab = vec![2.0f32; n];
+        let phi_bc = vec![2.0f32; n];
+        let phi_ac = vec![4.0f32 - two_pi; n];
+        let coh = vec![0.85f32; n];
+
+        let report = compute_wrapped_phase_triplet_closure(&[
+            PhaseClosurePairInput {
+                pair_id: "20250101_20250113".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250113".to_string(),
+                grid: grid.clone(),
+                phase: &phi_ab,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+            PhaseClosurePairInput {
+                pair_id: "20250113_20250125".to_string(),
+                reference_date: "20250113".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: grid.clone(),
+                phase: &phi_bc,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+            PhaseClosurePairInput {
+                pair_id: "20250101_20250125".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid,
+                phase: &phi_ac,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+        ])
+        .expect("closure report");
+
+        assert_eq!(report.triplets_found, 1);
+        assert_eq!(report.triplets_evaluated, 1);
+        assert_eq!(report.phase_closure_valid_pixels, 256);
+        assert!(!report.exceeds_threshold);
+        assert!(report.phase_closure_median_rad.unwrap() < 1e-5);
+        assert!(report.bad_pair_rankings.is_empty());
+    }
+
+    #[test]
+    fn wrapped_phase_triplet_closure_identifies_bad_pair_on_non_closure_and_2pi_jump() {
+        // 4-epoch fully connected network (6 pairs -> 4 triangles).
+        // Inject +1.35 rad non-closure error ONLY into pair E0_E1.
+        // Triangles containing E0_E1: (E0,E1,E2) and (E0,E1,E3) -> 2 high-closure triplets!
+        // Triangles without E0_E1: (E0,E2,E3) and (E1,E2,E3) -> 0 closure!
+        let grid = test_phase_grid(12, 12); // 144 pixels > 100
+        let n = grid.width * grid.height;
+        let coh = vec![0.75f32; n];
+        let p01_bad = vec![0.40f32 + 1.35f32; n];
+        let p12 = vec![0.50f32; n];
+        let p23 = vec![0.60f32; n];
+        let p02 = vec![0.90f32; n];
+        let p13 = vec![1.10f32; n];
+        let p03 = vec![1.50f32; n];
+
+        fn mk<'a>(
+            id: &str,
+            d1: &str,
+            d2: &str,
+            grid: &PhaseGridSpec,
+            phase: &'a [f32],
+            coh: &'a [f32],
+            unwrapped: bool,
+        ) -> PhaseClosurePairInput<'a> {
+            PhaseClosurePairInput {
+                pair_id: id.to_string(),
+                reference_date: d1.to_string(),
+                secondary_date: d2.to_string(),
+                grid: grid.clone(),
+                phase,
+                coherence: coh,
+                is_unwrapped: unwrapped,
+            }
+        }
+
+        let report = compute_wrapped_phase_triplet_closure(&[
+            mk(
+                "20250101_20250113",
+                "20250101",
+                "20250113",
+                &grid,
+                &p01_bad,
+                &coh,
+                false,
+            ),
+            mk(
+                "20250113_20250125",
+                "20250113",
+                "20250125",
+                &grid,
+                &p12,
+                &coh,
+                false,
+            ),
+            mk(
+                "20250125_20250206",
+                "20250125",
+                "20250206",
+                &grid,
+                &p23,
+                &coh,
+                false,
+            ),
+            mk(
+                "20250101_20250125",
+                "20250101",
+                "20250125",
+                &grid,
+                &p02,
+                &coh,
+                false,
+            ),
+            mk(
+                "20250113_20250206",
+                "20250113",
+                "20250206",
+                &grid,
+                &p13,
+                &coh,
+                false,
+            ),
+            mk(
+                "20250101_20250206",
+                "20250101",
+                "20250206",
+                &grid,
+                &p03,
+                &coh,
+                false,
+            ),
+        ])
+        .expect("non-closure report");
+
+        assert_eq!(report.triplets_found, 4);
+        assert_eq!(report.triplets_evaluated, 4);
+        assert!(report.exceeds_threshold);
+        assert!((report.max_triplet_closure_median_rad.unwrap() - 1.35).abs() < 1e-4);
+        assert_eq!(report.bad_pair_rankings[0].pair_id, "20250101_20250113");
+        assert_eq!(report.bad_pair_rankings[0].high_closure_triplet_count, 2);
+        assert!((report.bad_pair_rankings[0].high_closure_fraction - 1.0).abs() < 1e-6);
+
+        // Now test injected pure +2*pi unwrapping error on unwrapped pair E0_E1.
+        let p01_2pi = vec![0.40f32 + 2.0 * std::f32::consts::PI; n];
+        let unw_report = compute_wrapped_phase_triplet_closure(&[
+            mk(
+                "20250101_20250113",
+                "20250101",
+                "20250113",
+                &grid,
+                &p01_2pi,
+                &coh,
+                true,
+            ),
+            mk(
+                "20250113_20250125",
+                "20250113",
+                "20250125",
+                &grid,
+                &p12,
+                &coh,
+                true,
+            ),
+            mk(
+                "20250125_20250206",
+                "20250125",
+                "20250206",
+                &grid,
+                &p23,
+                &coh,
+                true,
+            ),
+            mk(
+                "20250101_20250125",
+                "20250101",
+                "20250125",
+                &grid,
+                &p02,
+                &coh,
+                true,
+            ),
+            mk(
+                "20250113_20250206",
+                "20250113",
+                "20250206",
+                &grid,
+                &p13,
+                &coh,
+                true,
+            ),
+            mk(
+                "20250101_20250206",
+                "20250101",
+                "20250206",
+                &grid,
+                &p03,
+                &coh,
+                true,
+            ),
+        ])
+        .expect("unwrapped 2pi report");
+
+        assert!(unw_report.exceeds_threshold);
+        assert_eq!(unw_report.unwrapped_2pi_anomaly_triplets, 2);
+        assert_eq!(unw_report.bad_pair_rankings[0].pair_id, "20250101_20250113");
+        assert_eq!(
+            unw_report.bad_pair_rankings[0].high_closure_triplet_count,
+            2
+        );
+    }
+
+    #[test]
+    fn wrapped_phase_triplet_closure_guards_low_valid_pixels_and_grid_mismatch() {
+        // Exactly 100 pixels with coh > 0.3 (and 44 pixels with coh == 0.3, which must be masked!)
+        // Must NOT trigger closure alert because valid_pixels must be strictly > 100.
+        let grid = test_phase_grid(12, 12);
+        let n = grid.width * grid.height;
+        let bad_phase = vec![1.8f32; n];
+        let zero_phase = vec![0.0f32; n];
+        let mut coh = vec![0.30f32; n];
+        for c in coh.iter_mut().take(100) {
+            *c = 0.80;
+        }
+        let guarded = compute_wrapped_phase_triplet_closure(&[
+            PhaseClosurePairInput {
+                pair_id: "A_B".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250113".to_string(),
+                grid: grid.clone(),
+                phase: &bad_phase,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+            PhaseClosurePairInput {
+                pair_id: "B_C".to_string(),
+                reference_date: "20250113".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: grid.clone(),
+                phase: &zero_phase,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+            PhaseClosurePairInput {
+                pair_id: "A_C".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: grid.clone(),
+                phase: &zero_phase,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+        ])
+        .expect("low-pixel guard report");
+
+        assert_eq!(guarded.triplets_found, 1);
+        assert_eq!(guarded.triplets_evaluated, 0);
+        assert_eq!(guarded.triplets_skipped_low_pixels, 1);
+        assert_eq!(guarded.phase_closure_valid_pixels, 100);
+        assert!(guarded.phase_closure_median_rad.is_none());
+        assert!(!guarded.exceeds_threshold);
+
+        // CRS mismatch must fail closed with error
+        let mut mismatched = grid.clone();
+        mismatched.crs = "EPSG:32648".to_string();
+        let err = compute_wrapped_phase_triplet_closure(&[
+            PhaseClosurePairInput {
+                pair_id: "A_B".to_string(),
+                reference_date: "20250101".to_string(),
+                secondary_date: "20250113".to_string(),
+                grid,
+                phase: &zero_phase,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+            PhaseClosurePairInput {
+                pair_id: "B_C".to_string(),
+                reference_date: "20250113".to_string(),
+                secondary_date: "20250125".to_string(),
+                grid: mismatched,
+                phase: &zero_phase,
+                coherence: &coh,
+                is_unwrapped: false,
+            },
+        ]);
+        assert!(err.is_err());
     }
 }
