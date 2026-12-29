@@ -1119,6 +1119,7 @@ export const agent = {
     registerAndEnableEditingBtn: "注册并启用编辑",
     registeringScript: "正在注册…",
     registerScriptFailed: "注册失败：{error}",
+    registerDisabledTruncated: "预览已截断（超过 1 MB），已禁用注册以防覆盖工作区完整文件",
     historyUnavailableTooltip: "版本历史与 Diff 对比仅适用于工作区 V2 已注册脚本",
   },
   acp: {

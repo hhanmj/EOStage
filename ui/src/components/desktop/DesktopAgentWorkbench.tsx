@@ -54,6 +54,7 @@ import {
 import {
   formatCodeRunnerFixPrompt,
   resolveWorkspaceRootDir,
+  resolveWorkspaceRootForCodeRunnerEvent,
   upsertCodeRunnerArtifactsToMapLayerRegistry,
 } from "./codeRunner/codeRunnerMapBridge";
 import {
@@ -3945,6 +3946,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [isSteering, setIsSteering] = useState(false);
   const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
   const workspaceSyncReqSeqRef = useRef(0);
+  const workspaceRootByIdRef = useRef<Map<string, string | null>>(new Map());
   useEffect(() => {
     let alive = true;
     const syncActiveWorkspace = async () => {
@@ -3952,6 +3954,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       try {
         const list = await workspaceV2List(false);
         if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
+        const nextRoots = new Map<string, string | null>();
+        for (const item of list) {
+          nextRoots.set(
+            item.workspace.workspace_id,
+            resolveWorkspaceRootDir(item.workspace.root_dir, item.workspace.scratch_root)
+          );
+        }
+        workspaceRootByIdRef.current = nextRoots;
         const active = list.find((item) => item.active) ?? list[0] ?? null;
         if (!active) {
           setActiveWorkspaceV2(null);
@@ -4035,6 +4045,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       );
     }
+    if (activeWorkspaceV2Id) {
+      workspaceRootByIdRef.current.set(activeWorkspaceV2Id, activeWorkspaceRootDir);
+    }
   }, [activeWorkspaceV2Id, activeWorkspaceRootDir, sessionScripts, inlineCodeRunnerScript]);
 
   useEffect(() => {
@@ -4074,9 +4087,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const targetMapWorkspaceId: MapWorkspaceId =
         toAgentMapWorkspaceIdForSession(artifact.session_id, activeSessionId) ??
         agentMapWorkspaceId;
+      const resolvedWorkspaceRootDir = resolveWorkspaceRootForCodeRunnerEvent({
+        eventWorkspaceId: wsKey,
+        activeWorkspaceId: activeWorkspaceV2Id,
+        activeWorkspaceRootDir,
+        workspaceRootById: workspaceRootByIdRef.current,
+        registeredWorkspaceRootDir: sourceWorkspaceRootDir,
+      });
       void upsertCodeRunnerArtifactsToMapLayerRegistry(targetMapWorkspaceId, artifact, event, {
         autoZoom: false,
-        workspaceRootDir: sourceWorkspaceRootDir ?? activeWorkspaceRootDir,
+        workspaceRootDir: resolvedWorkspaceRootDir,
       })
         .then((res) => {
           setScriptRegisteredLayers(wsKey, artifact.script_id, res.count, res.bounds);
@@ -4116,6 +4136,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
   useEffect(() => {
     return subscribeCodeRunnerArtifactUpdated((event) => {
       const eventWsId = event.workspace_id || activeWorkspaceV2Id || "__inline__";
+      const existingRegistered = codeRunnerScriptRegistryRef.current.get(
+        `${eventWsId}::${event.script_id}`
+      );
+      const eventWorkspaceRootDir = resolveWorkspaceRootForCodeRunnerEvent({
+        eventWorkspaceId: eventWsId,
+        activeWorkspaceId: activeWorkspaceV2Id,
+        activeWorkspaceRootDir,
+        workspaceRootById: workspaceRootByIdRef.current,
+        registeredWorkspaceRootDir: existingRegistered?.workspaceRootDir ?? null,
+      });
       const embeddedArtifact = event.artifact ?? null;
       if (embeddedArtifact) {
         if (!activeWorkspaceV2Id || eventWsId === activeWorkspaceV2Id) {
@@ -4126,9 +4156,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         codeRunnerScriptRegistryRef.current.set(`${eventWsId}::${embeddedArtifact.script_id}`, {
           artifact: embeddedArtifact,
-          workspaceRootDir: activeWorkspaceRootDir,
+          workspaceRootDir: eventWorkspaceRootDir,
         });
-        handleCodeRunnerArtifactUpdated(embeddedArtifact, event, eventWsId, activeWorkspaceRootDir);
+        handleCodeRunnerArtifactUpdated(embeddedArtifact, event, eventWsId, eventWorkspaceRootDir);
         return;
       }
       const registered = codeRunnerScriptRegistryRef.current.get(`${eventWsId}::${event.script_id}`);

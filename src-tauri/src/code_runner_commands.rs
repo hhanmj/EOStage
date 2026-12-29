@@ -804,6 +804,8 @@ pub struct CodeRunnerRegisterScriptPayload {
     pub parameters: Vec<ScriptParameterBinding>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Derives a deterministic, valid `script_id` from a validated workspace-relative script path.
@@ -938,6 +940,12 @@ pub(crate) fn register_script_in_workspace(
         return Err(err(
             "CODE_RUNNER_INVALID_ARTIFACT",
             "script code must be non-empty and free of NUL bytes",
+        ));
+    }
+    if payload.truncated {
+        return Err(err(
+            "CODE_RUNNER_TRUNCATED_PREVIEW",
+            "cannot register a truncated script preview because it would overwrite the full workspace file",
         ));
     }
 
@@ -1091,6 +1099,26 @@ pub(crate) fn register_script_in_workspace(
             "code": payload.code,
             "revisions": revisions,
         }));
+    }
+
+    // Defense-in-depth against truncated previews (>1 MiB artifact preview cap) or oversized
+    // unregistered on-disk scripts being silently overwritten during initial registration.
+    const PREVIEW_TRUNCATION_GUARD_BYTES: u64 = 1_048_576;
+    if let Ok(m) = fs::metadata(&target_abs) {
+        if m.is_file()
+            && (m.len() as usize > target.max_script_bytes()
+                || (m.len() > PREVIEW_TRUNCATION_GUARD_BYTES
+                    && (payload.code.len() as u64) < m.len()))
+        {
+            return Err(err(
+                "CODE_RUNNER_TRUNCATED_PREVIEW",
+                format!(
+                    "existing workspace script ({} bytes) exceeds preview/target safety limit ({} bytes) and cannot be overwritten from a shorter preview",
+                    m.len(),
+                    target.max_script_bytes()
+                ),
+            ));
+        }
     }
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2486,6 +2514,7 @@ mod tests {
             code: "import ee\nprint('v1')\n".to_owned(),
             parameters: Vec::new(),
             timeout_sec: Some(90),
+            truncated: false,
         };
         let res1 = register_script_in_workspace(&ws_root, "ws-reg", gee_payload.clone()).unwrap();
         assert_eq!(res1["artifact"]["script_id"], "gee_s2_composite");
@@ -2519,6 +2548,7 @@ mod tests {
             code: "print('slope')\n".to_owned(),
             parameters: Vec::new(),
             timeout_sec: None,
+            truncated: false,
         };
         let py_res = register_script_in_workspace(&ws_root, "ws-reg", py_payload).unwrap();
         assert_eq!(py_res["artifact"]["script_id"], "terrain_slope");
@@ -2546,6 +2576,7 @@ mod tests {
                 code: "print(1)\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             };
             assert!(
                 register_script_in_workspace(&ws_root, "ws-reg", bad).is_err(),
@@ -2572,6 +2603,7 @@ mod tests {
             code: "import ee\n".to_owned(),
             parameters: Vec::new(),
             timeout_sec: None,
+            truncated: false,
         };
         assert!(register_script_in_workspace(&ws_root, "ws-reg", bad_gee).is_err());
         assert!(!ws_root.join(".eostage/code_runner/bad_gee_dir").exists());
@@ -2595,6 +2627,7 @@ mod tests {
                 code: "print(1)\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             };
             assert!(register_script_in_workspace(&ws_sym, "ws-sym", sym_payload).is_err());
             assert!(!outside.join("pwn.py").exists());
@@ -2767,6 +2800,7 @@ mod tests {
                 code: "print('scripts')\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             },
         )
         .unwrap();
@@ -2790,6 +2824,7 @@ mod tests {
                 code: "print('scratch')\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             },
         )
         .unwrap();
@@ -2816,6 +2851,7 @@ mod tests {
                 code: "import ee\nprint('gee')\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             },
         )
         .unwrap();
@@ -2840,6 +2876,7 @@ mod tests {
                 code: "print('scratch v2')\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             },
         )
         .unwrap();
@@ -2877,9 +2914,78 @@ mod tests {
                 code: "import ee\n".to_owned(),
                 parameters: Vec::new(),
                 timeout_sec: None,
+                truncated: false,
             },
         );
         assert!(conflict.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn code_runner_register_script_rejects_truncated_preview_and_oversized_existing_file() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-cr-trunc-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        let scripts_dir = ws_root.join("scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+
+        let huge_path = scripts_dir.join("huge.py");
+        let original_huge = "# full content\nprint('keep me intact')\n";
+        fs::write(&huge_path, original_huge).unwrap();
+
+        let trunc_err = register_script_in_workspace(
+            &ws_root,
+            "ws-trunc",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-trunc".to_owned(),
+                script_id: None,
+                title: "Huge".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/huge.py".to_owned(),
+                code: "# truncated preview\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+                truncated: true,
+            },
+        )
+        .expect_err("truncated preview must be rejected");
+        assert_eq!(trunc_err.code, "CODE_RUNNER_TRUNCATED_PREVIEW");
+        assert_eq!(fs::read_to_string(&huge_path).unwrap(), original_huge);
+        assert!(!ws_root.join(".eostage/code_runner/huge").exists());
+
+        let oversized_path = scripts_dir.join("oversized.py");
+        let oversized_bytes = vec![b'#'; 1_048_577];
+        fs::write(&oversized_path, &oversized_bytes).unwrap();
+
+        let oversize_err = register_script_in_workspace(
+            &ws_root,
+            "ws-trunc",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-trunc".to_owned(),
+                script_id: None,
+                title: "Oversized".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/oversized.py".to_owned(),
+                code: "# short preview\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+                truncated: false,
+            },
+        )
+        .expect_err("oversized existing workspace script must not be overwritten");
+        assert_eq!(oversize_err.code, "CODE_RUNNER_TRUNCATED_PREVIEW");
+        assert_eq!(fs::metadata(&oversized_path).unwrap().len(), 1_048_577);
+        assert!(!ws_root.join(".eostage/code_runner/oversized").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

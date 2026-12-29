@@ -27,6 +27,7 @@ import { CodeRunnerPanel } from "./CodeRunnerPanel";
 import {
   formatCodeRunnerFixPrompt,
   resolveWorkspaceRootDir,
+  resolveWorkspaceRootForCodeRunnerEvent,
   upsertCodeRunnerArtifactsToMapLayerRegistry,
 } from "./codeRunnerMapBridge";
 import {
@@ -1102,4 +1103,139 @@ test("extractWorkspaceScriptRelPath enforces workspaceRootDir and ArtifactFilesP
     view.getByTestId("code-runner-panel").getAttribute("data-execution-mode"),
     "readonly_unregistered",
   );
+});
+
+test("ArtifactFilesPanel disables registration for truncated script previews so full files cannot be overwritten", async () => {
+  let registerCalls = 0;
+  const hugeFile: AgentExportCard = {
+    path: "/tmp/ws_trunc/scripts/huge.py",
+    filename: "huge.py",
+    format: "py",
+    size_bytes: 1_500_000,
+  };
+
+  const view = render(
+    <I18nProvider>
+      <ArtifactFilesPanel
+        files={[hugeFile]}
+        scripts={[]}
+        selectedPath={hugeFile.path}
+        onSelectPath={() => {}}
+        workspaceId="ws_trunc"
+        workspaceRootDir="/tmp/ws_trunc"
+        sessionId="sess_trunc"
+        onPreviewFile={async (path): Promise<FilePreviewPayloadResult> => ({
+          ok: true,
+          kind: "text",
+          path,
+          content: "# truncated preview\nprint('part 1')\n",
+          language_hint: "python",
+          truncated: true,
+          size_bytes: 1_500_000,
+        })}
+        onRegisterScript={async () => {
+          registerCalls += 1;
+          throw new Error("must not be called for truncated preview");
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const registerBtn = await view.findByTestId("code-runner-register-script-btn");
+  assert.equal((registerBtn as HTMLButtonElement).disabled, true);
+  const note = await view.findByTestId("code-runner-register-disabled-note");
+  assert.ok(note.textContent && note.textContent.length > 0);
+
+  fireEvent.click(registerBtn);
+  await Promise.resolve();
+  assert.equal(registerCalls, 0);
+});
+
+test("Cross-workspace geo_compute completion resolves originating workspace root instead of active workspace root", async () => {
+  const mapWsId = "agent:cross-ws-root-test" as const;
+  resetWorkspace(mapWsId);
+
+  const workspaceRootById = new Map<string, string | null>([
+    ["ws_a", "/tmp/ws_a"],
+    ["ws_b", "/tmp/ws_b"],
+  ]);
+
+  // User switched to ws_b while a native geo_compute run in ws_a finishes
+  const resolvedWsARoot = resolveWorkspaceRootForCodeRunnerEvent({
+    eventWorkspaceId: "ws_a",
+    activeWorkspaceId: "ws_b",
+    activeWorkspaceRootDir: "/tmp/ws_b",
+    workspaceRootById,
+  });
+  assert.equal(resolvedWsARoot, "/tmp/ws_a");
+
+  // Unknown non-active workspace must NOT fall back to ws_b's root
+  const resolvedUnknownRoot = resolveWorkspaceRootForCodeRunnerEvent({
+    eventWorkspaceId: "ws_unknown",
+    activeWorkspaceId: "ws_b",
+    activeWorkspaceRootDir: "/tmp/ws_b",
+    workspaceRootById,
+  });
+  assert.equal(resolvedUnknownRoot, null);
+
+  const wsAArtifact: ExecutableScriptArtifact = {
+    ...LOCAL_SCRIPT,
+    script_id: "native_ws_a_run",
+    script_rel_path: "scripts/native_ws_a_run.py",
+    zone_w_output: {
+      workspace_id: "ws_a",
+      output_rel_dir: "outputs/code_runs/native_ws_a_run",
+      expected_layers: [],
+    },
+  };
+
+  const inspectedPaths: string[] = [];
+  const res = await upsertCodeRunnerArtifactsToMapLayerRegistry(
+    mapWsId,
+    wsAArtifact,
+    {
+      workspace_id: "ws_a",
+      script_id: "native_ws_a_run",
+      run_id: "run_ws_a_1",
+      source_kind: "geo_compute",
+      lineage_entry_id: "lin_ws_a_1",
+      files: [
+        {
+          rel_path: "outputs/code_runs/native_ws_a_run/ndvi.tif",
+          kind: "geotiff",
+        },
+      ],
+      layer_records: [],
+    },
+    {
+      autoZoom: false,
+      workspaceRootDir: resolvedWsARoot,
+      inspectLocalFile: (async (absPath: string) => {
+        inspectedPaths.push(absPath);
+        return {
+          ok: true as const,
+          kind: "raster" as const,
+          path: absPath,
+          file_name: "ndvi.tif",
+          extension: ".tif",
+          size_bytes: 2048,
+          crs: "EPSG:4326",
+          wgs84_bbox: [120.1, 30.2, 121.3, 31.4] as [number, number, number, number],
+          can_map_preview: true,
+          preview_data_url: "data:image/png;base64,iVBORw0KGgo=",
+          metadata: {},
+        };
+      }) as any,
+    },
+  );
+  assert.equal(res.count, 1);
+  assert.deepEqual(inspectedPaths, [
+    "/tmp/ws_a/outputs/code_runs/native_ws_a_run/ndvi.tif",
+  ]);
+  const expectedId = "geo-compute:native_ws_a_run:outputs_code_runs_native_ws_a_run_ndvi.tif";
+  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), mapWsId);
+  const layer = bucket.layersById[expectedId];
+  assert.ok(layer);
+  assert.equal(layer.sourceKind, "geo_compute");
+  assert.deepEqual(layer.renderSpec.bounds, [120.1, 30.2, 121.3, 31.4]);
 });

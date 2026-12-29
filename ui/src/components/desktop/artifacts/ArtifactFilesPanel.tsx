@@ -719,6 +719,12 @@ export function ArtifactFilesPanel({
     return extractWorkspaceScriptRelPath(activeFile.path, workspaceRootDir);
   }, [activeExecutionMode, workspaceId, workspaceRootDir, activeFile]);
 
+  const isTruncatedScriptPreview =
+    activeExecutionMode === "readonly_unregistered" &&
+    preview.status === "ready" &&
+    preview.payload.kind === "text" &&
+    Boolean(preview.payload.truncated);
+
   const latestScopeRef = useRef<{
     workspaceId: string | null;
     sessionId: string | null;
@@ -740,7 +746,13 @@ export function ArtifactFilesPanel({
   }, [workspaceId, sessionId, activeFile?.path, activeRegisteredScript?.script_id]);
 
   const handleRegisterUnregisteredScript = useCallback(async () => {
-    if (!workspaceId || !activeFile || !registrableScriptRelPath || !activeCodeRunnerPayload) {
+    if (
+      isTruncatedScriptPreview ||
+      !workspaceId ||
+      !activeFile ||
+      !registrableScriptRelPath ||
+      !activeCodeRunnerPayload
+    ) {
       return;
     }
     const reqWorkspaceId = workspaceId;
@@ -768,6 +780,7 @@ export function ArtifactFilesPanel({
         code: activeCodeRunnerPayload.code,
         parameters: [],
         timeout_sec: 120,
+        truncated: false,
       });
       if (isStale()) return;
       setLocalRegisteredScripts((prev) => ({
@@ -793,6 +806,7 @@ export function ArtifactFilesPanel({
       }
     }
   }, [
+    isTruncatedScriptPreview,
     workspaceId,
     activeFile,
     registrableScriptRelPath,
@@ -999,6 +1013,12 @@ export function ArtifactFilesPanel({
                 }
                 isRegisteringScript={isRegisteringScript}
                 registerScriptError={registerScriptError}
+                registerDisabled={isTruncatedScriptPreview}
+                registerDisabledReason={
+                  isTruncatedScriptPreview
+                    ? t("agent.codeRunner.registerDisabledTruncated")
+                    : null
+                }
               />
             ) : loadedScript.status === "error" ? (
               <div className="m-3 flex flex-col items-start gap-2 rounded-sp-card border border-sp-line bg-sp-surface p-3 text-xs">

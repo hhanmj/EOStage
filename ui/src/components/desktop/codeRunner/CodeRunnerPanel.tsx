@@ -49,6 +49,8 @@ export interface CodeRunnerPanelProps {
   onRegisterScript?: () => Promise<void> | void;
   isRegisteringScript?: boolean;
   registerScriptError?: string | null;
+  registerDisabled?: boolean;
+  registerDisabledReason?: string | null;
 }
 
 function resolveLanguage(artifact: ExecutableScriptArtifact): CodeLanguage {
@@ -143,6 +145,7 @@ export function CodeRunnerPanel({
   isExpanded = false, onToggleExpand, onSendErrorToAgent,
   onNavigateToMap, onArtifactUpdated, onVersionChanged,
   onRegisterScript, isRegisteringScript = false, registerScriptError = null,
+  registerDisabled = false, registerDisabledReason = null,
 }: CodeRunnerPanelProps) {
   const { t } = useI18n();
   const editorRef = useRef<LiteCodeEditorHandle | null>(null);
@@ -767,10 +770,14 @@ export function CodeRunnerPanel({
           {isReadonlyUnregistered && onRegisterScript && (
             <button
               type="button"
-              disabled={isRegisteringScript}
-              onClick={() => void onRegisterScript()}
+              disabled={isRegisteringScript || registerDisabled}
+              title={registerDisabled && registerDisabledReason ? registerDisabledReason : undefined}
+              onClick={() => {
+                if (registerDisabled) return;
+                void onRegisterScript();
+              }}
               data-testid="code-runner-register-script-btn"
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-accent/40 bg-sp-surface px-2 text-xs font-medium text-sp-accent hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-accent/40 bg-sp-surface px-2 text-xs font-medium text-sp-accent hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {isRegisteringScript && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
               <span>
@@ -779,6 +786,14 @@ export function CodeRunnerPanel({
                   : t("agent.codeRunner.registerAndEnableEditingBtn")}
               </span>
             </button>
+          )}
+          {isReadonlyUnregistered && registerDisabled && registerDisabledReason && (
+            <p
+              data-testid="code-runner-register-disabled-note"
+              className="m-0 w-full break-words text-xs text-sp-warning-text"
+            >
+              {registerDisabledReason}
+            </p>
           )}
           {registerScriptError && (
             <span

@@ -75,17 +75,25 @@ const PYTHON_ISOLATED_BOOTSTRAP: &str = r#"import json, os, runpy, sys
 script_path = sys.argv[1]
 network_policy = sys.argv[2]
 script_args = json.loads(sys.argv[3])
-_scratch_root = os.path.realpath(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
-_scratch_norm = os.path.normcase(_scratch_root)
-_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+def _strip_win_verbatim(p):
+    if os.name == "nt":
+        if p.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + p[8:]
+        if p.startswith("\\\\?\\"):
+            return p[4:]
+    return p
 
 def _norm_abs(raw_path):
-    p = os.fsdecode(raw_path)
+    p = _strip_win_verbatim(os.fsdecode(raw_path))
     if not p:
         return ""
     if not os.path.isabs(p):
         p = os.path.join(os.getcwd(), p)
-    return os.path.normcase(os.path.realpath(p))
+    return os.path.normcase(_strip_win_verbatim(os.path.realpath(p)))
+
+_scratch_norm = _norm_abs(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 def _under_root(resolved, root_norm):
     return resolved == root_norm or resolved.startswith(root_norm + os.sep)
@@ -124,7 +132,7 @@ def _collect_read_allowlist():
         for env_key in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"):
             val = os.environ.get(env_key)
             if val and os.path.exists(val):
-                roots.add(os.path.normcase(os.path.realpath(val)))
+                roots.add(_norm_abs(val))
 
     # Always allow scratch and the target script literal itself.
     roots.add(_scratch_norm)
@@ -138,14 +146,14 @@ def _collect_read_allowlist():
         getattr(sys, "base_exec_prefix", None),
     ):
         if prefix and os.path.exists(prefix):
-            roots.add(os.path.normcase(os.path.realpath(prefix)))
+            roots.add(_norm_abs(prefix))
     for sp in getattr(sys, "path", ()):
         if sp and os.path.exists(sp):
-            resolved = os.path.normcase(os.path.realpath(sp))
-            if resolved != os.path.normcase(os.path.realpath("/")):
+            resolved = _norm_abs(sp)
+            if resolved != _norm_abs("/"):
                 roots.add(resolved)
     if getattr(sys, "executable", None):
-        exe_real = os.path.normcase(os.path.realpath(sys.executable))
+        exe_real = _norm_abs(sys.executable)
         literals.add(exe_real)
         exe_dir = os.path.dirname(exe_real)
         if exe_dir:
@@ -159,7 +167,7 @@ def _collect_read_allowlist():
         extra_list = []
     for item in extra_list:
         if isinstance(item, str) and item:
-            resolved = os.path.normcase(os.path.realpath(item))
+            resolved = _norm_abs(item)
             if os.path.isdir(resolved):
                 roots.add(resolved)
             else:
@@ -174,7 +182,7 @@ def _collect_read_allowlist():
     if isinstance(mounts_obj, dict):
         for mpath in mounts_obj.values():
             if isinstance(mpath, str) and mpath:
-                resolved = os.path.normcase(os.path.realpath(mpath))
+                resolved = _norm_abs(mpath)
                 if os.path.isdir(resolved):
                     roots.add(resolved)
                 else:
@@ -191,7 +199,7 @@ def _collect_forbidden_paths():
     out = []
     for item in items:
         if isinstance(item, str) and item:
-            out.append(os.path.normcase(os.path.realpath(item)))
+            out.append(_norm_abs(item))
     return tuple(out)
 
 _ALLOWED_READ_ROOTS, _ALLOWED_READ_LITERALS = _collect_read_allowlist()
@@ -264,7 +272,7 @@ def _is_write_mode(mode, flags):
     return False
 
 _BLOCKED_IMPORTS = frozenset(("ctypes", "_ctypes", "cffi", "_cffi_backend"))
-_BLOCKED_WIN_IMPORTS = frozenset(("msvcrt", "winreg"))
+_BLOCKED_WIN_IMPORTS = frozenset(("winreg",))
 _BLOCKED_SPAWN_EVENTS = (
     "subprocess.Popen",
     "os.system",
@@ -579,16 +587,15 @@ fn is_windows_store_python_stub_path(path: &Path) -> bool {
 }
 
 fn is_windows_store_zero_byte_stub(path: &Path) -> bool {
-    if is_windows_store_python_stub_path(path) {
-        return true;
-    }
     #[cfg(windows)]
     {
-        if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
-            return true;
-        }
+        is_windows_store_python_stub_path(path)
+            || fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        is_windows_store_python_stub_path(path)
+    }
 }
 
 fn uv_python_root_dirs_from_env(
@@ -2766,7 +2773,12 @@ print(json.dumps({
             &cancel,
         )
         .expect("probe runs");
-        assert_eq!(out.status, GeoComputeStatus::Succeeded);
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
         let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
         assert_eq!(parsed["write_blocked"], json!(true));
         assert_eq!(parsed["spawn_blocked"], json!(true));

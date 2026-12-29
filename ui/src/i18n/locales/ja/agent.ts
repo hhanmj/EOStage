@@ -1121,6 +1121,7 @@ export const agent: Messages["agent"] = {
     registerAndEnableEditingBtn: "登録して編集を有効化",
     registeringScript: "登録中…",
     registerScriptFailed: "登録に失敗しました：{error}",
+    registerDisabledTruncated: "プレビューが省略されています（1 MB 超）。ワークスペースの元のファイルを上書きしないよう登録は無効です",
     historyUnavailableTooltip: "バージョン履歴と Diff 比較は Workspace V2 登録済みスクリプトでのみ利用できます",
   },
   acp: {

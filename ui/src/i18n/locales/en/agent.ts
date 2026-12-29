@@ -1128,6 +1128,7 @@ export const agent: Messages["agent"] = {
     registerAndEnableEditingBtn: "Register & Enable Editing",
     registeringScript: "Registering…",
     registerScriptFailed: "Registration failed: {error}",
+    registerDisabledTruncated: "Preview truncated (> 1 MB); registration is disabled to avoid overwriting the full workspace file",
     historyUnavailableTooltip: "Version history and diff are available only for Workspace V2 registered scripts",
   },
   acp: {

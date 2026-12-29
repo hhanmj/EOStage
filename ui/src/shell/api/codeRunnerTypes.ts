@@ -69,6 +69,7 @@ export interface CodeRunnerRegisterScriptRequest {
   code: string;
   parameters?: ScriptParameterBinding[];
   timeout_sec?: number | null;
+  truncated?: boolean;
 }
 
 export interface CodeRunnerInspectResponse {
