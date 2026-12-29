@@ -2085,17 +2085,6 @@ pub(crate) fn discover_conda_environments(
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let ws_venv = cwd.join(".venv");
-        if is_safe_dir(&ws_venv) && ws_venv.join("pyvenv.cfg").is_file() {
-            let name = cwd
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| format!("{s}-venv"))
-                .unwrap_or_else(|| ".venv".to_string());
-            raw_candidates.push((name, ws_venv, "venv"));
-        }
-    }
 
     let mut seen_prefixes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3759,6 +3748,34 @@ fn execute_deliver_project(
     })
 }
 
+fn conda_binary_candidates_for_prefix(prefix: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![prefix.join("bin").join("conda")];
+    #[cfg(windows)]
+    {
+        candidates.push(prefix.join("Scripts").join("conda.exe"));
+        candidates.push(prefix.join("Library").join("bin").join("conda.exe"));
+        candidates.push(prefix.join("condabin").join("conda.bat"));
+    }
+    if let Some(root) = prefix.parent().and_then(|p| p.parent()) {
+        candidates.push(root.join("bin").join("conda"));
+        candidates.push(root.join("condabin").join("conda"));
+        #[cfg(windows)]
+        {
+            candidates.push(root.join("Scripts").join("conda.exe"));
+            candidates.push(root.join("Library").join("bin").join("conda.exe"));
+            candidates.push(root.join("condabin").join("conda.bat"));
+        }
+    }
+    candidates
+}
+
+fn resolve_conda_binary(prefix: &Path) -> Option<PathBuf> {
+    conda_binary_candidates_for_prefix(prefix)
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_in_system_path(&["conda"]))
+}
+
 pub fn install_conda_geo_package(
     runtime_root: &Path,
     app_data_dir: &Path,
@@ -3811,21 +3828,7 @@ pub fn install_conda_geo_package(
         };
     }
 
-    let conda_bin_candidates = [
-        prefix.join("bin").join("conda"),
-        prefix
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|r| r.join("bin").join("conda"))
-            .unwrap_or_default(),
-        prefix
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|r| r.join("condabin").join("conda"))
-            .unwrap_or_default(),
-        PathBuf::from("conda"),
-    ];
-    let resolved_conda = conda_bin_candidates.into_iter().find(|p| p.is_file());
+    let resolved_conda = resolve_conda_binary(prefix);
 
     let (mut cmd, preview) = if let Some(conda_exe) = resolved_conda {
         let preview_str = format!(
@@ -5474,5 +5477,38 @@ exit 2
         .expect_err("conda install must refuse uv venv");
         assert!(uv_err.contains("CONDA_VENV_NOT_SUPPORTED"), "{uv_err}");
         assert!(uv_err.contains("uv pip install"), "{uv_err}");
+
+        // P1-3: Untrusted cwd/.venv must NEVER be auto-discovered.
+        let untrusted_ws = dir.path().join("untrusted_cwd_ws");
+        let untrusted_venv = untrusted_ws.join(".venv");
+        fs::create_dir_all(untrusted_venv.join("bin")).unwrap();
+        fs::write(untrusted_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        write_executable_stub(
+            &untrusted_venv.join("bin"),
+            "python3",
+            "#!/bin/sh\necho '9.9.9'\n",
+        );
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&untrusted_ws).unwrap();
+        let cwd_report =
+            inspect_external_gis_toolchains(&runtime_root, &app_data, false).expect("inspect cwd");
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        assert!(
+            !cwd_report
+                .conda_environments
+                .iter()
+                .any(|e| e.env_prefix.contains("untrusted_cwd_ws")),
+            "untrusted cwd/.venv must not be auto-discovered"
+        );
+
+        // P2-2: conda_binary_candidates_for_prefix covers Unix and Windows layouts
+        // without relying on a bare relative PathBuf::from("conda").
+        let fake_root = dir.path().join("miniforge3");
+        let fake_prefix = fake_root.join("envs").join("insar");
+        let candidates = conda_binary_candidates_for_prefix(&fake_prefix);
+        assert!(candidates.contains(&fake_prefix.join("bin").join("conda")));
+        assert!(candidates.contains(&fake_root.join("bin").join("conda")));
+        assert!(candidates.contains(&fake_root.join("condabin").join("conda")));
+        assert!(!candidates.contains(&PathBuf::from("conda")));
     }
 }

@@ -895,7 +895,7 @@ fn resolve_opera_earthdata_credentials() -> Option<OperaEarthdataCreds> {
 fn netrc_token(raw: &str) -> String {
     let needs_quote = raw
         .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\\');
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '#' | '\''));
     if !needs_quote {
         return raw.to_owned();
     }
@@ -922,9 +922,7 @@ fn format_earthdata_netrc_entry(
             "NASA Earthdata 账号或密码为空，请在「偏好设置 -> 需认证数据源 -> NASA Earthdata」重新配置。",
         ));
     }
-    if u.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
-        || password.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
-    {
+    if u.chars().any(char::is_control) || password.chars().any(char::is_control) {
         return Err(insar_err(
             "MINTPY_TROPO_STAGE_FAILED",
             "NASA Earthdata 凭据包含非法换行或控制字符，请在「偏好设置 -> 需认证数据源 -> NASA Earthdata」重新保存。",
@@ -2640,8 +2638,53 @@ pub fn compute_portable_stage_fingerprint(
     bytes_to_hex(&hasher.finalize())[..16].to_owned()
 }
 
-pub(crate) fn collect_gacos_signatures(workspace_dir: &Path) -> Vec<String> {
-    let gacos_dir = workspace_dir.join("GACOS");
+fn read_cfg_option_from_file(cfg_path: &Path, option_key: &str) -> Option<String> {
+    let content = fs::read_to_string(cfg_path).ok()?;
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == option_key {
+                let cleaned = val.trim();
+                if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("auto") {
+                    return Some(cleaned.to_owned());
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn resolve_gacos_dir_for_cfg(
+    workspace_dir: &Path,
+    mintpy_dir: &Path,
+    custom_cfg_path: Option<&Path>,
+) -> PathBuf {
+    let Some(cfg_path) = custom_cfg_path else {
+        return workspace_dir.join("GACOS");
+    };
+    let Some(raw) = read_cfg_option_from_file(cfg_path, "mintpy.troposphericDelay.gacosDir") else {
+        // Match MintPy's runtime default (`cwd == mintpy_dir` -> `./GACOS`).
+        return mintpy_dir.join("GACOS");
+    };
+    let candidate = Path::new(&raw);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            PathBuf::from(home).join(rest)
+        } else {
+            mintpy_dir.join(candidate)
+        }
+    } else {
+        mintpy_dir.join(candidate)
+    }
+}
+
+pub(crate) fn collect_gacos_signatures_for_dir(gacos_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(gacos_dir) else {
         return Vec::new();
     };
@@ -2662,6 +2705,10 @@ pub(crate) fn collect_gacos_signatures(workspace_dir: &Path) -> Vec<String> {
     }
     rows.sort();
     rows
+}
+
+pub(crate) fn collect_gacos_signatures(workspace_dir: &Path) -> Vec<String> {
+    collect_gacos_signatures_for_dir(&workspace_dir.join("GACOS"))
 }
 
 #[cfg(test)]
@@ -4313,7 +4360,12 @@ pub fn run_pipeline_with_events(
             .unwrap_or_else(|| resolve_tropo_method(&req.params));
         let effective_tropo_is_no = resolved_tropo_method == "no";
         let gacos_signatures = if resolved_tropo_method == "gacos" {
-            collect_gacos_signatures(&workspace_dir)
+            let gacos_dir = resolve_gacos_dir_for_cfg(
+                &workspace_dir,
+                &mintpy_dir,
+                req.params.custom_cfg_path.as_deref().map(Path::new),
+            );
+            collect_gacos_signatures_for_dir(&gacos_dir)
         } else {
             Vec::new()
         };
@@ -8348,16 +8400,67 @@ print("OK")
             })
         ));
 
-        // Reject control characters / CRLF injection in netrc formatting.
+        // Reject control characters / CRLF / tab injection in netrc formatting.
         assert!(format_earthdata_netrc_entry("alice\nmachine evil", "secret").is_err());
         assert!(format_earthdata_netrc_entry("alice", "pw\r\n").is_err());
         assert!(format_earthdata_netrc_entry("alice", "pw\0x").is_err());
+        assert!(format_earthdata_netrc_entry("alice", "pw\tx").is_err());
+        assert!(format_earthdata_netrc_entry("alice", "pw\x1bx").is_err());
         assert!(format_earthdata_netrc_entry("", "secret").is_err());
 
         let formatted = format_earthdata_netrc_entry("alice", "p@ss \"word\" \\x").unwrap();
         assert!(formatted.contains("machine urs.earthdata.nasa.gov"));
         assert!(formatted.contains("login alice"));
         assert!(formatted.contains("password \"p@ss \\\"word\\\" \\\\x\""));
+
+        // Passwords containing single quote or hash MUST be double-quoted for netrc/libcurl parity.
+        let special = format_earthdata_netrc_entry("alice", "MyP@ss'2026#tag").unwrap();
+        assert!(
+            special.contains("password \"MyP@ss'2026#tag\""),
+            "expected double-quoted password with ' and #: {}",
+            special.as_str()
+        );
+        let leading_hash = format_earthdata_netrc_entry("alice", "#leadinghash").unwrap();
+        assert!(
+            leading_hash.contains("password \"#leadinghash\""),
+            "expected double-quoted leading #: {}",
+            leading_hash.as_str()
+        );
+
+        // Verify resolve_gacos_dir_for_cfg matches MintPy runtime default (`./GACOS`) for custom cfg.
+        let gacos_ws = temp_test_dir("gacos_cfg_dir_resolution");
+        let gacos_mintpy_dir = gacos_ws.join("mintpy");
+        fs::create_dir_all(&gacos_mintpy_dir).unwrap();
+        assert_eq!(
+            resolve_gacos_dir_for_cfg(&gacos_ws, &gacos_mintpy_dir, None),
+            gacos_ws.join("GACOS")
+        );
+        let auto_cfg = gacos_ws.join("auto.cfg");
+        fs::write(&auto_cfg, "mintpy.troposphericDelay.gacosDir = auto\n").unwrap();
+        assert_eq!(
+            resolve_gacos_dir_for_cfg(&gacos_ws, &gacos_mintpy_dir, Some(&auto_cfg)),
+            gacos_mintpy_dir.join("GACOS")
+        );
+        let custom_gacos_dir = gacos_ws.join("custom_ztd");
+        fs::create_dir_all(&custom_gacos_dir).unwrap();
+        fs::write(custom_gacos_dir.join("20240101.ztd"), b"ztd").unwrap();
+        let custom_gacos_cfg = gacos_ws.join("custom_gacos.cfg");
+        fs::write(
+            &custom_gacos_cfg,
+            format!(
+                "mintpy.troposphericDelay.gacosDir = {}\n",
+                custom_gacos_dir.display()
+            ),
+        )
+        .unwrap();
+        let resolved_custom =
+            resolve_gacos_dir_for_cfg(&gacos_ws, &gacos_mintpy_dir, Some(&custom_gacos_cfg));
+        assert_eq!(resolved_custom, custom_gacos_dir);
+        assert_eq!(
+            collect_gacos_signatures_for_dir(&resolved_custom),
+            vec!["20240101.ztd:3".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&gacos_ws);
 
         // Verify Debug impl never leaks credential material.
         let creds = OperaEarthdataCreds {
@@ -8470,7 +8573,7 @@ print("OK")
         fs::write(&worker_path, WORKER_PY).unwrap();
         fs::write(
             &runner_path,
-            r#"import importlib.util
+            r##"import importlib.util
 import json
 import os
 import sys
@@ -8502,10 +8605,17 @@ except ModuleNotFoundError:
         def __contains__(self, name):
             return name in self.data["datasets"]
         def create_dataset(self, name, data):
-            self.data["datasets"][name] = [
-                [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in row]
-                for row in data
-            ]
+            if name == "dropIfgram":
+                self.data["datasets"][name] = [bool(x) for x in data]
+            elif data and isinstance(data[0], (list, tuple)):
+                self.data["datasets"][name] = [
+                    [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in row]
+                    for row in data
+                ]
+            else:
+                self.data["datasets"][name] = [
+                    x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in data
+                ]
         def __getitem__(self, name):
             return _StubDataset(self.data["datasets"][name])
 
@@ -8534,8 +8644,9 @@ def expect_tropo_error(fn, reason_fragment):
         return exc
     raise AssertionError(f"Expected MINTPY_TROPO_STAGE_FAILED ({reason_fragment})")
 
-fake_present = lambda name: object() if name == "earthaccess" else None
-fake_missing = lambda _name: None
+fake_present = lambda name: object() if name in ("mintpy.tropo_opera", "asf_search") else None
+fake_no_tropo = lambda name: object() if name == "asf_search" else None
+fake_no_asf = lambda name: object() if name == "mintpy.tropo_opera" else None
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -8565,21 +8676,31 @@ with tempfile.TemporaryDirectory() as tmp:
         "missing_earthdata_credentials",
     )
 
-    # 3. Valid token but missing earthaccess module fails fast.
+    # 3. Valid token but missing mintpy.tropo_opera fails fast (MintPy < 1.6.4).
     os.environ["EARTHDATA_TOKEN"] = "valid-edl-token-123"
-    expect_tropo_error(
+    err = expect_tropo_error(
         lambda: module._check_opera_prerequisites(
-            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_missing
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_no_tropo
         ),
         "missing_python_module",
     )
+    assert err.detail.get("module") == "mintpy.tropo_opera"
 
-    # 4. Valid token + earthaccess passes.
+    # 4. Valid token + mintpy.tropo_opera but missing asf_search fails fast.
+    err = expect_tropo_error(
+        lambda: module._check_opera_prerequisites(
+            mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_no_asf
+        ),
+        "missing_python_module",
+    )
+    assert err.detail.get("module") == "asf_search"
+
+    # 5. Valid token + mintpy.tropo_opera + asf_search passes (NO earthaccess needed).
     module._check_opera_prerequisites(
         mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
     )
 
-    # 5. Valid username/password env + earthaccess passes.
+    # 6. Valid username/password env passes.
     clear_edl_env()
     os.environ["EARTHDATA_USERNAME"] = "alice"
     os.environ["EARTHDATA_PASSWORD"] = "secret"
@@ -8587,7 +8708,7 @@ with tempfile.TemporaryDirectory() as tmp:
         mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
     )
 
-    # 6. Wrong-host NETRC rejected.
+    # 7. Wrong-host NETRC rejected.
     clear_edl_env()
     bad_netrc = root / "bad.netrc"
     bad_netrc.write_text("machine example.org login alice password secret\n", encoding="utf-8")
@@ -8599,10 +8720,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "missing_earthdata_credentials",
     )
 
-    # 7. Valid NETRC env file passes.
+    # 8. Valid NETRC env file with single quote & # in double-quoted password passes stdlib netrc.
     good_netrc = root / "good.netrc"
     good_netrc.write_text(
-        "machine urs.earthdata.nasa.gov\n    login alice\n    password secret\n",
+        'machine urs.earthdata.nasa.gov\n    login alice\n    password "MyP@ss\'2026#tag"\n',
         encoding="utf-8",
     )
     os.environ["NETRC"] = str(good_netrc)
@@ -8610,17 +8731,113 @@ with tempfile.TemporaryDirectory() as tmp:
         mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
     )
 
-    # 8. Valid ~/.netrc passes without NETRC env.
+    # 9. Valid ~/.netrc passes without NETRC env.
     clear_edl_env()
     (empty_home / ".netrc").write_text(
-        "machine urs.earthdata.nasa.gov login alice password secret\n",
+        'machine urs.earthdata.nasa.gov login alice password "#leadinghash"\n',
         encoding="utf-8",
     )
     module._check_opera_prerequisites(
         mintpy_dir, cfg_opera, home_dir=empty_home, module_finder=fake_present
     )
 
+    # 10. Verify _patch_opera_earthdata_session bridges creds, token+fsspec headers, NETRC, and restores on exception.
+    recorded = []
+    fsspec_calls = []
+
+    class _FakeASFSession:
+        def __init__(self):
+            self.headers = {}
+        def auth_with_creds(self, u, p):
+            recorded.append(("creds", u, p))
+            return self
+        def auth_with_token(self, t):
+            recorded.append(("token", t))
+            self.headers["Authorization"] = f"Bearer {t}"
+            return self
+
+    fake_asf = types.SimpleNamespace(ASFSession=_FakeASFSession)
+    fake_fsspec = types.ModuleType("fsspec")
+    def _orig_open(url, *args, **kwargs):
+        fsspec_calls.append((url, kwargs.get("headers")))
+        return "ok"
+    fake_fsspec.open = _orig_open
+
+    fake_mintpy = types.ModuleType("mintpy")
+    fake_tropo = types.ModuleType("mintpy.tropo_opera")
+    def _orig_create(_asf):
+        return "orig"
+    def _orig_dload(url, out_file, bbox, session=None):
+        return fake_fsspec.open(url)
+    fake_tropo._create_asf_session = _orig_create
+    fake_tropo.dload_opera_file_subset = _orig_dload
+    fake_tropo.fsspec = fake_fsspec
+    fake_mintpy.tropo_opera = fake_tropo
+    prev_mintpy = sys.modules.get("mintpy")
+    prev_tropo = sys.modules.get("mintpy.tropo_opera")
+    sys.modules["mintpy"] = fake_mintpy
+    sys.modules["mintpy.tropo_opera"] = fake_tropo
+    try:
+        # 10a. Creds mode
+        clear_edl_env()
+        os.environ["EARTHDATA_USERNAME"] = "bob"
+        os.environ["EARTHDATA_PASSWORD"] = "pw#1"
+        with module._patch_opera_earthdata_session(home_dir=empty_home):
+            fake_tropo._create_asf_session(fake_asf)
+        assert recorded[-1] == ("creds", "bob", "pw#1"), recorded
+        assert fake_tropo._create_asf_session is _orig_create
+        assert fake_tropo.dload_opera_file_subset is _orig_dload
+        assert fake_fsspec.open is _orig_open
+
+        # 10b. Token-only mode propagates Authorization header to fsspec.open
+        clear_edl_env()
+        os.environ["EARTHDATA_TOKEN"] = "tok-xyz"
+        with module._patch_opera_earthdata_session(home_dir=empty_home):
+            sess = fake_tropo._create_asf_session(fake_asf)
+            fake_tropo.dload_opera_file_subset("https://example.org/opera.nc", "out.nc", None, session=sess)
+        assert recorded[-1] == ("token", "tok-xyz"), recorded
+        assert fsspec_calls[-1] == ("https://example.org/opera.nc", {"Authorization": "Bearer tok-xyz"}), fsspec_calls
+
+        # 10c. Explicit NETRC mode
+        clear_edl_env()
+        os.environ["NETRC"] = str(good_netrc)
+        with module._patch_opera_earthdata_session(home_dir=root / "no_home"):
+            fake_tropo._create_asf_session(fake_asf)
+        assert recorded[-1] == ("creds", "alice", "MyP@ss'2026#tag"), recorded
+
+        # 10d. Exception inside context still restores originals cleanly
+        try:
+            with module._patch_opera_earthdata_session(home_dir=empty_home):
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        assert fake_tropo._create_asf_session is _orig_create
+        assert fake_tropo.dload_opera_file_subset is _orig_dload
+        assert fake_fsspec.open is _orig_open
+    finally:
+        if prev_mintpy is not None:
+            sys.modules["mintpy"] = prev_mintpy
+        else:
+            sys.modules.pop("mintpy", None)
+        if prev_tropo is not None:
+            sys.modules["mintpy.tropo_opera"] = prev_tropo
+        else:
+            sys.modules.pop("mintpy.tropo_opera", None)
+
     # GACOS preflight checks.
+    # 11. Custom cfg with gacosDir = auto resolves to ./GACOS (mintpy_dir/GACOS), NOT ../GACOS.
+    cfg_gacos_auto = mintpy_dir / "gacos_auto.cfg"
+    cfg_gacos_auto.write_text(
+        "mintpy.troposphericDelay.method = gacos\nmintpy.troposphericDelay.gacosDir = auto\n",
+        encoding="utf-8",
+    )
+    local_gacos = mintpy_dir / "GACOS"
+    err = expect_tropo_error(
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos_auto),
+        "gacos_dir_missing",
+    )
+    assert str(local_gacos.resolve()) in str(err)
+
     cfg_gacos = mintpy_dir / "gacos.cfg"
     cfg_gacos.write_text(
         "mintpy.troposphericDelay.method = gacos\nmintpy.troposphericDelay.gacosDir = ../GACOS\n",
@@ -8628,45 +8845,55 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     gacos_dir = (mintpy_dir / "../GACOS").resolve()
 
-    # 9. Missing ../GACOS directory fails fast with exact path.
+    # 12. Missing ../GACOS directory fails fast with exact path.
     err = expect_tropo_error(
         lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
         "gacos_dir_missing",
     )
     assert str(gacos_dir) in str(err)
 
-    # 10. Empty ../GACOS directory fails fast with exact path.
+    # 13. Non-standard filenames (20240101.tif, GACOS_20240101.ztd) rejected as empty.
     gacos_dir.mkdir(parents=True, exist_ok=True)
+    (gacos_dir / "20240101.tif").write_bytes(b"\x00\x01")
+    (gacos_dir / "GACOS_20240101.ztd").write_bytes(b"\x00\x01")
+    (gacos_dir / "GACOS_20240101.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
     err = expect_tropo_error(
         lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
         "gacos_files_empty",
     )
     assert str(gacos_dir) in str(err)
 
-    # 11. .ztd without .ztd.rsc fails fast.
+    # 14. Exact YYYYMMDD.ztd without .ztd.rsc fails fast.
     (gacos_dir / "20240101.ztd").write_bytes(b"\x00\x01\x02\x03")
     expect_tropo_error(
         lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
         "gacos_rsc_missing",
     )
 
-    # 12. Missing interferogram date fails fast when ifgramStack.h5 lists dates.
+    # 15. dropIfgram == False dates in ifgramStack.h5 are ignored.
     (gacos_dir / "20240101.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
+    (gacos_dir / "20240113.ztd.tif").write_bytes(b"\x00\x01\x02\x03")
     inputs_dir = mintpy_dir / "inputs"
     inputs_dir.mkdir(exist_ok=True)
     with h5py.File(inputs_dir / "ifgramStack.h5", "w") as hf:
-        hf.create_dataset("date", data=[[b"20240101", b"20240113"]])
+        hf.create_dataset("date", data=[[b"20240101", b"20240113"], [b"20240113", b"20240206"]])
+        hf.create_dataset("dropIfgram", data=[True, False])
+    module._check_gacos_prerequisites(mintpy_dir, cfg_gacos)
+
+    # 16. timeseries_SET.h5 takes precedence when set_enabled=True.
+    with h5py.File(mintpy_dir / "timeseries_SET.h5", "w") as hf:
+        hf.create_dataset("date", data=[b"20240101", b"20240113", b"20240125"])
     err = expect_tropo_error(
-        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos),
+        lambda: module._check_gacos_prerequisites(mintpy_dir, cfg_gacos, set_enabled=True),
         "gacos_dates_missing",
     )
-    assert "20240113" in str(err)
+    assert "20240125" in str(err)
 
-    # 13. Full .ztd + .ztd.rsc coverage passes.
-    (gacos_dir / "20240113.ztd").write_bytes(b"\x00\x01\x02\x03")
-    (gacos_dir / "20240113.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
-    module._check_gacos_prerequisites(mintpy_dir, cfg_gacos)
-"#,
+    # 17. Full exact .ztd + .ztd.rsc and .ztd.tif coverage passes.
+    (gacos_dir / "20240125.ztd").write_bytes(b"\x00\x01\x02\x03")
+    (gacos_dir / "20240125.ztd.rsc").write_text("WIDTH 10\n", encoding="utf-8")
+    module._check_gacos_prerequisites(mintpy_dir, cfg_gacos, set_enabled=True)
+"##,
         )
         .unwrap();
         let output = Command::new(insar_test_python())

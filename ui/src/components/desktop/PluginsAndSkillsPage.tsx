@@ -5941,10 +5941,13 @@ export function RuntimeToolsSettingsSection({
       if (!condaAliasInput.trim()) {
         const seg =
           chosenPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-        const cleaned = seg.replace(/^\./, "").trim();
-        if (cleaned) {
-          setCondaAliasInput(cleaned);
-        }
+        const cleaned = seg
+          .replace(/^\./, "")
+          .trim()
+          .replace(/[^A-Za-z0-9_.:-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 64);
+        setCondaAliasInput(cleaned || "custom-env");
       }
     } catch (err: any) {
       setExternalGisBanner({
@@ -6702,10 +6705,16 @@ export function RuntimeToolsSettingsSection({
         {(() => {
           const condaEnvs = externalGisReport?.conda_environments || [];
           const preferredConda = externalGisReport?.prefs?.preferred_conda_env;
+          const hasExactPreferredId = Boolean(
+            preferredConda && condaEnvs.some((e) => e.id === preferredConda),
+          );
           const targetCondaEnv =
-            condaEnvs.find(
-              (e) => e.name === preferredConda || e.id === preferredConda,
-            ) ??
+            (preferredConda
+              ? hasExactPreferredId
+                ? condaEnvs.find((e) => e.id === preferredConda)
+                : condaEnvs.find((e) => e.name === preferredConda)
+              : undefined) ??
+            condaEnvs.find((e) => (e.geo_packages || []).length > 0) ??
             condaEnvs[0] ??
             null;
           const isTargetUv = Boolean(
@@ -6739,12 +6748,12 @@ export function RuntimeToolsSettingsSection({
                 {
                   key: "miniforge",
                   label: t("shell.pluginsPage.condaBootstrapRecommended"),
-                  cmd: "winget install CondaForge.Miniforge3 && conda create -n insar -c conda-forge mintpy gdal pyaps3 earthaccess -y",
+                  cmd: "winget install CondaForge.Miniforge3 && conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
                 },
                 {
                   key: "pixi",
                   label: t("shell.pluginsPage.condaBootstrapPixi"),
-                  cmd: "winget install prefix-dev.pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 earthaccess",
+                  cmd: "winget install prefix-dev.pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
                 },
               ]
             : isMac
@@ -6752,24 +6761,24 @@ export function RuntimeToolsSettingsSection({
                   {
                     key: "miniforge",
                     label: t("shell.pluginsPage.condaBootstrapRecommended"),
-                    cmd: "brew install --cask miniforge && conda create -n insar -c conda-forge mintpy gdal pyaps3 earthaccess -y",
+                    cmd: "brew install --cask miniforge && conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
                   },
                   {
                     key: "pixi",
                     label: t("shell.pluginsPage.condaBootstrapPixi"),
-                    cmd: "brew install pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 earthaccess",
+                    cmd: "brew install pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
                   },
                 ]
               : [
                   {
                     key: "miniforge",
                     label: t("shell.pluginsPage.condaBootstrapRecommended"),
-                    cmd: "conda create -n insar -c conda-forge mintpy gdal pyaps3 earthaccess -y",
+                    cmd: "conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
                   },
                   {
                     key: "pixi",
                     label: t("shell.pluginsPage.condaBootstrapPixi"),
-                    cmd: "curl -fsSL https://pixi.sh/install.sh | bash && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 earthaccess",
+                    cmd: "curl -fsSL https://pixi.sh/install.sh | bash && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
                   },
                 ];
 
@@ -6902,8 +6911,13 @@ export function RuntimeToolsSettingsSection({
               ) : (
                 <div className="grid grid-cols-1 gap-2">
                   {condaEnvs.map((env) => {
-                    const isDefault =
-                      preferredConda === env.name || preferredConda === env.id;
+                    const isDefault = Boolean(
+                      preferredConda &&
+                        (hasExactPreferredId
+                          ? preferredConda === env.id
+                          : targetCondaEnv?.id === env.id &&
+                            preferredConda === env.name),
+                    );
                     const isCustom =
                       env.source === "custom" ||
                       env.source === "custom_path" ||
@@ -6922,6 +6936,7 @@ export function RuntimeToolsSettingsSection({
                       <div
                         key={env.id}
                         data-testid={`conda-env-card-${env.name}`}
+                        data-env-id={env.id}
                         className="rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 space-y-1.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -6952,6 +6967,7 @@ export function RuntimeToolsSettingsSection({
                           {isDefault ? (
                             <span
                               data-testid={`conda-default-badge-${env.name}`}
+                              data-env-id={env.id}
                               className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
                             >
                               <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
@@ -6961,7 +6977,8 @@ export function RuntimeToolsSettingsSection({
                             <button
                               type="button"
                               data-testid={`conda-set-default-${env.name}`}
-                              onClick={() => void handleSetPreferredCondaEnv(env.name)}
+                              data-env-id={env.id}
+                              onClick={() => void handleSetPreferredCondaEnv(env.id)}
                               className="inline-flex h-6 items-center rounded-sp-sm border border-sp-line bg-sp-card px-2 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer"
                             >
                               {t("shell.pluginsPage.condaSetDefault")}
@@ -7039,8 +7056,8 @@ export function RuntimeToolsSettingsSection({
                   <span className="text-xs text-sp-text-muted">
                     {t("shell.pluginsPage.condaTargetEnv", {
                       env:
+                        targetCondaEnv?.name ||
                         preferredConda ||
-                        condaEnvs[0]?.name ||
                         t("shell.pluginsPage.condaNoDefaultEnv"),
                     })}
                   </span>
@@ -7111,8 +7128,7 @@ export function RuntimeToolsSettingsSection({
                               pkgId: pkg.id,
                               label: pkg.label,
                               commandPreview: pkg.commandPreview,
-                              targetEnv:
-                                preferredConda || condaEnvs[0]?.name || null,
+                              targetEnv: targetCondaEnv?.id || null,
                               anchorEl: e.currentTarget,
                             })
                           }
