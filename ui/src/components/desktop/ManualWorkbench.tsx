@@ -705,9 +705,9 @@ export function ManualWorkbench({
   }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatchId, activeResourceId]);
 
   const multiSourceOverlayLayers = useMemo(() => {
-    if (!hasMultiSourceBatches || !activeMultiSourceBatch) return [];
+    if (!hasMultiSourceBatches) return [];
     return multiSourceBatches
-      .filter((b) => b.batchId !== activeMultiSourceBatch.batchId && b.visible && b.scenes.length > 0)
+      .filter((b) => b.batchId !== activeMultiSourceBatch?.batchId && b.visible && b.scenes.length > 0)
       .map((b) => ({
         batchId: b.batchId,
         resourceId: b.resourceId,

@@ -17,6 +17,8 @@ export interface WorkbenchHandoffSnapshot {
   sourceBatchId: string;
   /** Detached Agent-session batch identity, present after backend import. */
   importedBatchId?: string;
+  /** All detached Agent-session batch identities when multiple batches are imported together. */
+  importedBatchIds?: string[];
   sourceId: string;
   sourceLabel: string;
   totalCount: number;

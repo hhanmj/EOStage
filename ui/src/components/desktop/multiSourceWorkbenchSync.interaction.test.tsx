@@ -17,7 +17,10 @@ import {
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { trackKey } from "@/shell/api/mapLinkLogic";
 import type { WorkbenchMultiSourceBatch } from "@/shell/api/workbenchAgentHandoff";
-import type { AgentSessionBatchEntry } from "@/shell/api/agentSessionWorkspace";
+import {
+  buildDetachedWorkbenchHandoffPatch,
+  type AgentSessionBatchEntry,
+} from "@/shell/api/agentSessionWorkspace";
 import { AgentUnifiedResultsDeck } from "./agent/AgentMultiBatchResultsView";
 import { AgentComposer } from "./AgentComposer";
 import { WorkbenchMap } from "../WorkbenchMap";
@@ -631,4 +634,181 @@ test("Round 1 P0-2 / P1-3 / P2-1: cross-batch sort never clobbers stored cloudCo
 
   // P2-1: filterText remains intact in SSOT store
   assert.equal(peekResultBatchViewState("b-s1")?.filterText, "asc");
+});
+
+test("Round 2 R2-P1-2 & R2-P2-1: controlled AgentUnifiedResultsDeck restores stored sort when sortState={null} on remount, and ManualWorkbench keeps visible overlays when activeMultiSourceBatch is null", async () => {
+  // R2-P1-2: seed b-s1 with size ascending sort, render in controlled mode with initial sortState={null}
+  setResultBatchSort("b-s1", "size", "asc");
+  const controlledUpdates: Array<unknown> = [];
+  const view = render(
+    <I18nProvider>
+      <AgentUnifiedResultsDeck
+        scenes={S1_SCENES}
+        totalCount={S1_SCENES.length}
+        batches={[
+          {
+            batchId: "b-s1",
+            resourceId: "science.sentinel-1.standard.v1",
+            revision: 1,
+            scenes: S1_SCENES,
+            rowStates: new Map(),
+            totalCount: S1_SCENES.length,
+            updatedAtMs: 1,
+          },
+        ]}
+        activeFilter="b-s1"
+        combinedCount={S1_SCENES.length}
+        onSelectFilter={() => {}}
+        checkedSceneIds={new Set()}
+        creatingItemIds={new Set()}
+        sortState={null}
+        onSortStateChange={(next) => controlledUpdates.push(next)}
+      />
+    </I18nProvider>,
+  );
+  // Size ascending: 3.9GB (s1-t40-f10-c) -> 4.1GB (s1-t113-f19-a) -> 4.2GB (s1-t113-f20-b)
+  const orderedIds = Array.from(view.container.querySelectorAll("[data-scene-id]")).map((el) =>
+    el.getAttribute("data-scene-id"),
+  );
+  assert.deepEqual(orderedIds, ["s1-t40-f10-c", "s1-t113-f19-a", "s1-t113-f20-b"]);
+  assert.equal(controlledUpdates.length, 0);
+  cleanup();
+
+  // R2-P2-1: activeMultiSourceBatchId === null & activeResourceId is an unsearched 3rd sensor
+  const fake = createMapLibreRuntime();
+  render(
+    <I18nProvider>
+      <div style={{ width: 1400, height: 800 }}>
+        <ManualWorkbench
+          isVisible={true}
+          scientificMode="sar"
+          onScientificModeChange={() => {}}
+          onResetParams={() => {}}
+          availableSources={[
+            { resource_id: "science.sentinel-1.standard.v1", display_name: "Sentinel-1" } as any,
+            { resource_id: "science.nisar.l.rslc.provisional.v1", display_name: "NISAR L-Band" } as any,
+            { resource_id: "science.landsat.c2-l2.v1", display_name: "Landsat C2 L2" } as any,
+          ]}
+          activeResourceId="science.landsat.c2-l2.v1"
+          onSelectSource={() => {}}
+          productType=""
+          onProductTypeChange={() => {}}
+          workingAoi={WUHAN_BBOX}
+          workingGeometry={WUHAN_GEO}
+          aoiLabel="武汉市"
+          onReplaceAoi={async () => {}}
+          onImportVectorSuccess={() => {}}
+          startDate="2026-12-01"
+          endDate="2026-12-13"
+          onStartDateChange={() => {}}
+          onEndDateChange={() => {}}
+          orbitDirection="all"
+          onOrbitDirectionChange={() => {}}
+          relativeOrbit=""
+          onRelativeOrbitChange={() => {}}
+          frame=""
+          onFrameChange={() => {}}
+          searching={false}
+          onTriggerSearch={() => {}}
+          activeSourceView={null}
+          scenes={[]}
+          resultTotalCount={0}
+          selectedSceneId={null}
+          onSelectScene={() => {}}
+          checkedSceneIds={new Set()}
+          onToggleCheckScene={() => {}}
+          onToggleCheckAll={() => {}}
+          onRowAction={() => {}}
+          onDownloadChecked={() => {}}
+          downloadBusy={false}
+          creatingItemIds={new Set()}
+          batchCreating={false}
+          drawMode="none"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          mapLayerKey="osm"
+          onLayerChange={() => {}}
+          multiSourceBatches={makeInitialMultiBatches()}
+          activeMultiSourceBatchId={null}
+          onSelectMultiSourceBatch={() => {}}
+          onToggleMultiSourceBatchVisibility={() => {}}
+          onRemoveMultiSourceBatch={() => {}}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  // Both capsules stay visible and rendered with zero active highlight!
+  const s1Capsule = document.querySelector('[data-testid="workbench-multi-source-capsule-b-s1"]');
+  const nisarCapsule = document.querySelector('[data-testid="workbench-multi-source-capsule-b-nisar"]');
+  assert.ok(s1Capsule && s1Capsule.getAttribute("data-active") === "false");
+  assert.ok(nisarCapsule && nisarCapsule.getAttribute("data-active") === "false");
+  // Legend keeps both visible overlay layers even when activeMultiSourceBatch === null
+  await waitFor(() => {
+    const legend = document.querySelector('[data-testid="map-dock-legend-grid"]');
+    assert.ok(legend);
+    const text = legend.textContent ?? "";
+    assert.ok(text.includes("Sentinel-1 SLC (3)"), `Expected S1 overlay legend, got: ${text}`);
+    assert.ok(text.includes("NISAR RSLC (1)"), `Expected NISAR overlay legend, got: ${text}`);
+  });
+  void fake;
+});
+
+test("Round 2 R2-P1-3: buildDetachedWorkbenchHandoffPatch atomically detaches multiple imported batch IDs", () => {
+  const preExisting: AgentSessionBatchEntry = {
+    batchId: "agent-own-1",
+    resourceId: "science.sentinel-2.l2a.v1",
+    revision: 1,
+    scenes: [S1_SCENES[0]],
+    rowStates: new Map(),
+    totalCount: 1,
+    updatedAtMs: 1,
+  };
+  const importedA: AgentSessionBatchEntry = {
+    batchId: "imp-s1",
+    resourceId: "science.sentinel-1.standard.v1",
+    revision: 1,
+    scenes: [S1_SCENES[1]],
+    rowStates: new Map(),
+    totalCount: 1,
+    updatedAtMs: 2,
+  };
+  const importedB: AgentSessionBatchEntry = {
+    batchId: "imp-nisar",
+    resourceId: "science.nisar.l.rslc.provisional.v1",
+    revision: 1,
+    scenes: NISAR_SCENES,
+    rowStates: new Map(),
+    totalCount: 1,
+    updatedAtMs: 3,
+  };
+  const hefeiAoi: Bbox = { west: 116.7, south: 31.1, east: 117.9, north: 32.5, crs: "EPSG:4326" };
+  const patch = buildDetachedWorkbenchHandoffPatch(
+    {
+      sessionId: "sess-1",
+      workingAoi: WUHAN_BBOX,
+      workingGeometry: null,
+      aoiLabel: "武汉市",
+      batchId: "imp-nisar",
+      resourceId: "science.nisar.l.rslc.provisional.v1",
+      scenes: [...preExisting.scenes, ...importedA.scenes, ...importedB.scenes],
+      batches: [preExisting, importedA, importedB],
+      activeBatchFilter: "imp-nisar",
+    },
+    ["imp-s1", "imp-nisar"],
+    {
+      workingAoi: hefeiAoi,
+      workingGeometry: null,
+      aoiLabel: "合肥市",
+      activeBatchFilter: "agent-own-1",
+    },
+  );
+  assert.deepEqual(patch.batches?.map((b) => b.batchId), ["agent-own-1"]);
+  assert.equal(patch.batchId, "agent-own-1");
+  assert.equal(patch.aoiLabel, "合肥市");
 });

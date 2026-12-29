@@ -295,11 +295,32 @@ export function AgentUnifiedResultsDeck({
   );
   const [internalSortState, setInternalSortState] = useState<SortState | null>(null);
   const isControlledSort = onSortStateChange !== undefined;
-  const sortState: SortState = isControlledSort
-    ? (controlledSortState ?? domainDefaultSort)
-    : storedBatchView?.sortBy && storedBatchView?.sortDir
+  const prevControlledSortRef = useRef<SortState | null | undefined>(controlledSortState);
+  const prevControlledBatchKeyRef = useRef<string>(activeBatchViewKey);
+  const explicitControlledResetRef = useRef(false);
+  if (isControlledSort) {
+    if (prevControlledBatchKeyRef.current !== activeBatchViewKey) {
+      explicitControlledResetRef.current = false;
+    } else if (
+      prevControlledSortRef.current !== null &&
+      prevControlledSortRef.current !== undefined &&
+      controlledSortState === null
+    ) {
+      // Explicit parent reset (e.g. switching sessions sharing a batchId) overrides stored sort.
+      explicitControlledResetRef.current = true;
+    } else if (controlledSortState !== null && controlledSortState !== undefined) {
+      explicitControlledResetRef.current = false;
+    }
+    prevControlledSortRef.current = controlledSortState;
+    prevControlledBatchKeyRef.current = activeBatchViewKey;
+  }
+  const storedSortFallback: SortState =
+    storedBatchView?.sortBy && storedBatchView?.sortDir
       ? { key: storedBatchView.sortBy, dir: storedBatchView.sortDir }
-      : (internalSortState ?? domainDefaultSort);
+      : domainDefaultSort;
+  const sortState: SortState = isControlledSort
+    ? (controlledSortState ?? (explicitControlledResetRef.current ? domainDefaultSort : storedSortFallback))
+    : (internalSortState ?? storedSortFallback);
   const setSortState = (next: SortState | null) => {
     if (next && activeBatchViewKey) {
       setResultBatchSort(activeBatchViewKey, next.key, next.dir);

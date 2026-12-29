@@ -1562,7 +1562,7 @@ export function resolveAgentTitlebarSceneCount(opts: {
  */
 export function buildDetachedWorkbenchHandoffPatch(
   workspace: AgentSessionWorkspaceState | null | undefined,
-  importedBatchId?: string | null,
+  importedBatchIdOrIds?: string | readonly string[] | ReadonlySet<string> | null,
   preState?: {
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
@@ -1570,9 +1570,18 @@ export function buildDetachedWorkbenchHandoffPatch(
     activeBatchFilter?: "all" | string;
   } | null
 ): AgentSessionWorkspacePatch {
-  const remainingBatches = importedBatchId
-    ? (workspace?.batches ?? []).filter((b) => b.batchId !== importedBatchId)
-    : [];
+  const detachSet = new Set<string>();
+  if (typeof importedBatchIdOrIds === "string") {
+    if (importedBatchIdOrIds.trim()) detachSet.add(importedBatchIdOrIds.trim());
+  } else if (importedBatchIdOrIds) {
+    for (const id of importedBatchIdOrIds) {
+      if (typeof id === "string" && id.trim()) detachSet.add(id.trim());
+    }
+  }
+  const remainingBatches =
+    detachSet.size > 0
+      ? (workspace?.batches ?? []).filter((b) => !detachSet.has(b.batchId))
+      : [];
   const restoredAoiPatch = {
     workingAoi: preState ? preState.workingAoi : null,
     workingGeometry: preState ? preState.workingGeometry : null,
@@ -1586,7 +1595,9 @@ export function buildDetachedWorkbenchHandoffPatch(
         remainingBatches.some((b) => b.batchId === savedFilter));
     const currentFilter = workspace?.activeBatchFilter;
     const requestedFilter =
-      (currentFilter === importedBatchId || currentFilter === "all" || !currentFilter) &&
+      ((typeof currentFilter === "string" && detachSet.has(currentFilter)) ||
+        currentFilter === "all" ||
+        !currentFilter) &&
       canRestoreSavedFilter
         ? savedFilter!
         : (currentFilter ?? (canRestoreSavedFilter ? savedFilter! : "all"));

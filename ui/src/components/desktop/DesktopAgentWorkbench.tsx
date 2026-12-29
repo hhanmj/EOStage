@@ -2479,7 +2479,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     activeSessionId,
   ]);
   const agentSortResetKey = `${activeSessionId || "draft"}:${newChatNonce ?? 0}::${agentActiveDomain ?? "mixed"}::${agentGroupingBatchId ?? ""}`;
-  const prevAgentSortResetKeyRef = useRef(agentSortResetKey);
+  const prevAgentSortResetKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (prevAgentSortResetKeyRef.current !== agentSortResetKey) {
       prevAgentSortResetKeyRef.current = agentSortResetKey;
