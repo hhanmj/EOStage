@@ -100,7 +100,11 @@ pub use administrative_boundary_contracts::{
     GlobalBoundaryResolved,
 };
 pub use agent_tools::AgentApplication;
-pub use asf_full_scene_task::{AsfFullSceneTaskItem, CreateAsfFullSceneTaskRequest};
+pub use asf_full_scene_task::{
+    evaluate_s1_snapshot_stack_preflight, evaluate_s1_stack_preflight, AsfFullSceneTaskItem,
+    CreateAsfFullSceneTaskRequest, S1StackPreflightCandidate, S1StackPreflightReport,
+    S1TrackRanking,
+};
 pub use capability_services::{
     ApplicationAoiBundleFile, ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest,
 };
