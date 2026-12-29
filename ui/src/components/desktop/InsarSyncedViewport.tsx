@@ -1044,7 +1044,10 @@ export function InsarSyncedViewport({
               type="button"
               data-testid="insar-viewport-open-analysis-btn"
               onClick={() => onOpenClassicStep(hasResults ? "05" : "04")}
-              className="eo-settings-btn-primary h-7 px-3 text-xs whitespace-nowrap"
+              className={cn(
+                hasResults ? "eo-settings-btn-primary" : "eo-settings-btn-secondary",
+                "h-7 px-3 text-xs whitespace-nowrap",
+              )}
             >
               <span>
                 {hasResults

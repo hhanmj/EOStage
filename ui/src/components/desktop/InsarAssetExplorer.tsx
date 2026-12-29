@@ -523,7 +523,10 @@ export function InsarAssetExplorer({
           type="button"
           data-testid="insar-project-create-btn"
           onClick={() => onSetCreateDialogOpen(true)}
-          className="eo-settings-btn-primary h-7 flex-1 min-w-0 px-2 text-xs whitespace-nowrap"
+          className={cn(
+            manifest ? "eo-settings-btn-primary" : "eo-settings-btn-secondary",
+            "h-7 flex-1 min-w-0 px-2 text-xs whitespace-nowrap",
+          )}
         >
           <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           <span className="truncate">{t("panels.insarWorkbench.createAdoptProject")}</span>

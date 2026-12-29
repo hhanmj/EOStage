@@ -3735,8 +3735,8 @@ export function InsarInversionTab({
                   <p className="text-sp-text-secondary">
                     {t("panels.hyp3.inversionMintpyQuickSetupHint")}
                   </p>
-                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1">
-                    <code className="font-mono text-xs text-sp-text truncate">
+                  <div className="flex items-start justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1">
+                    <code className="min-w-0 flex-1 font-mono text-xs text-sp-text break-all whitespace-pre-wrap">
                       conda create -n mintpy -c conda-forge mintpy
                     </code>
                     <button

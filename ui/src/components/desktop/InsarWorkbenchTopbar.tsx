@@ -337,16 +337,25 @@ export function InsarWorkbenchTopbar({
               disabled={!onOpenRuntimeSettings}
               title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
               aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
-              className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+              className={cn(
+                "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer disabled:cursor-default whitespace-nowrap",
+                mintpyReady
+                  ? "text-sp-text-secondary hover:bg-sp-hover"
+                  : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+              )}
             >
               <span
                 className={cn(
                   "h-2 w-2 rounded-full shrink-0",
-                  mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+                  mintpyReady ? "bg-sp-success-text" : "bg-sp-warning-text",
                 )}
                 aria-hidden="true"
               />
-              <span>MintPy</span>
+              <span>
+                {mintpyReady
+                  ? t("panels.insarWorkbench.envMintpyReady")
+                  : `${t("panels.insarWorkbench.envMintpyMissing")} →`}
+              </span>
             </button>
           </div>
         ) : (
@@ -368,7 +377,12 @@ export function InsarWorkbenchTopbar({
             onClick={onOpenAccountSettings}
             title={`${earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")} · ${creditsSummary}`}
             aria-label={earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")}
-            className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+            className={cn(
+              "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap",
+              earthdataReady
+                ? "text-sp-text-secondary hover:bg-sp-hover"
+                : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+            )}
           >
             <span
               className={cn(
@@ -377,7 +391,11 @@ export function InsarWorkbenchTopbar({
               )}
               aria-hidden="true"
             />
-            <span className="hidden xl:inline tabular-nums">{creditsSummary}</span>
+            <span className="hidden md:inline whitespace-nowrap">
+              {earthdataReady
+                ? t("panels.insarWorkbench.envEarthdataReady")
+                : `${t("panels.insarWorkbench.envEarthdataMissing")} →`}
+            </span>
           </button>
 
           <button
@@ -387,21 +405,30 @@ export function InsarWorkbenchTopbar({
             disabled={!onOpenRuntimeSettings}
             title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
             aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
-            className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+            className={cn(
+              "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer disabled:cursor-default whitespace-nowrap",
+              mintpyReady
+                ? "text-sp-text-secondary hover:bg-sp-hover"
+                : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+            )}
           >
             <span
               className={cn(
                 "h-2 w-2 rounded-full shrink-0",
-                mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+                mintpyReady ? "bg-sp-success-text" : "bg-sp-warning-text",
               )}
               aria-hidden="true"
             />
-            <span className="hidden xl:inline truncate max-w-[96px]">MintPy</span>
+            <span className="hidden md:inline whitespace-nowrap">
+              {mintpyReady
+                ? t("panels.insarWorkbench.envMintpyReady")
+                : `${t("panels.insarWorkbench.envMintpyMissing")} →`}
+            </span>
           </button>
 
           <span
             data-testid="insar-env-ready-count"
-            className="xl:hidden pr-1 font-mono text-xs tabular-nums text-sp-text-secondary whitespace-nowrap"
+            className="md:hidden pr-1 font-mono text-xs tabular-nums text-sp-text-secondary whitespace-nowrap"
             aria-hidden="true"
           >
             {t("panels.insarWorkbench.envReadyShort", {
