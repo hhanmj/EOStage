@@ -2427,6 +2427,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     frozenSelectedScenes?: SceneRow[];
     frozenDemSnapshot?: FrozenDemSnapshot;
     frozenOrbitSnapshot?: FrozenOrbitSnapshot;
+    prepId?: string;
   };
   const pendingStorageResumeRef = useRef<
     null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan"; execOpts?: TriggerSearchExecOpts }
@@ -3316,6 +3317,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     (): readonly string[] => latestC1TasksRef.current.map((task) => task.task_id),
     [],
   );
+  const visiblePendingDownloadPreparations = useMemo(() => {
+    if (pendingDownloadPreparations.length === 0 || c1Tasks.length === 0) {
+      return pendingDownloadPreparations;
+    }
+    const existingTaskIds = new Set(c1Tasks.map((task) => task.task_id));
+    return pendingDownloadPreparations.filter((item) => {
+      if (item.status !== "preparing") return true;
+      const explicitTaskId = typeof item.createdTaskId === "string" ? item.createdTaskId.trim() : "";
+      return !explicitTaskId || !existingTaskIds.has(explicitTaskId);
+    });
+  }, [pendingDownloadPreparations, c1Tasks]);
   const hasPreparingDownloadCards = pendingDownloadPreparations.some((item) => item.status === "preparing");
   useEffect(() => {
     if (pendingDownloadPreparations.length === 0) {
@@ -6078,6 +6090,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             const activeCtx = isCurrentSearch() && isCurrentResultContext();
             if (startRes && startRes.ok) {
+              const createdId =
+                typeof (startRes as { task_id?: unknown }).task_id === "string"
+                  ? (startRes as { task_id: string }).task_id.trim()
+                  : "";
+              if (execOpts?.prepId && createdId) {
+                markPendingPreparationCreated(execOpts.prepId, createdId);
+              }
               const okMsg = orbitDownloadResultLine(startRes as Record<string, unknown>, targetScenes.length);
               if (activeCtx) {
                 setInlineToolResult({ ok: true, message: okMsg });
@@ -6369,6 +6388,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return false;
           }
           if (startRes && startRes.ok) {
+            const createdId =
+              typeof (startRes as { task_id?: unknown }).task_id === "string"
+                ? (startRes as { task_id: string }).task_id.trim()
+                : "";
+            if (execOpts?.prepId && createdId) {
+              markPendingPreparationCreated(execOpts.prepId, createdId);
+            }
             const okMsg = orbitDownloadResultLine(startRes as Record<string, unknown>, targetScenes.length);
             setInlineToolResult({ ok: true, message: okMsg });
             setTaskOutcomeNotice({ tone: "neutral", text: okMsg });
@@ -8441,6 +8467,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           const activeDemCtx = isCurrentSearch() && isCurrentResultContext();
           if (startRes && startRes.ok) {
+            const createdId =
+              typeof (startRes as { task_id?: unknown }).task_id === "string"
+                ? (startRes as { task_id: string }).task_id.trim()
+                : "";
+            if (execOpts?.prepId && createdId) {
+              markPendingPreparationCreated(execOpts.prepId, createdId);
+            }
             const okMsg = demStartResultLine(startRes as Record<string, unknown>, planMsg);
             if (activeDemCtx) {
               setInlineToolResult({ ok: true, message: okMsg });
@@ -8623,6 +8656,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               );
             }
             if (startRes && startRes.ok) {
+              const createdId =
+                typeof (startRes as { task_id?: unknown }).task_id === "string"
+                  ? (startRes as { task_id: string }).task_id.trim()
+                  : "";
+              if (execOpts?.prepId && createdId) {
+                markPendingPreparationCreated(execOpts.prepId, createdId);
+              }
               const okMsg = demStartResultLine(startRes as Record<string, unknown>, planMsg);
               setInlineToolResult({ ok: true, message: okMsg });
               void taskOverviewSource.refreshNow().catch(() => {});
@@ -8698,6 +8738,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             const activeOrbitCtx = canUpdateActiveView() && isCurrentResultContext();
             if (startRes && startRes.ok) {
+              const createdId =
+                typeof (startRes as { task_id?: unknown }).task_id === "string"
+                  ? (startRes as { task_id: string }).task_id.trim()
+                  : "";
+              if (execOpts?.prepId && createdId) {
+                markPendingPreparationCreated(execOpts.prepId, createdId);
+              }
               const okMsg = orbitDownloadResultLine(startRes as Record<string, unknown>, targetScenes.length);
               if (activeOrbitCtx) {
                 setInlineToolResult({ ok: true, message: okMsg });
@@ -8784,6 +8831,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return Boolean(startRes?.ok);
             }
             if (startRes && startRes.ok) {
+              const createdId =
+                typeof (startRes as { task_id?: unknown }).task_id === "string"
+                  ? (startRes as { task_id: string }).task_id.trim()
+                  : "";
+              if (execOpts?.prepId && createdId) {
+                markPendingPreparationCreated(execOpts.prepId, createdId);
+              }
               const okMsg = orbitDownloadResultLine(startRes as Record<string, unknown>, targetScenes.length);
               setInlineToolResult({ ok: true, message: okMsg });
               setDownloadDrawerOpen(true);
@@ -16026,7 +16080,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
                       nonTemporaryOutputDir(storageRootPath)
                     }
-                    pendingPreparations={pendingDownloadPreparations}
+                    pendingPreparations={visiblePendingDownloadPreparations}
                     onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
                     onConfigureAccount={(accountId) => {
                       dispatchPendingAccountCardFocus(accountId);
@@ -17266,12 +17320,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 dedicatedAction === "dem_download" ||
                 dedicatedAction === "orbit_download"
               ) {
+                const prepId = `prep-${dedicatedAction}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                const dedicatedResourceId =
+                  dedicatedAction === "dem_download"
+                    ? ((frozen?.frozen_dem_snapshot as FrozenDemSnapshot | undefined)?.resourceId || activeResourceIdRef.current)
+                    : ((frozen?.frozen_orbit_snapshot as FrozenOrbitSnapshot | undefined)?.resourceId || activeResourceIdRef.current);
+                const dedicatedBaselineTaskIds = snapshotBaselineTaskIds();
+                const dedicatedPreparation: DesktopPendingDownloadPreparation = {
+                  id: prepId,
+                  title: humanPreparationTitle(dedicatedResourceId),
+                  count: targetIds.length || 1,
+                  outputRoot: cleanOut,
+                  status: "preparing",
+                  createdAtMs: Date.now(),
+                  baselineTaskIds: dedicatedBaselineTaskIds,
+                  resourceId: dedicatedResourceId,
+                  error: undefined,
+                };
+                setPendingDownloadPreparations((prev) => [dedicatedPreparation, ...prev]);
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
+                let dedicatedOk = false;
                 try {
-                  const dedicatedOk = Boolean(await handleTriggerSearch({
+                  dedicatedOk = Boolean(await handleTriggerSearch({
                     forceDownload: true,
                     overrideOutputDir: cleanOut,
+                    prepId,
                     overrideAutoConvertEllipsoid:
                       typeof frozen?.auto_convert_ellipsoid === "boolean"
                         ? frozen.auto_convert_ellipsoid
@@ -17307,6 +17381,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                   throw err;
                 } finally {
+                  setPendingDownloadPreparations((prev) =>
+                    prev.filter((item) => {
+                      if (item.id !== prepId || item.status !== "preparing") return true;
+                      const stamped = typeof item.createdTaskId === "string" && item.createdTaskId.trim().length > 0;
+                      return dedicatedOk && stamped;
+                    }),
+                  );
                   setDownloadBusy(false);
                 }
                 return;
@@ -18715,7 +18796,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       <TopCenterToastHost />
       <ProgressNotificationHost
         tasks={c1Tasks}
-        pendingPreparations={pendingDownloadPreparations}
+        pendingPreparations={visiblePendingDownloadPreparations}
         suppressDownloads={downloadDrawerOpen || effectivePageRoute === "downloads" || inboxDrawerOpen}
         suppressAll={inboxDrawerOpen}
         readTaskIds={readNotificationTaskIds}
@@ -18765,7 +18846,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
                 nonTemporaryOutputDir(storageRootPath)
               }
-              pendingPreparations={pendingDownloadPreparations}
+              pendingPreparations={visiblePendingDownloadPreparations}
               onDismissPreparation={(id) => setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== id))}
               onConfigureAccount={(accountId) => {
                 dispatchPendingAccountCardFocus(accountId);

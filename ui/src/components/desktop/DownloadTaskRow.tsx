@@ -2602,12 +2602,21 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                         {!compact &&
                           !isGacosWebform &&
                           !isIndependentOrbit &&
+                          !isBurstTask &&
                           item.status === "completed" &&
                           typeof item.destination === "string" &&
-                          item.destination.trim().length > 0 &&
-                          /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(item.destination.trim()) &&
-                          !/\.SAFE\.zip$/i.test(item.destination.trim()) &&
-                          !/^S1[ABCD]_IW_/i.test(item.destination.trim().split(/[\\/]/).pop() || "") && (() => {
+                          item.destination.trim().length > 0 && (() => {
+                            const destTrimmed = item.destination.trim();
+                            const destBase = destTrimmed.split(/[\\/]/).pop() || "";
+                            const canLoadToMap =
+                              /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(destTrimmed) &&
+                              !/\.SAFE\.zip$/i.test(destTrimmed) &&
+                              !/^S1[ABCD]_IW_/i.test(destBase) &&
+                              !/-BURST\b/i.test(destBase) &&
+                              !/^S1[ABCD]?_\d+_IW\d_/i.test(destBase) &&
+                              !/(?:^|[_-])SLC(?:[_-]|$)/i.test(destBase);
+                            return canLoadToMap;
+                          })() && (() => {
                             const loadKey = item.item_id || item.scene_id;
                             const isLoadingToMap = loadingMapItemKey === loadKey;
                             const destPath = item.destination!.trim();

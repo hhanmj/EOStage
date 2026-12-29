@@ -32,7 +32,17 @@ import {
   MaskedRasterCompositor,
   type CompositorGlLike,
 } from "./maskedRasterCompositor.ts";
-import { AoiDrawStateMachine, hasSelfIntersection } from "./aoiDrawController.ts";
+import {
+  AOI_FILL_LAYER_ID,
+  AOI_LINE_CASING_LAYER_ID,
+  AOI_LINE_LAYER_ID,
+  AOI_MIDPOINTS_LAYER_ID,
+  AOI_VERTICES_LAYER_ID,
+  AoiDrawStateMachine,
+  hasSelfIntersection,
+  prepareAoiGeometryForProjection,
+  syncAoiLayers,
+} from "./aoiDrawController.ts";
 import {
   MapLibreSwipeController,
   SWIPE_LEFT_LAYER_ID,
@@ -797,4 +807,56 @@ test("applyProjectionGuardrails skips redundant setTerrain and hillshade writes 
   assert.equal(fourth.terrainActive, false);
   assert.equal(setTerrainCalls, 2);
   assert.equal(setLayoutCalls, 2);
+});
+
+test("antimeridian 170E to -170W rectangle stays 20 degrees wide across ±180 in both mercator and globe projections", () => {
+  const rectGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 10], [-170, 10], [-170, 20], [170, 20], [170, 10]]],
+  };
+
+  for (const projection of ["mercator", "globe"] as const) {
+    const out = prepareAoiGeometryForProjection(rectGeom, projection);
+    assert.equal(out.type, "MultiPolygon", `${projection}: must split across antimeridian`);
+    const allLons: number[] = [];
+    for (const poly of out.coordinates) {
+      for (const ring of poly) {
+        for (const pt of ring) {
+          allLons.push(Number(pt[0]));
+        }
+      }
+    }
+    assert.ok(allLons.every((lon) => Math.abs(lon) >= 170 - 1e-6), `${projection}: must never wrap through 0° meridian, got ${JSON.stringify(allLons)}`);
+    assert.ok(allLons.some((lon) => lon > 170 && lon <= 180), `${projection}: eastern half must be in [170, 180]`);
+    assert.ok(allLons.some((lon) => lon < -170 && lon >= -180), `${projection}: western half must be in [-180, -170]`);
+  }
+
+  // Live draw_rect preview must also avoid wrapping 340° across 0°
+  const m = new AoiDrawStateMachine();
+  m.setMode("draw_rect");
+  m.pointerDown([170, 10]);
+  m.pointerMove([-170, 20]);
+  for (const projection of ["mercator", "globe"] as const) {
+    const preview = m.toGeoJson(projection);
+    const geom = preview.features[0]?.geometry;
+    assert.equal(geom?.type, "MultiPolygon", `${projection}: live draw_rect preview must split across ±180°`);
+  }
+
+  // syncAoiLayers must render white core + deep charcoal casing + white/charcoal handles
+  const addedLayers = new Map<string, Record<string, unknown>>();
+  const fakeMap = {
+    getSource: () => undefined,
+    addSource: () => {},
+    getLayer: (id: string) => addedLayers.get(id),
+    addLayer: (def: Record<string, unknown>) => { addedLayers.set(String(def.id), def); },
+  };
+  syncAoiLayers(fakeMap as never, { type: "FeatureCollection", features: [] });
+  assert.equal((addedLayers.get(AOI_FILL_LAYER_ID)?.paint as Record<string, unknown>)["fill-opacity"], 0);
+  assert.equal((addedLayers.get(AOI_LINE_CASING_LAYER_ID)?.paint as Record<string, unknown>)["line-color"], "#0f172a");
+  assert.equal((addedLayers.get(AOI_LINE_CASING_LAYER_ID)?.paint as Record<string, unknown>)["line-width"], 5);
+  assert.equal((addedLayers.get(AOI_LINE_LAYER_ID)?.paint as Record<string, unknown>)["line-color"], "#ffffff");
+  assert.equal((addedLayers.get(AOI_LINE_LAYER_ID)?.paint as Record<string, unknown>)["line-width"], 2.5);
+  assert.equal((addedLayers.get(AOI_MIDPOINTS_LAYER_ID)?.paint as Record<string, unknown>)["circle-stroke-color"], "#0f172a");
+  assert.equal((addedLayers.get(AOI_VERTICES_LAYER_ID)?.paint as Record<string, unknown>)["circle-color"], "#ffffff");
+  assert.equal((addedLayers.get(AOI_VERTICES_LAYER_ID)?.paint as Record<string, unknown>)["circle-stroke-color"], "#0f172a");
 });

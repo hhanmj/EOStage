@@ -21,6 +21,7 @@ import { MAP_DRAG_PAN_OPTIONS } from "./maplibreRuntime.ts";
 
 export const AOI_SOURCE_ID = "aoi";
 export const AOI_FILL_LAYER_ID = "aoi-fill";
+export const AOI_LINE_CASING_LAYER_ID = "aoi-line-casing";
 export const AOI_LINE_LAYER_ID = "aoi-line";
 export const AOI_VERTICES_LAYER_ID = "aoi-vertices";
 export const AOI_MIDPOINTS_LAYER_ID = "aoi-midpoints";
@@ -224,13 +225,18 @@ export function densifyGeographicRectRing(
     endLon: number,
     endLat: number,
   ): [number, number][] => {
-    const lonDelta = endLon - startLon;
+    let lonDelta = endLon - startLon;
+    if (lonDelta > 180) lonDelta -= 360;
+    if (lonDelta < -180) lonDelta += 360;
     const latDelta = endLat - startLat;
     const segments = Math.max(1, Math.ceil(Math.max(Math.abs(lonDelta), Math.abs(latDelta)) / step));
     const pts: [number, number][] = [];
     for (let i = 0; i < segments; i += 1) {
       const t = i / segments;
-      pts.push([startLon + lonDelta * t, startLat + latDelta * t]);
+      let lon = startLon + lonDelta * t;
+      if (lon > 180) lon -= 360;
+      if (lon < -180) lon += 360;
+      pts.push([lon, startLat + latDelta * t]);
     }
     return pts;
   };
@@ -263,11 +269,13 @@ function extractAxisAlignedRectBounds(
     if (!uniqueLats.some((v) => Math.abs(v - lat) <= 1e-9)) uniqueLats.push(lat);
   }
   if (uniqueLons.length !== 2 || uniqueLats.length !== 2) return null;
-  const west = Math.min(uniqueLons[0]!, uniqueLons[1]!);
-  const east = Math.max(uniqueLons[0]!, uniqueLons[1]!);
+  const a = uniqueLons[0]!;
+  const b = uniqueLons[1]!;
+  const eastArc = ((b - a) % 360 + 360) % 360;
+  const [west, east] = eastArc > 0 && eastArc <= 180 ? [a, b] : [b, a];
   const south = Math.min(uniqueLats[0]!, uniqueLats[1]!);
   const north = Math.max(uniqueLats[0]!, uniqueLats[1]!);
-  if (west >= east || south >= north) return null;
+  if (west === east || south >= north) return null;
   return { west, south, east, north };
 }
 
@@ -603,22 +611,26 @@ export class AoiDrawStateMachine {
     const features: Feature[] = [];
 
     if (this.mode === "draw_rect" && this.rectStart && this.rectCurrent) {
-      const west = Math.min(this.rectStart[0], this.rectCurrent[0]);
-      const east = Math.max(this.rectStart[0], this.rectCurrent[0]);
-      const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
-      const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
-      const rectGeom: Geometry = {
-        type: "Polygon",
-        coordinates: [
-          projection === "globe"
-            ? densifyGeographicRectRing(west, south, east, north)
-            : [[west, south], [east, south], [east, north], [west, north], [west, south]],
-        ],
-      };
+      const canonical = canonicalizeLeafletRectangle(this.rectStart, this.rectCurrent);
+      let ring: [number, number][];
+      if (canonical?.kind === "polygon") {
+        ring = canonical.ring;
+      } else if (canonical?.kind === "bbox") {
+        const { west, south, east, north } = canonical.bbox;
+        ring = [[west, south], [east, south], [east, north], [west, north], [west, south]];
+      } else {
+        const sLon = this.rectStart[0];
+        const eLon = this.rectCurrent[0];
+        const eastArc = ((eLon - sLon) % 360 + 360) % 360;
+        const [west, east] = eastArc > 0 && eastArc <= 180 ? [sLon, eLon] : [eLon, sLon];
+        const south = Math.min(this.rectStart[1], this.rectCurrent[1]);
+        const north = Math.max(this.rectStart[1], this.rectCurrent[1]);
+        ring = [[west, south], [east, south], [east, north], [west, north], [west, south]];
+      }
       features.push({
         type: "Feature",
         properties: { kind: "aoi-fill", sketch: true },
-        geometry: rectGeom,
+        geometry: prepareAoiGeometryForProjection({ type: "Polygon", coordinates: [ring] }, projection),
       });
     } else if (this.mode === "draw_poly" && this.polyVertices.length > 0) {
       const chain = this.hover ? [...this.polyVertices, this.hover] : this.polyVertices;
@@ -697,7 +709,17 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "fill",
       source: AOI_SOURCE_ID,
       filter: ["==", ["get", "kind"], "aoi-fill"],
-      paint: { "fill-color": "#0d9488", "fill-opacity": 0 },
+      paint: { "fill-color": "#ffffff", "fill-opacity": 0 },
+    });
+  }
+  if (!map.getLayer(AOI_LINE_CASING_LAYER_ID)) {
+    map.addLayer({
+      id: AOI_LINE_CASING_LAYER_ID,
+      type: "line",
+      source: AOI_SOURCE_ID,
+      filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#0f172a", "line-width": 5, "line-opacity": 0.88 },
     });
   }
   if (!map.getLayer(AOI_LINE_LAYER_ID)) {
@@ -706,7 +728,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "line",
       source: AOI_SOURCE_ID,
       filter: ["in", ["get", "kind"], ["literal", ["aoi-fill", "aoi-line"]]],
-      paint: { "line-color": "#0d9488", "line-width": 2.5 },
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#ffffff", "line-width": 2.5 },
     });
   }
   if (!map.getLayer(AOI_MIDPOINTS_LAYER_ID)) {
@@ -718,8 +741,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       paint: {
         "circle-radius": 4.5,
         "circle-color": "#ffffff",
-        "circle-opacity": 0.85,
-        "circle-stroke-color": "#0d9488",
+        "circle-opacity": 0.9,
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 1.5,
       },
     });
@@ -732,8 +755,8 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       filter: ["in", ["get", "kind"], ["literal", ["vertex", "point"]]],
       paint: {
         "circle-radius": 6,
-        "circle-color": "#0d9488",
-        "circle-stroke-color": "#ffffff",
+        "circle-color": "#ffffff",
+        "circle-stroke-color": "#0f172a",
         "circle-stroke-width": 2,
       },
     });

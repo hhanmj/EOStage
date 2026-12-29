@@ -2300,3 +2300,66 @@ test("DownloadTaskRow renders real total size instead of 总量未知 for runnin
   );
   nisarView.unmount();
 });
+
+test("DownloadTaskRow hides load-to-map button on S1 Burst and complex SLC radar TIFFs while keeping DEM GeoTIFFs", async () => {
+  const makeCompletedTask = (taskId: string, dataset: string, category: ApplicationTask["category"], dest: string): ApplicationTask => ({
+    task_id: taskId,
+    revision: 1,
+    category,
+    name: taskId,
+    provider: "ASF",
+    dataset,
+    status: "completed",
+    done_bytes: 2048,
+    total_bytes: 2048,
+    items_count: 1,
+    completed_items_count: 1,
+    output_dir: "/tmp/out",
+    scene_ids: [taskId],
+    scene_items: [
+      {
+        item_id: `${taskId}-item`,
+        scene_id: taskId,
+        status: "completed",
+        done_bytes: 2048,
+        total_bytes: 2048,
+        destination: dest,
+      },
+    ],
+  });
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("burst-task", "SLC-BURST", "scene_download", "/tmp/out/S1A_135050_IW1_20250615T110000_VV_E764-BURST.tiff")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(burstView.getByRole("button", { name: /展开/ }));
+  assert.ok(burstView.queryByTestId("scene-load-to-map-btn") === null, "Burst .tiff must hide load-to-map button");
+  burstView.unmount();
+
+  const slcSafeView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("slc-safe-task", "SENTINEL-1", "scene_download", "/tmp/out/S1A_IW_SLC__1SDV.SAFE/measurement/s1a-iw1-slc-vv-20250615.tiff")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(slcSafeView.getByRole("button", { name: /展开/ }));
+  assert.ok(slcSafeView.queryByTestId("scene-load-to-map-btn") === null, "Unzipped S1 SLC measurement .tiff must hide load-to-map button");
+  slcSafeView.unmount();
+
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={makeCompletedTask("dem-task", "COP30", "dem_convert", "/tmp/out/COP30_dem.tif")}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(demView.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(demView.queryByTestId("scene-load-to-map-btn") !== null, "Georeferenced DEM .tif must show load-to-map button");
+  });
+  demView.unmount();
+});

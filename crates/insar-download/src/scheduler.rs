@@ -1946,6 +1946,11 @@ struct RunningWorker {
     runtime_revision: u64,
 }
 
+struct DeferredPrefetchResult {
+    result: DownloadItemResult,
+    snapshot: FrozenTaskSnapshot,
+}
+
 #[derive(Default)]
 struct VerifySlotState {
     /// Items currently in local disk verify/merge/SHA-256/promote phase.
@@ -1954,9 +1959,16 @@ struct VerifySlotState {
     /// in local verification. Still `queued` in SQLite so
     /// `active_item_ids.len() <= runtime.concurrency` always holds.
     prefetch: std::collections::HashSet<(String, String)>,
+    /// Prefetch items whose worker was still running when paused/cancelled via
+    /// single-item `PauseItems`/`CancelItems` or task pause; their eventual
+    /// `Message::Finished` is joined and dropped without touching SQLite.
+    discarded_prefetch: std::collections::HashSet<(String, String)>,
     /// Completed/failed results for `prefetch` items that finished before their
     /// SQLite active slot opened; promoted and persisted immediately on slot free.
-    deferred_results: HashMap<(String, String), DownloadItemResult>,
+    deferred_results: HashMap<(String, String), DeferredPrefetchResult>,
+    /// Preserved task snapshots for replayed deferred results so downstream
+    /// logic such as `ORB002` orbit recheck keeps its exact `cached_snapshot`.
+    replayed_snapshots: HashMap<(String, String), FrozenTaskSnapshot>,
 }
 
 impl VerifySlotState {
@@ -2002,7 +2014,41 @@ impl VerifySlotState {
     fn remove(&mut self, key: &(String, String)) {
         self.verifying.remove(key);
         self.prefetch.remove(key);
+        self.discarded_prefetch.remove(key);
         self.deferred_results.remove(key);
+        self.replayed_snapshots.remove(key);
+    }
+
+    /// Reconciles prefetch and deferred entries for `task_id` against SQLite
+    /// runtime state so single-item `PauseItems`/`CancelItems` or task pause
+    /// immediately reclaim prefetch budget and never replay stale results on retry.
+    fn reconcile_task_runtime(
+        &mut self,
+        task_id: &str,
+        runtime: &TaskRuntimeSnapshot,
+        running: &HashMap<(String, String), RunningWorker>,
+    ) {
+        let stale_keys: Vec<(String, String)> = self
+            .prefetch
+            .iter()
+            .filter(|(tid, iid)| {
+                tid == task_id
+                    && (runtime.task_paused
+                        || runtime.cancelled_item_ids.contains(iid)
+                        || runtime.paused_item_ids.contains(iid)
+                        || !runtime.queued_item_ids.contains(iid))
+            })
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            self.prefetch.remove(&key);
+            self.deferred_results.remove(&key);
+            self.replayed_snapshots.remove(&key);
+            if let Some(worker) = running.get(&key) {
+                worker.control.cancel();
+                self.discarded_prefetch.insert(key);
+            }
+        }
     }
 
     fn discard_cancelled(&mut self, runtime: &TaskRuntimeSnapshot) {
@@ -3175,18 +3221,33 @@ fn coordinate(
             Ok(Message::Finished(result)) => {
                 let finished_key = (result.task_id.clone(), result.item_id.clone());
                 verify_slots.verifying.remove(&finished_key);
-                if verify_slots.prefetch.contains(&finished_key) {
+                if verify_slots.discarded_prefetch.remove(&finished_key) {
                     progress_batch.remove_item(&result.task_id, &result.item_id);
                     last_remaining.remove(&finished_key);
                     live_item_rates.remove(&finished_key);
                     if let Some(worker) = running.remove(&finished_key) {
                         let _ = worker.handle.join();
                     }
+                    true
+                } else if verify_slots.prefetch.contains(&finished_key) {
+                    progress_batch.remove_item(&result.task_id, &result.item_id);
+                    last_remaining.remove(&finished_key);
+                    live_item_rates.remove(&finished_key);
+                    let worker_snapshot = running.remove(&finished_key).map(|worker| {
+                        let _ = worker.handle.join();
+                        worker.snapshot
+                    });
                     let keep_deferred = !control.stopping.load(Ordering::SeqCst)
                         && result.outcome != DownloadOutcome::Cancelled
                         && result.outcome != DownloadOutcome::Interrupted;
                     if keep_deferred {
-                        verify_slots.deferred_results.insert(finished_key, result);
+                        if let Some(snapshot) = worker_snapshot {
+                            verify_slots
+                                .deferred_results
+                                .insert(finished_key, DeferredPrefetchResult { result, snapshot });
+                        } else {
+                            verify_slots.remove(&finished_key);
+                        }
                     } else {
                         verify_slots.remove(&finished_key);
                     }
@@ -3220,7 +3281,9 @@ fn coordinate(
                     let finished_revision = finished_worker
                         .as_ref()
                         .map(|(_, _, _, revision)| *revision);
-                    let cached_snapshot = finished_worker.map(|(snapshot, _, _, _)| snapshot);
+                    let cached_snapshot = finished_worker
+                        .map(|(snapshot, _, _, _)| snapshot)
+                        .or_else(|| verify_slots.replayed_snapshots.remove(&finished_key));
                     let (scheduled_directly, prepared_s1_safe) = if result.outcome
                         == DownloadOutcome::Cancelled
                     {
@@ -4847,6 +4910,7 @@ fn schedule_stored_task(
     let runtime = stored_task.runtime;
     let task = stored_task.snapshot;
     verify_slots.discard_cancelled(&runtime);
+    verify_slots.reconcile_task_runtime(&task.task_id, &runtime, running);
     if runtime.task_paused {
         scans.pause(&task.task_id);
         return 0;
@@ -5054,7 +5118,10 @@ fn schedule_stored_task(
             let key = (task.task_id.clone(), item_id.clone());
             verify_slots.prefetch.remove(&key);
             if let Some(deferred) = verify_slots.deferred_results.remove(&key) {
-                let _ = sender.send(Message::Finished(deferred));
+                verify_slots
+                    .replayed_snapshots
+                    .insert(key, deferred.snapshot);
+                let _ = sender.send(Message::Finished(deferred.result));
                 continue;
             }
             // Item 49: a claimed pending tail-retry item is now in flight for its
@@ -7625,5 +7692,114 @@ mod tests {
         assert_eq!(VerifySlotState::max_verifying_for_concurrency(1), 2);
         assert_eq!(VerifySlotState::max_verifying_for_concurrency(2), 2);
         assert_eq!(VerifySlotState::max_verifying_for_concurrency(4), 4);
+    }
+
+    #[test]
+    fn verify_slot_reconcile_cleans_single_item_pause_and_cancel_and_preserves_orb002_snapshot() {
+        let task_id = "task-orbit-verify";
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-orbit".to_owned(),
+            provider_id: "sentinel1.orbit".to_owned(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: Vec::new(),
+            output_root: std::path::PathBuf::from("/tmp/orbit"),
+            layout: insar_core::DownloadLayout::SentinelOrbitAuxPoeorb,
+            operation: None,
+            orbit_association: None,
+        };
+        let make_runtime =
+            |queued: &[&str], paused: &[&str], cancelled: &[&str]| TaskRuntimeSnapshot {
+                task_id: task_id.to_owned(),
+                status: insar_core::TaskLifecycleStatus::Running,
+                selected_item_ids: vec!["a".to_owned(), "c".to_owned(), "d".to_owned()],
+                checked_item_ids: Vec::new(),
+                page_index: 0,
+                page_size: 25,
+                active_item_ids: vec!["a".to_owned()],
+                paused_item_ids: paused.iter().map(|s| (*s).to_owned()).collect(),
+                queued_item_ids: queued.iter().map(|s| (*s).to_owned()).collect(),
+                completed_item_ids: Vec::new(),
+                failed_item_ids: Vec::new(),
+                skipped_item_ids: Vec::new(),
+                cancelled_item_ids: cancelled.iter().map(|s| (*s).to_owned()).collect(),
+                task_paused: false,
+                concurrency: 2,
+                revision: 2,
+                updated_at: "2026-12-29T00:00:01Z".to_owned(),
+            };
+
+        let mut slots = VerifySlotState::default();
+        let running: HashMap<(String, String), RunningWorker> = HashMap::new();
+        let key_c = (task_id.to_owned(), "c".to_owned());
+        let key_d = (task_id.to_owned(), "d".to_owned());
+        let orb002_result = |iid: &str| DownloadItemResult {
+            task_id: task_id.to_owned(),
+            item_id: iid.to_owned(),
+            outcome: DownloadOutcome::Failed,
+            destination: std::path::PathBuf::from("/tmp/orbit"),
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: Some(DownloadFailure {
+                code: "ORB002".to_owned(),
+                reason_zh: "轨道尚未发布".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-29T00:00:01Z".to_owned(),
+        };
+
+        slots.prefetch.insert(key_c.clone());
+        slots.deferred_results.insert(
+            key_c.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("c"),
+                snapshot: snapshot.clone(),
+            },
+        );
+        // Single-item CancelItems([c]) removes c from queued_item_ids -> must reclaim prefetch slot and drop stale result.
+        slots.reconcile_task_runtime(task_id, &make_runtime(&["d"], &[], &["c"]), &running);
+        assert!(!slots.prefetch.contains(&key_c));
+        assert!(!slots.deferred_results.contains_key(&key_c));
+
+        // Single-item PauseItems([c]) also clears stale prefetch/deferred state.
+        slots.prefetch.insert(key_c.clone());
+        slots.deferred_results.insert(
+            key_c.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("c"),
+                snapshot: snapshot.clone(),
+            },
+        );
+        slots.reconcile_task_runtime(task_id, &make_runtime(&["d"], &["c"], &[]), &running);
+        assert!(!slots.prefetch.contains(&key_c));
+        assert!(!slots.deferred_results.contains_key(&key_c));
+
+        // Deferred ORB002 replay preserves snapshot for orbit recheck.
+        slots.prefetch.insert(key_d.clone());
+        slots.deferred_results.insert(
+            key_d.clone(),
+            DeferredPrefetchResult {
+                result: orb002_result("d"),
+                snapshot: snapshot.clone(),
+            },
+        );
+        let deferred = slots.deferred_results.remove(&key_d).expect("deferred d");
+        slots
+            .replayed_snapshots
+            .insert(key_d.clone(), deferred.snapshot);
+        let preserved = slots
+            .replayed_snapshots
+            .remove(&key_d)
+            .expect("preserved snapshot");
+        assert_eq!(preserved.provider_id, "sentinel1.orbit");
+        assert_eq!(
+            preserved.layout,
+            insar_core::DownloadLayout::SentinelOrbitAuxPoeorb
+        );
     }
 }
