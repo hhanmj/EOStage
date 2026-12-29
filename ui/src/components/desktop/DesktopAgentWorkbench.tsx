@@ -363,6 +363,7 @@ import {
 import {
   acpHistoryDelete,
   acpHistoryList,
+  acpHistoryLoad,
   acpRespondPermission,
   acpRespondQuestion,
   acpSessionCancel,
@@ -391,14 +392,20 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { AcpSessionControlsBar } from "./AcpSessionControlsBar";
 import { AcpQuestionCard, type AcpQuestionSubmission } from "./agent/AcpQuestionCard";
 import {
+  ACP_UI_READONLY_SESSION_PREFIX,
   acpAdapterKey,
   buildAcpPickerAdapters,
   buildAcpSessionStartLaunchOverrides,
+  clearAcpReadOnlyNotice,
+  extractAcpHistoryIdFromReadOnlyUiId,
+  getAcpReadOnlyNotice,
   isAcpAdapterReadyToSend,
   isAcpPromptContinuationCurrent,
+  isAcpReadOnlyUiSessionId,
   isSyntheticAcpUiSessionId,
   loadAcpSettingsConfig,
   readSessionExecutionTrack,
+  rememberAcpReadOnlyNotice,
   resolveAcpRewindPolicy,
   resolveNativeTargetSessionId,
   resolveTrackSwitchNotice,
@@ -2348,6 +2355,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 活动会话：响应 openSessionId 切换与「新对话」nonce（各对话独立保存草稿，新建对话开启空白草稿），真正变化时上报上层
   const createdSessionPendingSendRef = useRef<string | null>(null);
   const closeActiveAcpSessionRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const resolveResumeAdapterRef = useRef<
+    (meta: { adapterId: AcpAdapterId; adapterLabel: string } | undefined) => AcpPickerAdapterItem | null
+  >(() => null);
   const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId, sessionGuard] = useAgentActiveSession({
@@ -2355,6 +2365,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     newChatNonce,
     onActiveSessionChange,
     onOpenSession: () => {
+      if (openSessionId && openSessionId === activeSessionIdRef.current && isSyntheticAcpUiSessionId(openSessionId)) return;
       void closeActiveAcpSessionRef.current();
       setPendingSessionMode(null);
       liveDeltaStore.setImmediate(null);
@@ -4824,6 +4835,80 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (isSyntheticAcpUiSessionId(sessionId)) {
+      const readonlyHistoryId = extractAcpHistoryIdFromReadOnlyUiId(sessionId);
+      if (
+        readonlyHistoryId &&
+        isRealDesktop &&
+        !isFixtureMode &&
+        (eventsSessionIdRef.current !== sessionId || eventsRef.current.length === 0)
+      ) {
+        const token = sessionGuard.capture();
+        setLoadingSessionHistory(true);
+        try {
+          const record = await acpHistoryLoad(readonlyHistoryId);
+          if (
+            activeSessionIdRef.current !== sessionId ||
+            !sessionGuard.stillCurrent(token)
+          ) {
+            return;
+          }
+          const hydrated = hydrateAcpHistoryRecordToEvents(record);
+          const matchedAdapter = resolveResumeAdapterRef.current(record.metadata);
+          eventsRef.current = hydrated.events;
+          eventsSessionIdRef.current = sessionId;
+          setEvents(hydrated.events);
+          setRuns([]);
+          activeAcpSeqRef.current = hydrated.nextSeq;
+          setSessionTrackMeta("acp_local");
+          setSessionTrackAdapterKey(
+            matchedAdapter
+              ? acpAdapterKey(matchedAdapter.adapterId, matchedAdapter.customId)
+              : record.metadata.adapterId
+          );
+          if (matchedAdapter) {
+            setSelectedAcpAdapter(matchedAdapter);
+          }
+          saveSessionExecutionTrack(sessionId, {
+            execution_track: "acp_local",
+            acp_adapter_id: record.metadata.adapterId,
+            ...(matchedAdapter?.customId ? { acp_custom_id: matchedAdapter.customId } : {}),
+            acp_display_name: record.metadata.adapterLabel,
+          });
+          const cachedNotice = getAcpReadOnlyNotice(sessionId);
+          const nextNotice = cachedNotice ?? {
+            reason: record.metadata.supportsLoadSession
+              ? "adapter_unavailable"
+              : "adapter_no_load_session",
+            adapterId: record.metadata.adapterId,
+            adapterLabel: record.metadata.adapterLabel,
+          };
+          rememberAcpReadOnlyNotice(sessionId, nextNotice);
+          setAcpReadOnlyNotice(nextNotice);
+        } catch {
+          if (
+            activeSessionIdRef.current !== sessionId ||
+            !sessionGuard.stillCurrent(token)
+          ) {
+            return;
+          }
+          clearAcpReadOnlyNotice(sessionId);
+          setAcpReadOnlyNotice(null);
+          activeSessionIdRef.current = "";
+          eventsRef.current = [];
+          eventsSessionIdRef.current = "";
+          setEvents([]);
+          setRuns([]);
+          setActiveSessionId("");
+        } finally {
+          if (
+            activeSessionIdRef.current === sessionId ||
+            activeSessionIdRef.current === ""
+          ) {
+            setLoadingSessionHistory(false);
+          }
+        }
+        return;
+      }
       setLoadingSessionHistory(false);
       return;
     }
@@ -4976,7 +5061,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setLoadingSessionHistory(false);
       }
     }
-  }, [bridge?.agent, forcedSubscene, isFixtureMode, liveDeltaStore, sessionGuard, t]);
+  }, [bridge?.agent, forcedSubscene, isFixtureMode, isRealDesktop, liveDeltaStore, sessionGuard, setActiveSessionId, t]);
 
   useEffect(() => {
     const readAttachment = bridge?.agent?.readSessionAttachment;
@@ -7004,6 +7089,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [acpAdapters]
   );
+  resolveResumeAdapterRef.current = resolveResumeAdapter;
 
   const handleAcpResumeHistory = useCallback(
     async (historySessionId: string) => {
@@ -7049,11 +7135,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         );
         eventsRef.current = hydrated.events;
         setEvents(hydrated.events);
+        setRuns([]);
         activeAcpSeqRef.current = hydrated.nextSeq;
 
         if (res.mode === "resumed" && res.session) {
           const boundAcpSessId = res.session.sessionId;
           const boundUiSessId = `acp-ui-${boundAcpSessId}`;
+          eventsSessionIdRef.current = boundUiSessId;
           activeAcpSessionIdRef.current = boundAcpSessId;
           activeSessionIdRef.current = boundUiSessId;
           setActiveSessionId(boundUiSessId);
@@ -7081,16 +7169,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
             return;
           }
         } else {
-          const readonlyUiId = `acp-ui-ro-${historySessionId}`;
+          const readonlyUiId = `${ACP_UI_READONLY_SESSION_PREFIX}${historySessionId}`;
+          const notice = {
+            reason: res.reason,
+            adapterId: res.history.metadata.adapterId,
+            adapterLabel: res.history.metadata.adapterLabel,
+          };
+          rememberAcpReadOnlyNotice(readonlyUiId, notice);
+          saveSessionExecutionTrack(readonlyUiId, {
+            execution_track: "acp_local",
+            acp_adapter_id: res.history.metadata.adapterId,
+            ...(matchedAdapter?.customId ? { acp_custom_id: matchedAdapter.customId } : {}),
+            acp_display_name: res.history.metadata.adapterLabel,
+          });
+          eventsSessionIdRef.current = readonlyUiId;
           activeAcpSessionIdRef.current = null;
           activeSessionIdRef.current = readonlyUiId;
           setActiveSessionId(readonlyUiId);
           setAcpModels({ currentModelId: null, availableModels: [], switching: false });
-          setAcpReadOnlyNotice({
-            reason: res.reason,
-            adapterId: res.history.metadata.adapterId,
-            adapterLabel: res.history.metadata.adapterLabel,
-          });
+          setAcpReadOnlyNotice(notice);
         }
         void refreshAcpHistory();
       } catch (err) {
@@ -7122,10 +7219,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setAcpDeletingHistoryId(historySessionId);
       try {
         await acpHistoryDelete(historySessionId);
+        const readonlyUiId = `${ACP_UI_READONLY_SESSION_PREFIX}${historySessionId}`;
+        clearAcpReadOnlyNotice(readonlyUiId);
         setAcpHistoryItems((prev) => prev.filter((item) => item.id !== historySessionId));
-        if (activeSessionIdRef.current === `acp-ui-ro-${historySessionId}`) {
+        if (activeSessionIdRef.current === readonlyUiId) {
           setAcpReadOnlyNotice(null);
           activeSessionIdRef.current = "";
+          eventsRef.current = [];
+          eventsSessionIdRef.current = "";
           setActiveSessionId("");
           setEvents([]);
         }
@@ -7143,11 +7244,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const handleAcpStartNewFromReadOnly = useCallback(() => {
     const notice = acpReadOnlyNotice;
+    if (isAcpReadOnlyUiSessionId(activeSessionIdRef.current)) {
+      clearAcpReadOnlyNotice(activeSessionIdRef.current);
+    }
     void closeActiveAcpSession();
     activeSessionIdRef.current = "";
     setActiveSessionId("");
     setEvents([]);
     eventsRef.current = [];
+    eventsSessionIdRef.current = "";
     if (notice) {
       const matched = acpAdapters.find((a) => a.adapterId === notice.adapterId) ?? null;
       if (matched) setSelectedAcpAdapter(matched);

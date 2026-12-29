@@ -11,14 +11,20 @@ import {
   buildAcpChannelId,
   buildAcpPickerAdapters,
   buildAcpSessionStartLaunchOverrides,
+  clearAcpReadOnlyNotice,
+  clearAllAcpReadOnlyNotices,
   clearCachedAcpProbeResults,
+  extractAcpHistoryIdFromReadOnlyUiId,
+  getAcpReadOnlyNotice,
   isAcpAdapterReadyToSend,
   isAcpChannelId,
   isAcpPromptContinuationCurrent,
+  isAcpReadOnlyUiSessionId,
   isSyntheticAcpUiSessionId,
   parseAcpChannelId,
   parseStaticArgsInput,
   recordAcpProbeResult,
+  rememberAcpReadOnlyNotice,
   resolveAcpRewindPolicy,
   resolveNativeTargetSessionId,
   resolveTrackSwitchNotice,
@@ -46,7 +52,7 @@ import {
   type AcpStreamNormalizationState,
 } from "./acpEventBridge.ts";
 import { projectConfirmCard } from "./agentConversationLogic.ts";
-import type { StreamConfirmCardItem, StreamProgressCardItem } from "./agentStreamLogic.ts";
+import { classifyStreamEvents, type StreamConfirmCardItem, type StreamProgressCardItem } from "./agentStreamLogic.ts";
 import { MESSAGES } from "../../i18n/locales.ts";
 import {
   findControlFontViolations,
@@ -1036,4 +1042,78 @@ test("[Carbon R1] Regression guards for P1-1..P1-4 wiring invariants in DesktopA
   assert.ok(composerContent.includes("readOnlyBlockedReason?: string | null;"));
   assert.ok(composerContent.includes('data-testid="composer-readonly-blocked-hint"'));
   assert.ok(composerContent.includes("!readOnlyBlockedReason && !channelReadiness.ready"));
+});
+
+test("[E2E P1] Read-only ACP transcript cache, classifyStreamEvents rendering with empty runs, and remount rehydration guards", () => {
+  clearAllAcpReadOnlyNotices();
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-ro-hist_nyingchi_sbas_01"), true);
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-ro-"), false);
+  assert.equal(isAcpReadOnlyUiSessionId("acp-ui-sess-1"), false);
+  assert.equal(
+    extractAcpHistoryIdFromReadOnlyUiId("acp-ui-ro-hist_nyingchi_sbas_01"),
+    "hist_nyingchi_sbas_01",
+  );
+  assert.equal(extractAcpHistoryIdFromReadOnlyUiId("acp-ui-sess-1"), null);
+
+  rememberAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01", {
+    reason: "adapter_no_load_session",
+    adapterId: "gemini_cli",
+    adapterLabel: "Gemini CLI",
+  });
+  assert.deepEqual(getAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01"), {
+    reason: "adapter_no_load_session",
+    adapterId: "gemini_cli",
+    adapterLabel: "Gemini CLI",
+  });
+  clearAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01");
+  assert.equal(getAcpReadOnlyNotice("acp-ui-ro-hist_nyingchi_sbas_01"), null);
+
+  // Verify hydrated user + assistant + conclusion turns classify as visible stream items even when runs = []
+  const { events } = hydrateAcpHistoryRecordToEvents({
+    schemaVersion: 1,
+    metadata: {
+      id: "hist_nyingchi_sbas_01",
+      adapterId: "gemini_cli",
+      adapterLabel: "Gemini CLI",
+      title: "林芝巴宜区 SBAS 检索",
+      supportsLoadSession: false,
+      createdAtMs: 1000,
+      updatedAtMs: 2000,
+      turnCount: 1,
+    },
+    events: [
+      { seq: 1, timestampMs: 1001, kind: "user", text: "林芝巴宜区 Sentinel-1 SBAS 检索" },
+      { seq: 2, timestampMs: 1002, kind: "assistant", text: "已命中 Track 70 升轨数据。" },
+      { seq: 3, timestampMs: 1003, kind: "conclusion", text: "end_turn" },
+    ],
+  });
+  const classified = classifyStreamEvents(events, { settledRunIds: new Set() });
+  assert.equal(classified.length, 2);
+  assert.equal(classified[0].kind, "message");
+  assert.equal(classified[0].role, "user");
+  assert.ok(classified[0].text.includes("林芝"));
+  assert.equal(classified[1].kind, "conclusion");
+  assert.ok(classified[1].text.includes("Track 70"));
+
+  // Source guards for DesktopAgentWorkbench remount & echo-wipe fix
+  const wbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    wbContent.includes("openSessionId === activeSessionIdRef.current &&"),
+    "onOpenSession must skip wiping already-active synthetic ACP session echoed by parent",
+  );
+  assert.ok(
+    wbContent.includes("const record = await acpHistoryLoad(readonlyHistoryId);"),
+    "loadSessionHistory must rehydrate acp-ui-ro-* sessions via acpHistoryLoad",
+  );
+  assert.ok(
+    wbContent.includes("rememberAcpReadOnlyNotice(readonlyUiId, notice);"),
+    "handleAcpResumeHistory must cache read-only notice across remounts",
+  );
+  assert.ok(
+    wbContent.includes("saveSessionExecutionTrack(readonlyUiId,"),
+    "handleAcpResumeHistory must persist execution track for read-only ACP session so adapter does not reset",
+  );
 });
