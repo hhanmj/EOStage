@@ -609,7 +609,6 @@ export function ManualWorkbench({
   ) || isStoppedEarly(batchDelivery);
   const deliveryLoading = isLoading(batchDelivery);
   const hasPreviousBatch = Boolean(activeSourceView?.batch_id) && !deliveryLoading;
-  const hasLastErrorWithBatch = Boolean(activeSourceView?.last_error && activeSourceView?.batch_id);
   const localizedSourceFailureReason = formatSourceSearchFailureReason(
     activeSourceView?.last_error,
     searchError,
@@ -671,6 +670,9 @@ export function ManualWorkbench({
     });
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
+  const hasLastErrorWithBatch =
+    Boolean(activeSourceView?.last_error && activeSourceView?.batch_id) ||
+    Boolean(searchError && counts.headline > 0);
   const hasMoreResults = scenes.length < totalCount;
   const staleBatchAgeLabel = useMemo(
     () => staleSearchBatchAgeLabel(activeSourceView?.searched_at),
