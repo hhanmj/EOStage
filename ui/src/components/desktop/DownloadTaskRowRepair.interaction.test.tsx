@@ -2539,3 +2539,61 @@ test("DownloadTaskRow hides Load-to-Map button on S1 Burst/SLC complex TIFFs whi
   });
   demView.unmount();
 });
+
+test("DownloadTaskRow eliminates Sentinel-1 triple repetition and suppresses redundant lonely DEM 30m subtitle", () => {
+  const s1SlcTask: ApplicationTask = {
+    task_id: "s1-slc-dedup",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    task_type: "sentinel1_slc",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: 200_000_000,
+    total_bytes: 2_800_000_000,
+    items_count: 28,
+    completed_items_count: 2,
+  };
+  const s1View = render(
+    <I18nProvider>
+      <DownloadTaskRow task={s1SlcTask} />
+    </I18nProvider>,
+  );
+  const summaryText = s1View.getByTestId("task-summary-line").textContent ?? "";
+  assert.ok(!/SENTINEL-1/i.test(summaryText), `meta line 2 must hide redundant SENTINEL-1 token: ${summaryText}`);
+  assert.ok(summaryText.includes("ASF"), `expected ASF in summary line: ${summaryText}`);
+  assert.ok(summaryText.includes("2/28"), `expected 2/28 count in summary line: ${summaryText}`);
+  const fullText = s1View.container.textContent ?? "";
+  const sentinelMatches = fullText.match(/Sentinel-1/gi) ?? [];
+  assert.equal(sentinelMatches.length, 1, `Sentinel-1 must appear once on card header, got: ${fullText}`);
+  assert.ok(s1View.queryByText("SLC") !== null, "product pill must render concise SLC");
+  assert.equal(s1View.queryByText("Sentinel-1 SLC"), null, "product pill must not repeat Sentinel-1 SLC");
+  s1View.unmount();
+
+  const demTask: ApplicationTask = {
+    task_id: "dem-30m-dedup",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "OpenTopography",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 12_000_000,
+    total_bytes: 12_000_000,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const demView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={demTask} />
+    </I18nProvider>,
+  );
+  assert.equal(
+    demView.queryByTestId("nisar-subset-plan-summary"),
+    null,
+    "lonely 30m subtitle must be suppressed when title already contains 30m",
+  );
+  demView.unmount();
+});

@@ -664,27 +664,6 @@ export function taskDataTypeKey(
     sourceProviderLower === "asf.catalog" ||
     sourceProviderLower === "asf.sentinel1"
   ) {
-    if (
-      dsUpper === "SLC-BURST" ||
-      dsUpper === "S1-BURST" ||
-      dsUpper.includes("SLC-BURST") ||
-      taskType.includes("burst") ||
-      isSentinel1BurstTask(task)
-    ) {
-      return "Sentinel-1";
-    }
-    if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
-      return "Sentinel-1 GRD";
-    }
-    if (taskType === "sentinel1_slc" || dsUpper.includes("SLC") || nameUpper.includes("SLC")) {
-      return "Sentinel-1 SLC";
-    }
-    if (taskType === "sentinel1_raw" || dsUpper.includes("RAW") || nameUpper.includes("RAW")) {
-      return "Sentinel-1 RAW";
-    }
-    if (taskType === "sentinel1_ocn" || dsUpper.includes("OCN") || nameUpper.includes("OCN")) {
-      return "Sentinel-1 OCN";
-    }
     return "Sentinel-1";
   }
 
@@ -772,18 +751,6 @@ export function taskDataTypeKey(
       return "Sentinel-1";
     }
     if (dsLower.includes("sentinel-1") || dsLower.includes("sentinel1") || dsLower.includes("s1")) {
-      if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
-        return "Sentinel-1 GRD";
-      }
-      if (taskType === "sentinel1_slc" || dsUpper.includes("SLC") || nameUpper.includes("SLC")) {
-        return "Sentinel-1 SLC";
-      }
-      if (taskType === "sentinel1_raw" || dsUpper.includes("RAW") || nameUpper.includes("RAW")) {
-        return "Sentinel-1 RAW";
-      }
-      if (taskType === "sentinel1_ocn" || dsUpper.includes("OCN") || nameUpper.includes("OCN")) {
-        return "Sentinel-1 OCN";
-      }
       return "Sentinel-1";
     }
 
@@ -1352,6 +1319,26 @@ export function taskProductBadgeMeta(
   if (isSentinel1BurstTask(task, extraItems)) {
     return {
       label: "SLC-BURST",
+      isSubset: false,
+      modeLabel: null,
+    };
+  }
+  if (typeKey === "Sentinel-1") {
+    const taskType = (task?.task_type || "").trim().toLowerCase();
+    const dsUpper = (task?.dataset || "").trim().toUpperCase();
+    const nameUpper = (task?.name || "").trim().toUpperCase();
+    let subtype = "";
+    if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
+      subtype = "GRD";
+    } else if (taskType === "sentinel1_slc" || dsUpper.includes("SLC") || nameUpper.includes("SLC")) {
+      subtype = "SLC";
+    } else if (taskType === "sentinel1_raw" || dsUpper.includes("RAW") || nameUpper.includes("RAW")) {
+      subtype = "RAW";
+    } else if (taskType === "sentinel1_ocn" || dsUpper.includes("OCN") || nameUpper.includes("OCN")) {
+      subtype = "OCN";
+    }
+    return {
+      label: subtype,
       isSubset: false,
       modeLabel: null,
     };
