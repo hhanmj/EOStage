@@ -14873,7 +14873,11 @@ fn exhausted_empty_reply_after_tool_call_falls_back_to_nonempty_summary() {
     );
     let run_id = f
         .host
-        .send(&f.session, "查看当前任务", SendContext::default())
+        .send(
+            &f.session,
+            "帮我查看当前任务详情并汇总",
+            SendContext::default(),
+        )
         .unwrap();
     let conclusion = events_of(&f, "conclusion", 1).pop().unwrap();
     assert_eq!(wait_run_terminal(&f, &run_id), "completed");

@@ -1,7 +1,7 @@
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path};
@@ -423,79 +423,21 @@ fn write_geotiff_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<u64, Stri
         );
     }
 
-    #[cfg(unix)]
-    {
-        crate::geodata_tools::write_bytes_exclusive_anchored_no_overwrite(
-            out_path,
-            bytes,
-            "UNSAFE_GEOTIFF_OUTPUT_PATH",
-        )
-        .map_err(|e| {
-            if e.contains("TARGET_ALREADY_EXISTS") || e.contains("目标文件已存在") {
-                format!(
-                    "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
-                    out_path.display()
-                )
-            } else {
-                e
-            }
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let parent = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("UNSAFE_GEOTIFF_OUTPUT_PATH: CREATE_PARENT_FAILED: {e}"))?;
-        if fs::symlink_metadata(out_path).is_ok() {
-            return Err(format!(
+    crate::geodata_tools::write_bytes_exclusive_anchored_no_overwrite(
+        out_path,
+        bytes,
+        "UNSAFE_GEOTIFF_OUTPUT_PATH",
+    )
+    .map_err(|e| {
+        if e.contains("TARGET_ALREADY_EXISTS") || e.contains("目标文件已存在") {
+            format!(
                 "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
                 out_path.display()
-            ));
+            )
+        } else {
+            e
         }
-        let file_name = out_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mosaic.tif");
-        let partial_path = parent.join(format!(
-            ".{file_name}.{}.{}.partial",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let write_res = (|| -> Result<(), String> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&partial_path)
-                .map_err(|e| format!("GEOTIFF_PARTIAL_OPEN_FAILED: {e}"))?;
-            f.write_all(bytes)
-                .and_then(|_| f.flush())
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("GEOTIFF_PARTIAL_WRITE_FAILED: {e}"))?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&partial_path);
-            return Err(err);
-        }
-        if fs::symlink_metadata(out_path).is_ok() {
-            let _ = fs::remove_file(&partial_path);
-            return Err(format!(
-                "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
-                out_path.display()
-            ));
-        }
-        if let Err(e) = fs::rename(&partial_path, out_path) {
-            let _ = fs::remove_file(&partial_path);
-            return Err(format!("GEOTIFF_ATOMIC_RENAME_FAILED: {e}"));
-        }
-        Ok(bytes.len() as u64)
-    }
+    })
 }
 
 /// Write a standards-compliant little-endian IEEE-754 float32 GeoTIFF (`II*\0`)
