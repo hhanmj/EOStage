@@ -410,13 +410,15 @@ impl NominatimBoundaryProvider {
                 }
             }
         }
-        let _ = last_err;
-        let response = response_opt.ok_or_else(|| {
-            boundary_error(
-                "BOUNDARY_PROVIDER_UNAVAILABLE",
+        let response = response_opt.ok_or_else(|| match last_err.as_ref() {
+            Some(err) => {
+                boundary_transport_error("全球行政边界服务暂时不可用，请稍后重试", None, err)
+            }
+            None => boundary_transport_error_with_cause(
                 "全球行政边界服务暂时不可用，请稍后重试",
+                None,
                 "request_failed",
-            )
+            ),
         })?;
         if !response.status().is_success() {
             return Err(boundary_error(
@@ -632,25 +634,25 @@ impl DataVBoundaryProvider {
                     }
                     return Err(err);
                 }
-                Err(_) => {
-                    let err = boundary_error(
-                        "BOUNDARY_PROVIDER_UNAVAILABLE",
+                Err(err) => {
+                    let classified = boundary_transport_error(
                         "DataV 行政区服务暂时不可用，请稍后重试",
-                        "request_failed",
+                        None,
+                        &err,
                     );
                     if attempt + 1 < max_attempts {
-                        last_err = Some(err);
+                        last_err = Some(classified);
                         std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
                         continue;
                     }
-                    return Err(err);
+                    return Err(classified);
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            boundary_error(
-                "BOUNDARY_PROVIDER_UNAVAILABLE",
+            boundary_transport_error_with_cause(
                 "DataV 行政区服务暂时不可用，请稍后重试",
+                None,
                 "request_failed",
             )
         }))
@@ -2043,11 +2045,11 @@ pub fn fetch_tianditu_admin_boundary(
                 "tianditu_client_build",
             )
         })?;
-    let response = client.get(endpoint).send().map_err(|_| {
-        boundary_error(
-            "BOUNDARY_PROVIDER_UNAVAILABLE",
+    let response = client.get(endpoint).send().map_err(|err| {
+        boundary_transport_error(
             "天地图行政区划服务暂时不可用，请稍后重试",
-            "tianditu_request_failed",
+            Some("tianditu"),
+            &err,
         )
     })?;
     let status = response.status();
@@ -2295,6 +2297,118 @@ fn boundary_error(code: &str, message: &str, reason: &str) -> ContractError {
     .expect("bounded boundary error context is safe")
 }
 
+/// Classifies a boundary HTTP transport failure strictly from boolean reqwest
+/// predicates and the lowercased `std::error::Error::source()` chain (never
+/// `reqwest::Error::to_string()`, which embeds the request URL and query
+/// parameters). Always returns a closed-set static token so raw URLs, tokens,
+/// credentials, and IP addresses can never leak into `ContractError`.
+fn classify_boundary_transport_cause_parts(
+    is_timeout: bool,
+    is_body_or_decode: bool,
+    is_connect: bool,
+    source_chain_lower: &str,
+) -> &'static str {
+    if is_timeout || source_chain_lower.contains("timed out") {
+        return "timeout";
+    }
+    if is_body_or_decode {
+        return "body";
+    }
+    if source_chain_lower.contains("tls")
+        || source_chain_lower.contains("ssl")
+        || source_chain_lower.contains("rustls")
+        || source_chain_lower.contains("handshake")
+        || source_chain_lower.contains("certificate")
+        || source_chain_lower.contains("unknown issuer")
+        || source_chain_lower.contains("invalid peer")
+        || source_chain_lower.contains("protocol version")
+    {
+        return "tls";
+    }
+    if source_chain_lower.contains("dns")
+        || source_chain_lower.contains("failed to lookup address")
+        || source_chain_lower.contains("lookup address")
+        || source_chain_lower.contains("name or service not known")
+        || source_chain_lower.contains("nodename nor servname")
+        || source_chain_lower.contains("no such host")
+        || source_chain_lower.contains("temporary failure in name resolution")
+    {
+        return "dns";
+    }
+    if is_connect
+        || source_chain_lower.contains("connection refused")
+        || source_chain_lower.contains("connection reset")
+        || source_chain_lower.contains("network is unreachable")
+        || source_chain_lower.contains("host is unreachable")
+    {
+        return "connect";
+    }
+    "request_failed"
+}
+
+fn classify_boundary_transport_error(error: &reqwest::Error) -> &'static str {
+    use std::error::Error as _;
+
+    let mut source_chain = String::new();
+    let mut is_io_timeout = false;
+    let mut cursor = error.source();
+    let mut depth = 0usize;
+    while let Some(source) = cursor {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                is_io_timeout = true;
+            }
+        }
+        if !source_chain.is_empty() {
+            source_chain.push(' ');
+        }
+        source_chain.push_str(&source.to_string().to_ascii_lowercase());
+        cursor = source.source();
+        depth += 1;
+        if depth >= 16 {
+            break;
+        }
+    }
+    classify_boundary_transport_cause_parts(
+        error.is_timeout() || is_io_timeout,
+        error.is_body() || error.is_decode(),
+        error.is_connect(),
+        &source_chain,
+    )
+}
+
+fn boundary_transport_error_with_cause(
+    message: &str,
+    reason_prefix: Option<&str>,
+    cause: &'static str,
+) -> ContractError {
+    let reason = match reason_prefix {
+        Some(prefix) => format!("{prefix}_{cause}"),
+        None => cause.to_owned(),
+    };
+    ContractError::new(
+        "BOUNDARY_PROVIDER_UNAVAILABLE",
+        message,
+        Map::from_iter([
+            ("reason".to_owned(), Value::String(reason)),
+            (
+                "transport_cause".to_owned(),
+                Value::String(cause.to_owned()),
+            ),
+        ]),
+    )
+    .expect("bounded boundary transport error context is safe")
+}
+
+fn boundary_transport_error(
+    message: &str,
+    reason_prefix: Option<&str>,
+    error: &reqwest::Error,
+) -> ContractError {
+    let cause = classify_boundary_transport_error(error);
+    boundary_transport_error_with_cause(message, reason_prefix, cause)
+}
+
 fn datav_http_error(status: u16, rate_limited: bool) -> ContractError {
     ContractError::new(
         if rate_limited {
@@ -2433,5 +2547,146 @@ mod tests {
                 "bbox mismatch: actual={actual} expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn boundary_transport_classifier_maps_causes_and_never_leaks_urls_tokens_or_ips() {
+        assert_eq!(
+            classify_boundary_transport_cause_parts(true, false, false, ""),
+            "timeout"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(false, false, false, "operation timed out"),
+            "timeout"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(false, true, false, ""),
+            "body"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(
+                false,
+                false,
+                true,
+                "tls handshake eof: invalid peer certificate: unknown issuer"
+            ),
+            "tls"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(
+                false,
+                false,
+                true,
+                "dns error: failed to lookup address information: nodename nor servname provided"
+            ),
+            "dns"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(
+                false,
+                false,
+                true,
+                "tcp connect error: connection refused (10.0.0.5:443)"
+            ),
+            "connect"
+        );
+        assert_eq!(
+            classify_boundary_transport_cause_parts(false, false, false, "unexpected failure"),
+            "request_failed"
+        );
+
+        // Real reqwest::Error against a refused loopback port with sensitive URL query & credentials
+        // must classify cleanly and NEVER leak URL, token, credentials, or IP into ContractError.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral loopback port");
+        let closed_port = listener.local_addr().expect("loopback addr").port();
+        drop(listener);
+        let client = Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .expect("client");
+        let sensitive_url = format!(
+            "http://secretuser:secretpass@127.0.0.1:{closed_port}/areas_v3/bound/340100.json?tk=SUPER_SECRET_TK_12345"
+        );
+        let reqwest_err = client
+            .get(&sensitive_url)
+            .send()
+            .expect_err("closed loopback port must fail");
+        let contract_err =
+            boundary_transport_error("DataV 行政区服务暂时不可用，请稍后重试", None, &reqwest_err);
+        assert_eq!(contract_err.code, "BOUNDARY_PROVIDER_UNAVAILABLE");
+        let cause = contract_err
+            .debug_context
+            .get("transport_cause")
+            .and_then(Value::as_str)
+            .expect("transport_cause");
+        assert!(
+            matches!(cause, "connect" | "timeout"),
+            "unexpected transport_cause for refused loopback port: {cause}"
+        );
+        assert_eq!(
+            contract_err
+                .debug_context
+                .get("reason")
+                .and_then(Value::as_str),
+            Some(cause)
+        );
+        let serialized = serde_json::to_string(&contract_err).expect("serialize ContractError");
+        for forbidden in [
+            "secretuser",
+            "secretpass",
+            "SUPER_SECRET_TK_12345",
+            "127.0.0.1",
+            "areas_v3",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "ContractError must never leak {forbidden}: {serialized}"
+            );
+        }
+
+        // Real reqwest::Error timeout against an accepting-but-silent loopback listener -> "timeout"
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("silent listener");
+        let silent_port = silent.local_addr().expect("silent addr").port();
+        let silent_handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = silent.accept() {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let fast_client = Client::builder()
+            .timeout(Duration::from_millis(120))
+            .no_proxy()
+            .build()
+            .expect("fast client");
+        let timeout_err = fast_client
+            .get(format!(
+                "http://127.0.0.1:{silent_port}/timeout?tk=SECRET_TO"
+            ))
+            .send()
+            .expect_err("silent server must time out");
+        let _ = silent_handle.join();
+        let timeout_contract = boundary_transport_error(
+            "天地图行政区划服务暂时不可用，请稍后重试",
+            Some("tianditu"),
+            &timeout_err,
+        );
+        assert_eq!(timeout_contract.code, "BOUNDARY_PROVIDER_UNAVAILABLE");
+        assert_eq!(
+            timeout_contract
+                .debug_context
+                .get("transport_cause")
+                .and_then(Value::as_str),
+            Some("timeout")
+        );
+        assert_eq!(
+            timeout_contract
+                .debug_context
+                .get("reason")
+                .and_then(Value::as_str),
+            Some("tianditu_timeout")
+        );
+        let timeout_json = serde_json::to_string(&timeout_contract).expect("serialize");
+        assert!(!timeout_json.contains("SECRET_TO"));
+        assert!(!timeout_json.contains("127.0.0.1"));
     }
 }

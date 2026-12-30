@@ -342,6 +342,26 @@ function formatAsfQueryInvalidDetail(contextValue: string): string | undefined {
     if (codeText === "V3_PROVIDER_OPERATION_FAILED" && showDetail) {
       return t("errors.bridgeText.providerOperationDetail", { detail: safeContext });
     }
+    if (codeText.startsWith("BOUNDARY_") && !friendly && contextValue) {
+      const strippedBoundaryContext = contextValue
+        .replace(/^fallback:[a-z0-9_]+\s*;\s*/i, "")
+        .trim();
+      const safeBoundaryDetail =
+        strippedBoundaryContext.length > 0
+        && strippedBoundaryContext.length <= 240
+        && !/^fallback:[a-z0-9_]+$/i.test(strippedBoundaryContext)
+        && /^[\p{L}\p{N}\s_.,:;()+=><\/\-，。；：！？、（）]+$/u.test(strippedBoundaryContext)
+        && !containsInternalContextTerm(strippedBoundaryContext)
+        && !/(?:password|token|secret|authorization|api_key|api_secret|private_key|client_secret|ya29\.|\b(?:Bearer|Basic)\b)/i.test(strippedBoundaryContext)
+        && !strippedBoundaryContext.includes("://")
+        && !/[A-Za-z]:[\\/]/.test(strippedBoundaryContext)
+        && !/(?:^|[\s([{"'])\/\S/.test(strippedBoundaryContext)
+        ? strippedBoundaryContext
+        : "";
+      if (safeBoundaryDetail && (sourceLocale || !CJK_TEXT.test(safeBoundaryDetail))) {
+        return safeBoundaryDetail;
+      }
+    }
     const alwaysFriendlyCodes = new Set([
       "V3_SIDECAR_RESTART_LIMIT",
       "V3_SIDECAR_TIMEOUT",
