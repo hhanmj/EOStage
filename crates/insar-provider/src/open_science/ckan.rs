@@ -700,6 +700,10 @@ fn parse_ckan_spatial(extras: &[CkanExtra]) -> ParsedCkanSpatial {
         }
     }
 
+    if malformed_spatial {
+        geometry = None;
+    }
+
     let harvest_bbox = match (west, south, east, north) {
         (Some(w), Some(s), Some(e), Some(n)) => validate_bbox([w, s, e, n]).ok(),
         _ => None,
@@ -729,13 +733,96 @@ fn is_valid_geojson_geometry(val: &Value) -> bool {
     let Some(kind) = obj.get("type").and_then(Value::as_str) else {
         return false;
     };
-    if !matches!(
-        kind,
-        "Point" | "MultiPoint" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon"
-    ) {
+    let Some(coords) = obj.get("coordinates") else {
+        return false;
+    };
+    match kind {
+        "Point" => validate_geojson_coord(coords).is_some(),
+        "MultiPoint" => coords.as_array().is_some_and(|pts| {
+            !pts.is_empty() && pts.iter().all(|p| validate_geojson_coord(p).is_some())
+        }),
+        "LineString" => validate_geojson_line(coords),
+        "MultiLineString" => coords
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty() && lines.iter().all(validate_geojson_line)),
+        "Polygon" => validate_geojson_polygon(coords),
+        "MultiPolygon" => coords
+            .as_array()
+            .is_some_and(|polys| !polys.is_empty() && polys.iter().all(validate_geojson_polygon)),
+        _ => false,
+    }
+}
+
+fn validate_geojson_coord(val: &Value) -> Option<[f64; 2]> {
+    let arr = val.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let lon = arr[0].as_f64()?;
+    let lat = arr[1].as_f64()?;
+    if !lon.is_finite()
+        || !lat.is_finite()
+        || !(-180.0..=180.0).contains(&lon)
+        || !(-90.0..=90.0).contains(&lat)
+    {
+        return None;
+    }
+    for extra in &arr[2..] {
+        let z = extra.as_f64()?;
+        if !z.is_finite() {
+            return None;
+        }
+    }
+    Some([lon, lat])
+}
+
+fn validate_geojson_line(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.len() >= 2 && arr.iter().all(|pt| validate_geojson_coord(pt).is_some())
+}
+
+fn validate_geojson_ring(val: &Value) -> bool {
+    const EPS: f64 = 1e-12;
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    let Some(coords) = arr
+        .iter()
+        .map(validate_geojson_coord)
+        .collect::<Option<Vec<[f64; 2]>>>()
+    else {
+        return false;
+    };
+    let effective = if coords.len() >= 2
+        && (coords[0][0] - coords[coords.len() - 1][0]).abs() <= EPS
+        && (coords[0][1] - coords[coords.len() - 1][1]).abs() <= EPS
+    {
+        &coords[..coords.len() - 1]
+    } else {
+        coords.as_slice()
+    };
+    if effective.len() < 3 {
         return false;
     }
-    obj.get("coordinates").is_some()
+    let mut distinct: Vec<[f64; 2]> = Vec::new();
+    for &pt in effective {
+        if !distinct
+            .iter()
+            .any(|d| (d[0] - pt[0]).abs() <= EPS && (d[1] - pt[1]).abs() <= EPS)
+        {
+            distinct.push(pt);
+        }
+    }
+    distinct.len() >= 3
+}
+
+fn validate_geojson_polygon(val: &Value) -> bool {
+    let Some(rings) = val.as_array() else {
+        return false;
+    };
+    !rings.is_empty() && rings.iter().all(validate_geojson_ring)
 }
 
 fn extract_geometry_bbox(geom: &Value) -> Option<Bbox> {
@@ -1246,5 +1333,141 @@ mod tests {
             Some("High-resolution coastal elevation.")
         );
         assert_eq!(hit.license.as_deref(), Some("cc-by-4.0"));
+    }
+
+    #[test]
+    fn ckan_malformed_spatial_coordinates_fail_closed_for_bbox_and_aoi() {
+        let body = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 5,
+                "results": [
+                    {
+                        "id": "pkg-valid",
+                        "name": "valid-geom",
+                        "title": "Valid Spatial Polygon",
+                        "extras": [
+                            {
+                                "key": "spatial",
+                                "value": "{\"type\":\"Polygon\",\"coordinates\":[[[-122.4,37.6],[-122.1,37.6],[-122.1,37.9],[-122.4,37.9],[-122.4,37.6]]]}"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "pkg-null-coords",
+                        "name": "null-coords",
+                        "title": "Null Coordinates",
+                        "extras": [
+                            { "key": "spatial", "value": "{\"type\":\"Polygon\",\"coordinates\":null}" }
+                        ]
+                    },
+                    {
+                        "id": "pkg-string-coords",
+                        "name": "string-coords",
+                        "title": "String Coordinates With Harvest Bbox",
+                        "extras": [
+                            { "key": "spatial", "value": "{\"type\":\"Polygon\",\"coordinates\":\"bad\"}" },
+                            { "key": "bbox-west-long", "value": "-122.4" },
+                            { "key": "bbox-south-lat", "value": "37.6" },
+                            { "key": "bbox-east-long", "value": "-122.1" },
+                            { "key": "bbox-north-lat", "value": "37.9" }
+                        ]
+                    },
+                    {
+                        "id": "pkg-2vertex-poly",
+                        "name": "two-vertex-poly",
+                        "title": "Two Vertex Polygon",
+                        "extras": [
+                            { "key": "spatial", "value": "{\"type\":\"Polygon\",\"coordinates\":[[[-122.4,37.6],[-122.1,37.9]]]}" }
+                        ]
+                    },
+                    {
+                        "id": "pkg-oob-coords",
+                        "name": "oob-coords",
+                        "title": "Out Of Bounds Coordinates",
+                        "extras": [
+                            { "key": "spatial", "value": "{\"type\":\"Point\",\"coordinates\":[999.0,999.0]}" }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        // 1. Under bbox query: ALL 4 malformed spatial records must fail closed; only pkg-valid survives
+        let (addr1, h1) = serve_sequence(vec![http_json_response(&body)]);
+        let cfg1 = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ckan_portals_override: Some(vec![test_portal(addr1)]),
+            ..Default::default()
+        };
+        let bbox_req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (bbox_hits, _) = search_ckan(&bbox_req, &cfg1).expect("bbox search");
+        h1.join().expect("server1");
+        assert_eq!(bbox_hits.len(), 1);
+        assert_eq!(bbox_hits[0].id, "ckan:test_ckan:pkg-valid");
+        assert!(bbox_hits[0].footprint_geojson.is_some());
+
+        // 2. Under aoi_geojson query: ALL 4 malformed spatial records must also fail closed
+        let (addr2, h2) = serve_sequence(vec![http_json_response(&body)]);
+        let cfg2 = OpenScienceClientConfig {
+            ckan_portals_override: Some(vec![test_portal(addr2)]),
+            ..cfg1.clone()
+        };
+        let aoi_req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            aoi_geojson: Some(serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[
+                    [-122.5, 37.5],
+                    [-122.0, 37.5],
+                    [-122.0, 38.0],
+                    [-122.5, 38.0],
+                    [-122.5, 37.5]
+                ]]
+            })),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (aoi_hits, _) = search_ckan(&aoi_req, &cfg2).expect("aoi search");
+        h2.join().expect("server2");
+        assert_eq!(aoi_hits.len(), 1);
+        assert_eq!(aoi_hits[0].id, "ckan:test_ckan:pkg-valid");
+
+        // 3. Under non-spatial query: malformed spatial records must NEVER emit broken footprint_geojson
+        let (addr3, h3) = serve_sequence(vec![http_json_response(&body)]);
+        let cfg3 = OpenScienceClientConfig {
+            ckan_portals_override: Some(vec![test_portal(addr3)]),
+            ..cfg1
+        };
+        let text_req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (text_hits, _) = search_ckan(&text_req, &cfg3).expect("text search");
+        h3.join().expect("server3");
+        for hit in &text_hits {
+            if hit.id != "ckan:test_ckan:pkg-valid" {
+                assert!(
+                    hit.footprint_geojson.is_none(),
+                    "malformed hit {} must not emit footprint_geojson",
+                    hit.id
+                );
+            }
+        }
     }
 }

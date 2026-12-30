@@ -10,10 +10,10 @@ use crate::declarative_catalog::security::validate_url_with_policy_and_addrs;
 use crate::declarative_catalog::spatial::{compute_remote_bboxes_from_bbox, AoiPolygon, Bbox};
 
 use super::models::{
-    compute_remote_bboxes_for_aoi, local_aoi_intersects_item, parse_aoi_geojson, validate_bbox,
-    ArcgisLayerQueryRequest, ArcgisLayerQueryResult, ArcgisLayerRegistryFile, ArcgisLayerSpec,
-    NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError,
-    OpenScienceSource,
+    bboxes_intersect, compute_remote_bboxes_for_aoi, local_aoi_intersects_item, parse_aoi_geojson,
+    validate_bbox, ArcgisLayerQueryRequest, ArcgisLayerQueryResult, ArcgisLayerRegistryFile,
+    ArcgisLayerSpec, NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit,
+    OpenScienceError, OpenScienceSource,
 };
 use super::SourceSearchOutcome;
 
@@ -630,6 +630,41 @@ pub(crate) fn search_arcgis_layers_outcome(
         });
     }
 
+    const NTAD_COVERAGE_BBOX: Bbox = [-180.0, 18.0, -64.0, 72.0];
+    const NTAD_LICENSE: &str = "US Public Domain (DOT/BTS)";
+
+    if let Some(lic_filter) = &request.license {
+        let filter_lc = lic_filter.to_ascii_lowercase();
+        if !NTAD_LICENSE.to_ascii_lowercase().contains(&filter_lc) {
+            return Ok(SourceSearchOutcome {
+                hits: Vec::new(),
+                total_available: Some(0),
+                warning: None,
+            });
+        }
+    }
+
+    let mut overlap_ratio: Option<f64> = None;
+    if !request.aoi_polygons.is_empty() {
+        let res = local_aoi_intersects_item(&request.aoi_polygons, Some(NTAD_COVERAGE_BBOX), None);
+        if !res.intersects {
+            return Ok(SourceSearchOutcome {
+                hits: Vec::new(),
+                total_available: Some(0),
+                warning: None,
+            });
+        }
+        overlap_ratio = Some(res.overlap_ratio);
+    } else if let Some(req_bbox) = request.bbox {
+        if !bboxes_intersect(NTAD_COVERAGE_BBOX, req_bbox) {
+            return Ok(SourceSearchOutcome {
+                hits: Vec::new(),
+                total_available: Some(0),
+                warning: None,
+            });
+        }
+    }
+
     let layers = active_layers(config)?;
     let tokens: Vec<String> = request
         .query
@@ -674,10 +709,10 @@ pub(crate) fn search_arcgis_layers_outcome(
             authors: Vec::new(),
             publisher: Some(layer.publisher),
             publication_year: None,
-            license: Some("US Public Domain (DOT/BTS)".to_owned()),
+            license: Some(NTAD_LICENSE.to_owned()),
             source: OpenScienceSource::ArcgisFeature,
             landing_url: Some(layer.service_url),
-            bbox: Some([-180.0, 18.0, -64.0, 72.0]),
+            bbox: Some(NTAD_COVERAGE_BBOX),
             keywords: vec![
                 "arcgis".to_owned(),
                 "ntad".to_owned(),
@@ -694,7 +729,7 @@ pub(crate) fn search_arcgis_layers_outcome(
             footprint_geojson: None,
             citation_text: None,
             units: None,
-            overlap_ratio: None,
+            overlap_ratio,
         });
     }
 
@@ -1183,5 +1218,82 @@ mod tests {
             ..Default::default()
         };
         assert!(query_arcgis_layer(&bad_where, &config).is_err());
+    }
+
+    #[test]
+    fn arcgis_federated_search_filters_by_aoi_bbox_and_license() {
+        let config = OpenScienceClientConfig::default();
+
+        // Asia AOI (Tokyo) must exclude all US NTAD layers
+        let tokyo_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [139.5, 35.5],
+                [140.0, 35.5],
+                [140.0, 35.9],
+                [139.5, 35.9],
+                [139.5, 35.5]
+            ]]
+        });
+        let asia_req = crate::open_science::models::OpenScienceSearchRequest {
+            sources: Some(vec![OpenScienceSource::ArcgisFeature]),
+            aoi_geojson: Some(tokyo_aoi),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (asia_hits, asia_total) =
+            search_arcgis_layers(&asia_req, &config).expect("asia search");
+        assert!(asia_hits.is_empty());
+        assert_eq!(asia_total, Some(0));
+
+        // Europe bbox (Paris) must exclude all US NTAD layers
+        let europe_req = crate::open_science::models::OpenScienceSearchRequest {
+            sources: Some(vec![OpenScienceSource::ArcgisFeature]),
+            bbox: Some([2.0, 48.5, 2.6, 49.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (europe_hits, _) = search_arcgis_layers(&europe_req, &config).expect("europe search");
+        assert!(europe_hits.is_empty());
+
+        // California AOI matches US NTAD layers and records overlap_ratio
+        let ca_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-122.5, 37.5],
+                [-122.0, 37.5],
+                [-122.0, 38.0],
+                [-122.5, 38.0],
+                [-122.5, 37.5]
+            ]]
+        });
+        let ca_req = crate::open_science::models::OpenScienceSearchRequest {
+            query: "bridges".to_owned(),
+            sources: Some(vec![OpenScienceSource::ArcgisFeature]),
+            aoi_geojson: Some(ca_aoi),
+            license: Some("public domain".to_owned()),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (ca_hits, _) = search_arcgis_layers(&ca_req, &config).expect("ca search");
+        assert_eq!(ca_hits.len(), 1);
+        assert_eq!(ca_hits[0].portal_id.as_deref(), Some("ntad_bridges"));
+        assert!(ca_hits[0].overlap_ratio.is_some_and(|r| r > 0.0));
+
+        // Non-matching license excludes US NTAD layers
+        let bad_lic_req = crate::open_science::models::OpenScienceSearchRequest {
+            query: "bridges".to_owned(),
+            sources: Some(vec![OpenScienceSource::ArcgisFeature]),
+            license: Some("GPL-3.0".to_owned()),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let (bad_lic_hits, _) =
+            search_arcgis_layers(&bad_lic_req, &config).expect("license filter");
+        assert!(bad_lic_hits.is_empty());
     }
 }

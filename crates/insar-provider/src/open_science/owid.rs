@@ -11,6 +11,7 @@ use super::models::{
     OpenScienceFileAsset, OpenScienceSource, OwidChartMetadata, OwidColumnSchema,
     OwidFeaturedEntry, OwidFeaturedRegistryFile, MAX_OWID_METADATA_BYTES,
 };
+use super::repo_files::{validate_api_base_url, validate_public_https_url};
 use super::SourceSearchOutcome;
 
 const EMBEDDED_OWID_FEATURED_JSON: &str = include_str!("owid_featured.json");
@@ -82,7 +83,9 @@ pub fn owid_inspect_chart(
     config: &OpenScienceClientConfig,
 ) -> Result<OwidChartMetadata, OpenScienceError> {
     let clean_slug = validate_owid_slug(slug)?;
-    let base = config.owid_base_url.trim_end_matches('/');
+    let validated_base =
+        validate_api_base_url(&config.owid_base_url, config.allow_loopback_base_urls)?;
+    let base = validated_base.as_str().trim_end_matches('/');
     let metadata_url_str = format!("{base}/grapher/{clean_slug}.metadata.json");
     let metadata_url = Url::parse(&metadata_url_str).map_err(|err| {
         OpenScienceError::InvalidUrl(format!("malformed OWID metadata URL: {err}"))
@@ -107,8 +110,9 @@ pub fn owid_inspect_chart(
         .original_chart_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.starts_with("https://"))
-        .map(ToOwned::to_owned)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| validate_public_https_url(s).ok())
+        .map(|u| u.to_string())
         .unwrap_or_else(|| format!("{base}/grapher/{clean_slug}"));
 
     let mut columns = Vec::with_capacity(payload.columns.len());
@@ -281,6 +285,38 @@ pub(crate) fn search_owid_outcome(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<SourceSearchOutcome, OpenScienceError> {
+    let validated_base =
+        validate_api_base_url(&config.owid_base_url, config.allow_loopback_base_urls)?;
+
+    if request.bbox.is_some()
+        || !request.aoi_polygons.is_empty()
+        || request.year_from.is_some()
+        || request.year_to.is_some()
+    {
+        return Ok(SourceSearchOutcome {
+            hits: Vec::new(),
+            total_available: Some(0),
+            warning: Some(
+                "source 'owid' skipped: OWID Grapher search does not support spatial bbox/AOI or publication year filters"
+                    .to_owned(),
+            ),
+        });
+    }
+
+    if let Some(license_filter) = &request.license {
+        let filter_lc = license_filter.to_ascii_lowercase();
+        if !"cc-by-4.0".contains(&filter_lc) {
+            return Ok(SourceSearchOutcome {
+                hits: Vec::new(),
+                total_available: Some(0),
+                warning: Some(
+                    "source 'owid' skipped: license filter does not match OWID CC-BY-4.0"
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+
     if !request.resource_formats.is_empty()
         && !request
             .resource_formats
@@ -302,9 +338,10 @@ pub(crate) fn search_owid_outcome(
         );
     }
 
-    let mut search_url = Url::parse(config.owid_search_base_url.trim()).map_err(|err| {
-        OpenScienceError::InvalidUrl(format!("malformed OWID search base URL: {err}"))
-    })?;
+    let mut search_url = validate_api_base_url(
+        &config.owid_search_base_url,
+        config.allow_loopback_base_urls,
+    )?;
     {
         let mut pairs = search_url.query_pairs_mut();
         pairs.append_pair("q", &request.query);
@@ -334,15 +371,36 @@ pub(crate) fn search_owid_outcome(
                     );
                 }
             };
-            let base = config.owid_base_url.trim_end_matches('/');
+            let base = validated_base.as_str().trim_end_matches('/');
+            let raw_result_count = payload.results.len();
+            let mut seen_slugs: HashSet<String> = HashSet::new();
             let mut hits = Vec::new();
             for item in payload.results {
+                let is_plain_chart = item
+                    .kind
+                    .as_deref()
+                    .is_none_or(|k| k.eq_ignore_ascii_case("chart"));
+                let has_no_query_params = item
+                    .query_params
+                    .as_deref()
+                    .is_none_or(|qp| qp.trim().is_empty());
+                let is_not_explorer_url = item
+                    .url
+                    .as_deref()
+                    .is_none_or(|u| !u.contains("/explorers/"));
+                if !(is_plain_chart && has_no_query_params && is_not_explorer_url) {
+                    continue;
+                }
+
                 let Some(raw_slug) = item.slug.as_deref() else {
                     continue;
                 };
                 let Ok(slug) = validate_owid_slug(raw_slug) else {
                     continue;
                 };
+                if !seen_slugs.insert(slug.clone()) {
+                    continue;
+                }
                 let csv_url = format!(
                     "{base}/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=true"
                 );
@@ -404,7 +462,22 @@ pub(crate) fn search_owid_outcome(
                     overlap_ratio: None,
                 });
             }
-            let total = payload.nb_hits.unwrap_or(hits.len() as u64);
+            if raw_result_count > 0 && hits.is_empty() {
+                return fallback_featured_outcome(
+                    request,
+                    config,
+                    Some(
+                        "source 'owid' live search returned only explorer or parameterized views; serving curated featured index fallback"
+                            .to_owned(),
+                    ),
+                );
+            }
+            let filtered_any = hits.len() < raw_result_count;
+            let total = if filtered_any {
+                hits.len() as u64
+            } else {
+                payload.nb_hits.unwrap_or(hits.len() as u64)
+            };
             super::rank_hits(&mut hits, request);
             hits.truncate(request.page_size as usize);
             Ok(SourceSearchOutcome {
@@ -429,6 +502,8 @@ fn fallback_featured_outcome(
     config: &OpenScienceClientConfig,
     warning: Option<String>,
 ) -> Result<SourceSearchOutcome, OpenScienceError> {
+    let validated_base =
+        validate_api_base_url(&config.owid_base_url, config.allow_loopback_base_urls)?;
     let entries = embedded_owid_featured()?;
     let tokens: Vec<String> = request
         .query
@@ -436,7 +511,7 @@ fn fallback_featured_outcome(
         .map(|t| t.to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    let base = config.owid_base_url.trim_end_matches('/');
+    let base = validated_base.as_str().trim_end_matches('/');
 
     let mut scored: Vec<(u32, OpenScienceDatasetHit)> = Vec::new();
     for entry in entries {
@@ -617,6 +692,10 @@ struct OwidSearchItem {
     source: Option<String>,
     #[serde(default, rename = "type")]
     kind: Option<String>,
+    #[serde(default, rename = "queryParams")]
+    query_params: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[cfg(test)]
@@ -798,5 +877,226 @@ mod tests {
         handle.join().expect("server");
         assert!(matches!(err, OpenScienceError::Parse(_)));
         assert!(err.to_string().contains("payload_too_large"));
+    }
+
+    #[test]
+    fn owid_live_search_filters_explorer_multidim_and_deduplicates_slugs() {
+        let mixed_body = serde_json::json!({
+            "nbHits": 5,
+            "results": [
+                {
+                    "slug": "annual-freshwater-withdrawals",
+                    "title": "Annual freshwater withdrawals",
+                    "type": "chart",
+                    "url": "https://ourworldindata.org/grapher/annual-freshwater-withdrawals"
+                },
+                {
+                    "slug": "annual-freshwater-withdrawals",
+                    "title": "Annual freshwater withdrawals (duplicate)",
+                    "type": "chart",
+                    "url": "https://ourworldindata.org/grapher/annual-freshwater-withdrawals"
+                },
+                {
+                    "slug": "water-explorer",
+                    "title": "Water Explorer View",
+                    "type": "explorerView",
+                    "queryParams": "?Metric=Withdrawals",
+                    "url": "https://ourworldindata.org/explorers/water-explorer?Metric=Withdrawals"
+                },
+                {
+                    "slug": "freshwater-multidim",
+                    "title": "Freshwater Multi-Dim Filtered",
+                    "type": "multiDimView",
+                    "queryParams": "?sector=agriculture",
+                    "url": "https://ourworldindata.org/grapher/freshwater-multidim?sector=agriculture"
+                },
+                {
+                    "slug": "parameterized-chart",
+                    "title": "Chart with queryParams",
+                    "type": "chart",
+                    "queryParams": "?tab=map",
+                    "url": "https://ourworldindata.org/grapher/parameterized-chart?tab=map"
+                }
+            ]
+        })
+        .to_string();
+
+        let resp = Box::leak(http_json_response(&mixed_body).into_boxed_str());
+        let (addr, handle) = serve_once(resp);
+        let config = OpenScienceClientConfig {
+            owid_search_base_url: format!("http://{addr}/api/search"),
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let req = OpenScienceSearchRequest {
+            query: "freshwater".to_owned(),
+            sources: Some(vec![OpenScienceSource::Owid]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+
+        let outcome = search_owid_outcome(&req, &config).expect("mixed search ok");
+        handle.join().expect("server");
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].id, "owid:annual-freshwater-withdrawals");
+        assert_eq!(outcome.total_available, Some(1));
+        assert!(outcome.warning.is_none());
+
+        // Non-empty upstream response containing ONLY explorer/multi-dim views falls back cleanly
+        let explorer_only_body = serde_json::json!({
+            "nbHits": 2,
+            "results": [
+                {
+                    "slug": "water-explorer",
+                    "title": "Water Explorer",
+                    "type": "explorerView",
+                    "url": "https://ourworldindata.org/explorers/water-explorer"
+                },
+                {
+                    "slug": "freshwater-multidim",
+                    "title": "Freshwater Multi-Dim",
+                    "type": "multiDimView",
+                    "queryParams": "?sector=agriculture",
+                    "url": "https://ourworldindata.org/grapher/freshwater-multidim?sector=agriculture"
+                }
+            ]
+        })
+        .to_string();
+        let resp2 = Box::leak(http_json_response(&explorer_only_body).into_boxed_str());
+        let (addr2, handle2) = serve_once(resp2);
+        let config2 = OpenScienceClientConfig {
+            owid_search_base_url: format!("http://{addr2}/api/search"),
+            ..config
+        };
+
+        let fallback_outcome =
+            search_owid_outcome(&req, &config2).expect("explorer-only should fallback");
+        handle2.join().expect("server2");
+        assert!(fallback_outcome
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("explorer or parameterized views")));
+        assert!(!fallback_outcome.hits.is_empty());
+        assert!(fallback_outcome
+            .hits
+            .iter()
+            .any(|h| h.id.contains("freshwater")));
+    }
+
+    #[test]
+    fn owid_search_skips_spatial_year_and_non_matching_license_filters() {
+        let config = OpenScienceClientConfig::default();
+
+        // Spatial bbox skips cleanly with warning and zero network calls
+        let bbox_req = OpenScienceSearchRequest {
+            query: "population".to_owned(),
+            sources: Some(vec![OpenScienceSource::Owid]),
+            bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let bbox_out = search_owid_outcome(&bbox_req, &config).expect("bbox skip");
+        assert!(bbox_out.hits.is_empty());
+        assert_eq!(bbox_out.total_available, Some(0));
+        assert!(bbox_out
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("skipped")));
+
+        // Year filter skips cleanly with warning
+        let year_req = OpenScienceSearchRequest {
+            year_from: Some(2024),
+            sources: Some(vec![OpenScienceSource::Owid]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let year_out = search_owid_outcome(&year_req, &config).expect("year skip");
+        assert!(year_out.hits.is_empty());
+        assert_eq!(year_out.total_available, Some(0));
+        assert!(year_out
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("skipped")));
+
+        // Non-CC-BY license filter skips cleanly with warning
+        let lic_req = OpenScienceSearchRequest {
+            query: "population".to_owned(),
+            license: Some("MIT".to_owned()),
+            sources: Some(vec![OpenScienceSource::Owid]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let lic_out = search_owid_outcome(&lic_req, &config).expect("license skip");
+        assert!(lic_out.hits.is_empty());
+        assert_eq!(lic_out.total_available, Some(0));
+        assert!(lic_out
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("license")));
+    }
+
+    #[test]
+    fn owid_inspect_and_search_validate_original_chart_url_and_base_url() {
+        for bad_original in [
+            "https://127.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:token@ourworldindata.org/grapher/population",
+            "http://ourworldindata.org/grapher/population",
+        ] {
+            let body = serde_json::json!({
+                "chart": {
+                    "title": "Population",
+                    "citation": "OWID",
+                    "originalChartUrl": bad_original
+                },
+                "columns": {},
+                "dateDownloaded": "2026-12-30"
+            })
+            .to_string();
+            let resp = Box::leak(http_json_response(&body).into_boxed_str());
+            let (addr, handle) = serve_once(resp);
+            let config = OpenScienceClientConfig {
+                owid_base_url: format!("http://{addr}"),
+                allow_loopback_base_urls: true,
+                proxy_policy: insar_core::ProxyPolicy::Direct,
+                per_source_timeout: Duration::from_secs(5),
+                ..Default::default()
+            };
+            let meta = owid_inspect_chart("population", &config).expect("inspect ok");
+            handle.join().expect("server");
+            assert_eq!(
+                meta.landing_url,
+                format!("http://{addr}/grapher/population"),
+                "unsafe originalChartUrl '{bad_original}' must be discarded"
+            );
+        }
+
+        // Invalid owid_base_url fails closed in inspect, search, and empty-query fallback
+        let bad_base_cfg = OpenScienceClientConfig {
+            owid_base_url: "https://10.0.0.5".to_owned(),
+            allow_loopback_base_urls: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            owid_inspect_chart("population", &bad_base_cfg),
+            Err(OpenScienceError::InvalidUrl(_))
+        ));
+        let empty_req = OpenScienceSearchRequest {
+            portal_ids: Some(vec!["owid".to_owned()]),
+            sources: Some(vec![OpenScienceSource::Owid]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        assert!(matches!(
+            search_owid_outcome(&empty_req, &bad_base_cfg),
+            Err(OpenScienceError::InvalidUrl(_))
+        ));
     }
 }
