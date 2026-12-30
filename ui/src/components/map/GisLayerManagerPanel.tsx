@@ -32,6 +32,7 @@ import {
   type FloatingMapCardAnchor,
   type FloatingMapCardInsets,
 } from "@/components/desktop/FloatingMapCard";
+import { formatCleanSwipeLayerTitle } from "@/components/desktop/GeeLayerStackAndSwipe";
 import type {
   Bbox,
   ExportWorkbenchVectorResult,
@@ -2500,12 +2501,21 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           className="shrink-0 space-y-1.5 border-b border-sp-line bg-sp-accent/5 px-2.5 py-2 text-xs"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="truncate font-medium text-sp-text">
-              {t("panels.map.layerManagerSwipeSummary", {
-                left: swipeLeftLayer?.title ?? t("panels.map.layerManagerSwipeUnset"),
-                right: swipeRightLayer?.title ?? t("panels.map.layerManagerSwipeUnset"),
-              })}
-            </span>
+            {(() => {
+              const summaryText = t("panels.map.layerManagerSwipeSummary", {
+                left: swipeLeftLayer
+                  ? formatCleanSwipeLayerTitle(swipeLeftLayer.title)
+                  : t("panels.map.layerManagerSwipeUnset"),
+                right: swipeRightLayer
+                  ? formatCleanSwipeLayerTitle(swipeRightLayer.title)
+                  : t("panels.map.layerManagerSwipeUnset"),
+              });
+              return (
+                <span className="truncate font-medium text-sp-text" title={summaryText}>
+                  {summaryText}
+                </span>
+              );
+            })()}
             <button
               type="button"
               onClick={handleClearSwipe}

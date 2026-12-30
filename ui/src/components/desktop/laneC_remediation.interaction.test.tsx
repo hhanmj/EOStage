@@ -538,17 +538,11 @@ test("[SLICE-A] GeeLayerStackHud cleans PROVIDER:: raw IDs, avoids toolbar/legen
     </aside>
   );
   try {
-    const leftBadge = hudView.getByTestId("gee-swipe-left-badge");
-    const rightBadge = hudView.getByTestId("gee-swipe-right-badge");
     const statusBar = hudView.getByTestId("scene-swipe-status-bar");
     const statusBarCorridor = statusBar.parentElement as HTMLElement;
 
-    assert.ok(leftBadge.className.includes("left-16"));
-    assert.ok(leftBadge.className.includes("max-w-[calc(50%-5rem)]"));
-    assert.ok(leftBadge.className.includes("truncate"));
-    assert.ok(rightBadge.className.includes("right-16"));
-    assert.ok(rightBadge.className.includes("max-w-[calc(50%-5rem)]"));
-    assert.ok(rightBadge.className.includes("truncate"));
+    assert.equal(hudView.queryByTestId("gee-swipe-left-badge") === null, true);
+    assert.equal(hudView.queryByTestId("gee-swipe-right-badge") === null, true);
     assert.ok(statusBarCorridor.className.includes("left-16"));
     assert.ok(statusBarCorridor.className.includes("right-36"));
     assert.ok(statusBarCorridor.className.includes("justify-center"));
@@ -557,9 +551,9 @@ test("[SLICE-A] GeeLayerStackHud cleans PROVIDER:: raw IDs, avoids toolbar/legen
     assert.ok(statusBar.className.includes("min-w-0"));
     assert.equal(statusBar.className.includes("right-14"), false);
 
-    assert.equal(leftBadge.textContent?.includes("PROVIDER::"), false);
-    assert.equal(rightBadge.textContent?.includes("PROVIDER::"), false);
     assert.equal(statusBar.textContent?.includes("PROVIDER::"), false);
+    assert.equal(statusBar.textContent?.includes("S2A L2A T50RKU (2026-03-01)"), true);
+    assert.equal(statusBar.textContent?.includes("2026-04-10"), true);
   } finally {
     cleanup();
   }

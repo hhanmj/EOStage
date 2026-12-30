@@ -801,6 +801,39 @@ test("SWOT Raster opens non-georeferenced chart lightbox and hides map pin toggl
 
   cleanup();
 
+  // SWOT LakeSP (Unassigned) wrapped metadata row must never emit literal middot spans
+  // so wrapping onto a second line can never start with "· LakeSP (Unassigned)".
+  const swotUnassignedScene: SceneRow = {
+    ...swotLakeSpScene,
+    scene_id: "SWOT_L2_HR_LakeSP_Unassigned_060_549_AS_20261222T201503_20261222T202822_PID2_01",
+    file_name: "SWOT_L2_HR_LakeSP_Unassigned_060_549_AS_20261222T201503_20261222T202822_PID2_01.zip",
+    product_type: "LakeSP (Unassigned)",
+    acquisition_datetime: "2026-12-22T20:15:03Z",
+    file_size_remote: 66_584_576,
+  } as SceneRow;
+  const unassignedView = render(
+    <CatalogResultRow scene={swotUnassignedScene} family="thematic" />,
+  );
+  const primaryRow = unassignedView.getByTestId("row-swot-meta-primary");
+  assert.ok(primaryRow.className.includes("flex-wrap"));
+  assert.ok(primaryRow.textContent?.includes("2026-12-22 20:15 UTC"));
+  assert.ok(primaryRow.textContent?.includes("SWOT"));
+  assert.ok(primaryRow.textContent?.includes("LakeSP (Unassigned)"));
+  assert.equal(
+    primaryRow.textContent?.includes("·"),
+    false,
+    "primary SWOT metadata row must not contain literal middot separators",
+  );
+  const secondaryRow = unassignedView.getByTestId("row-swot-meta-secondary");
+  assert.equal(
+    secondaryRow.textContent?.includes("·"),
+    false,
+    "secondary SWOT metadata row must not contain literal middot separators",
+  );
+  assert.equal(secondaryRow.textContent?.trim().startsWith("·"), false);
+
+  cleanup();
+
   // SWOT Raster with browse_url ONLY inside native_metadata (no root thumbnail_url):
   // clicking thumbnail opens Lightbox directly with loaded <img> even while pending.
   const metadataOnlyUrl = "https://data.lpdaac.earthdatacloud.nasa.gov/swot-chart-fixture.png";

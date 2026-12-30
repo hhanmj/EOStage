@@ -4728,13 +4728,18 @@ test("non-GEE Swipe assigns [L]/[R] on pinned preview + geo_compute raster, moun
     const rightBtn = within(slopeRow).getByRole("button", { name: /Slope Raster \(30m\).*右|Slope Raster \(30m\).*Right|Slope Raster \(30m\).*R/i });
     fireEvent.click(rightBtn);
 
-    // Swipe divider, left/right badges, and MapLibre WebGL swipe layers MUST all mount!
+    // Swipe divider, single deduplicated top-center swipe status bar, and MapLibre WebGL swipe layers MUST all mount,
+    // while redundant map-edge L/R pills stay hidden so nothing is occluded behind the open Layer Stack drawer.
     await waitFor(() => {
       assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "non-GEE left swipe layer must mount on canvas");
       assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "non-GEE right swipe layer must mount on canvas");
       assert.ok(view.queryByTestId("gee-swipe-divider") !== null, "interactive swipe divider must render for non-GEE pair");
-      assert.ok(view.queryByTestId("gee-swipe-left-badge") !== null);
-      assert.ok(view.queryByTestId("gee-swipe-right-badge") !== null);
+      const swipeStatusBar = view.queryByTestId("scene-swipe-status-bar");
+      assert.ok(swipeStatusBar !== null, "top-center swipe status bar must render");
+      assert.equal(swipeStatusBar.textContent?.includes("S1A_ALPHA"), true);
+      assert.equal(swipeStatusBar.textContent?.includes("Slope Raster (30m)"), true);
+      assert.equal(view.queryByTestId("gee-swipe-left-badge") === null, true, "redundant floating left pill must stay hidden when status bar is active");
+      assert.equal(view.queryByTestId("gee-swipe-right-badge") === null, true, "redundant floating right pill must stay hidden when status bar is active");
       assert.equal(globe.layers.has(slopeBaseLayerId), false, "swiped geo_compute raster must be excluded from duplicate base layers");
     });
 

@@ -6233,7 +6233,7 @@ function WorkbenchMapComponent({
         onSetLayerAsAoi={drawDisabled ? undefined : handleSetLayerAsAoi}
         probeModeActive={geeProbeMode}
         onToggleProbeMode={handleToggleProbeMode}
-        suppressExpandedStack={layersOpen}
+        suppressExpandedStack={layersOpen && !layerManagerCollapsed}
         hideFloatingStack={true}
         onRequestExpandStack={() => setLayersOpen(false)}
         hasExternalTopRightToolbar={hasExternalTopRightToolbar}
