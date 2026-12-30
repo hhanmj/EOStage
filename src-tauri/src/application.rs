@@ -627,6 +627,15 @@ fn prepare_native_task_output_path(output_root: &Path, path: &Path) -> Result<()
     std::fs::create_dir_all(output_root).map_err(|_| {
         "NATIVE_DEM_OUTPUT_UNAVAILABLE: DEM output root could not be prepared".to_owned()
     })?;
+    let root_meta = std::fs::symlink_metadata(output_root).map_err(|_| {
+        "NATIVE_DEM_OUTPUT_UNAVAILABLE: DEM output root could not be inspected".to_owned()
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err("NATIVE_DEM_OUTPUT_ESCAPE: DEM output root must not be a symlink".to_owned());
+    }
+    if !root_meta.is_dir() {
+        return Err("NATIVE_DEM_OUTPUT_UNAVAILABLE: DEM output root is not a directory".to_owned());
+    }
     let relative_parent = path
         .parent()
         .ok_or_else(|| "NATIVE_DEM_INVALID_PAYLOAD: DEM output path has no parent".to_owned())?
@@ -4631,16 +4640,35 @@ impl ApplicationServiceState {
         // 其他 Unix 桌面 `xdg-open`。此前硬编码 `explorer.exe` 导致 macOS 上
         // 下载中心「打开目录」按钮全部失败。
         #[cfg(target_os = "windows")]
-        let mut opener = std::process::Command::new("explorer.exe");
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&resolved.output_root)
+                .spawn()
+                .map_err(|_| {
+                    insar_application_service::ApplicationServiceError::InvalidRequest {
+                        reason: "task output directory could not be opened".to_owned(),
+                    }
+                })?;
+        }
         #[cfg(target_os = "macos")]
-        let mut opener = std::process::Command::new("open");
+        {
+            std::process::Command::new("open")
+                .arg(&resolved.output_root)
+                .spawn()
+                .map_err(|_| {
+                    insar_application_service::ApplicationServiceError::InvalidRequest {
+                        reason: "task output directory could not be opened".to_owned(),
+                    }
+                })?;
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
-        let mut opener = std::process::Command::new("xdg-open");
-        opener.arg(&resolved.output_root).spawn().map_err(|_| {
-            insar_application_service::ApplicationServiceError::InvalidRequest {
-                reason: "task output directory could not be opened".to_owned(),
-            }
-        })?;
+        {
+            crate::local_file_actions::spawn_linux_xdg_open(&resolved.output_root).map_err(
+                |_| insar_application_service::ApplicationServiceError::InvalidRequest {
+                    reason: "task output directory could not be opened".to_owned(),
+                },
+            )?;
+        }
         Ok(resolved)
     }
 
@@ -22622,5 +22650,26 @@ mod extension_hub_and_component_install_tests {
                 .is_err(),
             "resolve_registry_url must fail closed on invalid file:// URI"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_native_task_output_path_rejects_symlink_output_root() {
+        let root = temp_test_root("native-dem-symlink-output-root");
+        let real_dir = root.join("real_out");
+        let sym_dir = root.join("sym_out");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        let err = super::prepare_native_task_output_path(&sym_dir, &sym_dir.join("dem.tif"))
+            .expect_err("symlink output_root must be rejected");
+        assert!(
+            err.starts_with("NATIVE_DEM_OUTPUT_ESCAPE:"),
+            "unexpected error: {err}"
+        );
+
+        super::prepare_native_task_output_path(&real_dir, &real_dir.join("sub/dem.tif"))
+            .expect("real directory output_root should succeed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

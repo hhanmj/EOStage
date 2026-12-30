@@ -26,8 +26,9 @@ use zeroize::Zeroizing;
 
 use crate::error::ShellError;
 use crate::external_gis_bridge::{
-    apply_sanitized_subprocess_env, discover_conda_environments, load_external_gis_prefs,
-    prepend_conda_env_path, resolve_conda_env_python,
+    apply_sanitized_subprocess_env, apply_subprocess_network_proxy_env,
+    discover_conda_environments, load_external_gis_prefs, prepend_conda_env_path,
+    redact_sensitive_text, resolve_conda_env_python,
 };
 
 const WORKER_PY: &str = include_str!("insar_mintpy_worker.py");
@@ -140,6 +141,30 @@ impl InsarMintpyRuntimeState {
             .lock()
             .ok()
             .and_then(|g| g.get(&norm).cloned())
+    }
+
+    pub fn latest_status(&self) -> Option<InsarPipelineRunStatus> {
+        let guard = self
+            .last_statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .filter(|s| !s.workspace_dir.trim().is_empty())
+            .max_by(|a, b| {
+                let a_ts = chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok();
+                let b_ts = chrono::DateTime::parse_from_rfc3339(&b.updated_at).ok();
+                match (a_ts, b_ts) {
+                    (Some(ta), Some(tb)) => ta.cmp(&tb),
+                    _ => a.updated_at.cmp(&b.updated_at),
+                }
+            })
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_status_for_test(&self, status: InsarPipelineRunStatus) {
+        self.record_status(&status.workspace_dir, &status);
     }
 }
 
@@ -1057,8 +1082,14 @@ fn attach_opera_earthdata_env(
     Ok(guard)
 }
 
-fn configure_isolated_conda_command(cmd: &mut Command, env_prefix: &Path, python_path: &Path) {
+fn configure_isolated_conda_command(
+    cmd: &mut Command,
+    env_prefix: &Path,
+    python_path: &Path,
+    app_data_dir: Option<&Path>,
+) {
     apply_sanitized_subprocess_env(cmd, Some(python_path));
+    apply_subprocess_network_proxy_env(cmd, app_data_dir);
     prepend_conda_env_path(cmd, env_prefix);
     cmd.env("PYTHONNOUSERSITE", "1");
     cmd.env("PYTHONUNBUFFERED", "1");
@@ -1143,7 +1174,7 @@ fn run_worker_sync_with_logs(
     write_atomic_json(&cfg_path, config_json)?;
 
     let mut cmd = Command::new(&python_path);
-    configure_isolated_conda_command(&mut cmd, &env_prefix, &python_path);
+    configure_isolated_conda_command(&mut cmd, &env_prefix, &python_path, Some(app_data_dir));
     // Scoped Earthdata forwarding strictly for `opera` correct_troposphere.
     // The RAII guard owns the ephemeral 0600 netrc file/dir and deletes it
     // immediately on return, error, cancellation, timeout, or panic.
@@ -1177,15 +1208,21 @@ fn run_worker_sync_with_logs(
     let batch_state_cb = Arc::clone(&batch_state);
     let batch_cb_ref = log_batch_cb.clone();
     let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+        let is_control_json = line.starts_with("EOSTAGE_JSON:");
+        let stored_line = if is_control_json {
+            line.to_owned()
+        } else {
+            redact_sensitive_text(line)
+        };
         if let Ok(mut g) = lines_ref.lock() {
             if g.len() < 400 {
-                g.push(line.to_owned());
+                g.push(stored_line.clone());
             }
         }
         if let Some(ref emit_batch) = batch_cb_ref {
-            if !line.starts_with("EOSTAGE_JSON:") {
+            if !is_control_json {
                 let to_flush = if let Ok(mut st) = batch_state_cb.lock() {
-                    st.0.push(line.to_owned());
+                    st.0.push(stored_line);
                     if st.0.len() >= 8 || st.1.elapsed() >= Duration::from_millis(300) {
                         st.1 = Instant::now();
                         Some(std::mem::take(&mut st.0))
@@ -1258,10 +1295,11 @@ fn run_worker_sync_with_logs(
             .get("error_code")
             .and_then(|v| v.as_str())
             .unwrap_or("INSAR_WORKER_ERROR");
-        let msg = val
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("MintPy Worker 执行失败");
+        let msg = redact_sensitive_text(
+            val.get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MintPy Worker 执行失败"),
+        );
         let leaked_code: &'static str = match code {
             "INSAR_NO_COMMON_OVERLAP" => "INSAR_NO_COMMON_OVERLAP",
             "INSAR_CRS_MISMATCH" => "INSAR_CRS_MISMATCH",
@@ -1307,27 +1345,30 @@ fn run_worker_sync_with_logs(
             "NISAR_GSLC_MIXED_WAVELENGTH" => "NISAR_GSLC_MIXED_WAVELENGTH",
             _ => "INSAR_WORKER_ERROR",
         };
-        return Err(insar_err(leaked_code, msg));
+        return Err(insar_err(leaked_code, &msg));
     }
 
-    let tail_err = stderr_str
-        .lines()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tail_err = redact_sensitive_text(
+        &stderr_str
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let fallback_stdout = redact_sensitive_text(stdout_str.lines().last().unwrap_or("无输出"));
     Err(insar_err(
         "INSAR_WORKER_CRASH",
         &format!(
             "MintPy 子进程异常退出 (exit={:?}): {}",
             outcome.status_code,
             if tail_err.is_empty() {
-                stdout_str.lines().last().unwrap_or("无输出")
+                fallback_stdout.as_str()
             } else {
-                &tail_err
+                tail_err.as_str()
             }
         ),
     ))
@@ -2309,10 +2350,13 @@ pub fn generate_hyp3_mintpy_cfg(
         resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), weight_func);
     let mask_thresh = params.inversion_mask_threshold.unwrap_or(0.4);
 
+    let ref_geom_pair = read_dominant_geometry_pair_from_manifest(effective_input);
+    let geom_subdir = ref_geom_pair.as_deref().unwrap_or("[!.]*");
+
     let mut lines = vec![
         "# Generated by EOStage Local InSAR Engine (portable relative layout)".to_owned(),
         "mintpy.load.processor         = hyp3".to_owned(),
-        "mintpy.load.updateMode        = yes".to_owned(),
+        "mintpy.load.updateMode        = no".to_owned(),
         "mintpy.load.autoPath          = no".to_owned(),
         format!("mintpy.load.unwFile           = {rel_root}/[!.]*/{suf_unw}"),
         format!("mintpy.load.corFile           = {rel_root}/[!.]*/{suf_cor}"),
@@ -2321,15 +2365,15 @@ pub fn generate_hyp3_mintpy_cfg(
         } else {
             "mintpy.load.connCompFile      = None".to_owned()
         },
-        format!("mintpy.load.demFile           = {rel_root}/[!.]*/{suf_dem}"),
-        format!("mintpy.load.incAngleFile      = {rel_root}/[!.]*/{suf_lv_theta}"),
+        format!("mintpy.load.demFile           = {rel_root}/{geom_subdir}/{suf_dem}"),
+        format!("mintpy.load.incAngleFile      = {rel_root}/{geom_subdir}/{suf_lv_theta}"),
         if has_lv_phi {
-            format!("mintpy.load.azAngleFile       = {rel_root}/[!.]*/{suf_lv_phi}")
+            format!("mintpy.load.azAngleFile       = {rel_root}/{geom_subdir}/{suf_lv_phi}")
         } else {
             "mintpy.load.azAngleFile       = None".to_owned()
         },
         if has_water_mask {
-            format!("mintpy.load.waterMaskFile     = {rel_root}/[!.]*/{suf_wm}")
+            format!("mintpy.load.waterMaskFile     = {rel_root}/{geom_subdir}/{suf_wm}")
         } else {
             "mintpy.load.waterMaskFile     = None".to_owned()
         },
@@ -2793,12 +2837,154 @@ fn read_stage_marker(mintpy_dir: &Path, step: &str) -> Option<StageDoneMarker> {
     Some(marker)
 }
 
+fn read_dominant_geometry_pair_from_manifest(effective_input: &Path) -> Option<String> {
+    let manifest_path = effective_input.join("clip_manifest.json");
+    let meta = fs::symlink_metadata(&manifest_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
+        return None;
+    }
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pair = val
+        .get("reference_geometry_pair")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if pair.is_empty()
+        || pair.starts_with('.')
+        || pair.contains('/')
+        || pair.contains('\\')
+        || pair.contains("..")
+        || pair.contains('*')
+        || pair.contains('?')
+        || pair.contains('[')
+    {
+        return None;
+    }
+    let candidate_dir = effective_input.join(pair);
+    let dir_meta = fs::symlink_metadata(&candidate_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    Some(pair.to_owned())
+}
+
+fn remove_regular_file_if_present(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn remove_matching_h5_files(dir: &Path, mut predicate: impl FnMut(&str) -> bool) {
+    let dir_ok = fs::symlink_metadata(dir)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false);
+    if !dir_ok {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".h5") || !predicate(name) {
+            continue;
+        }
+        remove_regular_file_if_present(&path);
+    }
+}
+
 fn invalidate_stage_and_downstream(mintpy_dir: &Path, from_index: usize) {
+    if from_index >= STAGE_ORDER.len() {
+        return;
+    }
+    let mintpy_dir_ok = fs::symlink_metadata(mintpy_dir)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false);
+    if !mintpy_dir_ok {
+        return;
+    }
     for step in &STAGE_ORDER[from_index..] {
         let p = stage_marker_path(mintpy_dir, step);
-        if p.is_file() {
-            let _ = fs::remove_file(p);
+        remove_regular_file_if_present(&p);
+    }
+
+    // Remove stale MintPy HDF5 outputs strictly inside `mintpy_dir` so MintPy
+    // never reuses outdated products via mtime heuristics after force_restart
+    // or upstream parameter changes (e.g. unwrapErrorMethod bridging -> no).
+    if from_index == 0 {
+        let inputs_dir = mintpy_dir.join("inputs");
+        if fs::symlink_metadata(&inputs_dir)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
+            for name in ["ifgramStack.h5", "geometryGeo.h5", "geometryRadar.h5"] {
+                remove_regular_file_if_present(&inputs_dir.join(name));
+            }
         }
+    }
+
+    if from_index <= 1 {
+        remove_regular_file_if_present(&mintpy_dir.join("waterMask.h5"));
+    }
+
+    // Stage 2 (`reference_point` -> `generate_ifgram_aux_file`) owns
+    // `avgSpatialCoh.h5`, `maskConnComp.h5`, and `avgSpatialSNR.h5`.
+    // Keep them intact on Stage 3/4 invalidations so `reference_point` cache
+    // hits never lose `avgSpatialCoh.h5`.
+    if from_index <= 2 {
+        for name in ["avgSpatialCoh.h5", "maskConnComp.h5", "avgSpatialSNR.h5"] {
+            remove_regular_file_if_present(&mintpy_dir.join(name));
+        }
+    }
+
+    let derived_dir = mintpy_dir.join("derived");
+    if from_index <= 4 {
+        for name in [
+            "temporalCoherence.h5",
+            "numInvIfgram.h5",
+            "maskTempCoh.h5",
+            ".eostage_pipeline_tropo",
+        ] {
+            remove_regular_file_if_present(&mintpy_dir.join(name));
+        }
+        remove_regular_file_if_present(
+            &mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join("no_timeseries_source.h5"),
+        );
+        remove_matching_h5_files(mintpy_dir, |name| {
+            name.starts_with("timeseries") || name.starts_with("velocity")
+        });
+        remove_matching_h5_files(&derived_dir, |name| {
+            name.starts_with("timeseries")
+                || name.starts_with("velocity")
+                || name == "maskTempCoh.h5"
+        });
+    } else {
+        // from_index == 5 (correct_SET) or 6 (correct_troposphere): preserve
+        // stage-4 `timeseries.h5` and `no_timeseries_source.h5`, and remove
+        // downstream corrected timeseries / velocity products.
+        remove_regular_file_if_present(&mintpy_dir.join(".eostage_pipeline_tropo"));
+        remove_matching_h5_files(mintpy_dir, |name| {
+            if name.starts_with("velocity") || name == "timeseries_base.h5" {
+                return true;
+            }
+            if !name.starts_with("timeseries_") {
+                return false;
+            }
+            if from_index == 6 && name == "timeseries_SET.h5" {
+                return false;
+            }
+            true
+        });
+        remove_matching_h5_files(&derived_dir, |name| {
+            name.starts_with("timeseries") || name.starts_with("velocity")
+        });
     }
 }
 
@@ -2806,7 +2992,10 @@ pub(crate) fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> boo
     match step {
         "load_data" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
         "modify_network" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
-        "reference_point" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
+        "reference_point" => {
+            mintpy_dir.join("inputs").join("ifgramStack.h5").is_file()
+                && mintpy_dir.join("avgSpatialCoh.h5").is_file()
+        }
         "correct_unwrap_error" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
         "invert_network" => {
             mintpy_dir.join("timeseries.h5").is_file()
@@ -6329,7 +6518,7 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         assert!(cfg.contains("mintpy.unwrapError.connCompMinArea = 800"));
         assert!(cfg.contains("mintpy.network.keepMinSpanTree = yes"));
         assert!(cfg.contains("mintpy.networkInversion.maskDataset = no"));
-        assert!(cfg.contains("mintpy.load.updateMode        = yes"));
+        assert!(cfg.contains("mintpy.load.updateMode        = no"));
         assert!(cfg.contains("mintpy.solidEarthTides        = no"));
         assert!(cfg.contains("mintpy.troposphericDelay.method = no"));
 
@@ -8932,6 +9121,140 @@ with tempfile.TemporaryDirectory() as tmp:
             "opera/gacos preflight test failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn invalidate_stage_and_downstream_deletes_stale_hdf5s_and_preserves_raw_inputs() {
+        let ws =
+            std::env::temp_dir().join(format!("eostage_invalidate_h5_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let raw_dir = ws.join("interferograms").join("pair_01");
+        let mintpy_dir = ws.join("mintpy");
+        let inputs_dir = mintpy_dir.join("inputs");
+        let derived_dir = mintpy_dir.join("derived");
+        let stages_dir = mintpy_dir.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&inputs_dir).unwrap();
+        fs::create_dir_all(&derived_dir).unwrap();
+        fs::create_dir_all(&stages_dir).unwrap();
+
+        let raw_tif = raw_dir.join("pair_01_unw_phase.tif");
+        fs::write(&raw_tif, b"raw-hyp3").unwrap();
+
+        let populate_outputs = || {
+            for step in STAGE_ORDER {
+                fs::write(stage_marker_path(&mintpy_dir, step), b"{}").unwrap();
+            }
+            for f in [
+                inputs_dir.join("ifgramStack.h5"),
+                inputs_dir.join("geometryGeo.h5"),
+                inputs_dir.join("geometryRadar.h5"),
+                mintpy_dir.join("timeseries.h5"),
+                mintpy_dir.join("timeseries_SET.h5"),
+                mintpy_dir.join("timeseries_SET_ERA5.h5"),
+                mintpy_dir.join("timeseries_base.h5"),
+                mintpy_dir.join("temporalCoherence.h5"),
+                mintpy_dir.join("numInvIfgram.h5"),
+                mintpy_dir.join("maskTempCoh.h5"),
+                mintpy_dir.join("avgSpatialCoh.h5"),
+                mintpy_dir.join("maskConnComp.h5"),
+                mintpy_dir.join("avgSpatialSNR.h5"),
+                mintpy_dir.join("waterMask.h5"),
+                mintpy_dir.join("velocity.h5"),
+                mintpy_dir.join("velocity_corrected.h5"),
+                mintpy_dir.join(".eostage_pipeline_tropo"),
+                mintpy_dir
+                    .join(EOSTAGE_META_DIR)
+                    .join("no_timeseries_source.h5"),
+                derived_dir.join("timeseries_corrected.h5"),
+                derived_dir.join("velocity_corrected.h5"),
+                derived_dir.join("maskTempCoh.h5"),
+            ] {
+                fs::write(f, b"stale").unwrap();
+            }
+        };
+
+        // Case 1: Invalidating from stage 3 (correct_unwrap_error) deletes
+        // downstream inversion/velocity HDF5s while keeping inputs/ifgramStack.h5,
+        // Stage-2 outputs (`avgSpatialCoh.h5`, `maskConnComp.h5`, `avgSpatialSNR.h5`),
+        // Stage-1 `waterMask.h5`, and raw HyP3 inputs intact.
+        populate_outputs();
+        invalidate_stage_and_downstream(&mintpy_dir, 3);
+        assert!(raw_tif.is_file());
+        assert!(inputs_dir.join("ifgramStack.h5").is_file());
+        assert!(inputs_dir.join("geometryGeo.h5").is_file());
+        assert!(mintpy_dir.join("avgSpatialCoh.h5").is_file());
+        assert!(mintpy_dir.join("maskConnComp.h5").is_file());
+        assert!(mintpy_dir.join("avgSpatialSNR.h5").is_file());
+        assert!(mintpy_dir.join("waterMask.h5").is_file());
+        assert!(stage_expected_outputs_exist(&mintpy_dir, "reference_point"));
+        assert!(!mintpy_dir.join("timeseries.h5").exists());
+        assert!(!mintpy_dir.join("timeseries_SET.h5").exists());
+        assert!(!mintpy_dir.join("timeseries_base.h5").exists());
+        assert!(!mintpy_dir.join("temporalCoherence.h5").exists());
+        assert!(!mintpy_dir.join("numInvIfgram.h5").exists());
+        assert!(!mintpy_dir.join("maskTempCoh.h5").exists());
+        assert!(!mintpy_dir.join("velocity.h5").exists());
+        assert!(!mintpy_dir.join("velocity_corrected.h5").exists());
+        assert!(!mintpy_dir.join(".eostage_pipeline_tropo").exists());
+        assert!(!mintpy_dir
+            .join(EOSTAGE_META_DIR)
+            .join("no_timeseries_source.h5")
+            .exists());
+        assert!(!derived_dir.join("velocity_corrected.h5").exists());
+        assert!(stage_marker_path(&mintpy_dir, "reference_point").is_file());
+        assert!(!stage_marker_path(&mintpy_dir, "correct_unwrap_error").exists());
+        assert!(!stage_marker_path(&mintpy_dir, "invert_network").exists());
+
+        // Case 2: Invalidating from stage 2 (reference_point) removes Stage-2
+        // auxiliary masks (`avgSpatialCoh.h5`, `maskConnComp.h5`, `avgSpatialSNR.h5`)
+        // while keeping Stage-1 `waterMask.h5` and `inputs/ifgramStack.h5`.
+        populate_outputs();
+        invalidate_stage_and_downstream(&mintpy_dir, 2);
+        assert!(inputs_dir.join("ifgramStack.h5").is_file());
+        assert!(mintpy_dir.join("waterMask.h5").is_file());
+        assert!(!mintpy_dir.join("avgSpatialCoh.h5").exists());
+        assert!(!mintpy_dir.join("maskConnComp.h5").exists());
+        assert!(!mintpy_dir.join("avgSpatialSNR.h5").exists());
+        assert!(!stage_expected_outputs_exist(
+            &mintpy_dir,
+            "reference_point"
+        ));
+
+        // Case 3: Invalidating from stage 1 (modify_network) removes `waterMask.h5`
+        // as well as Stage-2+ outputs, while keeping `inputs/ifgramStack.h5`.
+        populate_outputs();
+        invalidate_stage_and_downstream(&mintpy_dir, 1);
+        assert!(inputs_dir.join("ifgramStack.h5").is_file());
+        assert!(!mintpy_dir.join("waterMask.h5").exists());
+        assert!(!mintpy_dir.join("avgSpatialCoh.h5").exists());
+
+        // Case 4: Invalidating from stage 6 (correct_troposphere) keeps
+        // timeseries.h5 & timeseries_SET.h5 while removing tropo & velocity outputs.
+        populate_outputs();
+        invalidate_stage_and_downstream(&mintpy_dir, 6);
+        assert!(mintpy_dir.join("timeseries.h5").is_file());
+        assert!(mintpy_dir.join("timeseries_SET.h5").is_file());
+        assert!(mintpy_dir.join("avgSpatialCoh.h5").is_file());
+        assert!(!mintpy_dir.join("timeseries_SET_ERA5.h5").exists());
+        assert!(!mintpy_dir.join("timeseries_base.h5").exists());
+        assert!(!mintpy_dir.join("velocity_corrected.h5").exists());
+        assert!(!mintpy_dir.join(".eostage_pipeline_tropo").exists());
+
+        // Case 5: Invalidating from stage 0 (load_data / force_restart) removes
+        // inputs/*.h5 as well, while never touching raw HyP3 inputs.
+        populate_outputs();
+        invalidate_stage_and_downstream(&mintpy_dir, 0);
+        assert!(raw_tif.is_file());
+        assert!(!inputs_dir.join("ifgramStack.h5").exists());
+        assert!(!inputs_dir.join("geometryGeo.h5").exists());
+        assert!(!inputs_dir.join("geometryRadar.h5").exists());
+        assert!(!mintpy_dir.join("waterMask.h5").exists());
+        assert!(!mintpy_dir.join("avgSpatialCoh.h5").exists());
+        assert!(!mintpy_dir.join("timeseries.h5").exists());
+        assert!(!stage_marker_path(&mintpy_dir, "load_data").exists());
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

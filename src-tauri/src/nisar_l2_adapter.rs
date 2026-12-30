@@ -1063,7 +1063,7 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
         format!("# EOStage-Polarization: {pol}"),
         wavelength_line,
         "mintpy.load.processor         = nisar".to_owned(),
-        "mintpy.load.updateMode        = yes".to_owned(),
+        "mintpy.load.updateMode        = no".to_owned(),
         "mintpy.load.autoPath          = no".to_owned(),
         format!("mintpy.load.frequency         = {freq}"),
         format!("mintpy.load.unwFile           = {rel_root}/[!.]*/[!.]*_unw_phase.tif"),

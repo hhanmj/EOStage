@@ -96,7 +96,7 @@ fn stopped(request: &GateRequest<'_>) -> DownloadItemResult {
     DownloadItemResult {
         task_id: request.work.task.task_id.clone(),
         item_id: request.work.item.item_id.clone(),
-        outcome: if request.control.is_cancelled() {
+        outcome: if request.control.is_user_cancelled() {
             DownloadOutcome::Cancelled
         } else {
             DownloadOutcome::Interrupted

@@ -14,21 +14,48 @@ fn is_external_browser_open_disabled(env_value: Option<&str>) -> bool {
     )
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn build_linux_browser_command(
+    url: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::local_file_actions::scrub_linux_appimage_env_with_map(&mut cmd, env);
+    cmd
+}
+
 fn open_in_default_browser_with_flag(url: &str, disabled: bool) -> io::Result<()> {
     if disabled {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
-    let child = std::process::Command::new("rundll32.exe")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .spawn()?;
+    {
+        let child = std::process::Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()?;
+        drop(child);
+    }
     #[cfg(target_os = "macos")]
-    let child = std::process::Command::new("open").arg(url).spawn()?;
+    {
+        let child = std::process::Command::new("open").arg(url).spawn()?;
+        drop(child);
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+    {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        let mut child = build_linux_browser_command(url, &env).spawn()?;
+        let _ = std::thread::Builder::new()
+            .name("linux-xdg-open-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 
-    drop(child);
     Ok(())
 }
 
@@ -164,7 +191,10 @@ pub fn spawn_oauth_loopback_listener(window: tauri::WebviewWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_external_browser_open_disabled, open_in_default_browser_with_flag};
+    use super::{
+        build_linux_browser_command, is_external_browser_open_disabled,
+        open_in_default_browser_with_flag,
+    };
 
     #[test]
     fn disable_external_browser_env_guard_returns_ok_without_spawning() {
@@ -175,5 +205,44 @@ mod tests {
         assert!(
             open_in_default_browser_with_flag("https://api.eostage.org/auth/login", true).is_ok()
         );
+    }
+
+    #[test]
+    fn linux_browser_command_scrubs_appimage_env_and_preserves_clean_host_env() {
+        let mut appimage_env = std::collections::BTreeMap::new();
+        appimage_env.insert(
+            "APPIMAGE".to_string(),
+            "/home/user/EOStage_0.2.0_amd64.AppImage".to_string(),
+        );
+        appimage_env.insert("APPDIR".to_string(), "/tmp/.mount_EOStag123".to_string());
+        appimage_env.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_EOStag123/usr/lib:/opt/host/lib".to_string(),
+        );
+        appimage_env.insert("GDK_BACKEND".to_string(), "x11".to_string());
+        appimage_env.insert("GTK_THEME".to_string(), "Adwaita:dark".to_string());
+
+        let cmd = build_linux_browser_command("https://example.org", &appimage_env);
+        let applied: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(applied.get("GDK_BACKEND"), Some(&None));
+        assert_eq!(applied.get("GTK_THEME"), Some(&None));
+        assert_eq!(applied.get("PYTHONPATH"), Some(&None));
+        assert_eq!(
+            applied.get("LD_LIBRARY_PATH"),
+            Some(&Some("/opt/host/lib".to_string()))
+        );
+
+        let mut host_env = std::collections::BTreeMap::new();
+        host_env.insert("LD_LIBRARY_PATH".to_string(), "/opt/host/lib".to_string());
+        let host_cmd = build_linux_browser_command("https://example.org", &host_env);
+        assert_eq!(host_cmd.get_envs().count(), 0);
     }
 }
