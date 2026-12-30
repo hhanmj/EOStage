@@ -9,10 +9,10 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +23,8 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::output_confinement::{
-    verify_confined_existing_file, verify_session_output_root, ConfinedOutputTarget,
+    open_confined_file_readonly, verify_confined_existing_file, verify_session_output_root,
+    ConfinedOutputTarget, RootDirIdentity,
 };
 use crate::recoverable_error::{McpErrorCode, StructuredMcpError};
 
@@ -36,6 +37,11 @@ pub const DEFAULT_MAX_READ_BYTES: usize = 131_072;
 
 /// Default maximum file size streamed for SHA-256 verification (256 MiB).
 pub const DEFAULT_MAX_FILE_DIGEST_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum textual file size (1 MiB) permitted for full-document boundary
+/// scrubbing prior to `(offset_bytes, max_bytes)` pagination. Textual files
+/// larger than this bound fail closed rather than slicing unscrubbed raw bytes.
+pub const MAX_TEXT_SCRUB_FILE_BYTES: u64 = 1024 * 1024;
 
 static ID_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -212,6 +218,7 @@ impl Default for SessionJobConfig {
 enum ResultBacking {
     File {
         canonical_root: PathBuf,
+        root_identity: RootDirIdentity,
         relative_name: String,
     },
     Inline {
@@ -558,11 +565,15 @@ impl SessionJobRegistry {
         media_type: impl Into<String>,
         summary: Option<Value>,
     ) -> Result<JobResultPayload, StructuredMcpError> {
+        let scrubbed_summary = scrub_optional_summary(summary)?;
         let canonical_root = verify_session_output_root(target.canonical_root())?;
-        let canonical_file =
-            verify_confined_existing_file(&canonical_root, target.relative_name())?;
-        let (size_bytes, sha256) =
-            stream_hash_confined_file(&canonical_file, self.config.max_file_digest_bytes)?;
+        let root_identity = target.root_identity();
+        let file = open_confined_file_readonly(
+            &canonical_root,
+            target.relative_name(),
+            Some(root_identity),
+        )?;
+        let (size_bytes, sha256) = stream_hash_file(file, self.config.max_file_digest_bytes)?;
 
         let result_id = format!("res_{}", generate_hex_128());
         let display_path = format!("outputs/{}", target.relative_name());
@@ -573,7 +584,7 @@ impl SessionJobRegistry {
             size_bytes,
             sha256,
             session_scoped: true,
-            summary,
+            summary: scrubbed_summary,
         };
 
         let now = Instant::now();
@@ -588,6 +599,7 @@ impl SessionJobRegistry {
                 payload: payload.clone(),
                 backing: ResultBacking::File {
                     canonical_root,
+                    root_identity,
                     relative_name: target.relative_name().to_owned(),
                 },
                 created_at: now,
@@ -605,6 +617,7 @@ impl SessionJobRegistry {
         value: Value,
         summary: Option<Value>,
     ) -> Result<JobResultPayload, StructuredMcpError> {
+        let scrubbed_summary = scrub_optional_summary(summary)?;
         let scrubbed = crate::scrub_boundary_value_untruncated(&value)?;
         let bytes = serde_json::to_vec(&scrubbed).map_err(|_| {
             StructuredMcpError::internal_execution_error("Failed to serialize result value.")
@@ -627,7 +640,7 @@ impl SessionJobRegistry {
             size_bytes,
             sha256,
             session_scoped: true,
-            summary,
+            summary: scrubbed_summary,
         };
 
         let now = Instant::now();
@@ -804,61 +817,125 @@ impl SessionJobRegistry {
         };
 
         let record = self.lookup_handle_for_session(session_id, &request.result_id, "result_id")?;
+        let (is_json, is_text) = classify_media_type(&record.payload.media_type);
 
-        let (slice, total_bytes, actual_sha256, inline_val) = match &record.backing {
-            ResultBacking::File {
-                canonical_root,
-                relative_name,
-            } => {
-                let canonical_file =
-                    verify_confined_existing_file(canonical_root, relative_name)
-                        .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
-                let (slice, total_bytes, actual_sha256) = read_and_verify_confined_file(
-                    &canonical_file,
-                    request.offset_bytes,
-                    max_bytes,
-                    self.config.max_file_digest_bytes,
-                    &record.payload.sha256,
-                )
-                .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
-                (slice, total_bytes, actual_sha256, None)
-            }
-            ResultBacking::Inline { bytes, value } => {
-                let actual_sha256 = sha256_hex(bytes);
-                if actual_sha256 != record.payload.sha256 {
-                    return Err(StructuredMcpError::digest_mismatch(
-                        "In-memory result handle digest mismatch.",
+        let (encoding, content, total_bytes, bytes_returned, truncated, actual_sha256) =
+            match &record.backing {
+                ResultBacking::File {
+                    canonical_root,
+                    root_identity,
+                    relative_name,
+                } => {
+                    let file = open_confined_file_readonly(
+                        canonical_root,
+                        relative_name,
+                        Some(*root_identity),
                     )
-                    .with_field("result_id"));
+                    .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
+
+                    if is_text {
+                        // Scrub and boundary-validate the FULL textual file BEFORE
+                        // applying `(offset_bytes, max_bytes)` pagination so callers
+                        // cannot skip past a sensitive marker (`token=`, `password=`,
+                        // `Bearer `, URL query, or path prefix) to read raw secrets.
+                        let text_limit =
+                            MAX_TEXT_SCRUB_FILE_BYTES.min(self.config.max_file_digest_bytes);
+                        let (full_bytes, actual_sha256) = read_full_text_and_verify_sha256(
+                            file,
+                            text_limit,
+                            &record.payload.sha256,
+                        )
+                        .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
+
+                        let (encoding, content, total_bytes, bytes_returned, truncated) =
+                            scrub_and_paginate_text_bytes(
+                                is_json,
+                                &full_bytes,
+                                request.offset_bytes,
+                                max_bytes,
+                            )?;
+                        (
+                            encoding,
+                            content,
+                            total_bytes,
+                            bytes_returned,
+                            truncated,
+                            actual_sha256,
+                        )
+                    } else {
+                        let (slice, total_bytes, actual_sha256) =
+                            read_binary_slice_and_verify_sha256(
+                                file,
+                                request.offset_bytes,
+                                max_bytes,
+                                self.config.max_file_digest_bytes,
+                                &record.payload.sha256,
+                            )
+                            .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
+                        let bytes_returned = slice.len();
+                        let end_pos = request
+                            .offset_bytes
+                            .saturating_add(u64::try_from(bytes_returned).unwrap_or(u64::MAX));
+                        let truncated = end_pos < total_bytes;
+                        (
+                            ResultContentEncoding::Base64,
+                            Value::String(encode_base64(&slice)),
+                            total_bytes,
+                            bytes_returned,
+                            truncated,
+                            actual_sha256,
+                        )
+                    }
                 }
-                let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                let start = usize::try_from(request.offset_bytes)
-                    .unwrap_or(bytes.len())
-                    .min(bytes.len());
-                let end = start.saturating_add(max_bytes).min(bytes.len());
-                (
-                    bytes[start..end].to_vec(),
-                    total_bytes,
-                    actual_sha256,
-                    Some(value.clone()),
-                )
-            }
-        };
-
-        let raw_bytes_returned = slice.len();
-        let raw_end_pos = request
-            .offset_bytes
-            .saturating_add(u64::try_from(raw_bytes_returned).unwrap_or(u64::MAX));
-        let raw_truncated = raw_end_pos < total_bytes;
-
-        let (encoding, content, bytes_returned, truncated) = encode_and_scrub_slice(
-            &record.payload.media_type,
-            &slice,
-            request.offset_bytes,
-            total_bytes,
-            raw_truncated,
-            inline_val,
-        )?;
+                ResultBacking::Inline { bytes, value } => {
+                    let actual_sha256 = sha256_hex(bytes);
+                    if actual_sha256 != record.payload.sha256 {
+                        return Err(StructuredMcpError::digest_mismatch(
+                            "In-memory result handle digest mismatch.",
+                        )
+                        .with_field("result_id"));
+                    }
+                    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    if is_json && request.offset_bytes == 0 && bytes.len() <= max_bytes {
+                        let scrubbed = crate::scrub_boundary_value_untruncated(value)?;
+                        (
+                            ResultContentEncoding::Json,
+                            scrubbed,
+                            total_bytes,
+                            bytes.len(),
+                            false,
+                            actual_sha256,
+                        )
+                    } else if is_text {
+                        let text = String::from_utf8_lossy(bytes);
+                        let (slice_str, total, returned, truncated) =
+                            slice_utf8_at_char_boundaries(&text, request.offset_bytes, max_bytes)?;
+                        (
+                            ResultContentEncoding::Utf8,
+                            Value::String(slice_str.to_owned()),
+                            total,
+                            returned,
+                            truncated,
+                            actual_sha256,
+                        )
+                    } else {
+                        let start = usize::try_from(request.offset_bytes)
+                            .unwrap_or(bytes.len())
+                            .min(bytes.len());
+                        let end = start.saturating_add(max_bytes).min(bytes.len());
+                        let slice = &bytes[start..end];
+                        let truncated = end < bytes.len();
+                        (
+                            ResultContentEncoding::Base64,
+                            Value::String(encode_base64(slice)),
+                            total_bytes,
+                            slice.len(),
+                            truncated,
+                            actual_sha256,
+                        )
+                    }
+                }
+            };
 
         Ok(ReadResultResponse {
             ok: true,
@@ -931,12 +1008,17 @@ impl SessionJobRegistry {
         match &record.backing {
             ResultBacking::File {
                 canonical_root,
+                root_identity,
                 relative_name,
             } => {
-                let canonical_file = verify_confined_existing_file(canonical_root, relative_name)
-                    .map_err(|err| map_post_registration_file_error(err, field))?;
+                let file = open_confined_file_readonly(
+                    canonical_root,
+                    relative_name,
+                    Some(*root_identity),
+                )
+                .map_err(|err| map_post_registration_file_error(err, field))?;
                 let (_size, actual_sha256) =
-                    stream_hash_confined_file(&canonical_file, self.config.max_file_digest_bytes)
+                    stream_hash_file(file, self.config.max_file_digest_bytes)
                         .map_err(|err| map_post_registration_file_error(err, field))?;
                 if actual_sha256 != record.payload.sha256 {
                     return Err(StructuredMcpError::digest_mismatch(
@@ -944,6 +1026,8 @@ impl SessionJobRegistry {
                     )
                     .with_field(field));
                 }
+                let canonical_file = verify_confined_existing_file(canonical_root, relative_name)
+                    .map_err(|err| map_post_registration_file_error(err, field))?;
                 Ok(ResolvedResultHandle {
                     result_id: record.payload.result_id,
                     relative_path: record.payload.path,
@@ -1241,52 +1325,17 @@ fn evict_expired_locked(state: &mut RegistryState, config: SessionJobConfig, now
     }
 }
 
-fn open_regular_file_nofollow(path: &Path) -> Result<File, StructuredMcpError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+fn scrub_optional_summary(summary: Option<Value>) -> Result<Option<Value>, StructuredMcpError> {
+    match summary {
+        None => Ok(None),
+        Some(value) => crate::scrub_boundary_result_value(&value).map(Some),
     }
-    let file = opts.open(path).map_err(|_| {
-        StructuredMcpError::output_path_confined(
-            "Unable to open confined result file without following symlinks.",
-        )
-    })?;
-    let meta = file.metadata().map_err(|_| {
-        StructuredMcpError::output_path_confined("Unable to inspect opened result file metadata.")
-    })?;
-    if !meta.is_file() {
-        return Err(StructuredMcpError::output_path_confined(
-            "Opened result handle is not a regular file.",
-        ));
-    }
-    let lmeta = fs::symlink_metadata(path).map_err(|_| {
-        StructuredMcpError::output_path_confined("Unable to re-verify result file path metadata.")
-    })?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-        return Err(StructuredMcpError::output_path_confined(
-            "Result file path is a symlink or non-regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
-            return Err(StructuredMcpError::output_path_confined(
-                "Result file identity changed during open.",
-            ));
-        }
-    }
-    Ok(file)
 }
 
-fn stream_hash_confined_file(
-    canonical_file: &Path,
+fn stream_hash_file(
+    mut file: File,
     max_file_bytes: u64,
 ) -> Result<(u64, String), StructuredMcpError> {
-    let mut file = open_regular_file_nofollow(canonical_file)?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = [0u8; 32_768];
     let mut total = 0u64;
@@ -1311,14 +1360,53 @@ fn stream_hash_confined_file(
     Ok((total, hasher.finalize_hex()))
 }
 
-fn read_and_verify_confined_file(
-    canonical_file: &Path,
+fn read_full_text_and_verify_sha256(
+    mut file: File,
+    max_text_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(Vec<u8>, String), StructuredMcpError> {
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 32_768];
+    let mut full = Vec::new();
+    let mut total = 0u64;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            StructuredMcpError::internal_execution_error("Failed reading confined result file.")
+        })?;
+        if n == 0 {
+            break;
+        }
+        let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+        total = total.checked_add(chunk_len).ok_or_else(|| {
+            StructuredMcpError::quota_exceeded("Result file size counter overflow.")
+        })?;
+        if total > max_text_bytes {
+            return Err(StructuredMcpError::quota_exceeded(format!(
+                "Textual result file exceeds maximum safe full-scrub size ({max_text_bytes} bytes)."
+            )));
+        }
+        hasher.update(&buf[..n]);
+        full.extend_from_slice(&buf[..n]);
+    }
+
+    let actual_sha256 = hasher.finalize_hex();
+    if actual_sha256 != expected_sha256 {
+        return Err(StructuredMcpError::digest_mismatch(
+            "Confined result file digest no longer matches recorded SHA-256.",
+        ));
+    }
+
+    Ok((full, actual_sha256))
+}
+
+fn read_binary_slice_and_verify_sha256(
+    mut file: File,
     offset_bytes: u64,
     max_bytes: usize,
     max_file_bytes: u64,
     expected_sha256: &str,
 ) -> Result<(Vec<u8>, u64, String), StructuredMcpError> {
-    let mut file = open_regular_file_nofollow(canonical_file)?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = [0u8; 32_768];
     let mut slice = Vec::with_capacity(max_bytes.min(32_768));
@@ -1401,24 +1489,7 @@ fn map_post_registration_file_error(err: StructuredMcpError, field: &str) -> Str
     err.with_field(field)
 }
 
-fn trim_trailing_incomplete_utf8(slice: &[u8]) -> &[u8] {
-    match std::str::from_utf8(slice) {
-        Ok(_) => slice,
-        Err(err) if err.error_len().is_none() && err.valid_up_to() > 0 => {
-            &slice[..err.valid_up_to()]
-        }
-        Err(_) => slice,
-    }
-}
-
-fn encode_and_scrub_slice(
-    media_type: &str,
-    slice: &[u8],
-    offset_bytes: u64,
-    total_bytes: u64,
-    truncated: bool,
-    inline_value: Option<Value>,
-) -> Result<(ResultContentEncoding, Value, usize, bool), StructuredMcpError> {
+fn classify_media_type(media_type: &str) -> (bool, bool) {
     let essence = media_type
         .split(';')
         .next()
@@ -1439,52 +1510,125 @@ fn encode_and_scrub_slice(
                 | "application/csv"
                 | "image/svg+xml"
         );
+    (is_json, is_text)
+}
 
-    if is_json && offset_bytes == 0 && !truncated {
-        let parsed = match inline_value {
-            Some(val) => val,
-            None => serde_json::from_slice::<Value>(slice).map_err(|_| {
-                StructuredMcpError::internal_execution_error(
-                    "JSON result payload could not be decoded.",
-                )
-            })?,
-        };
-        let scrubbed = crate::scrub_boundary_value_untruncated(&parsed)?;
-        return Ok((ResultContentEncoding::Json, scrubbed, slice.len(), false));
-    }
+/// Scrubs an entire textual document without tripping `privacy::scrub_text`'s
+/// 131,072-char single-call cap, then enforces boundary safety over the whole
+/// sanitized output BEFORE any pagination slicing occurs.
+fn scrub_full_text_document(full_text: &str) -> Result<String, StructuredMcpError> {
+    const PRIVACY_SINGLE_CALL_MAX_CHARS: usize = 131_072;
+    const LINE_BATCH_TARGET_CHARS: usize = 65_536;
 
-    if is_text {
-        // Align chunk end to a valid UTF-8 codepoint boundary when truncated so
-        // sequential offset pagination advances cleanly without losing bytes,
-        // and NEVER fall back from textual media types to unscrubbed Base64.
-        let aligned = if truncated {
-            trim_trailing_incomplete_utf8(slice)
-        } else {
-            slice
-        };
-        let effective_bytes = aligned.len();
-        let effective_truncated = offset_bytes
-            .saturating_add(u64::try_from(effective_bytes).unwrap_or(u64::MAX))
-            < total_bytes;
-        let text_owned = match std::str::from_utf8(aligned) {
-            Ok(valid) => valid.to_owned(),
-            Err(_) => String::from_utf8_lossy(aligned).into_owned(),
-        };
-        let scrubbed_text = privacy::scrub_text(&text_owned);
-        let candidate = Value::String(scrubbed_text);
-        let checked = crate::scrub_boundary_value_untruncated(&candidate)?;
-        return Ok((
-            ResultContentEncoding::Utf8,
-            checked,
-            effective_bytes,
-            effective_truncated,
+    let scrubbed = if full_text.chars().count() <= PRIVACY_SINGLE_CALL_MAX_CHARS {
+        privacy::scrub_text(full_text)
+    } else {
+        let mut out = String::with_capacity(full_text.len());
+        let mut batch = String::new();
+        let mut batch_chars = 0usize;
+        for line in full_text.split_inclusive('\n') {
+            let line_chars = line.chars().count();
+            if line_chars > PRIVACY_SINGLE_CALL_MAX_CHARS {
+                return Err(StructuredMcpError::quota_exceeded(
+                    "Textual result line exceeds maximum safe single-line scrub length.",
+                ));
+            }
+            if batch_chars > 0 && batch_chars + line_chars > LINE_BATCH_TARGET_CHARS {
+                out.push_str(&privacy::scrub_text(&batch));
+                batch.clear();
+                batch_chars = 0;
+            }
+            batch.push_str(line);
+            batch_chars += line_chars;
+        }
+        if !batch.is_empty() {
+            out.push_str(&privacy::scrub_text(&batch));
+        }
+        out
+    };
+
+    if !crate::is_safe_boundary_value(&Value::String(scrubbed.clone()), false, false, true) {
+        return Err(StructuredMcpError::permission_denied(
+            "MCP result payload contains unsafe boundary content that cannot be redacted.",
         ));
     }
+    Ok(scrubbed)
+}
 
+fn slice_utf8_at_char_boundaries(
+    text: &str,
+    offset_bytes: u64,
+    max_bytes: usize,
+) -> Result<(&str, u64, usize, bool), StructuredMcpError> {
+    let bytes = text.as_bytes();
+    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let mut start = usize::try_from(offset_bytes)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    while start < bytes.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = start.saturating_add(max_bytes).min(bytes.len());
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start && start < bytes.len() {
+        return Err(StructuredMcpError::invalid_param_range(
+            "max_bytes",
+            "max_bytes is smaller than the next UTF-8 character",
+        ));
+    }
+    let slice_str = &text[start..end];
+    let bytes_returned = slice_str.len();
+    let truncated = end < bytes.len();
+    Ok((slice_str, total_bytes, bytes_returned, truncated))
+}
+
+fn scrub_and_paginate_text_bytes(
+    is_json: bool,
+    full_bytes: &[u8],
+    offset_bytes: u64,
+    max_bytes: usize,
+) -> Result<(ResultContentEncoding, Value, u64, usize, bool), StructuredMcpError> {
+    if is_json {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(full_bytes) {
+            let scrubbed_val = crate::scrub_boundary_value_untruncated(&parsed)?;
+            let serialized = serde_json::to_string(&scrubbed_val).map_err(|_| {
+                StructuredMcpError::internal_execution_error(
+                    "Failed to serialize scrubbed JSON result.",
+                )
+            })?;
+            let total_bytes = u64::try_from(serialized.len()).unwrap_or(u64::MAX);
+            if offset_bytes == 0 && serialized.len() <= max_bytes {
+                return Ok((
+                    ResultContentEncoding::Json,
+                    scrubbed_val,
+                    total_bytes,
+                    serialized.len(),
+                    false,
+                ));
+            }
+            let (slice_str, total, returned, truncated) =
+                slice_utf8_at_char_boundaries(&serialized, offset_bytes, max_bytes)?;
+            return Ok((
+                ResultContentEncoding::Utf8,
+                Value::String(slice_str.to_owned()),
+                total,
+                returned,
+                truncated,
+            ));
+        }
+    }
+
+    let full_text = String::from_utf8_lossy(full_bytes);
+    let scrubbed_full = scrub_full_text_document(&full_text)?;
+    let (slice_str, total, returned, truncated) =
+        slice_utf8_at_char_boundaries(&scrubbed_full, offset_bytes, max_bytes)?;
     Ok((
-        ResultContentEncoding::Base64,
-        Value::String(encode_base64(slice)),
-        slice.len(),
+        ResultContentEncoding::Utf8,
+        Value::String(slice_str.to_owned()),
+        total,
+        returned,
         truncated,
     ))
 }
@@ -1827,7 +1971,9 @@ mod tests {
     use super::*;
     use crate::output_confinement::create_confined_output_file;
     use serde_json::json;
+    use std::fs;
     use std::io::Write;
+    use std::path::Path;
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2432,5 +2578,189 @@ mod tests {
                 .expect("complete sequential job");
             assert_eq!(snap.status, JobStatus::Succeeded);
         }
+    }
+
+    #[test]
+    fn text_file_is_scrubbed_before_offset_pagination_and_enforces_size_bound() {
+        let root = TempDirGuard::new("full_scrub_before_offset");
+        let registry = SessionJobRegistry::default();
+        let session = SessionId::generate();
+
+        // 1. Reading at `offset_bytes: 6` right after `token=` must NEVER leak the raw secret.
+        let marker = format!("{}={}", "token", "sample_secret_value");
+        let mut created = create_confined_output_file(root.path(), "creds.txt", &[".txt"])
+            .expect("create text file");
+        created
+            .file_mut()
+            .write_all(marker.as_bytes())
+            .expect("write marker");
+        let target = created.target().clone();
+        drop(created);
+
+        let payload = registry
+            .register_file_result(&session, &target, "text/plain", None)
+            .expect("register creds.txt");
+        let offset_res = registry.read_result(
+            &session,
+            &ReadResultRequest {
+                result_id: payload.result_id,
+                offset_bytes: 6,
+                max_bytes: Some(64),
+            },
+        );
+        match offset_res {
+            Ok(resp) => {
+                assert!(
+                    !resp.content.to_string().contains("sample_secret_value"),
+                    "secret value must never leak unredacted at offset 6"
+                );
+            }
+            Err(err) => {
+                assert_eq!(err.code, McpErrorCode::PermissionDenied);
+                assert!(!err.recoverable);
+                assert!(!err
+                    .to_json_value()
+                    .to_string()
+                    .contains("sample_secret_value"));
+            }
+        }
+
+        // 2. Scrubbable URL query credential read at offset past `?token=` must still be scrubbed.
+        let url_line = format!(
+            "https://example.invalid/f?{}={} safe_tail",
+            "token", "sample_secret_value"
+        );
+        let mut created_url =
+            create_confined_output_file(root.path(), "url.txt", &[".txt"]).expect("create url.txt");
+        created_url
+            .file_mut()
+            .write_all(url_line.as_bytes())
+            .expect("write url line");
+        let url_target = created_url.target().clone();
+        drop(created_url);
+
+        let url_payload = registry
+            .register_file_result(&session, &url_target, "text/plain", None)
+            .expect("register url.txt");
+        let url_read = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: url_payload.result_id,
+                    offset_bytes: 20,
+                    max_bytes: Some(64),
+                },
+            )
+            .expect("scrubbed url text reads cleanly");
+        assert_eq!(url_read.encoding, ResultContentEncoding::Utf8);
+        assert!(
+            !url_read.content.to_string().contains("sample_secret_value"),
+            "URL credential must be scrubbed over full text before slicing"
+        );
+
+        // 3. Textual file exceeding MAX_TEXT_SCRUB_FILE_BYTES fails closed with QuotaExceeded.
+        let mut created_huge = create_confined_output_file(root.path(), "huge.txt", &[".txt"])
+            .expect("create huge.txt");
+        let oversize = vec![b'a'; (MAX_TEXT_SCRUB_FILE_BYTES as usize) + 32];
+        created_huge
+            .file_mut()
+            .write_all(&oversize)
+            .expect("write huge text");
+        let huge_target = created_huge.target().clone();
+        drop(created_huge);
+
+        let huge_payload = registry
+            .register_file_result(&session, &huge_target, "text/plain", None)
+            .expect("register huge.txt");
+        let huge_err = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: huge_payload.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(64),
+                },
+            )
+            .expect_err("oversized textual file must fail closed rather than slicing unscrubbed");
+        assert_eq!(huge_err.code, McpErrorCode::QuotaExceeded);
+        assert!(!huge_err.recoverable);
+    }
+
+    #[test]
+    fn summary_metadata_is_scrubbed_and_validated_for_file_and_value_results() {
+        let root = TempDirGuard::new("summary_scrub");
+        let registry = SessionJobRegistry::default();
+        let session = SessionId::generate();
+
+        let sensitive_key = format!("{}_{}", "api", "key");
+        let secret_val = format!("{}_{}", "sample", "summary_val_99");
+        let mut summary_map = Map::new();
+        summary_map.insert(sensitive_key.clone(), Value::String(secret_val.clone()));
+        summary_map.insert("bands".into(), json!(2));
+        let sensitive_summary = Value::Object(summary_map);
+
+        // 1. Value-backed registration redacts sensitive summary key before storage.
+        let val_payload = registry
+            .register_value_result(
+                &session,
+                "stats.json",
+                "application/json",
+                json!({"ok": true}),
+                Some(sensitive_summary.clone()),
+            )
+            .expect("register value with redactable summary");
+        let stored_val_summary = val_payload.summary.expect("summary present");
+        assert_eq!(stored_val_summary[&sensitive_key], json!("[redacted]"));
+        assert_eq!(stored_val_summary["bands"], json!(2));
+        assert!(!stored_val_summary.to_string().contains(&secret_val));
+
+        let val_read = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: val_payload.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(1024),
+                },
+            )
+            .expect("read_result preserves redacted summary");
+        assert!(!val_read
+            .metadata
+            .summary
+            .expect("metadata summary")
+            .to_string()
+            .contains(&secret_val));
+
+        // 2. File-backed registration redacts sensitive summary key before storage.
+        let mut created = create_confined_output_file(root.path(), "out.json", &[".json"])
+            .expect("create out.json");
+        created
+            .file_mut()
+            .write_all(br#"{"bands":2}"#)
+            .expect("write out.json");
+        let target = created.target().clone();
+        drop(created);
+
+        let file_payload = registry
+            .register_file_result(
+                &session,
+                &target,
+                "application/json",
+                Some(sensitive_summary),
+            )
+            .expect("register file with redactable summary");
+        let stored_file_summary = file_payload.summary.expect("file summary present");
+        assert_eq!(stored_file_summary[&sensitive_key], json!("[redacted]"));
+        assert!(!stored_file_summary.to_string().contains(&secret_val));
+
+        // 3. Unredactable summary (raw Bearer marker in value) fails closed on registration.
+        let unsafe_summary = json!({
+            "note": format!("{} {}", "Bearer", "sample_unredactable_99")
+        });
+        let err = registry
+            .register_file_result(&session, &target, "application/json", Some(unsafe_summary))
+            .expect_err("unredactable summary must fail closed");
+        assert_eq!(err.code, McpErrorCode::PermissionDenied);
+        assert!(!err.recoverable);
     }
 }

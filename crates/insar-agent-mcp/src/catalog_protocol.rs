@@ -3078,4 +3078,195 @@ mod tests {
         validate_params_against_schema(&nullable_schema, &json!({"opt_id": null}))
             .expect("nullable required property must accept null");
     }
+
+    #[tokio::test]
+    async fn sensitive_summary_metadata_is_redacted_across_execute_job_and_read_result() {
+        let root = TempDirGuard::new("summary_e2e");
+        let jobs = Arc::new(SessionJobRegistry::default());
+        let mut dispatcher =
+            CatalogDispatcher::new(1, Arc::clone(&jobs), Some(root.path().to_path_buf()));
+
+        let sensitive_key = format!("{}_{}", "api", "key");
+        let secret_val = format!("{}_{}", "sample", "e2e_summary_secret");
+        let sync_key = sensitive_key.clone();
+        let sync_val = secret_val.clone();
+
+        dispatcher.register_tool(
+            CatalogToolSchema {
+                ok: true,
+                tool_id: "insar.sync_summary".into(),
+                pack_id: None,
+                title: "Sync Summary".into(),
+                group: "geo_compute".into(),
+                version: "1.0.0".into(),
+                execution_mode: ExecutionMode::SyncRead,
+                tier: CatalogToolTier::Read,
+                required_permissions: vec!["data.read".into()],
+                result_handle_params: vec![],
+                output_confinement: None,
+                input_schema: json!({"type": "object", "additionalProperties": false}),
+                output_schema: None,
+                summary: "Returns sync result with sensitive summary.".into(),
+            },
+            Duration::from_secs(5),
+            Arc::new(move |_ctx| {
+                let k = sync_key.clone();
+                let v = sync_val.clone();
+                Box::pin(async move {
+                    let mut m = serde_json::Map::new();
+                    m.insert(k, Value::String(v));
+                    m.insert("ok_count".into(), json!(3));
+                    Ok(ToolExecutionOutput::Value {
+                        label: "sync.json".into(),
+                        media_type: "application/json".into(),
+                        value: json!({"ok": true}),
+                        summary: Some(Value::Object(m)),
+                    })
+                })
+            }),
+        );
+
+        let async_key = sensitive_key.clone();
+        let async_val = secret_val.clone();
+        dispatcher.register_tool(
+            CatalogToolSchema {
+                ok: true,
+                tool_id: "insar.async_file_summary".into(),
+                pack_id: None,
+                title: "Async File Summary".into(),
+                group: "geo_compute".into(),
+                version: "1.0.0".into(),
+                execution_mode: ExecutionMode::AsyncJob,
+                tier: CatalogToolTier::Confirm,
+                required_permissions: vec!["task.commit".into()],
+                result_handle_params: vec![],
+                output_confinement: Some(OutputConfinementSpec {
+                    requires_output_name: true,
+                    allowed_extensions: vec![".json".into()],
+                }),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["output_name"],
+                    "properties": {
+                        "output_name": { "type": "string", "minLength": 1 }
+                    }
+                }),
+                output_schema: None,
+                summary: "Writes file with sensitive summary.".into(),
+            },
+            Duration::from_secs(5),
+            Arc::new(move |ctx| {
+                let k = async_key.clone();
+                let v = async_val.clone();
+                Box::pin(async move {
+                    let target = ctx.confined_output.ok_or_else(|| {
+                        StructuredMcpError::internal_execution_error("missing target")
+                    })?;
+                    let mut f = target.create_new_file()?;
+                    f.write_all(br#"{"status":"done"}"#).map_err(|_| {
+                        StructuredMcpError::internal_execution_error("write failed")
+                    })?;
+                    let mut m = serde_json::Map::new();
+                    m.insert(k, Value::String(v));
+                    Ok(ToolExecutionOutput::File {
+                        target,
+                        media_type: "application/json".into(),
+                        summary: Some(Value::Object(m)),
+                    })
+                })
+            }),
+        );
+
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+
+        // 1. Sync value-backed execute + read_result must redact summary.
+        let sync_exec = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "execute",
+                &json!({"tool_id": "insar.sync_summary", "params": {}}),
+                &cancel,
+            )
+            .await
+            .expect("sync execute");
+        assert!(!sync_exec.to_string().contains(&secret_val));
+        assert_eq!(
+            sync_exec["result"]["summary"][&sensitive_key],
+            json!("[redacted]")
+        );
+        let sync_res_id = sync_exec["result"]["result_id"]
+            .as_str()
+            .expect("sync result_id");
+        let sync_read = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "read_result",
+                &json!({"result_id": sync_res_id}),
+                &cancel,
+            )
+            .await
+            .expect("sync read_result");
+        assert!(!sync_read.to_string().contains(&secret_val));
+        assert_eq!(
+            sync_read["metadata"]["summary"][&sensitive_key],
+            json!("[redacted]")
+        );
+
+        // 2. Async file-backed execute -> job -> read_result must redact summary.
+        let async_exec = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "execute",
+                &json!({
+                    "tool_id": "insar.async_file_summary",
+                    "params": {"output_name": "summary_test.json"}
+                }),
+                &cancel,
+            )
+            .await
+            .expect("async execute");
+        let job_id = async_exec["job_id"].as_str().expect("job_id").to_owned();
+        let mut done_snap = None;
+        for _ in 0..40 {
+            let snap = dispatcher
+                .dispatch_meta_tool(
+                    &session,
+                    "job",
+                    &json!({"job_id": job_id, "action": "result"}),
+                    &cancel,
+                )
+                .await
+                .expect("poll job");
+            if snap["status"] == json!("succeeded") {
+                done_snap = Some(snap);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = done_snap.expect("async job succeeded");
+        assert!(!snap.to_string().contains(&secret_val));
+        assert_eq!(
+            snap["result"]["summary"][&sensitive_key],
+            json!("[redacted]")
+        );
+        let file_res_id = snap["result"]["result_id"]
+            .as_str()
+            .expect("file result_id");
+        let file_read = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "read_result",
+                &json!({"result_id": file_res_id}),
+                &cancel,
+            )
+            .await
+            .expect("file read_result");
+        assert!(!file_read.to_string().contains(&secret_val));
+        assert_eq!(
+            file_read["metadata"]["summary"][&sensitive_key],
+            json!("[redacted]")
+        );
+    }
 }

@@ -6,7 +6,7 @@
 //! new output files atomically with `create_new(true)` (plus `O_NOFOLLOW` on
 //! Unix) so existing files are never clobbered.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,24 @@ use crate::recoverable_error::StructuredMcpError;
 /// Maximum UTF-8 byte length permitted for an `output_name` argument.
 pub const MAX_OUTPUT_NAME_BYTES: usize = 128;
 
+/// Verified identity of a canonical session output root directory.
+///
+/// On Unix, pins the root directory's `(st_dev, st_ino)` so subsequent
+/// `openat`-anchored operations detect ancestor directory swaps even if an
+/// attacker substitutes a real directory with the same path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootDirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
 /// Verified output destination strictly confined to a canonical session output root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfinedOutputTarget {
     canonical_root: PathBuf,
+    root_identity: RootDirIdentity,
     relative_name: String,
     target_path: PathBuf,
 }
@@ -26,6 +40,10 @@ pub struct ConfinedOutputTarget {
 impl ConfinedOutputTarget {
     pub fn canonical_root(&self) -> &Path {
         &self.canonical_root
+    }
+
+    pub(crate) fn root_identity(&self) -> RootDirIdentity {
+        self.root_identity
     }
 
     pub fn relative_name(&self) -> &str {
@@ -38,50 +56,25 @@ impl ConfinedOutputTarget {
 
     /// Atomically creates a brand-new output file at this confined target.
     ///
-    /// Uses `OpenOptions::create_new(true)` (and `O_NOFOLLOW` on Unix) so
-    /// existing files are never truncated or overwritten and symlinks cannot be
-    /// followed during creation.
+    /// On Unix, anchors creation directly to a verified directory descriptor
+    /// (`openat` with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) after
+    /// verifying full non-symlink ancestry and matching `(st_dev, st_ino)`.
+    /// On Windows, re-verifies every ancestor component for symlinks and NTFS
+    /// reparse points and confirms canonical path stability before and after
+    /// `create_new(true)`.
     pub fn create_new_file(&self) -> Result<File, StructuredMcpError> {
-        verify_canonical_root_live(&self.canonical_root)?;
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            create_new_file_unix(
+                &self.canonical_root,
+                self.root_identity,
+                &self.relative_name,
+            )
         }
-
-        let file = match opts.open(&self.target_path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                // On Unix, O_CREAT | O_EXCL | O_NOFOLLOW yields EEXIST even when
-                // the existing entry is a symlink; classify symlinks distinctly.
-                if fs::symlink_metadata(&self.target_path)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    return Err(StructuredMcpError::output_path_confined(
-                        "Target output path is a symlink and cannot be written.",
-                    ));
-                }
-                return Err(StructuredMcpError::output_file_exists(&self.relative_name));
-            }
-            Err(err) => {
-                #[cfg(unix)]
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    return Err(StructuredMcpError::output_path_confined(
-                        "Target output path involves a symlink and cannot be written.",
-                    ));
-                }
-                let _ = err;
-                return Err(StructuredMcpError::output_path_confined(
-                    "Unable to create confined output file.",
-                ));
-            }
-        };
-
-        verify_opened_regular_file(&file, &self.target_path)?;
-        Ok(file)
+        #[cfg(not(unix))]
+        {
+            create_new_file_non_unix(&self.canonical_root, &self.relative_name, &self.target_path)
+        }
     }
 }
 
@@ -250,7 +243,7 @@ pub fn verify_session_output_root(
             "Session output root does not exist or cannot be inspected.",
         )
     })?;
-    if root_meta.file_type().is_symlink() {
+    if root_meta.file_type().is_symlink() || is_reparse_point(&root_meta) {
         return Err(StructuredMcpError::output_path_confined(
             "Session output root must not be a symlink.",
         ));
@@ -261,7 +254,7 @@ pub fn verify_session_output_root(
         ));
     }
 
-    // Verify every existing ancestor of the provided root is non-symlink.
+    // Verify every existing ancestor of the provided root is non-symlink/non-reparse.
     let mut cursor = session_output_root.parent();
     while let Some(ancestor) = cursor {
         if !ancestor.as_os_str().is_empty() {
@@ -270,7 +263,9 @@ pub fn verify_session_output_root(
                     "Unable to inspect ancestor of session output root.",
                 )
             })?;
-            if meta.file_type().is_symlink() && !is_allowed_os_root_symlink(ancestor) {
+            if (meta.file_type().is_symlink() || is_reparse_point(&meta))
+                && !is_allowed_os_root_symlink(ancestor)
+            {
                 return Err(StructuredMcpError::output_path_confined(
                     "Session output root contains a symlink ancestor component.",
                 ));
@@ -298,6 +293,7 @@ pub fn resolve_confined_output_path(
 ) -> Result<ConfinedOutputTarget, StructuredMcpError> {
     let validated_name = validate_output_name(output_name, allowed_extensions)?;
     let canonical_root = verify_session_output_root(session_output_root)?;
+    let root_identity = capture_root_identity(&canonical_root)?;
     let target_path = canonical_root.join(&validated_name);
 
     if target_path.parent() != Some(canonical_root.as_path()) {
@@ -307,7 +303,7 @@ pub fn resolve_confined_output_path(
     }
 
     match fs::symlink_metadata(&target_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
             return Err(StructuredMcpError::output_path_confined(
                 "Target output path is a symlink.",
             ));
@@ -325,6 +321,7 @@ pub fn resolve_confined_output_path(
 
     Ok(ConfinedOutputTarget {
         canonical_root,
+        root_identity,
         relative_name: validated_name,
         target_path,
     })
@@ -344,8 +341,27 @@ pub fn create_confined_output_file(
     Ok(ConfinedOutputFile { target, file })
 }
 
+/// Opens an existing confined regular file strictly anchored to `canonical_root`
+/// (verifying full non-symlink ancestry and matching root identity before open).
+pub(crate) fn open_confined_file_readonly(
+    canonical_root: &Path,
+    relative_name: &str,
+    expected_identity: Option<RootDirIdentity>,
+) -> Result<File, StructuredMcpError> {
+    let validated_name = validate_output_name(relative_name, &[])?;
+    #[cfg(unix)]
+    {
+        open_confined_file_readonly_unix(canonical_root, &validated_name, expected_identity)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_identity;
+        open_confined_file_readonly_non_unix(canonical_root, &validated_name)
+    }
+}
+
 /// Re-verifies an existing confined file inside `session_output_root` before
-/// reading (blocking symlinks, directory swaps, or escapes).
+/// reading (blocking symlinks, reparse points, directory swaps, or escapes).
 pub fn verify_confined_existing_file(
     session_output_root: &Path,
     relative_name: &str,
@@ -359,7 +375,7 @@ pub fn verify_confined_existing_file(
             "Confined result file does not exist or cannot be inspected.",
         )
     })?;
-    if lmeta.file_type().is_symlink() {
+    if lmeta.file_type().is_symlink() || is_reparse_point(&lmeta) {
         return Err(StructuredMcpError::output_path_confined(
             "Confined result file was replaced by a symlink.",
         ));
@@ -384,6 +400,29 @@ pub fn verify_confined_existing_file(
     Ok(canonical_target)
 }
 
+fn capture_root_identity(canonical_root: &Path) -> Result<RootDirIdentity, StructuredMcpError> {
+    let meta = fs::symlink_metadata(canonical_root).map_err(|_| {
+        StructuredMcpError::output_path_confined("Session output root is no longer accessible.")
+    })?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
+        return Err(StructuredMcpError::output_path_confined(
+            "Session output root is no longer a regular directory.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(RootDirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(RootDirIdentity {})
+    }
+}
+
 fn verify_canonical_ancestors_no_symlinks(canonical_path: &Path) -> Result<(), StructuredMcpError> {
     let mut cursor = Some(canonical_path);
     while let Some(path) = cursor {
@@ -393,7 +432,7 @@ fn verify_canonical_ancestors_no_symlinks(canonical_path: &Path) -> Result<(), S
                     "Unable to verify canonical ancestor metadata.",
                 )
             })?;
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(StructuredMcpError::output_path_confined(
                     "Canonical session output root contains a symlink component.",
                 ));
@@ -405,18 +444,318 @@ fn verify_canonical_ancestors_no_symlinks(canonical_path: &Path) -> Result<(), S
 }
 
 fn verify_canonical_root_live(canonical_root: &Path) -> Result<(), StructuredMcpError> {
+    verify_canonical_ancestors_no_symlinks(canonical_root)?;
     let meta = fs::symlink_metadata(canonical_root).map_err(|_| {
         StructuredMcpError::output_path_confined("Session output root is no longer accessible.")
     })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
         return Err(StructuredMcpError::output_path_confined(
             "Session output root is no longer a regular directory.",
+        ));
+    }
+    let resolved = fs::canonicalize(canonical_root).map_err(|_| {
+        StructuredMcpError::output_path_confined("Failed to re-canonicalize session output root.")
+    })?;
+    if resolved != canonical_root {
+        return Err(StructuredMcpError::output_path_confined(
+            "Session output root canonical path changed.",
         ));
     }
     Ok(())
 }
 
-fn verify_opened_regular_file(file: &File, target_path: &Path) -> Result<(), StructuredMcpError> {
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+    // `st_dev` / `st_ino` widths vary across macOS (`i32`/`u64`) and Linux (`u64`/`u64`).
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+#[cfg(unix)]
+fn open_verified_root_dir_fd(
+    canonical_root: &Path,
+    expected_identity: Option<RootDirIdentity>,
+) -> Result<std::os::fd::OwnedFd, StructuredMcpError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    verify_canonical_ancestors_no_symlinks(canonical_root)?;
+    let c_root = CString::new(canonical_root.as_os_str().as_bytes()).map_err(|_| {
+        StructuredMcpError::output_path_confined("Session output root contains an interior NUL.")
+    })?;
+
+    // SAFETY: `c_root` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+    // refuses symlinks and non-directories atomically in the kernel.
+    let raw_fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(StructuredMcpError::output_path_confined(
+            "Unable to open verified session output root directory.",
+        ));
+    }
+    // SAFETY: `raw_fd >= 0` was just returned exclusively by `libc::open`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a valid open descriptor and `st` points to writable `libc::stat`.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(StructuredMcpError::output_path_confined(
+            "Unable to inspect opened session output root descriptor.",
+        ));
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(StructuredMcpError::output_path_confined(
+            "Opened session output root descriptor is not a directory.",
+        ));
+    }
+    let (opened_dev, opened_ino) = stat_dev_ino(&st);
+    if let Some(expected) = expected_identity {
+        if opened_dev != expected.dev || opened_ino != expected.ino {
+            return Err(StructuredMcpError::output_path_confined(
+                "Session output root directory identity changed after verification.",
+            ));
+        }
+    }
+
+    // Re-verify full ancestor chain and root identity after open so any swap
+    // racing with `open` is caught before any `openat` executes.
+    verify_canonical_ancestors_no_symlinks(canonical_root)?;
+    let live_meta = fs::symlink_metadata(canonical_root).map_err(|_| {
+        StructuredMcpError::output_path_confined("Session output root is no longer accessible.")
+    })?;
+    if live_meta.file_type().is_symlink()
+        || !live_meta.is_dir()
+        || live_meta.dev() != opened_dev
+        || live_meta.ino() != opened_ino
+    {
+        return Err(StructuredMcpError::output_path_confined(
+            "Session output root changed while verifying directory descriptor.",
+        ));
+    }
+
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn verify_fd_matches_dir_leaf(
+    dir_fd: std::os::fd::RawFd,
+    c_leaf: &std::ffi::CString,
+    file: &File,
+) -> Result<(), StructuredMcpError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file_meta = file.metadata().map_err(|_| {
+        StructuredMcpError::output_path_confined("Unable to inspect opened file metadata.")
+    })?;
+    if !file_meta.is_file() {
+        return Err(StructuredMcpError::output_path_confined(
+            "Opened output target is not a regular file.",
+        ));
+    }
+
+    let mut leaf_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open directory fd, `c_leaf` is NUL-terminated, and
+    // `AT_SYMLINK_NOFOLLOW` inspects the directory entry itself without following symlinks.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_leaf.as_ptr(),
+            leaf_st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(StructuredMcpError::output_path_confined(
+            "Unable to verify confined leaf metadata in directory descriptor.",
+        ));
+    }
+    // SAFETY: `fstatat` succeeded and initialized `leaf_st`.
+    let leaf_st = unsafe { leaf_st.assume_init() };
+    if (leaf_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(StructuredMcpError::output_path_confined(
+            "Confined leaf resolved to a symlink or non-regular file.",
+        ));
+    }
+    let (leaf_dev, leaf_ino) = stat_dev_ino(&leaf_st);
+    if file_meta.dev() != leaf_dev || file_meta.ino() != leaf_ino {
+        return Err(StructuredMcpError::output_path_confined(
+            "Confined file identity changed during open.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_new_file_unix(
+    canonical_root: &Path,
+    root_identity: RootDirIdentity,
+    relative_name: &str,
+) -> Result<File, StructuredMcpError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let dir_fd = open_verified_root_dir_fd(canonical_root, Some(root_identity))?;
+    let c_leaf = CString::new(relative_name.as_bytes()).map_err(|_| {
+        StructuredMcpError::invalid_output_name("output_name contains an interior NUL byte.")
+    })?;
+
+    // SAFETY: `dir_fd` is a verified open directory descriptor, `c_leaf` is a validated
+    // single filename component with no slashes or NULs, and mode is passed as `c_uint`
+    // for C variadic promotion parity on both macOS and Linux.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        let os_err = io::Error::last_os_error();
+        if os_err.raw_os_error() == Some(libc::EEXIST) {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: inspect existing leaf entry anchored to `dir_fd` without following symlinks.
+            let stat_rc = unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if stat_rc == 0 {
+                // SAFETY: `fstatat` succeeded.
+                let st = unsafe { st.assume_init() };
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return Err(StructuredMcpError::output_path_confined(
+                        "Target output path is a symlink and cannot be written.",
+                    ));
+                }
+            }
+            return Err(StructuredMcpError::output_file_exists(relative_name));
+        }
+        if os_err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(StructuredMcpError::output_path_confined(
+                "Target output path involves a symlink and cannot be written.",
+            ));
+        }
+        return Err(StructuredMcpError::output_path_confined(
+            "Unable to create confined output file.",
+        ));
+    }
+
+    // SAFETY: `raw_fd >= 0` was just returned exclusively by `libc::openat`.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    verify_fd_matches_dir_leaf(dir_fd.as_raw_fd(), &c_leaf, &file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_confined_file_readonly_unix(
+    canonical_root: &Path,
+    validated_name: &str,
+    expected_identity: Option<RootDirIdentity>,
+) -> Result<File, StructuredMcpError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let dir_fd = open_verified_root_dir_fd(canonical_root, expected_identity)?;
+    let c_leaf = CString::new(validated_name.as_bytes()).map_err(|_| {
+        StructuredMcpError::output_path_confined("Result filename contains an interior NUL byte.")
+    })?;
+
+    // SAFETY: `dir_fd` is a verified open directory descriptor and `c_leaf` is a validated
+    // single filename component. `O_NOFOLLOW | O_CLOEXEC` refuses symlinks atomically.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(StructuredMcpError::output_path_confined(
+            "Unable to open confined result file without following symlinks.",
+        ));
+    }
+    // SAFETY: `raw_fd >= 0` was just returned exclusively by `libc::openat`.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    verify_fd_matches_dir_leaf(dir_fd.as_raw_fd(), &c_leaf, &file)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn create_new_file_non_unix(
+    canonical_root: &Path,
+    relative_name: &str,
+    target_path: &Path,
+) -> Result<File, StructuredMcpError> {
+    use std::fs::OpenOptions;
+
+    verify_canonical_root_live(canonical_root)?;
+    let file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(target_path)
+                .is_ok_and(|meta| meta.file_type().is_symlink() || is_reparse_point(&meta))
+            {
+                return Err(StructuredMcpError::output_path_confined(
+                    "Target output path is a symlink or reparse point and cannot be written.",
+                ));
+            }
+            return Err(StructuredMcpError::output_file_exists(relative_name));
+        }
+        Err(_) => {
+            return Err(StructuredMcpError::output_path_confined(
+                "Unable to create confined output file.",
+            ));
+        }
+    };
+
+    verify_canonical_root_live(canonical_root)?;
+    verify_opened_regular_file_non_unix(&file, target_path)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_confined_file_readonly_non_unix(
+    canonical_root: &Path,
+    validated_name: &str,
+) -> Result<File, StructuredMcpError> {
+    use std::fs::OpenOptions;
+
+    verify_canonical_root_live(canonical_root)?;
+    let canonical_file = verify_confined_existing_file(canonical_root, validated_name)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .open(&canonical_file)
+        .map_err(|_| {
+            StructuredMcpError::output_path_confined(
+                "Unable to open confined result file without following symlinks.",
+            )
+        })?;
+    verify_canonical_root_live(canonical_root)?;
+    verify_opened_regular_file_non_unix(&file, &canonical_file)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn verify_opened_regular_file_non_unix(
+    file: &File,
+    target_path: &Path,
+) -> Result<(), StructuredMcpError> {
     let file_meta = file.metadata().map_err(|_| {
         StructuredMcpError::output_path_confined("Unable to inspect opened output file metadata.")
     })?;
@@ -428,21 +767,24 @@ fn verify_opened_regular_file(file: &File, target_path: &Path) -> Result<(), Str
     let lmeta = fs::symlink_metadata(target_path).map_err(|_| {
         StructuredMcpError::output_path_confined("Unable to verify output file path metadata.")
     })?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+    if lmeta.file_type().is_symlink() || is_reparse_point(&lmeta) || !lmeta.is_file() {
         return Err(StructuredMcpError::output_path_confined(
-            "Output target resolved to a symlink or non-regular file.",
+            "Output target resolved to a symlink, reparse point, or non-regular file.",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file_meta.dev() != lmeta.dev() || file_meta.ino() != lmeta.ino() {
-            return Err(StructuredMcpError::output_path_confined(
-                "Output file inode changed during open.",
-            ));
-        }
-    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -721,5 +1063,63 @@ mod tests {
                 .expect_err("swapped symlink must be rejected");
             assert_eq!(err.code, McpErrorCode::OutputPathConfined);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_directory_symlink_swap_is_blocked_before_create_and_read() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempDirGuard::new("ancestor_swap_base");
+        let outside = TempDirGuard::new("ancestor_swap_outside");
+
+        let real_parent = base.path().join("parent");
+        let real_session = real_parent.join("session");
+        fs::create_dir_all(&real_session).expect("create real session dir");
+
+        let evil_parent = outside.path().join("evil_parent");
+        let evil_session = evil_parent.join("session");
+        fs::create_dir_all(&evil_session).expect("create evil session dir");
+
+        // Resolve target while ancestry is clean.
+        let target = resolve_confined_output_path(&real_session, "escaped.json", &[".json"])
+            .expect("resolve confined target");
+
+        // Seed an existing valid file before the swap to also test anchored read rejection.
+        let mut seeded = create_confined_output_file(&real_session, "existing.json", &[".json"])
+            .expect("create seeded file");
+        seeded
+            .file_mut()
+            .write_all(br#"{"legit":true}"#)
+            .expect("write seeded");
+        let seeded_target = seeded.target().clone();
+        drop(seeded);
+
+        // Place a decoy with the same filename in the outside directory.
+        fs::write(evil_session.join("existing.json"), br#"{"decoy":true}"#).expect("write decoy");
+
+        // Swap the ancestor `/base/parent` to a symlink pointing to `/outside/evil_parent`.
+        let moved_parent = base.path().join("parent_moved");
+        fs::rename(&real_parent, &moved_parent).expect("move original parent");
+        symlink(&evil_parent, &real_parent).expect("swap ancestor symlink");
+
+        // 1. `create_new_file` MUST fail closed and MUST NOT create any file outside.
+        let create_err = target
+            .create_new_file()
+            .expect_err("ancestor symlink swap must block create_new_file");
+        assert_eq!(create_err.code, McpErrorCode::OutputPathConfined);
+        assert!(
+            !evil_session.join("escaped.json").exists(),
+            "no file may be created inside redirected outside directory"
+        );
+
+        // 2. `open_confined_file_readonly` MUST also fail closed on ancestor swap.
+        let read_err = open_confined_file_readonly(
+            seeded_target.canonical_root(),
+            seeded_target.relative_name(),
+            Some(seeded_target.root_identity()),
+        )
+        .expect_err("ancestor symlink swap must block anchored readonly open");
+        assert_eq!(read_err.code, McpErrorCode::OutputPathConfined);
     }
 }
