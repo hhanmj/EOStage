@@ -232,7 +232,7 @@ export function buildInsarMapOverlayFromResult(
       overview.stats?.applied_max_velocity_std_mm_yr != null &&
       Number.isFinite(overview.stats.applied_max_velocity_std_mm_yr)
         ? overview.stats.applied_max_velocity_std_mm_yr
-        : 15.0,
+        : 0.0,
     vabsOverrideMmYr:
       overview.stats?.vabs_override_mm_yr != null &&
       Number.isFinite(overview.stats.vabs_override_mm_yr) &&

@@ -298,10 +298,12 @@ impl ModelRoute {
                         .expect("known JSON object")
                         .insert("stream_options".into(), json!({"include_usage": true}));
                 }
-                if let Some(ref cache_key) = self.prompt_cache_key {
-                    obj.as_object_mut()
-                        .expect("known JSON object")
-                        .insert("prompt_cache_key".into(), json!(cache_key));
+                if self.should_emit_prompt_cache_key() {
+                    if let Some(ref cache_key) = self.prompt_cache_key {
+                        obj.as_object_mut()
+                            .expect("known JSON object")
+                            .insert("prompt_cache_key".into(), json!(cache_key));
+                    }
                 }
                 (self.endpoint.url("chat/completions")?, obj)
             }
@@ -325,10 +327,12 @@ impl ModelRoute {
                         .expect("known JSON object")
                         .insert("store".into(), json!(false));
                 }
-                if let Some(ref cache_key) = self.prompt_cache_key {
-                    body.as_object_mut()
-                        .expect("known JSON object")
-                        .insert("prompt_cache_key".into(), json!(cache_key));
+                if self.should_emit_prompt_cache_key() {
+                    if let Some(ref cache_key) = self.prompt_cache_key {
+                        body.as_object_mut()
+                            .expect("known JSON object")
+                            .insert("prompt_cache_key".into(), json!(cache_key));
+                    }
                 }
                 if !instructions.trim().is_empty() {
                     body.as_object_mut()
@@ -672,12 +676,62 @@ impl ModelRoute {
                     && !is_explicit_non_reasoning_responses_model(&self.model)))
     }
 
+    /// Returns true only when the endpoint and model are known to accept
+    /// OpenAI's `prompt_cache_key` request field. Official EOStage proxy hosts,
+    /// preview/flash proxy models, and generic third-party ChatCompletions
+    /// gateways omit `prompt_cache_key` proactively to prevent HTTP 400.
+    fn should_emit_prompt_cache_key(&self) -> bool {
+        if self.prompt_cache_key.is_none() {
+            return false;
+        }
+        if is_eostage_official_endpoint_url(&self.endpoint.base)
+            || is_proxy_or_flash_model_id(&self.model)
+        {
+            return false;
+        }
+        match self.endpoint.protocol {
+            Protocol::ChatCompletions => {
+                is_openai_direct_endpoint_url(&self.endpoint.base)
+                    || is_loopback_endpoint_url(&self.endpoint.base)
+            }
+            Protocol::Responses => true,
+            Protocol::AnthropicMessages => true,
+            Protocol::GoogleGemini => false,
+        }
+    }
+
+    /// Safe outbound output-token cap. Model catalogs (such as `/eostage/v1/models`)
+    /// may advertise theoretical 128k–196k output windows that upstream proxy
+    /// gateways reject with HTTP 400 when sent verbatim in `max_tokens`.
+    fn effective_configured_output_tokens(&self) -> Option<u64> {
+        const CONSERVATIVE_PROXY_MAX_OUTPUT_TOKENS: u64 = 8_192;
+        const SAFE_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS: u64 = 16_384;
+        let raw = self.max_output_tokens?;
+        let ceiling = if is_eostage_official_endpoint_url(&self.endpoint.base)
+            || is_proxy_or_flash_model_id(&self.model)
+        {
+            match self.endpoint.protocol {
+                Protocol::ChatCompletions | Protocol::Responses => {
+                    CONSERVATIVE_PROXY_MAX_OUTPUT_TOKENS
+                }
+                Protocol::AnthropicMessages | Protocol::GoogleGemini => 131_072,
+            }
+        } else if self.endpoint.protocol == Protocol::ChatCompletions
+            && !is_openai_direct_endpoint_url(&self.endpoint.base)
+        {
+            SAFE_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS
+        } else {
+            131_072
+        };
+        Some(raw.clamp(1, ceiling))
+    }
+
     /// Token budget and reasoning switch; the table is on [`ReasoningMode`].
     fn apply_generation_options(&self, body: &mut Value) {
         let object = body.as_object_mut().expect("known JSON object");
         let family = ModelFamily::of(&self.model);
         let off = self.sends_reasoning_switch();
-        let configured_output = self.max_output_tokens.map(|v| v.clamp(1, 131072));
+        let configured_output = self.effective_configured_output_tokens();
         match self.endpoint.protocol {
             Protocol::ChatCompletions => {
                 if family == ModelFamily::Glm {
@@ -1088,12 +1142,28 @@ impl ModelClient {
                             detail.as_deref().unwrap_or("")
                         )
                         .to_ascii_lowercase();
+                        let opaque_param_reject = status == 400
+                            && (diag_lower.contains("parameter rejected")
+                                || diag_lower.contains("upstream_chat_parameter_rejected"));
                         if status == 400
                             && effective_route.endpoint.protocol == Protocol::ChatCompletions
                             && !effective_route.omit_stream_options
-                            && diag_lower.contains("stream_options")
+                            && (diag_lower.contains("stream_options") || opaque_param_reject)
                         {
                             effective_route.omit_stream_options = true;
+                            option_fallbacks += 1;
+                            continue;
+                        }
+                        if status == 400
+                            && effective_route.endpoint.protocol == Protocol::ChatCompletions
+                            && effective_route
+                                .effective_configured_output_tokens()
+                                .is_some_and(|v| v > 4_096)
+                            && (diag_lower.contains("max_tokens")
+                                || diag_lower.contains("max_output_tokens")
+                                || opaque_param_reject)
+                        {
+                            effective_route.max_output_tokens = Some(4_096);
                             option_fallbacks += 1;
                             continue;
                         }
@@ -1113,6 +1183,7 @@ impl ModelClient {
                             }
                         }
                         let cache_key_diag = diag_lower.contains("prompt_cache_key")
+                            || opaque_param_reject
                             || (status == 400
                                 && !effective_route.sends_reasoning_switch()
                                 && (diag_lower.contains("unknown field")
@@ -1122,7 +1193,7 @@ impl ModelClient {
                         if matches!(
                             effective_route.endpoint.protocol,
                             Protocol::ChatCompletions | Protocol::Responses
-                        ) && effective_route.prompt_cache_key.is_some()
+                        ) && effective_route.should_emit_prompt_cache_key()
                             && !(effective_route.endpoint.protocol == Protocol::Responses
                                 && is_codex_endpoint_url(&effective_route.endpoint.base))
                             && cache_key_diag
@@ -1530,9 +1601,96 @@ fn pre_stream_transient_retry_delay(
         .map(Duration::from_millis)
 }
 
+fn normalized_endpoint_host(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn is_eostage_official_endpoint_url(url: &Url) -> bool {
+    normalized_endpoint_host(url).is_some_and(|host| {
+        host == "eostage.org" || host == "api.eostage.org" || host.ends_with(".eostage.org")
+    })
+}
+
+fn is_openai_direct_endpoint_url(url: &Url) -> bool {
+    normalized_endpoint_host(url).is_some_and(|host| {
+        host == "api.openai.com"
+            || host == "chatgpt.com"
+            || host == "chat.openai.com"
+            || host.ends_with(".openai.azure.com")
+    })
+}
+
+fn is_loopback_endpoint_url(url: &Url) -> bool {
+    normalized_endpoint_host(url)
+        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+fn is_proxy_or_flash_model_id(model: &str) -> bool {
+    let leaf = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    leaf.starts_with("neohorse-")
+        || leaf.starts_with("xing")
+        || leaf.contains("-flash")
+        || leaf.ends_with("flash")
+}
+
+fn sanitize_trace_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    // Never emit credential-like prefixes even if mislabeled as traceId.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("sk_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("eyj")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn append_trace_id(detail: Option<String>, trace_id: Option<String>) -> Option<String> {
+    match (detail, trace_id) {
+        (Some(d), Some(tid)) => {
+            if d.contains(&tid) {
+                Some(d)
+            } else {
+                Some(crate::sanitize_diagnostic_text(&format!(
+                    "{d} [traceId: {tid}]"
+                )))
+            }
+        }
+        (None, Some(tid)) => Some(format!("[traceId: {tid}]")),
+        (d, None) => d,
+    }
+}
+
 async fn extract_http_error_diagnostic(
     response: reqwest::Response,
 ) -> (Option<String>, Option<String>) {
+    let header_trace_id = ["x-trace-id", "x-request-id", "request-id"]
+        .iter()
+        .find_map(|name| {
+            response
+                .headers()
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_trace_id)
+        });
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(Ok(chunk)) = stream.next().await {
@@ -1547,7 +1705,7 @@ async fn extract_http_error_diagnostic(
         }
     }
     if bytes.is_empty() {
-        return (None, None);
+        return (None, append_trace_id(None, header_trace_id));
     }
     let text = String::from_utf8_lossy(&bytes);
     if let Ok(val) = serde_json::from_str::<Value>(&text) {
@@ -1570,10 +1728,22 @@ async fn extract_http_error_diagnostic(
             .or_else(|| err_obj.as_str())
             .map(crate::sanitize_diagnostic_text)
             .filter(|s| !s.is_empty());
-        return (code, detail);
+        let body_trace_id = err_obj["traceId"]
+            .as_str()
+            .or_else(|| err_obj["trace_id"].as_str())
+            .or_else(|| err_obj["requestId"].as_str())
+            .or_else(|| err_obj["request_id"].as_str())
+            .or_else(|| root["traceId"].as_str())
+            .or_else(|| root["trace_id"].as_str())
+            .or_else(|| root["requestId"].as_str())
+            .or_else(|| root["request_id"].as_str())
+            .and_then(sanitize_trace_id);
+        let trace_id = body_trace_id.or(header_trace_id);
+        return (code, append_trace_id(detail, trace_id));
     }
     let clean = crate::sanitize_diagnostic_text(text.trim());
-    (None, (!clean.is_empty()).then_some(clean))
+    let detail = (!clean.is_empty()).then_some(clean);
+    (None, append_trace_id(detail, header_trace_id))
 }
 
 fn map_transport_error(error: reqwest::Error, stage: &str) -> ModelError {

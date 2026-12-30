@@ -5243,7 +5243,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       requestedMapDisplayRef.current = {
         colormap: normalizeVelocityColormap(layer.colormap),
         minSpatialCoh: layer.minSpatialCoh ?? 0.4,
-        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
+        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 0.0,
         vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
         stretchMode: layer.stretchMode ?? (layer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
         vminOverrideMmYr: layer.vminMmYr ?? null,
@@ -5404,7 +5404,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const latestOpts = requestedMapDisplayRef.current ?? {
           colormap: normalizeVelocityColormap(snapshotLayer.colormap),
           minSpatialCoh: snapshotLayer.minSpatialCoh ?? 0.4,
-          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
+          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 0.0,
           vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
           stretchMode: snapshotLayer.stretchMode ?? (snapshotLayer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
           vminOverrideMmYr: snapshotLayer.vminMmYr ?? null,
@@ -5507,7 +5507,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const baseReq = requestedMapDisplayRef.current ?? {
         colormap: normalizeVelocityColormap(snapshot.colormap),
         minSpatialCoh: snapshot.minSpatialCoh ?? 0.4,
-        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 15.0,
+        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 0.0,
         vabsOverrideMmYr: snapshot.vabsOverrideMmYr ?? null,
         stretchMode: snapshot.stretchMode ?? (snapshot.vabsOverrideMmYr != null ? "symmetric" : "auto"),
         vminOverrideMmYr: snapshot.vminMmYr ?? null,
