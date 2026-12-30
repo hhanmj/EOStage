@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, FolderPlus, Layers } from "lucide-react";
+import { ArrowRight, FolderOpen, FolderPlus, Layers, Loader2 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { isTauriDesktopHost, type SceneRow } from "@/lib/bridge";
+import { isTauriDesktopHost, pickDirectory, pickOpenFile, type SceneRow } from "@/lib/bridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import {
@@ -41,9 +41,12 @@ import {
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import {
+  inferInsarWorkflowFamily,
   InsarWorkbenchTopbar,
   type InsarWorkbenchBackgroundJobStatus,
+  type InsarWorkflowFamily,
 } from "./InsarWorkbenchTopbar";
+import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
@@ -136,6 +139,12 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestPrepareWorkspace?: (stackId: string) => void;
   onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
+  onOpenLocalHyp3DinsarPair?: (inputPath: string) => void | Promise<void>;
+  openingLocalHyp3Pair?: boolean;
+  activeDinsarPair?: Hyp3DinsarPairResult | null;
+  onReopenActiveDinsarMap?: () => void;
+  workflowFamily?: InsarWorkflowFamily;
+  onChangeWorkflowFamily?: (family: InsarWorkflowFamily) => void;
   backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
   onCloudJobsNodeActiveChange?: (selected: boolean) => void;
 }
@@ -204,6 +213,12 @@ export function InsarStandardWorkbenchView({
   onRequestPrepareWorkspace,
   onRequestPushToMap,
   onPushLocalBurstToMap,
+  onOpenLocalHyp3DinsarPair,
+  openingLocalHyp3Pair = false,
+  activeDinsarPair = null,
+  onReopenActiveDinsarMap,
+  workflowFamily,
+  onChangeWorkflowFamily,
   backgroundJobStatus = null,
   onCloudJobsNodeActiveChange,
 }: InsarStandardWorkbenchViewProps) {
@@ -246,6 +261,8 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
+  const [dinsarImportOpen, setDinsarImportOpen] = useState(false);
+  const [dinsarImportPath, setDinsarImportPath] = useState("");
   const [burstPreflightBusyByProject, setBurstPreflightBusyByProject] = useState<
     Record<string, boolean>
   >({});
@@ -273,6 +290,7 @@ export function InsarStandardWorkbenchView({
   const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
   const lastHydratedKeyRef = useRef<string | null>(null);
+  const lastSyncedFamilyKeyRef = useRef<string | null>(null);
 
   const invalidateSbasPreflight = useCallback((projectId: string) => {
     sbasPreflightGenByProjectRef.current[projectId] =
@@ -289,6 +307,11 @@ export function InsarStandardWorkbenchView({
       setInspection(next);
       onActiveProjectChange?.(next);
       if (next) {
+        const familyKey = `${next.manifest.project_id}::${next.manifest.active_recipe_id}`;
+        if (familyKey !== lastSyncedFamilyKeyRef.current) {
+          lastSyncedFamilyKeyRef.current = familyKey;
+          onChangeWorkflowFamily?.(inferInsarWorkflowFamily(next.manifest.active_recipe_id));
+        }
         onSyncEffectiveParams?.(next.effective_params);
         if (resetNode) {
           setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
@@ -318,10 +341,11 @@ export function InsarStandardWorkbenchView({
         }
       } else if (lastHydratedKeyRef.current !== null) {
         lastHydratedKeyRef.current = null;
+        lastSyncedFamilyKeyRef.current = null;
         onHydrateWorkspace?.(null, null);
       }
     },
-    [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
+    [onActiveProjectChange, onChangeWorkflowFamily, onHydrateWorkspace, onSyncEffectiveParams],
   );
 
   // Mutual exclusion with right assistant drawer on <1440px viewports (including 1080x760),
@@ -481,6 +505,7 @@ export function InsarStandardWorkbenchView({
           active_recipe_id: recipeId,
         });
         applyInspection(next, true);
+        onChangeWorkflowFamily?.(inferInsarWorkflowFamily(next.manifest.active_recipe_id));
       } catch (err) {
         emitTopToast({
           tone: "danger",
@@ -1263,7 +1288,9 @@ export function InsarStandardWorkbenchView({
     );
   }, [activeRecipe, selectedNodeId]);
 
-  const isCloudJobsNodeSelected = activeNode?.node_id === "l2_hyp3_cloud_jobs";
+  const isCloudJobsNodeSelected =
+    activeNode?.node_id === "l2_hyp3_cloud_jobs" ||
+    activeNode?.node_id === "l2_hyp3_single_pair";
   useEffect(() => {
     onCloudJobsNodeActiveChange?.(active && isCloudJobsNodeSelected);
     return () => {
@@ -1425,6 +1452,7 @@ export function InsarStandardWorkbenchView({
 
   const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
   const isSop02Local = inspection?.manifest.active_recipe_id === "sop_02_local_sbas";
+  const isSop05Hyp3Dinsar = inspection?.manifest.active_recipe_id === "sop_05_hyp3_dinsar";
   const hasBoundBurstInputs = Boolean(
     inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
       inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
@@ -1466,18 +1494,20 @@ export function InsarStandardWorkbenchView({
       canRunSop02L3Mintpy,
   );
 
-  const canRunCurrentPipeline = isSop01Local
-    ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
-    : isSop02Local
-      ? Boolean(inspection) &&
-        !activeSbasRunning &&
-        pipelineState !== "running" &&
-        (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
-      : Boolean(inspection) &&
-        inspection?.recipe.engine_support_state === "executable" &&
-        mintpyReady &&
-        hasBoundSource &&
-        pipelineState !== "running";
+  const canRunCurrentPipeline = isSop05Hyp3Dinsar
+    ? false
+    : isSop01Local
+      ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
+      : isSop02Local
+        ? Boolean(inspection) &&
+          !activeSbasRunning &&
+          pipelineState !== "running" &&
+          (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
+        : Boolean(inspection) &&
+          inspection?.recipe.engine_support_state === "executable" &&
+          mintpyReady &&
+          hasBoundSource &&
+          pipelineState !== "running";
 
   const selectedEngineOption = activeRecipe?.allowed_l2_engines.find(
     (o) => o.engine === (inspection?.manifest.active_l2_engine ?? activeRecipe.default_l2_engine),
@@ -1763,6 +1793,8 @@ export function InsarStandardWorkbenchView({
         onChangeViewMode={(mode) => {
           if (mode === "classic_steps") onSwitchToClassicStep();
         }}
+        workflowFamily={workflowFamily}
+        onChangeWorkflowFamily={onChangeWorkflowFamily}
         earthdataReady={earthdataReady}
         creditsSummary={creditsSummary}
         mintpyReady={mintpyReady}
@@ -1790,9 +1822,10 @@ export function InsarStandardWorkbenchView({
               ? activeSbasRunning || pipelineState === "running"
               : pipelineState === "running"
         }
-        canCancelPipeline={!isSop01Local}
+        canCancelPipeline={!isSop01Local && !isSop05Hyp3Dinsar}
+        hideRunPipelineButton={isSop05Hyp3Dinsar}
         onRunPipeline={() => {
-          if (!inspection) return;
+          if (!inspection || isSop05Hyp3Dinsar) return;
           if (isSop01Local && inspection.manifest.local_burst_inputs) {
             void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
             return;
@@ -1917,6 +1950,17 @@ export function InsarStandardWorkbenchView({
                   <FolderPlus className="h-3.5 w-3.5 shrink-0" />
                   <span>{t("panels.insarWorkbench.createAdoptProject")}</span>
                 </button>
+                {onOpenLocalHyp3DinsarPair && (
+                  <button
+                    type="button"
+                    data-testid="insar-open-hyp3-pair-btn"
+                    onClick={() => setDinsarImportOpen((prev) => !prev)}
+                    className="eo-settings-btn-secondary h-8 px-3.5 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t("panels.hyp3.openLocalHyp3PairBtn")}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="insar-empty-open-steps-btn"
@@ -1927,6 +1971,70 @@ export function InsarStandardWorkbenchView({
                   <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                 </button>
               </div>
+              {dinsarImportOpen && onOpenLocalHyp3DinsarPair && (
+                <div
+                  data-testid="insar-open-hyp3-pair-panel"
+                  className="mt-4 rounded-sp-md border border-sp-line bg-sp-canvas p-3 text-left space-y-2"
+                >
+                  <input
+                    type="text"
+                    data-testid="insar-open-hyp3-pair-input"
+                    value={dinsarImportPath}
+                    onChange={(e) => setDinsarImportPath(e.target.value)}
+                    placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="insar-open-hyp3-pair-browse-folder-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
+                          if (picked?.ok && picked.path) {
+                            setDinsarImportPath(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="insar-open-hyp3-pair-browse-zip-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickOpenFile(
+                            t("panels.hyp3.openLocalHyp3PairBtn"),
+                            ["zip"],
+                          );
+                          if (picked?.ok && picked.path) {
+                            setDinsarImportPath(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="insar-open-hyp3-pair-submit-btn"
+                      disabled={openingLocalHyp3Pair || !dinsarImportPath.trim()}
+                      onClick={() => void onOpenLocalHyp3DinsarPair(dinsarImportPath.trim())}
+                      className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
+                    >
+                      {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </main>
         ) : (
@@ -1996,6 +2104,10 @@ export function InsarStandardWorkbenchView({
             projectAoiBbox={inspection?.manifest.aoi_summary?.bbox_wgs84 ?? null}
             activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
             remoteComputeBinding={inspection?.manifest.remote_compute_binding ?? null}
+            onOpenLocalHyp3DinsarPair={onOpenLocalHyp3DinsarPair}
+            openingLocalHyp3Pair={openingLocalHyp3Pair}
+            activeDinsarPair={activeDinsarPair}
+            onReopenActiveDinsarMap={onReopenActiveDinsarMap}
             onRemotePullbackComplete={(receipt: RemotePullbackLandReceipt) => {
               if (activeProjectId) {
                 void inspectInsarProject({ project_id: activeProjectId })
@@ -2103,6 +2215,10 @@ export function InsarStandardWorkbenchView({
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
             onInterpretResults={onInterpretResults}
             onPushToMap={isSop01Local ? handlePushLocalBurstOverlay : onRequestPushToMap}
+            activeDinsarPair={activeDinsarPair}
+            onOpenLocalHyp3DinsarPair={onOpenLocalHyp3DinsarPair}
+            openingLocalHyp3Pair={openingLocalHyp3Pair}
+            onReopenActiveDinsarMap={onReopenActiveDinsarMap}
           />
         </div>
           </>

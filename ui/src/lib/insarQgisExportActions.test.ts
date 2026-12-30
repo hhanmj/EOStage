@@ -251,4 +251,74 @@ describe("insarQgisExportActions", () => {
       /absolute path/,
     );
   });
+
+  it("allows hyp3_dinsar QGIS export from any sub-layer (los_displacement, wrapped_phase, coherence) and passes wrapped_phase_tif", async () => {
+    for (const activeKind of ["los_displacement", "wrapped_phase", "coherence"] as const) {
+      const calls: Array<Record<string, unknown>> = [];
+      const hyp3DinsarLayer: InsarMapOverlayLayer = {
+        ...makeLocalBurstLayer({
+          id: "insar-hyp3-dinsar:dingri",
+          stackId: "dingri_20250101_20250113",
+          title: "2025-01-01 → 2025-01-13 (DESCENDING)",
+          workspaceDir: "/data/projects/dingri_dinsar",
+          dinsarWorkspaceDir: "/data/projects/dingri_dinsar",
+          deformationTifPath: "/data/projects/dingri_dinsar/los_displacement_mm.tif",
+          wrappedPhaseTifPath: "/data/projects/dingri_dinsar/wrapped_phase_rad.tif",
+          coherenceTifPath: "/data/projects/dingri_dinsar/coherence.tif",
+          layerKind: activeKind,
+          dinsarActiveLayerKind: activeKind,
+          colormap: activeKind === "wrapped_phase" ? "romaO" : activeKind === "coherence" ? "grayC" : "vik",
+          unit: activeKind === "wrapped_phase" ? "rad" : activeKind === "coherence" ? "" : "mm",
+          p98AbsMmYr: activeKind === "wrapped_phase" ? Math.PI : activeKind === "coherence" ? 1.0 : 420.0,
+          dinsarStats: { display_vabs_mm: 420.0 },
+          referenceLat: 28.51,
+          referenceLon: 87.62,
+          provenance: {
+            stackName: "dingri_20250101_20250113",
+            sourceKind: "hyp3_dinsar",
+            engine: "ASF HyP3",
+            engineVersion: null,
+            gdalVersion: null,
+            algorithm: "2-Pass D-InSAR",
+            deramp: null,
+            troposphere: null,
+            topographicResidual: null,
+            activeVelocityFile: "/data/projects/dingri_dinsar/los_displacement_mm.tif",
+            timeseriesBaseSha8: null,
+            createdAt: "2026-12-30T00:00:00Z",
+          },
+        }),
+      };
+
+      assert.equal(canExportInsarQgisBundle(hyp3DinsarLayer), true, `sub-layer ${activeKind} must allow QGIS export`);
+
+      await exportInsarQgisBundle({
+        layer: hyp3DinsarLayer,
+        invoker: async <T,>(_cmd, payload) => {
+          calls.push(payload?.request as Record<string, unknown>);
+          return {
+            package_dir: "/data/projects/dingri_dinsar/exports/dingri_qgis",
+            qgz_path: "/data/projects/dingri_dinsar/exports/dingri_qgis/dingri.qgz",
+            deformation_layer_rel: "layers/los_displacement_mm.tif",
+            deformation_qml_rel: "layers/los_displacement_mm.qml",
+            deformation_v_min: -420,
+            deformation_v_max: 420,
+            colormap_id: "vik",
+            blend_mode: 1,
+            included_layers: ["los_displacement_mm", "coherence", "wrapped_phase_rad", "reference_point"],
+          } as unknown as T;
+        },
+      });
+
+      assert.equal(calls.length, 1);
+      const req = calls[0];
+      assert.equal(req.deformation_tif, "/data/projects/dingri_dinsar/los_displacement_mm.tif");
+      assert.equal(req.deformation_kind, "los_displacement_mm");
+      assert.equal(req.coherence_tif, "/data/projects/dingri_dinsar/coherence.tif");
+      assert.equal(req.wrapped_phase_tif, "/data/projects/dingri_dinsar/wrapped_phase_rad.tif");
+      assert.equal(req.wrapped_phase_colormap_id, "romaO");
+      assert.equal(req.deformation_v_max, 420);
+      assert.deepEqual(req.reference_lat_lon, [28.51, 87.62]);
+    }
+  });
 });

@@ -137,6 +137,21 @@ const sampleRecipes: InsarSopRecipe[] = [
     engine_support_state: "executable",
     nodes: [],
   },
+  {
+    recipe_id: "sop_05_hyp3_dinsar",
+    label_key: "panels.insarSop.sop05Label",
+    description_key: "panels.insarSop.sop05Desc",
+    default_l2_engine: "hyp3_cloud",
+    allowed_l2_engines: [
+      {
+        engine: "hyp3_cloud",
+        label_key: "panels.insarSop.engineHyp3Cloud",
+        support_state: "executable",
+      },
+    ],
+    engine_support_state: "executable",
+    nodes: [],
+  },
 ];
 
 test("default workbench mode displays Beta badge and persists dismissible notice across mode switches and remounts", async () => {
@@ -236,17 +251,19 @@ test("SOP recipe dropdown sorts HyP3 + MintPy first with clear readiness tier la
 
     fireEvent.click(view.getByTestId("insar-sop-select"));
     const options = view.getAllByRole("option");
-    assert.equal(options.length, 4);
-    assert.ok(options[0].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
-    assert.ok(!options[0].textContent?.includes("SOP-03"));
+    assert.equal(options.length, 5);
+    assert.ok(options[0].textContent?.includes("D-InSAR · 云端 HyP3 单景对差分"));
     assert.ok(options[0].textContent?.includes("推荐"));
-    assert.ok(options[0].textContent?.includes("Beta"));
     assert.ok(options[1].textContent?.includes("本地双景 DInSAR 差分"));
     assert.ok(options[1].textContent?.includes("实验性"));
-    assert.ok(options[2].textContent?.includes("本地多景 SBAS 时序"));
-    assert.ok(options[2].textContent?.includes("实验性"));
-    assert.ok(options[3].textContent?.includes("外部干涉栈 / 时序导入"));
-    assert.ok(options[3].textContent?.includes("进阶"));
+    assert.ok(options[2].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
+    assert.ok(!options[2].textContent?.includes("SOP-03"));
+    assert.ok(options[2].textContent?.includes("推荐"));
+    assert.ok(options[2].textContent?.includes("Beta"));
+    assert.ok(options[3].textContent?.includes("本地多景 SBAS 时序"));
+    assert.ok(options[3].textContent?.includes("实验性"));
+    assert.ok(options[4].textContent?.includes("外部干涉栈 / 时序导入"));
+    assert.ok(options[4].textContent?.includes("进阶"));
   } finally {
     cleanup();
   }
@@ -757,16 +774,18 @@ test("R1 P2-1 & P2-2: initial focusTabRequest preserves batchName and InsarAsset
     );
     fireEvent.click(explorerView.getByTestId("insar-project-initial-sop-select"));
     const options = explorerView.getAllByRole("option");
-    assert.equal(options.length, 4);
-    assert.ok(options[0].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
-    assert.ok(!options[0].textContent?.includes("SOP-03"));
+    assert.equal(options.length, 5);
+    assert.ok(options[0].textContent?.includes("D-InSAR · 云端 HyP3 单景对差分"));
     assert.ok(options[0].textContent?.includes("推荐"));
     assert.ok(options[1].textContent?.includes("本地双景 DInSAR 差分"));
     assert.ok(options[1].textContent?.includes("实验性"));
-    assert.ok(options[2].textContent?.includes("本地多景 SBAS 时序"));
-    assert.ok(options[2].textContent?.includes("实验性"));
-    assert.ok(options[3].textContent?.includes("外部干涉栈 / 时序导入"));
-    assert.ok(options[3].textContent?.includes("进阶"));
+    assert.ok(options[2].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
+    assert.ok(!options[2].textContent?.includes("SOP-03"));
+    assert.ok(options[2].textContent?.includes("推荐"));
+    assert.ok(options[3].textContent?.includes("本地多景 SBAS 时序"));
+    assert.ok(options[3].textContent?.includes("实验性"));
+    assert.ok(options[4].textContent?.includes("外部干涉栈 / 时序导入"));
+    assert.ok(options[4].textContent?.includes("进阶"));
   } finally {
     cleanup();
     setHyp3TestAdapter(null);

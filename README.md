@@ -16,7 +16,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" height="20" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Platforms-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-2563eb.svg" alt="Platforms: macOS Apple Silicon | Windows x64" height="20" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Platforms-macOS%20Apple%20Silicon%20%7C%20Windows%20x64%20%7C%20Linux%20x86__64-2563eb.svg" alt="Platforms: macOS Apple Silicon | Windows x64 | Linux x86_64" height="20" /></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%202-0f766e.svg" alt="Built with Rust + Tauri 2" height="20" /></a>
   <a href="#why-eostage"><img src="https://img.shields.io/badge/UI-zh--CN%20%7C%20en%20%7C%20ja-475569.svg" alt="UI Languages: zh-CN | en | ja" height="20" /></a>
   <img src="https://img.shields.io/badge/Status-beta-orange.svg" alt="Status: beta" height="20" />
@@ -61,9 +61,10 @@ Describe your region and goal in plain language: GeoAgent searches datasets, orc
 
 ## Features
 
-### Unified 2D/3D MapLibre GL Engine & Offline Local Layers
+### Multi-Source Map Workbench, Scientific Basemaps & Offline Local Layers
 
 - Switch seamlessly between a **2D flat map** and an interactive **3D globe** inside a single open-source **MapLibre GL** engine, with automatic North-Up bearing/pitch reset when returning to 2D, a conditional 3D compass, and a high-contrast hollow AOI overlay layered above raster previews and below scene extents.
+- **Multi-source result tabs & simultaneous map overlays:** Compare multiple satellite search batches side by side with per-batch grouping/filter memory, active native orbit colors, non-colliding dashed background overlays, **6 keyless scientific basemaps** (ArcGIS Hillshade / Dark Hillshade / Light Gray / Dark Gray / Ocean & EOX Black Marble) plus **Tianditu global boundary (`ibo_w`)**, and seamless per-channel proxy Smart Split.
 - Define an AOI via administrative region lookup (including fast local Chinese administrative lookup and hardened >2,048-vertex topology validation), interactive drawing, or local vector import with multi-feature selection.
 - **Offline local vector & raster drag-and-drop:** Drop `GeoJSON`, `KML`, `KMZ`, `Shapefile (.shp/.zip)`, `GeoTIFF`, and `PMTiles` directly onto the map canvas for zero-upload local rendering, unified layer stacking, AOI binding, or GeoAgent reference cards.
 - Browse **Esri Wayback historical imagery timelines** alongside **USGS Declassified KeyHole (CORONA / KH-7 / KH-9)** archives, and organize results by **Flat / Frame / Track** with group-level map visibility toggles.
@@ -122,10 +123,16 @@ Describe your region and goal in plain language: GeoAgent searches datasets, orc
 - Discover Copernicus DEM (GLO-30 / GLO-90), NASADEM, SRTM, ALOS World 3D, FABDEM, ASTER GDEM v3, GEM-15 (15m DTM/DSM), and NISAR Ref DEM in one place.
 - Convert orthometric heights (`EGM96` / `EGM2008`) to WGS84 ellipsoidal heights using the audited native GDAL/PROJ runtime and vertical grids staged locally.
 
-### GeoAgent & Extension Hub
+### InSAR Processing (Beta)
 
-- **Cleaner reasoning & citations:** Multi-step thoughts and tool calls collapse into a structured reasoning trace tree, while web citations condense into compact `SourceLedger` pills backed by controlled `web_search` / `web_fetch` with pre-DNS IP pinning SSRF protection.
-- **Split-map workspace isolation:** GeoAgent search results, GEE cloud layers, swipe comparisons, and turn rollbacks stay strictly isolated from your manual Map Workbench, with explicit one-click sync when you want to hand results over.
+- **Cloud ASF HyP3 + Local MintPy SBAS Closed Loop:** Submit on-demand Sentinel-1 interferograms to ASF HyP3 from your selected search results, track background jobs, prepare aligned interferogram stacks, and run local MintPy SBAS time-series inversion across 6 study-area presets with physical QC guardrails.
+- **Scientific Visualization & Interoperability:** Render deformation velocity with **19 Fabio Crameri v8.0.1 zero-anchored perceptual colormaps**, inspect interactive single-pixel displacement time series on the map, consult the built-in AI diagnosis assistant, and export self-contained **QGIS `.qgz/.qml`** project bundles.
+
+### Agent 2.0, Code Runner & Local Extensibility
+
+- **Multi-workspace project isolation:** Organize projects with isolated writable `Zone-W` workspaces and read-only `Zone-R` source mounts, an editable local Python / GEE **Code Runner**, **35+ built-in Earth-observation skills**, and one-click **PROV-O / STAC** lineage provenance export.
+- **Local ACP & zero-config MCP bridge:** Connect local ACP CLI agents (**Gemini CLI**, **Claude Code**, **Codex CLI**, **OpenCode**) directly inside EOStage, or expose **10 tiered remote-sensing MCP tools** (read, workspace-disclose, and confirmation-gated execution/download) via the bundled loopback `mcp-bridge` to 5 external clients (Claude Desktop, Cursor, Gemini CLI, Codex, and Claude Code).
+- **Cleaner reasoning & split-map isolation:** Multi-step thoughts and tool calls collapse into a structured work timeline, web citations condense into compact `SourceLedger` pills backed by controlled `web_search` / `web_fetch` with pre-DNS IP pinning SSRF protection, and GeoAgent split-map layers stay strictly isolated from your manual workbench until you choose to sync.
 
 <p align="center">
   <a href="docs/assets/agent-split.webp">
@@ -156,10 +163,10 @@ Describe your region and goal in plain language: GeoAgent searches datasets, orc
 
 ### Native In-App Auto-Updates & Privacy by Default
 
-- **Built-in auto-updates:** Automatic update checks with SHA-256 package verification and one-click in-app updates on macOS and Windows.
+- **Built-in auto-updates:** Automatic update checks with Ed25519 signed manifests + SHA-256 package verification and one-click in-app updates on macOS and Windows (release-page download link on Linux).
 - **Zero telemetry:** No install IDs, device fingerprints, startup pings, or background usage tracking.
-- **Local-only credentials:** Provider accounts and API tokens stay strictly on your machine (`Windows Credential Manager` with SHA-256 chunk manifests on Windows; `0600` private vault on macOS) and never pass through EOStage servers.
-- **Direct traffic:** Requests go only to your chosen data providers, GEE endpoints, or your own configured LLM API, with per-channel proxy routing and one-click proxy retry.
+- **Local-only credentials:** Provider accounts and API tokens stay strictly on your machine — **macOS Keychain / `0600` AES-256-GCM encrypted vault**, **Windows Credential Manager** (with SHA-256 chunk manifests), and **Linux `org.freedesktop.secrets` Secret Service** with local `0600` AES-256-GCM encrypted vault fallback — and never pass through EOStage servers.
+- **Direct traffic:** Requests go only to your chosen data providers, GEE endpoints, or your own configured LLM API, with per-channel proxy Smart Split routing and one-click proxy retry.
 
 ## Data Sources
 
@@ -187,13 +194,14 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydro
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via staged native GDAL/PROJ runtime
 - [x] **GeoAgent & Extension Hub:** collapsible reasoning trace tree, compact `SourceLedger` citation pills, split-map workspace isolation, controlled web search/fetch with SSRF protection, GEE cloud workflows, skills, MCP connectors, and `.zip` plugins
 - [x] **In-app auto-updates** with SHA-256 verification on macOS and Windows
-- [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
+- [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows, macOS & Linux)
 - [x] **New data sources:** SWOT L2 Hydrology (NASA PO.DAAC), OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
+- [x] **InSAR processing & deformation viewer (Beta):** cloud ASF HyP3 on-demand interferometry, local MintPy SBAS time-series inversion, Crameri v8.0.1 zero-anchored colormaps, interactive pixel time-series probe, AI diagnosis assistant, and QGIS `.qgz/.qml` export
+- [x] **STAC / PROV-O provenance export:** one-click W3C PROV-O & STAC 1.0.0 lineage bundle export alongside multi-workspace project isolation
+- [x] **Linux `x86_64` desktop packages:** prebuilt `.AppImage` and `.deb` packages (Ubuntu 22.04+ / `glibc >= 2.35`)
 - [ ] **Remaining next-generation data sources:** ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
-- [ ] **InSAR processing & deformation viewer:** cloud ASF HyP3 on-demand interferometry and local MintPy velocity / point time-series map overlay *(in progress)*
 - [ ] **3D satellite orbit situational stage:** live orbit tracks, solar terminator, and historical extent timeline *(in progress; unified 2D/3D MapLibre GL globe with terrain and North-Up reset shipped)*
-- [ ] **Local asset library & reproducible bundles:** AOI-based local inventory with STAC / RO-Crate provenance export
-- [ ] **Linux desktop support** and prebuilt packages
+- [ ] **AOI-based local asset inventory & RO-Crate archive bundles**
 
 ## Quick Start
 
@@ -202,6 +210,12 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydro
 | **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 | **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 | **Linux** | `x86_64` (`.AppImage` / `.deb`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+
+> [!NOTE]
+> **InSAR Processing (Beta) Prerequisites:** Cloud interferometry requires a free NASA Earthdata account (subject to ASF HyP3 monthly quota). Local SBAS time-series inversion requires a local Conda / Mamba / Pixi environment with `mintpy` installed (`conda create -n mintpy -c conda-forge mintpy`). Local single- and multi-subswath Burst L2 processing is experimental.
+
+> [!NOTE]
+> **Linux `x86_64` Notes:** Supports Ubuntu 22.04+ / Debian 12+ (`glibc >= 2.35`, `libwebkit2gtk-4.1-0`). For clipboard path/file actions, install `wl-clipboard` (Wayland) or `xclip` (X11). The optional Native GIS (GDAL/PROJ) one-click extension package currently ships for macOS Apple Silicon and Windows x64 (Linux support coming next).
 
 > If no prebuilt binary is posted for the latest commit, follow [Build from Source](#build-from-source) below.
 

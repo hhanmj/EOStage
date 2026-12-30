@@ -20,6 +20,8 @@ export interface InsarWorkflowStepperProps {
   stackCount: number;
   pipelineState: string | null;
   hasResults: boolean;
+  /** When true (single-pair D-InSAR), Step 04 shows Skipped and Step 05 unlocks without MintPy. */
+  dinsarSinglePairMode?: boolean;
 }
 
 interface StepItem {
@@ -35,6 +37,7 @@ interface StepItem {
   done: boolean;
   prereqMissing: boolean;
   prereqTag: string | null;
+  skipped?: boolean;
 }
 
 /**
@@ -59,6 +62,7 @@ export function InsarWorkflowStepper({
   stackCount,
   pipelineState,
   hasResults,
+  dinsarSinglePairMode = false,
 }: InsarWorkflowStepperProps) {
   const { t } = useI18n();
 
@@ -99,17 +103,23 @@ export function InsarWorkflowStepper({
       key: "04",
       labelKey: "panels.hyp3.workflowStep04Title",
       testId: "insar-module-04-btn",
-      badge:
-        pipelineState === "running"
+      badge: dinsarSinglePairMode
+        ? t("panels.hyp3.step04SkippedSinglePair")
+        : pipelineState === "running"
           ? t("panels.hyp3.pipelineStatusRunning")
           : pipelineState === "failed"
             ? t("panels.hyp3.pipelineStatusFailed")
             : pipelineState === "cancelled"
               ? t("panels.hyp3.pipelineStatusCancelled")
               : null,
-      done: pipelineState === "completed",
-      prereqMissing: !mintpyReady,
-      prereqTag: !mintpyReady ? t("panels.hyp3.prereqNeedMintpyTag") : null,
+      done: !dinsarSinglePairMode && pipelineState === "completed",
+      skipped: dinsarSinglePairMode,
+      prereqMissing: dinsarSinglePairMode ? false : !mintpyReady,
+      prereqTag: dinsarSinglePairMode
+        ? null
+        : !mintpyReady
+          ? t("panels.hyp3.prereqNeedMintpyTag")
+          : null,
     },
     {
       key: "05",
@@ -117,12 +127,16 @@ export function InsarWorkflowStepper({
       testId: "insar-module-05-btn",
       badge: null,
       done: hasResults,
-      prereqMissing: !mintpyReady || !hasResults,
-      prereqTag: !mintpyReady
-        ? t("panels.hyp3.prereqNeedMintpyTag")
-        : !hasResults
+      prereqMissing: dinsarSinglePairMode ? !hasResults : !mintpyReady || !hasResults,
+      prereqTag: dinsarSinglePairMode
+        ? !hasResults
           ? t("panels.hyp3.prereqNeedRunTag")
-          : null,
+          : null
+        : !mintpyReady
+          ? t("panels.hyp3.prereqNeedMintpyTag")
+          : !hasResults
+            ? t("panels.hyp3.prereqNeedRunTag")
+            : null,
     },
   ];
 
@@ -155,6 +169,7 @@ export function InsarWorkflowStepper({
                 type="button"
                 aria-current={isActive ? "step" : undefined}
                 data-active={isActive}
+                data-skipped={step.skipped ? "true" : undefined}
                 data-prereq-missing={step.prereqMissing ? "true" : undefined}
                 data-testid={step.testId}
                 onClick={() => onSelectModule(step.key)}

@@ -688,7 +688,7 @@ fn write_atomic_bytes(target: &Path, payload: &[u8]) -> Result<(), ShellError> {
         .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("原子替换文件失败: {e}")))
 }
 
-fn write_atomic_json<T: Serialize>(target: &Path, val: &T) -> Result<(), ShellError> {
+pub(crate) fn write_atomic_json<T: Serialize>(target: &Path, val: &T) -> Result<(), ShellError> {
     let data = serde_json::to_vec_pretty(val)
         .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("序列化 JSON 失败: {e}")))?;
     write_atomic_bytes(target, &data)
@@ -703,7 +703,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn materialize_colormap_ssot(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+pub(crate) fn materialize_colormap_ssot(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
     let desired = insar_colormap::CRAMERI_V801_JSON.as_bytes();
     let mut hasher = Sha256::new();
     hasher.update(desired);
@@ -722,7 +722,7 @@ fn materialize_colormap_ssot(app_data_dir: &Path) -> Result<PathBuf, ShellError>
     Ok(target)
 }
 
-fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+pub(crate) fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
     let _ = materialize_colormap_ssot(app_data_dir)?;
     let mut hasher = Sha256::new();
     hasher.update(WORKER_PY.as_bytes());
@@ -1082,7 +1082,7 @@ fn attach_opera_earthdata_env(
     Ok(guard)
 }
 
-fn configure_isolated_conda_command(
+pub(crate) fn configure_isolated_conda_command(
     cmd: &mut Command,
     env_prefix: &Path,
     python_path: &Path,

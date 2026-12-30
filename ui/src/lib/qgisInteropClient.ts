@@ -35,6 +35,8 @@ export interface QgisExportRequest {
   deformation_v_max?: number;
   colormap_id?: string;
   coherence_tif?: string;
+  wrapped_phase_tif?: string | null;
+  wrapped_phase_colormap_id?: string | null;
   mdow_hillshade_tif?: string;
   reference_lat_lon?: [number, number];
   reference_point_geojson?: string;

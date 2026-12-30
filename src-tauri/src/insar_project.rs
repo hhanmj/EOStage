@@ -90,6 +90,8 @@ pub enum InsarSopRecipeId {
         alias = "sop04_external_timeseries"
     )]
     Sop04ExternalTimeseries,
+    #[serde(rename = "sop_05_hyp3_dinsar", alias = "sop05_hyp3_dinsar")]
+    Sop05Hyp3Dinsar,
 }
 
 impl InsarSopRecipeId {
@@ -99,6 +101,7 @@ impl InsarSopRecipeId {
             Self::Sop02LocalSbas => "sop_02_local_sbas",
             Self::Sop03Hyp3MintpySbas => "sop_03_hyp3_mintpy_sbas",
             Self::Sop04ExternalTimeseries => "sop_04_external_timeseries",
+            Self::Sop05Hyp3Dinsar => "sop_05_hyp3_dinsar",
         }
     }
 }
@@ -894,11 +897,6 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     support_state: InsarEngineSupportState::Executable,
                     label_key: s("panels.insarSop.engineExternalIngest"),
                 },
-                InsarSopEngineOption {
-                    engine: InsarL2EngineKind::RustLocal,
-                    support_state: InsarEngineSupportState::PlannedL2,
-                    label_key: s("panels.insarSop.engineRustLocal"),
-                },
             ],
             nodes: sop3_nodes,
         },
@@ -926,6 +924,67 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                 },
             ],
             nodes: sop4_nodes,
+        },
+        InsarSopRecipe {
+            recipe_id: InsarSopRecipeId::Sop05Hyp3Dinsar,
+            label_key: s("panels.insarSop.sop05Label"),
+            description_key: s("panels.insarSop.sop05Desc"),
+            default_l2_engine: InsarL2EngineKind::Hyp3Cloud,
+            engine_support_state: InsarEngineSupportState::Executable,
+            allowed_l2_engines: vec![InsarSopEngineOption {
+                engine: InsarL2EngineKind::Hyp3Cloud,
+                support_state: InsarEngineSupportState::Executable,
+                label_key: s("panels.insarSop.engineHyp3Cloud"),
+            }],
+            nodes: vec![
+                InsarSopNode {
+                    node_id: s("l1_pair_select"),
+                    layer: InsarSopLayer::L1,
+                    order: 10,
+                    label_key: s("panels.insarPipeline.nodeDinsarPairSelect"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::new(),
+                    upstream_node_ids: vec![],
+                    affected_param_keys: vec![],
+                },
+                InsarSopNode {
+                    node_id: s("l2_hyp3_single_pair"),
+                    layer: InsarSopLayer::L2,
+                    order: 20,
+                    label_key: s("panels.insarPipeline.nodeHyp3SinglePair"),
+                    locked_params: vec![s("l2_engine")],
+                    default_params: BTreeMap::from([
+                        (s("l2_engine"), json_str("hyp3_cloud")),
+                        (s("include_wrapped_phase"), json_bool(true)),
+                        (s("include_dem"), json_bool(true)),
+                        (s("include_los_displacement"), json_bool(true)),
+                    ]),
+                    upstream_node_ids: vec![s("l1_pair_select")],
+                    affected_param_keys: vec![
+                        s("include_wrapped_phase"),
+                        s("include_dem"),
+                        s("include_los_displacement"),
+                    ],
+                },
+                InsarSopNode {
+                    node_id: s("l3_dinsar_map_qc"),
+                    layer: InsarSopLayer::L3,
+                    order: 30,
+                    label_key: s("panels.insarPipeline.nodeDinsarMapQc"),
+                    locked_params: vec![],
+                    default_params: BTreeMap::from([
+                        (s("min_coherence"), json_f64(0.25)),
+                        (s("apply_water_mask"), json_bool(true)),
+                        (s("fringe_scale"), json_f64(1.0)),
+                    ]),
+                    upstream_node_ids: vec![s("l2_hyp3_single_pair")],
+                    affected_param_keys: vec![
+                        s("min_coherence"),
+                        s("apply_water_mask"),
+                        s("fringe_scale"),
+                    ],
+                },
+            ],
         },
     ]
 }
@@ -2788,6 +2847,7 @@ fn aggregate_stage_qc_reports(
 ) -> Vec<StageQcReport> {
     let is_sop01_local = manifest.active_recipe_id == InsarSopRecipeId::Sop01LocalDinsar;
     let is_sop02_local = manifest.active_recipe_id == InsarSopRecipeId::Sop02LocalSbas;
+    let is_sop05_hyp3_dinsar = manifest.active_recipe_id == InsarSopRecipeId::Sop05Hyp3Dinsar;
     let selected_engine_option = recipe
         .allowed_l2_engines
         .iter()
@@ -3305,6 +3365,122 @@ fn aggregate_stage_qc_reports(
                 layer: node.layer,
                 status,
                 stale_due_to_override,
+                metrics,
+                warnings,
+                info_notes,
+                blocking_error,
+                evidence_paths,
+                duration_ms,
+                fingerprint,
+            });
+            continue;
+        }
+
+        if is_sop05_hyp3_dinsar {
+            let dinsar_manifest_path = manifest
+                .linked_mintpy_workspace_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ws| Path::new(ws).join(crate::insar_dinsar::DINSAR_MANIFEST_FILENAME))
+                .filter(|p| {
+                    fs::symlink_metadata(p)
+                        .map(|m| !m.file_type().is_symlink() && m.is_file())
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    manifest.runs.iter().rev().find_map(|r| {
+                        let ws = r.workspace_dir.as_deref()?.trim();
+                        if ws.is_empty() {
+                            return None;
+                        }
+                        let p = Path::new(ws).join(crate::insar_dinsar::DINSAR_MANIFEST_FILENAME);
+                        fs::symlink_metadata(&p)
+                            .ok()
+                            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                            .map(|_| p)
+                    })
+                });
+            let parsed_dinsar: Option<serde_json::Value> = dinsar_manifest_path
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let status = match node.node_id.as_str() {
+                "l1_pair_select" => {
+                    if parsed_dinsar.is_some() || linked_stack.is_some() {
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l2_hyp3_single_pair" => {
+                    if let Some(ref dm) = parsed_dinsar {
+                        if let Some(pid) = dm.get("pair_id").and_then(serde_json::Value::as_str) {
+                            metrics.insert(s("pair_id"), json_str(pid));
+                        }
+                        if let Some(rd) =
+                            dm.get("reference_date").and_then(serde_json::Value::as_str)
+                        {
+                            metrics.insert(s("reference_date"), json_str(rd));
+                        }
+                        if let Some(sd) =
+                            dm.get("secondary_date").and_then(serde_json::Value::as_str)
+                        {
+                            metrics.insert(s("secondary_date"), json_str(sd));
+                        }
+                        if let Some(ref p) = dinsar_manifest_path {
+                            evidence_paths.push(p.to_string_lossy().into_owned());
+                        }
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l3_dinsar_map_qc" => {
+                    if let Some(ref dm) = parsed_dinsar {
+                        if let Some(stats) = dm.get("stats") {
+                            if let Some(mc) = stats
+                                .get("median_coherence")
+                                .and_then(serde_json::Value::as_f64)
+                            {
+                                metrics.insert(s("median_coherence"), json_f64(mc));
+                            }
+                            if let Some(vr) =
+                                stats.get("valid_ratio").and_then(serde_json::Value::as_f64)
+                            {
+                                metrics.insert(s("valid_ratio"), json_f64(vr));
+                            }
+                            if let Some(vabs) = stats
+                                .get("display_vabs_mm")
+                                .and_then(serde_json::Value::as_f64)
+                            {
+                                metrics.insert(s("display_vabs_mm"), json_f64(vabs));
+                            }
+                        }
+                        if let Some(ref p) = dinsar_manifest_path {
+                            evidence_paths.push(p.to_string_lossy().into_owned());
+                        }
+                        let low_coh = dm
+                            .get("stats")
+                            .and_then(|st| st.get("median_coherence"))
+                            .and_then(serde_json::Value::as_f64)
+                            .is_some_and(|mc| mc < 0.25);
+                        if low_coh {
+                            StageQcStatus::Warn
+                        } else {
+                            StageQcStatus::Pass
+                        }
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                _ => StageQcStatus::Pending,
+            };
+            reports.push(StageQcReport {
+                node_id: node.node_id.clone(),
+                layer: node.layer,
+                status,
+                stale_due_to_override: false,
                 metrics,
                 warnings,
                 info_notes,
@@ -5333,7 +5509,7 @@ mod tests {
     #[test]
     fn builtin_recipes_expose_four_sops_with_honest_l2_support_and_mintpy_defaults() {
         let recipes = builtin_sop_recipes();
-        assert_eq!(recipes.len(), 4);
+        assert_eq!(recipes.len(), 5);
 
         let sop1 = recipes
             .iter()
@@ -5405,12 +5581,14 @@ mod tests {
             sop3.engine_support_state,
             InsarEngineSupportState::Executable
         );
-        let sop3_rust = sop3
-            .allowed_l2_engines
-            .iter()
-            .find(|o| o.engine == InsarL2EngineKind::RustLocal)
-            .unwrap();
-        assert_eq!(sop3_rust.support_state, InsarEngineSupportState::PlannedL2);
+        assert!(
+            !sop3
+                .allowed_l2_engines
+                .iter()
+                .any(|o| o.engine == InsarL2EngineKind::RustLocal
+                    || o.support_state == InsarEngineSupportState::PlannedL2),
+            "SOP-03 must not expose stale PlannedL2 RustLocal option"
+        );
         assert_eq!(sop3.nodes.len(), 10);
         let defs = recipe_default_params(sop3);
         assert_eq!(defs.get("network_coherence_based"), Some(&json_bool(true)));
@@ -5434,6 +5612,21 @@ mod tests {
             InsarEngineSupportState::Executable
         );
         assert_eq!(sop4.nodes.len(), 9);
+
+        let sop5 = recipes
+            .iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop05Hyp3Dinsar)
+            .unwrap();
+        assert_eq!(sop5.default_l2_engine, InsarL2EngineKind::Hyp3Cloud);
+        assert_eq!(
+            sop5.engine_support_state,
+            InsarEngineSupportState::Executable
+        );
+        let sop5_node_ids: Vec<&str> = sop5.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(
+            sop5_node_ids,
+            vec!["l1_pair_select", "l2_hyp3_single_pair", "l3_dinsar_map_qc"]
+        );
     }
 
     #[test]
@@ -5819,7 +6012,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_security_non_overwrite_clamping_and_preview_snapshots() {
+    fn r1_security_non_overwrite_clamping_and_preview_snapshots() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -5967,7 +6160,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_unwrap_normalization_missing_outputs_and_failed_stage_block() {
+    fn r1_unwrap_normalization_missing_outputs_and_failed_stage_block() {
         let p_plus = InsarPipelineConfigParams {
             unwrap_error_method: Some("bridging+phase_closure".to_owned()),
             ..Default::default()
@@ -6094,7 +6287,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r2_rejects_forged_snapshot_dir_non_png_and_root_workspace() {
+    fn r2_rejects_forged_snapshot_dir_non_png_and_root_workspace() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -6246,6 +6439,11 @@ mod tests {
                 InsarSopRecipeId::Sop04ExternalTimeseries,
                 "\"sop_04_external_timeseries\"",
                 "\"sop04_external_timeseries\"",
+            ),
+            (
+                InsarSopRecipeId::Sop05Hyp3Dinsar,
+                "\"sop_05_hyp3_dinsar\"",
+                "\"sop05_hyp3_dinsar\"",
             ),
         ];
         for (variant, canonical_json, legacy_json) in cases {
@@ -7224,7 +7422,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_legacy_unwrap_method_compat_and_fail_closed_override() {
+    fn r1_legacy_unwrap_method_compat_and_fail_closed_override() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -8853,11 +9051,11 @@ mod tests {
     }
 
     #[test]
-    fn sop03_with_rust_local_reports_planned_on_l2_and_l3_nodes() {
+    fn sop03_rejects_removed_stale_planned_rust_local_and_sop05_reports_dinsar_qc() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
-        let created = create_project(
+        let err = create_project(
             &state,
             &app_data,
             &InsarProjectCreateRequest {
@@ -8870,8 +9068,63 @@ mod tests {
                 aoi_summary: None,
             },
         )
+        .unwrap_err();
+        assert_eq!(err.code, "INSAR_PROJECT_ENGINE_NOT_ALLOWED");
+
+        // First-class SOP-05 HyP3 single-pair D-InSAR recipe uses 3 lean nodes and
+        // transitions from Pending -> Pass once dinsar_pair_manifest.json is present.
+        let dinsar_ws = _tmp.path().join("dinsar_ws");
+        fs::create_dir_all(&dinsar_ws).unwrap();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "dingri-dinsar".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop05Hyp3Dinsar),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(dinsar_ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
         .unwrap();
-        let insp = inspect_project(
+        assert_eq!(created.active_recipe_id, InsarSopRecipeId::Sop05Hyp3Dinsar);
+        assert_eq!(created.active_l2_engine, InsarL2EngineKind::Hyp3Cloud);
+
+        let pending_insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pending_insp.qc_reports.len(), 3);
+        for r in &pending_insp.qc_reports {
+            assert_eq!(r.status, StageQcStatus::Pending);
+        }
+
+        fs::write(
+            dinsar_ws.join(crate::insar_dinsar::DINSAR_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "pair_id": "S1AA_20250101T001100_20250113T001100",
+                "source_kind": "hyp3_dinsar",
+                "reference_date": "2025-01-01",
+                "secondary_date": "2025-01-13",
+                "stats": {
+                    "median_coherence": 0.78,
+                    "valid_ratio": 0.72,
+                    "display_vabs_mm": 420.0
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ready_insp = inspect_project(
             &state,
             &ifg,
             &app_data,
@@ -8881,20 +9134,13 @@ mod tests {
             },
         )
         .unwrap();
-        for node in &insp.recipe.nodes {
-            if matches!(node.layer, InsarSopLayer::L2 | InsarSopLayer::L3) {
-                let r = insp
-                    .qc_reports
-                    .iter()
-                    .find(|q| q.node_id == node.node_id)
-                    .unwrap();
-                assert_eq!(
-                    r.status,
-                    StageQcStatus::Planned,
-                    "SOP-03 + RustLocal node {} must report Planned",
-                    node.node_id
-                );
-            }
+        for r in &ready_insp.qc_reports {
+            assert_eq!(
+                r.status,
+                StageQcStatus::Pass,
+                "SOP-05 node {} must be Pass when manifest is present",
+                r.node_id
+            );
         }
     }
 
@@ -9714,7 +9960,7 @@ mod tests {
         assert!(validate_nested_subswath_path_str("rel", "rel/m.tiff").is_err());
         assert!(validate_nested_subswath_path_str("drive_rel", "C:foo.tiff").is_err());
 
-        // [Carbon M-2 / Codex R2-5] Agent multi-subswath run on project with
+        // Agent multi-subswath run on project with
         // local_burst_inputs == None must inspect fresh (0.00036 deg, write_rslc=false),
         // and explicit 0.0005 deg + esd_enabled=false must also inspect fresh.
         let p2_root = base.join("proj_none_inputs");
@@ -10194,7 +10440,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        // Carbon Minor-1: missing stable_rms MUST fail closed (stays Warn, NOT Pass)!
+        // Missing stable_rms MUST fail closed (stays Warn, NOT Pass)!
         fs::write(
             mintpy_dir
                 .join(EOSTAGE_META_DIR)

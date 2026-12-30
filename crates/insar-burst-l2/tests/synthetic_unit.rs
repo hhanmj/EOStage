@@ -3925,7 +3925,7 @@ fn merge_subswath_inputs_rejects_short_conn_comp_and_keeps_low_overlap_unaligned
     )
     .is_err());
 
-    // [Carbon M-1] 1 <= hi_count < min_overlap_pixels must set aligned_ok=false, keep secondary cc >= 2, and NOT feather!
+    // Low-overlap seams (1 <= hi_count < min_overlap_pixels) must set aligned_ok=false, keep secondary cc >= 2, and NOT feather!
     let mut u1 = vec![f32::NAN; 10 * 12];
     let mut w1 = vec![f32::NAN; 10 * 12];
     let mut c1 = vec![f32::NAN; 10 * 12];

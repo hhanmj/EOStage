@@ -195,7 +195,7 @@ test("P1-5 interaction: ScenePopup uses same-frame wording for SAR and overlappi
   assert.ok(!s2View.container.textContent?.includes("Track"));
 });
 
-test("Carbon R1 P1-1 interaction: extractPolygonGeometryFromGeoJson validates all rings, strips 3D, auto-closes, and rejects malformed inner rings safely", () => {
+test("R1 P1-1 interaction: extractPolygonGeometryFromGeoJson validates all rings, strips 3D, auto-closes, and rejects malformed inner rings safely", () => {
   const unclosed3d = {
     type: "Polygon",
     coordinates: [
@@ -251,7 +251,7 @@ test("Carbon R1 P1-1 interaction: extractPolygonGeometryFromGeoJson validates al
   assert.equal(extractPolygonGeometryFromGeoJson(collinear), null);
 });
 
-test("Carbon R1/R2 P1-1 & P2-2 interaction: AgentQuestionCard localizes all 5 decision_axes in en/ja and preserves free-form CJK/Kanji prompts without leaking raw keys", () => {
+test("R1/R2 P1-1 & P2-2 interaction: AgentQuestionCard localizes all 5 decision_axes in en/ja and preserves free-form CJK/Kanji prompts without leaking raw keys", () => {
   const decisionAxisQuestions = [
     {
       id: "purpose",
