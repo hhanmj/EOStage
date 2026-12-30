@@ -66,19 +66,32 @@ pub fn evaluate_refresh(input: RefreshEvaluation<'_>) -> Result<RefreshDecision,
     ensure_optional_equal(previous.expected_size(), refreshed.expected_size())?;
     ensure_checksum_equal(previous.expected_checksum(), refreshed.expected_checksum())?;
     ensure_validators_compatible(previous.remote_validator(), refreshed.remote_validator())?;
+    let remote_size_authoritative = (previous.remote_response_size_is_authoritative()
+        && refreshed.remote_response_size_is_authoritative())
+        || (previous.is_earthdata_burst_catalog_size_advisory_path()
+            && refreshed.is_earthdata_burst_catalog_size_advisory_path());
     if let Some(prior) = prior_response_validator {
         ensure_validators_compatible(prior, refreshed.remote_validator())?;
-        ensure_optional_equal(previous.expected_size(), prior.content_length)?;
-        ensure_optional_equal(refreshed.expected_size(), prior.content_length)?;
+        if !remote_size_authoritative {
+            ensure_optional_equal(previous.expected_size(), prior.content_length)?;
+            ensure_optional_equal(refreshed.expected_size(), prior.content_length)?;
+        }
     }
     ensure_internal_size_consistency(previous)?;
     ensure_internal_size_consistency(refreshed)?;
 
-    if refreshed
-        .expected_size()
-        .or(refreshed.remote_validator().content_length)
-        .is_some_and(|size| completed_bytes > size)
-    {
+    let authoritative_size = if remote_size_authoritative {
+        prior_response_validator
+            .and_then(|v| v.content_length)
+            .or(refreshed.remote_validator().content_length)
+            .or(refreshed.expected_size())
+    } else {
+        refreshed
+            .expected_size()
+            .or(refreshed.remote_validator().content_length)
+            .or_else(|| prior_response_validator.and_then(|v| v.content_length))
+    };
+    if authoritative_size.is_some_and(|size| completed_bytes > size) {
         return Err(ResolveError::failed());
     }
 

@@ -705,6 +705,7 @@ pub struct WorkerControl {
     cancelled: Arc<AtomicBool>,
     verifying: Arc<AtomicBool>,
     on_enter_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
+    on_exit_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
     // A one-worker completion disposition, never durable lifecycle authority.
     preserve_prior_result_during_budget_migration: Arc<AtomicBool>,
     #[cfg(test)]
@@ -775,8 +776,31 @@ impl WorkerControl {
         }
     }
 
+    /// Signals that a worker previously in local verification is returning to
+    /// network transfer (e.g. preparing a retry after a retryable verification
+    /// failure) so its verify slot is released and network concurrency accounting
+    /// stays accurate. Idempotent.
+    pub fn exit_verifying(&self) {
+        if self.verifying.swap(false, Ordering::SeqCst) {
+            let cb = self
+                .on_exit_verifying
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+
     pub(crate) fn set_on_enter_verifying(&self, callback: VerifyPhaseCallback) {
         if let Ok(mut guard) = self.on_enter_verifying.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    pub(crate) fn set_on_exit_verifying(&self, callback: VerifyPhaseCallback) {
+        if let Ok(mut guard) = self.on_exit_verifying.lock() {
             *guard = Some(callback);
         }
     }
@@ -1679,6 +1703,13 @@ enum Message {
         task_id: String,
         item_id: String,
     },
+    /// A running worker that previously entered local verification is returning
+    /// to network transfer (e.g. retrying after a retryable verify failure),
+    /// releasing its verify slot and re-accounting for its network slot.
+    ExitVerifying {
+        task_id: String,
+        item_id: String,
+    },
     /// Downloader D3-2: a pre-scan job reports decisions and progress.
     LocalScanReport(Box<crate::local_scan::LocalScanReport>),
     /// Downloader D3: a worker reads local reuse facts.
@@ -2019,6 +2050,11 @@ impl VerifySlotState {
             return false;
         }
         self.verifying.insert(key)
+    }
+
+    fn unmark_verifying(&mut self, task_id: &str, item_id: &str) -> bool {
+        let key = (task_id.to_owned(), item_id.to_owned());
+        self.verifying.remove(&key)
     }
 
     fn remove(&mut self, key: &(String, String)) {
@@ -3042,6 +3078,10 @@ fn coordinate(
             }
             Ok(Message::EnterVerifying { task_id, item_id }) => {
                 verify_slots.mark_verifying(&task_id, &item_id, &running)
+            }
+            Ok(Message::ExitVerifying { task_id, item_id }) => {
+                verify_slots.unmark_verifying(&task_id, &item_id);
+                false
             }
             Ok(Message::Progress(progress)) => {
                 let progress_key = (progress.task_id.clone(), progress.item_id.clone());
@@ -5766,6 +5806,15 @@ fn spawn_if_missing(
             item_id: verify_item_id.clone(),
         });
     }));
+    let exit_verify_sender = sender.clone();
+    let exit_verify_task_id = task.task_id.clone();
+    let exit_verify_item_id = item_id.to_string();
+    control.set_on_exit_verifying(Arc::new(move || {
+        let _ = exit_verify_sender.send(Message::ExitVerifying {
+            task_id: exit_verify_task_id.clone(),
+            item_id: exit_verify_item_id.clone(),
+        });
+    }));
     let worker_control = control.clone();
     let worker = Arc::clone(worker);
     let sender = sender.clone();
@@ -8360,5 +8409,78 @@ mod tests {
         assert!(slots.has_pending_replay(task_id, "item-2"));
         slots.replayed_snapshots.remove(&key_prefetch);
         assert!(!slots.has_pending_replay(task_id, "item-2"));
+    }
+
+    #[test]
+    fn worker_control_exit_verifying_releases_verify_slot_and_restores_network_count() {
+        let control = WorkerControl::default();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_cb = Arc::clone(&entered);
+        let exited_cb = Arc::clone(&exited);
+        control.set_on_enter_verifying(Arc::new(move || {
+            entered_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        control.set_on_exit_verifying(Arc::new(move || {
+            exited_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        control.enter_verifying();
+        control.enter_verifying();
+        assert!(control.is_verifying());
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+
+        control.exit_verifying();
+        control.exit_verifying();
+        assert!(!control.is_verifying());
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+
+        // VerifySlotState transitions: mark_verifying -> unmark_verifying restores network count.
+        let mut slots = VerifySlotState::default();
+        let mut running = HashMap::new();
+        let task_id = "task-exit-verify";
+        let item_id = "item-1";
+        let key = (task_id.to_owned(), item_id.to_owned());
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-exit-verify".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: vec![item_id.to_owned()],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: None,
+            orbit_association: None,
+        };
+        let handle = thread::spawn(|| {});
+        running.insert(
+            key.clone(),
+            RunningWorker {
+                control,
+                handle,
+                snapshot,
+                runtime_revision: 1,
+            },
+        );
+        assert_eq!(slots.verifying_count_for_task(task_id), 0);
+        assert_eq!(slots.network_active_count_for_task(task_id, &running), 1);
+
+        assert!(slots.mark_verifying(task_id, item_id, &running));
+        assert_eq!(slots.verifying_count_for_task(task_id), 1);
+        assert_eq!(slots.network_active_count_for_task(task_id, &running), 0);
+
+        assert!(slots.unmark_verifying(task_id, item_id));
+        assert!(!slots.unmark_verifying(task_id, item_id));
+        assert_eq!(slots.verifying_count_for_task(task_id), 0);
+        assert_eq!(slots.network_active_count_for_task(task_id, &running), 1);
+
+        if let Some(worker) = running.remove(&key) {
+            let _ = worker.handle.join();
+        }
     }
 }

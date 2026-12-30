@@ -953,8 +953,8 @@ pub struct ProductionDownloadWorker {
     transfer_options: TransferOptions,
     burst_session_gate: Arc<BurstSessionGate>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
-    resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
-    pending_resolver_policies: Mutex<Option<insar_core::ChannelProxyPolicies>>,
+    resolver_runtime: Arc<std::sync::RwLock<ResolverExecutionRuntime>>,
+    pending_resolver_policies: Arc<Mutex<Option<insar_core::ChannelProxyPolicies>>>,
     zero_speed_bodies: Mutex<std::collections::HashSet<(String, String, u32)>>,
     transfer_backends: TransferBackendSelector,
     admission: Arc<TransferAdmissionController>,
@@ -974,6 +974,8 @@ pub struct ProductionDownloadWorker {
     nisar_subset_v2_after_science_commit_hook: Option<NisarSubsetV2AfterScienceCommitHook>,
     #[cfg(test)]
     nisar_subset_v2_science_retry_backoff: Option<NisarSubsetV2ScienceRetryBackoff>,
+    #[cfg(test)]
+    nisar_subset_v2_parallel_workers_for_test: Option<usize>,
     #[cfg(test)]
     nisar_subset_v2_writer_failpoint: Option<WriterFailpointV2>,
     /// A shorter long-wait threshold of the NISAR V2 writer (tests only).
@@ -1188,8 +1190,8 @@ impl ProductionDownloadWorker {
             transfer_options: options,
             burst_session_gate: Arc::new(BurstSessionGate::default()),
             shadow: None,
-            resolver_runtime: std::sync::RwLock::new(resolver_runtime),
-            pending_resolver_policies: Mutex::new(None),
+            resolver_runtime: Arc::new(std::sync::RwLock::new(resolver_runtime)),
+            pending_resolver_policies: Arc::new(Mutex::new(None)),
             zero_speed_bodies: Mutex::new(std::collections::HashSet::new()),
             transfer_backends: TransferBackendSelector::native(native_backend),
             admission: TransferAdmissionController::compatibility(),
@@ -1210,6 +1212,8 @@ impl ProductionDownloadWorker {
             nisar_subset_v2_after_science_commit_hook: None,
             #[cfg(test)]
             nisar_subset_v2_science_retry_backoff: None,
+            #[cfg(test)]
+            nisar_subset_v2_parallel_workers_for_test: None,
             #[cfg(test)]
             nisar_subset_v2_writer_failpoint: None,
             #[cfg(test)]
@@ -1443,6 +1447,12 @@ impl ProductionDownloadWorker {
         backoff: NisarSubsetV2ScienceRetryBackoff,
     ) -> Self {
         self.nisar_subset_v2_science_retry_backoff = Some(backoff);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_nisar_subset_v2_parallel_workers_for_test(mut self, workers: usize) -> Self {
+        self.nisar_subset_v2_parallel_workers_for_test = Some(workers);
         self
     }
 
@@ -2279,6 +2289,11 @@ impl ProductionDownloadWorker {
                                 nisar_science_coalesce_max_span_bytes(&work.item.provider_id),
                             )
                     } else {
+                        #[cfg(test)]
+                        let executor = match self.nisar_subset_v2_parallel_workers_for_test {
+                            Some(workers) => executor.with_parallel_range_workers(workers),
+                            None => executor,
+                        };
                         executor
                     }
                 }
@@ -2305,50 +2320,75 @@ impl ProductionDownloadWorker {
         } else {
             science_executor
         };
-        let mut science_auth_cause = None;
-        let science_result = if bhoonidhi_bearer_hook.is_none()
-            && work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
-        {
-            let mut auth_refresh =
-                |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
-                    self.resolver_runtime_for_use()
-                        .refresh_bhoonidhi_nisar_remote_subset(&work.item, rejected_asset, &|| {
-                            refresh_control.is_cancelled() || refresh_control.is_paused()
-                        })
-                        .map_err(|error| {
-                            let (mapped, cause) =
-                                nisar_v2_science_auth_refresh_failure(&error, refresh_control);
-                            science_auth_cause = cause;
-                            mapped
-                        })
-                };
-            science_executor.execute_with_progress_and_auth_refresh(
-                &work,
-                &completed,
-                &science_authority,
-                &control,
-                &mut |event| progress_reporter.observe_science(event),
-                &mut auth_refresh,
-            )
+        let science_auth_cause: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let is_bhoonidhi = work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID;
+        let is_earthdata_nisar =
+            work.item.provider_id == insar_provider::catalog::NISAR_PROVIDER_ID;
+        let science_executor = if is_bhoonidhi || is_earthdata_nisar {
+            let resolver_runtime = Arc::clone(&self.resolver_runtime);
+            let pending_policies = Arc::clone(&self.pending_resolver_policies);
+            let refresh_item = work.item.clone();
+            let auth_cause_slot = Arc::clone(&science_auth_cause);
+            science_executor.with_auth_refresh_hook(Arc::new(
+                move |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
+                    let stop = || refresh_control.is_cancelled() || refresh_control.is_paused();
+                    {
+                        let mut pending =
+                            pending_policies.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(policies) = pending.take() {
+                            if let Ok(mut runtime) = resolver_runtime.try_write() {
+                                let _ = runtime.refresh_channel_proxy_policies(policies);
+                            } else {
+                                *pending = Some(policies);
+                            }
+                        }
+                    }
+                    let runtime = resolver_runtime.read().unwrap_or_else(|e| e.into_inner());
+                    let refreshed = if is_bhoonidhi {
+                        runtime.refresh_bhoonidhi_nisar_remote_subset(
+                            &refresh_item,
+                            rejected_asset,
+                            &stop,
+                        )
+                    } else {
+                        runtime.refresh_earthdata_nisar_remote_subset(
+                            &refresh_item,
+                            rejected_asset,
+                            &stop,
+                        )
+                    };
+                    refreshed.map(Arc::new).map_err(|error| {
+                        let (mapped, cause) =
+                            nisar_v2_science_auth_refresh_failure(&error, refresh_control);
+                        *auth_cause_slot.lock().unwrap_or_else(|e| e.into_inner()) = cause;
+                        mapped
+                    })
+                },
+            ))
         } else {
-            science_executor.execute_with_progress(
-                &work,
-                &completed,
-                &science_authority,
-                &control,
-                &mut |event| progress_reporter.observe_science(event),
-            )
+            science_executor
         };
+        let science_result = science_executor.execute_with_progress(
+            &work,
+            &completed,
+            &science_authority,
+            &control,
+            &mut |event| progress_reporter.observe_science(event),
+        );
         let science = match science_result {
             Ok(science) => science,
             Err(error) => {
                 progress_reporter.publish_committed_only();
+                let recorded_auth_cause = science_auth_cause
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 return nisar_v2_science_execution_failure(
                     &work,
                     destination,
                     error,
                     &control,
-                    science_auth_cause,
+                    recorded_auth_cause,
                     science_executor.failure_diagnostic_for(error),
                 );
             }
@@ -4341,7 +4381,9 @@ impl ProductionDownloadWorker {
                     .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
                 control.enter_verifying();
             }
-            TransferUpdate::PreparingRetry { .. } => {}
+            TransferUpdate::PreparingRetry { .. } => {
+                control.exit_verifying();
+            }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
                     .transfer_activity
@@ -12380,5 +12422,56 @@ mod tests {
         worker.cancel_task_lookahead("task-basic-urs");
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn publish_transfer_update_preparing_retry_calls_exit_verifying() {
+        let worker = ProductionDownloadWorker::new(TransferOptions::default()).unwrap();
+        let control = WorkerControl::default();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        let entered_cb = Arc::clone(&entered);
+        let exited_cb = Arc::clone(&exited);
+        control.set_on_enter_verifying(Arc::new(move || {
+            entered_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        control.set_on_exit_verifying(Arc::new(move || {
+            exited_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut progress = |_| {};
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::EnterVerifying { attempt: 1 },
+            &mut progress,
+        );
+        assert!(control.is_verifying());
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 0);
+
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::PreparingRetry { attempt: 2 },
+            &mut progress,
+        );
+        assert!(
+            !control.is_verifying(),
+            "PreparingRetry must exit verifying so verify slots never leak"
+        );
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+
+        // Idempotent when called again while not verifying.
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::PreparingRetry { attempt: 3 },
+            &mut progress,
+        );
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
     }
 }

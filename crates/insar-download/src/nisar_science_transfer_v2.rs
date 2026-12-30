@@ -2785,7 +2785,6 @@ type ScienceAssetRefresh<'a> = dyn FnMut(
     ) -> Result<ResolvedAsset, NisarSubsetScienceTransferErrorV2>
     + 'a;
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) type SharedScienceAssetRefreshHook = dyn Fn(
         &ResolvedAsset,
         &WorkerControl,
@@ -2897,7 +2896,6 @@ impl NisarSubsetScienceRangeExecutorV2 {
 
     /// Registers a `Send + Sync` asset refresh hook invoked single-flight across
     /// concurrent streaming workers on `401`/`403` (Item 187 P1-4).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_auth_refresh_hook(
         mut self,
         hook: std::sync::Arc<SharedScienceAssetRefreshHook>,
@@ -5241,6 +5239,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     if let Err(error) = validate_asset_binding(&refreshed, plan, remote_source) {
                         return failure(error, request_count, 0);
                     }
+                    if let Some(shared_direct) = self.shared_direct_range_url.as_deref() {
+                        shared_direct.invalidate_current();
+                    }
                     let arc = std::sync::Arc::new(refreshed);
                     *current_asset = std::sync::Arc::clone(&arc);
                     arc
@@ -5269,6 +5270,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         {
                             return failure(error, request_count, 0);
                         }
+                        if let Some(shared_direct) = self.shared_direct_range_url.as_deref() {
+                            shared_direct.invalidate_current();
+                        }
                         let mut slot = shared
                             .shared_asset
                             .lock()
@@ -5279,14 +5283,18 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     }
                 }
             };
-            let retry = self.http.send_resolved_exact_range_once_with_request_gate(
-                retry_asset.as_ref(),
-                start,
-                end_exclusive,
-                strong_etag,
-                &stopped,
-                &reserve_request,
-            );
+            let retry = self
+                .http
+                .send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
+                    retry_asset.as_ref(),
+                    start,
+                    end_exclusive,
+                    strong_etag,
+                    None,
+                    &stopped,
+                    &reserve_request,
+                    self.shared_direct_range_url.as_deref(),
+                );
             let (retry_response, retry_count) = match retry {
                 ExactRangeSendOutcome::Response {
                     response,
