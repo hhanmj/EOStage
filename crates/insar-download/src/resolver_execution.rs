@@ -147,6 +147,24 @@ impl ResolverExecutionError {
             return None;
         };
         let diagnostic = error.diagnostic()?;
+        if matches!(
+            self,
+            Self::Runtime(err)
+                if matches!(err.kind(), ResolveErrorKind::Timeout | ResolveErrorKind::Unavailable)
+        ) {
+            use crate::BhoonidhiAuthError as Auth;
+            if let Some(cause) = [
+                Auth::Timeout,
+                Auth::Transport,
+                Auth::RateLimited,
+                Auth::Synchronization,
+            ]
+            .into_iter()
+            .find(|cause| cause.code() == diagnostic)
+            {
+                return Some(cause.code());
+            }
+        }
         crate::asset_resolver::bhoonidhi::BHOONIDHI_POST_REFRESH_PROBE_TRANSIENT_DIAGNOSTICS
             .into_iter()
             .find(|allowed| *allowed == diagnostic)
@@ -862,11 +880,7 @@ impl ResolverExecutionRuntime {
         session
             .refresh_after_rejection(generation)
             .map(|_| ())
-            .map_err(|error| {
-                ResolverExecutionError::BhoonidhiLogin(
-                    ResolveError::auth_failed().with_diagnostic(error.code()),
-                )
-            })
+            .map_err(map_bhoonidhi_session_error)
     }
 
     fn refresh_rejected_usgs_session(
@@ -1050,7 +1064,7 @@ impl ResolverExecutionRuntime {
         if cancelled() {
             return Err(ResolverExecutionError::Cancelled);
         }
-        let completed_bytes = crate::file_core::part_completed_bytes(&destination);
+        let completed_bytes = transfer.completed_part_bytes(&destination);
         let decision = evaluate_refresh(RefreshEvaluation {
             reason: RefreshReason::Unauthorized,
             permit,
@@ -1170,6 +1184,57 @@ impl ResolverExecutionRuntime {
         refreshed
             .ensure_fresh(self.clock.as_ref())
             .map_err(ResolverExecutionError::Runtime)?;
+        Ok(refreshed)
+    }
+
+    /// Re-resolve an Earthdata ASF NISAR source asset after a `401`/`403`
+    /// during V2 science range transfer so a refreshed Earthdata credential or
+    /// bearer token can be used without failing a multi-hour subset run.
+    #[cfg(feature = "nisar-subset-production")]
+    pub fn refresh_earthdata_nisar_remote_subset(
+        &self,
+        item: &SnapshotItem,
+        rejected_asset: &ResolvedAsset,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ResolvedAsset, ResolverExecutionError> {
+        if cancelled() {
+            return Err(ResolverExecutionError::Cancelled);
+        }
+        let execution = self.classify(item);
+        let FrozenExecution::ResolverAuthoritative(eligible) = execution else {
+            return Err(ResolverExecutionError::Ineligible(
+                "NISAR_LIVE_RESOLVER_NOT_ELIGIBLE",
+            ));
+        };
+        if !matches!(
+            eligible.policy.auth_refresh_policy_id,
+            crate::AuthRefreshPolicyId::EarthdataStandardV1
+        ) {
+            return Err(ResolverExecutionError::Permission);
+        }
+        let mut refreshed = self
+            .resolve(&eligible, cancelled)
+            .map_err(|error| contextualize_provider_session_error(&eligible, error))
+            .map_err(map_refresh_resolve_error)?;
+        refreshed
+            .ensure_fresh(self.clock.as_ref())
+            .map_err(ResolverExecutionError::Runtime)?;
+        if refreshed.effective_url() == rejected_asset.effective_url()
+            && refreshed.host_policy() == rejected_asset.host_policy()
+        {
+            if refreshed.expected_size().is_none() {
+                refreshed = refreshed.with_expected_size(rejected_asset.expected_size());
+            }
+            if refreshed.expected_checksum().is_none() {
+                refreshed = refreshed.with_checksum(rejected_asset.expected_checksum().cloned());
+            }
+            if refreshed.remote_validator().etag.is_none()
+                && refreshed.remote_validator().content_length.is_none()
+            {
+                refreshed =
+                    refreshed.with_remote_validator(rejected_asset.remote_validator().clone());
+            }
+        }
         Ok(refreshed)
     }
 
@@ -1340,6 +1405,36 @@ fn contextualize_provider_session_error_for_policy(
         return ResolverExecutionError::UsgsSession(resolve_error);
     }
     error
+}
+
+fn map_bhoonidhi_session_error(error: crate::BhoonidhiAuthError) -> ResolverExecutionError {
+    use crate::BhoonidhiAuthError as Auth;
+    match error {
+        Auth::Timeout => {
+            ResolverExecutionError::Runtime(ResolveError::timeout().with_diagnostic(error.code()))
+        }
+        Auth::Transport | Auth::RateLimited | Auth::Synchronization => {
+            ResolverExecutionError::Runtime(
+                ResolveError::unavailable().with_diagnostic(error.code()),
+            )
+        }
+        Auth::Missing => ResolverExecutionError::BhoonidhiLogin(
+            ResolveError::credentials_missing().with_diagnostic(error.code()),
+        ),
+        Auth::Configuration
+        | Auth::CredentialInvalid
+        | Auth::Rejected
+        | Auth::MaxSessions
+        | Auth::ActivationRequired
+        | Auth::ResponseInvalid
+        | Auth::RefreshUnavailable
+        | Auth::RefreshExhausted
+        | Auth::LocalRefreshRateLimited
+        | Auth::SessionChanged
+        | Auth::SessionUnavailable => ResolverExecutionError::BhoonidhiLogin(
+            ResolveError::auth_failed().with_diagnostic(error.code()),
+        ),
+    }
 }
 
 fn map_cdse_session_error(error: CdseAuthError) -> ResolverExecutionError {
@@ -1552,6 +1647,7 @@ mod tests {
             BhoonidhiAuthError::Rejected,
             BhoonidhiAuthError::RateLimited,
             BhoonidhiAuthError::Transport,
+            BhoonidhiAuthError::Synchronization,
         ] {
             let session = Arc::new(
                 BhoonidhiSession::new(
@@ -1584,9 +1680,21 @@ mod tests {
             let error = runtime
                 .refresh_rejected_bhoonidhi_session(&eligible, &asset)
                 .unwrap_err();
-            assert_eq!(error.code(), "DL004");
-            assert!(!error.retryable());
-            assert_eq!(error.diagnostic_reason(), cause.code());
+            if matches!(
+                cause,
+                BhoonidhiAuthError::Timeout
+                    | BhoonidhiAuthError::RateLimited
+                    | BhoonidhiAuthError::Transport
+                    | BhoonidhiAuthError::Synchronization
+            ) {
+                assert_eq!(error.code(), "DL005", "{cause:?}");
+                assert!(error.retryable(), "{cause:?}");
+                assert_eq!(error.diagnostic_reason(), cause.code());
+            } else {
+                assert_eq!(error.code(), "DL004", "{cause:?}");
+                assert!(!error.retryable(), "{cause:?}");
+                assert_eq!(error.diagnostic_reason(), cause.code());
+            }
         }
     }
 
@@ -2377,5 +2485,65 @@ mod tests {
         );
         assert!(!crate::part_path(&destination).exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn refresh_earthdata_nisar_remote_subset_re_resolves_credential_and_preserves_validator() {
+        use super::*;
+        use crate::{CredentialMaterial, CredentialProviderError, RemoteValidator};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RotatingEarthdataCredentials(AtomicUsize);
+        impl CredentialProvider for RotatingEarthdataCredentials {
+            fn resolve(
+                &self,
+                _profile: &str,
+            ) -> Result<CredentialMaterial, CredentialProviderError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                CredentialMaterial::bearer(format!("earthdata-token-{n}"))
+            }
+        }
+
+        let item = crate::test_suites::nisar_support::frozen_item_with_source_identity(
+            4096,
+            "a".repeat(64),
+        );
+
+        let creds = Arc::new(RotatingEarthdataCredentials(AtomicUsize::new(1)));
+        let runtime = ResolverExecutionRuntime::with_dependencies_and_sessions(
+            AssetResolverRegistry::with_standard_resolvers().unwrap(),
+            creds,
+            Arc::new(SystemClock),
+            ProviderNetworkPolicy::system(),
+            None,
+            None,
+            None,
+        );
+        let initial = runtime
+            .resolve_for_nisar_remote_subset(&item, &|| false)
+            .unwrap()
+            .with_expected_size(Some(4096))
+            .with_remote_validator(RemoteValidator {
+                etag: Some("\"nisar-strong-etag\"".to_owned()),
+                last_modified: None,
+                content_length: Some(4096),
+            });
+
+        let refreshed = runtime
+            .refresh_earthdata_nisar_remote_subset(&item, &initial, &|| false)
+            .unwrap();
+        assert_eq!(refreshed.effective_url(), initial.effective_url());
+        assert_ne!(
+            refreshed.credential_fingerprint_sha256(),
+            initial.credential_fingerprint_sha256(),
+            "refreshed asset must carry the newly resolved Earthdata bearer token"
+        );
+        assert_eq!(refreshed.expected_size(), Some(4096));
+        assert_eq!(
+            refreshed.remote_validator().etag.as_deref(),
+            Some("\"nisar-strong-etag\"")
+        );
+        assert_eq!(refreshed.remote_validator().content_length, Some(4096));
     }
 }

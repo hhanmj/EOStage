@@ -2306,21 +2306,33 @@ impl ProductionDownloadWorker {
             science_executor
         };
         let mut science_auth_cause = None;
-        let science_result = if bhoonidhi_bearer_hook.is_none()
-            && work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
-        {
+        let is_bhoonidhi = work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID;
+        let is_asf_catalog = work.item.provider_id == "asf.catalog";
+        let science_result = if is_bhoonidhi || is_asf_catalog {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
-                    self.resolver_runtime_for_use()
-                        .refresh_bhoonidhi_nisar_remote_subset(&work.item, rejected_asset, &|| {
-                            refresh_control.is_cancelled() || refresh_control.is_paused()
-                        })
-                        .map_err(|error| {
-                            let (mapped, cause) =
-                                nisar_v2_science_auth_refresh_failure(&error, refresh_control);
-                            science_auth_cause = cause;
-                            mapped
-                        })
+                    let stop = || refresh_control.is_cancelled() || refresh_control.is_paused();
+                    let refreshed = if is_bhoonidhi {
+                        self.resolver_runtime_for_use()
+                            .refresh_bhoonidhi_nisar_remote_subset(
+                                &work.item,
+                                rejected_asset,
+                                &stop,
+                            )
+                    } else {
+                        self.resolver_runtime_for_use()
+                            .refresh_earthdata_nisar_remote_subset(
+                                &work.item,
+                                rejected_asset,
+                                &stop,
+                            )
+                    };
+                    refreshed.map_err(|error| {
+                        let (mapped, cause) =
+                            nisar_v2_science_auth_refresh_failure(&error, refresh_control);
+                        science_auth_cause = cause;
+                        mapped
+                    })
                 };
             science_executor.execute_with_progress_and_auth_refresh(
                 &work,
@@ -4341,7 +4353,9 @@ impl ProductionDownloadWorker {
                     .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
                 control.enter_verifying();
             }
-            TransferUpdate::PreparingRetry { .. } => {}
+            TransferUpdate::PreparingRetry { .. } => {
+                control.exit_verifying();
+            }
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
                     .transfer_activity
@@ -12380,5 +12394,56 @@ mod tests {
         worker.cancel_task_lookahead("task-basic-urs");
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn publish_transfer_update_preparing_retry_calls_exit_verifying() {
+        let worker = ProductionDownloadWorker::new(TransferOptions::default()).unwrap();
+        let control = WorkerControl::default();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        let entered_cb = Arc::clone(&entered);
+        let exited_cb = Arc::clone(&exited);
+        control.set_on_enter_verifying(Arc::new(move || {
+            entered_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        control.set_on_exit_verifying(Arc::new(move || {
+            exited_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut progress = |_| {};
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::EnterVerifying { attempt: 1 },
+            &mut progress,
+        );
+        assert!(control.is_verifying());
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 0);
+
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::PreparingRetry { attempt: 2 },
+            &mut progress,
+        );
+        assert!(
+            !control.is_verifying(),
+            "PreparingRetry must exit verifying so verify slots never leak"
+        );
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+
+        // Idempotent when called again while not verifying.
+        worker.publish_transfer_update(
+            "task-retry",
+            "item-retry",
+            &control,
+            TransferUpdate::PreparingRetry { attempt: 3 },
+            &mut progress,
+        );
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
     }
 }

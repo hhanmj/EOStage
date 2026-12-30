@@ -1389,20 +1389,20 @@ fn map_catalog_auth_error(error: CatalogAuthError) -> ResolveError {
     let mapped = match error {
         CatalogAuthError::Missing => ResolveError::credentials_missing(),
         CatalogAuthError::Timeout => ResolveError::timeout(),
+        CatalogAuthError::Unavailable
+        | CatalogAuthError::RateLimited
+        | CatalogAuthError::Transport
+        | CatalogAuthError::Synchronization => ResolveError::unavailable(),
         CatalogAuthError::NotActivated
-        | CatalogAuthError::Unavailable
         | CatalogAuthError::InvalidToken
         | CatalogAuthError::CredentialInvalid
         | CatalogAuthError::Rejected
         | CatalogAuthError::MaxSessions
-        | CatalogAuthError::RateLimited
-        | CatalogAuthError::Transport
         | CatalogAuthError::ResponseInvalid
         | CatalogAuthError::RefreshUnavailable
         | CatalogAuthError::RefreshExhausted
         | CatalogAuthError::SessionChanged
         | CatalogAuthError::SessionUnavailable
-        | CatalogAuthError::Synchronization
         | CatalogAuthError::Configuration => ResolveError::auth_failed(),
     };
     mapped.with_diagnostic(error.code())
@@ -1577,7 +1577,7 @@ mod tests {
     #[test]
     fn catalog_auth_mapping_preserves_safe_provider_error_code() {
         let transport = map_catalog_auth_error(CatalogAuthError::Transport);
-        assert_eq!(transport.kind(), crate::ResolveErrorKind::AuthFailed);
+        assert_eq!(transport.kind(), crate::ResolveErrorKind::Unavailable);
         assert_eq!(
             transport.diagnostic(),
             Some("BHOONIDHI_AUTH_TRANSPORT_FAILED")
@@ -1586,6 +1586,29 @@ mod tests {
         let timeout = map_catalog_auth_error(CatalogAuthError::Timeout);
         assert_eq!(timeout.kind(), crate::ResolveErrorKind::Timeout);
         assert_eq!(timeout.diagnostic(), Some("BHOONIDHI_AUTH_TIMEOUT"));
+
+        for (transient, expected_code) in [
+            (
+                CatalogAuthError::Unavailable,
+                CatalogAuthError::Unavailable.code(),
+            ),
+            (
+                CatalogAuthError::RateLimited,
+                CatalogAuthError::RateLimited.code(),
+            ),
+            (
+                CatalogAuthError::Synchronization,
+                CatalogAuthError::Synchronization.code(),
+            ),
+        ] {
+            let mapped = map_catalog_auth_error(transient);
+            assert_eq!(mapped.kind(), crate::ResolveErrorKind::Unavailable);
+            assert_eq!(mapped.diagnostic(), Some(expected_code));
+        }
+
+        let rejected = map_catalog_auth_error(CatalogAuthError::Rejected);
+        assert_eq!(rejected.kind(), crate::ResolveErrorKind::AuthFailed);
+        assert_eq!(rejected.diagnostic(), Some("BHOONIDHI_AUTH_REJECTED"));
     }
 
     #[test]

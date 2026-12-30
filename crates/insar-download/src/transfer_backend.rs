@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{
@@ -130,6 +130,12 @@ pub trait TransferBackend: Send + Sync {
 
     fn resolved_session(&self) -> ResolvedTransferSession;
 
+    /// Returns verified completed `.part` bytes for `destination`, resolving
+    /// any active SSD staging path when applicable.
+    fn completed_part_bytes(&self, destination: &Path) -> u64 {
+        crate::file_core::part_completed_bytes(destination)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn download_resolved(
         &self,
@@ -225,6 +231,10 @@ impl TransferBackend for HttpTransfer {
 
     fn resolved_session(&self) -> ResolvedTransferSession {
         HttpTransfer::resolved_session(self)
+    }
+
+    fn completed_part_bytes(&self, destination: &Path) -> u64 {
+        HttpTransfer::completed_part_bytes(self, destination)
     }
 
     fn download_resolved(

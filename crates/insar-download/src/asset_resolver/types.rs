@@ -168,6 +168,77 @@ fn scene_expiry(url: &Url) -> Option<i64> {
         .then(|| start.and_utc().timestamp() + ttl)
 }
 
+fn asf_cumulus_s3_signed_object_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if scene_bucket(url) {
+        return false;
+    }
+    let Some(bucket) = host.strip_suffix(".s3.us-west-2.amazonaws.com") else {
+        return false;
+    };
+    if !bucket.starts_with("asf-")
+        || bucket.len() < 5
+        || bucket.len() > 63
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    let path = url.path();
+    url.fragment().is_none()
+        && !path.is_empty()
+        && path != "/"
+        && !path.contains("/../")
+        && !path.ends_with("/..")
+        && !percent_encoded_control_or_path_syntax(path)
+        && scene_expiry(url).is_some()
+}
+
+fn asf_signed_cloudfront_object_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(label) = host.strip_suffix(".cloudfront.net") else {
+        return false;
+    };
+    if label.is_empty()
+        || label.len() > 63
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    let path = url.path();
+    if url.fragment().is_some()
+        || path.is_empty()
+        || path == "/"
+        || path.contains("/../")
+        || path.ends_with("/..")
+        || percent_encoded_control_or_path_syntax(path)
+    {
+        return false;
+    }
+    let mut has_signature = false;
+    let mut has_key_pair_id = false;
+    let mut has_expires_or_policy = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "Signature" if !value.is_empty() => has_signature = true,
+            "Key-Pair-Id" if !value.is_empty() => has_key_pair_id = true,
+            "Expires" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                has_expires_or_policy = true
+            }
+            "Policy" if !value.is_empty() => has_expires_or_policy = true,
+            _ => {}
+        }
+    }
+    has_signature && has_key_pair_id && has_expires_or_policy
+}
+
 impl ResolvedHostPolicy {
     pub(crate) fn allows_response_url(self, url: &Url) -> bool {
         #[cfg(test)]
@@ -195,16 +266,19 @@ impl ResolvedHostPolicy {
                     "earthdatacloud.nasa.gov",
                     "asf.alaska.edu",
                     // ASF cumulus objects terminate on CloudFront-signed object
-                    // URLs. These two distribution hosts were verified against
-                    // the real ALOS-2 and NISAR acceptance objects; the URL is
-                    // https, port 443, contains a signed query, and the path is
-                    // the ASF S3 object class (e.g. `/sds/...`). Unknown
-                    // distribution hosts still fail closed.
+                    // URLs. These verified distribution hosts serve ALOS-2,
+                    // NISAR, OPERA, and Sentinel-1 products; the URL is https,
+                    // port 443, and unknown unsigned distribution hosts still
+                    // fail closed.
                     "d1mv8zhcvry6x4.cloudfront.net",
                     "d1bctmng8vmwga.cloudfront.net",
+                    "dy4owt9f80bz7.cloudfront.net",
+                    "d24c78m3es2lu9.cloudfront.net",
                 ]
                 .iter()
                 .any(|allowed| dns_name_matches(host, allowed))
+                    || asf_signed_cloudfront_object_url(url)
+                    || asf_cumulus_s3_signed_object_url(url)
                     || asf_extractor_signed_object_url(url)
                     || (scene_bucket(url) && url.path().starts_with("/S1") && url.path().contains("_SLC_") && url.path().ends_with(".zip") && url.fragment().is_none() && scene_expiry(url).is_some())
             }
@@ -1656,5 +1730,47 @@ mod tests {
         assert!(!cookie_a
             .credential_fingerprint_sha256()
             .contains("session-a"));
+    }
+
+    #[test]
+    fn earthdata_asf_v1_admits_verified_cloudfront_and_signed_cumulus_s3_and_rejects_untrusted() {
+        let policy = ResolvedHostPolicy::EarthdataAsfV1;
+        let initial = Url::parse("https://datapool.asf.alaska.edu/NISAR/scene.h5").unwrap();
+
+        let approved = [
+            "https://dy4owt9f80bz7.cloudfront.net/sds/NISAR_L2_GSLC.h5",
+            "https://d24c78m3es2lu9.cloudfront.net/opera/OPERA_L2_RTC_S1.tif",
+            "https://d999example99.cloudfront.net/sds/NISAR.h5?Expires=1893456000&Signature=sigval&Key-Pair-Id=APKAEIBAERJRYYEXAMPLE",
+            "https://asf-cumulus-prod-protected.s3.us-west-2.amazonaws.com/NISAR/scene.h5?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261230T000000Z&X-Amz-Expires=3600&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ];
+        for href in approved {
+            let url = Url::parse(href).unwrap();
+            assert!(policy.allows_response_url(&url), "must allow: {href}");
+            assert!(
+                policy.allows_redirect(&initial, &url),
+                "must redirect: {href}"
+            );
+            assert!(
+                !policy.allows_authenticated_request_url(&url),
+                "must strip credentials on CloudFront/S3 redirect: {href}"
+            );
+        }
+
+        let rejected = [
+            "https://d999example99.cloudfront.net/sds/unsigned.h5",
+            "https://sub.d999example99.cloudfront.net/sds/NISAR.h5?Expires=1893456000&Signature=sigval&Key-Pair-Id=APKAEIBAERJRYYEXAMPLE",
+            "https://asf-cumulus-prod-protected.s3.us-west-2.amazonaws.com/NISAR/unsigned.h5",
+            "https://evil-bucket.s3.us-west-2.amazonaws.com/NISAR/scene.h5?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261230T000000Z&X-Amz-Expires=3600&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "https://evil.example.com/NISAR/scene.h5",
+        ];
+        for href in rejected {
+            let url = Url::parse(href).unwrap();
+            assert!(!policy.allows_response_url(&url), "must reject: {href}");
+            assert!(
+                !policy.allows_redirect(&initial, &url),
+                "must reject redirect: {href}"
+            );
+            assert!(!policy.allows_authenticated_request_url(&url));
+        }
     }
 }

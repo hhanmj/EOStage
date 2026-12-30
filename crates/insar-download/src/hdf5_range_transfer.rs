@@ -1993,8 +1993,10 @@ pub(crate) fn preflight_live_nisar_source_with_budget(
             request_count,
         } => (response, request_count),
         ExactRangeSendOutcome::Cancelled { .. } => return Err(Hdf5RangeTransferError::Cancelled),
-        ExactRangeSendOutcome::RetryableExhausted { .. }
-        | ExactRangeSendOutcome::ProtocolRejected { .. }
+        ExactRangeSendOutcome::RetryableExhausted { .. } => {
+            return Err(Hdf5RangeTransferError::Transport)
+        }
+        ExactRangeSendOutcome::ProtocolRejected { .. }
         | ExactRangeSendOutcome::TrustedRedirectRejected { .. } => {
             return Err(Hdf5RangeTransferError::ResponseInvalid)
         }
@@ -2117,8 +2119,10 @@ pub(crate) fn prefetch_live_nisar_metadata_with_budget(
             request_count,
         } => (response, request_count),
         ExactRangeSendOutcome::Cancelled { .. } => return Err(Hdf5RangeTransferError::Cancelled),
-        ExactRangeSendOutcome::RetryableExhausted { .. }
-        | ExactRangeSendOutcome::ProtocolRejected { .. }
+        ExactRangeSendOutcome::RetryableExhausted { .. } => {
+            return Err(Hdf5RangeTransferError::Transport)
+        }
+        ExactRangeSendOutcome::ProtocolRejected { .. }
         | ExactRangeSendOutcome::TrustedRedirectRejected { .. } => {
             return Err(Hdf5RangeTransferError::ResponseInvalid)
         }
@@ -2648,8 +2652,10 @@ pub(crate) fn discover_live_nisar_metadata_chunks_with_budget(
             ExactRangeSendOutcome::Cancelled { .. } => {
                 return Err(Hdf5RangeTransferError::Cancelled)
             }
-            ExactRangeSendOutcome::RetryableExhausted { .. }
-            | ExactRangeSendOutcome::ProtocolRejected { .. }
+            ExactRangeSendOutcome::RetryableExhausted { .. } => {
+                return Err(Hdf5RangeTransferError::Transport)
+            }
+            ExactRangeSendOutcome::ProtocolRejected { .. }
             | ExactRangeSendOutcome::TrustedRedirectRejected { .. } => {
                 return Err(Hdf5RangeTransferError::ResponseInvalid)
             }
@@ -6323,5 +6329,67 @@ mod coverage_tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v1_preflight_maps_retryable_exhausted_to_transport_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let http = crate::HttpTransfer::new_without_system_proxy(crate::TransferOptions {
+            max_attempts: 1,
+            backoff: std::time::Duration::from_millis(1),
+            timeout: std::time::Duration::from_secs(3),
+            ..crate::TransferOptions::default()
+        })
+        .unwrap();
+        let asset = crate::ResolvedAsset::new(
+            &format!("http://{addr}/NISAR_L1_RSLC.h5"),
+            crate::ResolvedMethod::Get,
+        )
+        .unwrap()
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::LoopbackFixture)
+        .with_expected_size(Some(1024));
+
+        let err =
+            super::preflight_live_nisar_source_with_budget(&http, &asset, 1024, &|| false, None)
+                .unwrap_err();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
+
+        assert_eq!(
+            err,
+            super::Hdf5RangeTransferError::Transport,
+            "RetryableExhausted (503) must map to retryable Transport, not terminal ResponseInvalid"
+        );
     }
 }

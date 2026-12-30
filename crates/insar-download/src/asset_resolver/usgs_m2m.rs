@@ -31,6 +31,7 @@ pub const USGS_LANDSAT_DOWNLOAD_HOST: &str = "landsatlook.usgs.gov";
 /// LC09_L2SP_125033_20261013_20261022_02_T1: object URLs of the exact shape
 /// https://dds.cr.usgs.gov/<segment>/<segment> with no query.
 pub const USGS_LANDSAT_DDS_DOWNLOAD_HOST: &str = "dds.cr.usgs.gov";
+pub const USGS_LANDSAT_S3_SIGNED_HOST: &str = "usgs-landsat.s3.us-west-2.amazonaws.com";
 
 const MAX_PREPARATION_ATTEMPTS: u32 = 90;
 const MAX_PREPARATION_DURATION: Duration = Duration::from_secs(15 * 60);
@@ -596,14 +597,40 @@ fn approved_dds_runtime_url_parsed(url: &Url, segment_count: usize) -> bool {
         && url.query().is_none()
 }
 
+fn is_signed_usgs_landsat_s3_url(url: &Url) -> bool {
+    if url.host_str() != Some(USGS_LANDSAT_S3_SIGNED_HOST) {
+        return false;
+    }
+    let mut has_algo = false;
+    let mut has_date = false;
+    let mut has_expires = false;
+    let mut has_signature = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "X-Amz-Algorithm" if value == "AWS4-HMAC-SHA256" => has_algo = true,
+            "X-Amz-Date" if !value.is_empty() => has_date = true,
+            "X-Amz-Expires" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                has_expires = true
+            }
+            "X-Amz-Signature"
+                if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                has_signature = true
+            }
+            _ => {}
+        }
+    }
+    has_algo && has_date && has_expires && has_signature
+}
+
 pub(crate) fn approved_download_response_url_parsed(url: &Url) -> bool {
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
-        || !matches!(
+        || !(matches!(
             url.host_str(),
             Some(USGS_LANDSAT_DOWNLOAD_HOST) | Some(USGS_LANDSAT_DDS_DOWNLOAD_HOST)
-        )
+        ) || is_signed_usgs_landsat_s3_url(url))
         || url.port_or_known_default() != Some(443)
         || url.fragment().is_some()
         || url.path().len() > 2048
@@ -962,11 +989,18 @@ mod tests {
             "http://landsatlook.usgs.gov/download/current-object",
             "https://user@landsatlook.usgs.gov/download/current-object",
             "https://landsatlook.usgs.gov/",
+            "https://usgs-landsat.s3.us-west-2.amazonaws.com/collection02/unsigned.tar",
+            "https://evil-bucket.s3.us-west-2.amazonaws.com/collection02/scene.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261230T000000Z&X-Amz-Expires=3600&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ] {
             assert!(!approved_download_response_url_parsed(
                 &Url::parse(rejected).unwrap()
             ));
         }
+        let signed_s3 = Url::parse(
+            "https://usgs-landsat.s3.us-west-2.amazonaws.com/collection02/level-2/standard/oli-tirs/2026/125/033/LC09.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261230T000000Z&X-Amz-Expires=3600&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        assert!(approved_download_response_url_parsed(&signed_s3));
     }
 
     /// Recorded live 2026-10-31 for LC09_L2SP_125033_20261013_20261022_02_T1:

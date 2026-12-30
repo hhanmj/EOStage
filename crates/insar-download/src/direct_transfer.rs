@@ -729,6 +729,11 @@ impl DirectTransferFacade {
                                 req.allow_loopback,
                                 req.host_allowlist.as_deref(),
                             ) {
+                                rebind_part_meta_for_verified_resign(
+                                    &transfer_dest,
+                                    &current_url,
+                                    &new_url,
+                                );
                                 current_url = new_url;
                                 continue;
                             }
@@ -1066,12 +1071,65 @@ pub fn cleanup_staging_artifacts(staging: &Path) {
     cleanup_staging_and_part(staging);
 }
 
-/// Removes only partial/checkpoint artifacts (`.part`, `.part.meta.json`, `.part.seg-*`)
-/// for `destination`, without deleting an already-promoted destination file.
-pub fn cleanup_part_artifacts(destination: &Path) {
+fn active_ssd_staging_dirs() -> Vec<PathBuf> {
+    let prefs = crate::transfer_engine_prefs::active_transfer_engine_prefs();
+    let mut staging_dirs = Vec::new();
+    if let Some(configured) = prefs.staging_dir_path() {
+        staging_dirs.push(configured);
+    }
+    if let Some(default_dir) = crate::transfer_engine_prefs::active_default_ssd_staging_dir() {
+        if !staging_dirs.iter().any(|existing| existing == &default_dir) {
+            staging_dirs.push(default_dir);
+        }
+    }
+    staging_dirs
+}
+
+fn rebind_part_meta_for_verified_resign(destination: &Path, old_url: &Url, new_url: &Url) {
+    let old_canonical = crate::file_core::canonical_part_url_sha256(old_url.as_str());
+    let new_canonical = crate::file_core::canonical_part_url_sha256(new_url.as_str());
+    if old_canonical == new_canonical {
+        return;
+    }
+    let old_raw = crate::file_core::part_url_sha256(old_url.as_str());
+    let mut targets = vec![destination.to_path_buf()];
+    for staging_dir in active_ssd_staging_dirs() {
+        let staged = crate::file_core::staging_target_path(&staging_dir, destination);
+        if staged != destination {
+            targets.push(staged);
+        }
+    }
+    for target in targets {
+        if let Some(mut meta) = PartMetaCheckpoint::load(&target) {
+            let has_strong_etag = meta
+                .etag
+                .as_deref()
+                .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+            if has_strong_etag && (meta.url_sha256 == old_canonical || meta.url_sha256 == old_raw) {
+                meta.url_sha256 = new_canonical.clone();
+                let _ = meta.save(&target);
+            }
+        }
+    }
+}
+
+fn cleanup_part_artifacts_at(destination: &Path) {
     let _ = fs::remove_file(part_path(destination));
     cleanup_segment_temp_files(destination);
     PartMetaCheckpoint::clear(destination);
+}
+
+/// Removes only partial/checkpoint artifacts (`.part`, `.part.meta.json`, `.part.seg-*`)
+/// for `destination` and any configured/Auto-SSD staging target for `destination`,
+/// without deleting an already-promoted destination file.
+pub fn cleanup_part_artifacts(destination: &Path) {
+    cleanup_part_artifacts_at(destination);
+    for staging_dir in active_ssd_staging_dirs() {
+        let staged = crate::file_core::staging_target_path(&staging_dir, destination);
+        if staged != destination {
+            cleanup_part_artifacts_at(&staged);
+        }
+    }
 }
 
 fn cleanup_staging_and_part(staging: &Path) {
@@ -1080,19 +1138,50 @@ fn cleanup_staging_and_part(staging: &Path) {
     cleanup_part_artifacts(staging);
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn unique_promote_backup_path(dest: &Path) -> PathBuf {
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("artifact");
+    parent.join(format!(".{name}.eostage-promote-bak.{pid}.{seq}"))
+}
+
+/// Atomically replaces an existing `dest` with `staging` using a sibling backup
+/// path and rolls back `backup -> dest` if moving `staging -> dest` fails.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn replace_existing_via_backup(staging: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    let backup = unique_promote_backup_path(dest);
+    fs::rename(dest, &backup)?;
+    match fs::rename(staging, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(rename_err) => {
+            let _ = fs::rename(&backup, dest);
+            Err(rename_err)
+        }
+    }
+}
+
 fn atomic_promote_verified(staging: &Path, dest: &Path) -> Result<(), DirectTransferError> {
     ensure_not_symlink(staging, "暂存文件被替换为符号链接，拒绝提交")?;
     ensure_not_symlink(dest, "目标路径被替换为符号链接，拒绝覆盖")?;
     if let Err(err) = fs::rename(staging, dest) {
-        // Windows rename may fail when destination already exists; fall back safely.
+        // Windows rename may fail when destination already exists; fall back via
+        // backup-rename + rollback so an existing destination is never destroyed
+        // if promoting `staging` fails (e.g. EXDEV or transient AV lock).
         #[cfg(windows)]
         {
-            if dest.exists() {
-                let _ = fs::remove_file(dest);
-                if fs::rename(staging, dest).is_ok() {
-                    cleanup_sha256_sidecar(staging);
-                    return Ok(());
-                }
+            if dest.exists() && replace_existing_via_backup(staging, dest).is_ok() {
+                cleanup_sha256_sidecar(staging);
+                return Ok(());
             }
         }
         return Err(DirectTransferError {
@@ -1402,6 +1491,111 @@ mod tests {
             total_delta, 8,
             "throttled bytes received before truncation must be flushed on PreparingRetry: {events:?}"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_part_artifacts_removes_configured_auto_ssd_staging_parts() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_cleanup_ssd_staging_{}_{nonce}",
+            std::process::id()
+        ));
+        let staging_dir = tmp.join("ssd_staging");
+        let output_dir = tmp.join("external_drive");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&output_dir).unwrap();
+
+        let dest = output_dir.join("scene.zip");
+        fs::write(&dest, b"already-promoted-if-present").unwrap();
+
+        let prev_default = crate::transfer_engine_prefs::active_default_ssd_staging_dir();
+        crate::transfer_engine_prefs::set_active_default_ssd_staging_dir(Some(staging_dir.clone()));
+
+        let staged = crate::file_core::staging_target_path(&staging_dir, &dest);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        let staged_part = part_path(&staged);
+        let staged_meta = crate::file_core::part_meta_path(&staged);
+        let staged_seg = crate::file_core::segment_temp_part_path(&staged, 0);
+        fs::write(&staged_part, b"partial-staged-bytes").unwrap();
+        fs::write(&staged_meta, b"{}").unwrap();
+        fs::write(&staged_seg, b"seg0").unwrap();
+
+        cleanup_part_artifacts(&dest);
+
+        crate::transfer_engine_prefs::set_active_default_ssd_staging_dir(prev_default);
+
+        assert!(!staged_part.exists(), "staged .part must be removed");
+        assert!(
+            !staged_meta.exists(),
+            "staged .part.meta.json must be removed"
+        );
+        assert!(!staged_seg.exists(), "staged .part.seg-0 must be removed");
+        assert!(
+            dest.exists(),
+            "promoted destination file must stay untouched"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replace_existing_via_backup_preserves_destination_on_failed_rename_and_swaps_on_success() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_promote_backup_rollback_{}_{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dest = tmp.join("product.tif");
+        fs::write(&dest, b"existing-good-product").unwrap();
+
+        // When promoting a missing/failing staging file, backup must roll back dest intact.
+        let missing_staging = tmp.join(".missing.eostage-stage");
+        assert!(replace_existing_via_backup(&missing_staging, &dest).is_err());
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"existing-good-product",
+            "existing destination must be restored intact on failed promote"
+        );
+        let leftover_backups: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("eostage-promote-bak")
+            })
+            .collect();
+        assert!(
+            leftover_backups.is_empty(),
+            "rollback must leave no backup files"
+        );
+
+        // When staging exists, backup swap promotes cleanly and removes the backup.
+        let staging = tmp.join(".verified.eostage-stage");
+        fs::write(&staging, b"new-verified-product").unwrap();
+        replace_existing_via_backup(&staging, &dest).expect("backup swap should succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"new-verified-product");
+        assert!(!staging.exists());
+        let leftover_backups_after: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("eostage-promote-bak")
+            })
+            .collect();
+        assert!(leftover_backups_after.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

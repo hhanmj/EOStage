@@ -32,16 +32,16 @@ use crate::asset_resolver::{
 use crate::checksum::{ChecksumAccumulator, Sha256Accumulator};
 use crate::disk_guard::{default_free_space_probe, FreeSpaceProbe};
 use crate::file_core::{
-    all_non_sparse_segments_present, check_ssd_staging_space, cleanup_segment_temp_files,
-    file_mtime_tuple, finalize_part_cancellable, finalize_part_with_sha256_cancellable,
-    is_slow_target_volume, merge_segment_temp_files_sequential, nearest_existing_ancestor,
-    open_checked_download_read, open_part_preallocated_for_segmented_with_caps,
-    open_segment_temp_file_nofollow, part_completed_bytes, part_url_sha256,
-    probe_volume_capabilities, promote_staged_part_to_destination, read_exact_at,
-    required_ssd_staging_bytes, save_part_meta_checkpoint_with_verification,
-    segment_temp_part_path, staging_target_path, write_all_at, DiskStagingMode, FilesystemKind,
-    PartMetaCheckpoint, PartVerificationContext, SegmentProgressEntry, VolumeCapabilities,
-    EXFAT_STAGING_HEADROOM_FLOOR_BYTES,
+    all_non_sparse_segments_present, canonical_part_url_sha256, check_ssd_staging_space,
+    cleanup_segment_temp_files, file_mtime_tuple, finalize_part_cancellable,
+    finalize_part_with_sha256_cancellable, is_slow_target_volume,
+    merge_segment_temp_files_sequential, nearest_existing_ancestor, open_checked_download_read,
+    open_part_preallocated_for_segmented_with_caps, open_segment_temp_file_nofollow,
+    part_completed_bytes, part_url_sha256, probe_volume_capabilities,
+    promote_staged_part_to_destination, read_exact_at, required_ssd_staging_bytes,
+    save_part_meta_checkpoint_with_verification, segment_temp_part_path, staging_target_path,
+    write_all_at, DiskStagingMode, FilesystemKind, PartMetaCheckpoint, PartVerificationContext,
+    SegmentProgressEntry, VolumeCapabilities, EXFAT_STAGING_HEADROOM_FLOOR_BYTES,
 };
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::presigned_cache::{
@@ -2760,6 +2760,33 @@ impl HttpTransfer {
             .clone()
     }
 
+    pub(crate) fn completed_part_bytes(&self, destination: &Path) -> u64 {
+        let mut best = part_completed_bytes(destination);
+        let mut staging_dirs = Vec::new();
+        if let Some(override_cfg) = &self.engine_config.ssd_staging_override {
+            if let Some(dir) = &override_cfg.staging_dir {
+                staging_dirs.push(dir.clone());
+            }
+        } else {
+            let prefs = active_transfer_engine_prefs();
+            if let Some(dir) = prefs.staging_dir_path() {
+                staging_dirs.push(dir);
+            }
+            if let Some(dir) = crate::transfer_engine_prefs::active_default_ssd_staging_dir() {
+                if !staging_dirs.iter().any(|existing| existing == &dir) {
+                    staging_dirs.push(dir);
+                }
+            }
+        }
+        for staging_dir in staging_dirs {
+            let staged = staging_target_path(&staging_dir, destination);
+            if staged != destination {
+                best = best.max(part_completed_bytes(&staged));
+            }
+        }
+        best
+    }
+
     fn resolve_ssd_staging_dir(&self, destination: &Path, size: Option<u64>) -> Option<PathBuf> {
         let (enabled, auto_slow, dir) = match &self.engine_config.ssd_staging_override {
             Some(override_cfg) => (
@@ -4010,38 +4037,63 @@ impl HttpTransfer {
                 Client,
             )> = None;
             if !crate::redirect_policy::is_loopback_url(initial_url) {
-                let pinned_addrs = self
+                let proxy_policy = self.proxy_policy();
+                let upstream_proxy_url =
+                    crate::redirect_policy::resolve_effective_http_proxy_for_url(
+                        proxy_policy,
+                        &current_url,
+                    );
+                let is_manual_proxy = matches!(proxy_policy, ProxyPolicy::Manual(_));
+                match self
                     .dns_resolver
-                    .resolve_and_validate_url(&current_url, Duration::from_secs(5))
-                    .map_err(|_| {
-                        AttemptError::redirect_rejected(initial_url, Some(&current_url))
-                    })?;
-                if current_url.scheme() == "https" {
-                    if let Some(upstream_proxy_url) =
-                        crate::redirect_policy::resolve_effective_http_proxy_for_url(
-                            self.proxy_policy(),
-                            &current_url,
-                        )
-                    {
-                        let expected_host = current_url.host_str().unwrap_or("");
-                        let expected_port = current_url.port_or_known_default().unwrap_or(443);
-                        let (guard, local_bridge_url) =
-                            crate::redirect_policy::IpPinnedConnectProxyGuard::spawn(
-                                &upstream_proxy_url,
-                                expected_host,
-                                expected_port,
-                                &pinned_addrs,
-                                self.options.timeout.as_secs().clamp(5, 1800),
-                            )
-                            .map_err(|_| {
-                                AttemptError::redirect_rejected(initial_url, Some(&current_url))
-                            })?;
-                        let with_cookies = !strip_on_hop
-                            && (current_url == *initial_url
-                                || can_carry_credentials(initial_url, &current_url));
-                        let pinned_client =
-                            self.build_pinned_proxy_hop_client(&local_bridge_url, with_cookies)?;
-                        pinned_proxy_dispatch = Some((guard, pinned_client));
+                    .resolve_and_validate_url_typed(&current_url, Duration::from_secs(5))
+                {
+                    Ok(pinned_addrs) => {
+                        if current_url.scheme() == "https" {
+                            if let Some(upstream_proxy_url) = upstream_proxy_url {
+                                let expected_host = current_url.host_str().unwrap_or("");
+                                let expected_port =
+                                    current_url.port_or_known_default().unwrap_or(443);
+                                let (guard, local_bridge_url) =
+                                    crate::redirect_policy::IpPinnedConnectProxyGuard::spawn_with_options(
+                                        &upstream_proxy_url,
+                                        expected_host,
+                                        expected_port,
+                                        &pinned_addrs,
+                                        self.options.timeout.as_secs().clamp(5, 1800),
+                                        is_manual_proxy,
+                                    )
+                                    .map_err(|proxy_err| {
+                                        self.record_host_transport_error(&current_url, true);
+                                        AttemptError::proxy_bridge_error(&current_url, &proxy_err)
+                                    })?;
+                                let with_cookies = !strip_on_hop
+                                    && (current_url == *initial_url
+                                        || can_carry_credentials(initial_url, &current_url));
+                                let pinned_client = self.build_pinned_proxy_hop_client(
+                                    &local_bridge_url,
+                                    with_cookies,
+                                )?;
+                                pinned_proxy_dispatch = Some((guard, pinned_client));
+                            }
+                        }
+                    }
+                    Err(dns_err) => {
+                        if dns_err.is_transient() {
+                            // When an active HTTP proxy is configured and the target is a
+                            // valid non-private hostname, delegate DNS resolution to the
+                            // proxy instead of aborting on local DNS timeout/failure.
+                            let proxy_handles_dns = upstream_proxy_url.is_some()
+                                && !crate::redirect_policy::is_disallowed_non_public_host(
+                                    &current_url,
+                                );
+                            if !proxy_handles_dns {
+                                self.record_host_transport_error(&current_url, true);
+                                return Err(AttemptError::dns_transient(&current_url, &dns_err));
+                            }
+                        } else {
+                            return Err(AttemptError::ssrf_blocked(&current_url, &dns_err));
+                        }
                     }
                 }
             }
@@ -4800,6 +4852,13 @@ impl HttpTransfer {
                     .map(|b| part_url_sha256(b.expose()))
                     .unwrap_or_default()
             );
+            let part_identity_digest = part_url_identity_digest(&request.url, Some(session));
+            if asset
+                .host_policy()
+                .is_some_and(|policy| policy.allows_response_url(&initial_url))
+            {
+                self.dns_resolver.allow_tun_fake_ip_url(&initial_url);
+            }
             let resolved_can_carry_creds = |init: &Url, target: &Url| -> bool {
                 asset.host_policy().is_some_and(|policy| {
                     policy.allows_authenticated_request_url(target)
@@ -4810,6 +4869,7 @@ impl HttpTransfer {
                 && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
+                    &part_identity_digest,
                     expected_size,
                     segmented_size_hint,
                     remote_size_authoritative,
@@ -4821,6 +4881,7 @@ impl HttpTransfer {
                 match self.try_segmented_download_with_authority(
                     request,
                     final_destination,
+                    &part_identity_digest,
                     expected_size,
                     segmented_size_hint,
                     remote_size_authoritative,
@@ -4846,7 +4907,7 @@ impl HttpTransfer {
                         )
                     },
                     &|_, candidate| {
-                        resolved_redirect_allowed(
+                        let allowed = resolved_redirect_allowed(
                             auth_refresh_policy,
                             asset.host_policy().map_or_else(
                                 || {
@@ -4857,7 +4918,11 @@ impl HttpTransfer {
                                 },
                                 |policy| policy.allows_redirect(&initial_url, candidate),
                             ),
-                        )
+                        );
+                        if allowed {
+                            self.dns_resolver.allow_tun_fake_ip_url(candidate);
+                        }
+                        allowed
                     },
                     &resolved_can_carry_creds,
                 )? {
@@ -5127,6 +5192,7 @@ impl HttpTransfer {
             let stream_result = self.stream_response_to_part(
                 request,
                 final_destination,
+                &part_identity_digest,
                 attempt,
                 preparation,
                 single_overlap,
@@ -5452,7 +5518,7 @@ impl HttpTransfer {
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
     ) -> TransferResult {
-        let url_digest = part_url_sha256(request.url.as_str());
+        let url_digest = canonical_part_url_sha256(request.url.as_str());
         let preparation = match if request.strict_part_context {
             inspect_destination_verified(
                 &request.destination,
@@ -5614,12 +5680,13 @@ impl HttpTransfer {
         let mut is_stall_retry = false;
 
         loop {
+            let part_identity_digest = canonical_part_url_sha256(request.url.as_str());
             let preparation = if request.strict_part_context {
                 inspect_destination_verified(
                     &request.destination,
                     request.expected_size,
                     request.checksum.as_ref(),
-                    &part_url_sha256(request.url.as_str()),
+                    &part_identity_digest,
                 )
             } else {
                 inspect_destination(&request.destination, request.expected_size)
@@ -5686,8 +5753,15 @@ impl HttpTransfer {
             let probe_unknown =
                 request.expected_size.is_none() && request.probe_unknown_size_for_segmented;
             let initial_profile = self.effective_domain_profile(&initial_url);
+            if request
+                .host_allowlist
+                .as_ref()
+                .is_some_and(|allow| allow(&initial_url))
+            {
+                self.dns_resolver.allow_tun_fake_ip_url(&initial_url);
+            }
             let hop_redirect_allowed = |init: &Url, cand: &Url| -> bool {
-                if !crate::redirect_policy::default_redirect_target_allowed(init, cand) {
+                if !crate::redirect_policy::redirect_target_hygiene_allowed(init, cand) {
                     return false;
                 }
                 if crate::redirect_policy::is_loopback_url(init)
@@ -5696,12 +5770,20 @@ impl HttpTransfer {
                     return true;
                 }
                 if let Some(ref redirect_allow) = request.redirect_host_allowlist {
-                    return redirect_allow(cand);
+                    let allowed = redirect_allow(cand);
+                    if allowed {
+                        self.dns_resolver.allow_tun_fake_ip_url(cand);
+                    }
+                    return allowed;
                 }
                 if let Some(ref custom) = request.host_allowlist {
-                    return custom(cand);
+                    let allowed = custom(cand);
+                    if allowed {
+                        self.dns_resolver.allow_tun_fake_ip_url(cand);
+                    }
+                    return allowed;
                 }
-                true
+                crate::redirect_policy::default_redirect_target_allowed(init, cand)
             };
             let should_send_auth = |current_url: &Url| -> bool {
                 if matches!(auth, TransferAuth::None) {
@@ -5727,6 +5809,7 @@ impl HttpTransfer {
                 && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
+                    &part_identity_digest,
                     request.expected_size,
                     None,
                     probe_unknown,
@@ -5737,6 +5820,7 @@ impl HttpTransfer {
                 match self.try_segmented_download_with_authority(
                     request,
                     final_destination,
+                    &part_identity_digest,
                     request.expected_size,
                     None,
                     probe_unknown,
@@ -6110,6 +6194,7 @@ impl HttpTransfer {
         &self,
         request: &TransferRequest,
         final_destination: &Path,
+        part_identity_digest: &str,
         attempt: u32,
         preparation: FilePreparation,
         overlap_bytes: u64,
@@ -6147,7 +6232,7 @@ impl HttpTransfer {
             .get(LAST_MODIFIED)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let url_digest = part_url_sha256(request.url.as_str());
+        let url_digest = part_identity_digest.to_owned();
 
         let mut written = match preparation {
             FilePreparation::Resume { offset } => offset,
@@ -7010,9 +7095,11 @@ impl HttpTransfer {
                 ),
             ));
         }
+        let part_identity_digest = canonical_part_url_sha256(request.url.as_str());
         let result = self.stream_response_to_part(
             request,
             final_destination,
+            &part_identity_digest,
             attempt,
             preparation,
             overlap_bytes,
@@ -7044,6 +7131,7 @@ impl HttpTransfer {
         &self,
         destination: &Path,
         url: &Url,
+        part_identity_digest: &str,
         expected_size: Option<u64>,
         size_hint: Option<u64>,
         remote_size_authoritative: bool,
@@ -7067,9 +7155,8 @@ impl HttpTransfer {
             .min(profile_max)
             .min(aimd_cap);
         if allow_resume_existing_meta {
-            let url_digest = part_url_sha256(url.as_str());
             if let Some(meta) = PartMetaCheckpoint::load(destination) {
-                if meta.url_sha256 == url_digest {
+                if part_meta_matches_url_digest(&meta, part_identity_digest, url) {
                     if let Some(seg) = meta.segmented.as_ref() {
                         return seg.is_valid_partition()
                             && match expected_size {
@@ -7134,6 +7221,7 @@ impl HttpTransfer {
         &self,
         request: &TransferRequest,
         final_destination: &Path,
+        part_identity_digest: &str,
         expected_size: Option<u64>,
         size_hint: Option<u64>,
         remote_size_authoritative: bool,
@@ -7153,11 +7241,12 @@ impl HttpTransfer {
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
         can_carry_credentials: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<SegmentedAttemptOutcome, AttemptError> {
-        let probe_url_digest = part_url_sha256(request.url.as_str());
         let resumed_total_from_meta =
             if allow_resume_existing_meta && expected_size.is_none() && remote_size_authoritative {
                 PartMetaCheckpoint::load(&request.destination)
-                    .filter(|meta| meta.url_sha256 == probe_url_digest)
+                    .filter(|meta| {
+                        part_meta_matches_url_digest(meta, part_identity_digest, &request.url)
+                    })
                     .and_then(|meta| meta.segmented)
                     .filter(|seg| {
                         seg.is_valid_partition()
@@ -7222,13 +7311,14 @@ impl HttpTransfer {
             .max(1);
         let requested_level =
             maximum_segment_policy.clamp_level(SegmentLevel::from_count(effective_segments));
-        let url_digest = part_url_sha256(request.url.as_str());
+        let url_digest = part_identity_digest.to_owned();
         let supports_sparse = self
             .effective_volume_capabilities(&request.destination)
             .supports_sparse;
         let loaded_meta = if allow_resume_existing_meta {
-            PartMetaCheckpoint::load(&request.destination)
-                .filter(|meta| meta.url_sha256 == url_digest)
+            PartMetaCheckpoint::load(&request.destination).filter(|meta| {
+                part_meta_matches_url_digest(meta, part_identity_digest, &request.url)
+            })
         } else {
             None
         };
@@ -7443,6 +7533,18 @@ impl HttpTransfer {
             let SegmentPlanningDecision::Segmented(plan) = decision else {
                 return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
             };
+            // Under `strict_part_context` without a Provider checksum, segmented
+            // pause/resume requires a strong ETag (otherwise `inspect_destination_verified`
+            // cannot prove resumed segment bytes and would discard the `.part` file).
+            if request.strict_part_context
+                && checksum.is_none()
+                && !matches!(
+                    plan.identity(),
+                    StableObjectIdentity::StableStrongEtag { .. }
+                )
+            {
+                return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+            }
             let segs = meta.segmented.map(|s| s.segments).unwrap_or_else(|| {
                 plan.ranges()
                     .iter()
@@ -7453,7 +7555,12 @@ impl HttpTransfer {
                     })
                     .collect()
             });
-            (plan, segs, None, meta.etag, meta.last_modified)
+            let normalized_meta_etag = meta
+                .etag
+                .as_deref()
+                .and_then(strong_etag)
+                .map(str::to_owned);
+            (plan, segs, None, normalized_meta_etag, meta.last_modified)
         } else if let Some(legacy_meta) = legacy_single_stream_meta {
             let prefix_len = legacy_meta.file_len;
             let etag = parse_entity_tag(legacy_meta.etag.as_deref());
@@ -7483,6 +7590,18 @@ impl HttpTransfer {
             let SegmentPlanningDecision::Segmented(plan) = decision else {
                 return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
             };
+            // Under `strict_part_context` without a Provider checksum, segmented
+            // pause/resume requires a strong ETag (otherwise `inspect_destination_verified`
+            // cannot prove resumed segment bytes and would discard the `.part` file).
+            if request.strict_part_context
+                && checksum.is_none()
+                && !matches!(
+                    plan.identity(),
+                    StableObjectIdentity::StableStrongEtag { .. }
+                )
+            {
+                return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+            }
             let remaining = total_length - prefix_len;
             let tail_ranges = partition_half_open_ranges(
                 remaining,
@@ -7502,11 +7621,16 @@ impl HttpTransfer {
                     written: 0,
                 });
             }
+            let normalized_legacy_etag = legacy_meta
+                .etag
+                .as_deref()
+                .and_then(strong_etag)
+                .map(str::to_owned);
             (
                 plan,
                 segs,
                 None,
-                legacy_meta.etag,
+                normalized_legacy_etag,
                 legacy_meta.last_modified,
             )
         } else {
@@ -7771,6 +7895,18 @@ impl HttpTransfer {
             let SegmentPlanningDecision::Segmented(plan) = decision else {
                 return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
             };
+            // Under `strict_part_context` without a Provider checksum, segmented
+            // pause/resume requires a strong ETag (otherwise `inspect_destination_verified`
+            // cannot prove resumed segment bytes and would discard the `.part` file).
+            if request.strict_part_context
+                && checksum.is_none()
+                && !matches!(
+                    plan.identity(),
+                    StableObjectIdentity::StableStrongEtag { .. }
+                )
+            {
+                return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+            }
 
             let evidence = SegmentResponseEvidence {
                 status: SegmentResponseStatus::PartialContent,
@@ -7884,7 +8020,15 @@ impl HttpTransfer {
                 }
                 Some(probe_resp)
             };
-            (plan, segs, reusable_zero_resp, etag_raw, lm_raw)
+            let normalized_strong_etag =
+                etag_raw.as_deref().and_then(strong_etag).map(str::to_owned);
+            (
+                plan,
+                segs,
+                reusable_zero_resp,
+                normalized_strong_etag,
+                lm_raw,
+            )
         };
 
         let is_resume = is_resume_from_existing_meta;
@@ -7978,7 +8122,7 @@ impl HttpTransfer {
 
         let if_range_val = response_etag
             .as_deref()
-            .filter(|v| !v.starts_with("W/") && !v.starts_with("w/"))
+            .and_then(strong_etag)
             .or(response_last_modified.as_deref())
             .map(str::to_owned);
         let worker_prior_validator: Option<RemoteValidator> = session
@@ -8807,8 +8951,13 @@ impl HttpTransfer {
                             ),
                         )));
                     }
-                    let cur_etag = resp.headers().get(ETAG).and_then(|v| v.to_str().ok());
-                    if expected_etag.is_some() && cur_etag != expected_etag {
+                    let cur_etag = resp
+                        .headers()
+                        .get(ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(strong_etag);
+                    let expected_strong_etag = expected_etag.and_then(strong_etag);
+                    if expected_strong_etag.is_some() && cur_etag != expected_strong_etag {
                         pool.release_segment(seg_id, worker_id, false);
                         return Err(SegmentedWorkerOutcome::Attempt(AttemptError::integrity(
                             false,
@@ -8824,8 +8973,17 @@ impl HttpTransfer {
                     let cur_lm = resp
                         .headers()
                         .get(LAST_MODIFIED)
-                        .and_then(|v| v.to_str().ok());
-                    if expected_etag.is_none() && expected_lm.is_some() && cur_lm != expected_lm {
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim);
+                    let expected_lm_trimmed = expected_lm.map(str::trim);
+                    let requires_lm_check = matches!(
+                        plan.identity(),
+                        StableObjectIdentity::ConditionalLastModified { .. }
+                    ) || expected_strong_etag.is_none();
+                    if requires_lm_check
+                        && expected_lm_trimmed.is_some()
+                        && cur_lm != expected_lm_trimmed
+                    {
                         pool.release_segment(seg_id, worker_id, false);
                         return Err(SegmentedWorkerOutcome::Attempt(AttemptError::integrity(
                             false,
@@ -10412,6 +10570,64 @@ impl AttemptError {
         )
     }
 
+    fn dns_transient(target: &Url, error: &crate::redirect_policy::SsrfDnsError) -> Self {
+        let host = target
+            .host_str()
+            .filter(|h| !h.is_empty() && h.len() <= 253)
+            .unwrap_or("unavailable");
+        let (detail, _) = sanitize_download_diagnostic_text(error.detail());
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "域名解析超时或暂时失败（host={host}，detail={detail}），已保留断点并将自动重试。 network_cause=dns [source=network]"
+                ),
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn ssrf_blocked(target: &Url, error: &crate::redirect_policy::SsrfDnsError) -> Self {
+        let host = target
+            .host_str()
+            .filter(|h| !h.is_empty() && h.len() <= 253)
+            .unwrap_or("unavailable");
+        let (detail, _) = sanitize_download_diagnostic_text(error.detail());
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "目标主机 {} 解析到非公网或受限地址（{}），已被安全策略拒绝。 [source=ssrf]",
+                    host, detail
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_bridge_error(target: &Url, detail: &str) -> Self {
+        let host = target
+            .host_str()
+            .filter(|h| !h.is_empty() && h.len() <= 253)
+            .unwrap_or("unavailable");
+        let (safe_detail, _) = sanitize_download_diagnostic_text(detail);
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "代理连接隧道建立失败（host={host}，detail={safe_detail}），请检查代理配置或稍后重试。 network_cause=proxy [source=network]"
+                ),
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
     fn redirect_rejected(initial: &Url, candidate: Option<&Url>) -> Self {
         let target = candidate
             .and_then(Url::host_str)
@@ -11120,6 +11336,23 @@ fn ensure_response_validator_compatible(
         diagnostic,
     )?;
     ensure_response_value_compatible(previous.content_length, current.content_length, diagnostic)
+}
+
+fn part_url_identity_digest(url: &Url, session: Option<&ResolvedTransferSession>) -> String {
+    if let Some(binding) = session.and_then(ResolvedTransferSession::recovery_identity) {
+        return part_url_sha256(&format!("resolved-binding:{binding}"));
+    }
+    canonical_part_url_sha256(url.as_str())
+}
+
+fn part_meta_matches_url_digest(
+    meta: &PartMetaCheckpoint,
+    part_identity_digest: &str,
+    url: &Url,
+) -> bool {
+    meta.url_sha256 == part_identity_digest
+        || meta.url_sha256 == canonical_part_url_sha256(url.as_str())
+        || meta.url_sha256 == part_url_sha256(url.as_str())
 }
 
 fn strong_etag(value: &str) -> Option<&str> {
@@ -15759,6 +15992,647 @@ mod tests {
         let _ = origin_srv.join();
         let _ = cdn_srv.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_dns_timeout_is_retryable_and_ssrf_and_proxy_errors_are_truthful() {
+        use crate::redirect_policy::SsrfPinnedDnsResolver;
+        use insar_core::{ManualProxy, ProxyPolicy};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Transient DNS timeout -> retryable DL005 with truthful DNS diagnostic, retries max_attempts.
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dns_calls_cl = Arc::clone(&dns_calls);
+        let timeout_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| {
+                dns_calls_cl.fetch_add(1, Ordering::SeqCst);
+                Err("dns lookup timed out".to_owned())
+            },
+        )));
+        let transfer = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 2,
+                backoff: Duration::from_millis(1),
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Direct,
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(timeout_resolver);
+        let req = TransferRequest::new(
+            "t-dns",
+            "i-dns",
+            "https://cumulus.asf.earthdatacloud.nasa.gov/scene.h5",
+            dir.path().join("dns_timeout.h5"),
+            None,
+        )
+        .unwrap();
+        let res = transfer.download(&req, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res.outcome, DownloadOutcome::Failed);
+        assert_eq!(res.attempt_count, 2, "transient DNS timeout must retry");
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 2);
+        let failure = res.failure.expect("failure expected");
+        assert_eq!(failure.code, "DL005");
+        assert!(failure.retryable, "transient DNS timeout must be retryable");
+        assert!(
+            failure.reason_zh.contains("network_cause=dns"),
+            "diagnostic must report DNS cause: {}",
+            failure.reason_zh
+        );
+        assert!(
+            !failure.reason_zh.contains("重定向目标主机"),
+            "must never report fake redirect rejection: {}",
+            failure.reason_zh
+        );
+
+        // 2. Non-public IP rejection -> fail-closed DL005 (retryable=false) with truthful SSRF diagnostic.
+        let ssrf_calls = Arc::new(AtomicUsize::new(0));
+        let ssrf_calls_cl = Arc::clone(&ssrf_calls);
+        let ssrf_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| {
+                ssrf_calls_cl.fetch_add(1, Ordering::SeqCst);
+                Ok(vec!["10.0.0.5:443".parse().unwrap()])
+            },
+        )));
+        let transfer_ssrf = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 3,
+                backoff: Duration::from_millis(1),
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Direct,
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(ssrf_resolver);
+        let req_ssrf = TransferRequest::new(
+            "t-ssrf",
+            "i-ssrf",
+            "https://cumulus.asf.earthdatacloud.nasa.gov/ssrf.h5",
+            dir.path().join("ssrf.h5"),
+            None,
+        )
+        .unwrap();
+        let res_ssrf = transfer_ssrf.download(&req_ssrf, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_ssrf.outcome, DownloadOutcome::Failed);
+        assert_eq!(
+            res_ssrf.attempt_count, 1,
+            "SSRF must fail closed on attempt 1"
+        );
+        assert_eq!(ssrf_calls.load(Ordering::SeqCst), 1);
+        let ssrf_fail = res_ssrf.failure.expect("ssrf failure");
+        assert_eq!(ssrf_fail.code, "DL005");
+        assert!(!ssrf_fail.retryable);
+        assert!(
+            ssrf_fail.reason_zh.contains("非公网"),
+            "must report non-public IP: {}",
+            ssrf_fail.reason_zh
+        );
+        assert!(!ssrf_fail.reason_zh.contains("重定向目标主机"));
+
+        // 3. Active ManualProxy delegates resolution when local DNS fails transiently.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let seen_connect = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_connect);
+        let proxy_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    if let Some(first) = String::from_utf8_lossy(&buf[..n]).lines().next() {
+                        seen_bg.lock().unwrap().push(first.to_owned());
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let failing_local_dns = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| Err("dns lookup timed out".to_owned()),
+        )));
+        let transfer_proxy_dns = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(ManualProxy::new("127.0.0.1", proxy_port).unwrap()),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(failing_local_dns);
+        let req_proxy = TransferRequest::new(
+            "t-pdns",
+            "i-pdns",
+            "https://cumulus.asf.earthdatacloud.nasa.gov/via-proxy.h5",
+            dir.path().join("via_proxy.h5"),
+            None,
+        )
+        .unwrap();
+        let _ = transfer_proxy_dns.download(&req_proxy, &|| false, &|| false, &mut |_| {});
+        let _ = proxy_thread.join();
+        let recorded = seen_connect.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "active HTTP proxy should receive CONNECT when local DNS fails transiently"
+        );
+        assert!(
+            recorded[0].starts_with("CONNECT cumulus.asf.earthdatacloud.nasa.gov:443 "),
+            "unexpected CONNECT line: {}",
+            recorded[0]
+        );
+
+        // 4. IpPinnedConnectProxyGuard::spawn failure (https:// manual proxy) surfaces as retryable proxy error.
+        let public_dns = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| Ok(vec!["93.184.216.34:443".parse().unwrap()]),
+        )));
+        let https_proxy = ManualProxy::from_url("https://127.0.0.1:8443").unwrap();
+        let transfer_https_proxy = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(https_proxy),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(public_dns);
+        let req_hp = TransferRequest::new(
+            "t-hp",
+            "i-hp",
+            "https://cumulus.asf.earthdatacloud.nasa.gov/https-proxy.h5",
+            dir.path().join("https_proxy.h5"),
+            None,
+        )
+        .unwrap();
+        let res_hp = transfer_https_proxy.download(&req_hp, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_hp.outcome, DownloadOutcome::Failed);
+        let hp_fail = res_hp.failure.expect("proxy bridge failure");
+        assert_eq!(hp_fail.code, "DL005");
+        assert!(
+            hp_fail.retryable,
+            "proxy bridge error must be retryable: {:?}",
+            hp_fail
+        );
+        assert!(
+            hp_fail.reason_zh.contains("network_cause=proxy"),
+            "must report proxy cause: {}",
+            hp_fail.reason_zh
+        );
+        assert!(!hp_fail.reason_zh.contains("重定向目标主机"));
+    }
+
+    #[test]
+    fn segmented_presigned_sas_refresh_resumes_cleanly_without_dl002_and_resolves_staged_bytes() {
+        use crate::file_core::staging_target_path;
+        use crate::{RefreshDecision, RemoteValidator, ResolvedTransferSession};
+        use sha2::Digest as _;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let payload: Vec<u8> = (0..(64 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        let total = payload.len() as u64;
+        let expected_sha = {
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &payload);
+            format!("{:x}", sha2::Digest::finalize(h))
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let old_sig_served = Arc::new(AtomicUsize::new(0));
+        let old_sig_served_bg = Arc::clone(&old_sig_served);
+        let payload_bg = payload.clone();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let old_sig_served_bg = Arc::clone(&old_sig_served_bg);
+                        let payload_bg = payload_bg.clone();
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut req_buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 1024];
+                            while req_buf.len() < 8192 {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_buf.extend_from_slice(&tmp[..n]);
+                                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&req_buf);
+                            let req_line = req_str.lines().next().unwrap_or("");
+                            // First segment with OLD_SIG succeeds; subsequent segments with OLD_SIG
+                            // simulate mid-download SAS token expiration (HTTP 403).
+                            if req_line.contains("sig=OLD_SIG")
+                                && old_sig_served_bg.fetch_add(1, Ordering::SeqCst) >= 1
+                            {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let mut start = 0usize;
+                            let mut end = payload_bg.len() - 1;
+                            let mut is_range = false;
+                            for line in req_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                            if let Some((a, b)) = spec.split_once('-') {
+                                                if let Ok(s) = a.parse::<usize>() {
+                                                    start = s;
+                                                    end = b
+                                                        .parse::<usize>()
+                                                        .unwrap_or(payload_bg.len() - 1)
+                                                        .min(payload_bg.len() - 1);
+                                                    is_range = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if is_range && start <= end {
+                                let slice = &payload_bg[start..=end];
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nETag: \"sas-strong-v1\"\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"sas-strong-v1\"\r\nConnection: close\r\n\r\n",
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(&payload_bg);
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mpc_granule.tif");
+        let old_url = format!(
+            "http://{addr}/s1-grd/granule.tif?st=2026-01-01&se=2026-01-02&sp=r&sv=2024-01-01&sr=b&sig=OLD_SIG"
+        );
+        let new_url = format!(
+            "http://{addr}/s1-grd/granule.tif?st=2026-01-03&se=2026-01-04&sp=r&sv=2024-01-01&sr=b&sig=NEW_SIG"
+        );
+
+        let transfer = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(5),
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(4)
+        .with_segment_threshold_bytes(16 * 1024);
+
+        let old_asset = ResolvedAsset::new(&old_url, ResolvedMethod::Get)
+            .unwrap()
+            .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::LoopbackFixture)
+            .with_expected_size(Some(total))
+            .with_remote_validator(RemoteValidator {
+                etag: Some("\"sas-strong-v1\"".to_owned()),
+                last_modified: None,
+                content_length: Some(total),
+            });
+        let old_req =
+            TransferRequest::new("t-sas", "i-sas", &old_url, dest.clone(), Some(total)).unwrap();
+        let mut session = ResolvedTransferSession::new(2).unwrap();
+        session.set_recovery_identity("stable-mpc-binding-key".to_owned());
+
+        let first = transfer.download_resolved(
+            &old_req,
+            &old_asset,
+            AuthRefreshPolicyId::PlanetaryComputerSasV1,
+            &mut session,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        );
+        assert!(
+            matches!(first, ResolvedTransferResult::AuthRejected(rej) if rej.status_code == 403),
+            "first segmented transfer must return 403 AuthRejected on SAS expiry: {first:?}"
+        );
+
+        let completed_before_refresh = transfer.completed_part_bytes(&dest);
+        assert!(
+            completed_before_refresh > 0 && completed_before_refresh < total,
+            "expected partial segmented progress before refresh, got {completed_before_refresh}/{total}"
+        );
+
+        let new_asset = ResolvedAsset::new(&new_url, ResolvedMethod::Get)
+            .unwrap()
+            .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::LoopbackFixture)
+            .with_expected_size(Some(total))
+            .with_remote_validator(RemoteValidator {
+                etag: Some("\"sas-strong-v1\"".to_owned()),
+                last_modified: None,
+                content_length: Some(total),
+            });
+        let new_req =
+            TransferRequest::new("t-sas", "i-sas", &new_url, dest.clone(), Some(total)).unwrap();
+        session.apply_refresh_decision(RefreshDecision::ResumeFrom {
+            offset: completed_before_refresh,
+        });
+
+        let res = transfer.download_resolved(
+            &new_req,
+            &new_asset,
+            AuthRefreshPolicyId::PlanetaryComputerSasV1,
+            &mut session,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        );
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+
+        match res {
+            ResolvedTransferResult::Finished(done) => {
+                assert_eq!(
+                    done.outcome,
+                    DownloadOutcome::Completed,
+                    "refreshed SAS URL must resume segmented part cleanly, got {:?}",
+                    done.failure
+                );
+            }
+            ResolvedTransferResult::AuthRejected(rej) => panic!("unexpected auth reject: {rej:?}"),
+        }
+        let landed = fs::read(&dest).unwrap();
+        let landed_sha = {
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &landed);
+            format!("{:x}", sha2::Digest::finalize(h))
+        };
+        assert_eq!(landed_sha, expected_sha);
+
+        // Verify TransferBackend::completed_part_bytes resolves Auto-SSD staging target path.
+        let staging_dir = dir.path().join("ssd_stage");
+        let slow_dest = dir.path().join("external/granule.tif");
+        let staged = staging_target_path(&staging_dir, &slow_dest);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(part_path(&staged), vec![42u8; 4096]).unwrap();
+        let staging_transfer = HttpTransfer::new_without_system_proxy(TransferOptions::default())
+            .unwrap()
+            .with_ssd_staging(false, true, Some(staging_dir));
+        assert_eq!(staging_transfer.completed_part_bytes(&slow_dest), 4096);
+    }
+
+    #[test]
+    fn segmented_weak_etag_enforces_last_modified_and_strict_part_context_requires_strong_etag() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let payload: Vec<u8> = (0..(48 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let total = payload.len() as u64;
+
+        let spawn_weak_etag_server = |vary_lm_on_second: bool| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let payload_bg = payload.clone();
+            let handle = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let hit = hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let mut start = 0usize;
+                            let mut end = payload_bg.len() - 1;
+                            let mut is_range = false;
+                            for line in req_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                            if let Some((a, b)) = spec.split_once('-') {
+                                                if let Ok(s) = a.parse::<usize>() {
+                                                    start = s;
+                                                    end = b
+                                                        .parse::<usize>()
+                                                        .unwrap_or(payload_bg.len() - 1)
+                                                        .min(payload_bg.len() - 1);
+                                                    is_range = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let lm = if vary_lm_on_second && hit >= 1 {
+                                "Thu, 22 Oct 2025 07:28:00 GMT"
+                            } else {
+                                "Wed, 21 Oct 2025 07:28:00 GMT"
+                            };
+                            let weak_etag = if vary_lm_on_second {
+                                "W/\"same-weak\""
+                            } else if hit.is_multiple_of(2) {
+                                " W/\"edge-a\""
+                            } else {
+                                "W/\"edge-b\""
+                            };
+                            if is_range && start <= end {
+                                let slice = &payload_bg[start..=end];
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nETag: {weak_etag}\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {weak_etag}\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(&payload_bg);
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, stop, handle)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Varying weak ETag with stable Last-Modified must succeed in segmented mode (no false DL002).
+        let (addr1, stop1, srv1) = spawn_weak_etag_server(false);
+        let transfer1 = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 1,
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(4)
+        .with_segment_threshold_bytes(16 * 1024);
+        let dest1 = dir.path().join("weak_ok.bin");
+        let req1 = TransferRequest::new(
+            "t-w1",
+            "i-w1",
+            &format!("http://{addr1}/weak_ok.bin"),
+            dest1.clone(),
+            Some(total),
+        )
+        .unwrap();
+        let res1 = transfer1.download(&req1, &|| false, &|| false, &mut |_| {});
+        stop1.store(true, Ordering::Release);
+        let _ = srv1.join();
+        assert_eq!(
+            res1.outcome,
+            DownloadOutcome::Completed,
+            "{:?}",
+            res1.failure
+        );
+        assert!(transfer1.segmented_transfers_count() >= 1);
+        assert_eq!(fs::read(&dest1).unwrap(), payload);
+
+        // 2. Identical weak ETag with changed Last-Modified must fail (Last-Modified NOT bypassed).
+        let (addr2, stop2, srv2) = spawn_weak_etag_server(true);
+        let transfer2 = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 1,
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(4)
+        .with_segment_threshold_bytes(16 * 1024);
+        let dest2 = dir.path().join("weak_changed_lm.bin");
+        let req2 = TransferRequest::new(
+            "t-w2",
+            "i-w2",
+            &format!("http://{addr2}/weak_changed_lm.bin"),
+            dest2,
+            Some(total),
+        )
+        .unwrap();
+        let res2 = transfer2.download(&req2, &|| false, &|| false, &mut |_| {});
+        stop2.store(true, Ordering::Release);
+        let _ = srv2.join();
+        assert_eq!(
+            res2.outcome,
+            DownloadOutcome::Failed,
+            "changed Last-Modified under weak ETag must fail closed"
+        );
+        assert_eq!(
+            res2.failure.as_ref().map(|f| f.code.as_str()),
+            Some("DL002")
+        );
+
+        // 3. strict_part_context without checksum must fall back to single-stream when only weak ETag + Last-Modified exist.
+        let (addr3, stop3, srv3) = spawn_weak_etag_server(false);
+        let transfer3 = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 1,
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(4)
+        .with_segment_threshold_bytes(16 * 1024);
+        let dest3 = dir.path().join("strict_no_ck.bin");
+        let req3 = TransferRequest::new(
+            "t-w3",
+            "i-w3",
+            &format!("http://{addr3}/strict_no_ck.bin"),
+            dest3.clone(),
+            Some(total),
+        )
+        .unwrap()
+        .with_strict_part_context(true);
+        let res3 = transfer3.download(&req3, &|| false, &|| false, &mut |_| {});
+        stop3.store(true, Ordering::Release);
+        let _ = srv3.join();
+        assert_eq!(
+            res3.outcome,
+            DownloadOutcome::Completed,
+            "{:?}",
+            res3.failure
+        );
+        assert_eq!(
+            transfer3.segmented_transfers_count(),
+            0,
+            "strict_part_context without checksum or strong ETag must fall back to single-stream"
+        );
+        assert_eq!(fs::read(&dest3).unwrap(), payload);
+    }
+
+    #[test]
+    fn caller_redirect_allowlist_authorizes_non_default_domain_while_enforcing_hygiene() {
+        let init = Url::parse("https://catalogue.ceda.ac.uk/file.nc").unwrap();
+        let custom_cand = Url::parse("https://dap.ceda.ac.uk/data/file.nc").unwrap();
+        let downgrade = Url::parse("http://dap.ceda.ac.uk/data/file.nc").unwrap();
+        let private_ip = Url::parse("https://10.0.0.1/data/file.nc").unwrap();
+        let userinfo = Url::parse("https://u:p@dap.ceda.ac.uk/data/file.nc").unwrap();
+
+        // Default allowlist does not include ceda.ac.uk, while hygiene allows standard HTTPS public host.
+        assert!(!crate::redirect_policy::default_redirect_target_allowed(
+            &init,
+            &custom_cand
+        ));
+        assert!(crate::redirect_policy::redirect_target_hygiene_allowed(
+            &init,
+            &custom_cand
+        ));
+        // Hygiene always blocks scheme downgrade, private IP, and userinfo even before caller allowlist runs.
+        assert!(!crate::redirect_policy::redirect_target_hygiene_allowed(
+            &init, &downgrade
+        ));
+        assert!(!crate::redirect_policy::redirect_target_hygiene_allowed(
+            &init,
+            &private_ip
+        ));
+        assert!(!crate::redirect_policy::redirect_target_hygiene_allowed(
+            &init, &userinfo
+        ));
     }
 }
 

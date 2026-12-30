@@ -336,11 +336,17 @@ pub fn inspect_destination_verified(
                 .etag
                 .as_deref()
                 .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+            let checksum_backed_lm_validator = checksum.is_some()
+                && meta
+                    .last_modified
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(crate::resolved_part_checkpoint::canonical_http_date);
             if mtime_matches
                 && meta.file_len == 0
                 && meta.url_sha256 == url_sha256
                 && meta.expected_checksum == current_checksum
-                && strong_validator
+                && (strong_validator || checksum_backed_lm_validator)
                 && meta.segmented.as_ref().is_some_and(|seg| {
                     expected_size.is_none_or(|e| seg.total_length == e)
                         && (has_any_non_sparse_segment_file(destination, seg)
@@ -438,7 +444,15 @@ pub fn inspect_destination_verified(
             .etag
             .as_deref()
             .is_some_and(crate::resolved_part_checkpoint::strong_etag);
-        if !strong_validator || !meta.is_incomplete_segmented(size) {
+        let checksum_backed_lm_validator = checksum.is_some()
+            && meta
+                .last_modified
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(crate::resolved_part_checkpoint::canonical_http_date);
+        if !(strong_validator || checksum_backed_lm_validator)
+            || !meta.is_incomplete_segmented(size)
+        {
             discard_unverified_part(destination)?;
             return Ok(FilePreparation::Restart);
         }
@@ -1059,6 +1073,109 @@ pub fn part_url_sha256(url: &str) -> String {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+/// Canonicalizes presigned / time-limited download URLs before hashing so
+/// mid-download token refreshes (Azure Blob SAS `st/se/sig`, AWS SigV4 `X-Amz-*`,
+/// CloudFront `Expires/Policy/Signature/Key-Pair-Id`, GCS `X-Goog-*`) preserve
+/// `.part.meta.json` identity while still distinguishing different assets/queries.
+pub fn canonical_part_url_sha256(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return part_url_sha256(url);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.query().is_none() {
+        return part_url_sha256(url);
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let lower_keys: Vec<String> = pairs.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let host_lower = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let has_key = |needle: &str| lower_keys.iter().any(|k| k == needle);
+    let is_azure_sas = host_lower.ends_with(".blob.core.windows.net")
+        || (has_key("sig") && (has_key("se") || has_key("sv") || has_key("sr") || has_key("st")));
+    let is_aws_sigv4 = lower_keys.iter().any(|k| k.starts_with("x-amz-"))
+        || (has_key("awsaccesskeyid") && has_key("signature") && has_key("expires"));
+    let is_cloudfront_signed =
+        has_key("signature") && has_key("key-pair-id") && (has_key("expires") || has_key("policy"));
+    let is_gcs_signed = lower_keys.iter().any(|k| k.starts_with("x-goog-"))
+        || (has_key("googleaccessid") && has_key("signature") && has_key("expires"));
+
+    if !is_azure_sas && !is_aws_sigv4 && !is_cloudfront_signed && !is_gcs_signed {
+        return part_url_sha256(url);
+    }
+
+    let kept: Vec<(String, String)> = pairs
+        .into_iter()
+        .zip(lower_keys)
+        .filter(|(_, lower)| {
+            if is_azure_sas
+                && matches!(
+                    lower.as_str(),
+                    "st" | "se"
+                        | "sp"
+                        | "sv"
+                        | "sr"
+                        | "sig"
+                        | "skoid"
+                        | "sktid"
+                        | "skt"
+                        | "ske"
+                        | "sks"
+                        | "skv"
+                        | "si"
+                        | "sip"
+                        | "spr"
+                        | "rsct"
+                        | "rscd"
+                        | "rsce"
+                        | "rscl"
+                        | "rscc"
+                )
+            {
+                return false;
+            }
+            if is_aws_sigv4
+                && (lower.starts_with("x-amz-")
+                    || matches!(lower.as_str(), "awsaccesskeyid" | "signature" | "expires"))
+            {
+                return false;
+            }
+            if is_cloudfront_signed
+                && matches!(
+                    lower.as_str(),
+                    "signature" | "key-pair-id" | "expires" | "policy"
+                )
+            {
+                return false;
+            }
+            if is_gcs_signed
+                && (lower.starts_with("x-goog-")
+                    || matches!(lower.as_str(), "googleaccessid" | "signature" | "expires"))
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(pair, _)| pair)
+        .collect();
+
+    parsed.set_fragment(None);
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut serializer = parsed.query_pairs_mut();
+        serializer.clear();
+        for (k, v) in kept {
+            serializer.append_pair(&k, &v);
+        }
+    }
+    part_url_sha256(parsed.as_str())
 }
 
 /// Extracts `(secs, nanos)` modification timestamp from file metadata when available.
@@ -2505,6 +2622,115 @@ mod promotion_mapping_tests {
         assert_eq!(fs::read(&p_path).unwrap(), full);
         assert!(!segment_temp_part_path(&dest, 0).exists());
         assert!(!segment_temp_part_path(&dest, 100).exists());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn canonical_part_url_sha256_strips_volatile_presigned_params_and_preserves_asset_queries() {
+        let sas_a = "https://sentinel1euwest.blob.core.windows.net/s1-grd/scene.tif?st=2026-01-01T00%3A00%3A00Z&se=2026-01-01T01%3A00%3A00Z&sp=r&sv=2024-01-01&sr=b&sig=OLD_SIG_AAA";
+        let sas_b = "https://sentinel1euwest.blob.core.windows.net/s1-grd/scene.tif?st=2026-01-01T02%3A00%3A00Z&se=2026-01-01T03%3A00%3A00Z&sp=r&sv=2024-01-01&sr=b&sig=NEW_SIG_BBB";
+        let sas_other = "https://sentinel1euwest.blob.core.windows.net/s1-grd/other.tif?st=2026-01-01T02%3A00%3A00Z&se=2026-01-01T03%3A00%3A00Z&sp=r&sv=2024-01-01&sr=b&sig=NEW_SIG_BBB";
+        assert_eq!(
+            canonical_part_url_sha256(sas_a),
+            canonical_part_url_sha256(sas_b)
+        );
+        assert_ne!(
+            canonical_part_url_sha256(sas_a),
+            canonical_part_url_sha256(sas_other)
+        );
+
+        let aws_a = "https://usgs-landsat.s3.us-west-2.amazonaws.com/c2/scene.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let aws_b = "https://usgs-landsat.s3.us-west-2.amazonaws.com/c2/scene.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T010000Z&X-Amz-Expires=7200&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            canonical_part_url_sha256(aws_a),
+            canonical_part_url_sha256(aws_b)
+        );
+
+        let cf_a = "https://dy4owt9f80bz7.cloudfront.net/sds/NISAR.h5?Expires=1700000000&Signature=sigA&Key-Pair-Id=K1";
+        let cf_b = "https://dy4owt9f80bz7.cloudfront.net/sds/NISAR.h5?Expires=1800000000&Signature=sigB&Key-Pair-Id=K2";
+        assert_eq!(
+            canonical_part_url_sha256(cf_a),
+            canonical_part_url_sha256(cf_b)
+        );
+
+        // Non-presigned query parameters that identify the asset must never be stripped.
+        let bhoonidhi_a =
+            "https://bhoonidhi-api.nrsc.gov.in/download?id=SCENE_A&collection=NISAR_SSAR_RSLC";
+        let bhoonidhi_b =
+            "https://bhoonidhi-api.nrsc.gov.in/download?id=SCENE_B&collection=NISAR_SSAR_RSLC";
+        assert_ne!(
+            canonical_part_url_sha256(bhoonidhi_a),
+            canonical_part_url_sha256(bhoonidhi_b)
+        );
+        assert_eq!(
+            canonical_part_url_sha256(bhoonidhi_a),
+            part_url_sha256(bhoonidhi_a)
+        );
+    }
+
+    #[test]
+    fn inspect_destination_verified_resumes_checksum_backed_segmented_part_with_last_modified() {
+        let temp = std::env::temp_dir().join(format!(
+            "insar-verified-lm-seg-resume-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let dest = temp.join("scene.tif");
+        let p_path = part_path(&dest);
+        let total = 200_u64;
+        fs::write(&p_path, vec![0_u8; total as usize]).unwrap();
+        let disk_meta = fs::metadata(&p_path).unwrap();
+        let (mtime_secs, mtime_nanos) = file_mtime_tuple(&disk_meta).unwrap();
+        let url_sha = canonical_part_url_sha256("https://example.org/scene.tif");
+        let checksum_hex = "a".repeat(64);
+        let checksum = ExpectedChecksum::new("sha256", &checksum_hex).unwrap();
+
+        let meta = PartMetaCheckpoint {
+            schema_version: 1,
+            file_len: total,
+            mtime_secs,
+            mtime_nanos,
+            url_sha256: url_sha.clone(),
+            etag: None,
+            last_modified: Some("Wed, 21 Oct 2025 07:28:00 GMT".to_owned()),
+            segmented: Some(SegmentedProgressMeta {
+                total_length: total,
+                segments: vec![
+                    SegmentProgressEntry {
+                        start: 0,
+                        end: 100,
+                        written: 100,
+                    },
+                    SegmentProgressEntry {
+                        start: 100,
+                        end: 200,
+                        written: 0,
+                    },
+                ],
+            }),
+            expected_size: Some(total),
+            expected_checksum: Some(("sha256".to_owned(), checksum_hex)),
+            part_sha256: None,
+        };
+        meta.save(&dest).unwrap();
+
+        // Checksum-backed segmented `.part` with canonical Last-Modified resumes cleanly.
+        assert_eq!(
+            inspect_destination_verified(&dest, Some(total), Some(&checksum), &url_sha).unwrap(),
+            FilePreparation::Resume { offset: 100 }
+        );
+
+        // Without checksum, a Last-Modified-only strict `.part` still restarts (fail closed).
+        let mut no_ck_meta = meta;
+        no_ck_meta.expected_checksum = None;
+        no_ck_meta.save(&dest).unwrap();
+        assert_eq!(
+            inspect_destination_verified(&dest, Some(total), None, &url_sha).unwrap(),
+            FilePreparation::Restart
+        );
         let _ = fs::remove_dir_all(&temp);
     }
 }

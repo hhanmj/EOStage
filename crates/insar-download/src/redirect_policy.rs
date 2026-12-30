@@ -40,6 +40,9 @@ const PUBLIC_REDIRECT_ALLOWLIST_DOMAINS: &[&str] = &[
     "githubusercontent.com",
     "huggingface.co",
     "hf.co",
+    "nsidc.org",
+    "ornl.gov",
+    "zenodo.org",
 ];
 
 const EARTHDATA_REDIRECT_ALLOWLIST_DOMAINS: &[&str] = &[
@@ -187,15 +190,22 @@ fn candidate_domain_in(candidate: &Url, allowlist: &[&str]) -> bool {
         .any(|allowed| dns_domain_matches(domain, allowed))
 }
 
-pub fn default_redirect_target_allowed(initial: &Url, candidate: &Url) -> bool {
+pub(crate) fn redirect_target_hygiene_allowed(initial: &Url, candidate: &Url) -> bool {
     if !redirect_base_checks(initial, candidate) {
         return false;
     }
     if is_loopback_url(initial) {
         return is_loopback_url(candidate);
     }
-    if is_disallowed_non_public_host(candidate) || !candidate_uses_standard_port(candidate) {
+    !is_disallowed_non_public_host(candidate) && candidate_uses_standard_port(candidate)
+}
+
+pub fn default_redirect_target_allowed(initial: &Url, candidate: &Url) -> bool {
+    if !redirect_target_hygiene_allowed(initial, candidate) {
         return false;
+    }
+    if is_loopback_url(initial) {
+        return true;
     }
     host_equals_normalized(initial, candidate)
         || candidate_domain_in(candidate, PUBLIC_REDIRECT_ALLOWLIST_DOMAINS)
@@ -277,6 +287,92 @@ fn system_resolve_host_bounded(
         .map_err(|e| format!("dns lookup failed: {e}"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SsrfDnsError {
+    Timeout(String),
+    LookupFailed(String),
+    ForbiddenHost(String),
+    ForbiddenResolvedIp(String),
+}
+
+impl SsrfDnsError {
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::LookupFailed(_))
+    }
+
+    pub(crate) fn detail(&self) -> &str {
+        match self {
+            Self::Timeout(msg)
+            | Self::LookupFailed(msg)
+            | Self::ForbiddenHost(msg)
+            | Self::ForbiddenResolvedIp(msg) => msg.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for SsrfDnsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+pub(crate) fn resolve_and_validate_public_host_typed_with<F>(
+    url: &Url,
+    timeout: Duration,
+    allow_tun_fake_ip_override: bool,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, SsrfDnsError>
+where
+    F: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, String>,
+{
+    if is_loopback_url(url) {
+        return Err(SsrfDnsError::ForbiddenHost(
+            "loopback host blocked".to_owned(),
+        ));
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| SsrfDnsError::ForbiddenHost("missing port".to_owned()))?;
+    if let Some(ip) = parse_url_ip(url) {
+        return if is_ip_public(ip) {
+            Ok(vec![SocketAddr::new(ip, port)])
+        } else {
+            Err(SsrfDnsError::ForbiddenResolvedIp(
+                "non-public literal IP blocked".to_owned(),
+            ))
+        };
+    }
+    let allow_tun_fake_ip = allows_tun_fake_ip_dns(url)
+        || (allow_tun_fake_ip_override
+            && is_standard_https(url)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !is_disallowed_non_public_host(url));
+    let host = url
+        .host_str()
+        .ok_or_else(|| SsrfDnsError::ForbiddenHost("missing host".to_owned()))?;
+    let addrs = resolver(host, port, timeout).map_err(|msg| {
+        if msg.to_ascii_lowercase().contains("timed out") {
+            SsrfDnsError::Timeout(msg)
+        } else {
+            SsrfDnsError::LookupFailed(msg)
+        }
+    })?;
+    if addrs.is_empty() {
+        return Err(SsrfDnsError::LookupFailed(
+            "dns returned no addresses".to_owned(),
+        ));
+    }
+    for addr in &addrs {
+        if !is_resolved_addr_allowed(addr.ip(), allow_tun_fake_ip) {
+            return Err(SsrfDnsError::ForbiddenResolvedIp(
+                "hostname resolved to non-public IP".to_owned(),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
 pub(crate) fn resolve_and_validate_public_host_with<F>(
     url: &Url,
     timeout: Duration,
@@ -285,31 +381,8 @@ pub(crate) fn resolve_and_validate_public_host_with<F>(
 where
     F: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, String>,
 {
-    if is_loopback_url(url) {
-        return Err("loopback host blocked".to_owned());
-    }
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "missing port".to_owned())?;
-    if let Some(ip) = parse_url_ip(url) {
-        return if is_ip_public(ip) {
-            Ok(vec![SocketAddr::new(ip, port)])
-        } else {
-            Err("non-public literal IP blocked".to_owned())
-        };
-    }
-    let allow_tun_fake_ip = allows_tun_fake_ip_dns(url);
-    let host = url.host_str().ok_or_else(|| "missing host".to_owned())?;
-    let addrs = resolver(host, port, timeout)?;
-    if addrs.is_empty() {
-        return Err("dns returned no addresses".to_owned());
-    }
-    for addr in &addrs {
-        if !is_resolved_addr_allowed(addr.ip(), allow_tun_fake_ip) {
-            return Err("hostname resolved to non-public IP".to_owned());
-        }
-    }
-    Ok(addrs)
+    resolve_and_validate_public_host_typed_with(url, timeout, false, resolver)
+        .map_err(|e| e.to_string())
 }
 
 /// Resolves `url` (bounded by `timeout`), rejects any loopback, private,
@@ -329,6 +402,7 @@ pub(crate) fn resolve_and_validate_public_host(
 
 const PINNED_DNS_MAX_ENTRIES: usize = 128;
 const PINNED_DNS_TTL: Duration = Duration::from_secs(60);
+const ALLOWLISTED_TUN_HOSTS_MAX: usize = 256;
 
 struct PinnedHostEntry {
     addrs: Vec<SocketAddr>,
@@ -340,6 +414,7 @@ struct PinnedHostEntry {
 /// validation and TCP connect) and fails closed on any unpinned non-public IP.
 pub(crate) struct SsrfPinnedDnsResolver {
     pins: RwLock<HashMap<String, PinnedHostEntry>>,
+    allowlisted_tun_hosts: Arc<RwLock<std::collections::HashSet<String>>>,
     resolver: HostResolverFn,
 }
 
@@ -347,6 +422,7 @@ impl SsrfPinnedDnsResolver {
     pub(crate) fn new() -> Self {
         Self {
             pins: RwLock::new(HashMap::new()),
+            allowlisted_tun_hosts: Arc::new(RwLock::new(std::collections::HashSet::new())),
             resolver: Arc::new(system_resolve_host_bounded),
         }
     }
@@ -355,8 +431,49 @@ impl SsrfPinnedDnsResolver {
     pub(crate) fn with_resolver(resolver: HostResolverFn) -> Self {
         Self {
             pins: RwLock::new(HashMap::new()),
+            allowlisted_tun_hosts: Arc::new(RwLock::new(std::collections::HashSet::new())),
             resolver,
         }
+    }
+
+    /// Registers a caller-allowlisted standard-HTTPS domain name so RFC 2544
+    /// TUN fake-IP DNS answers (`198.18.0.0/15`) are permitted for this host
+    /// during both pre-connect validation and `reqwest` connect-time lookups.
+    pub(crate) fn allow_tun_fake_ip_url(&self, url: &Url) {
+        if !is_standard_https(url)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || parse_url_ip(url).is_some()
+            || is_disallowed_non_public_host(url)
+        {
+            return;
+        }
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let key = normalized_domain(host.trim_matches(['[', ']']));
+        if key.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .allowlisted_tun_hosts
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= ALLOWLISTED_TUN_HOSTS_MAX && !guard.contains(&key) {
+            guard.clear();
+        }
+        guard.insert(key);
+    }
+
+    fn is_registered_tun_fake_ip_host(&self, host: &str) -> bool {
+        let key = normalized_domain(host.trim_matches(['[', ']']));
+        if key.is_empty() {
+            return false;
+        }
+        self.allowlisted_tun_hosts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
     }
 
     pub(crate) fn pin_host(&self, host: &str, addrs: Vec<SocketAddr>) {
@@ -411,13 +528,18 @@ impl SsrfPinnedDnsResolver {
     /// Resolves and validates `url` using this resolver's backend, pins the
     /// validated `SocketAddr`s so subsequent `reqwest` connects reuse them
     /// without a second DNS lookup, and unpins on failure.
-    pub(crate) fn resolve_and_validate_url(
+    pub(crate) fn resolve_and_validate_url_typed(
         &self,
         url: &Url,
         timeout: Duration,
-    ) -> Result<Vec<SocketAddr>, String> {
+    ) -> Result<Vec<SocketAddr>, SsrfDnsError> {
+        let registered_tun = url
+            .host_str()
+            .is_some_and(|h| self.is_registered_tun_fake_ip_host(h));
         let result =
-            resolve_and_validate_public_host_with(url, timeout, |h, p, t| (self.resolver)(h, p, t));
+            resolve_and_validate_public_host_typed_with(url, timeout, registered_tun, |h, p, t| {
+                (self.resolver)(h, p, t)
+            });
         match &result {
             Ok(addrs) => {
                 if parse_url_ip(url).is_none() {
@@ -434,6 +556,16 @@ impl SsrfPinnedDnsResolver {
         }
         result
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_and_validate_url(
+        &self,
+        url: &Url,
+        timeout: Duration,
+    ) -> Result<Vec<SocketAddr>, String> {
+        self.resolve_and_validate_url_typed(url, timeout)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl reqwest::dns::Resolve for SsrfPinnedDnsResolver {
@@ -446,6 +578,7 @@ impl reqwest::dns::Resolve for SsrfPinnedDnsResolver {
             });
         }
         let resolver = Arc::clone(&self.resolver);
+        let registered_tun = self.is_registered_tun_fake_ip_host(&host);
         Box::pin(async move {
             let addrs = resolver(&host, 0, Duration::from_secs(5)).map_err(|msg| {
                 Box::new(std::io::Error::other(msg)) as Box<dyn std::error::Error + Send + Sync>
@@ -474,7 +607,7 @@ impl reqwest::dns::Resolve for SsrfPinnedDnsResolver {
                 let iter: reqwest::dns::Addrs = Box::new(loopback.into_iter());
                 return Ok(iter);
             }
-            let allow_tun = is_allowlisted_tun_fake_ip_host(&host);
+            let allow_tun = is_allowlisted_tun_fake_ip_host(&host) || registered_tun;
             for sa in &addrs {
                 if !is_resolved_addr_allowed(sa.ip(), allow_tun) {
                     return Err(Box::new(std::io::Error::new(
@@ -617,6 +750,28 @@ impl Drop for IpPinnedConnectProxyGuard {
     }
 }
 
+fn is_allowed_manual_upstream_proxy_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() || is_ip_public(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [o0, o1, ..] = v4.octets();
+            // Explicitly allow RFC 1918 LAN/campus/WSL2 and RFC 6598 CGNAT/Tailscale
+            // proxy addresses when configured via ManualProxy, while continuing to
+            // reject link-local metadata (169.254.0.0/16), unspecified, multicast, etc.
+            v4.is_private() || (o0 == 100 && (64..=127).contains(&o1))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    let [o0, o1, ..] = v4.octets();
+                    v4.is_private() || (o0 == 100 && (64..=127).contains(&o1))
+                })
+        }
+    }
+}
+
 impl IpPinnedConnectProxyGuard {
     pub fn spawn(
         upstream_proxy_url: &str,
@@ -624,6 +779,24 @@ impl IpPinnedConnectProxyGuard {
         expected_port: u16,
         pinned_addrs: &[SocketAddr],
         timeout_secs: u64,
+    ) -> Result<(Self, String), String> {
+        Self::spawn_with_options(
+            upstream_proxy_url,
+            expected_host,
+            expected_port,
+            pinned_addrs,
+            timeout_secs,
+            false,
+        )
+    }
+
+    pub fn spawn_with_options(
+        upstream_proxy_url: &str,
+        expected_host: &str,
+        expected_port: u16,
+        pinned_addrs: &[SocketAddr],
+        timeout_secs: u64,
+        allow_private_upstream: bool,
     ) -> Result<(Self, String), String> {
         if pinned_addrs.is_empty() {
             return Err("SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned());
@@ -655,10 +828,13 @@ impl IpPinnedConnectProxyGuard {
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("SSRF_REJECTED_UNRESOLVED_PROXY_HOST: {up_host}"))?
         };
-        if up_addrs
-            .iter()
-            .any(|sa| !sa.ip().is_loopback() && !is_ip_public(sa.ip()))
-        {
+        if up_addrs.iter().any(|sa| {
+            if allow_private_upstream {
+                !is_allowed_manual_upstream_proxy_ip(sa.ip())
+            } else {
+                !sa.ip().is_loopback() && !is_ip_public(sa.ip())
+            }
+        }) {
             return Err(format!(
                 "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host '{up_host}' resolves to internal address"
             ));
@@ -1446,5 +1622,134 @@ mod tests {
             10,
         )
         .is_err());
+    }
+
+    #[test]
+    fn transient_dns_errors_distinguished_from_ssrf_and_manual_private_proxy_allowed() {
+        use reqwest::dns::Resolve as _;
+
+        let cumulus = Url::parse("https://cumulus.asf.earthdatacloud.nasa.gov/granule.h5").unwrap();
+        let timeout_err = resolve_and_validate_public_host_typed_with(
+            &cumulus,
+            Duration::from_secs(1),
+            false,
+            |_, _, _| Err("dns lookup timed out".to_owned()),
+        )
+        .unwrap_err();
+        assert!(matches!(timeout_err, SsrfDnsError::Timeout(_)));
+        assert!(timeout_err.is_transient());
+
+        let lookup_err = resolve_and_validate_public_host_typed_with(
+            &cumulus,
+            Duration::from_secs(1),
+            false,
+            |_, _, _| Err("dns lookup failed: temporary failure".to_owned()),
+        )
+        .unwrap_err();
+        assert!(matches!(lookup_err, SsrfDnsError::LookupFailed(_)));
+        assert!(lookup_err.is_transient());
+
+        let empty_err = resolve_and_validate_public_host_typed_with(
+            &cumulus,
+            Duration::from_secs(1),
+            false,
+            |_, _, _| Ok(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, SsrfDnsError::LookupFailed(_)));
+        assert!(empty_err.is_transient());
+
+        let private_err = resolve_and_validate_public_host_typed_with(
+            &cumulus,
+            Duration::from_secs(1),
+            false,
+            |_, _, _| Ok(vec!["10.0.0.5:443".parse().unwrap()]),
+        )
+        .unwrap_err();
+        assert!(matches!(private_err, SsrfDnsError::ForbiddenResolvedIp(_)));
+        assert!(!private_err.is_transient());
+
+        let loopback_url = Url::parse("https://127.0.0.1/secret").unwrap();
+        let loopback_err = resolve_and_validate_public_host_typed_with(
+            &loopback_url,
+            Duration::from_secs(1),
+            false,
+            |_, _, _| Ok(vec!["127.0.0.1:443".parse().unwrap()]),
+        )
+        .unwrap_err();
+        assert!(matches!(loopback_err, SsrfDnsError::ForbiddenHost(_)));
+        assert!(!loopback_err.is_transient());
+
+        // ManualProxy explicitly allows private LAN / WSL2 / Tailscale upstream IPs while
+        // continuing to reject cloud metadata link-local (169.254.169.254) and default spawn.
+        let pinned_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        for lan_proxy in [
+            "http://192.168.1.10:7890",
+            "http://10.0.0.5:7890",
+            "http://100.64.1.2:7890",
+        ] {
+            let (_guard, bridge_url) = IpPinnedConnectProxyGuard::spawn_with_options(
+                lan_proxy,
+                "cumulus.asf.earthdatacloud.nasa.gov",
+                443,
+                &[pinned_ip],
+                10,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("manual LAN proxy {lan_proxy} must be accepted: {e}"));
+            assert!(bridge_url.starts_with("http://eostage-pin:"));
+        }
+        assert!(IpPinnedConnectProxyGuard::spawn_with_options(
+            "http://169.254.169.254:80",
+            "cumulus.asf.earthdatacloud.nasa.gov",
+            443,
+            &[pinned_ip],
+            10,
+            true,
+        )
+        .is_err());
+
+        // Public redirect allowlist includes nsidc.org, ornl.gov, and zenodo.org.
+        let origin = Url::parse("https://urs.earthdata.nasa.gov/download").unwrap();
+        for allowed in [
+            "https://n5eil01u.ecs.nsidc.org/file.h5",
+            "https://daac.ornl.gov/file.tif",
+            "https://files.zenodo.org/record/12345/files/data.zip",
+        ] {
+            assert!(
+                default_redirect_target_allowed(&origin, &Url::parse(allowed).unwrap()),
+                "expected public redirect domain allowed: {allowed}"
+            );
+        }
+
+        // Caller-allowlisted host permits TUN fake-IP in SsrfPinnedDnsResolver while
+        // unregistered hosts and literal fake-IP URLs remain rejected.
+        let fake_tun: SocketAddr = "198.18.2.3:443".parse().unwrap();
+        let custom_url = Url::parse("https://data.ceda.ac.uk/archive/scene.tif").unwrap();
+        let unregistered_url =
+            Url::parse("https://unregistered.example.invalid/scene.tif").unwrap();
+        let resolver =
+            SsrfPinnedDnsResolver::with_resolver(Arc::new(move |_, _, _| Ok(vec![fake_tun])));
+        assert!(resolver
+            .resolve_and_validate_url_typed(&custom_url, Duration::from_secs(1))
+            .is_err());
+        resolver.allow_tun_fake_ip_url(&custom_url);
+        let validated = resolver
+            .resolve_and_validate_url_typed(&custom_url, Duration::from_secs(1))
+            .expect("caller-allowlisted host should accept TUN fake-IP");
+        assert_eq!(validated, vec![fake_tun]);
+        resolver.unpin_host("data.ceda.ac.uk");
+        let name: reqwest::dns::Name = "data.ceda.ac.uk".parse().unwrap();
+        let resolved: Vec<SocketAddr> = poll_ready_once(resolver.resolve(name))
+            .expect("unpinned caller-allowlisted host should still accept TUN fake-IP")
+            .collect();
+        assert_eq!(resolved, vec![fake_tun]);
+        assert!(resolver
+            .resolve_and_validate_url_typed(&unregistered_url, Duration::from_secs(1))
+            .is_err());
+        let literal_tun = Url::parse("https://198.18.2.3/scene.tif").unwrap();
+        assert!(resolver
+            .resolve_and_validate_url_typed(&literal_tun, Duration::from_secs(1))
+            .is_err());
     }
 }
