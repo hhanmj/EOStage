@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use insar_core::ed25519_trust::{
     verify_signed_bytes, verify_signed_bytes_with_keys, TrustVerifyError, TrustedEd25519Key,
@@ -39,6 +40,10 @@ pub const OFFLINE_OVERRIDE_FILENAME: &str = "offline-override.v1.json";
 pub const VERIFIED_CACHE_FILENAME: &str = "skill-catalog.v1.json";
 pub const VERIFIED_CACHE_SIG_FILENAME: &str = "skill-catalog.v1.json.sig";
 pub const CACHE_META_FILENAME: &str = "skill-catalog-meta.v1.json";
+const CACHE_GEN_PREFIX: &str = "skill-catalog.v1.gen-";
+const MAX_CACHE_FILENAME_BYTES: usize = 128;
+
+static CACHE_GEN_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Compile-time embedded Tier 3 baseline catalog guaranteed available offline
 /// with zero network or filesystem dependencies.
@@ -309,8 +314,8 @@ pub struct SkillPackCatalogV1 {
     pub entries: Vec<SkillCatalogEntryV1>,
 }
 
-/// Persisted metadata alongside `verified_local_cache` for anti-rollback floor
-/// and conditional refresh state.
+/// Persisted metadata alongside `verified_local_cache` for anti-rollback floor,
+/// atomic generation pointer switching, and conditional refresh state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillCatalogCacheMetaV1 {
@@ -320,6 +325,14 @@ pub struct SkillCatalogCacheMetaV1 {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_code: Option<String>,
+    /// Active generation JSON filename inside `cache_dir`. When absent, falls back
+    /// cleanly to legacy flat `skill-catalog.v1.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_json_file: Option<String>,
+    /// Active generation detached signature filename inside `cache_dir`. When absent,
+    /// falls back cleanly to legacy flat `skill-catalog.v1.json.sig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sig_file: Option<String>,
 }
 
 /// Result of a background or manual catalog refresh attempt.
@@ -702,7 +715,7 @@ impl SkillCatalogManager {
         // Always inspect Tier 2 verified_local_cache revision so anti-rollback
         // floor stays intact even if Tier 1 offline_override is active.
         let verified_cache_attempt =
-            load_verified_local_cache(&config, meta.applied_revision, now_utc_secs, verifier);
+            load_verified_local_cache(&config, &meta, now_utc_secs, verifier);
         let has_verified_local_cache = verified_cache_attempt.as_ref().is_ok_and(Option::is_some);
         let verified_cache_revision = match &verified_cache_attempt {
             Ok(Some(verified)) => verified.catalog.revision.max(meta.applied_revision),
@@ -792,6 +805,21 @@ impl SkillCatalogManager {
     /// Current verified cache revision floor.
     pub fn verified_cache_revision(&self) -> u64 {
         self.verified_cache_revision
+    }
+
+    /// Path to the currently active verified cache JSON file (generation-scoped
+    /// when committed via pointer meta, or legacy flat filename otherwise).
+    pub fn active_cache_json_path(&self) -> PathBuf {
+        resolve_active_cache_paths(&self.config, &self.cache_meta)
+            .map(|(json_path, _)| json_path)
+            .unwrap_or_else(|_| self.config.verified_cache_json_path())
+    }
+
+    /// Path to the currently active verified cache detached `.sig` file.
+    pub fn active_cache_sig_path(&self) -> PathBuf {
+        resolve_active_cache_paths(&self.config, &self.cache_meta)
+            .map(|(_, sig_path)| sig_path)
+            .unwrap_or_else(|_| self.config.verified_cache_sig_path())
     }
 
     /// Re-evaluate whether the active `VerifiedLocalCache` has passed `expires_at`
@@ -884,10 +912,10 @@ impl SkillCatalogManager {
                     && self.verified_cache_revision > 0
                     && verified.catalog.revision == self.verified_cache_revision
                 {
-                    if let Ok(Some(existing)) = read_regular_file_bounded(
-                        &self.config.verified_cache_json_path(),
-                        MAX_SIGNED_JSON_BYTES,
-                    ) {
+                    let active_json_path = self.active_cache_json_path();
+                    if let Ok(Some(existing)) =
+                        read_regular_file_bounded(&active_json_path, MAX_SIGNED_JSON_BYTES)
+                    {
                         if existing == raw_json {
                             // `allow_expired_grace = false` above confirmed non-expiry at
                             // `now_utc_secs` (e.g. after NTP clock recovery).
@@ -910,25 +938,27 @@ impl SkillCatalogManager {
 
                 let new_revision = verified.catalog.revision;
                 let previous_revision = self.verified_cache_revision;
-                let next_meta = SkillCatalogCacheMetaV1 {
-                    applied_revision: new_revision,
-                    etag,
-                    last_error_code: None,
-                };
 
-                // Atomic disk commit: .sig -> .json -> meta.json.
-                if let Err(err) =
-                    self.commit_verified_cache_to_disk(&raw_json, &raw_sig, &next_meta)
-                {
-                    self.refresh_active_expiry_state(now_utc_secs);
-                    let code = err.code().to_owned();
-                    self.cache_meta.last_error_code = Some(code.clone());
-                    return CatalogRefreshOutcome::KeptCached {
-                        revision: current_revision,
-                        active_tier: current_tier,
-                        reason_code: code,
-                    };
-                }
+                // Commit the new generation (.sig + .json under unique generation names)
+                // and flip `meta` via one atomic rename ONLY after both files succeed.
+                let next_meta = match self.commit_verified_cache_to_disk(
+                    new_revision,
+                    etag,
+                    &raw_json,
+                    &raw_sig,
+                ) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        self.refresh_active_expiry_state(now_utc_secs);
+                        let code = err.code().to_owned();
+                        self.cache_meta.last_error_code = Some(code.clone());
+                        return CatalogRefreshOutcome::KeptCached {
+                            revision: current_revision,
+                            active_tier: current_tier,
+                            reason_code: code,
+                        };
+                    }
+                };
 
                 self.has_verified_local_cache = true;
                 self.verified_cache_revision = new_revision;
@@ -956,17 +986,142 @@ impl SkillCatalogManager {
 
     fn commit_verified_cache_to_disk(
         &self,
+        new_revision: u64,
+        etag: Option<String>,
         raw_json: &[u8],
         raw_sig: &[u8],
-        meta: &SkillCatalogCacheMetaV1,
-    ) -> Result<(), SkillCatalogError> {
-        let meta_bytes = serde_json::to_vec_pretty(meta).map_err(|e| {
+    ) -> Result<SkillCatalogCacheMetaV1, SkillCatalogError> {
+        let (gen_json_name, gen_sig_name) =
+            allocate_generation_filenames(&self.config.cache_dir, new_revision)?;
+        let gen_json_path = self.config.cache_dir.join(&gen_json_name);
+        let gen_sig_path = self.config.cache_dir.join(&gen_sig_name);
+
+        let next_meta = SkillCatalogCacheMetaV1 {
+            applied_revision: new_revision,
+            etag,
+            last_error_code: None,
+            active_json_file: Some(gen_json_name.clone()),
+            active_sig_file: Some(gen_sig_name.clone()),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&next_meta).map_err(|e| {
             SkillCatalogError::SchemaInvalid(format!("failed to serialize catalog meta: {e}"))
         })?;
-        write_bytes_atomic(&self.config.verified_cache_sig_path(), raw_sig)?;
-        write_bytes_atomic(&self.config.verified_cache_json_path(), raw_json)?;
-        write_bytes_atomic(&self.config.cache_meta_path(), &meta_bytes)?;
-        Ok(())
+
+        // 1. Write new generation files under fresh filenames (never clobbering
+        //    the currently active generation).
+        write_bytes_atomic(&gen_sig_path, raw_sig)?;
+        if let Err(err) = write_bytes_atomic(&gen_json_path, raw_json) {
+            let _ = fs::remove_file(&gen_sig_path);
+            return Err(err.into());
+        }
+
+        // 2. Flip the active pointer atomically via a single meta rename.
+        if let Err(err) = write_bytes_atomic(&self.config.cache_meta_path(), &meta_bytes) {
+            let _ = fs::remove_file(&gen_json_path);
+            let _ = fs::remove_file(&gen_sig_path);
+            return Err(err.into());
+        }
+
+        // 3. Only AFTER the atomic meta switch succeeds, best-effort prune
+        //    superseded generation-scoped files.
+        prune_superseded_generation_files(&self.config.cache_dir, &gen_json_name, &gen_sig_name);
+        Ok(next_meta)
+    }
+}
+
+fn allocate_generation_filenames(
+    cache_dir: &Path,
+    revision: u64,
+) -> Result<(String, String), SkillCatalogError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nonce = CACHE_GEN_NONCE.fetch_add(1, Ordering::Relaxed);
+        let json_name = format!("{CACHE_GEN_PREFIX}{revision}-{pid}-{nonce}.json");
+        let sig_name = format!("{CACHE_GEN_PREFIX}{revision}-{pid}-{nonce}.sig");
+        if matches!(
+            fs::symlink_metadata(cache_dir.join(&json_name)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) && matches!(
+            fs::symlink_metadata(cache_dir.join(&sig_name)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok((json_name, sig_name));
+        }
+    }
+    Err(SkillCatalogError::Io(
+        "failed to allocate unique generation filenames for skill catalog cache".to_owned(),
+    ))
+}
+
+fn validate_cache_filename(name: &str, required_suffix: &str) -> Result<(), SkillCatalogError> {
+    let valid_chars = !name.is_empty()
+        && name.len() <= MAX_CACHE_FILENAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let valid_prefix = name.starts_with(CACHE_GEN_PREFIX)
+        || name == VERIFIED_CACHE_FILENAME
+        || name == VERIFIED_CACHE_SIG_FILENAME;
+    if !valid_chars || !valid_prefix || name.contains("..") || !name.ends_with(required_suffix) {
+        return Err(SkillCatalogError::SchemaInvalid(format!(
+            "invalid cache generation filename '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_active_cache_paths(
+    config: &SkillCatalogConfig,
+    meta: &SkillCatalogCacheMetaV1,
+) -> Result<(PathBuf, PathBuf), SkillCatalogError> {
+    match (&meta.active_json_file, &meta.active_sig_file) {
+        (Some(json_name), Some(sig_name)) => {
+            validate_cache_filename(json_name, ".json")?;
+            validate_cache_filename(sig_name, ".sig")?;
+            Ok((
+                config.cache_dir.join(json_name),
+                config.cache_dir.join(sig_name),
+            ))
+        }
+        (None, None) => Ok((
+            config.verified_cache_json_path(),
+            config.verified_cache_sig_path(),
+        )),
+        _ => Err(SkillCatalogError::SchemaInvalid(
+            "cache meta has incomplete generation pointer".to_owned(),
+        )),
+    }
+}
+
+fn prune_superseded_generation_files(cache_dir: &Path, active_json: &str, active_sig: &str) {
+    if fs::symlink_metadata(cache_dir)
+        .map(|meta| meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(CACHE_GEN_PREFIX)
+            || (!name.ends_with(".json") && !name.ends_with(".sig"))
+            || name == active_json
+            || name == active_sig
+        {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path)
+            .map(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -1009,12 +1164,11 @@ fn load_offline_override(
 
 fn load_verified_local_cache(
     config: &SkillCatalogConfig,
-    min_revision: u64,
+    meta: &SkillCatalogCacheMetaV1,
     now_utc_secs: i64,
     verifier: &dyn CatalogSignatureVerifier,
 ) -> Result<Option<VerifiedSignedCatalog>, SkillCatalogError> {
-    let json_path = config.verified_cache_json_path();
-    let sig_path = config.verified_cache_sig_path();
+    let (json_path, sig_path) = resolve_active_cache_paths(config, meta)?;
 
     let raw_json = read_regular_file_bounded(&json_path, MAX_SIGNED_JSON_BYTES)?;
     let raw_sig = read_regular_file_bounded(&sig_path, MAX_SIGNATURE_BYTES)?;
@@ -1032,7 +1186,7 @@ fn load_verified_local_cache(
                 &json_bytes,
                 &sig_bytes,
                 now_utc_secs,
-                min_revision.max(1),
+                meta.applied_revision.max(1),
                 true, // Allow expired cache offline grace mode for installed packs.
                 verifier,
             )?;
@@ -1257,7 +1411,6 @@ mod tests {
     use base64::Engine as _;
     use insar_core::ed25519_trust::KEY_ID_PRIMARY;
     use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1528,10 +1681,10 @@ mod tests {
         assert_eq!(mgr.resolved().catalog.revision, 5);
 
         // Snapshot on-disk bytes after rev 5 commit.
-        let cached_json_before =
-            fs::read(config.verified_cache_json_path()).expect("read cached json");
-        let cached_sig_before =
-            fs::read(config.verified_cache_sig_path()).expect("read cached sig");
+        let active_json_before = mgr.active_cache_json_path();
+        let active_sig_before = mgr.active_cache_sig_path();
+        let cached_json_before = fs::read(&active_json_before).expect("read cached json");
+        let cached_sig_before = fs::read(&active_sig_before).expect("read cached sig");
 
         // Failure 1: Transport / DNS / HTTP 503 failure -> KeptCached, rev 5 untouched.
         let res_503 = mgr.apply_refresh(
@@ -1652,11 +1805,11 @@ mod tests {
 
         // Verify on-disk cache and in-memory catalog were NEVER corrupted or blanked out.
         assert_eq!(
-            fs::read(config.verified_cache_json_path()).expect("read json after"),
+            fs::read(&active_json_before).expect("read json after"),
             cached_json_before
         );
         assert_eq!(
-            fs::read(config.verified_cache_sig_path()).expect("read sig after"),
+            fs::read(&active_sig_before).expect("read sig after"),
             cached_sig_before
         );
         assert_eq!(mgr.resolved().catalog.revision, 5);
@@ -1918,8 +2071,9 @@ mod tests {
             }
         ));
 
-        // Case (a): Corrupted .json on disk with intact meta (applied_revision == 5).
-        fs::write(config.verified_cache_json_path(), b"{corrupt-json").expect("corrupt json");
+        // Case (a): Corrupted active generation .json on disk with intact meta (applied_revision == 5).
+        let active_json_a = init_mgr.active_cache_json_path();
+        fs::write(&active_json_a, b"{corrupt-json").expect("corrupt json");
         let mut mgr_a = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
             .expect("startup corrupt json");
         assert_eq!(mgr_a.active_tier(), CatalogTier::BuiltinEmbedded);
@@ -1943,12 +2097,13 @@ mod tests {
         );
         assert_eq!(mgr_a.active_tier(), CatalogTier::VerifiedLocalCache);
         assert_eq!(
-            fs::read(config.verified_cache_json_path()).expect("healed json"),
+            fs::read(mgr_a.active_cache_json_path()).expect("healed json"),
             raw_rev5
         );
 
-        // Case (b): Intact .json + missing .sig with meta (applied_revision == 5).
-        fs::remove_file(config.verified_cache_sig_path()).expect("remove sig");
+        // Case (b): Intact active generation .json + missing .sig with meta (applied_revision == 5).
+        let active_sig_b = mgr_a.active_cache_sig_path();
+        fs::remove_file(&active_sig_b).expect("remove sig");
         let mut mgr_b = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
             .expect("startup missing sig");
         assert_eq!(mgr_b.active_tier(), CatalogTier::BuiltinEmbedded);
@@ -1972,7 +2127,7 @@ mod tests {
         );
         assert_eq!(mgr_b.active_tier(), CatalogTier::VerifiedLocalCache);
         assert_eq!(
-            fs::read(config.verified_cache_sig_path()).expect("healed sig"),
+            fs::read(mgr_b.active_cache_sig_path()).expect("healed sig"),
             sig_rev5
         );
 
@@ -2104,6 +2259,163 @@ mod tests {
                 reason_code: "CATALOG_SYMLINK_REJECTED".to_owned(),
             }
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Regression: Partial generation crash / orphaned .sig never invalidates the previous
+    // committed generation, legacy flat caches stay readable, and unsafe meta pointers fail closed.
+    #[test]
+    fn partial_generation_crash_preserves_last_committed_cache_and_supports_legacy_flat() {
+        let tmp = make_temp_dir("gen_pointer_crash_recovery");
+        let cache_dir = tmp.join("control-plane");
+        fs::create_dir_all(&cache_dir).expect("create cache_dir");
+        let mock = MockKeyedVerifier::new(KEY_ID_PRIMARY);
+        let now_jun = parse_rfc3339_utc_epoch_secs("2026-06-15T00:00:00Z", "now").expect("now_jun");
+        let config = SkillCatalogConfig::new(cache_dir.clone());
+
+        // 1. Legacy flat cache (no generation pointers in meta) loads cleanly at startup.
+        let cat_rev4 = make_catalog(
+            4,
+            "2026-06-01T00:00:00Z",
+            "2026-09-01T00:00:00Z",
+            vec![make_entry(
+                "eostage.sar.legacy-flat",
+                "eostage.skill-pack.v1",
+                "0.2.0",
+                "0.3.0",
+            )],
+        );
+        let raw_rev4 = serde_json::to_vec(&cat_rev4).expect("ser rev4");
+        let sig_rev4 = mock.sign(&raw_rev4);
+        fs::write(config.verified_cache_json_path(), &raw_rev4).expect("write legacy json");
+        fs::write(config.verified_cache_sig_path(), &sig_rev4).expect("write legacy sig");
+        fs::write(
+            config.cache_meta_path(),
+            br#"{"applied_revision":4,"etag":"\"legacy-4\""}"#,
+        )
+        .expect("write legacy meta");
+
+        let mut mgr = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
+            .expect("startup legacy flat");
+        assert_eq!(mgr.active_tier(), CatalogTier::VerifiedLocalCache);
+        assert_eq!(mgr.resolved().catalog.revision, 4);
+        assert_eq!(
+            mgr.resolved().catalog.entries[0].id,
+            "eostage.sar.legacy-flat"
+        );
+
+        // 2. Commit rev 5 atomically via generation-scoped files + meta pointer switch.
+        let cat_rev5 = make_catalog(
+            5,
+            "2026-06-01T00:00:00Z",
+            "2026-09-01T00:00:00Z",
+            vec![make_entry(
+                "eostage.sar.coherence-qa",
+                "eostage.skill-pack.v1",
+                "0.2.0",
+                "0.3.0",
+            )],
+        );
+        let raw_rev5 = serde_json::to_vec(&cat_rev5).expect("ser rev5");
+        let sig_rev5 = mock.sign(&raw_rev5);
+        assert_eq!(
+            mgr.apply_refresh(
+                CatalogRefreshInput::Payload {
+                    raw_json: raw_rev5,
+                    raw_sig: sig_rev5,
+                    etag: Some("\"rev-5\"".to_owned()),
+                },
+                now_jun,
+                &mock,
+            ),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 4,
+                new_revision: 5,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        let rev5_json_path = mgr.active_cache_json_path();
+        let rev5_sig_path = mgr.active_cache_sig_path();
+        assert!(rev5_json_path.is_file());
+        assert!(rev5_sig_path.is_file());
+        assert_ne!(rev5_json_path, config.verified_cache_json_path());
+
+        // 3. Simulate crash mid-commit for rev 6: orphaned new .sig and truncated .json written
+        //    before meta pointer switch. Restart MUST still load complete rev 5 VerifiedLocalCache!
+        let orphan_sig = cache_dir.join("skill-catalog.v1.gen-6-99999-0.sig");
+        let orphan_json = cache_dir.join("skill-catalog.v1.gen-6-99999-0.json");
+        let cat_rev6 = make_catalog(
+            6,
+            "2026-06-01T00:00:00Z",
+            "2026-09-01T00:00:00Z",
+            vec![make_entry(
+                "eostage.sar.rev6",
+                "eostage.skill-pack.v1",
+                "0.2.0",
+                "0.3.0",
+            )],
+        );
+        let raw_rev6 = serde_json::to_vec(&cat_rev6).expect("ser rev6");
+        let sig_rev6 = mock.sign(&raw_rev6);
+        fs::write(&orphan_sig, &sig_rev6).expect("write orphan sig");
+        fs::write(&orphan_json, b"{truncated-mid-crash").expect("write truncated orphan json");
+
+        let mut recovered = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
+            .expect("restart after partial generation crash");
+        assert_eq!(recovered.active_tier(), CatalogTier::VerifiedLocalCache);
+        assert_eq!(recovered.resolved().catalog.revision, 5);
+        assert_eq!(
+            recovered.resolved().catalog.entries[0].id,
+            "eostage.sar.coherence-qa"
+        );
+
+        // 4. Subsequent clean rev 6 refresh switches pointer atomically and prunes both
+        //    superseded rev 5 and orphaned rev 6 generation files.
+        assert_eq!(
+            recovered.apply_refresh(
+                CatalogRefreshInput::Payload {
+                    raw_json: raw_rev6,
+                    raw_sig: sig_rev6,
+                    etag: Some("\"rev-6\"".to_owned()),
+                },
+                now_jun,
+                &mock,
+            ),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 5,
+                new_revision: 6,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        assert!(!rev5_json_path.exists());
+        assert!(!rev5_sig_path.exists());
+        assert!(!orphan_sig.exists());
+        assert!(!orphan_json.exists());
+        assert!(recovered.active_cache_json_path().is_file());
+        assert!(recovered.active_cache_sig_path().is_file());
+
+        // 5. Malicious traversal / invalid generation pointers in meta fail closed.
+        for bad_name in [
+            "../outside.json",
+            "/etc/passwd.json",
+            "skill-catalog.v1.gen-6..evil.json",
+            "other-file.json",
+            "skill-catalog.v1.gen-6-1-0.txt",
+        ] {
+            assert!(
+                validate_cache_filename(bad_name, ".json").is_err(),
+                "expected '{bad_name}' to be rejected"
+            );
+        }
+        let partial_meta = SkillCatalogCacheMetaV1 {
+            applied_revision: 6,
+            etag: None,
+            last_error_code: None,
+            active_json_file: Some("skill-catalog.v1.gen-6-1-0.json".to_owned()),
+            active_sig_file: None,
+        };
+        assert!(resolve_active_cache_paths(&config, &partial_meta).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
