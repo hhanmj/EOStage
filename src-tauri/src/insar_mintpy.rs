@@ -178,6 +178,37 @@ impl InsarMintpyRuntimeState {
     pub(crate) fn record_status_for_test(&self, status: InsarPipelineRunStatus) {
         self.record_status(&status.workspace_dir, &status);
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_run(&self, key: &str) -> bool {
+        let norm = normalize_run_key(key);
+        self.active_runs
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.contains_key(&norm))
+    }
+}
+
+struct ActiveRunRegistrationGuard<'a> {
+    runtime: &'a InsarMintpyRuntimeState,
+    run_key: String,
+}
+
+impl<'a> ActiveRunRegistrationGuard<'a> {
+    fn register(
+        runtime: &'a InsarMintpyRuntimeState,
+        run_key: String,
+        controller: Arc<ProcessTreeController>,
+    ) -> Result<Self, ShellError> {
+        runtime.register_run(&run_key, controller)?;
+        Ok(Self { runtime, run_key })
+    }
+}
+
+impl Drop for ActiveRunRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.unregister_run(&self.run_key);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1352,13 +1383,13 @@ pub(crate) fn preflight_mintpy_numpy_compatibility_for_env(
     app_data_dir: &Path,
     env_prefix: &Path,
     python_path: &Path,
+    controller: &ProcessTreeController,
 ) -> Result<(), ShellError> {
-    let controller = ProcessTreeController::new();
     preflight_mintpy_numpy_compatibility_for_env_with_timeouts(
         app_data_dir,
         env_prefix,
         python_path,
-        &controller,
+        controller,
         Duration::from_secs(NUMPY_PREFLIGHT_TIMEOUT_SECS),
         Duration::from_secs(NUMPY_PREFLIGHT_STALL_TIMEOUT_SECS),
     )
@@ -1367,9 +1398,15 @@ pub(crate) fn preflight_mintpy_numpy_compatibility_for_env(
 pub(crate) fn preflight_mintpy_numpy_compatibility(
     app_data_dir: &Path,
     explicit_env: Option<&str>,
+    controller: &ProcessTreeController,
 ) -> Result<(), ShellError> {
     let (env_prefix, python_path) = resolve_python_for_mintpy(app_data_dir, explicit_env)?;
-    preflight_mintpy_numpy_compatibility_for_env(app_data_dir, &env_prefix, &python_path)
+    preflight_mintpy_numpy_compatibility_for_env(
+        app_data_dir,
+        &env_prefix,
+        &python_path,
+        controller,
+    )
 }
 
 fn read_tropo_method_from_cfg_file(cfg_path: &Path) -> String {
@@ -4465,14 +4502,16 @@ pub fn clip_align_workspace(
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     reject_symlinked_mintpy_subtrees(&workspace_dir)?;
     check_mintpy_disk_budget(&input_dir, &workspace_dir)?;
-    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref())?;
+
+    let controller = Arc::new(ProcessTreeController::new());
+    let run_key = workspace_dir.to_string_lossy().to_string();
+    let _run_guard =
+        ActiveRunRegistrationGuard::register(runtime, run_key, Arc::clone(&controller))?;
+    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref(), &controller)?;
 
     let nisar_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
     let is_nisar_gunw =
         !nisar_files.is_empty() && collect_relative_pair_signature(&input_dir).is_empty();
-    let controller = Arc::new(ProcessTreeController::new());
-    let run_key = workspace_dir.to_string_lossy().to_string();
-    runtime.register_run(&run_key, Arc::clone(&controller))?;
 
     if is_nisar_gunw {
         let adapted_dir = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
@@ -4487,7 +4526,7 @@ pub fn clip_align_workspace(
             "apply_ionosphere_correction": true,
             "dem_path": companion_dem,
         });
-        let res = run_worker_sync(
+        let (val, _) = run_worker_sync(
             app_data_dir,
             req.conda_env_path.as_deref(),
             "adapt_nisar_gunw",
@@ -4495,9 +4534,7 @@ pub fn clip_align_workspace(
             Duration::from_secs(600),
             &controller,
             None,
-        );
-        runtime.unregister_run(&run_key);
-        let (val, _) = res?;
+        )?;
         return Ok(InsarClipAlignResponse {
             ok: true,
             workspace_dir: workspace_dir.to_string_lossy().to_string(),
@@ -4527,7 +4564,7 @@ pub fn clip_align_workspace(
         "aligned_dir": aligned_dir.to_string_lossy().to_string(),
         "coherence_table_path": coh_path.to_string_lossy().to_string(),
     });
-    let res = run_worker_sync(
+    let (val, _) = run_worker_sync(
         app_data_dir,
         req.conda_env_path.as_deref(),
         "clip_align",
@@ -4535,10 +4572,7 @@ pub fn clip_align_workspace(
         Duration::from_secs(600),
         &controller,
         None,
-    );
-    runtime.unregister_run(&run_key);
-
-    let (val, _) = res?;
+    )?;
     Ok(InsarClipAlignResponse {
         ok: true,
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
@@ -4791,7 +4825,19 @@ pub fn run_pipeline_with_events(
         return Err(non_hyp3_err);
     }
     check_mintpy_disk_budget(&input_dir, &workspace_dir)?;
-    preflight_mintpy_numpy_compatibility(app_data_dir, req.params.conda_env_path.as_deref())?;
+
+    let run_key = workspace_dir.to_string_lossy().to_string();
+    let controller = Arc::new(ProcessTreeController::new());
+    let run_guard =
+        ActiveRunRegistrationGuard::register(runtime, run_key.clone(), Arc::clone(&controller))?;
+    preflight_mintpy_numpy_compatibility(
+        app_data_dir,
+        req.params.conda_env_path.as_deref(),
+        &controller,
+    )?;
+    if controller.is_cancelled() {
+        return Err(insar_err("INSAR_RUN_CANCELLED", "InSAR 处理已被用户取消。"));
+    }
 
     let nisar_gunw_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
     let is_nisar_gunw_input =
@@ -4835,10 +4881,6 @@ pub fn run_pipeline_with_events(
     fs::create_dir_all(&mintpy_dir)
         .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建 MintPy 目录失败: {e}")))?;
     clear_canonical_mode_quality(&mintpy_dir)?;
-
-    let run_key = workspace_dir.to_string_lossy().to_string();
-    let controller = Arc::new(ProcessTreeController::new());
-    runtime.register_run(&run_key, Arc::clone(&controller))?;
 
     let run_id = format!(
         "run-{}",
@@ -5641,7 +5683,7 @@ pub fn run_pipeline_with_events(
         Ok(status.clone())
     })();
 
-    runtime.unregister_run(&run_key);
+    drop(run_guard);
 
     match outcome {
         Ok(done_status) => {
@@ -5899,12 +5941,13 @@ pub fn apply_corrections(
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
     let mintpy_dir = ws.join("mintpy");
     check_mintpy_post_corrections_disk_budget(&mintpy_dir, &ws)?;
-    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref())?;
 
     let controller = Arc::new(ProcessTreeController::new());
     let ws_norm = normalize_run_key(&ws.to_string_lossy());
     let run_key = format!("corr::{ws_norm}");
-    runtime.register_run(&run_key, Arc::clone(&controller))?;
+    let run_guard =
+        ActiveRunRegistrationGuard::register(runtime, run_key, Arc::clone(&controller))?;
+    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref(), &controller)?;
 
     let cfg = serde_json::json!({
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
@@ -5927,7 +5970,7 @@ pub fn apply_corrections(
         &controller,
         None,
     );
-    runtime.unregister_run(&run_key);
+    drop(run_guard);
     let (val, peak) = res?;
 
     let mut report = val.clone();
@@ -10197,8 +10240,10 @@ with tempfile.TemporaryDirectory() as tmp:
         .unwrap();
         fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let err = preflight_mintpy_numpy_compatibility_for_env(&app_data, &env_prefix, &fake_py)
-            .expect_err("mock NumPy 2.1.0 + MintPy 1.6.0 must fail preflight");
+        let ctrl = ProcessTreeController::new();
+        let err =
+            preflight_mintpy_numpy_compatibility_for_env(&app_data, &env_prefix, &fake_py, &ctrl)
+                .expect_err("mock NumPy 2.1.0 + MintPy 1.6.0 must fail preflight");
         assert_eq!(err.code, "MINTPY_NUMPY2_INCOMPATIBLE");
         let ctx = err.context.as_deref().unwrap_or("");
         assert!(
@@ -10415,6 +10460,101 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         .expect_err("cancelled preflight must fail closed");
         assert_eq!(cancel_err.code, "INSAR_RUN_CANCELLED");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_run_aborts_inflight_numpy_preflight_and_unregisters_active_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_test_dir("cancel_inflight_numpy_preflight");
+        let app_data = root.join("appdata");
+        let env_prefix = root.join("envs").join("slow-preflight");
+        let bin_dir = env_prefix.join("bin");
+        let input_dir = root.join("input_stack");
+        let ws_dir = root.join("workspace");
+        let ready_marker = root.join("preflight.started");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&input_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let fake_py = bin_dir.join("python");
+        let py_exe = insar_test_python();
+        fs::write(
+            &fake_py,
+            format!(
+                "#!/bin/sh\nexec \"{}\" -u -c 'import pathlib, time\npathlib.Path(r\"{}\").write_text(\"ready\")\ntime.sleep(30)\n'\n",
+                py_exe.display(),
+                ready_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = InsarMintpyRuntimeState::new();
+        let runtime_bg = runtime.clone();
+        let app_data_bg = app_data.clone();
+        let input_str = input_dir.to_string_lossy().to_string();
+        let ws_str = ws_dir.to_string_lossy().to_string();
+        let env_str = env_prefix.to_string_lossy().to_string();
+
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            run_pipeline(
+                &runtime_bg,
+                &app_data_bg,
+                &InsarPipelineRunRequest {
+                    input_dir: input_str,
+                    workspace_dir: ws_str,
+                    params: InsarPipelineConfigParams {
+                        conda_env_path: Some(env_str),
+                        allow_temp_for_test: true,
+                        ..Default::default()
+                    },
+                },
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_marker.is_file() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for preflight subprocess to start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            runtime.has_active_run(&ws_dir.to_string_lossy()),
+            "shared run controller must be registered before NumPy preflight starts"
+        );
+        let cancelled = runtime
+            .cancel_run(&ws_dir.to_string_lossy())
+            .expect("cancel_run succeeds");
+        assert!(
+            cancelled,
+            "cancel_run must find and signal in-flight preflight"
+        );
+
+        let res = handle.join().expect("pipeline thread joins cleanly");
+        let err = res.expect_err("cancelled preflight must abort run_pipeline");
+        assert_eq!(err.code, "INSAR_RUN_CANCELLED");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "cancellation must abort promptly, took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !runtime.has_active_run(&ws_dir.to_string_lossy()),
+            "active run must be unregistered after preflight cancellation"
+        );
+        assert!(
+            !ws_dir.join("mintpy").exists(),
+            "cancelled preflight must never create mintpy/ or launch computation"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

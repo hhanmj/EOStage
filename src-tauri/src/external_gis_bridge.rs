@@ -1384,7 +1384,7 @@ fn compact_qgis_algorithms_json(raw: &str) -> Option<String> {
 
 fn is_auth_scheme_word(trimmed: &str) -> bool {
     let cleaned = trimmed
-        .trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | '[' | '{' | ')' | ']' | '}' | ','))
+        .trim_matches(['\'', '"', '(', '[', '{', ')', ']', '}', ','])
         .to_ascii_lowercase();
     matches!(cleaned.as_str(), "bearer" | "basic")
 }
@@ -1392,12 +1392,7 @@ fn is_auth_scheme_word(trimmed: &str) -> bool {
 fn is_sensitive_colon_key(raw_key: &str) -> bool {
     let cleaned = raw_key
         .trim()
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '\'' | '"' | '(' | '[' | '{' | ')' | ']' | '}' | ',' | ';'
-            )
-        })
+        .trim_matches(['\'', '"', '(', '[', '{', ')', ']', '}', ',', ';'])
         .to_ascii_lowercase();
     matches!(
         cleaned.as_str(),
@@ -1423,6 +1418,38 @@ fn is_sensitive_colon_key(raw_key: &str) -> bool {
         || cleaned.ends_with("-password")
 }
 
+fn is_benign_non_secret_value(token: &str) -> bool {
+    let inner = token
+        .trim()
+        .trim_start_matches(['\'', '"', '(', '[', '{'])
+        .trim_end_matches(['\'', '"', ')', ']', '}', ',', ';'])
+        .trim()
+        .to_ascii_lowercase();
+    inner.is_empty()
+        || matches!(
+            inner.as_str(),
+            "true"
+                | "false"
+                | "null"
+                | "none"
+                | "nil"
+                | "yes"
+                | "no"
+                | "0"
+                | "1"
+                | "on"
+                | "off"
+                | "[redacted]"
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedactNextMode {
+    None,
+    AuthScheme,
+    ColonKey,
+}
+
 fn redact_preserving_delimiters(token: &str) -> String {
     let lead_len = token
         .find(|c: char| !matches!(c, '\'' | '"' | '(' | '[' | '{'))
@@ -1439,24 +1466,30 @@ fn redact_preserving_delimiters(token: &str) -> String {
 
 fn redact_line_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut redact_next_value = false;
+    let mut redact_next = RedactNextMode::None;
     for word in line.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_end();
         let ws = &word[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();
-        if redact_next_value && !trimmed.is_empty() {
+        if redact_next != RedactNextMode::None && !trimmed.is_empty() {
             if is_auth_scheme_word(trimmed) {
+                redact_next = RedactNextMode::AuthScheme;
                 out.push_str(trimmed);
                 out.push_str(ws);
                 continue;
             }
-            redact_next_value = false;
-            out.push_str(&redact_preserving_delimiters(trimmed));
+            let mode = redact_next;
+            redact_next = RedactNextMode::None;
+            if mode == RedactNextMode::ColonKey && is_benign_non_secret_value(trimmed) {
+                out.push_str(trimmed);
+            } else {
+                out.push_str(&redact_preserving_delimiters(trimmed));
+            }
             out.push_str(ws);
             continue;
         }
         if is_auth_scheme_word(trimmed) {
-            redact_next_value = true;
+            redact_next = RedactNextMode::AuthScheme;
             out.push_str(trimmed);
             out.push_str(ws);
             continue;
@@ -1483,19 +1516,23 @@ fn redact_line_tokens(line: &str) -> String {
             {
                 let after = &trimmed[colon_idx + 1..];
                 if after.is_empty() {
-                    redact_next_value = true;
+                    redact_next = RedactNextMode::ColonKey;
                     out.push_str(trimmed);
                     out.push_str(ws);
                     continue;
                 }
                 if is_auth_scheme_word(after) {
-                    redact_next_value = true;
+                    redact_next = RedactNextMode::AuthScheme;
                     out.push_str(trimmed);
                     out.push_str(ws);
                     continue;
                 }
                 out.push_str(&trimmed[..=colon_idx]);
-                out.push_str(&redact_preserving_delimiters(after));
+                if is_benign_non_secret_value(after) {
+                    out.push_str(after);
+                } else {
+                    out.push_str(&redact_preserving_delimiters(after));
+                }
                 out.push_str(ws);
                 continue;
             }
@@ -6131,5 +6168,16 @@ exit 2
             redacted.contains("{\"api_key\":\"[REDACTED]\"}"),
             "{redacted}"
         );
+
+        // Benign JSON boolean/null/empty sentinels on sensitive-looking keys stay valid JSON.
+        let benign_json = r#"{"has_secret": false, "has_token": true, "api_key": null, "secret_env": "", "token": "fixture-real-tok-999"}"#;
+        let redacted_json = redact_sensitive_text(benign_json);
+        let parsed: serde_json::Value = serde_json::from_str(&redacted_json)
+            .expect("redacted JSON payload must remain valid JSON");
+        assert_eq!(parsed["has_secret"], serde_json::json!(false));
+        assert_eq!(parsed["has_token"], serde_json::json!(true));
+        assert_eq!(parsed["api_key"], serde_json::Value::Null);
+        assert_eq!(parsed["secret_env"], serde_json::json!(""));
+        assert_eq!(parsed["token"], serde_json::json!("[REDACTED]"));
     }
 }
