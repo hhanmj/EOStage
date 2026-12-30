@@ -1637,15 +1637,22 @@ mod tests {
         );
         let settings_path = root.join("network-settings.json");
 
-        // 1. Legacy configs without `source_overrides`, empty `proxy_url`, and
-        //    `"auto"` / `"system"` mode auto-migrate cleanly to Smart Split.
+        // 1. Legacy configs without non-empty `source_overrides`, empty `proxy_url`, and
+        //    `"auto"` / `"system"` mode (or `proxy_enabled: true`) auto-migrate cleanly to Smart Split.
         for legacy_json in [
             r#"{"mode": "auto", "proxy_url": ""}"#,
+            r#"{"mode": " AUTO ", "proxy_url": ""}"#,
             r#"{"mode": "system", "proxy_url": ""}"#,
             r#"{"proxy_mode": "auto", "proxy_url": ""}"#,
             r#"{"proxy_mode": "system", "proxy_enabled": true, "proxy_url": ""}"#,
             r#"{"global_mode": "system", "proxy_enabled": true, "proxy_url": ""}"#,
             r#"{"global_mode": "auto", "proxy_url": ""}"#,
+            r#"{"proxy_enabled": true, "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"mode": "auto", "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"mode": "system", "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"proxy_mode": "auto", "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"global_mode": "auto", "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"global_mode": "system", "proxy_enabled": true, "proxy_url": "", "source_overrides": {}}"#,
         ] {
             std::fs::write(&settings_path, legacy_json).unwrap();
             let migrated = service.get_network_settings().unwrap();
@@ -1720,34 +1727,46 @@ mod tests {
             );
         }
 
-        // 3. Legacy explicit manual proxy with `mode: "manual"` preserves Manual for all channels.
-        std::fs::write(
-            &settings_path,
-            r#"{"mode": "manual", "proxy_url": "http://127.0.0.1:7897"}"#,
-        )
-        .unwrap();
-        let legacy_manual = service.get_network_settings().unwrap();
-        assert_eq!(
-            legacy_manual.effective_global_mode(),
-            insar_core::GlobalProxyMode::Manual
-        );
+        // 3. Legacy explicit manual proxy (missing or empty `source_overrides`) preserves Manual for all channels.
         let expected_manual = insar_core::ProxyPolicy::Manual(
             insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
         );
-        for ch in insar_core::NetworkSourceChannel::ALL {
-            assert_eq!(service.channel_proxy_policy(ch), expected_manual);
+        for manual_json in [
+            r#"{"mode": "manual", "proxy_url": "http://127.0.0.1:7897"}"#,
+            r#"{"mode": "manual", "proxy_url": "http://127.0.0.1:7897", "source_overrides": {}}"#,
+            r#"{"proxy_enabled": true, "proxy_url": "http://127.0.0.1:7897", "source_overrides": {}}"#,
+        ] {
+            std::fs::write(&settings_path, manual_json).unwrap();
+            let legacy_manual = service.get_network_settings().unwrap();
+            assert_eq!(
+                legacy_manual.effective_global_mode(),
+                insar_core::GlobalProxyMode::Manual,
+                "manual json {manual_json} must preserve Manual"
+            );
+            for ch in insar_core::NetworkSourceChannel::ALL {
+                assert_eq!(
+                    service.channel_proxy_policy(ch),
+                    expected_manual,
+                    "manual json {manual_json} must keep {ch:?} on manual proxy"
+                );
+            }
         }
 
-        // 4. Legacy explicit direct with `mode: "direct"` or `proxy_mode: "direct"` preserves AllDirect.
+        // 4. Legacy explicit direct (missing or empty `source_overrides`, or `global_mode: null` + `mode: "direct"`) preserves AllDirect.
         for direct_json in [
             r#"{"mode": "direct", "proxy_url": ""}"#,
             r#"{"proxy_mode": "direct"}"#,
+            r#"{"mode": "direct", "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"proxy_enabled": false, "proxy_url": "", "source_overrides": {}}"#,
+            r#"{"global_mode": null, "mode": "direct", "proxy_url": ""}"#,
+            r#"{"global_mode": null, "mode": " Direct ", "proxy_url": ""}"#,
         ] {
             std::fs::write(&settings_path, direct_json).unwrap();
             let direct = service.get_network_settings().unwrap();
             assert_eq!(
                 insar_core::detect_network_scene_preset(&direct),
-                Some(insar_core::NetworkScenePreset::AllDirect)
+                Some(insar_core::NetworkScenePreset::AllDirect),
+                "direct json {direct_json} must preserve AllDirect"
             );
             for ch in insar_core::NetworkSourceChannel::ALL {
                 assert_eq!(
@@ -1773,13 +1792,21 @@ mod tests {
             insar_core::ProxyPolicy::System
         );
 
-        // 6. `deny_unknown_fields` still rejects unknown garbage keys alongside `mode`/`proxy_mode`.
-        std::fs::write(
-            &settings_path,
+        // 6. Fail-closed on unknown keys, invalid mode/proxy_mode strings, non-object source_overrides, and corrupt JSON.
+        for invalid_json in [
             r#"{"mode": "auto", "totally_unknown_field": true}"#,
-        )
-        .unwrap();
-        assert!(service.get_network_settings().is_err());
+            r#"{"mode": "bogus"}"#,
+            r#"{"mode": "auto", "proxy_mode": "bogus"}"#,
+            r#"{"global_mode": ""}"#,
+            r#"{"source_overrides": "bad"}"#,
+            r#"{corrupt json"#,
+        ] {
+            std::fs::write(&settings_path, invalid_json).unwrap();
+            assert!(
+                service.get_network_settings().is_err(),
+                "invalid json {invalid_json} must fail closed"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

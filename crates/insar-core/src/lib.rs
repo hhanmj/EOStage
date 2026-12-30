@@ -70,11 +70,12 @@ pub use longitude_envelope::{
 };
 pub use network_policy::{
     all_follow_global_source_overrides, default_source_overrides, detect_network_scene_preset,
-    dns_name_matches, normalize_dns_name, preset_mode_and_overrides, resolve_ai_model_proxy,
-    resolve_channel_proxy, resolve_global_proxy, resolve_legacy_or_v2_network_mode_and_overrides,
-    resolve_overseas_boundary_proxy, ChannelProxyPolicies, GlobalProxyMode, ManualProxy,
-    NetworkProxySettingsView, NetworkScenePreset, NetworkSourceChannel, ParsedNetworkProxyFile,
-    ProviderNetworkPolicy, ProxyPolicy, ResolvedProxyPolicy, SourceProxyOverride,
+    dns_name_matches, normalize_dns_name, parse_global_proxy_mode_str, preset_mode_and_overrides,
+    resolve_ai_model_proxy, resolve_channel_proxy, resolve_global_proxy,
+    resolve_legacy_or_v2_network_mode_and_overrides, resolve_overseas_boundary_proxy,
+    ChannelProxyPolicies, GlobalProxyMode, ManualProxy, NetworkProxySettingsView,
+    NetworkScenePreset, NetworkSourceChannel, ParsedNetworkProxyFile, ProviderNetworkPolicy,
+    ProxyPolicy, ResolvedProxyPolicy, SourceProxyOverride,
 };
 pub use nisar_multiframe::*;
 pub use nisar_subset::*;

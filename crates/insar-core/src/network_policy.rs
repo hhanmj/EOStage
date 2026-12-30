@@ -35,6 +35,22 @@ pub enum GlobalProxyMode {
     Manual,
 }
 
+/// Parses a canonical or legacy global proxy mode token (`direct`/`none`,
+/// `system`/`auto`, `manual`/`custom`), ignoring leading/trailing ASCII
+/// whitespace and case. Returns `None` for empty or unknown strings.
+pub fn parse_global_proxy_mode_str(raw: &str) -> Option<GlobalProxyMode> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("direct") || trimmed.eq_ignore_ascii_case("none") {
+        Some(GlobalProxyMode::Direct)
+    } else if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("auto") {
+        Some(GlobalProxyMode::System)
+    } else if trimmed.eq_ignore_ascii_case("manual") || trimmed.eq_ignore_ascii_case("custom") {
+        Some(GlobalProxyMode::Manual)
+    } else {
+        None
+    }
+}
+
 /// Per-channel override mode persisted under `source_overrides`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -657,6 +673,9 @@ impl NetworkProxySettingsView for ParsedNetworkProxyFile {
 
 impl ParsedNetworkProxyFile {
     pub fn from_json_value(doc: &serde_json::Value) -> Self {
+        if !doc.is_object() {
+            return Self::default();
+        }
         let test_loopback = cfg!(debug_assertions)
             && doc.get("test_loopback").and_then(|v| v.as_bool()) == Some(true);
         let raw_proxy_url = doc
@@ -673,29 +692,34 @@ impl ParsedNetworkProxyFile {
             raw_proxy_url.to_owned()
         };
 
-        let explicit_mode = doc
-            .get("global_mode")
-            .or_else(|| doc.get("mode"))
-            .or_else(|| doc.get("proxy_mode"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .and_then(|raw| {
-                if raw.eq_ignore_ascii_case("direct") || raw.eq_ignore_ascii_case("none") {
-                    Some(GlobalProxyMode::Direct)
-                } else if raw.eq_ignore_ascii_case("system") || raw.eq_ignore_ascii_case("auto") {
-                    Some(GlobalProxyMode::System)
-                } else if raw.eq_ignore_ascii_case("manual") || raw.eq_ignore_ascii_case("custom") {
-                    Some(GlobalProxyMode::Manual)
-                } else {
-                    None
+        let parse_opt_mode = |key: &str| -> Result<Option<GlobalProxyMode>, ()> {
+            match doc.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(raw)) => {
+                    parse_global_proxy_mode_str(raw).map(Some).ok_or(())
                 }
-            });
+                Some(_) => Err(()),
+            }
+        };
+        let (Ok(parsed_global), Ok(parsed_mode), Ok(parsed_proxy_mode)) = (
+            parse_opt_mode("global_mode"),
+            parse_opt_mode("mode"),
+            parse_opt_mode("proxy_mode"),
+        ) else {
+            return Self::default();
+        };
+        let explicit_mode = parsed_global.or(parsed_mode).or(parsed_proxy_mode);
 
         let proxy_enabled = doc.get("proxy_enabled").and_then(|v| v.as_bool());
-        let raw_overrides = doc.get("source_overrides").and_then(|v| v.as_object());
+        let raw_overrides = match doc.get("source_overrides") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Object(map)) => Some(map),
+            Some(_) => return Self::default(),
+        };
+        let has_explicit_overrides = raw_overrides.is_some_and(|map| !map.is_empty());
         let (global_mode, mut source_overrides) = resolve_legacy_or_v2_network_mode_and_overrides(
             explicit_mode,
-            raw_overrides.is_some(),
+            has_explicit_overrides,
             proxy_enabled,
             &proxy_url,
         );
@@ -1178,7 +1202,9 @@ mod tests {
         let system = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
             "global_mode": "system",
             "proxy_enabled": true,
-            "source_overrides": {}
+            "source_overrides": {
+                "earthdata": "follow_global"
+            }
         }));
         assert_eq!(system.global_proxy_mode(), GlobalProxyMode::System);
         assert_eq!(
@@ -1418,6 +1444,13 @@ mod tests {
             serde_json::json!({ "global_mode": "auto", "proxy_url": "" }),
             serde_json::json!({ "global_mode": "system", "proxy_enabled": true, "proxy_url": "" }),
             serde_json::json!({ "proxy_enabled": true, "proxy_url": "" }),
+            serde_json::json!({ "proxy_enabled": true, "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "mode": "auto", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "mode": " AUTO ", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "mode": "system", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "proxy_mode": "auto", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "global_mode": "auto", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "global_mode": "system", "proxy_enabled": true, "proxy_url": "", "source_overrides": {} }),
         ] {
             let parsed = ParsedNetworkProxyFile::from_json_value(&legacy_doc);
             assert_eq!(
@@ -1495,6 +1528,8 @@ mod tests {
             serde_json::json!({ "mode": "manual", "proxy_url": "http://127.0.0.1:7890" }),
             serde_json::json!({ "proxy_mode": "manual", "proxy_url": "http://127.0.0.1:7890" }),
             serde_json::json!({ "global_mode": "manual", "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "mode": "manual", "proxy_url": "http://127.0.0.1:7890", "source_overrides": {} }),
+            serde_json::json!({ "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890", "source_overrides": {} }),
         ] {
             let parsed = ParsedNetworkProxyFile::from_json_value(&manual_doc);
             assert_eq!(parsed.global_proxy_mode(), GlobalProxyMode::Manual);
@@ -1521,6 +1556,10 @@ mod tests {
             serde_json::json!({ "proxy_mode": "direct" }),
             serde_json::json!({ "global_mode": "direct", "proxy_url": "" }),
             serde_json::json!({ "mode": "direct", "http_proxy": "http://127.0.0.1:7897" }),
+            serde_json::json!({ "mode": "direct", "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "proxy_enabled": false, "proxy_url": "", "source_overrides": {} }),
+            serde_json::json!({ "global_mode": null, "mode": "direct", "proxy_url": "" }),
+            serde_json::json!({ "global_mode": null, "mode": " Direct ", "proxy_url": "" }),
         ] {
             let parsed = ParsedNetworkProxyFile::from_json_value(&direct_doc);
             assert_eq!(parsed.global_proxy_mode(), GlobalProxyMode::Direct);
@@ -1528,6 +1567,25 @@ mod tests {
                 detect_network_scene_preset(&parsed),
                 Some(NetworkScenePreset::AllDirect),
                 "explicit direct doc {direct_doc} must keep all channels Direct"
+            );
+        }
+
+        // Invalid non-null mode fields or non-object `source_overrides` fail closed to
+        // `ParsedNetworkProxyFile::default()` without adopting a potentially corrupt `proxy_url`.
+        for invalid_doc in [
+            serde_json::json!({ "mode": "bogus_invalid", "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "mode": "auto", "proxy_mode": "bogus", "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "global_mode": "", "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "global_mode": 42, "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "source_overrides": "bad", "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!({ "source_overrides": [], "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890" }),
+            serde_json::json!("not-an-object"),
+        ] {
+            let parsed = ParsedNetworkProxyFile::from_json_value(&invalid_doc);
+            assert_eq!(
+                parsed,
+                ParsedNetworkProxyFile::default(),
+                "invalid doc {invalid_doc} must fail closed to default"
             );
         }
     }
