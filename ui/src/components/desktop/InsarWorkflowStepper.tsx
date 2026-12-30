@@ -90,7 +90,7 @@ export function InsarWorkflowStepper({
       key: "03",
       labelKey: "panels.hyp3.workflowStep03Title",
       testId: "insar-module-03-btn",
-      badge: `(${stackCount})`,
+      badge: stackCount > 0 ? `${stackCount}` : null,
       done: stackCount > 0,
       prereqMissing: false,
       prereqTag: null,

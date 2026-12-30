@@ -357,8 +357,21 @@ export function computeNiceTimeSeriesTicks(
   };
 }
 
-export function formatNiceTickLabel(val: number): string {
+export function formatNiceTickLabel(val: number, step?: number): string {
   if (Math.abs(val) < 1e-9) return "0";
+  if (typeof step === "number" && Number.isFinite(step) && step > 0) {
+    let decimals = 0;
+    if (step < 1) {
+      const baseDecimals = Math.ceil(-Math.log10(step));
+      const scaled = step * Math.pow(10, baseDecimals);
+      const needsExtra = Math.abs(scaled - Math.round(scaled)) > 1e-4;
+      decimals = Math.min(4, baseDecimals + (needsExtra ? 1 : 0));
+    } else if (Math.abs(step - Math.round(step)) > 1e-4) {
+      decimals = 1;
+    }
+    if (decimals === 0) return String(Math.round(val));
+    return val.toFixed(decimals);
+  }
   if (Math.abs(val - Math.round(val)) < 1e-6) return String(Math.round(val));
   return val.toFixed(1);
 }
@@ -444,7 +457,7 @@ export function buildMintpyTimeSeriesGeometry(
     (val) => ({
       valueMm: val,
       y: mapY(val),
-      label: formatNiceTickLabel(val),
+      label: formatNiceTickLabel(val, niceAxis.step),
     }),
   );
 

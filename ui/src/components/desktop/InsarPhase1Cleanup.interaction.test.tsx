@@ -1217,9 +1217,10 @@ test("Phase 1 (j): hidden Step 01/02 mount keeps the real Step 03 stack count in
       assert.ok(view.getByTestId("insar-compose-subview-plan") !== null);
       const step03 = view.getByTestId("insar-module-03-btn");
       assert.ok(
-        step03.textContent?.includes("(2)"),
-        `expected Step 03 badge to show (2), got: ${step03.textContent}`,
+        step03.textContent?.includes("2"),
+        `expected Step 03 badge to show 2, got: ${step03.textContent}`,
       );
+      assert.equal(step03.textContent?.includes("(2)"), false);
       assert.equal(step03.textContent?.includes("(0)"), false);
       assert.equal(step03.getAttribute("data-active"), "false");
     });
@@ -1229,7 +1230,7 @@ test("Phase 1 (j): hidden Step 01/02 mount keeps the real Step 03 stack count in
     await waitFor(() => {
       assert.ok(view.getByTestId("hyp3-jobs-panel") !== null);
       const step03 = view.getByTestId("insar-module-03-btn");
-      assert.ok(step03.textContent?.includes("(2)"));
+      assert.ok(step03.textContent?.includes("2"));
       assert.equal(step03.textContent?.includes("(0)"), false);
     });
   } finally {

@@ -268,7 +268,10 @@ export function syncInsarPreviewMap(
     | "removeLayer"
     | "setPaintProperty"
     | "fitBounds"
-  > & { triggerRepaint?: () => void },
+  > & {
+    triggerRepaint?: () => void;
+    getContainer?: () => { clientWidth: number; clientHeight: number } | null;
+  },
   data: InsarPreviewSyncData,
   state: InsarPreviewSyncState,
 ): void {
@@ -492,22 +495,27 @@ export function syncInsarPreviewMap(
     state.lastOverlayCoordsKey = null;
   }
 
-  // 4. Re-fit camera whenever target bounds change
+  // 4. Re-fit camera whenever target bounds change (defer when container is hidden at 0x0)
   const boundsKey = data.targetBounds
     ? data.targetBounds.map((v) => v.toFixed(6)).join(",")
     : null;
   if (boundsKey && boundsKey !== state.lastFittedBoundsKey && data.targetBounds) {
-    state.lastFittedBoundsKey = boundsKey;
-    try {
-      map.fitBounds(
-        [
-          [data.targetBounds[0], data.targetBounds[1]],
-          [data.targetBounds[2], data.targetBounds[3]],
-        ],
-        { padding: 28, duration: 0, maxZoom: 14 },
-      );
-    } catch {
-      // ignore fitBounds error for degenerate viewport
+    const containerEl = map.getContainer?.();
+    const hasNonZeroViewport =
+      !containerEl || (containerEl.clientWidth > 0 && containerEl.clientHeight > 0);
+    if (hasNonZeroViewport) {
+      state.lastFittedBoundsKey = boundsKey;
+      try {
+        map.fitBounds(
+          [
+            [data.targetBounds[0], data.targetBounds[1]],
+            [data.targetBounds[2], data.targetBounds[3]],
+          ],
+          { padding: 28, duration: 0, maxZoom: 14 },
+        );
+      } catch {
+        // ignore fitBounds error for degenerate viewport
+      }
     }
   }
 }

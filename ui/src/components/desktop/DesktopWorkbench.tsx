@@ -156,7 +156,10 @@ import type {
 } from "./InsarMintpyResultPanel";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
-import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  recommendedPlaceLabelModeForBasemap,
+  type PlaceLabelMode,
+} from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
   updateWorkbenchToolOptions,
@@ -1836,7 +1839,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [mapLayerKey, setMapLayerKey] = useState<MapLayerKey>("arcgisSatellite");
   const [mapGlobeMode, setMapGlobeMode] = useState<boolean>(false);
   const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
-  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>(() =>
+    recommendedPlaceLabelModeForBasemap("arcgisSatellite"),
+  );
+  const prevMapLayerKeyRef = useRef<MapLayerKey>(mapLayerKey);
+  useEffect(() => {
+    const prevKey = prevMapLayerKeyRef.current;
+    if (prevKey === mapLayerKey) return;
+    prevMapLayerKeyRef.current = mapLayerKey;
+    setMapPlaceLabelMode((prevMode) => {
+      if (prevMode === "off") return prevMode;
+      const prevRec = recommendedPlaceLabelModeForBasemap(prevKey);
+      const nextRec = recommendedPlaceLabelModeForBasemap(mapLayerKey);
+      if (
+        nextRec !== prevRec &&
+        (prevMode === prevRec || (nextRec !== "image" && prevMode === "image"))
+      ) {
+        return nextRec;
+      }
+      return prevMode;
+    });
+  }, [mapLayerKey]);
   const [mapWorldBoundaryEnabled, setMapWorldBoundaryEnabled] = useState<boolean>(false);
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
   const [manualPanelToggles, setManualPanelToggles] = useState<WorkbenchPanelToggles | null>(null);

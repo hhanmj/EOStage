@@ -41,6 +41,7 @@ import {
   compareHyp3TrackedJobsChronologically,
 } from "./Hyp3JobsPanel";
 import { InsarMapHudAndInspector } from "./InsarMapOverlay";
+import { syncInsarPreviewMap, type InsarPreviewSyncState } from "./InsarMapPreview";
 import { buildInsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 
@@ -220,10 +221,73 @@ test("P0-3 + P1 #5: Craft Workbench range map mounts with non-zero height classe
     const explorerText = view.getByTestId("insar-asset-explorer").textContent ?? "";
     assert.ok(!explorerText.includes("01_Inputs"));
     assert.ok(!explorerText.includes("04_Inversion_Runs"));
+
+    // P1-2: Clicking a hydrated linked node shows 已完成（外部引用） in the inspector,
+    // resolves upstream chips to localized names (no raw IDs), and hides external_linked metric.
+    fireEvent.click(view.getByTestId("insar-pipeline-node-load_data"));
+    await waitFor(() => {
+      const pill = view.getByTestId("insar-inspector-status-pill");
+      assert.ok(
+        pill.textContent?.includes("已完成（外部引用）"),
+        `Inspector status pill must match linked status, got: ${pill.textContent}`,
+      );
+    });
+    fireEvent.click(view.getByTestId("insar-inspector-tab-inputs"));
+    await waitFor(() => {
+      const chip = view.getByTestId("insar-upstream-chip-l2_stack_prepare");
+      assert.ok(!chip.textContent?.includes("l2_stack_prepare"));
+      assert.ok(chip.textContent?.includes("工作区裁剪"));
+    });
+    fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("insar-qc-metric-external_linked"), null);
+    });
   } finally {
     cleanup();
     setInsarProjectTestAdapterForTests(null);
   }
+
+  // P1-1: syncInsarPreviewMap defers fitBounds when container is hidden at 0x0, then fits once resized.
+  let containerWidth = 0;
+  let containerHeight = 0;
+  let fitBoundsCalls = 0;
+  const fakeMap = {
+    getContainer: () => ({ clientWidth: containerWidth, clientHeight: containerHeight }),
+    getSource: () => null,
+    getLayer: () => null,
+    addSource: () => {},
+    addLayer: () => {},
+    removeLayer: () => {},
+    removeSource: () => {},
+    fitBounds: () => {
+      fitBoundsCalls += 1;
+    },
+  };
+  const syncState: InsarPreviewSyncState = { lastFittedBoundsKey: null, lastBasemapDark: null };
+  const previewData = {
+    footprintFeatures: [],
+    aoiBbox: [-99.35, 19.25, -98.85, 19.65] as [number, number, number, number],
+    overlayDataUrl: null,
+    overlayImage: null,
+    validOverlayBbox: null,
+    overlayOpacity: 0.85,
+    referenceLat: null,
+    referenceLon: null,
+    activePixelLat: null,
+    activePixelLon: null,
+    pinnedPoints: undefined,
+    targetBounds: [-99.35, 19.25, -98.85, 19.65] as [number, number, number, number],
+    isDark: false,
+  };
+  syncInsarPreviewMap(fakeMap as never, previewData, syncState);
+  assert.equal(fitBoundsCalls, 0, "0x0 hidden container must not burn fitBounds");
+  assert.equal(syncState.lastFittedBoundsKey, null);
+
+  containerWidth = 800;
+  containerHeight = 520;
+  syncInsarPreviewMap(fakeMap as never, previewData, syncState);
+  assert.equal(fitBoundsCalls, 1, "Visible container must execute fitBounds once resized");
+  assert.ok(syncState.lastFittedBoundsKey !== null);
 });
 
 test("P1 #4 + P1 #8: Baseline network SVG constrains viewport height and INSAR_GAMMA Looks uses resolution hint instead of credits", async () => {
@@ -477,6 +541,10 @@ test("P2 #12: Time-series probe renders rounded Y ticks including 0 and whitespa
     for (const label of tickLabels) {
       assert.ok(!/\.\d+$/.test(label), `Expected rounded integer tick for large range, got: ${label}`);
     }
+
+    // P2-2: Reserved constant-height h-5 hover slot exists before hover so hover causes 0px vertical shift.
+    const slot = view.getByTestId("insar-ts-drawer-tooltip-slot");
+    assert.ok(slot.className.includes("h-5"));
   } finally {
     view.unmount();
   }

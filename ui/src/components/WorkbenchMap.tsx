@@ -2677,6 +2677,21 @@ function WorkbenchMapComponent({
     },
     [placeLabelModeProp, onPlaceLabelModeChange],
   );
+  const prevEffectiveLayerKeyRef = useRef<MapProviderKey>(effectiveLayerKey);
+  useEffect(() => {
+    const prevKey = prevEffectiveLayerKeyRef.current;
+    if (prevKey === effectiveLayerKey) return;
+    prevEffectiveLayerKeyRef.current = effectiveLayerKey;
+    if (placeLabelMode === "off") return;
+    const prevRec = recommendedPlaceLabelModeForBasemap(prevKey);
+    const nextRec = recommendedPlaceLabelModeForBasemap(effectiveLayerKey);
+    if (
+      nextRec !== prevRec &&
+      (placeLabelMode === prevRec || (nextRec !== "image" && placeLabelMode === "image"))
+    ) {
+      setPlaceLabelMode(nextRec);
+    }
+  }, [effectiveLayerKey, placeLabelMode, setPlaceLabelMode]);
   const [uncontrolledWorldBoundary, setUncontrolledWorldBoundary] = useState<boolean>(false);
   const worldBoundaryEnabled = worldBoundaryEnabledProp ?? uncontrolledWorldBoundary;
   const setWorldBoundaryEnabled = useCallback(

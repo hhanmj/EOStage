@@ -104,6 +104,7 @@ export interface InsarVelocityDisplayPatch {
 }
 
 export interface InsarSyncedViewportProps {
+  active?: boolean;
   activeNodeId: string | null;
   activeRecipeId?: InsarSopRecipeId | null;
   localBurstQcReport?: StageQcReport | null;
@@ -168,6 +169,7 @@ export interface InsarSyncedViewportProps {
  * sanitized InsarLogDrawer at the bottom.
  */
 export function InsarSyncedViewport({
+  active = true,
   activeNodeId,
   activeRecipeId = null,
   localBurstQcReport = null,
@@ -830,7 +832,7 @@ export function InsarSyncedViewport({
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden p-3">
             {l1View === "map" ? (
               <InsarMapPreview
-                active={true}
+                active={active && l1View === "map"}
                 className="flex-1 h-full min-h-[340px]"
                 scenes={scenes}
                 aoiBbox={projectAoiBbox}

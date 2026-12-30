@@ -289,7 +289,7 @@ export function InsarTimeSeriesDrawer({
     const yTicks = niceAxis.ticks.map((val) => ({
       valueMm: val,
       y: mapY(val),
-      label: formatNiceTickLabel(val),
+      label: formatNiceTickLabel(val, niceAxis.step),
     }));
     const points = series.valuesMm.map((v, i) => {
       const fitV = fittedSeries[i] ?? v;
@@ -828,18 +828,22 @@ export function InsarTimeSeriesDrawer({
                 </svg>
               </div>
 
-              {activeHover && (
-                <div
-                  data-testid="insar-ts-drawer-tooltip"
-                  className="mt-1 flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
-                >
-                  <span>{formatShortDate(activeHover.date)}</span>
-                  <span className="font-semibold text-sp-text">
-                    {activeHover.valueMm >= 0 ? "+" : ""}
-                    {activeHover.valueMm.toFixed(2)} mm
-                  </span>
-                </div>
-              )}
+              <div
+                data-testid={activeHover ? "insar-ts-drawer-tooltip" : "insar-ts-drawer-tooltip-slot"}
+                className="mt-1 flex h-5 items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
+              >
+                {activeHover ? (
+                  <>
+                    <span>{formatShortDate(activeHover.date)}</span>
+                    <span className="font-semibold text-sp-text">
+                      {activeHover.valueMm >= 0 ? "+" : ""}
+                      {activeHover.valueMm.toFixed(2)} mm
+                    </span>
+                  </>
+                ) : (
+                  <span aria-hidden="true" />
+                )}
+              </div>
 
               {showDataTable && (
                 <div

@@ -215,12 +215,16 @@ export function InsarStandardWorkbenchView({
   const [assetExplorerOpen, setAssetExplorerOpen] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   );
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1080 : true,
+  );
 
   // [P2 #7] Auto-collapse Asset Explorer on live resize below 1024px so backdrop never traps viewport.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleResize = () => {
       setAssetExplorerOpen(window.innerWidth >= 1024);
+      setIsDesktopViewport(window.innerWidth >= 1080);
     };
     window.addEventListener("resize", handleResize);
     if (typeof window.matchMedia === "function") {
@@ -2027,6 +2031,7 @@ export function InsarStandardWorkbenchView({
           )}
         >
           <InsarSyncedViewport
+            active={active && (isDesktopViewport || mobilePane === "viewport")}
             activeNodeId={activeNode?.node_id ?? null}
             activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
             localBurstQcReport={localBurstCoregQc}

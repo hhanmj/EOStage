@@ -350,8 +350,18 @@ test("computeNiceTimeSeriesTicks produces rounded ticks and always includes exac
   assert.ok(res.ticks.includes(0), `Expected 0 tick in ${JSON.stringify(res.ticks)}`);
   assert.ok(res.min <= -144.42 && res.max >= 12.7);
   for (const tick of res.ticks) {
-    assert.equal(formatNiceTickLabel(tick), String(Math.round(tick)));
+    assert.equal(formatNiceTickLabel(tick, res.step), String(Math.round(tick)));
   }
+
+  // Low-amplitude sub-0.5 mm series must keep strictly distinct tick labels (no duplicate 0.0/0.3).
+  const tinyAxis = computeNiceTimeSeriesTicks(-0.45, 0.35, 5);
+  const tinyLabels = tinyAxis.ticks.map((t) => formatNiceTickLabel(t, tinyAxis.step));
+  assert.ok(tinyLabels.includes("0"), `Expected 0 in tiny labels: ${JSON.stringify(tinyLabels)}`);
+  assert.equal(
+    new Set(tinyLabels).size,
+    tinyLabels.length,
+    `Duplicate tick labels found for sub-0.5mm range: ${JSON.stringify(tinyLabels)}`,
+  );
 
   const geo = buildMintpyTimeSeriesGeometry({
     dates: ["20241001", "20241101", "20241201"],
