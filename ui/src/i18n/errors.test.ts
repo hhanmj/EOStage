@@ -45,6 +45,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     ACP_PERMISSION_RESPOND_FAILED,
     ACP_SESSION_CLOSE_FAILED,
     ACP_INSTALL_FAILED,
+    ACP_NODE_RUNTIME_MISSING,
     ACP_SESSION_SET_MODEL_FAILED,
     ACP_QUESTION_RESPOND_FAILED,
     ACP_HISTORY_FAILED,
@@ -65,6 +66,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     ACP_PERMISSION_RESPOND_FAILED: _acpPermissionRespondFailed,
     ACP_SESSION_CLOSE_FAILED: _acpSessionCloseFailed,
     ACP_INSTALL_FAILED: _acpInstallFailed,
+    ACP_NODE_RUNTIME_MISSING: _acpNodeRuntimeMissing,
     ACP_SESSION_SET_MODEL_FAILED: _acpSessionSetModelFailed,
     ACP_QUESTION_RESPOND_FAILED: _acpQuestionRespondFailed,
     ACP_HISTORY_FAILED: _acpHistoryFailed,
@@ -84,6 +86,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(ACP_PERMISSION_RESPOND_FAILED, "回传本机 ACP Agent 权限审批结果失败");
   assert.equal(ACP_SESSION_CLOSE_FAILED, "关闭本机 ACP Agent 会话失败");
   assert.equal(ACP_INSTALL_FAILED, "安装本机 ACP 适配器失败，请检查网络或 npm 权限后重试");
+  assert.equal(ACP_NODE_RUNTIME_MISSING, "未检测到 Node.js / npm 运行时。请安装 Node.js LTS（nodejs.org）或执行 conda install -c conda-forge nodejs，完成后点击「重新扫描」");
   assert.equal(ACP_SESSION_SET_MODEL_FAILED, "切换本机 ACP 会话子模型失败");
   assert.equal(ACP_QUESTION_RESPOND_FAILED, "回传本机 ACP Agent 问题答复失败");
   assert.equal(ACP_HISTORY_FAILED, "读写本机 ACP 历史会话失败");
@@ -129,7 +132,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.ok(!LICSAR_UPSTREAM_NOT_FOUND.includes("代理"));
   assert.ok(LICSAR_UPSTREAM_TIMEOUT.includes("COMET-LiCSAR"));
   assert.ok(LICSAR_TRACK_DISCOVERY_FAILED.includes("CMR"));
-  assert.equal(Object.keys(zh.explanations).length, 46);
+  assert.equal(Object.keys(zh.explanations).length, 47);
   assert.equal(Object.keys(zh.bridge).length, 273);
 });
 
@@ -221,6 +224,7 @@ test("shell message_key maps to its zh-CN text; unknown keys stay unmapped", () 
   assert.equal(explainMessageKey("open_science.unsupported_repository"), zh.bridge.OPEN_SCIENCE_UNSUPPORTED_REPO);
   assert.equal(explainMessageKey("open_science.blocked_url"), zh.bridge.OPEN_SCIENCE_BLOCKED_URL);
   assert.equal(explainMessageKey("open_science.upstream_error"), zh.bridge.OPEN_SCIENCE_UPSTREAM_ERROR);
+  assert.equal(explainMessageKey("acp.node_runtime_missing"), zh.messageKeys.acp.node_runtime_missing);
   for (const key of ["fixture-sensitive", "disk_low", "shell.unknown", "shell.origin_not_allowed.extra", "toString.call", "", "ASF 认证不可用"]) {
     assert.equal(explainMessageKey(key), null, key);
   }

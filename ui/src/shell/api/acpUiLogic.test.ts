@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { formatAcpShellError } from "../../lib/acpClient.ts";
+import {
+  ACP_EVENT_MAP_LAYER_LOAD,
+  EXTERNAL_MCP_HOST_SESSION_ID,
+  formatAcpShellError,
+  type AcpMapLayerLoadEvent,
+} from "../../lib/acpClient.ts";
 import {
   ACP_ADAPTER_PRESETS,
   acpAdapterKey,
@@ -48,6 +53,7 @@ import {
   parseAcpPermissionPlanId,
   resolveAcpPermissionOptionId,
   resolveAcpToolMeta,
+  subscribeExternalMcpMapLayerLoad,
   validateAcpQuestionSubmission,
   type AcpStreamNormalizationState,
 } from "./acpEventBridge.ts";
@@ -567,6 +573,7 @@ test("[P1-2] formatAcpShellError parses Tauri ShellError objects and all 6 ACP_*
     "ACP_PERMISSION_RESPOND_FAILED",
     "ACP_SESSION_CLOSE_FAILED",
     "ACP_INSTALL_FAILED",
+    "ACP_NODE_RUNTIME_MISSING",
     "ACP_SESSION_SET_MODEL_FAILED",
     "ACP_QUESTION_RESPOND_FAILED",
     "ACP_HISTORY_FAILED",
@@ -1144,4 +1151,185 @@ test("[Codex PR255 P2] closeActiveAcpSession and handleAcpResumeHistory clear st
   assert.ok(clearStateMatches.length >= 2, "handleAcpResumeHistory must clear activeRunId on close and hydrate");
   assert.ok(clearDeltaMatches.length >= 2, "handleAcpResumeHistory must clear liveDeltaStore on close and hydrate");
   assert.ok(resumeBody.includes("setRuns([]);"));
+});
+
+test("[Codex PR268 P2] subscribeExternalMcpMapLayerLoad dispatches external MCP layer loads into manual workspace without active ACP session and isolates other sessions", async () => {
+  const listeners: Array<(ev: { payload: unknown }) => void> = [];
+  let unlistenCalled = 0;
+  const fakeListen = async <T>(
+    event: string,
+    handler: (ev: { payload: T }) => void,
+  ) => {
+    assert.equal(event, ACP_EVENT_MAP_LAYER_LOAD);
+    const wrapped = handler as (ev: { payload: unknown }) => void;
+    listeners.push(wrapped);
+    return () => {
+      unlistenCalled += 1;
+      const idx = listeners.indexOf(wrapped);
+      if (idx >= 0) listeners.splice(idx, 1);
+    };
+  };
+
+  const opened: number[] = [];
+  const inspectedPaths: string[] = [];
+  const pushedWorkspaces: string[] = [];
+  const patchedLayers: Array<{ id: string; patch: { title?: string; opacity?: number }; workspace: string }> = [];
+  const focusedBounds: Array<{ west: number; south: number; east: number; north: number; crs: string }> = [];
+  const fallbackVectors: Array<{ workspace: string; id: string; title: string }> = [];
+  const errors: string[] = [];
+
+  const unlisten = await subscribeExternalMcpMapLayerLoad(
+    {
+      targetWorkspace: "manual",
+      hasInspectBridge: () => true,
+      inspectLocalGisFile: async (filePath) => {
+        inspectedPaths.push(filePath);
+        if (filePath.includes("fail-vector")) {
+          throw new Error("vector inspect error");
+        }
+        if (filePath.includes("fail-raster")) {
+          return { kind: "raster", fail: true };
+        }
+        return { filePath };
+      },
+      pushLocalGisResultToMapLayer: (inspected, workspace) => {
+        const rec = inspected as { filePath?: string; fail?: boolean };
+        if (rec.fail) {
+          return { ok: false, error: "raster preview unavailable" };
+        }
+        pushedWorkspaces.push(workspace);
+        return {
+          ok: true,
+          layer: {
+            id: "manual-layer-1",
+            title: "Auto Title",
+            bbox: [103.1, 30.1, 103.9, 30.9],
+          },
+        };
+      },
+      updateMapLayer: (layerId, patch, workspace) => {
+        patchedLayers.push({ id: layerId, patch, workspace });
+      },
+      registerVectorFallbackLayer: (workspace, layer) => {
+        fallbackVectors.push({ workspace, id: layer.id, title: layer.title });
+      },
+      onOpenMap: () => opened.push(1),
+      onFocusBounds: (bounds) => focusedBounds.push(bounds),
+      onError: (msg) => errors.push(msg),
+    },
+    { listener: fakeListen },
+  );
+
+  const emit = (payload: AcpMapLayerLoadEvent) => {
+    for (const fn of [...listeners]) {
+      fn({ payload });
+    }
+  };
+
+  // 1. Non-matching ACP session ID must be ignored by the persistent external-MCP consumer.
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: "acp-sess-isolated",
+    mapScope: "agent:acp-sess-isolated",
+    layer: {
+      layerId: "ignored-layer",
+      title: "Ignored",
+      sourcePath: "/ws/ignored.tif",
+      layerKind: "raster",
+      opacity: 0.7,
+      flyTo: true,
+      bbox: [1, 2, 3, 4],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(opened.length, 0);
+  assert.equal(inspectedPaths.length, 0);
+  assert.equal(pushedWorkspaces.length, 0);
+
+  // 2. External MCP host event reaches subscriber with no active ACP session, pushes to "manual", patches title/opacity, and focuses bounds.
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
+    mapScope: `agent:${EXTERNAL_MCP_HOST_SESSION_ID}`,
+    layer: {
+      layerId: "ext-vel-1",
+      title: "External InSAR Velocity",
+      sourcePath: "/ws/outputs/vel.tif",
+      layerKind: "insar_velocity",
+      opacity: 1.5,
+      flyTo: true,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(opened.length, 1);
+  assert.deepEqual(inspectedPaths, ["/ws/outputs/vel.tif"]);
+  assert.deepEqual(pushedWorkspaces, ["manual"]);
+  assert.deepEqual(patchedLayers, [
+    {
+      id: "manual-layer-1",
+      patch: { title: "External InSAR Velocity", opacity: 1 },
+      workspace: "manual",
+    },
+  ]);
+  assert.deepEqual(focusedBounds, [
+    { west: 103.1, south: 30.1, east: 103.9, north: 30.9, crs: "EPSG:4326" },
+  ]);
+
+  // 3. Vector fallback registers into "manual" on inspect failure; raster failure reports error without registering empty raster.
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
+    mapScope: `agent:${EXTERNAL_MCP_HOST_SESSION_ID}`,
+    layer: {
+      layerId: "ext-vec-1",
+      title: "AOI Boundary",
+      sourcePath: "/ws/fail-vector.geojson",
+      layerKind: "vector",
+      opacity: 0.8,
+      flyTo: false,
+    },
+  });
+  emit({
+    source: "acp_mcp_bridge",
+    sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
+    mapScope: `agent:${EXTERNAL_MCP_HOST_SESSION_ID}`,
+    layer: {
+      layerId: "ext-ras-fail",
+      title: "Broken Raster",
+      sourcePath: "/ws/fail-raster.tif",
+      layerKind: "raster",
+      opacity: 0.8,
+      flyTo: false,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(fallbackVectors, [
+    { workspace: "manual", id: "ext-vec-1", title: "AOI Boundary" },
+  ]);
+  assert.deepEqual(errors, ["raster preview unavailable"]);
+
+  unlisten();
+  assert.equal(unlistenCalled, 1);
+
+  // 4. Source parity guard: DesktopWorkbench mounts persistent consumer and Rust constant matches TS constant.
+  const desktopWbContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "components/desktop/DesktopWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    desktopWbContent.includes("subscribeExternalMcpMapLayerLoad({"),
+    "DesktopWorkbench must mount persistent external MCP map layer consumer",
+  );
+  assert.ok(
+    desktopWbContent.includes('targetWorkspace: "manual"'),
+    "DesktopWorkbench external MCP consumer must target manual workspace map",
+  );
+  const rustHostContent = fs.readFileSync(
+    path.resolve(uiSrcDir, "../../src-tauri/src/acp_host.rs"),
+    "utf8",
+  );
+  assert.ok(
+    rustHostContent.includes(`EXTERNAL_MCP_HOST_SESSION_ID: &str = "${EXTERNAL_MCP_HOST_SESSION_ID}";`),
+    "TS EXTERNAL_MCP_HOST_SESSION_ID must match Rust acp_host.rs constant",
+  );
 });

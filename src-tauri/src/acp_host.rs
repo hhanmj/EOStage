@@ -16,11 +16,12 @@ use insar_acp::adapters::{
 use insar_acp::client::{validate_session_cwd, AcpClient};
 use insar_acp::discovery::{
     build_deterministic_search_dirs, discover_builtin_adapters, find_binary_in_dirs,
-    join_search_dirs_as_path, probe_adapter_with_fallback, probe_discovered_adapter,
-    resolve_windows_cmd_launch, AcpHealthStatus,
+    find_node_binary, find_npm_binary, join_search_dirs_as_path, probe_adapter_with_fallback,
+    probe_discovered_adapter, resolve_windows_cmd_launch, AcpHealthStatus,
 };
 use insar_acp::installer::{
-    clamp_install_timeout, install_builtin_adapter, InstallOptions, InstallProgressEvent,
+    clamp_install_timeout, install_builtin_adapter, is_node_runtime_missing_error, InstallOptions,
+    InstallProgressEvent,
 };
 use insar_acp::permission_bridge::{
     evaluate_permission, validate_selected_option, PendingPermissionGuard, PermissionDecision,
@@ -34,10 +35,15 @@ use insar_acp::protocol::{
     SessionUpdate,
 };
 use insar_agent::data_uri::DataURI;
+use insar_agent::headless_cli::{
+    format_utc_iso8601_now, mcp_host_endpoint_path_in_app_data_dir,
+    remove_mcp_host_endpoint_if_owned, write_mcp_host_endpoint_atomic, McpHostEndpointRecord,
+    EOSTAGE_APP_DATA_DIR_ENV, MCP_HOST_ENDPOINT_FILENAME,
+};
 use insar_agent::session::StoreAccess;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tauri::Manager;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -62,6 +68,8 @@ pub const ACP_EVENT_MODELS_CHANGED: &str = "acp:models-changed";
 pub const ACP_EVENT_QUESTION: &str = "acp:question";
 pub const EXTERNAL_MCP_PLACEHOLDER_PORT: u16 = 41_234;
 pub const EXTERNAL_MCP_TOKEN_PLACEHOLDER: &str = "<YOUR_EOSTAGE_MCP_TOKEN>";
+pub const EXTERNAL_MCP_HOST_SESSION_ID: &str = "eostage-external-mcp-host";
+const ACTIVE_WORKSPACE_FILE: &str = "active_workspace_id";
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 12_000;
 const MAX_PROBE_TIMEOUT_MS: u64 = 60_000;
 const LOOPBACK_IPV4: &str = "127.0.0.1";
@@ -91,6 +99,28 @@ pub struct AcpDiscoveredAdapterDto {
     pub npm_package: Option<String>,
     #[serde(default)]
     pub installable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpDiscoverAdaptersResponse {
+    pub adapters: Vec<AcpDiscoveredAdapterDto>,
+    pub npm_available: bool,
+    pub node_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpInstallError {
+    NodeRuntimeMissing(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for AcpInstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NodeRuntimeMissing(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +362,8 @@ pub struct AcpExternalMcpConfigResponse {
     pub cli_source: String,
     pub port: u16,
     pub uses_placeholder_port: bool,
+    #[serde(default)]
+    pub host_bridge_running: bool,
     pub token_env_name: String,
     pub claude_desktop_json: String,
     pub cursor_json: String,
@@ -729,11 +761,226 @@ impl AcpActiveSession {
     }
 }
 
+struct ExternalMcpHostHandle {
+    server: McpLoopbackServer,
+    port: u16,
+    pid: u32,
+    endpoint_path: PathBuf,
+}
+
+/// Host-managed MCP backend that resolves the active V2 Workspace dynamically
+/// at request time while caching per-workspace `TauriMcpHostBackend` instances
+/// so session AOI, search batches, and run cancellation stay consistent.
+struct DynamicWorkspaceMcpHostBackend {
+    app: tauri::AppHandle,
+    data_root: PathBuf,
+    fallback_workspace_root: PathBuf,
+    backends: StdMutex<HashMap<PathBuf, Arc<TauriMcpHostBackend>>>,
+    closed: AtomicBool,
+}
+
+impl DynamicWorkspaceMcpHostBackend {
+    fn new(app: tauri::AppHandle, data_root: PathBuf, fallback_workspace_root: PathBuf) -> Self {
+        Self {
+            app,
+            data_root,
+            fallback_workspace_root,
+            backends: StdMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn resolve_active_workspace_root(&self) -> PathBuf {
+        let Some(host) = self.app.try_state::<AgentHostState>() else {
+            return self.fallback_workspace_root.clone();
+        };
+        let in_mem_active = host
+            .host()
+            .ok()
+            .and_then(|h| h.active_workspace_id())
+            .filter(|id| !id.trim().is_empty());
+        let disk_active = std::fs::read_to_string(self.data_root.join(ACTIVE_WORKSPACE_FILE))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let preferred_id = in_mem_active.or(disk_active);
+
+        let resolved = host
+            .application()
+            .with_store(|s| {
+                let active_ws = preferred_id
+                    .as_deref()
+                    .and_then(|id| s.get_workspace(id).ok().flatten())
+                    .filter(|w| !w.archived)
+                    .or_else(|| s.get_default_workspace().ok())
+                    .or_else(|| {
+                        s.list_workspaces(false)
+                            .ok()
+                            .and_then(|list| list.into_iter().next())
+                    });
+                let Some(ws) = active_ws else {
+                    return Ok::<Option<PathBuf>, String>(None);
+                };
+                let candidate = ws
+                    .root_dir
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let sr = Path::new(&ws.scratch_root);
+                        sr.parent().unwrap_or(sr).to_path_buf()
+                    });
+                Ok(Some(strip_windows_verbatim_prefix(&candidate)))
+            })
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+
+        resolved.unwrap_or_else(|| self.fallback_workspace_root.clone())
+    }
+
+    fn active_backend(&self) -> Arc<TauriMcpHostBackend> {
+        let ws_root = self.resolve_active_workspace_root();
+        let mut cache = self
+            .backends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&ws_root) {
+            return Arc::clone(existing);
+        }
+        let confirm_handler: Arc<dyn Fn(McpConfirmRequest) -> McpConfirmOutcome + Send + Sync> =
+            Arc::new(|req: McpConfirmRequest| {
+                McpConfirmOutcome::Rejected {
+                reason: format!(
+                    "Tool '{}' requires interactive approval inside an active EOStage ACP session; external MCP clients cannot bypass confirmation gates.",
+                    req.tool_name
+                ),
+            }
+            });
+        let backend = Arc::new(TauriMcpHostBackend::new(
+            self.app.clone(),
+            ws_root.clone(),
+            confirm_handler,
+        ));
+        if self.closed.load(Ordering::Acquire) {
+            backend.cancel_active_runs();
+        }
+        cache.insert(ws_root, Arc::clone(&backend));
+        backend
+    }
+}
+
+impl McpHostBackend for DynamicWorkspaceMcpHostBackend {
+    fn workspace_root(&self) -> PathBuf {
+        self.active_backend().workspace_root()
+    }
+
+    fn get_workspace_state(&self) -> Result<Value, String> {
+        self.active_backend().get_workspace_state()
+    }
+
+    fn set_working_aoi(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.active_backend().set_working_aoi(session_id, args)
+    }
+
+    fn list_satellite_sources(&self) -> Result<Value, String> {
+        self.active_backend().list_satellite_sources()
+    }
+
+    fn search_satellite_scenes(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.active_backend()
+            .search_satellite_scenes(session_id, args)
+    }
+
+    fn load_map_layer(&self, session_id: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().load_map_layer(session_id, args)
+    }
+
+    fn code_runner_write(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.active_backend().code_runner_write(session_id, args)
+    }
+
+    fn code_runner_run(
+        &self,
+        session_id: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.active_backend().code_runner_run(session_id, args)
+    }
+
+    fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_preset_plan(args)
+    }
+
+    fn insar_qc_diagnose(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_qc_diagnose(args)
+    }
+
+    fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().create_download_task(args)
+    }
+
+    fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome {
+        self.active_backend().request_confirmation(req)
+    }
+
+    fn estimate_download_bytes(&self, args: &Map<String, Value>) -> Result<Option<u64>, String> {
+        self.active_backend().estimate_download_bytes(args)
+    }
+
+    fn pin_script_revision_for_run(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Option<(u32, String)>, String> {
+        self.active_backend().pin_script_revision_for_run(args)
+    }
+
+    fn cancel_active_runs(&self) {
+        self.closed.store(true, Ordering::Release);
+        let all: Vec<Arc<TauriMcpHostBackend>> = self
+            .backends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for backend in all {
+            backend.cancel_active_runs();
+        }
+    }
+}
+
+/// Resolves the canonical host MCP endpoint file path for writing:
+/// - When `EOSTAGE_APP_DATA_DIR` is set and non-empty: `<EOSTAGE_APP_DATA_DIR>/v3/mcp_host_endpoint.json`.
+/// - Otherwise: `<startup_data_dir>/mcp_host_endpoint.json` (where `startup_data_dir`
+///   from `application::resolve_app_data_dir` is already `<base>/<Brand>/v3`).
+pub fn resolve_external_mcp_endpoint_path(startup_data_dir: &Path) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os(EOSTAGE_APP_DATA_DIR_ENV).filter(|v| !v.is_empty())
+    {
+        return mcp_host_endpoint_path_in_app_data_dir(Path::new(&override_dir));
+    }
+    startup_data_dir.join(MCP_HOST_ENDPOINT_FILENAME)
+}
+
 /// Manages active local ACP agent sessions and their bound MCP loopback servers.
 pub struct AcpSessionManager {
     sessions: AsyncMutex<HashMap<String, Arc<AcpActiveSession>>>,
     /// Mirrors active session handles for synchronous shutdown in `CloseRequested`/`Drop`.
     sync_registry: StdMutex<HashMap<String, Arc<AcpActiveSession>>>,
+    /// Host-managed loopback MCP server for zero-config external MCP clients.
+    external_mcp_host: StdMutex<Option<ExternalMcpHostHandle>>,
     /// Caches winning `(program, args)` from `probe_adapter` (preserving e.g. Gemini CLI
     /// `legacy_args` fallback across `probe_adapter` -> `start_session`).
     probed_launches: StdMutex<HashMap<AcpAdapterId, (PathBuf, Vec<String>)>>,
@@ -759,11 +1006,95 @@ impl AcpSessionManager {
         Self {
             sessions: AsyncMutex::new(HashMap::new()),
             sync_registry: StdMutex::new(HashMap::new()),
+            external_mcp_host: StdMutex::new(None),
             probed_launches: StdMutex::new(HashMap::new()),
             history_store: StdMutex::new(None),
             resuming_history_ids: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             install_lock: AsyncMutex::new(()),
             active_install_kill: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Starts (idempotently) the host-managed loopback MCP server for external MCP
+    /// clients and atomically persists `<app_data_dir>/v3/mcp_host_endpoint.json`
+    /// with `0600` user-only permissions. Never logs the bearer token.
+    pub fn start_external_mcp_host(
+        &self,
+        app: tauri::AppHandle,
+        startup_data_dir: &Path,
+    ) -> Result<u16, String> {
+        let fallback_ws = startup_data_dir.join("workspaces").join("default");
+        let backend: Arc<dyn McpHostBackend> = Arc::new(DynamicWorkspaceMcpHostBackend::new(
+            app,
+            startup_data_dir.to_path_buf(),
+            fallback_ws,
+        ));
+        let endpoint_path = resolve_external_mcp_endpoint_path(startup_data_dir);
+        self.start_external_mcp_host_with_backend(endpoint_path, backend)
+    }
+
+    /// Testable core for starting the host-managed loopback MCP server with an
+    /// explicit endpoint file path and backend. Holds `self.external_mcp_host`
+    /// across startup and atomic endpoint persistence so concurrent callers
+    /// cannot race and delete a live `mcp_host_endpoint.json`.
+    pub fn start_external_mcp_host_with_backend(
+        &self,
+        endpoint_path: PathBuf,
+        backend: Arc<dyn McpHostBackend>,
+    ) -> Result<u16, String> {
+        let mut guard = self
+            .external_mcp_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.port);
+        }
+
+        let token = generate_session_bearer_token()?;
+        let mut server = McpLoopbackServer::start(
+            EXTERNAL_MCP_HOST_SESSION_ID.to_owned(),
+            token.clone(),
+            backend,
+        )?;
+        let port = server.port();
+        let pid = std::process::id();
+        let record = McpHostEndpointRecord {
+            port,
+            token,
+            pid,
+            updated_at: format_utc_iso8601_now(),
+        };
+        if let Err(err) = write_mcp_host_endpoint_atomic(&endpoint_path, &record) {
+            server.shutdown();
+            return Err(err);
+        }
+
+        *guard = Some(ExternalMcpHostHandle {
+            server,
+            port,
+            pid,
+            endpoint_path,
+        });
+        Ok(port)
+    }
+
+    pub fn external_mcp_host_port(&self) -> Option<u16> {
+        self.external_mcp_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|h| h.port)
+    }
+
+    pub fn shutdown_external_mcp_host(&self) {
+        let handle = self
+            .external_mcp_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut h) = handle {
+            h.server.shutdown();
+            remove_mcp_host_endpoint_if_owned(&h.endpoint_path, h.pid, h.port);
         }
     }
 
@@ -796,36 +1127,19 @@ impl AcpSessionManager {
 
     pub fn discover_adapters(&self) -> Vec<AcpDiscoveredAdapterDto> {
         let search_dirs = current_search_dirs();
-        let specs = builtin_adapters();
-        discover_builtin_adapters(&search_dirs)
-            .into_iter()
-            .map(|d| {
-                let spec = specs.iter().find(|s| s.id == d.adapter_id);
-                let display_name = spec
-                    .map(|s| s.display_name.to_string())
-                    .unwrap_or_else(|| format!("{:?}", d.adapter_id));
-                let npm_package = spec.and_then(|s| s.npm_package.map(str::to_owned));
-                let installable = npm_package.is_some();
-                AcpDiscoveredAdapterDto {
-                    adapter_id: d.adapter_id,
-                    display_name,
-                    status: d.status,
-                    executable: d.executable.map(|p| display_clean_path(&p)),
-                    args: d.args,
-                    shim_path: d.shim_path.map(|p| display_clean_path(&p)),
-                    detail: d.detail,
-                    npm_package,
-                    installable,
-                }
-            })
-            .collect()
+        discover_adapter_dtos_in(&search_dirs)
+    }
+
+    pub fn discover_adapters_with_runtime(&self) -> AcpDiscoverAdaptersResponse {
+        let search_dirs = current_search_dirs();
+        discover_adapters_with_runtime_in(&search_dirs)
     }
 
     pub async fn install_adapter(
         &self,
         req: AcpInstallAdapterRequest,
         sink: Arc<dyn AcpEventSink>,
-    ) -> Result<AcpInstallAdapterResponse, String> {
+    ) -> Result<AcpInstallAdapterResponse, AcpInstallError> {
         let _install_guard = self.install_lock.lock().await;
         let search_dirs = current_search_dirs();
         let path_override = join_search_dirs_as_path(&search_dirs);
@@ -838,7 +1152,13 @@ impl AcpSessionManager {
             sink.emit_install_progress(ev);
         })
         .await
-        .map_err(|e| format!("ACP adapter install failed: {e}"))?;
+        .map_err(|e| {
+            if is_node_runtime_missing_error(&e) {
+                AcpInstallError::NodeRuntimeMissing(e.to_string())
+            } else {
+                AcpInstallError::Failed(format!("ACP adapter install failed: {e}"))
+            }
+        })?;
 
         if result.exit_code != 0 {
             let detail = if !result.stderr_tail.trim().is_empty() {
@@ -848,10 +1168,10 @@ impl AcpSessionManager {
             } else {
                 "npm exited with non-zero status"
             };
-            return Err(format!(
+            return Err(AcpInstallError::Failed(format!(
                 "npm install for '{}' exited with code {}: {detail}",
                 result.package_name, result.exit_code
-            ));
+            )));
         }
 
         // Invalidate cached probe launch so subsequent start/probe uses newly installed binary.
@@ -1851,6 +2171,7 @@ impl AcpSessionManager {
     /// permissions, shuts down MCP loopback servers, and kills every active child
     /// process group/tree synchronously before process exit.
     pub fn shutdown_all(&self) {
+        self.shutdown_external_mcp_host();
         if let Some(kill_handle) = self
             .active_install_kill
             .lock()
@@ -2597,6 +2918,43 @@ fn current_search_dirs() -> Vec<PathBuf> {
     build_deterministic_search_dirs(current_path.as_deref(), home.as_deref())
 }
 
+fn discover_adapter_dtos_in(search_dirs: &[PathBuf]) -> Vec<AcpDiscoveredAdapterDto> {
+    let specs = builtin_adapters();
+    discover_builtin_adapters(search_dirs)
+        .into_iter()
+        .map(|d| {
+            let spec = specs.iter().find(|s| s.id == d.adapter_id);
+            let display_name = spec
+                .map(|s| s.display_name.to_string())
+                .unwrap_or_else(|| format!("{:?}", d.adapter_id));
+            let npm_package = spec.and_then(|s| s.npm_package.map(str::to_owned));
+            let installable = npm_package.is_some();
+            AcpDiscoveredAdapterDto {
+                adapter_id: d.adapter_id,
+                display_name,
+                status: d.status,
+                executable: d.executable.map(|p| display_clean_path(&p)),
+                args: d.args,
+                shim_path: d.shim_path.map(|p| display_clean_path(&p)),
+                detail: d.detail,
+                npm_package,
+                installable,
+            }
+        })
+        .collect()
+}
+
+pub fn discover_adapters_with_runtime_in(search_dirs: &[PathBuf]) -> AcpDiscoverAdaptersResponse {
+    let adapters = discover_adapter_dtos_in(search_dirs);
+    let npm_available = find_npm_binary(search_dirs).is_some();
+    let node_available = find_node_binary(search_dirs).is_some();
+    AcpDiscoverAdaptersResponse {
+        adapters,
+        npm_available,
+        node_available,
+    }
+}
+
 /// Validates and resolves any user-supplied custom executable/args override,
 /// resolving Windows `.cmd`/`.bat` npm shims BEFORE validating the target binary.
 fn validate_and_resolve_custom_launch(
@@ -2754,10 +3112,14 @@ fn eostage_cli_bin_name() -> &'static str {
     }
 }
 
-pub fn resolve_eostage_cli_status() -> EostageCliResolution {
+pub fn resolve_eostage_cli_status_with(
+    current_exe: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> EostageCliResolution {
     let bin_name = eostage_cli_bin_name();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Some(exe) = current_exe {
+        let clean_exe = strip_windows_verbatim_prefix(exe);
+        if let Some(dir) = clean_exe.parent() {
             let sibling = strip_windows_verbatim_prefix(&dir.join(bin_name));
             if sibling.is_file() {
                 return EostageCliResolution {
@@ -2768,19 +3130,34 @@ pub fn resolve_eostage_cli_status() -> EostageCliResolution {
             }
         }
     }
-    let search_dirs = current_search_dirs();
-    if let Some(found_bin) = find_binary_in_dirs("eostage-cli", &search_dirs) {
+    if let Some(found_bin) = find_binary_in_dirs("eostage-cli", search_dirs) {
         return EostageCliResolution {
             path: display_clean_path(&found_bin),
             found: true,
             source: "search_dirs".to_owned(),
         };
     }
+    if let Some(exe) = current_exe {
+        let clean_exe = strip_windows_verbatim_prefix(exe);
+        if clean_exe.is_file() {
+            return EostageCliResolution {
+                path: clean_exe.display().to_string(),
+                found: true,
+                source: "bundled_current_exe".to_owned(),
+            };
+        }
+    }
     EostageCliResolution {
         path: bin_name.to_owned(),
         found: false,
         source: "fallback_name".to_owned(),
     }
+}
+
+pub fn resolve_eostage_cli_status() -> EostageCliResolution {
+    let current_exe = std::env::current_exe().ok();
+    let search_dirs = current_search_dirs();
+    resolve_eostage_cli_status_with(current_exe.as_deref(), &search_dirs)
 }
 
 fn resolve_eostage_cli_command() -> String {
@@ -2838,33 +3215,27 @@ fn quote_cli_arg(value: &str) -> String {
     }
 }
 
-/// Builds ready-to-copy stdio MCP client snippets for Claude Desktop, Cursor,
-/// Codex CLI, Claude Code CLI, and Gemini CLI pointing to `eostage-cli mcp-bridge`.
-/// Never embeds live tokens or hardcoded user directories.
+/// Builds zero-config, ready-to-copy stdio MCP client snippets for Claude Desktop,
+/// Cursor, Codex CLI, Claude Code CLI, and Gemini CLI invoking `"<resolved_exe>" mcp-bridge`.
+///
+/// The bundled `mcp-bridge` automatically discovers the live host loopback port and
+/// `0600`-protected bearer token from `<app_data_dir>/v3/mcp_host_endpoint.json`, so
+/// third-party configs never need hardcoded ports or secret tokens and survive restarts.
 pub fn build_external_mcp_configs(
     cli: &EostageCliResolution,
-    requested_port: Option<u16>,
+    live_host_port: Option<u16>,
 ) -> AcpExternalMcpConfigResponse {
-    let (port, uses_placeholder_port) = match requested_port.filter(|&p| p > 0) {
-        Some(p) => (p, false),
-        None => (EXTERNAL_MCP_PLACEHOLDER_PORT, true),
-    };
-    let port_str = port.to_string();
+    let active_port = live_host_port.filter(|&p| p > 0);
+    let host_bridge_running = active_port.is_some();
+    let port = active_port.unwrap_or(0);
     let token_env = insar_agent::headless_cli::DEFAULT_MCP_BRIDGE_TOKEN_ENV;
-    let args = vec![
-        "mcp-bridge".to_owned(),
-        "--port".to_owned(),
-        port_str.clone(),
-    ];
+    let args = vec!["mcp-bridge".to_owned()];
 
     let std_json_obj = json!({
         "mcpServers": {
             MCP_SERVER_NAME: {
                 "command": cli.path,
-                "args": args,
-                "env": {
-                    token_env: EXTERNAL_MCP_TOKEN_PLACEHOLDER
-                }
+                "args": args
             }
         }
     });
@@ -2874,32 +3245,26 @@ pub fn build_external_mcp_configs(
     let codex_cli_toml = format!(
         "[mcp_servers.{MCP_SERVER_NAME}]\n\
          command = \"{escaped_cmd}\"\n\
-         args = [\"mcp-bridge\", \"--port\", \"{port_str}\"]\n\
-         \n\
-         [mcp_servers.{MCP_SERVER_NAME}.env]\n\
-         {token_env} = \"{EXTERNAL_MCP_TOKEN_PLACEHOLDER}\"\n"
+         args = [\"mcp-bridge\"]\n"
     );
 
     let quoted_cmd = quote_cli_arg(&cli.path);
-    let quoted_env = format!("\"{token_env}={EXTERNAL_MCP_TOKEN_PLACEHOLDER}\"");
-    let codex_cli_command = format!(
-        "codex mcp add {MCP_SERVER_NAME} --env {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
-    );
-    let claude_code_command = format!(
-        "claude mcp add {MCP_SERVER_NAME} -e {quoted_env} -- {quoted_cmd} mcp-bridge --port {port_str}"
-    );
+    let codex_cli_command = format!("codex mcp add {MCP_SERVER_NAME} -- {quoted_cmd} mcp-bridge");
+    let claude_code_command =
+        format!("claude mcp add {MCP_SERVER_NAME} -- {quoted_cmd} mcp-bridge");
 
-    let mut notes = vec![format!(
-        "Set {token_env} to the active EOStage session bearer token before connecting; live secrets are never embedded in generated snippets."
-    )];
-    if uses_placeholder_port {
-        notes.push(format!(
-            "Replace --port {port_str} with the loopback MCP port of your active EOStage ACP session."
-        ));
+    let mut notes = vec![
+        "Zero-config: EOStage Desktop manages a loopback MCP bridge and writes a user-only (0600) endpoint descriptor; snippets survive restarts with no hardcoded port or token.".to_owned(),
+    ];
+    if !host_bridge_running {
+        notes.push(
+            "EOStage Desktop must be running when external MCP clients connect to eostage-rs."
+                .to_owned(),
+        );
     }
     if !cli.found {
         notes.push(format!(
-            "{} was not found beside the current executable or in PATH. Install or add it to PATH before running external MCP clients.",
+            "{} was not found beside the current executable or in PATH. Reinstall EOStage or add eostage-cli to PATH before running external MCP clients.",
             eostage_cli_bin_name()
         ));
     }
@@ -2910,7 +3275,8 @@ pub fn build_external_mcp_configs(
         cli_found: cli.found,
         cli_source: cli.source.clone(),
         port,
-        uses_placeholder_port,
+        uses_placeholder_port: false,
+        host_bridge_running,
         token_env_name: token_env.to_owned(),
         claude_desktop_json: std_json.clone(),
         cursor_json: std_json.clone(),
@@ -2967,6 +3333,18 @@ fn acp_shell_err(code: &'static str, detail: impl Into<String>) -> ShellError {
     )
 }
 
+fn acp_install_error_to_shell_error(err: AcpInstallError) -> ShellError {
+    match err {
+        AcpInstallError::NodeRuntimeMissing(detail) => {
+            let mut shell_err =
+                ShellError::new("ACP_NODE_RUNTIME_MISSING", "acp.node_runtime_missing");
+            shell_err.context = Some(json!({ "detail": detail }).to_string());
+            shell_err
+        }
+        AcpInstallError::Failed(detail) => acp_shell_err("ACP_INSTALL_FAILED", detail),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tauri Commands (registered in src-tauri/src/lib.rs)
 // ---------------------------------------------------------------------------
@@ -2975,9 +3353,9 @@ fn acp_shell_err(code: &'static str, detail: impl Into<String>) -> ShellError {
 pub async fn acp_discover_adapters(
     window: tauri::WebviewWindow,
     manager: tauri::State<'_, AcpSessionManager>,
-) -> Result<Vec<AcpDiscoveredAdapterDto>, ShellError> {
+) -> Result<AcpDiscoverAdaptersResponse, ShellError> {
     validate_application_window(&window)?;
-    Ok(manager.discover_adapters())
+    Ok(manager.discover_adapters_with_runtime())
 }
 
 #[tauri::command]
@@ -3005,7 +3383,7 @@ pub async fn acp_install_adapter(
     manager
         .install_adapter(request, sink)
         .await
-        .map_err(|e| acp_shell_err("ACP_INSTALL_FAILED", e))
+        .map_err(acp_install_error_to_shell_error)
 }
 
 #[tauri::command]
@@ -3201,11 +3579,24 @@ pub async fn acp_session_resume(
 #[tauri::command]
 pub async fn acp_external_mcp_config(
     window: tauri::WebviewWindow,
-    port: Option<u16>,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, AcpSessionManager>,
+    #[allow(unused_variables)] port: Option<u16>,
 ) -> Result<AcpExternalMcpConfigResponse, ShellError> {
     validate_application_window(&window)?;
+    let mut live_port = manager.external_mcp_host_port();
+    if live_port.is_none() {
+        if let Some(svc_state) = app.try_state::<crate::application::ApplicationServiceState>() {
+            let startup_data_dir = crate::application::resolve_app_data_dir(&svc_state);
+            if let Ok(started_port) =
+                manager.start_external_mcp_host(app.clone(), &startup_data_dir)
+            {
+                live_port = Some(started_port);
+            }
+        }
+    }
     let cli = resolve_eostage_cli_status();
-    Ok(build_external_mcp_configs(&cli, port))
+    Ok(build_external_mcp_configs(&cli, live_port))
 }
 
 #[cfg(test)]
@@ -3832,14 +4223,16 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn external_mcp_config_generates_all_five_valid_formats_without_secrets() {
+    fn external_mcp_config_generates_all_five_zero_config_formats_without_secrets_or_placeholders()
+    {
         let cli = EostageCliResolution {
-            path: "/opt/eostage/bin/eostage-cli".to_owned(),
+            path: "/Applications/EOStage.app/Contents/MacOS/EOStage".to_owned(),
             found: true,
-            source: "current_exe_sibling".to_owned(),
+            source: "bundled_current_exe".to_owned(),
         };
         let cfg = build_external_mcp_configs(&cli, Some(49123));
         assert!(cfg.cli_found);
+        assert!(cfg.host_bridge_running);
         assert!(!cfg.uses_placeholder_port);
         assert_eq!(cfg.port, 49123);
 
@@ -3851,54 +4244,77 @@ for raw in sys.stdin:
             let parsed: Value = serde_json::from_str(raw_json)
                 .unwrap_or_else(|e| panic!("{label} JSON invalid: {e}"));
             let server = &parsed["mcpServers"][MCP_SERVER_NAME];
-            assert_eq!(server["command"], "/opt/eostage/bin/eostage-cli");
-            assert_eq!(server["args"], json!(["mcp-bridge", "--port", "49123"]));
             assert_eq!(
-                server["env"]["EOSTAGE_MCP_TOKEN"],
-                EXTERNAL_MCP_TOKEN_PLACEHOLDER
+                server["command"],
+                "/Applications/EOStage.app/Contents/MacOS/EOStage"
             );
+            assert_eq!(server["args"], json!(["mcp-bridge"]));
+            assert!(
+                server.get("env").is_none(),
+                "{label} must not emit placeholder token env block"
+            );
+            assert!(!raw_json.contains("41234"));
+            assert!(!raw_json.contains(EXTERNAL_MCP_TOKEN_PLACEHOLDER));
         }
 
-        // Validate Codex CLI TOML structure and Windows path escaping.
+        // Validate Codex CLI TOML structure and zero-config CLI commands.
         assert_valid_toml_basic_string_snippet(&cfg.codex_cli_toml);
         assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs]"));
         assert!(cfg
             .codex_cli_toml
-            .contains("command = \"/opt/eostage/bin/eostage-cli\""));
-        assert!(cfg
-            .codex_cli_toml
-            .contains("args = [\"mcp-bridge\", \"--port\", \"49123\"]"));
-        assert!(cfg.codex_cli_toml.contains("[mcp_servers.eostage-rs.env]"));
-        assert!(cfg
+            .contains("command = \"/Applications/EOStage.app/Contents/MacOS/EOStage\""));
+        assert!(cfg.codex_cli_toml.contains("args = [\"mcp-bridge\"]"));
+        assert!(!cfg.codex_cli_toml.contains("41234"));
+        assert!(!cfg.codex_cli_toml.contains(EXTERNAL_MCP_TOKEN_PLACEHOLDER));
+        assert_eq!(
+            cfg.codex_cli_command,
+            "codex mcp add eostage-rs -- /Applications/EOStage.app/Contents/MacOS/EOStage mcp-bridge"
+        );
+        assert_eq!(
+            cfg.claude_code_command,
+            "claude mcp add eostage-rs -- /Applications/EOStage.app/Contents/MacOS/EOStage mcp-bridge"
+        );
+        assert!(!cfg
             .codex_cli_command
-            .contains("--env \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
-        assert!(cfg
+            .contains(EXTERNAL_MCP_TOKEN_PLACEHOLDER));
+        assert!(!cfg
             .claude_code_command
-            .contains("-e \"EOSTAGE_MCP_TOKEN=<YOUR_EOSTAGE_MCP_TOKEN>\""));
+            .contains(EXTERNAL_MCP_TOKEN_PLACEHOLDER));
 
-        // Verify Windows backslashes are properly escaped in TOML and double-quoted in CLI commands.
+        // Verify Windows backslashes & spaces are properly escaped in TOML and double-quoted
+        // for both PowerShell and cmd.exe without any `<...>` placeholder metacharacters.
         let win_cli = EostageCliResolution {
-            path: r"C:\Program Files\EOStage\eostage-cli.exe".to_owned(),
+            path: r"C:\Program Files\EOStage\EOStage.exe".to_owned(),
             found: true,
-            source: "current_exe_sibling".to_owned(),
+            source: "bundled_current_exe".to_owned(),
         };
         let win_cfg = build_external_mcp_configs(&win_cli, None);
-        assert!(win_cfg.uses_placeholder_port);
+        assert!(!win_cfg.uses_placeholder_port);
+        assert!(!win_cfg.host_bridge_running);
+        assert_eq!(win_cfg.port, 0);
         assert_valid_toml_basic_string_snippet(&win_cfg.codex_cli_toml);
         assert!(win_cfg
             .codex_cli_toml
-            .contains(r#"command = "C:\\Program Files\\EOStage\\eostage-cli.exe""#));
-        assert!(win_cfg
-            .codex_cli_command
-            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
-        assert!(win_cfg
-            .claude_code_command
-            .contains(r#"-- "C:\Program Files\EOStage\eostage-cli.exe" mcp-bridge"#));
+            .contains(r#"command = "C:\\Program Files\\EOStage\\EOStage.exe""#));
+        assert_eq!(
+            win_cfg.codex_cli_command,
+            r#"codex mcp add eostage-rs -- "C:\Program Files\EOStage\EOStage.exe" mcp-bridge"#
+        );
+        assert_eq!(
+            win_cfg.claude_code_command,
+            r#"claude mcp add eostage-rs -- "C:\Program Files\EOStage\EOStage.exe" mcp-bridge"#
+        );
         assert!(!win_cfg.codex_cli_command.contains("'C:\\Program Files"));
+        assert!(!win_cfg.codex_cli_command.contains('<'));
+        assert!(!win_cfg.claude_code_command.contains('<'));
         let parsed_win: Value = serde_json::from_str(&win_cfg.cursor_json).unwrap();
         assert_eq!(
             parsed_win["mcpServers"][MCP_SERVER_NAME]["command"],
-            r"C:\Program Files\EOStage\eostage-cli.exe"
+            r"C:\Program Files\EOStage\EOStage.exe"
+        );
+        assert_eq!(
+            parsed_win["mcpServers"][MCP_SERVER_NAME]["args"],
+            json!(["mcp-bridge"])
         );
 
         // Verify TOML control character escaping (\b, \f, NUL, ESC, DEL).
@@ -3907,13 +4323,129 @@ for raw in sys.stdin:
         assert_valid_toml_basic_string_snippet(&format!("command = \"{esc}\"\n"));
         // Verify Windows paths without spaces are still double-quoted, and POSIX metachars single-quoted.
         assert_eq!(
-            quote_cli_arg(r"C:\EOStage\eostage-cli.exe"),
-            r#""C:\EOStage\eostage-cli.exe""#
+            quote_cli_arg(r"C:\EOStage\EOStage.exe"),
+            r#""C:\EOStage\EOStage.exe""#
         );
         assert_eq!(
-            quote_cli_arg("/opt/foo$bar/eostage-cli"),
-            "'/opt/foo$bar/eostage-cli'"
+            quote_cli_arg("/opt/foo$bar/EOStage"),
+            "'/opt/foo$bar/EOStage'"
         );
+    }
+
+    #[test]
+    fn resolve_eostage_cli_status_falls_back_to_bundled_current_exe_when_standalone_absent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-cli-bundled-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let macos_bin_dir = tmp.join("EOStage.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos_bin_dir).unwrap();
+        let bundled_exe = macos_bin_dir.join("EOStage");
+        std::fs::write(&bundled_exe, b"mock-binary").unwrap();
+
+        let res = resolve_eostage_cli_status_with(Some(&bundled_exe), &[]);
+        assert!(
+            res.found,
+            "bundled current_exe fallback must set found=true"
+        );
+        assert_eq!(res.source, "bundled_current_exe");
+        assert_eq!(res.path, display_clean_path(&bundled_exe));
+
+        // When sibling eostage-cli exists, it takes precedence.
+        let sibling_cli = macos_bin_dir.join(eostage_cli_bin_name());
+        std::fs::write(&sibling_cli, b"mock-cli").unwrap();
+        let res_sibling = resolve_eostage_cli_status_with(Some(&bundled_exe), &[]);
+        assert!(res_sibling.found);
+        assert_eq!(res_sibling.source, "current_exe_sibling");
+        assert_eq!(res_sibling.path, display_clean_path(&sibling_cli));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_managed_external_mcp_server_writes_0600_endpoint_bridges_stdio_and_cleans_up_on_shutdown(
+    ) {
+        use insar_agent::headless_cli::{
+            discover_live_mcp_host_endpoint_in, run_mcp_bridge_loop_with_token,
+        };
+        use std::io::Cursor;
+
+        let tmp = std::env::temp_dir().join(format!("eostage-host-mcp-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let endpoint_path = tmp.join("v3").join(MCP_HOST_ENDPOINT_FILENAME);
+
+        let manager = AcpSessionManager::new();
+        let backend: Arc<dyn McpHostBackend> = Arc::new(E2eMockBackend {
+            workspace_root: tmp.clone(),
+            confirm: Arc::new(|_| McpConfirmOutcome::Rejected {
+                reason: "confirm rejected in host mode".to_owned(),
+            }),
+        });
+
+        let port = manager
+            .start_external_mcp_host_with_backend(endpoint_path.clone(), backend)
+            .expect("host MCP server start");
+        assert!(port > 0);
+        assert_eq!(manager.external_mcp_host_port(), Some(port));
+        assert!(endpoint_path.is_file());
+
+        // Auto-discover endpoint via headless_cli and proxy a real stdio tools/list request.
+        let discovered =
+            discover_live_mcp_host_endpoint_in(std::slice::from_ref(&endpoint_path), None)
+                .expect("headless_cli must discover live host endpoint");
+        assert_eq!(discovered.port, port);
+        assert_eq!(discovered.pid, std::process::id());
+
+        let mut stdin = Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_mcp_bridge_loop_with_token(
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            discovered.port,
+            &discovered.token,
+        )
+        .expect("stdio mcp-bridge proxy must succeed");
+
+        let out_str = String::from_utf8(stdout).unwrap();
+        assert!(!out_str.contains(&discovered.token));
+        let resp: Value = serde_json::from_str(out_str.trim()).unwrap();
+        assert_eq!(resp["id"], json!(1));
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 10);
+
+        // Shutdown stops server and removes endpoint file cleanly.
+        manager.shutdown_all();
+        assert_eq!(manager.external_mcp_host_port(), None);
+        assert!(
+            !endpoint_path.exists(),
+            "endpoint file must be removed on shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discover_adapters_with_runtime_reports_npm_and_node_availability_and_error_code_mapping() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-acp-runtime-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let empty_resp = discover_adapters_with_runtime_in(std::slice::from_ref(&tmp));
+        assert!(!empty_resp.npm_available);
+        assert!(!empty_resp.node_available);
+        assert_eq!(empty_resp.adapters.len(), 4);
+
+        let shell_err = acp_install_error_to_shell_error(AcpInstallError::NodeRuntimeMissing(
+            "ACP_NODE_RUNTIME_MISSING: npm was not found".to_owned(),
+        ));
+        assert_eq!(shell_err.code, "ACP_NODE_RUNTIME_MISSING");
+        assert_eq!(shell_err.message_key, "acp.node_runtime_missing");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

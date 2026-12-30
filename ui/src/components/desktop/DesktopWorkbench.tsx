@@ -127,6 +127,7 @@ import {
 } from "@/lib/insarMintpyPlot";
 import {
   getMapLayerRegistrySnapshot,
+  registerLayer,
   removeLayer as removeRegistryLayer,
   selectWorkspaceBucket as selectRegistryWorkspaceBucket,
   setOpacity as setRegistryLayerOpacity,
@@ -135,6 +136,7 @@ import {
   syncInsarOverlayToMapLayerRegistry,
   upsertInsarOverlayInMapLayerRegistry,
 } from "@/lib/mapLayers/mapLayerRegistry";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
@@ -769,8 +771,10 @@ import {
   pushGeeArtifactToMap,
   resetWorkspaceGeeLayers,
   truncateWorkspaceGeeLayersFromSeq,
+  updateGeeMapLayer,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
+import { subscribeExternalMcpMapLayerLoad } from "@/shell/api/acpEventBridge";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 
@@ -5927,6 +5931,75 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       unsubAoi();
       unsubSearch();
       unsubControlPlane();
+    };
+  }, []);
+
+  const externalMcpNavigateRef = useRef(navigate);
+  externalMcpNavigateRef.current = navigate;
+  const externalMcpTranslateRef = useRef(translate);
+  externalMcpTranslateRef.current = translate;
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeExternalMcpMapLayerLoad({
+      targetWorkspace: "manual",
+      isActive: () => active,
+      hasInspectBridge: () =>
+        typeof getDesktopShellBridge().application.inspectLocalGisFile === "function",
+      inspectLocalGisFile: (filePath, options) => inspectLocalGisFile(filePath, options),
+      pushLocalGisResultToMapLayer: (inspected, workspace) =>
+        pushLocalGisResultToMapLayer(
+          inspected as Parameters<typeof pushLocalGisResultToMapLayer>[0],
+          workspace as MapWorkspaceId,
+        ),
+      updateMapLayer: (layerId, patch, workspace) =>
+        updateGeeMapLayer(layerId, patch, workspace as MapWorkspaceId),
+      registerVectorFallbackLayer: (workspace, layer, options) =>
+        registerLayer(workspace as MapWorkspaceId, layer, options),
+      onOpenMap: () => {
+        setDownloadDrawerOpen(false);
+        externalMcpNavigateRef.current("workbench");
+      },
+      onFocusBounds: (bounds) => {
+        manualFocusNonceRef.current += 1;
+        setManualFocusBoundsRequest({
+          bbox: bounds,
+          nonce: manualFocusNonceRef.current,
+        });
+      },
+      onError: (text) => {
+        emitTopToast({ tone: "danger", text });
+      },
+      formatError: (err, fallback) => {
+        const msg = extractHyp3ErrorMessage(err);
+        return msg && msg.trim() ? msg.trim() : fallback;
+      },
+      getMessages: () => ({
+        rasterPreviewMissing: externalMcpTranslateRef.current(
+          "errors.bridgeText.localGisRasterPreviewMissing",
+        ),
+        readFailed: externalMcpTranslateRef.current(
+          "errors.bridgeText.localGisReadFailed",
+        ),
+        bridgeUnavailable: externalMcpTranslateRef.current(
+          "errors.bridgeText.localGisBridgeUnavailable",
+        ),
+      }),
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((err) => {
+        console.warn("[acp-mcp] failed to subscribe external MCP map layer load:", err);
+      });
+    return () => {
+      active = false;
+      unlisten?.();
     };
   }, []);
 

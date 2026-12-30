@@ -13,11 +13,28 @@ use tokio::time::timeout;
 
 use crate::adapters::{validate_installable_package, AcpAdapterId};
 use crate::discovery::{
-    find_binary_in_dirs, find_npm_binary, is_world_writable, resolve_windows_cmd_launch,
+    find_node_binary, find_npm_binary, is_world_writable, resolve_windows_cmd_launch,
 };
 use crate::process::{spawn_acp_process, AcpChildGuard, AcpKillHandle, AcpProcessSpec};
 use crate::transport::redact_sensitive_text;
 use crate::{strip_verbatim_prefix, AcpError, AcpResult};
+
+/// Structured error code marker emitted when Node.js / `npm` is missing from
+/// PATH and standard Node.js install locations.
+pub const ACP_NODE_RUNTIME_MISSING_CODE: &str = "ACP_NODE_RUNTIME_MISSING";
+
+/// Returns `true` when an installer error indicates a missing Node.js / `npm` runtime.
+pub fn is_node_runtime_missing_error(err: &AcpError) -> bool {
+    match err {
+        AcpError::InvalidExecutable(msg) => {
+            msg.contains(ACP_NODE_RUNTIME_MISSING_CODE)
+                || msg.contains("npm was not found in PATH or standard Node.js install locations")
+                || msg.contains("node was not found in PATH or standard Node.js install locations")
+                || msg.contains("node not found")
+        }
+        _ => false,
+    }
+}
 
 pub const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -158,7 +175,7 @@ pub fn resolve_npm_launch(
                         if colocated_node.is_file() && !is_world_writable(&colocated_node) {
                             Some(strip_verbatim_prefix(&colocated_node))
                         } else {
-                            find_binary_in_dirs("node", search_dirs)
+                            find_node_binary(search_dirs)
                         };
                     if let Some(node_exe) = node_opt {
                         if !is_world_writable(&node_exe) {
@@ -411,11 +428,23 @@ where
     let npm_path = match find_npm_binary(&options.search_dirs) {
         Some(p) => p,
         None => {
-            let msg = "npm was not found in PATH or standard Node.js install locations";
-            emit_failed(&mut on_progress, adapter_id, package_name, msg);
-            return Err(AcpError::InvalidExecutable(msg.to_owned()));
+            let msg = format!(
+                "{ACP_NODE_RUNTIME_MISSING_CODE}: npm was not found in PATH or standard Node.js install locations"
+            );
+            emit_failed(&mut on_progress, adapter_id, package_name, &msg);
+            return Err(AcpError::InvalidExecutable(msg));
         }
     };
+    let colocated_node_exists = npm_path
+        .parent()
+        .is_some_and(|dir| find_node_binary(&[dir.to_path_buf()]).is_some());
+    if !colocated_node_exists && find_node_binary(&options.search_dirs).is_none() {
+        let msg = format!(
+            "{ACP_NODE_RUNTIME_MISSING_CODE}: node was not found in PATH or standard Node.js install locations"
+        );
+        emit_failed(&mut on_progress, adapter_id, package_name, &msg);
+        return Err(AcpError::InvalidExecutable(msg));
+    }
     let (program, prefix_args) = match resolve_npm_launch(&npm_path, &options.search_dirs) {
         Ok(pair) => pair,
         Err(e) => {
@@ -719,5 +748,21 @@ mod tests {
             MAX_INSTALL_TIMEOUT
         );
         assert_eq!(clamp_install_timeout(Some(45_000)), Duration::from_secs(45));
+    }
+
+    #[tokio::test]
+    async fn install_builtin_adapter_reports_node_runtime_missing_when_npm_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let opts = InstallOptions::with_search_dirs(vec![tmp.path().to_path_buf()], None);
+        let mut events = Vec::new();
+        let err = install_builtin_adapter(AcpAdapterId::GeminiCli, &opts, |ev| events.push(ev))
+            .await
+            .expect_err("missing npm must fail closed");
+        assert!(
+            is_node_runtime_missing_error(&err),
+            "expected node runtime missing classification, got: {err}"
+        );
+        assert!(err.to_string().contains(ACP_NODE_RUNTIME_MISSING_CODE));
+        assert!(events.iter().any(|ev| ev.stage == "failed"));
     }
 }

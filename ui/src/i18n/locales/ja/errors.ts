@@ -44,6 +44,7 @@ export const errors: Messages["errors"] = {
     ACP_PERMISSION_RESPOND_FAILED: "ローカル ACP Agent への権限承認結果の送信に失敗しました",
     ACP_SESSION_CLOSE_FAILED: "ローカル ACP Agent セッションの終了に失敗しました",
     ACP_INSTALL_FAILED: "ローカル ACP アダプターのインストールに失敗しました。ネットワークまたは npm 権限を確認して再試行してください",
+    ACP_NODE_RUNTIME_MISSING: "Node.js / npm ランタイムが見つかりません。Node.js LTS（nodejs.org）をインストールするか conda install -c conda-forge nodejs を実行してから「再スキャン」をクリックしてください",
     ACP_SESSION_SET_MODEL_FAILED: "ローカル ACP セッションのモデル切り替えに失敗しました",
     ACP_QUESTION_RESPOND_FAILED: "ローカル ACP Agent への質問応答の送信に失敗しました",
     ACP_HISTORY_FAILED: "ローカル ACP セッション履歴の読み書きに失敗しました",
@@ -390,6 +391,9 @@ export const errors: Messages["errors"] = {
       unsupported_repository: "この DOI またはデータセットリンクのファイル一覧の自動取得にはまだ対応していません（現在は Zenodo と Figshare に対応しています）。",
       blocked_url: "オープンサイエンスのエンドポイントまたはファイルリンクが安全性検証に通らなかったため、リクエストを安全に停止しました。",
       upstream_error: "オープンサイエンスの外部サービスが一時的に利用できないか、予期しない応答を返しました。ネットワークやプロキシ設定を確認してしばらくしてから再試行してください。",
+    },
+    acp: {
+      node_runtime_missing: "Node.js / npm ランタイムが見つかりません。Node.js LTS（nodejs.org）をインストールするか conda install -c conda-forge nodejs を実行してから「再スキャン」をクリックしてください。",
     },
   },
 };
