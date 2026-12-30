@@ -410,6 +410,165 @@ impl DesktopGeeAgentService {
             }))),
         }
     }
+    fn verify_session_approval_binding(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<(), Value> {
+        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
+            || crate::remote_compute_agent_tools::is_side_effect(tool_id)
+            || crate::open_science_agent::is_side_effect(tool_id)
+        {
+            let Some(plan_id) = input
+                .get("_eostage_approval_plan_id")
+                .and_then(Value::as_str)
+            else {
+                return Ok(());
+            };
+            let bound = self.with_store(|store| {
+                store
+                    .agent_plan(plan_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.session_id == session_id && row.run_id == run_id)
+            });
+            if !matches!(bound, Ok(true)) {
+                return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "code": "AGENT_APPROVAL_REQUIRED",
+                    "error": "AGENT_APPROVAL_REQUIRED: approval session mismatch",
+                })));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_session_bound_workspace_id(
+    data_root: Option<&Path>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    let root = data_root?;
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))?;
+    for candidate in [
+        root.join("agent")
+            .join("sessions")
+            .join(sid)
+            .join("session.json"),
+        root.join("sessions").join(sid).join("session.json"),
+    ] {
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(ws_id) = val
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ws_id.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_workspace_open_science_base_root(
+    ws: &insar_agent::WorkspaceRecord,
+    default_root: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(dir) = ws
+        .root_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return crate::open_science_commands::resolve_open_science_download_root(
+            Some(dir),
+            default_root,
+        )
+        .ok();
+    }
+    let scratch_parent = PathBuf::from(&ws.scratch_root)
+        .parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = scratch_parent {
+        if !crate::local_file_actions::sensitive_reason(&parent) {
+            return Some(parent);
+        }
+    }
+    crate::open_science_commands::resolve_open_science_download_root(None, default_root).ok()
+}
+
+fn resolve_confined_open_science_ro_dir(base_root: &Path) -> Option<PathBuf> {
+    let base_meta = std::fs::symlink_metadata(base_root).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+    let base_canon = std::fs::canonicalize(base_root).ok()?;
+    let mut cursor = base_canon.clone();
+    for seg in ["downloads", "open_science"] {
+        cursor.push(seg);
+        let meta = std::fs::symlink_metadata(&cursor).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let dir_canon = std::fs::canonicalize(&cursor).ok()?;
+    if !dir_canon.starts_with(&base_canon) {
+        return None;
+    }
+    Some(dir_canon)
+}
+
+fn collect_geo_compute_open_science_ro_mounts(
+    ws_rec: &insar_agent::WorkspaceRecord,
+    default_root: Option<&str>,
+    ro_mounts: &mut Vec<PathBuf>,
+    mount_bindings: &mut Vec<insar_agent::compute_target::MountBinding>,
+) {
+    let mut candidate_bases = Vec::new();
+    if let Some(primary) = resolve_workspace_open_science_base_root(ws_rec, default_root) {
+        candidate_bases.push(primary);
+    }
+    if let Ok(fallback) = crate::open_science_commands::resolve_open_science_download_root(
+        ws_rec.root_dir.as_deref(),
+        default_root,
+    ) {
+        if !candidate_bases.iter().any(|existing| existing == &fallback) {
+            candidate_bases.push(fallback);
+        }
+    }
+    let mut has_open_science_alias = mount_bindings.iter().any(|b| b.alias == "open_science");
+    for base in candidate_bases {
+        let Some(canon_dir) = resolve_confined_open_science_ro_dir(&base) else {
+            continue;
+        };
+        if !ro_mounts.iter().any(|existing| existing == &canon_dir) {
+            ro_mounts.push(canon_dir.clone());
+        }
+        if !has_open_science_alias {
+            mount_bindings.push(insar_agent::compute_target::MountBinding {
+                alias: "open_science".to_owned(),
+                uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
+                read_only: true,
+            });
+            has_open_science_alias = true;
+        }
+    }
 }
 
 fn host_session_scope_from_input(input: &Value) -> Option<String> {
@@ -1658,34 +1817,28 @@ impl UnifiedApplication for DesktopGeeAgentService {
         session_id: &str,
         run_id: &str,
     ) -> Option<Result<Value, ErrorClass>> {
-        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
-            || crate::remote_compute_agent_tools::is_side_effect(tool_id)
-            || crate::open_science_agent::is_side_effect(tool_id)
+        if let Err(denied) =
+            self.verify_session_approval_binding(tool_id, input, session_id, run_id)
         {
-            let Some(plan_id) = input
-                .get("_eostage_approval_plan_id")
-                .and_then(Value::as_str)
-            else {
-                return self.application_call_extension_tool(tool_id, input);
-            };
-            let bound = self.with_store(|store| {
-                store
-                    .agent_plan(plan_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.session_id == session_id && row.run_id == run_id)
-            });
-            if !matches!(bound, Ok(true)) {
-                return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
-                    &json!({
-                        "ok": false,
-                        "code": "AGENT_APPROVAL_REQUIRED",
-                        "error": "AGENT_APPROVAL_REQUIRED: approval session mismatch",
-                    }),
-                )));
-            }
+            return Some(Ok(denied));
         }
         self.application_call_extension_tool(tool_id, input)
+    }
+
+    fn application_call_extension_tool_for_session_cancellable(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        session_id: &str,
+        run_id: &str,
+        cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Result<Value, ErrorClass>> {
+        if let Err(denied) =
+            self.verify_session_approval_binding(tool_id, input, session_id, run_id)
+        {
+            return Some(Ok(denied));
+        }
+        self.application_call_extension_tool_cancellable(tool_id, input, cancel_flag)
     }
 
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
@@ -2078,12 +2231,19 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 if crate::open_science_agent::is_side_effect(tool_id) {
                     let data_root = self.inner.data_root();
                     let default_root = self.inner.application_default_output_root().ok().flatten();
+                    let session_scope = host_session_scope_from_input(input);
                     let requested_ws_id = clean
                         .get("workspace_id")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            resolve_session_bound_workspace_id(
+                                data_root.as_deref(),
+                                session_scope.as_deref(),
+                            )
+                        });
                     self.with_store(|store| {
                         let ws_id = crate::workspace_commands::resolve_active_workspace_id_for_aoi(
                             store,
@@ -2092,11 +2252,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         )?;
                         let ws = store.get_workspace(&ws_id).ok().flatten()?;
                         let root =
-                            crate::open_science_commands::resolve_open_science_download_root(
-                                ws.root_dir.as_deref(),
-                                default_root.as_deref(),
-                            )
-                            .ok()?;
+                            resolve_workspace_open_science_base_root(&ws, default_root.as_deref())?;
                         if !root.exists() {
                             let _ = std::fs::create_dir_all(&root);
                         }
@@ -4689,6 +4845,13 @@ impl DesktopGeeAgentService {
                 }
             }
         }
+        let default_export_root = self.inner.application_default_output_root().ok().flatten();
+        collect_geo_compute_open_science_ro_mounts(
+            &ws_rec,
+            default_export_root.as_deref(),
+            &mut ro_mounts,
+            &mut mount_bindings,
+        );
         let ws_root_for_scrub = ws_root.clone();
         let ws_root_for_store = ws_root.clone();
         parsed.env_name = crate::compute_local::resolve_default_env_name(
@@ -18875,9 +19038,12 @@ data: [DONE]
             disc
         );
 
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         // 3. Side-effect open_science_materialize fails closed WITHOUT persisted approval
+        //    on the production cancellable session dispatch path
         let unapproved = svc
-            .application_call_extension_tool_for_session(
+            .application_call_extension_tool_for_session_cancellable(
                 "open_science_materialize",
                 &json!({
                     "kind": "owid",
@@ -18885,6 +19051,7 @@ data: [DONE]
                 }),
                 "sess-os-1",
                 "run-os-1",
+                &cancel_flag,
             )
             .expect("open_science_materialize handled")
             .expect("returns structured denial");
@@ -18892,28 +19059,503 @@ data: [DONE]
         assert_eq!(unapproved["code"], "AGENT_APPROVAL_REQUIRED");
         assert!(!root.join("downloads").exists());
 
-        // 4. Side-effect open_science_materialize fails closed on mismatched session/run approval
-        let mismatched = svc
-            .application_call_extension_tool_for_session(
+        // 4. Side-effect open_science_materialize fails closed on cross-session / cross-run replay
+        //    even when a REAL persisted approved plan exists for another session/run
+        let step_args = json!({
+            "kind": "owid",
+            "slug": "annual-co2-emissions"
+        });
+        let input_sha256 =
+            insar_agent::executor::extension_input_sha256(&step_args).expect("input sha");
+        let plan_id = "plan-os-session-a".to_owned();
+        let now = insar_agent::session::rfc3339(std::time::SystemTime::now());
+        let expires = insar_agent::session::rfc3339(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+        );
+        let intent = json!({
+            "plan_id": plan_id,
+            "steps": [{
+                "step_index": 0,
+                "tool_id": "open_science_materialize",
+                "input_sha256": input_sha256,
+            }]
+        });
+        let canonical = insar_agent::plan::canonical_json(&intent).expect("canonical plan json");
+        let plan_hash = insar_agent::plan::plan_hash(&intent).expect("plan hash");
+        svc.with_store(|store| {
+            let rev = insar_agent::plan::plan_revision(store, &intent).expect("rev");
+            let plan_row = insar_agent::AgentPlanRow {
+                plan_id: plan_id.clone(),
+                session_id: "sess-os-a".to_owned(),
+                run_id: "run-os-a".to_owned(),
+                created_at: now.clone(),
+                model_route: "test".to_owned(),
+                plan_json: canonical,
+                plan_hash: plan_hash.clone(),
+                max_tier: 2,
+                status: "proposed".to_owned(),
+                expires_at: expires,
+                store_revision_seen: rev,
+            };
+            let approval_row = insar_agent::AgentApprovalRow {
+                approval_id: "appr-os-a".to_owned(),
+                plan_id: plan_id.clone(),
+                plan_hash_seen: plan_hash,
+                snapshot_json: "{}".to_owned(),
+                decision: "approved".to_owned(),
+                decided_at: now.clone(),
+                decided_via: "desktop_card".to_owned(),
+                mode: Some("confirm_changes".to_owned()),
+                rewritten_from_plan_hash: None,
+            };
+            store
+                .save_and_decide_agent_plan_atomic(&plan_row, &approval_row, rev, &now)
+                .expect("seed approved plan");
+            Ok::<_, insar_agent::session::HostError>(())
+        })
+        .expect("store ok")
+        .expect("seed plan");
+
+        let replayed_other_session = svc
+            .application_call_extension_tool_for_session_cancellable(
                 "open_science_materialize",
                 &json!({
                     "kind": "owid",
                     "slug": "annual-co2-emissions",
-                    "_eostage_approval_plan_id": "plan-nonexistent-other-session"
+                    "_eostage_approval_plan_id": plan_id
                 }),
-                "sess-os-1",
-                "run-os-1",
+                "sess-os-b",
+                "run-os-a",
+                &cancel_flag,
             )
             .expect("open_science_materialize handled")
             .expect("returns structured denial");
-        assert_eq!(mismatched["ok"], false);
-        assert_eq!(mismatched["code"], "AGENT_APPROVAL_REQUIRED");
-        assert!(mismatched["error"]
+        assert_eq!(replayed_other_session["ok"], false);
+        assert_eq!(replayed_other_session["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(replayed_other_session["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("session mismatch"));
+
+        let replayed_other_run = svc
+            .application_call_extension_tool_for_session_cancellable(
+                "open_science_materialize",
+                &json!({
+                    "kind": "owid",
+                    "slug": "annual-co2-emissions",
+                    "_eostage_approval_plan_id": plan_id
+                }),
+                "sess-os-a",
+                "run-os-b",
+                &cancel_flag,
+            )
+            .expect("open_science_materialize handled")
+            .expect("returns structured denial");
+        assert_eq!(replayed_other_run["ok"], false);
+        assert_eq!(replayed_other_run["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(replayed_other_run["error"]
             .as_str()
             .unwrap_or("")
             .contains("session mismatch"));
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_science_materialize_end_to_end_confirm_and_auto_approve_modes() {
+        use insar_agent::permission::PermissionMode;
+        use insar_agent::session::SendContext;
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage-os-e2e-modes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+
+        // 1. ConfirmChanges mode: direct call blocked -> propose_plan parks -> plan_approve executes
+        let sess_confirm = host
+            .session_create(Some("os-confirm".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&sess_confirm, Some(PermissionMode::ConfirmChanges))
+            .unwrap();
+
+        // Direct call in ConfirmChanges receives structured requires_user_confirmation, then proposes plan
+        let materialize_args = json!({
+            "kind": "arcgis_layer",
+            "layer_id": "nonexistent_test_layer",
+            "bbox": [-122.5, 37.5, -122.0, 38.0]
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "direct-os-1".to_owned(),
+                name: "open_science_materialize".to_owned(),
+                arguments: materialize_args.clone(),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-os-1".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "open_science_materialize",
+                        "label_zh": "落盘 NTAD 矢量图层",
+                        "input": materialize_args.clone()
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"done","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+
+        let run_confirm = host
+            .send(&sess_confirm, "save ntad layer", SendContext::default())
+            .unwrap();
+
+        let mut parked = false;
+        for _ in 0..300 {
+            let awaiting = host
+                .sessions_list()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.session_id == sess_confirm)
+                        .and_then(|s| s.last_run_status)
+                })
+                .as_deref()
+                == Some("awaiting_approval");
+            if awaiting {
+                parked = true;
+                break;
+            }
+            if let Ok(detail) = host.run_open(&run_confirm) {
+                if matches!(
+                    detail.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    panic!(
+                        "ConfirmChanges run ended prematurely as {} events={:?}",
+                        detail.run.status, detail.events
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            parked,
+            "open_science_materialize plan must park in awaiting_approval"
+        );
+
+        let detail_before = host.run_open(&run_confirm).unwrap();
+        // Verify direct call got structured requires_user_confirmation denial
+        assert!(
+            detail_before.events.iter().any(|ev| {
+                ev.kind == "tool_denied"
+                    && ev.payload.get("tool_id").and_then(Value::as_str)
+                        == Some("open_science_materialize")
+                    && ev.payload.get("reason").and_then(Value::as_str)
+                        == Some("requires_user_confirmation")
+            }),
+            "direct call in ConfirmChanges must emit requires_user_confirmation tool_denied: {:?}",
+            detail_before.events
+        );
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let (plan_id, plan_json): (String, String) = conn
+            .query_row(
+                "SELECT plan_id, plan_json FROM agent_plans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&plan_json).unwrap();
+        let card_snapshot = intent
+            .get("card_snapshot")
+            .cloned()
+            .expect("card_snapshot must be populated");
+        assert_eq!(card_snapshot["kind"], "extension_open_science");
+        assert_eq!(card_snapshot["source"], "open_science");
+        assert_eq!(card_snapshot["tool_id"], "open_science_materialize");
+
+        host.plan_approve(&plan_id, card_snapshot, None).unwrap();
+        let mut completed = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&run_confirm) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    completed = true;
+                    // Approved plan step executed all the way into open_science_agent::execute
+                    // (failing on unknown layer_id, NOT AGENT_APPROVAL_REQUIRED!)
+                    assert!(
+                        detail.events.iter().any(|ev| {
+                            ev.kind == "tool_result"
+                                && ev.payload.get("tool_id").and_then(Value::as_str)
+                                    == Some("open_science_materialize")
+                                && ev.payload["summary"]["code"] == "OPEN_SCIENCE_INVALID_REQUEST"
+                        }),
+                        "approved plan must pass approval gate and reach open_science_agent executor: {:?}",
+                        detail.events
+                    );
+                    assert!(
+                        !detail.events.iter().any(|ev| {
+                            ev.sequence > 1
+                                && ev.payload.get("code").and_then(Value::as_str)
+                                    == Some("AGENT_APPROVAL_REQUIRED")
+                        }),
+                        "approved plan must never fail with AGENT_APPROVAL_REQUIRED: {:?}",
+                        detail.events
+                    );
+                    let approval_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM agent_approvals WHERE plan_id = ?1 AND decision = 'approved'",
+                            [&plan_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(approval_count, 1, "expected persisted approval row");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            completed,
+            "approved open_science_materialize run must complete"
+        );
+
+        // 2. AutoApprove mode: direct call persists auto approval and passes approval gate
+        let sess_auto = host
+            .session_create(Some("os-auto".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&sess_auto, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "auto-os-1".to_owned(),
+                name: "open_science_materialize".to_owned(),
+                arguments: materialize_args,
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"auto done","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+
+        let run_auto = host
+            .send(&sess_auto, "auto materialize", SendContext::default())
+            .unwrap();
+        let mut auto_done = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&run_auto) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    auto_done = true;
+                    assert!(
+                        detail.events.iter().any(|ev| {
+                            ev.kind == "approval"
+                                && ev.payload.get("tool_id").and_then(Value::as_str)
+                                    == Some("open_science_materialize")
+                        }),
+                        "AutoApprove must persist auto_by_mode approval event: {:?}",
+                        detail.events
+                    );
+                    assert!(
+                        !detail.events.iter().any(|ev| ev.kind == "tool_denied"),
+                        "AutoApprove direct call must not be denied: {:?}",
+                        detail.events
+                    );
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(auto_done, "AutoApprove run must complete");
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn geo_compute_mounts_open_science_readonly_and_prefers_session_workspace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-os-gc-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let named_ws_root = tmp.join("named_ws");
+        let default_ws_root = tmp.join("v3/workspaces/default");
+        std::fs::create_dir_all(named_ws_root.join("downloads/open_science/owid")).unwrap();
+        std::fs::create_dir_all(named_ws_root.join("scratch")).unwrap();
+        std::fs::create_dir_all(default_ws_root.join("downloads/open_science/owid")).unwrap();
+        std::fs::create_dir_all(default_ws_root.join("scratch")).unwrap();
+        let sample_csv = named_ws_root.join("downloads/open_science/owid/co2.csv");
+        std::fs::write(&sample_csv, "Entity,Year,co2\nWorld,2024,10\n").unwrap();
+        let default_csv = default_ws_root.join("downloads/open_science/owid/co2.csv");
+        std::fs::write(&default_csv, "Entity,Year,co2\nWorld,2024,10\n").unwrap();
+
+        // 1. Named workspace mounts downloads/open_science as Zone R (ReadOnlyMount)
+        let named_ws = insar_agent::WorkspaceRecord {
+            workspace_id: "ws-named".to_owned(),
+            name: "Named".to_owned(),
+            slug: "named".to_owned(),
+            root_dir: Some(named_ws_root.to_string_lossy().into_owned()),
+            scratch_root: named_ws_root.join("scratch").to_string_lossy().into_owned(),
+            default_target_id: "local".to_owned(),
+            manifest_sha256: None,
+            is_default: false,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            archived: false,
+        };
+        let mut ro_mounts = Vec::new();
+        let mut mount_bindings = Vec::new();
+        collect_geo_compute_open_science_ro_mounts(
+            &named_ws,
+            None,
+            &mut ro_mounts,
+            &mut mount_bindings,
+        );
+        assert_eq!(ro_mounts.len(), 1);
+        assert!(mount_bindings
+            .iter()
+            .any(|b| b.alias == "open_science" && b.read_only));
+        let policy = insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(
+            named_ws_root.clone(),
+            ro_mounts,
+        );
+        assert_eq!(
+            insar_agent::local_files::classify_workspace_path(&sample_csv, &policy)
+                .expect("classify named open_science csv"),
+            insar_agent::local_files::WorkspaceZone::ReadOnlyMount
+        );
+
+        // 2. Default Workspace (root_dir == None) aligns base root with scratch_root.parent()
+        let default_ws = insar_agent::WorkspaceRecord {
+            workspace_id: "default".to_owned(),
+            name: "Default".to_owned(),
+            slug: "default".to_owned(),
+            root_dir: None,
+            scratch_root: default_ws_root
+                .join("scratch")
+                .to_string_lossy()
+                .into_owned(),
+            default_target_id: "local".to_owned(),
+            manifest_sha256: None,
+            is_default: true,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            archived: false,
+        };
+        assert_eq!(
+            resolve_workspace_open_science_base_root(&default_ws, None),
+            Some(default_ws_root.clone())
+        );
+        let mut def_ro = Vec::new();
+        let mut def_bindings = Vec::new();
+        collect_geo_compute_open_science_ro_mounts(
+            &default_ws,
+            None,
+            &mut def_ro,
+            &mut def_bindings,
+        );
+        let def_policy = insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(
+            default_ws_root.clone(),
+            def_ro,
+        );
+        assert_eq!(
+            insar_agent::local_files::classify_workspace_path(&default_csv, &def_policy)
+                .expect("classify default open_science csv"),
+            insar_agent::local_files::WorkspaceZone::ReadOnlyMount
+        );
+
+        // 3. Session-bound workspace lookup reads session.json cleanly
+        let sess_dir = tmp.join("agent/sessions/sess-bound-1");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(
+            sess_dir.join("session.json"),
+            r#"{"session_id":"sess-bound-1","workspace_id":"ws-named"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_session_bound_workspace_id(Some(&tmp), Some("sess-bound-1")).as_deref(),
+            Some("ws-named")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

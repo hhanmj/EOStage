@@ -91,6 +91,7 @@ import {
 } from "@/lib/dataSourceCatalogTranslations";
 import { OpenScienceDiscoveryPanel } from "./OpenScienceDiscoveryPanel";
 import { DatasetComparisonDrawer } from "./DatasetComparisonDrawer";
+import type { MapWorkspaceId } from "@/lib/mapLayers/types";
 
 function mapCredentialStatusToAccountStates(status: CredentialStatus): Record<string, string> {
   const mapLoginPair = (raw: string | undefined): string => {
@@ -221,6 +222,7 @@ export interface DataSourceCatalogModalProps {
   activeResourceId: string;
   onSelectSource: (resourceId: string) => void;
   workingBbox?: Bbox | null;
+  mapWorkspaceId?: MapWorkspaceId;
   onOpenAccountSettings?: () => void;
   accountStatuses?: Record<string, string>;
   /** Lock modal strictly to Google Earth Engine catalog items (e.g. when opened from GEE mode). */
@@ -242,6 +244,7 @@ export function DataSourceCatalogModal({
   activeResourceId,
   onSelectSource,
   workingBbox,
+  mapWorkspaceId,
   onOpenAccountSettings,
   accountStatuses: externalAccountStatuses,
   lockedToGee = false,
@@ -1197,6 +1200,7 @@ export function DataSourceCatalogModal({
             <OpenScienceDiscoveryPanel
               initialQuery={openScienceSeedQuery}
               workingBbox={workingBbox}
+              mapWorkspaceId={mapWorkspaceId}
               invoker={openScienceInvoker}
             />
           ) : isCompareOpen && comparedItems.length >= 2 ? (

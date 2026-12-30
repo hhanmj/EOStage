@@ -18522,7 +18522,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       navigate("workbench");
                     }
                   }}
-                  workingBbox={workingAoi}
+                  workingBbox={useAgentTopbarAoi ? agentEffectiveAoi : workingAoi}
+                  mapWorkspaceId={
+                    effectivePageRoute === "agent" && agentIsIsolated && activeAgentSessionId
+                      ? `agent:${activeAgentSessionId}`
+                      : "manual"
+                  }
                   onOpenAccountSettings={() => {
                     setDataCatalogOpen(false);
                     setDataCatalogInitialCategory(undefined);

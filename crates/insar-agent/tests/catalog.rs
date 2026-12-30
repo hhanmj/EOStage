@@ -401,13 +401,16 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "remote_compute_submit_slurm",
         "remote_compute_cancel_slurm",
         "remote_compute_pullback_results",
+        "open_science_discover",
+        "open_science_query_vector",
+        "open_science_materialize",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 41);
+    assert_eq!(runtime_ids.len(), 44);
     for id in [
         "remote_compute_list_profiles",
         "remote_compute_preflight",
@@ -415,12 +418,15 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "remote_compute_submit_slurm",
         "remote_compute_cancel_slurm",
         "remote_compute_pullback_results",
+        "open_science_discover",
+        "open_science_query_vector",
+        "open_science_materialize",
     ] {
         let desc = insar_agent::catalog::runtime_llm_description(id, "fallback");
         assert_ne!(desc, "fallback", "missing runtime_llm_description for {id}");
         assert!(
             desc.contains("DO NOT USE FOR: "),
-            "remote_compute tool {id} description missing DO NOT USE FOR: {desc}"
+            "runtime tool {id} description missing DO NOT USE FOR: {desc}"
         );
     }
     for tool in &catalog.runtime_tools {

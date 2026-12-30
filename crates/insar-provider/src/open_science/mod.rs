@@ -315,10 +315,16 @@ fn query_single_source(
     Option<String>,
 ) {
     if source == OpenScienceSource::Figshare
-        && (request.query.is_empty() || request.bbox.is_some() || request.license.is_some())
+        && (request.query.is_empty()
+            || request.bbox.is_some()
+            || request.license.is_some()
+            || !request.resource_formats.is_empty())
     {
         let reason = if request.query.is_empty() {
             "source 'figshare' skipped: text query is required for Figshare search".to_owned()
+        } else if !request.resource_formats.is_empty() {
+            "source 'figshare' skipped: Figshare summary search does not expose file formats"
+                .to_owned()
         } else {
             "source 'figshare' skipped: Figshare search does not expose bbox or license metadata"
                 .to_owned()
@@ -341,8 +347,16 @@ fn query_single_source(
             || request.bbox.is_some()
             || request.year_from.is_some()
             || request.year_to.is_some()
-            || request.license.is_some())
+            || request.license.is_some()
+            || !request.resource_formats.is_empty())
     {
+        let reason = if !request.resource_formats.is_empty() {
+            "source 'stac_index' skipped: STAC Index does not expose verifiable asset resource formats"
+                .to_owned()
+        } else {
+            "source 'stac_index' skipped: STAC Index does not support bbox, year, or license filters"
+                .to_owned()
+        };
         return (
             OpenScienceSourceStatus {
                 source,
@@ -353,10 +367,7 @@ fn query_single_source(
                 error: None,
             },
             Vec::new(),
-            Some(
-                "source 'stac_index' skipped: STAC Index does not support bbox, year, or license filters"
-                    .to_owned(),
-            ),
+            Some(reason),
         );
     }
 
@@ -1024,5 +1035,69 @@ pub(crate) mod tests {
             .iter()
             .any(|h| h.source == OpenScienceSource::ArcgisFeature
                 && h.portal_id.as_deref() == Some("ntad_bridges")));
+    }
+
+    #[test]
+    fn resource_formats_filter_filters_zenodo_and_skips_unverifiable_figshare_and_stac() {
+        let zenodo_body = r#"{
+            "hits": {
+                "total": 2,
+                "hits": [
+                    {
+                        "id": 9101,
+                        "doi": "10.5281/zenodo.9101",
+                        "metadata": {"title": "PDF Report"},
+                        "files": [
+                            {"key": "report.pdf", "size": 100, "links": {"content": "https://zenodo.org/api/records/9101/files/report.pdf/content"}}
+                        ]
+                    },
+                    {
+                        "id": 9102,
+                        "doi": "10.5281/zenodo.9102",
+                        "metadata": {"title": "Parquet Subsidence Archive"},
+                        "files": [
+                            {"key": "subsidence.parquet", "size": 2048, "links": {"content": "https://zenodo.org/api/records/9102/files/subsidence.parquet/content"}}
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let (zn_addr, zn_handle) = serve_sequence(vec![http_json_response(zenodo_body)]);
+        let config = OpenScienceClientConfig {
+            zenodo_base_url: format!("http://{zn_addr}"),
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            ..Default::default()
+        };
+
+        let response = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "subsidence".to_owned(),
+                sources: Some(vec![
+                    OpenScienceSource::Zenodo,
+                    OpenScienceSource::Figshare,
+                    OpenScienceSource::StacIndex,
+                ]),
+                resource_formats: Some(vec!["PARQUET".to_owned()]),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("format-filtered federated search");
+        zn_handle.join().expect("zenodo server");
+
+        // Zenodo returns ONLY the .parquet hit (drops .pdf hit)
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].doi.as_deref(), Some("10.5281/zenodo.9102"));
+
+        // Figshare and STAC Index are skipped with clear warnings
+        assert!(response
+            .warnings
+            .iter()
+            .any(|w| w.contains("figshare") && w.contains("skipped")));
+        assert!(response
+            .warnings
+            .iter()
+            .any(|w| w.contains("stac_index") && w.contains("skipped")));
     }
 }

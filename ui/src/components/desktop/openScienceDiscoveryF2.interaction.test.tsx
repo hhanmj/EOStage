@@ -1307,3 +1307,138 @@ test("OpenScienceDiscoveryPanel Phase 2 supports CKAN/OWID/ArcGIS/Curated pills,
     }
   }
 });
+
+test("DataSourceCatalogModal forwards isolated Agent AOI and agent:<sessionId> mapWorkspaceId to OpenScienceDiscoveryPanel", async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  const agentWorkspaceId = "agent:sess-isolated-9" as const;
+  const registeredLayerIds: string[] = [];
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    calls.push({ command, args });
+    if (command === "open_science_search") {
+      return {
+        total: 1,
+        warnings: [],
+        per_source_status: [
+          {
+            source: "arcgis_feature",
+            ok: true,
+            hit_count: 1,
+            total_available: 1,
+            elapsed_ms: 4,
+            error: null,
+          },
+        ],
+        hits: [
+          {
+            id: "arcgis:ntad_railways",
+            doi: null,
+            title: "NTAD North American Rail Network Lines",
+            description: "Linear infrastructure railways vector layer.",
+            authors: [],
+            publisher: "BTS",
+            publication_year: null,
+            license: "US Public Domain (DOT/BTS)",
+            source: "arcgis_feature",
+            landing_url: "https://services.arcgis.com/example/FeatureServer/0",
+            bbox: [-180.0, 18.0, -64.0, 72.0],
+            keywords: ["arcgis", "ntad", "geojson"],
+            vertical_datum: null,
+            file_count: null,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            portal_id: "ntad_railways",
+          },
+        ],
+      } as T;
+    }
+    if (command === "open_science_query_arcgis_layer") {
+      return {
+        layer_id: "ntad_railways",
+        portal_id: "bts_ntad",
+        display_name: "NTAD North American Rail Network Lines",
+        publisher: "BTS",
+        geometry_type: "LineString",
+        feature_collection: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: 7,
+              geometry: {
+                type: "LineString",
+                coordinates: [
+                  [-118.4, 34.0],
+                  [-118.2, 34.1],
+                ],
+              },
+              properties: { OBJECTID: 7 },
+            },
+          ],
+        },
+        feature_count: 1,
+        vertex_count: 2,
+        pages_fetched: 1,
+        bytes_fetched: 512,
+        truncated: false,
+        truncation_reason: null,
+        default_style: { color: "#ef4444", width: 2 },
+        workspace_relative_path: "downloads/open_science/arcgis/ntad_railways_999999abcdef.geojson",
+      } as T;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  try {
+    const view = render(
+      <DataSourceCatalogModal
+        isOpen
+        initialCategory="open-science"
+        availableSources={SAMPLE_SOURCES}
+        activeResourceId="science.sentinel-1.slc.v1"
+        workingBbox={{ west: -118.5, south: 33.9, east: -118.1, north: 34.2 }}
+        mapWorkspaceId={agentWorkspaceId}
+        openScienceInvoker={mockInvoker}
+        onClose={() => {}}
+        onSelectSource={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("open-science-source-chip-arcgis_feature"));
+    fireEvent.change(view.getByTestId("open-science-query-input"), {
+      target: { value: "railways" },
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-arcgis-overlay-arcgis:ntad_railways"));
+    });
+
+    const arcgisCall = calls.find((c) => c.command === "open_science_query_arcgis_layer");
+    assert.ok(arcgisCall);
+    const arcgisReq = (arcgisCall.args as { request: Record<string, unknown> }).request;
+    assert.deepEqual(arcgisReq.bbox, [-118.5, 33.9, -118.1, 34.2]);
+
+    const snapshot = getMapLayerRegistrySnapshot();
+    const agentLayers = selectRegistryOrderedLayers(snapshot, agentWorkspaceId);
+    const manualLayers = selectRegistryOrderedLayers(snapshot, "manual");
+    const overlaid = agentLayers.find((l) => l.id.startsWith("os-arcgis:ntad_railways:"));
+    assert.ok(overlaid, "expected layer registered in isolated agent:<sessionId> map workspace");
+    registeredLayerIds.push(overlaid.id);
+    assert.equal(overlaid.anchorSlot, "vector_top");
+    assert.equal(
+      manualLayers.some((l) => l.id.startsWith("os-arcgis:ntad_railways:")),
+      false,
+      "manual map workspace must remain untouched when opened from an isolated Agent session",
+    );
+  } finally {
+    for (const id of registeredLayerIds) {
+      removeLayer(agentWorkspaceId, id);
+    }
+  }
+});

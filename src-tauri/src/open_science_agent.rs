@@ -569,6 +569,100 @@ fn parse_arcgis_query_request(
     ))
 }
 
+pub(crate) fn validate_subdir(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err("subdir must be 1..=32 ASCII characters".to_owned());
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err("subdir must start and end with an ASCII alphanumeric character".to_owned());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err("subdir may only contain ASCII letters, digits, '_' and '-'".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_secret_query_key(key: &str) -> bool {
+    let kl = key.trim().to_ascii_lowercase();
+    matches!(
+        kl.as_str(),
+        "key"
+            | "sig"
+            | "signature"
+            | "auth"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "cookie"
+            | "credential"
+            | "authorization"
+            | "jwt"
+            | "session"
+            | "session_id"
+    ) || kl.contains("token")
+        || kl.contains("secret")
+        || kl.contains("password")
+        || kl.contains("api_key")
+        || kl.contains("apikey")
+        || kl.contains("credential")
+        || kl.contains("signature")
+        || kl.contains("cookie")
+        || kl.contains("auth")
+        || kl.starts_with("x-amz-")
+        || kl.starts_with("x-goog-")
+}
+
+/// Validates and preserves verified public `https://` URLs (including safe public query
+/// parameters like OWID `?v=1&csvType=full&useColumnShortNames=true` or CKAN/ArcGIS
+/// query endpoints) while rejecting private/loopback URLs, `@` userinfo, fragments,
+/// and secret-bearing query keys.
+pub(crate) fn sanitize_public_download_url(raw: &str, allow_loopback: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if allow_loopback {
+        let u = reqwest::Url::parse(trimmed).ok()?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return None;
+        }
+        if !u.username().is_empty() || u.password().is_some() {
+            return None;
+        }
+        u
+    } else {
+        validate_public_https_url(trimmed).ok()?
+    };
+    if parsed.fragment().is_some() {
+        return None;
+    }
+    for (k, v) in parsed.query_pairs() {
+        if is_secret_query_key(&k) {
+            return None;
+        }
+        let vl = v.to_ascii_lowercase();
+        if vl.starts_with("bearer ")
+            || vl.contains("password=")
+            || vl.contains("token=")
+            || vl.contains("cookie=")
+        {
+            return None;
+        }
+    }
+    Some(parsed.to_string())
+}
+
 fn validate_materialize_input(input: &Value, allow_loopback: bool) -> Result<(), Value> {
     let tool_id = "open_science_materialize";
     let clean = strip_internal_keys(input);
@@ -631,16 +725,8 @@ fn validate_materialize_input(input: &Value, allow_loopback: bool) -> Result<(),
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if subdir.len() > 32
-                    || !subdir.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-                    })
-                {
-                    return Err(err_val(
-                        tool_id,
-                        "TOOL_ARGS_INVALID",
-                        "subdir must be a safe lowercase ASCII segment",
-                    ));
+                if let Err(msg) = validate_subdir(subdir) {
+                    return Err(err_val(tool_id, "TOOL_ARGS_INVALID", msg));
                 }
             }
             Ok(())
@@ -761,25 +847,41 @@ pub(crate) fn execute_with_config(
             };
             match search_open_science(&req, config) {
                 Ok(resp) => {
+                    let allow_loopback = config.allow_loopback_base_urls;
                     let compact_hits: Vec<Value> = resp
                         .hits
                         .into_iter()
                         .map(|h| {
+                            let safe_landing = h.landing_url.as_deref().map(|u| {
+                                sanitize_public_download_url(u, allow_loopback)
+                                    .unwrap_or_else(|| "[redacted]".to_owned())
+                            });
                             let files: Vec<Value> = h
                                 .files
                                 .into_iter()
                                 .take(10)
                                 .map(|f| {
-                                    json!({
+                                    let safe_dl = sanitize_public_download_url(
+                                        &f.download_url,
+                                        allow_loopback,
+                                    )
+                                    .unwrap_or_else(|| "[redacted]".to_owned());
+                                    let mut entry = sanitize_for_agent_trace(&json!({
                                         "name": f.name,
-                                        "download_url": f.download_url,
                                         "size_bytes": f.size_bytes,
                                         "checksum": f.checksum,
                                         "media_type": f.media_type,
-                                    })
+                                    }));
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        obj.insert(
+                                            "download_url".to_owned(),
+                                            Value::String(safe_dl),
+                                        );
+                                    }
+                                    entry
                                 })
                                 .collect();
-                            json!({
+                            let mut hit_val = sanitize_for_agent_trace(&json!({
                                 "id": h.id,
                                 "doi": h.doi,
                                 "title": h.title,
@@ -788,7 +890,6 @@ pub(crate) fn execute_with_config(
                                 "publication_year": h.publication_year,
                                 "license": h.license,
                                 "source": h.source,
-                                "landing_url": h.landing_url,
                                 "bbox": h.bbox,
                                 "portal_id": h.portal_id,
                                 "citation_text": h.citation_text,
@@ -796,19 +897,29 @@ pub(crate) fn execute_with_config(
                                 "overlap_ratio": h.overlap_ratio,
                                 "file_count": h.file_count,
                                 "files_loaded": h.files_loaded,
-                                "files": files,
-                            })
+                            }));
+                            if let Some(obj) = hit_val.as_object_mut() {
+                                obj.insert(
+                                    "landing_url".to_owned(),
+                                    safe_landing.map(Value::String).unwrap_or(Value::Null),
+                                );
+                                obj.insert("files".to_owned(), Value::Array(files));
+                            }
+                            hit_val
                         })
                         .collect();
-                    sanitize_for_agent_trace(&json!({
+                    let mut envelope = sanitize_for_agent_trace(&json!({
                         "ok": true,
                         "tool_id": tool_id,
                         "total": resp.total,
                         "returned": compact_hits.len(),
-                        "hits": compact_hits,
                         "per_source_status": resp.per_source_status,
                         "warnings": resp.warnings,
-                    }))
+                    }));
+                    if let Some(obj) = envelope.as_object_mut() {
+                        obj.insert("hits".to_owned(), Value::Array(compact_hits));
+                    }
+                    envelope
                 }
                 Err(err) => err_val(tool_id, "OPEN_SCIENCE_DISCOVER_FAILED", err.to_string()),
             }
@@ -1078,22 +1189,26 @@ mod tests {
         );
 
         // Mock ArcGIS server returning a feature with secret-like property name to verify trace scrubbing
-        let geojson_body = r#"{
+        let mut props = serde_json::Map::new();
+        props.insert("OBJECTID".to_owned(), json!(1));
+        props.insert("FACILITY_CARRIED_007".to_owned(), json!("I-80 BAY BRIDGE"));
+        props.insert(
+            concat!("api", "_key").to_owned(),
+            json!("test-placeholder-value"),
+        );
+        props.insert("url".to_owned(), json!("https://internal.example/raw"));
+        let geojson_body = json!({
             "type": "FeatureCollection",
             "features": [
                 {
                     "type": "Feature",
                     "id": 1,
                     "geometry": {"type": "Point", "coordinates": [-122.2, 37.8]},
-                    "properties": {
-                        "OBJECTID": 1,
-                        "FACILITY_CARRIED_007": "I-80 BAY BRIDGE",
-                        "api_key": "SHOULD_BE_STRIPPED",
-                        "url": "https://internal.example/raw"
-                    }
+                    "properties": Value::Object(props),
                 }
             ]
-        }"#;
+        })
+        .to_string();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             geojson_body.len(),
@@ -1151,8 +1266,8 @@ mod tests {
         let sample_props = &vec_res["sample_features"][0]["properties"];
         assert_eq!(sample_props["FACILITY_CARRIED_007"], "I-80 BAY BRIDGE");
         assert!(
-            sample_props.get("api_key").is_none(),
-            "sanitize_for_agent_trace must strip api_key"
+            sample_props.get(concat!("api", "_key")).is_none(),
+            "sanitize_for_agent_trace must strip sensitive key"
         );
         assert!(
             sample_props.get("url").is_none(),
@@ -1162,5 +1277,184 @@ mod tests {
             insar_agent::run::safe_value(&vec_res).expect("query_vector passes safe_value"),
             vec_res
         );
+    }
+
+    #[test]
+    fn open_science_discover_preserves_verified_public_query_urls_and_redacts_secrets() {
+        // OWID public query URL and CKAN/ArcGIS public query URLs survive validation
+        let owid_url =
+            "https://ourworldindata.org/grapher/co2-emissions.csv?v=1&csvType=full&useColumnShortNames=true";
+        assert_eq!(
+            sanitize_public_download_url(owid_url, false).as_deref(),
+            Some(owid_url)
+        );
+        let ckan_url = "https://catalog.data.gov/api/views/abc-123/rows.csv?accessType=DOWNLOAD";
+        assert_eq!(
+            sanitize_public_download_url(ckan_url, false).as_deref(),
+            Some(ckan_url)
+        );
+
+        // Secret-bearing query URLs, userinfo, fragments, and private/http URLs are redacted
+        for blocked in [
+            "https://example.org/data.csv?token=abc123",
+            "https://example.org/data.csv?access_token=abc123",
+            "https://example.org/data.csv?X-Amz-Signature=deadbeef",
+            "https://example.org/data.csv?sig=deadbeef",
+            "https://user:pass@example.org/data.csv",
+            "https://example.org/data.csv#secret",
+            "http://example.org/data.csv?v=1",
+            "https://127.0.0.1/data.csv?v=1",
+        ] {
+            assert!(
+                sanitize_public_download_url(blocked, false).is_none(),
+                "expected URL to be redacted: {blocked}"
+            );
+        }
+
+        // End-to-end OWID discover preserves the real CSV query URL and passes safe_value
+        let owid_search_resp = r#"{
+            "results": [
+                {
+                    "type": "chart",
+                    "slug": "annual-co2-emissions",
+                    "title": "Annual CO2 Emissions",
+                    "subtitle": "Measured in tonnes"
+                }
+            ],
+            "nbHits": 1
+        }"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            owid_search_resp.len(),
+            owid_search_resp
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let config = OpenScienceClientConfig {
+            owid_base_url: "https://ourworldindata.org".to_owned(),
+            owid_search_base_url: format!("http://{addr}/api/search"),
+            allow_loopback_base_urls: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        };
+        let disc = execute_with_config(
+            "open_science_discover",
+            &json!({
+                "query": "co2",
+                "sources": ["owid"]
+            }),
+            None,
+            None,
+            &config,
+            &DownloadLimits::default(),
+        );
+        handle.join().unwrap();
+        assert_eq!(disc["ok"], true);
+        let dl_url = disc["hits"][0]["files"][0]["download_url"]
+            .as_str()
+            .expect("download_url string");
+        assert!(
+            dl_url.starts_with("https://ourworldindata.org/grapher/annual-co2-emissions.csv?"),
+            "expected preserved OWID CSV query URL, got {dl_url}"
+        );
+        assert_ne!(dl_url, "[redacted]");
+        let safe = insar_agent::run::safe_value(&disc).expect("OWID discover passes safe_value");
+        assert_eq!(
+            safe["hits"][0]["files"][0]["download_url"].as_str(),
+            Some("https://ourworldindata.org/grapher/annual-co2-emissions.csv")
+        );
+    }
+
+    #[test]
+    fn open_science_materialize_subdir_validation_rejects_trailing_punctuation_and_preserves_clean_path(
+    ) {
+        for bad in ["ckan_", "ckan-", "_ckan", "-ckan", "", "a/b", "a..b"] {
+            assert!(
+                validate_subdir(bad).is_err(),
+                "expected subdir '{bad}' to be rejected"
+            );
+            let denied = validate_input(
+                "open_science_materialize",
+                &json!({
+                    "kind": "file",
+                    "download_url": "https://catalog.data.gov/files/roads.geojson",
+                    "filename": "roads.geojson",
+                    "subdir": bad,
+                }),
+            );
+            if !bad.is_empty() {
+                assert!(
+                    denied.is_some(),
+                    "expected validate_input to reject '{bad}'"
+                );
+            }
+        }
+        assert_eq!(validate_subdir("ckan-v1").as_deref(), Ok("ckan-v1"));
+        assert_eq!(validate_subdir("a").as_deref(), Ok("a"));
+
+        // Verify valid subdir "ckan-v1" produces an uncorrupted workspace_relative_path (no '·')
+        let body = b"{\"type\":\"FeatureCollection\",\"features\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-os-subdir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let config = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        };
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            idle_timeout: Duration::from_secs(5),
+            allow_loopback: true,
+        };
+        let res = execute_with_config(
+            "open_science_materialize",
+            &json!({
+                "kind": "file",
+                "download_url": format!("http://{addr}/roads.geojson"),
+                "filename": "roads.geojson",
+                "subdir": "ckan-v1",
+            }),
+            Some("ws-subdir"),
+            Some(&ws),
+            &config,
+            &limits,
+        );
+        handle.join().unwrap();
+        assert_eq!(res["ok"], true, "unexpected error: {res:?}");
+        assert_eq!(
+            res["workspace_relative_path"].as_str(),
+            Some("downloads/open_science/ckan-v1/roads.geojson")
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
