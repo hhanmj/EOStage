@@ -449,6 +449,16 @@ pub fn run_command_in_process_tree_with_stall_timeout(
     let peak_memory_bytes = win_job
         .as_ref()
         .and_then(WindowsJobGuard::peak_memory_bytes);
+    #[cfg(windows)]
+    {
+        // Terminate and drop the Job Object BEFORE joining stdout/stderr reader
+        // threads so no surviving grandchild holding inherited pipe handles can
+        // block pipe EOF indefinitely.
+        if !cancelled && !timed_out && !stalled {
+            terminate_target(&target, true);
+        }
+        drop(win_job);
+    }
     #[cfg(not(windows))]
     let peak_memory_bytes = None;
 

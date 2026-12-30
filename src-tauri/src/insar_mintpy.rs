@@ -53,7 +53,7 @@ const PROBE_TIMEOUT_SECS: u64 = 120;
 const NUMPY_PREFLIGHT_TIMEOUT_SECS: u64 = 30;
 const NUMPY_PREFLIGHT_STALL_TIMEOUT_SECS: u64 = 15;
 pub const MINTPY_CONDA_PACKAGE_SPECS: &[&str] = &["mintpy", "numpy<2"];
-pub const MINTPY_MIN_NUMPY2_VERSION: (u64, u64, u64) = (1, 6, 1);
+pub const MINTPY_MIN_NUMPY2_VERSION: (u64, u64, u64, bool) = (1, 6, 1, true);
 type DailyWeatherValues = (Option<f64>, Option<f64>, Option<f64>);
 
 const STAGE_MARKER_SCHEMA_VERSION: u32 = 2;
@@ -755,6 +755,8 @@ pub(crate) fn measure_mintpy_input_footprint_bytes(input_dir: &Path, workspace_d
         input_dir,
         &[
             "mintpy",
+            "aligned",
+            crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR,
             "pic",
             "exports",
             ".eostage",
@@ -783,6 +785,83 @@ pub(crate) fn measure_mintpy_input_footprint_bytes(input_dir: &Path, workspace_d
         }
     }
     fallback
+}
+
+/// Estimates the post-inversion timeseries footprint for `apply_corrections`
+/// without multiplying the full `inputs/ifgramStack.h5` stack by 2.5x.
+pub(crate) fn measure_mintpy_post_corrections_footprint_bytes(mintpy_dir: &Path) -> u64 {
+    for candidate in [
+        mintpy_dir.join("timeseries_base.h5"),
+        mintpy_dir.join("timeseries.h5"),
+    ] {
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
+                return meta.len();
+            }
+        }
+    }
+    let mut files_seen = 0usize;
+    measure_directory_regular_file_bytes(
+        mintpy_dir,
+        &[
+            "inputs",
+            "pic",
+            "exports",
+            ".eostage",
+            "__pycache__",
+            "derived",
+        ],
+        0,
+        &mut files_seen,
+    )
+}
+
+pub(crate) fn check_mintpy_post_corrections_disk_budget_with_overrides(
+    mintpy_dir: &Path,
+    workspace_dir: &Path,
+    available_bytes_override: Option<u64>,
+    required_bytes_override: Option<u64>,
+) -> Result<MintpyDiskBudgetReport, ShellError> {
+    let input_bytes = measure_mintpy_post_corrections_footprint_bytes(mintpy_dir);
+    let required_bytes =
+        required_bytes_override.unwrap_or_else(|| compute_mintpy_required_disk_bytes(input_bytes));
+    let available_bytes = match available_bytes_override {
+        Some(avail) => Some(avail),
+        None => {
+            let probe = default_free_space_probe();
+            probe
+                .volume_space(workspace_dir)
+                .map(|space| space.free_bytes)
+        }
+    };
+    if let Some(avail) = available_bytes {
+        if avail < required_bytes {
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            let required_gib = required_bytes as f64 / GIB;
+            let available_gib = avail as f64 / GIB;
+            let input_gib = input_bytes as f64 / GIB;
+            return Err(insar_err(
+                "MINTPY_INSUFFICIENT_DISK_SPACE",
+                &format!(
+                    "工作区磁盘空间不足：MintPy 后处理改正至少需要 {required_gib:.2} GiB（时间序列基底 {input_gib:.2} GiB × 2.5，最低 2.00 GiB），当前路径 {} 仅剩 {available_gib:.2} GiB。请释放空间或更换数据盘后重试。",
+                    workspace_dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(MintpyDiskBudgetReport {
+        input_bytes,
+        required_bytes,
+        available_bytes,
+        workspace_dir: workspace_dir.to_path_buf(),
+    })
+}
+
+pub(crate) fn check_mintpy_post_corrections_disk_budget(
+    mintpy_dir: &Path,
+    workspace_dir: &Path,
+) -> Result<MintpyDiskBudgetReport, ShellError> {
+    check_mintpy_post_corrections_disk_budget_with_overrides(mintpy_dir, workspace_dir, None, None)
 }
 
 /// Queries live available disk space on the mount holding `path` via the OS
@@ -1019,24 +1098,72 @@ pub(crate) fn format_mintpy_numpy_downgrade_command(env_prefix: &Path) -> String
     }
 }
 
-pub(crate) fn parse_semver_prefix(raw: &str) -> Option<(u64, u64, u64)> {
+/// Parses a PEP 440 / SemVer version string into `(major, minor, patch, is_final)`.
+/// `is_final` is `false` whenever the suffix after `major[.minor[.patch]]`
+/// (ignoring `+local` build metadata and `.postN` post-releases) contains a
+/// PEP 440 pre-release or developmental marker (`dev`, `a`, `alpha`, `b`,
+/// `beta`, `c`, `rc`, `pre`, `preview`), and `true` for final/post releases.
+pub(crate) fn parse_semver_prefix(raw: &str) -> Option<(u64, u64, u64, bool)> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    if cleaned.is_empty() {
+    let without_local = cleaned.split('+').next().unwrap_or("");
+    if without_local.is_empty() {
         return None;
     }
-    let mut parts = cleaned.split('.');
-    let parse_leading_u64 = |seg: &str| -> Option<u64> {
-        let digits: String = seg.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            None
-        } else {
-            digits.parse::<u64>().ok()
+    let bytes = without_local.as_bytes();
+    let mut idx = 0usize;
+    let parse_digits = |start: usize| -> Option<(u64, usize)> {
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let val = without_local[start..end].parse::<u64>().ok()?;
+        Some((val, end))
+    };
+
+    let (major, next_idx) = parse_digits(idx)?;
+    idx = next_idx;
+    let mut minor = 0u64;
+    let mut patch = 0u64;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        if let Some((m, m_end)) = parse_digits(idx + 1) {
+            minor = m;
+            idx = m_end;
+            if idx < bytes.len() && bytes[idx] == b'.' {
+                if let Some((p, p_end)) = parse_digits(idx + 1) {
+                    patch = p;
+                    idx = p_end;
+                }
+            }
+        }
+    }
+
+    let remainder = without_local[idx..].to_ascii_lowercase();
+    let mut is_final = true;
+    let mut word = String::new();
+    let check_word = |tok: &str, final_flag: &mut bool| {
+        if matches!(
+            tok,
+            "dev" | "a" | "alpha" | "b" | "beta" | "c" | "rc" | "pre" | "preview"
+        ) {
+            *final_flag = false;
         }
     };
-    let major = parse_leading_u64(parts.next()?)?;
-    let minor = parts.next().and_then(parse_leading_u64).unwrap_or(0);
-    let patch = parts.next().and_then(parse_leading_u64).unwrap_or(0);
-    Some((major, minor, patch))
+    for ch in remainder.chars() {
+        if ch.is_ascii_alphabetic() {
+            word.push(ch);
+        } else if !word.is_empty() {
+            check_word(&word, &mut is_final);
+            word.clear();
+        }
+    }
+    if !word.is_empty() {
+        check_word(&word, &mut is_final);
+    }
+
+    Some((major, minor, patch, is_final))
 }
 
 /// Pure compatibility evaluator for NumPy 2.x + MintPy preflight so both live
@@ -1097,6 +1224,17 @@ pub(crate) fn evaluate_mintpy_numpy_compatibility(
 
 const NUMPY_PREFLIGHT_PROBE_SCRIPT: &str = r#"import importlib.metadata as _imeta, json, re, sys
 out = {"numpy_version": None, "mintpy_version": None, "has_np_float_": None, "compat_error": None}
+_PRE_MARKERS = {"dev", "a", "alpha", "b", "beta", "c", "rc", "pre", "preview"}
+def _parse_ver(raw):
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lstrip("vV").split("+", 1)[0]
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", cleaned)
+    if not m:
+        return None
+    rem = re.sub(r"[._-]?post\d*", "", cleaned[m.end():].lower())
+    is_final = 0 if any(tok in _PRE_MARKERS for tok in re.findall(r"[a-z]+", rem)) else 1
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0), is_final)
 try:
     import numpy as _np
     out["numpy_version"] = str(getattr(_np, "__version__", "") or "") or None
@@ -1113,12 +1251,10 @@ except Exception:
         _msg = f"{type(_exc).__name__}: {_exc}"
         if any(k in _msg.lower() for k in ("float_", "string_", "unicode_", "numpy 2", "numpy.dtype size changed", "_array_api", "compiled using numpy 1")):
             out["compat_error"] = _msg
-_np_ver = out["numpy_version"] or ""
-_m = re.match(r"^(\d+)", _np_ver.strip().lstrip("vV"))
-if _m and int(_m.group(1)) >= 2 and out["compat_error"] is None and out["mintpy_version"]:
-    _mp_m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", out["mintpy_version"].strip().lstrip("vV"))
-    _mp_t = (int(_mp_m.group(1)), int(_mp_m.group(2) or 0), int(_mp_m.group(3) or 0)) if _mp_m else None
-    if _mp_t is not None and _mp_t >= (1, 6, 1):
+_np_t = _parse_ver(out["numpy_version"])
+if _np_t is not None and _np_t[0] >= 2 and out["compat_error"] is None and out["mintpy_version"]:
+    _mp_t = _parse_ver(out["mintpy_version"])
+    if _mp_t is not None and _mp_t >= (1, 6, 1, 1):
         try:
             import mintpy  # noqa: F401
             from mintpy.objects import cluster  # noqa: F401
@@ -1132,33 +1268,50 @@ if _m and int(_m.group(1)) >= 2 and out["compat_error"] is None and out["mintpy_
 print("EOSTAGE_NUMPY_PREFLIGHT:" + json.dumps(out, ensure_ascii=False), flush=True)
 "#;
 
-pub(crate) fn preflight_mintpy_numpy_compatibility_for_env(
+pub(crate) fn preflight_mintpy_numpy_compatibility_for_env_with_timeouts(
     app_data_dir: &Path,
     env_prefix: &Path,
     python_path: &Path,
+    controller: &ProcessTreeController,
+    timeout: Duration,
+    stall_timeout: Duration,
 ) -> Result<(), ShellError> {
     let mut cmd = Command::new(python_path);
     configure_isolated_conda_command(&mut cmd, env_prefix, python_path, Some(app_data_dir));
     cmd.arg("-s").arg("-c").arg(NUMPY_PREFLIGHT_PROBE_SCRIPT);
-    let controller = ProcessTreeController::new();
     let outcome = run_command_in_process_tree_with_stall_timeout(
         &mut cmd,
-        &controller,
-        Duration::from_secs(NUMPY_PREFLIGHT_TIMEOUT_SECS),
-        Some(Duration::from_secs(NUMPY_PREFLIGHT_STALL_TIMEOUT_SECS)),
+        controller,
+        timeout,
+        Some(stall_timeout),
         None,
     )
     .map_err(|e| insar_err("MINTPY_SPAWN_FAILED", &e))?;
 
+    if outcome.cancelled {
+        return Err(insar_err(
+            "INSAR_RUN_CANCELLED",
+            "MintPy 环境预检已被用户取消。",
+        ));
+    }
     if outcome.stalled {
         let idle_ms = outcome
             .idle_duration_ms
-            .unwrap_or(NUMPY_PREFLIGHT_STALL_TIMEOUT_SECS * 1000);
+            .unwrap_or(stall_timeout.as_millis() as u64);
         return Err(insar_err(
             "MINTPY_STALL_TIMEOUT",
             &format!(
                 "MintPy 环境预检阶段 (numpy_preflight) 无输出停滞已达 {}，已终止子进程树。",
                 format_stall_idle_duration(idle_ms)
+            ),
+        ));
+    }
+    if outcome.timed_out {
+        return Err(insar_err(
+            "INSAR_RUN_TIMEOUT",
+            &format!(
+                "MintPy 环境预检阶段 (numpy_preflight) 超过 {} 墙钟上限超时，已终止子进程树。",
+                format_stall_idle_duration(timeout.as_millis() as u64)
             ),
         ));
     }
@@ -1193,6 +1346,22 @@ pub(crate) fn preflight_mintpy_numpy_compatibility_for_env(
         );
     }
     Ok(())
+}
+
+pub(crate) fn preflight_mintpy_numpy_compatibility_for_env(
+    app_data_dir: &Path,
+    env_prefix: &Path,
+    python_path: &Path,
+) -> Result<(), ShellError> {
+    let controller = ProcessTreeController::new();
+    preflight_mintpy_numpy_compatibility_for_env_with_timeouts(
+        app_data_dir,
+        env_prefix,
+        python_path,
+        &controller,
+        Duration::from_secs(NUMPY_PREFLIGHT_TIMEOUT_SECS),
+        Duration::from_secs(NUMPY_PREFLIGHT_STALL_TIMEOUT_SECS),
+    )
 }
 
 pub(crate) fn preflight_mintpy_numpy_compatibility(
@@ -5728,9 +5897,9 @@ pub fn apply_corrections(
     let normalized_step_func_date =
         normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
-    check_mintpy_disk_budget(&ws.join("mintpy"), &ws)?;
-    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref())?;
     let mintpy_dir = ws.join("mintpy");
+    check_mintpy_post_corrections_disk_budget(&mintpy_dir, &ws)?;
+    preflight_mintpy_numpy_compatibility(app_data_dir, req.conda_env_path.as_deref())?;
 
     let controller = Arc::new(ProcessTreeController::new());
     let ws_norm = normalize_run_key(&ws.to_string_lossy());
@@ -9893,9 +10062,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
     #[test]
     fn mintpy_numpy2_compatibility_preflight_evaluates_versions_and_errors() {
-        assert_eq!(parse_semver_prefix("2.4.6"), Some((2, 4, 6)));
-        assert_eq!(parse_semver_prefix("v1.6.1.post1"), Some((1, 6, 1)));
-        assert_eq!(parse_semver_prefix("2.0.0rc1"), Some((2, 0, 0)));
+        assert_eq!(parse_semver_prefix("2.4.6"), Some((2, 4, 6, true)));
+        assert_eq!(parse_semver_prefix("v1.6.1.post1"), Some((1, 6, 1, true)));
+        assert_eq!(parse_semver_prefix("1.6.1+localdev"), Some((1, 6, 1, true)));
+        assert_eq!(parse_semver_prefix("2.0.0rc1"), Some((2, 0, 0, false)));
+        assert_eq!(parse_semver_prefix("1.6.1.dev0"), Some((1, 6, 1, false)));
+        assert_eq!(parse_semver_prefix("1.6.1rc1"), Some((1, 6, 1, false)));
+        assert_eq!(parse_semver_prefix("1.6.1a2"), Some((1, 6, 1, false)));
+        assert_eq!(parse_semver_prefix("1.6.1beta1"), Some((1, 6, 1, false)));
+        assert_eq!(parse_semver_prefix("1.6.2.dev0"), Some((1, 6, 2, false)));
         assert_eq!(parse_semver_prefix("invalid"), None);
 
         let env_prefix = Path::new("/opt/miniforge3/envs/insar-env");
@@ -9909,6 +10084,40 @@ with tempfile.TemporaryDirectory() as tmp:
             env_prefix,
         )
         .is_ok());
+
+        // NumPy 2.0.0rc1 + MintPy 1.6.1.dev0 / 1.6.1rc1 must fail closed.
+        for (np_ver, mp_ver) in [
+            ("2.0.0rc1", "1.6.1.dev0"),
+            ("2.1.0", "1.6.1rc1"),
+            ("2.1.0", "1.6.1a1"),
+            ("2.1.0", "1.6.1b1"),
+            ("2.1.0", "1.6.1pre1"),
+        ] {
+            let pre_err = evaluate_mintpy_numpy_compatibility(
+                Some(np_ver),
+                Some(mp_ver),
+                Some(false),
+                None,
+                env_prefix,
+            )
+            .expect_err("PEP 440 pre-release/dev MintPy 1.6.1 must be rejected under NumPy 2.x");
+            assert_eq!(pre_err.code, "MINTPY_NUMPY2_INCOMPATIBLE");
+        }
+
+        // Final MintPy 1.6.1, post-releases, and 1.6.2.dev0 pass under NumPy 2.x.
+        for mp_ver in ["1.6.1", "1.6.1.post1", "1.6.2.dev0"] {
+            assert!(
+                evaluate_mintpy_numpy_compatibility(
+                    Some("2.1.0"),
+                    Some(mp_ver),
+                    Some(false),
+                    None,
+                    env_prefix,
+                )
+                .is_ok(),
+                "expected MintPy {mp_ver} to pass under NumPy 2.1.0"
+            );
+        }
 
         // NumPy 2.x + MintPy < 1.6.1 must fail fast with MINTPY_NUMPY2_INCOMPATIBLE.
         let legacy_err = evaluate_mintpy_numpy_compatibility(
@@ -10110,7 +10319,7 @@ with tempfile.TemporaryDirectory() as tmp:
         cmd.args([
             "-u",
             "-c",
-            "import sys, time\nprint('Authorization: Bearer fixture-secret-token-9876543210', flush=True)\ntime.sleep(30)\n",
+            "import sys, time\nprint('Authorization: Basic fixture-basic-b64-0001 | {\"Authorization\": \"Bearer fixture-bearer-0002\"} | X-API-Key: fixture-apikey-0003', flush=True)\ntime.sleep(30)\n",
         ]);
         let controller = ProcessTreeController::new();
         let mut log_sink: Vec<String> = Vec::new();
@@ -10134,22 +10343,80 @@ with tempfile.TemporaryDirectory() as tmp:
         );
         let ctx = err.context.as_deref().unwrap_or("");
         assert!(ctx.contains("invert_network"), "{ctx}");
-        assert!(
-            !ctx.contains("fixture-secret-token-9876543210"),
-            "stall error message must redact secrets: {ctx}"
-        );
-        assert!(
-            log_sink
-                .iter()
-                .all(|l| !l.contains("fixture-secret-token-9876543210")),
-            "stall log_sink must redact secrets: {log_sink:?}"
-        );
+        for secret in [
+            "fixture-basic-b64-0001",
+            "fixture-bearer-0002",
+            "fixture-apikey-0003",
+        ] {
+            assert!(
+                !ctx.contains(secret),
+                "stall error message must redact {secret}: {ctx}"
+            );
+            assert!(
+                log_sink.iter().all(|l| !l.contains(secret)),
+                "stall log_sink must redact {secret}: {log_sink:?}"
+            );
+        }
 
         let rx = diagnose_insar_error(&err.code, ctx);
         assert_eq!(rx.code, "MINTPY_STALL_TIMEOUT");
         assert!(rx
             .actionable_fix
             .contains("EOSTAGE_MINTPY_STALL_TIMEOUT_SECS"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mintpy_numpy2_preflight_fails_closed_on_cancel_timeout_and_stall() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_test_dir("numpy2_preflight_fail_closed");
+        let app_data = root.join("appdata");
+        let env_prefix = root.join("envs").join("slow-env");
+        let bin_dir = env_prefix.join("bin");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Trickling output that never stalls must still fail closed on wall-clock timeout.
+        let trickle_py = bin_dir.join("python_trickle");
+        let py_exe = insar_test_python();
+        fs::write(
+            &trickle_py,
+            format!(
+                "#!/bin/sh\nexec \"{}\" -u -c 'import time\nfor _ in range(40):\n    print(\"loading...\", flush=True)\n    time.sleep(0.05)\n'\n",
+                py_exe.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&trickle_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctrl_timeout = ProcessTreeController::new();
+        let timeout_err = preflight_mintpy_numpy_compatibility_for_env_with_timeouts(
+            &app_data,
+            &env_prefix,
+            &trickle_py,
+            &ctrl_timeout,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+        )
+        .expect_err("wall-clock timeout in preflight must fail closed");
+        assert_eq!(timeout_err.code, "INSAR_RUN_TIMEOUT");
+
+        // 2. Pre-cancelled controller must fail closed with INSAR_RUN_CANCELLED.
+        let ctrl_cancel = ProcessTreeController::new();
+        ctrl_cancel.terminate_now();
+        let cancel_err = preflight_mintpy_numpy_compatibility_for_env_with_timeouts(
+            &app_data,
+            &env_prefix,
+            &trickle_py,
+            &ctrl_cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .expect_err("cancelled preflight must fail closed");
+        assert_eq!(cancel_err.code, "INSAR_RUN_CANCELLED");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -10263,6 +10530,51 @@ with tempfile.TemporaryDirectory() as tmp:
         let rx = diagnose_insar_error("MINTPY_INSUFFICIENT_DISK_SPACE", floor_ctx);
         assert_eq!(rx.code, "MINTPY_INSUFFICIENT_DISK_SPACE");
         assert!(rx.actionable_fix.contains("2.5"));
+
+        // Co-located `input_dir == workspace_dir` with `aligned/` and `nisar_gunw_adapted/`
+        // must NOT double-count derived copies when raw inputs already exist.
+        let colocated = root.join("colocated_ws");
+        let raw_pair = colocated.join("pair_01");
+        let aligned_pair = colocated.join("aligned").join("pair_01");
+        let nisar_adapted = colocated.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        fs::create_dir_all(&raw_pair).unwrap();
+        fs::create_dir_all(&aligned_pair).unwrap();
+        fs::create_dir_all(&nisar_adapted).unwrap();
+        fs::write(raw_pair.join("pair_01_unw_phase.tif"), vec![0u8; 8192]).unwrap();
+        fs::write(
+            aligned_pair.join("pair_01_unw_phase_clip.tif"),
+            vec![0u8; 8192],
+        )
+        .unwrap();
+        fs::write(nisar_adapted.join("adapted.tif"), vec![0u8; 8192]).unwrap();
+        assert_eq!(
+            measure_mintpy_input_footprint_bytes(&colocated, &colocated),
+            8192,
+            "co-located input_dir == workspace_dir must skip aligned/ and nisar_gunw_adapted/"
+        );
+
+        // `apply_corrections` budget must measure timeseries footprint and ignore
+        // the much larger `mintpy/inputs/ifgramStack.h5`.
+        let corr_ws = root.join("corr_ws");
+        let corr_mintpy = corr_ws.join("mintpy");
+        let corr_inputs = corr_mintpy.join("inputs");
+        fs::create_dir_all(&corr_inputs).unwrap();
+        fs::write(corr_inputs.join("ifgramStack.h5"), vec![0u8; 100_000]).unwrap();
+        fs::write(corr_mintpy.join("timeseries_base.h5"), vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            measure_mintpy_post_corrections_footprint_bytes(&corr_mintpy),
+            4096,
+            "post-corrections footprint must not include inputs/ifgramStack.h5"
+        );
+        let corr_ok = check_mintpy_post_corrections_disk_budget_with_overrides(
+            &corr_mintpy,
+            &corr_ws,
+            Some(2 * GIB),
+            None,
+        )
+        .expect("2 GiB available satisfies 2 GiB floor for small timeseries_base.h5");
+        assert_eq!(corr_ok.input_bytes, 4096);
+        assert_eq!(corr_ok.required_bytes, 2 * GIB);
 
         let _ = fs::remove_dir_all(&root);
     }

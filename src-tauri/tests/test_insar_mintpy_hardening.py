@@ -19,9 +19,15 @@ SPEC.loader.exec_module(WORKER)
 
 class MintpyNumpy2AndDaskHardeningTests(unittest.TestCase):
     def test_parse_semver_tuple_and_downgrade_command_formatting(self) -> None:
-        self.assertEqual(WORKER.parse_semver_tuple("2.4.6"), (2, 4, 6))
-        self.assertEqual(WORKER.parse_semver_tuple("v1.6.1.post1"), (1, 6, 1))
-        self.assertEqual(WORKER.parse_semver_tuple("2.0.0rc1"), (2, 0, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("2.4.6"), (2, 4, 6, 1))
+        self.assertEqual(WORKER.parse_semver_tuple("v1.6.1.post1"), (1, 6, 1, 1))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.1+localdev"), (1, 6, 1, 1))
+        self.assertEqual(WORKER.parse_semver_tuple("2.0.0rc1"), (2, 0, 0, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.1.dev0"), (1, 6, 1, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.1rc1"), (1, 6, 1, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.1a1"), (1, 6, 1, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.1beta2"), (1, 6, 1, 0))
+        self.assertEqual(WORKER.parse_semver_tuple("1.6.2.dev0"), (1, 6, 2, 0))
         self.assertIsNone(WORKER.parse_semver_tuple("unknown"))
         self.assertIsNone(WORKER.parse_semver_tuple(None))
 
@@ -71,6 +77,34 @@ class MintpyNumpy2AndDaskHardeningTests(unittest.TestCase):
         self.assertEqual(ctx_probe.exception.code, "MINTPY_NUMPY2_INCOMPATIBLE")
         self.assertIn("np.float_", ctx_probe.exception.message)
         self.assertIn('conda install -n insar "numpy<2"', ctx_probe.exception.message)
+
+        # NumPy 2.0.0rc1 + MintPy 1.6.1.dev0 / 1.6.1rc1 must fail closed.
+        for np_ver, mp_ver in (
+            ("2.0.0rc1", "1.6.1.dev0"),
+            ("2.1.0", "1.6.1rc1"),
+            ("2.1.0", "1.6.1a1"),
+            ("2.1.0", "1.6.1b1"),
+            ("2.1.0", "1.6.1pre1"),
+        ):
+            with self.assertRaises(WORKER.WorkerError) as ctx_pre:
+                WORKER.enforce_mintpy_numpy_compatibility(
+                    numpy_version=np_ver,
+                    mintpy_version=mp_ver,
+                    has_np_float_=False,
+                    conda_prefix="/opt/miniforge3/envs/insar",
+                )
+            self.assertEqual(ctx_pre.exception.code, "MINTPY_NUMPY2_INCOMPATIBLE")
+
+        # MintPy 1.6.1 final, 1.6.1.post1, and 1.6.2.dev0 pass when probe succeeds.
+        for mp_ver in ("1.6.1", "1.6.1.post1", "1.6.2.dev0"):
+            ok_rel = WORKER.enforce_mintpy_numpy_compatibility(
+                numpy_version="2.1.0",
+                mintpy_version=mp_ver,
+                has_np_float_=False,
+                compat_probe=lambda: None,
+                conda_prefix="/opt/miniforge3/envs/insar",
+            )
+            self.assertTrue(ok_rel["compatible"])
 
         # NumPy 2.x + MintPy >= 1.6.1 with passing probe succeeds.
         ok_2x = WORKER.enforce_mintpy_numpy_compatibility(

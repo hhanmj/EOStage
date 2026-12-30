@@ -1318,20 +1318,27 @@ pub fn redact_sensitive_text(raw: &str) -> String {
     redact_sensitive_text_with_limit(raw, MAX_OUTPUT_BYTES)
 }
 
+fn line_may_contain_sensitive_tokens(lower: &str) -> bool {
+    lower.contains("authorization")
+        || lower.contains("bearer ")
+        || lower.contains("basic ")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("x-api-key")
+        || lower.contains("access_token")
+        || lower.contains("access-token")
+        || lower.contains("token")
+}
+
 fn redact_sensitive_text_with_limit(raw: &str, max_bytes: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_bytes));
     for line in raw.lines() {
         let lower = line.to_ascii_lowercase();
-        let redacted_line = if lower.contains("authorization:")
-            || lower.contains("bearer ")
-            || lower.contains("password=")
-            || lower.contains("passwd=")
-            || lower.contains("secret=")
-            || lower.contains("api_key=")
-            || lower.contains("apikey=")
-            || lower.contains("access_token=")
-            || lower.contains("token=")
-        {
+        let redacted_line = if line_may_contain_sensitive_tokens(&lower) {
             redact_line_tokens(line)
         } else {
             redact_prefixed_tokens(line)
@@ -1375,21 +1382,81 @@ fn compact_qgis_algorithms_json(raw: &str) -> Option<String> {
     .ok()
 }
 
+fn is_auth_scheme_word(trimmed: &str) -> bool {
+    let cleaned = trimmed
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | '[' | '{' | ')' | ']' | '}' | ','))
+        .to_ascii_lowercase();
+    matches!(cleaned.as_str(), "bearer" | "basic")
+}
+
+fn is_sensitive_colon_key(raw_key: &str) -> bool {
+    let cleaned = raw_key
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"' | '(' | '[' | '{' | ')' | ']' | '}' | ',' | ';'
+            )
+        })
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "access-token"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+    ) || cleaned.ends_with("_api_key")
+        || cleaned.ends_with("-api-key")
+        || cleaned.ends_with("_token")
+        || cleaned.ends_with("-token")
+        || cleaned.ends_with("_secret")
+        || cleaned.ends_with("-secret")
+        || cleaned.ends_with("_password")
+        || cleaned.ends_with("-password")
+}
+
+fn redact_preserving_delimiters(token: &str) -> String {
+    let lead_len = token
+        .find(|c: char| !matches!(c, '\'' | '"' | '(' | '[' | '{'))
+        .unwrap_or(token.len());
+    let rest = &token[lead_len..];
+    let trail_start = rest
+        .rfind(|c: char| !matches!(c, '\'' | '"' | ')' | ']' | '}' | ',' | ';'))
+        .map(|idx| idx + rest[idx..].chars().next().map_or(0, char::len_utf8))
+        .unwrap_or(0);
+    let prefix = &token[..lead_len];
+    let suffix = &rest[trail_start..];
+    format!("{prefix}[REDACTED]{suffix}")
+}
+
 fn redact_line_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut redact_next_bearer = false;
+    let mut redact_next_value = false;
     for word in line.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_end();
         let ws = &word[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();
-        if redact_next_bearer && !trimmed.is_empty() {
-            redact_next_bearer = false;
-            out.push_str("[REDACTED]");
+        if redact_next_value && !trimmed.is_empty() {
+            if is_auth_scheme_word(trimmed) {
+                out.push_str(trimmed);
+                out.push_str(ws);
+                continue;
+            }
+            redact_next_value = false;
+            out.push_str(&redact_preserving_delimiters(trimmed));
             out.push_str(ws);
             continue;
         }
-        if lower == "bearer" {
-            redact_next_bearer = true;
+        if is_auth_scheme_word(trimmed) {
+            redact_next_value = true;
             out.push_str(trimmed);
             out.push_str(ws);
             continue;
@@ -1401,10 +1468,34 @@ fn redact_line_tokens(line: &str) -> String {
                 || key.contains("passwd")
                 || key.contains("token")
                 || key.contains("api_key")
+                || key.contains("api-key")
                 || key.contains("apikey")
             {
                 out.push_str(&trimmed[..=eq_idx]);
                 out.push_str("[REDACTED]");
+                out.push_str(ws);
+                continue;
+            }
+        }
+        if let Some(colon_idx) = trimmed.find(':') {
+            if !trimmed[colon_idx..].starts_with("://")
+                && is_sensitive_colon_key(&trimmed[..colon_idx])
+            {
+                let after = &trimmed[colon_idx + 1..];
+                if after.is_empty() {
+                    redact_next_value = true;
+                    out.push_str(trimmed);
+                    out.push_str(ws);
+                    continue;
+                }
+                if is_auth_scheme_word(after) {
+                    redact_next_value = true;
+                    out.push_str(trimmed);
+                    out.push_str(ws);
+                    continue;
+                }
+                out.push_str(&trimmed[..=colon_idx]);
+                out.push_str(&redact_preserving_delimiters(after));
                 out.push_str(ws);
                 continue;
             }
@@ -5981,6 +6072,63 @@ exit 2
         );
         assert!(
             redacted.contains("socks5h://[REDACTED]@127.0.0.1:1080/path"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_covers_basic_auth_quoted_bearer_and_colon_api_keys() {
+        let lines = [
+            "Authorization: Basic fixture-basic-dXNlcjpwYXNz",
+            "Proxy-Authorization: Basic fixture-proxy-basic-9999",
+            "{\"Authorization\": \"Bearer fixture-json-bearer-1234\"}",
+            "{'Authorization': 'Bearer fixture-dict-bearer-5678'}",
+            "{Authorization: Bearer fixture-bare-dict-bearer}",
+            "X-API-Key: fixture-header-apikey-1111",
+            "\"api_key\": \"fixture-json-apikey-2222\"",
+            "'token': 'fixture-dict-token-3333'",
+            "{\"api_key\":\"fixture-compact-apikey-4444\"}",
+            "{\"Authorization\":\"Bearer fixture-compact-bearer-5555\"}",
+        ]
+        .join("\n");
+
+        let redacted = redact_sensitive_text(&lines);
+        for secret in [
+            "fixture-basic-dXNlcjpwYXNz",
+            "fixture-proxy-basic-9999",
+            "fixture-json-bearer-1234",
+            "fixture-dict-bearer-5678",
+            "fixture-bare-dict-bearer",
+            "fixture-header-apikey-1111",
+            "fixture-json-apikey-2222",
+            "fixture-dict-token-3333",
+            "fixture-compact-apikey-4444",
+            "fixture-compact-bearer-5555",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "sensitive secret `{secret}` leaked in redacted output:\n{redacted}"
+            );
+        }
+        assert!(
+            redacted.contains("Authorization: Basic [REDACTED]"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("Proxy-Authorization: Basic [REDACTED]"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("\"Authorization\": \"Bearer [REDACTED]\""),
+            "{redacted}"
+        );
+        assert!(redacted.contains("X-API-Key: [REDACTED]"), "{redacted}");
+        assert!(
+            redacted.contains("\"api_key\": \"[REDACTED]\""),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("{\"api_key\":\"[REDACTED]\"}"),
             "{redacted}"
         );
     }

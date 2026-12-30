@@ -22,8 +22,11 @@ from typing import Any, Callable
 FIXED_DBF_VECTOR_COLS = 7
 MAX_DBF_COLUMNS = 255
 MAX_DBF_EPOCH_COLS = MAX_DBF_COLUMNS - FIXED_DBF_VECTOR_COLS  # 248
-MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION = (1, 6, 1)
+MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION = (1, 6, 1, 1)
 LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+_PEP440_PRERELEASE_MARKERS = frozenset(
+    {"dev", "a", "alpha", "b", "beta", "c", "rc", "pre", "preview"}
+)
 
 
 class WorkerError(Exception):
@@ -38,17 +41,29 @@ def emit_json(payload: dict[str, Any]) -> None:
     print("EOSTAGE_JSON:" + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+def parse_semver_tuple(raw: str | None) -> tuple[int, int, int, int] | None:
+    """Parse version into `(major, minor, patch, is_final)` with PEP 440 pre/dev support.
+
+    `is_final` is `0` when the remainder after `major[.minor[.patch]]` (ignoring
+    `+local` build metadata and `.postN` post-releases) contains a PEP 440
+    pre-release or developmental marker (`dev`, `a`, `alpha`, `b`, `beta`, `c`,
+    `rc`, `pre`, `preview`), and `1` for final/post releases.
+    """
     if not raw:
         return None
-    cleaned = str(raw).strip().lstrip("vV")
+    cleaned = str(raw).strip().lstrip("vV").split("+", 1)[0]
     match = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", cleaned)
     if not match:
         return None
     major = int(match.group(1))
     minor = int(match.group(2)) if match.group(2) is not None else 0
     patch = int(match.group(3)) if match.group(3) is not None else 0
-    return (major, minor, patch)
+    remainder = cleaned[match.end() :].lower()
+    # Ignore PEP 440 post-release tags (e.g. `.post1`, `-post2`, `post0`).
+    remainder_no_post = re.sub(r"[._-]?post\d*", "", remainder)
+    alpha_tokens = re.findall(r"[a-z]+", remainder_no_post)
+    is_final = 0 if any(tok in _PEP440_PRERELEASE_MARKERS for tok in alpha_tokens) else 1
+    return (major, minor, patch, is_final)
 
 
 def format_numpy_downgrade_fix_command(conda_prefix: str | None = None) -> str:
@@ -221,12 +236,13 @@ def check_mintpy_numpy_compatibility(
 
     if mp_ver is None or mp_ver < MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION:
         float_note = " (np.float_ unavailable)" if detected_has_float_ is False else ""
+        min_ver_str = ".".join(str(v) for v in MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION[:3])
         result["compatible"] = False
         result["error_code"] = "MINTPY_NUMPY2_INCOMPATIBLE"
         result["reason"] = (
             f"Detected NumPy {detected_numpy} (>= 2.0){float_note} with MintPy "
             f"{detected_mintpy or 'unknown'} (verified NumPy 2.x support requires MintPy >= "
-            f"{'.'.join(str(v) for v in MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION)}). "
+            f"{min_ver_str}). "
             f"Fix: {fix_cmd}"
         )
         return result
