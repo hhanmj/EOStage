@@ -4341,6 +4341,7 @@ impl ProductionDownloadWorker {
                     .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
                 control.enter_verifying();
             }
+            TransferUpdate::PreparingRetry { .. } => {}
             TransferUpdate::StallReconnect { attempt } => {
                 let bytes_completed = self
                     .transfer_activity
