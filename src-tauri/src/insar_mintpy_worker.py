@@ -182,6 +182,71 @@ def inspect_raster_meta(path: str) -> dict[str, Any]:
         ds = None
 
 
+def _crs_key(meta: dict[str, Any]) -> tuple[Any, ...]:
+    epsg = meta.get("epsg")
+    if epsg is not None:
+        return ("epsg", int(epsg))
+    wkt = str(meta.get("wkt") or "").strip()
+    return ("wkt", wkt)
+
+
+def _transform_bounds_to_ref_crs(
+    bounds: list[float],
+    src_wkt: str,
+    src_epsg: int | None,
+    ref_wkt: str,
+    ref_epsg: int | None,
+) -> list[float] | None:
+    if (src_epsg is not None and ref_epsg is not None and src_epsg == ref_epsg) or (
+        src_wkt and ref_wkt and src_wkt == ref_wkt
+    ):
+        return list(bounds)
+    if (not src_wkt and src_epsg is None) or (not ref_wkt and ref_epsg is None):
+        return None
+    from osgeo import osr
+
+    src_srs = osr.SpatialReference()
+    if src_wkt:
+        src_srs.ImportFromWkt(src_wkt)
+    elif src_epsg is not None:
+        src_srs.ImportFromEPSG(int(src_epsg))
+    src_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    ref_srs = osr.SpatialReference()
+    if ref_wkt:
+        ref_srs.ImportFromWkt(ref_wkt)
+    elif ref_epsg is not None:
+        ref_srs.ImportFromEPSG(int(ref_epsg))
+    ref_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    if src_srs.IsSame(ref_srs):
+        return list(bounds)
+
+    tx = osr.CoordinateTransformation(src_srs, ref_srs)
+    x0, y0, x1, y1 = bounds
+    xm = 0.5 * (x0 + x1)
+    ym = 0.5 * (y0 + y1)
+    sample_pts = [
+        (x0, y0),
+        (x1, y0),
+        (x1, y1),
+        (x0, y1),
+        (xm, y0),
+        (xm, y1),
+        (x0, ym),
+        (x1, ym),
+    ]
+    xs: list[float] = []
+    ys: list[float] = []
+    for px, py in sample_pts:
+        pt = tx.TransformPoint(float(px), float(py))
+        if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            return None
+        xs.append(float(pt[0]))
+        ys.append(float(pt[1]))
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
 def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     if not pairs:
         return {
@@ -192,7 +257,9 @@ def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
             "needs_clip_align": False,
             "common_bounds": None,
             "crs_epsg": None,
+            "crs_wkt": "",
             "crs_consistent": True,
+            "missing_crs": False,
             "pixel_size": None,
             "common_dims": None,
             "estimated_stack_mb": 0.0,
@@ -206,23 +273,57 @@ def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         p["meta"] = m
         metas.append(m)
 
-    ref = metas[0]
-    ref_epsg = ref["epsg"]
-    crs_consistent = all(
-        (m["epsg"] == ref_epsg if (m["epsg"] and ref_epsg) else m["wkt"] == ref["wkt"])
-        for m in metas
-    )
+    missing_crs = any((not str(m.get("wkt") or "").strip()) and (m.get("epsg") is None) for m in metas)
 
-    min_x = max(m["bounds"][0] for m in metas)
-    min_y = max(m["bounds"][1] for m in metas)
-    max_x = min(m["bounds"][2] for m in metas)
-    max_y = min(m["bounds"][3] for m in metas)
-    has_overlap = crs_consistent and (max_x > min_x) and (max_y > min_y)
+    # Pick the majority CRS as reference (tie-breaking by first occurrence) so
+    # same-track cross-UTM stacks (e.g. EPSG:32649 + 32650 across a 6-deg zone
+    # boundary) project onto the dominant zone cleanly.
+    crs_counts: dict[tuple[Any, ...], int] = {}
+    crs_first_meta: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for m in metas:
+        key = _crs_key(m)
+        crs_counts[key] = crs_counts.get(key, 0) + 1
+        if key not in crs_first_meta:
+            crs_first_meta[key] = m
+    dominant_key = max(crs_counts.keys(), key=lambda k: crs_counts[k])
+    ref = crs_first_meta[dominant_key]
+    ref_epsg = ref["epsg"]
+    ref_wkt = str(ref.get("wkt") or "")
+    crs_consistent = (not missing_crs) and all(_crs_key(m) == dominant_key for m in metas)
+
+    transformed_bounds: list[list[float]] = []
+    transform_ok = not missing_crs
+    if transform_ok:
+        for m in metas:
+            try:
+                tb = _transform_bounds_to_ref_crs(
+                    m["bounds"],
+                    str(m.get("wkt") or ""),
+                    m.get("epsg"),
+                    ref_wkt,
+                    ref_epsg,
+                )
+            except Exception:
+                tb = None
+            if tb is None:
+                transform_ok = False
+                break
+            transformed_bounds.append(tb)
+
+    if transform_ok and transformed_bounds:
+        min_x = max(b[0] for b in transformed_bounds)
+        min_y = max(b[1] for b in transformed_bounds)
+        max_x = min(b[2] for b in transformed_bounds)
+        max_y = min(b[3] for b in transformed_bounds)
+        has_overlap = (max_x > min_x) and (max_y > min_y)
+    else:
+        min_x = min_y = max_x = max_y = 0.0
+        has_overlap = False
 
     all_clipped = all(p["is_clipped"] for p in pairs)
     any_clipped = any(p["is_clipped"] for p in pairs)
     same_dims = all(m["width"] == ref["width"] and m["height"] == ref["height"] for m in metas)
-    same_bounds = all(
+    same_bounds = crs_consistent and all(
         abs(m["bounds"][i] - ref["bounds"][i]) <= max(ref["dx"], ref["dy"]) * 0.25
         for m in metas
         for i in range(4)
@@ -256,8 +357,9 @@ def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         "needs_clip_align": needs_clip_align,
         "common_bounds": [min_x, min_y, max_x, max_y] if has_overlap else None,
         "crs_epsg": ref_epsg,
-        "crs_wkt": ref["wkt"],
+        "crs_wkt": ref_wkt,
         "crs_consistent": crs_consistent,
+        "missing_crs": missing_crs,
         "pixel_size": [dx, dy],
         "common_dims": [common_w, common_h],
         "estimated_stack_mb": round(estimated_mb, 2),
@@ -2419,12 +2521,17 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
         raise WorkerError("INSAR_NO_INPUT_PAIRS", f"未在目录中找到可裁剪的 HyP3 干涉对: {input_dir}")
 
     geom = analyze_pair_stack_geometry(pairs)
-    if not geom["crs_consistent"]:
+    if geom.get("missing_crs") or not str(geom.get("crs_wkt") or "").strip():
         raise WorkerError(
             "INSAR_CRS_MISMATCH",
-            "检测到输入干涉对投影坐标系（UTM 带号/CRS）不一致，请先确认所有影像属于同一投影带或按轨道拆批。",
+            "检测到输入干涉对缺少有效投影坐标系（CRS/SRS），无法执行跨带重投影与裁剪对齐。",
         )
     if not geom["has_common_overlap"] or not geom["common_bounds"]:
+        if not geom["crs_consistent"]:
+            raise WorkerError(
+                "INSAR_CRS_MISMATCH",
+                "输入干涉对投影坐标系不同且重投影后无公共空间重叠区域，请确认影像属于同一研究区。",
+            )
         raise WorkerError(
             "INSAR_NO_COMMON_OVERLAP",
             "所选干涉对之间没有公共空间重叠区域，无法执行统一网格裁剪对齐。",

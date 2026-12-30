@@ -1096,6 +1096,148 @@ pub(crate) fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Opti
     let _ = executable;
 }
 
+const LOOPBACK_NO_PROXY_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
+
+fn sanitize_proxy_url_env(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks4://")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn merge_no_proxy_with_loopback(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            entries.push(trimmed.to_owned());
+        }
+    };
+    if let Some(raw) = existing {
+        if !raw.chars().any(char::is_control) {
+            for part in raw.split(',') {
+                push_unique(part);
+            }
+        }
+    }
+    for host in LOOPBACK_NO_PROXY_HOSTS {
+        push_unique(host);
+    }
+    entries.join(",")
+}
+
+fn resolve_subprocess_proxy_env_entries(
+    explicit_proxy: Option<&str>,
+    suppress_host_proxy: bool,
+    host_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let host_lookup = |upper: &str, lower: &str| -> Option<String> {
+        host_env
+            .iter()
+            .find(|(k, _)| k == upper)
+            .or_else(|| host_env.iter().find(|(k, _)| k == lower))
+            .map(|(_, v)| v.clone())
+    };
+    let existing_no_proxy = host_lookup("NO_PROXY", "no_proxy");
+    let merged_no_proxy = merge_no_proxy_with_loopback(existing_no_proxy.as_deref());
+
+    if let Some(explicit) = explicit_proxy.and_then(sanitize_proxy_url_env) {
+        out.push(("HTTPS_PROXY".to_owned(), explicit.clone()));
+        out.push(("https_proxy".to_owned(), explicit.clone()));
+        out.push(("HTTP_PROXY".to_owned(), explicit.clone()));
+        out.push(("http_proxy".to_owned(), explicit));
+    } else if !suppress_host_proxy {
+        for (upper, lower) in [
+            ("HTTPS_PROXY", "https_proxy"),
+            ("HTTP_PROXY", "http_proxy"),
+            ("ALL_PROXY", "all_proxy"),
+        ] {
+            if let Some(clean) = host_lookup(upper, lower)
+                .as_deref()
+                .and_then(sanitize_proxy_url_env)
+            {
+                out.push((upper.to_owned(), clean.clone()));
+                out.push((lower.to_owned(), clean));
+            }
+        }
+    }
+    out.push(("NO_PROXY".to_owned(), merged_no_proxy.clone()));
+    out.push(("no_proxy".to_owned(), merged_no_proxy));
+    out
+}
+
+/// Injects EOStage's configured external proxy (or sanitized host proxy vars
+/// when none is configured) into isolated Conda / MintPy / package-installer
+/// subprocesses while preserving loopback exclusions in `NO_PROXY`/`no_proxy`.
+pub(crate) fn apply_subprocess_network_proxy_env(cmd: &mut Command, app_data_dir: Option<&Path>) {
+    let mut explicit_proxy: Option<String> = None;
+    let mut suppress_host_proxy = false;
+
+    if let Some(dir) = app_data_dir {
+        let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(dir);
+        if parsed.test_loopback {
+            suppress_host_proxy = true;
+        } else if matches!(parsed.global_mode, insar_core::GlobalProxyMode::Manual) {
+            explicit_proxy = sanitize_proxy_url_env(&parsed.proxy_url);
+        } else {
+            for channel in [
+                insar_core::NetworkSourceChannel::Earthdata,
+                insar_core::NetworkSourceChannel::PublicData,
+                insar_core::NetworkSourceChannel::Gacos,
+                insar_core::NetworkSourceChannel::Gee,
+            ] {
+                if let insar_core::ResolvedProxyPolicy::Manual(url) =
+                    insar_core::resolve_channel_proxy(&parsed, channel)
+                {
+                    if let Some(clean) = sanitize_proxy_url_env(&url) {
+                        explicit_proxy = Some(clean);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut host_env: Vec<(String, String)> = Vec::new();
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            host_env.push((key.to_owned(), val));
+        }
+    }
+
+    for (k, v) in resolve_subprocess_proxy_env_entries(
+        explicit_proxy.as_deref(),
+        suppress_host_proxy,
+        &host_env,
+    ) {
+        cmd.env(k, v);
+    }
+}
+
 fn create_isolated_scratch_dir(app_data_dir: &Path, tag: &str) -> Result<ScratchDirGuard, String> {
     let base = app_data_dir.join("scratch").join("external-gis");
     fs::create_dir_all(&base)
@@ -3837,6 +3979,7 @@ pub fn install_conda_geo_package(
         );
         let mut c = Command::new(&conda_exe);
         apply_sanitized_subprocess_env(&mut c, Some(&conda_exe));
+        apply_subprocess_network_proxy_env(&mut c, Some(app_data_dir));
         c.args([
             "install",
             "-y",
@@ -3852,6 +3995,7 @@ pub fn install_conda_geo_package(
         let preview_str = format!("{} -m pip install {pip_target}", env_info.python_path);
         let mut c = Command::new(exe);
         apply_sanitized_subprocess_env(&mut c, Some(exe));
+        apply_subprocess_network_proxy_env(&mut c, Some(app_data_dir));
         prepend_conda_env_path(&mut c, prefix);
         c.args(["-m", "pip", "install", pip_target]);
         (c, preview_str)
@@ -5510,5 +5654,93 @@ exit 2
         assert!(candidates.contains(&fake_root.join("bin").join("conda")));
         assert!(candidates.contains(&fake_root.join("condabin").join("conda")));
         assert!(!candidates.contains(&PathBuf::from("conda")));
+    }
+
+    #[test]
+    fn subprocess_proxy_env_passes_explicit_and_sanitized_host_proxy_with_loopback_no_proxy() {
+        // 1. Explicit EOStage manual proxy overrides host proxy and sets both cases + loopback NO_PROXY.
+        let explicit = resolve_subprocess_proxy_env_entries(
+            Some("http://127.0.0.1:7890"),
+            false,
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:9999".into()),
+                ("NO_PROXY".into(), ".internal.corp,localhost".into()),
+            ],
+        );
+        let map: std::collections::BTreeMap<String, String> = explicit.into_iter().collect();
+        assert_eq!(
+            map.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        let no_proxy = map.get("NO_PROXY").expect("NO_PROXY present");
+        assert!(no_proxy.contains(".internal.corp"), "{no_proxy}");
+        assert!(no_proxy.contains("127.0.0.1"), "{no_proxy}");
+        assert!(no_proxy.contains("localhost"), "{no_proxy}");
+        assert!(no_proxy.contains("::1"), "{no_proxy}");
+        assert_eq!(map.get("no_proxy"), Some(no_proxy));
+
+        // 2. Host fallback preserves sanitized proxy vars and rejects CR/LF / control-char injection.
+        let host_fallback = resolve_subprocess_proxy_env_entries(
+            None,
+            false,
+            &[
+                ("https_proxy".into(), "socks5h://127.0.0.1:7891".into()),
+                (
+                    "HTTP_PROXY".into(),
+                    "http://127.0.0.1:7890\r\nX-Injected: 1".into(),
+                ),
+                ("ALL_PROXY".into(), "not-a-proxy-scheme".into()),
+                ("NO_PROXY".into(), "bad\nvalue".into()),
+            ],
+        );
+        let host_map: std::collections::BTreeMap<String, String> =
+            host_fallback.into_iter().collect();
+        assert_eq!(
+            host_map.get("HTTPS_PROXY").map(String::as_str),
+            Some("socks5h://127.0.0.1:7891")
+        );
+        assert_eq!(
+            host_map.get("https_proxy").map(String::as_str),
+            Some("socks5h://127.0.0.1:7891")
+        );
+        assert!(
+            !host_map.contains_key("HTTP_PROXY"),
+            "CR/LF injected HTTP_PROXY must be dropped"
+        );
+        assert!(
+            !host_map.contains_key("ALL_PROXY"),
+            "invalid proxy scheme must be dropped"
+        );
+        assert_eq!(
+            host_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1"),
+            "CR/LF NO_PROXY must be discarded while keeping loopback defaults"
+        );
+
+        // 3. Explicit loopback/direct suppression drops host proxy while keeping loopback NO_PROXY.
+        let suppressed = resolve_subprocess_proxy_env_entries(
+            None,
+            true,
+            &[("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into())],
+        );
+        let sup_map: std::collections::BTreeMap<String, String> = suppressed.into_iter().collect();
+        assert!(!sup_map.contains_key("HTTPS_PROXY"));
+        assert!(!sup_map.contains_key("https_proxy"));
+        assert_eq!(
+            sup_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
     }
 }
