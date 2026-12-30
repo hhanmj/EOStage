@@ -560,7 +560,15 @@ jobs:
         run: |
           set -euo pipefail
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          HOST_PID=""
+          cleanup_smoke() {
+            if [ -n "$HOST_PID" ]; then
+              kill -TERM -- "-$HOST_PID" 2>/dev/null || kill "$HOST_PID" 2>/dev/null || true
+              wait "$HOST_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup_smoke EXIT
 
           # 1. Verify .deb control metadata (no duplicate Depends, clean dry-run install)
           DEPENDS="$(dpkg-deb -f "$EOSTAGE_LINUX_DEB" Depends)"
@@ -637,39 +645,78 @@ jobs:
               sys.exit("AppImage contains ELF binaries requiring GLIBC > 2.35")
           PY
 
-          # 4. Verify bundled mcp-bridge JSON-RPC initialize over stdio (both .deb and AppImage)
-          INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0.1.0"}}}'
-          for BIN in "$DEB_BIN" "$APP_BIN"; do
-            RESP="$(printf '%s\n' "$INIT_REQ" | timeout 10 "$BIN" mcp-bridge | head -n1)"
-            echo "mcp-bridge response ($BIN): $RESP"
-            echo "$RESP" | grep -q '"protocolVersion"'
-          done
-
-          # 5. Cold headless GUI liveness smoke under xvfb-run for BOTH .deb binary and extracted AppImage AppRun
-          run_xvfb_liveness_smoke() {
-            local LABEL="$1"
-            local TARGET_BIN="$2"
-            local ISO_HOME="$SMOKE_DIR/iso-home-${LABEL}"
-            mkdir -p "$ISO_HOME"
-            set +e
-            HOME="$ISO_HOME" \
-            XDG_DATA_HOME="$ISO_HOME/.local/share" \
-            XDG_CONFIG_HOME="$ISO_HOME/.config" \
-            XDG_CACHE_HOME="$ISO_HOME/.cache" \
+          # 4. Boot .deb Desktop host under xvfb-run with isolated HOME and no D-Bus,
+          #    wait for live mcp_host_endpoint.json, and probe BOTH .deb and AppImage mcp-bridge
+          ISO_HOME_DEB="$SMOKE_DIR/iso-home-deb"
+          mkdir -p "$ISO_HOME_DEB"
+          ENDPOINT_FILE="$ISO_HOME_DEB/.local/share/EOStage/v3/mcp_host_endpoint.json"
+          setsid env \
+            HOME="$ISO_HOME_DEB" \
+            XDG_DATA_HOME="$ISO_HOME_DEB/.local/share" \
+            XDG_CONFIG_HOME="$ISO_HOME_DEB/.config" \
+            XDG_CACHE_HOME="$ISO_HOME_DEB/.cache" \
             DBUS_SESSION_BUS_ADDRESS="" \
             EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
-            timeout 12s xvfb-run -a "$TARGET_BIN" >"$SMOKE_DIR/gui-${LABEL}.out" 2>"$SMOKE_DIR/gui-${LABEL}.err"
-            local RC=$?
-            set -e
-            echo "xvfb-run liveness smoke [${LABEL}] exit code (124/143 = survived full 12s window): $RC"
-            cat "$SMOKE_DIR/gui-${LABEL}.err" || true
-            if [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
-              echo "EOStage [${LABEL}] exited early or crashed during headless xvfb-run smoke (rc=$RC)!" >&2
+            xvfb-run -a "$DEB_BIN" >"$SMOKE_DIR/gui-deb.out" 2>"$SMOKE_DIR/gui-deb.err" &
+          HOST_PID=$!
+
+          READY=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$HOST_PID" 2>/dev/null; then
+              echo "EOStage [.deb] exited early before MCP host became ready!" >&2
+              cat "$SMOKE_DIR/gui-deb.err" >&2 || true
               exit 1
             fi
-          }
-          run_xvfb_liveness_smoke "deb" "$DEB_BIN"
-          run_xvfb_liveness_smoke "appimage" "$SMOKE_DIR/squashfs-root/AppRun"
+            if [ -f "$ENDPOINT_FILE" ]; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Timed out waiting for $ENDPOINT_FILE from live .deb host" >&2
+            cat "$SMOKE_DIR/gui-deb.err" >&2 || true
+            exit 1
+          fi
+
+          INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0.1.0"}}}'
+          for BIN in "$DEB_BIN" "$APP_BIN"; do
+            RESP="$(printf '%s\n' "$INIT_REQ" | \
+              HOME="$ISO_HOME_DEB" \
+              XDG_DATA_HOME="$ISO_HOME_DEB/.local/share" \
+              timeout 10 "$BIN" mcp-bridge)"
+            echo "mcp-bridge response ($BIN): $RESP"
+            printf '%s\n' "$RESP" | grep -q '"protocolVersion"'
+          done
+
+          if ! kill -0 "$HOST_PID" 2>/dev/null; then
+            echo "EOStage [.deb] host died during mcp-bridge probe!" >&2
+            cat "$SMOKE_DIR/gui-deb.err" >&2 || true
+            exit 1
+          fi
+          kill -TERM -- "-$HOST_PID" 2>/dev/null || kill "$HOST_PID" 2>/dev/null || true
+          wait "$HOST_PID" 2>/dev/null || true
+          HOST_PID=""
+
+          # 5. Cold headless GUI liveness smoke under xvfb-run for extracted AppImage AppRun
+          ISO_HOME_APP="$SMOKE_DIR/iso-home-appimage"
+          mkdir -p "$ISO_HOME_APP"
+          set +e
+          HOME="$ISO_HOME_APP" \
+          XDG_DATA_HOME="$ISO_HOME_APP/.local/share" \
+          XDG_CONFIG_HOME="$ISO_HOME_APP/.config" \
+          XDG_CACHE_HOME="$ISO_HOME_APP/.cache" \
+          DBUS_SESSION_BUS_ADDRESS="" \
+          EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
+          timeout 12s xvfb-run -a "$SMOKE_DIR/squashfs-root/AppRun" >"$SMOKE_DIR/gui-appimage.out" 2>"$SMOKE_DIR/gui-appimage.err"
+          RC=$?
+          set -e
+          echo "xvfb-run liveness smoke [appimage] exit code (124/143 = survived full 12s window): $RC"
+          cat "$SMOKE_DIR/gui-appimage.err" || true
+          if [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
+            echo "EOStage [appimage] exited early or crashed during headless xvfb-run smoke (rc=$RC)!" >&2
+            exit 1
+          fi
 
       - name: Upload Linux installer artifacts
         uses: actions/upload-artifact@v4

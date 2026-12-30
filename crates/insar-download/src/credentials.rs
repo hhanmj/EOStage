@@ -2550,11 +2550,22 @@ mod linux_file_vault {
         if force_file_vault {
             return vault_get_raw(vault_path, service, username);
         }
+        // Check local encrypted vault FIRST for an existing fallback override written
+        // during a Secret Service outage or lock so a recovered Secret Service never
+        // serves a stale old value. Opportunistically sync it back and clear the override
+        // only if Secret Service accepts the write.
+        if let Some(vault_value) = vault_get_raw(vault_path, service, username)? {
+            if matches!(
+                backend.set_password(service, username, &vault_value),
+                SecretServiceResult::Ok(())
+            ) {
+                let _ = vault_delete(vault_path, service, username);
+            }
+            return Ok(Some(vault_value));
+        }
         match backend.get_password(service, username) {
             SecretServiceResult::Ok(value) => Ok(Some(value)),
-            SecretServiceResult::NoEntry | SecretServiceResult::Unavailable => {
-                vault_get_raw(vault_path, service, username)
-            }
+            SecretServiceResult::NoEntry | SecretServiceResult::Unavailable => Ok(None),
             SecretServiceResult::Fatal => Err(DesktopCredentialError::StoreUnavailable),
         }
     }
@@ -6282,12 +6293,16 @@ mod linux_file_vault_tests {
             Some("headless-pass-123".to_owned())
         );
 
-        // When Secret Service later becomes healthy, read-through still sees the vault entry,
-        // and updating via Secret Service cleans the stale vault entry.
+        // When Secret Service later becomes healthy, read-through still sees the vault entry
+        // and opportunistically syncs it back into Secret Service (clearing the vault override).
         let healthy = MockSecretService::new(MockMode::Healthy);
         assert_eq!(
             router_get(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap(),
             Some("headless-pass-123".to_owned())
+        );
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:cdse", "password").unwrap(),
+            None
         );
         router_set(
             &healthy,
@@ -6310,6 +6325,74 @@ mod linux_file_vault_tests {
         assert_eq!(
             router_get(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn linux_router_prefers_vault_override_after_outage_and_syncs_back_on_recovery() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("credentials-vault.v1.json");
+        let secret_service = MockSecretService::new(MockMode::Healthy);
+
+        // 1. Secret Service initially holds "old".
+        router_set(
+            &secret_service,
+            &vault_path,
+            false,
+            "eostage:earthdata",
+            "password",
+            "old",
+        )
+        .unwrap();
+        assert_eq!(
+            router_get(
+                &secret_service,
+                &vault_path,
+                false,
+                "eostage:earthdata",
+                "password"
+            )
+            .unwrap(),
+            Some("old".to_owned())
+        );
+
+        // 2. Temporary outage occurs; user saves replacement "new" -> falls back to file vault.
+        let outage = MockSecretService::new(MockMode::Unavailable);
+        router_set(
+            &outage,
+            &vault_path,
+            false,
+            "eostage:earthdata",
+            "password",
+            "new",
+        )
+        .unwrap();
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:earthdata", "password").unwrap(),
+            Some("new".to_owned())
+        );
+
+        // 3. Secret Service recovers while still holding stale "old".
+        // router_get MUST return "new" (NOT stale "old"), sync "new" back into Secret Service,
+        // and remove the synced override from the file vault.
+        assert_eq!(
+            router_get(
+                &secret_service,
+                &vault_path,
+                false,
+                "eostage:earthdata",
+                "password",
+            )
+            .unwrap(),
+            Some("new".to_owned())
+        );
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:earthdata", "password").unwrap(),
+            None
+        );
+        assert_eq!(
+            secret_service.get_password("eostage:earthdata", "password"),
+            SecretServiceResult::Ok("new".to_owned())
         );
     }
 
