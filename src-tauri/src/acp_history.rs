@@ -407,11 +407,22 @@ pub struct AcpHistoryStore {
 }
 
 impl AcpHistoryStore {
-    /// Creates a store rooted at `<app_data_dir>/v3/acp_history/`.
+    /// Creates a store rooted at `<app_data_dir>/v3/acp_history/` when given a
+    /// base app-data directory, or `<app_data_dir>/acp_history/` when given an
+    /// authoritative `v3` data root (preventing `v3/v3/acp_history/`).
     pub fn from_app_data_dir(app_data_dir: &Path) -> Self {
+        let root_dir = if app_data_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("v3"))
+        {
+            app_data_dir.join("acp_history")
+        } else {
+            app_data_dir.join("v3").join("acp_history")
+        };
         Self {
             app_data_dir: Some(app_data_dir.to_path_buf()),
-            root_dir: app_data_dir.join("v3").join("acp_history"),
+            root_dir,
             write_lock: Mutex::new(()),
         }
     }
@@ -877,5 +888,19 @@ mod tests {
         assert_eq!(files, vec!["atomic_sess.json".to_owned()]);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn from_app_data_dir_avoids_double_v3_nesting_when_already_at_v3_root() {
+        let base = PathBuf::from("/authoritative/EOStage");
+        let v3 = base.join("v3");
+        assert_eq!(
+            AcpHistoryStore::from_app_data_dir(&base).root_dir(),
+            v3.join("acp_history").as_path()
+        );
+        assert_eq!(
+            AcpHistoryStore::from_app_data_dir(&v3).root_dir(),
+            v3.join("acp_history").as_path()
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! and deterministic `MockSshTransport` test double).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -724,6 +725,58 @@ pub struct OpenSshTransport {
     socket_dir_created: Arc<Mutex<bool>>,
 }
 
+#[allow(dead_code)]
+fn resolve_windows_ssh_binary(path_var: Option<&OsStr>, windir: Option<&OsStr>) -> PathBuf {
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join("ssh.exe");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Some(win_root) = windir.filter(|v| !v.is_empty()) {
+        let openssh = PathBuf::from(win_root)
+            .join("System32")
+            .join("OpenSSH")
+            .join("ssh.exe");
+        if openssh.is_file() {
+            return openssh;
+        }
+    }
+    PathBuf::from("ssh.exe")
+}
+
+fn default_ssh_binary() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_ssh_binary(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("WINDIR")
+                .or_else(|| std::env::var_os("SYSTEMROOT"))
+                .as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("ssh")
+    }
+}
+
+fn apply_windows_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 impl OpenSshTransport {
     pub fn new(profile: SshConnectionProfile, target_kind: ComputeTargetKind) -> Result<Self, TE> {
         profile.validate()?;
@@ -736,7 +789,7 @@ impl OpenSshTransport {
         Ok(Self {
             profile,
             target_kind,
-            ssh_binary: PathBuf::from("ssh"),
+            ssh_binary: default_ssh_binary(),
             #[cfg(unix)]
             control_socket_dir,
             #[cfg(unix)]
@@ -890,7 +943,9 @@ impl OpenSshTransport {
             }
         }
         let started = Instant::now();
-        let mut child = Command::new(&self.ssh_binary)
+        let mut cmd = Command::new(&self.ssh_binary);
+        apply_windows_no_window(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(if stdin_b.is_some() {
                 Stdio::piped()
@@ -1128,7 +1183,9 @@ impl RemoteTransportExecutor for OpenSshTransport {
                     "--".to_owned(),
                     self.target_addr(),
                 ]);
-                let _ = Command::new(&self.ssh_binary)
+                let mut exit_cmd = Command::new(&self.ssh_binary);
+                apply_windows_no_window(&mut exit_cmd);
+                let _ = exit_cmd
                     .args(&args)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -1631,5 +1688,46 @@ mod tests {
             t.run_ssh_raw(&err_args, None, 4096, Duration::from_secs(5), &cancel),
             Err(TE::Disconnected(_))
         ));
+    }
+
+    #[test]
+    fn resolve_windows_ssh_binary_prefers_path_then_system32_openssh_then_fallback() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "eostage-win-ssh-resolve-{}-{nonce}",
+            std::process::id()
+        ));
+        let path_dir = root.join("custom_bin");
+        let windir = root.join("Windows");
+        let openssh_dir = windir.join("System32").join("OpenSSH");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&openssh_dir).unwrap();
+
+        // 1. Bare fallback when neither PATH nor System32\OpenSSH contains ssh.exe
+        assert_eq!(
+            resolve_windows_ssh_binary(Some(path_dir.as_os_str()), Some(windir.as_os_str())),
+            PathBuf::from("ssh.exe")
+        );
+
+        // 2. Falls back to %WINDIR%\System32\OpenSSH\ssh.exe when present
+        let sys_ssh = openssh_dir.join("ssh.exe");
+        fs::write(&sys_ssh, b"MZ-openssh").unwrap();
+        assert_eq!(
+            resolve_windows_ssh_binary(Some(path_dir.as_os_str()), Some(windir.as_os_str())),
+            sys_ssh
+        );
+
+        // 3. Prefers ssh.exe on PATH when present
+        let path_ssh = path_dir.join("ssh.exe");
+        fs::write(&path_ssh, b"MZ-path-ssh").unwrap();
+        assert_eq!(
+            resolve_windows_ssh_binary(Some(path_dir.as_os_str()), Some(windir.as_os_str())),
+            path_ssh
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

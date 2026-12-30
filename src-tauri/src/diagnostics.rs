@@ -201,26 +201,151 @@ fn scrub_user_home_paths(input: &str) -> String {
     while i < chars.len() {
         let rem: String = chars[i..].iter().collect();
         let lower = rem.to_ascii_lowercase();
-        let prefix_len = if lower.starts_with("/users/") || lower.starts_with("/home/") {
-            if lower.starts_with("/users/") {
-                Some("/users/".len())
+        let (prefix_len, is_windows_home) = if lower.starts_with("/users/") {
+            (Some("/users/".len()), false)
+        } else if lower.starts_with("/home/") {
+            (Some("/home/".len()), false)
+        } else if chars[i].is_ascii_alphabetic() && chars.get(i + 1) == Some(&':') {
+            let sep1_start = i + 2;
+            let sep1_len = if chars.get(sep1_start) == Some(&'/') {
+                1
             } else {
-                Some("/home/".len())
+                chars[sep1_start..]
+                    .iter()
+                    .take(4)
+                    .take_while(|&&c| c == '\\')
+                    .count()
+            };
+            let users_start = sep1_start + sep1_len;
+            if sep1_len > 0
+                && users_start + 5 < chars.len()
+                && chars[users_start..users_start + 5]
+                    .iter()
+                    .zip("users".chars())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b)
+            {
+                let sep2_start = users_start + 5;
+                let sep2_len = if chars.get(sep2_start) == Some(&'/') {
+                    1
+                } else {
+                    chars[sep2_start..]
+                        .iter()
+                        .take(4)
+                        .take_while(|&&c| c == '\\')
+                        .count()
+                };
+                if sep2_len > 0 && sep2_start + sep2_len < chars.len() {
+                    (Some(sep2_start + sep2_len - i), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
             }
-        } else if rem.len() >= 10
-            && chars[i].is_ascii_alphabetic()
-            && chars[i + 1] == ':'
-            && (chars[i + 2] == '\\' || chars[i + 2] == '/')
-            && lower[3..].starts_with("users")
-            && (chars.get(i + 8) == Some(&'\\') || chars.get(i + 8) == Some(&'/'))
-        {
-            Some(9)
         } else {
-            None
+            (None, false)
         };
         if let Some(plen) = prefix_len {
+            let opening_quote = if i > 0 && matches!(chars[i - 1], '"' | '\'' | '`') {
+                Some(chars[i - 1])
+            } else {
+                None
+            };
+            let preceded_by_assignment = if i > 0 {
+                let mut back = i - 1;
+                while back > 0 && matches!(chars[back], ' ' | '\t') {
+                    back -= 1;
+                }
+                matches!(chars[back], '=' | ':')
+            } else {
+                false
+            };
+            let at_line_start = i == 0 || matches!(chars[i - 1], '\n' | '\r');
+
             out.push_str("<HOME>");
             i += plen;
+            if is_windows_home {
+                // Windows usernames may contain spaces (e.g. `C:\Users\Alice Smith\AppData\...`,
+                // `{"cwd":"C:\\Users\\Alice Smith"}`, or `USERPROFILE=C:\Users\Alice Smith`).
+                // Redact the full spaced username when terminated by a path separator, or when
+                // inside matching quotes / assignment / standalone line without trailing slash,
+                // while keeping mid-sentence unquoted prose (`failed at C:\Users\Bob and ...`)
+                // from over-redacting subsequent words.
+                let mut probe = i;
+                let mut sep_end = None;
+                let max_probe = (i + 64).min(chars.len());
+                while probe < max_probe {
+                    let c = chars[probe];
+                    if matches!(c, '\\' | '/') {
+                        if probe > i && chars[probe - 1] != ' ' {
+                            sep_end = Some(probe);
+                        }
+                        break;
+                    }
+                    if let Some(q) = opening_quote {
+                        if c == q {
+                            if probe > i {
+                                let mut end_idx = probe;
+                                while end_idx > i && chars[end_idx - 1] == ' ' {
+                                    end_idx -= 1;
+                                }
+                                if end_idx > i {
+                                    sep_end = Some(end_idx);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if matches!(c, '\n' | '\r') {
+                        if (preceded_by_assignment || at_line_start) && probe > i {
+                            let mut end_idx = probe;
+                            while end_idx > i && chars[end_idx - 1] == ' ' {
+                                end_idx -= 1;
+                            }
+                            if end_idx > i {
+                                sep_end = Some(end_idx);
+                            }
+                        }
+                        break;
+                    }
+                    if matches!(
+                        c,
+                        '\t' | ':' | '=' | '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';'
+                    ) {
+                        if preceded_by_assignment
+                            && probe > i
+                            && matches!(c, ',' | ';' | ')' | ']' | '}')
+                        {
+                            let mut end_idx = probe;
+                            while end_idx > i && chars[end_idx - 1] == ' ' {
+                                end_idx -= 1;
+                            }
+                            if end_idx > i {
+                                sep_end = Some(end_idx);
+                            }
+                        }
+                        break;
+                    }
+                    probe += 1;
+                }
+                if sep_end.is_none()
+                    && probe == chars.len()
+                    && probe > i
+                    && (preceded_by_assignment || at_line_start)
+                {
+                    let mut end_idx = probe;
+                    while end_idx > i && chars[end_idx - 1] == ' ' {
+                        end_idx -= 1;
+                    }
+                    if end_idx > i {
+                        sep_end = Some(end_idx);
+                    }
+                }
+                if let Some(end_idx) = sep_end {
+                    i = end_idx;
+                    continue;
+                }
+            }
             while i < chars.len()
                 && !matches!(
                     chars[i],
@@ -277,7 +402,101 @@ fn scrub_query_strings(input: &str) -> String {
 }
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
+}
+
+fn has_unmatched_open_bracket(prefix: &str, open: char, close: char) -> bool {
+    let mut depth = 0isize;
+    for c in prefix.chars() {
+        if c == open {
+            depth += 1;
+        } else if c == close && depth > 0 {
+            depth -= 1;
+        }
+    }
+    depth > 0
+}
+
+fn trim_outer_closing_delim(out: &str, chars: &[char], val_start: usize, mut end: usize) -> usize {
+    while end > val_start {
+        let pair = match chars[end - 1] {
+            ')' => Some(('(', ')')),
+            ']' => Some(('[', ']')),
+            '}' => Some(('{', '}')),
+            '>' => Some(('<', '>')),
+            _ => None,
+        };
+        let Some((open, close)) = pair else {
+            break;
+        };
+        let mut inner_depth = 0isize;
+        for &c in &chars[val_start..end] {
+            if c == open {
+                inner_depth += 1;
+            } else if c == close {
+                inner_depth -= 1;
+            }
+        }
+        if inner_depth < 0 && has_unmatched_open_bracket(out, open, close) {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+fn matches_bs_quote(chars: &[char], pos: usize, bs_count: usize) -> bool {
+    if pos + bs_count >= chars.len() {
+        return false;
+    }
+    for k in 0..bs_count {
+        if chars[pos + k] != '\\' {
+            return false;
+        }
+    }
+    chars[pos + bs_count] == '"'
+}
+
+fn consume_json_string_value(chars: &[char], start: usize, bs_count: usize) -> usize {
+    let mut probe = start + bs_count + 1;
+    if bs_count == 0 {
+        while probe < chars.len() {
+            if chars[probe] == '\\' && probe + 1 < chars.len() {
+                probe += 2;
+                continue;
+            }
+            if chars[probe] == '"' {
+                probe += 1;
+                break;
+            }
+            probe += 1;
+        }
+    } else {
+        while probe < chars.len() {
+            if matches!(chars[probe], '\r' | '\n') {
+                break;
+            }
+            if chars[probe] == '\\' {
+                let mut run = 0usize;
+                while probe + run < chars.len() && chars[probe + run] == '\\' {
+                    run += 1;
+                }
+                if probe + run < chars.len() && chars[probe + run] == '"' {
+                    if run == bs_count {
+                        probe += run + 1;
+                        break;
+                    }
+                    probe += run + 1;
+                    continue;
+                }
+                probe += run;
+                continue;
+            }
+            probe += 1;
+        }
+    }
+    probe
 }
 
 fn scrub_secrets_and_emails(input: &str) -> String {
@@ -329,32 +548,62 @@ fn scrub_secrets_and_emails(input: &str) -> String {
             }
         }
 
-        // Redact JSON-quoted secret fields: "access_token": "..." -> "access_token": "<redacted>"
-        if chars[i] == '"' {
-            let mut matched_json_key: Option<usize> = None;
+        // Redact JSON-quoted and escaped-JSON-quoted secret fields:
+        // - string values: "access_token": "..." / \"X-API-Key\":\"...\"
+        // - array-of-string header values: "X-API-Key": ["..."] / \"X-API-Key\":[\"...\" ]
+        let json_bs_count = if chars[i] == '"' {
+            Some(0usize)
+        } else if chars[i] == '\\' {
+            let mut bs = 0usize;
+            while i + bs < chars.len() && chars[i + bs] == '\\' && bs < 4 {
+                bs += 1;
+            }
+            if i + bs < chars.len() && chars[i + bs] == '"' && (bs == 1 || bs == 3) {
+                Some(bs)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(bs_count) = json_bs_count {
+            let key_start = i + bs_count + 1;
+            let mut matched_json_key_end: Option<usize> = None;
             for jkey in [
-                "\"access_token\"",
-                "\"refresh_token\"",
-                "\"session_token\"",
-                "\"id_token\"",
-                "\"api_key\"",
-                "\"apikey\"",
-                "\"password\"",
-                "\"passwd\"",
-                "\"client_secret\"",
-                "\"private_key\"",
-                "\"secret\"",
-                "\"authorization\"",
-                "\"cookie\"",
-                "\"token\"",
+                "access_token",
+                "refresh_token",
+                "session_token",
+                "id_token",
+                "api_key",
+                "apikey",
+                "password",
+                "passwd",
+                "client_secret",
+                "private_key",
+                "secret",
+                "proxy-authorization",
+                "authorization",
+                "set-cookie",
+                "cookie",
+                "x-api-key",
+                "x-goog-api-key",
+                "x-auth-token",
+                "token",
             ] {
-                if lower.starts_with(jkey) {
-                    matched_json_key = Some(jkey.len());
+                let klen = jkey.len();
+                if key_start + klen + bs_count < chars.len()
+                    && chars[key_start..key_start + klen]
+                        .iter()
+                        .zip(jkey.chars())
+                        .all(|(a, b)| a.to_ascii_lowercase() == b)
+                    && matches_bs_quote(&chars, key_start + klen, bs_count)
+                {
+                    matched_json_key_end = Some(key_start + klen + bs_count + 1);
                     break;
                 }
             }
-            if let Some(jklen) = matched_json_key {
-                let mut probe = i + jklen;
+            if let Some(key_end) = matched_json_key_end {
+                let mut probe = key_end;
                 while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
                     probe += 1;
                 }
@@ -363,16 +612,70 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                     while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
                         probe += 1;
                     }
-                    if probe < chars.len() && chars[probe] == '"' {
-                        out.push_str(&rem[..jklen]);
-                        out.push_str(":\"<redacted>\"");
-                        probe += 1;
-                        while probe < chars.len() {
-                            if chars[probe] == '\\' && probe + 1 < chars.len() {
-                                probe += 2;
+                    // If the first-pass SecretScrubber inserted `[REDACTED]` before a
+                    // newline-separated JSON string/array value (or consumed the opening
+                    // `[` of a JSON array value), skip past it so the full value is still
+                    // consumed and redacted cleanly.
+                    let mut saw_redacted_sentinel = false;
+                    if probe + 10 <= chars.len()
+                        && chars[probe..probe + 10]
+                            .iter()
+                            .zip("[REDACTED]".chars())
+                            .all(|(a, b)| *a == b)
+                    {
+                        saw_redacted_sentinel = true;
+                        probe += 10;
+                        while probe < chars.len()
+                            && matches!(chars[probe], ' ' | '\t' | '\n' | '\r')
+                        {
+                            probe += 1;
+                        }
+                    }
+                    let key_slice: String = chars[i..key_end].iter().collect();
+                    let bs_prefix = "\\".repeat(bs_count);
+                    if matches_bs_quote(&chars, probe, bs_count) {
+                        probe = consume_json_string_value(&chars, probe, bs_count);
+                        if saw_redacted_sentinel {
+                            // If upstream SecretScrubber replaced the opening `[` of a JSON
+                            // array with `[REDACTED]`, consume any remaining elements up to `]`.
+                            let mut tail = probe;
+                            let mut closed_orphan_array = false;
+                            while tail < chars.len() {
+                                if matches_bs_quote(&chars, tail, bs_count) {
+                                    tail = consume_json_string_value(&chars, tail, bs_count);
+                                    continue;
+                                }
+                                match chars[tail] {
+                                    ']' => {
+                                        tail += 1;
+                                        closed_orphan_array = true;
+                                        break;
+                                    }
+                                    '{' | '}' | ':' => break,
+                                    _ => tail += 1,
+                                }
+                            }
+                            if closed_orphan_array {
+                                out.push_str(&key_slice);
+                                out.push_str(&format!(":[{bs_prefix}\"<redacted>{bs_prefix}\"]"));
+                                i = tail;
                                 continue;
                             }
-                            if chars[probe] == '"' {
+                        }
+                        out.push_str(&key_slice);
+                        out.push_str(&format!(":{bs_prefix}\"<redacted>{bs_prefix}\""));
+                        i = probe;
+                        continue;
+                    } else if probe < chars.len() && chars[probe] == '[' {
+                        out.push_str(&key_slice);
+                        out.push_str(&format!(":[{bs_prefix}\"<redacted>{bs_prefix}\"]"));
+                        probe += 1;
+                        while probe < chars.len() {
+                            if matches_bs_quote(&chars, probe, bs_count) {
+                                probe = consume_json_string_value(&chars, probe, bs_count);
+                                continue;
+                            }
+                            if chars[probe] == ']' {
                                 probe += 1;
                                 break;
                             }
@@ -382,6 +685,128 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                         continue;
                     }
                 }
+            }
+        }
+
+        // Redact colon-delimited sensitive HTTP headers (consume full value including
+        // RFC quoted substrings like `session="secret"` / Digest params and folded
+        // continuation lines `\n  ...`, and skip `[REDACTED]` without leaving trailing `]`).
+        let header_at_boundary = i == 0
+            || !(chars[i - 1].is_ascii_alphanumeric()
+                || chars[i - 1] == '-'
+                || chars[i - 1] == '_');
+        if header_at_boundary {
+            let mut matched_hdr = None;
+            for hdr in [
+                "proxy-authorization:",
+                "authorization:",
+                "set-cookie:",
+                "cookie:",
+                "x-api-key:",
+                "x-goog-api-key:",
+                "x-auth-token:",
+            ] {
+                if lower.starts_with(hdr) {
+                    matched_hdr = Some(hdr.len());
+                    break;
+                }
+            }
+            if let Some(hlen) = matched_hdr {
+                out.push_str(&rem[..hlen]);
+                i += hlen;
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                // Handle folded header starting on the next indented line: `X-API-Key:\n  secret`
+                if i < chars.len() && matches!(chars[i], '\r' | '\n') {
+                    let mut fold = i;
+                    while fold < chars.len() && matches!(chars[fold], '\r' | '\n') {
+                        fold += 1;
+                    }
+                    if fold < chars.len() && matches!(chars[fold], ' ' | '\t') {
+                        i = fold;
+                        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                            i += 1;
+                        }
+                    }
+                }
+                out.push_str("<redacted>");
+                if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
+                    let q = chars[i];
+                    i += 1;
+                    while i < chars.len() && chars[i] != q && chars[i] != '\n' && chars[i] != '\r' {
+                        if chars[i] == '\\' && i + 1 < chars.len() {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == q {
+                        i += 1;
+                    }
+                } else {
+                    loop {
+                        while i < chars.len() {
+                            if chars[i] == '['
+                                && i + 10 <= chars.len()
+                                && chars[i..i + 10]
+                                    .iter()
+                                    .zip("[REDACTED]".chars())
+                                    .all(|(a, b)| *a == b)
+                            {
+                                i += 10;
+                                continue;
+                            }
+                            if chars[i] == '"' || chars[i] == '\'' {
+                                let q = chars[i];
+                                // If a closing JSON/struct delimiter follows the quoted string
+                                // immediately, or the quote starts right at the value edge, stop
+                                // at the closing quote if it is outside RFC header syntax; inside
+                                // RFC header values (`Set-Cookie: a="secret"; HttpOnly`), consume
+                                // the quoted substring cleanly.
+                                i += 1;
+                                while i < chars.len()
+                                    && chars[i] != q
+                                    && chars[i] != '\r'
+                                    && chars[i] != '\n'
+                                {
+                                    if chars[i] == '\\' && i + 1 < chars.len() {
+                                        i += 2;
+                                        continue;
+                                    }
+                                    i += 1;
+                                }
+                                if i < chars.len() && chars[i] == q {
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            if matches!(chars[i], '\r' | '\n' | '}' | ']' | '<' | '>') {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        // Consume folded HTTP header continuation lines (`\r?\n[ \t]+...`)
+                        if i < chars.len() && matches!(chars[i], '\r' | '\n') {
+                            let mut fold = i;
+                            if chars[fold] == '\r'
+                                && fold + 1 < chars.len()
+                                && chars[fold + 1] == '\n'
+                            {
+                                fold += 2;
+                            } else {
+                                fold += 1;
+                            }
+                            if fold < chars.len() && matches!(chars[fold], ' ' | '\t') {
+                                i = fold;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+                continue;
             }
         }
 
@@ -395,6 +820,87 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                 i += 1;
             }
             continue;
+        }
+
+        // Redact `.netrc` and whitespace/spaced assignment password entries:
+        // `password <secret>`, `password "secret"`, `password\n  secret`, `password = secret`,
+        // `password : secret`.
+        if header_at_boundary {
+            let netrc_len = if lower.starts_with("password")
+                && chars
+                    .get(i + "password".len())
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+            {
+                Some("password".len())
+            } else if lower.starts_with("passwd")
+                && chars
+                    .get(i + "passwd".len())
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+            {
+                Some("passwd".len())
+            } else {
+                None
+            };
+            if let Some(nlen) = netrc_len {
+                let mut probe = i + nlen;
+                while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
+                    probe += 1;
+                }
+                let mut sep_char = None;
+                if probe < chars.len() && matches!(chars[probe], '=' | ':') {
+                    sep_char = Some(chars[probe]);
+                    probe += 1;
+                    while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
+                        probe += 1;
+                    }
+                }
+                if probe < chars.len() && (chars[probe] == '"' || chars[probe] == '\'') {
+                    let q = chars[probe];
+                    probe += 1;
+                    while probe < chars.len()
+                        && chars[probe] != q
+                        && chars[probe] != '\r'
+                        && chars[probe] != '\n'
+                    {
+                        if chars[probe] == '\\' && probe + 1 < chars.len() {
+                            probe += 2;
+                            continue;
+                        }
+                        probe += 1;
+                    }
+                    if probe < chars.len() && chars[probe] == q {
+                        probe += 1;
+                    }
+                    out.push_str(&rem[..nlen]);
+                    if let Some(sc) = sep_char {
+                        out.push(sc);
+                    } else {
+                        out.push(' ');
+                    }
+                    out.push_str("<redacted>");
+                    i = probe;
+                    continue;
+                }
+                let val_start = probe;
+                while probe < chars.len() && !matches!(chars[probe], ' ' | '\t' | '\r' | '\n') {
+                    probe += 1;
+                }
+                probe = trim_outer_closing_delim(&out, &chars, val_start, probe);
+                if probe > val_start {
+                    let val_str: String = chars[val_start..probe].iter().collect();
+                    if val_str != "<redacted>" && val_str != "[REDACTED]" {
+                        out.push_str(&rem[..nlen]);
+                        if let Some(sc) = sep_char {
+                            out.push(sc);
+                        } else {
+                            out.push(' ');
+                        }
+                        out.push_str("<redacted>");
+                        i = probe;
+                        continue;
+                    }
+                }
+            }
         }
 
         // Redact key=value / secret=value style assignments
@@ -413,7 +919,6 @@ fn scrub_secrets_and_emails(input: &str) -> String {
             "secret=",
             "cookie=",
             "authorization=",
-            "authorization:",
         ] {
             if lower.starts_with(kw) {
                 matched_kv = Some(kw.len());
@@ -432,15 +937,36 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                 let q = chars[i];
                 i += 1;
                 while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                 }
                 if i < chars.len() {
                     i += 1;
                 }
             } else {
-                while i < chars.len() && is_token_char(chars[i]) {
+                let val_start = i;
+                // Skip leading `[REDACTED]` inserted by an earlier pass so any trailing
+                // special-character suffix (e.g. `#123` or `!@#$;,)`) is also consumed.
+                if i + 10 <= chars.len()
+                    && chars[i..i + 10]
+                        .iter()
+                        .zip("[REDACTED]".chars())
+                        .all(|(a, b)| *a == b)
+                {
+                    i += 10;
+                }
+                while i < chars.len()
+                    && !matches!(
+                        chars[i],
+                        '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '<' | '>'
+                    )
+                {
                     i += 1;
                 }
+                i = trim_outer_closing_delim(&out, &chars, val_start, i);
             }
             continue;
         }
@@ -563,7 +1089,8 @@ pub fn sanitize_diagnostic_text(raw: &str, max_len: usize) -> String {
             }
         })
         .collect();
-    let no_paths = scrub_user_home_paths(&cleaned_ctrl);
+    let provider_scrubbed = insar_provider::diagnostics::SecretScrubber::new().scrub(&cleaned_ctrl);
+    let no_paths = scrub_user_home_paths(&provider_scrubbed);
     let no_query = scrub_query_strings(&no_paths);
     let no_secrets = scrub_secrets_and_emails(&no_query);
     truncate_chars(no_secrets.trim(), max_len)
@@ -1363,5 +1890,188 @@ mod tests {
         assert!(scrubbed.contains("<redacted_jwt>"), "{scrubbed}");
         assert!(scrubbed.contains("<redacted_token>"), "{scrubbed}");
         assert!(scrubbed.contains("<redacted_key>"), "{scrubbed}");
+    }
+
+    #[test]
+    fn sanitize_redacts_http_auth_cookies_api_key_headers_netrc_and_spaced_windows_users() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization: Bearer header",
+                "Header Authorization: Bearer secretAuthHeaderTok_112233 failed",
+                &["secretAuthHeaderTok_112233"],
+            ),
+            (
+                "Authorization: Basic header",
+                "Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
+                &["dXNlcjpwYXNzMTIzNDU="],
+            ),
+            (
+                "Proxy-Authorization header",
+                "Proxy-Authorization: Basic cHJveHk6c2VjcmV0",
+                &["cHJveHk6c2VjcmV0"],
+            ),
+            (
+                "Cookie header",
+                "Cookie: session_id=cookieSecretVal_445566; csrftoken=csrfSecret_7788",
+                &["cookieSecretVal_445566", "csrfSecret_7788"],
+            ),
+            (
+                "Set-Cookie header",
+                "Set-Cookie: JSESSIONID=setCookieSecret_9900; HttpOnly",
+                &["setCookieSecret_9900"],
+            ),
+            (
+                "X-API-Key header",
+                "X-API-Key: xApiKeySecretVal_5566",
+                &["xApiKeySecretVal_5566"],
+            ),
+            (
+                "X-Goog-Api-Key header",
+                "X-Goog-Api-Key: googKeySecretVal_3344",
+                &["googKeySecretVal_3344"],
+            ),
+            (
+                "X-Auth-Token header",
+                "X-Auth-Token: authTokenSecretVal_7711",
+                &["authTokenSecretVal_7711"],
+            ),
+            (
+                "netrc password",
+                "machine urs.earthdata.nasa.gov login researcher password netrcSecretPass_8899",
+                &["netrcSecretPass_8899"],
+            ),
+            (
+                "Windows username with space",
+                r"failed reading C:\Users\Alice Smith\AppData\Local\EOStage\v3\tasks.sqlite3",
+                &["Alice", "Smith"],
+            ),
+            (
+                "JSON-escaped Windows path with space",
+                r#"{"path":"C:\\Users\\Alice Smith\\AppData\\Local\\EOStage\\v3\\tasks.sqlite3"}"#,
+                &["Alice", "Smith"],
+            ),
+            (
+                "Double-escaped JSON Windows path",
+                r#"{\"path\":\"C:\\\\Users\\\\Alice Smith\\\\Documents\\\\scene.tif\"}"#,
+                &["Alice", "Smith"],
+            ),
+            (
+                "RFC quoted Set-Cookie",
+                r#"Set-Cookie: session="topSecretCookie123"; HttpOnly"#,
+                &["topSecretCookie123"],
+            ),
+            (
+                "Digest Authorization header",
+                r#"Authorization: Digest username="alice", nonce="secretNonce", response="secretDigestHash""#,
+                &["secretNonce", "secretDigestHash"],
+            ),
+            (
+                "Multiline JSON X-API-Key",
+                "{\"X-API-Key\":\n  \"multilineJsonSecret99\"}",
+                &["multilineJsonSecret99"],
+            ),
+            (
+                "Multiline array-valued JSON X-API-Key",
+                "{\"X-API-Key\":\n  [\"multilineArrSecret1\", \"multilineArrSecret2\"]}",
+                &["multilineArrSecret1", "multilineArrSecret2"],
+            ),
+            (
+                "Array-valued JSON X-API-Key",
+                r#"{"X-API-Key": ["arraySecretVal1", "arraySecretVal2"]}"#,
+                &["arraySecretVal1", "arraySecretVal2"],
+            ),
+            (
+                "Folded multiline HTTP header",
+                "Cookie: a=1;\n  session=foldedCookieSecret77",
+                &["foldedCookieSecret77"],
+            ),
+            (
+                "Quoted netrc password",
+                r#"machine urs.earthdata.nasa.gov login researcher password "quotedNetrcSecret88""#,
+                &["quotedNetrcSecret88"],
+            ),
+            (
+                "Spaced assignment password = secret",
+                concat!("config ", "password", " = ", "spacedAssignSecret66 done"),
+                &["spacedAssignSecret66"],
+            ),
+            (
+                "Multiline netrc password",
+                "machine urs.earthdata.nasa.gov\npassword\n  multilineNetrcSecret55",
+                &["multilineNetrcSecret55"],
+            ),
+            (
+                "Nested escaped JSON sensitive headers and password",
+                r#"{\"headers\":{\"X-API-Key\":\"SYNTH_API_KEY_VAL\",\"X-Goog-Api-Key\":\"SYNTH_GOOG_VAL\",\"Cookie\":\"sid=SYNTH_COOKIE_VAL\",\"Set-Cookie\":\"sid=\\\"SYNTH_SETCOOKIE_VAL\\\"; HttpOnly\",\"Proxy-Authorization\":\"NTLM SYNTH_NTLM_VAL\"},\"password\":\"SYNTH_PWD_VAL\"}"#,
+                &[
+                    "SYNTH_API_KEY_VAL",
+                    "SYNTH_GOOG_VAL",
+                    "SYNTH_COOKIE_VAL",
+                    "SYNTH_SETCOOKIE_VAL",
+                    "SYNTH_NTLM_VAL",
+                    "SYNTH_PWD_VAL",
+                ],
+            ),
+            (
+                "Unquoted netrc password with punctuation",
+                "machine urs.earthdata.nasa.gov login user password SYNTH_HEAD;SYNTH_TAIL",
+                &["SYNTH_HEAD", "SYNTH_TAIL"],
+            ),
+            (
+                "Unquoted netrc password leading delimiter",
+                "machine urs.earthdata.nasa.gov login user password )SYNTH_LEAD_DELIM",
+                &["SYNTH_LEAD_DELIM"],
+            ),
+            (
+                "Bearer token containing tilde",
+                "Authorization: Bearer tokHead~tokTail12345",
+                &["tokHead", "tokTail12345"],
+            ),
+            (
+                "Unquoted key=value password with special characters",
+                concat!("auth ", "password", "=", "SYNTH!PASS#123!@$;,) done"),
+                &["SYNTH", "PASS", "123"],
+            ),
+            (
+                "Trailing-slash-free quoted JSON Windows spaced home dir",
+                r#"{"cwd":"C:\\Users\\Alice Smith"}"#,
+                &["Alice", "Smith"],
+            ),
+            (
+                "Trailing-slash-free env Windows spaced home dir at EOL",
+                r"USERPROFILE=C:\Users\Alice Smith",
+                &["Alice", "Smith"],
+            ),
+        ];
+
+        for (label, input, secrets) in cases {
+            let out = sanitize_diagnostic_text(input, 2000);
+            assert!(
+                !out.contains("<redacted>]"),
+                "{label}: malformed trailing bracket in output: {out}"
+            );
+            for secret in *secrets {
+                assert!(
+                    !out.contains(secret),
+                    "{label}: leaked secret '{secret}' in output: {out}"
+                );
+            }
+            // Verify secondary scrub_secrets_and_emails pass also redacts independently.
+            let direct = scrub_secrets_and_emails(&scrub_user_home_paths(input));
+            for secret in *secrets {
+                assert!(
+                    !direct.contains(secret),
+                    "{label}: direct scrubber leaked secret '{secret}' in output: {direct}"
+                );
+            }
+        }
+
+        // Non-spaced Windows path followed by prose must not over-redact subsequent words.
+        let mixed = sanitize_diagnostic_text(
+            r"failed at C:\Users\Bob and /Users/alice/work/file.txt",
+            2000,
+        );
+        assert!(mixed.contains("<HOME> and <HOME>/work/file.txt"), "{mixed}");
+        assert!(!mixed.contains("Bob") && !mixed.contains("alice"));
     }
 }

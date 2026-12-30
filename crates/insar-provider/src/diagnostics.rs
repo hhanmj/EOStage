@@ -218,7 +218,27 @@ fn redact_header_name(text: &str, name: &str) -> String {
     out
 }
 
-/// Recognises `Name: value`, JSON-quoted `"Name": "value"`, and `Name = value`
+#[derive(Clone, Copy)]
+enum HeaderQuoteKind {
+    None,
+    Plain(u8),
+    Escaped { quote: u8, backslashes: usize },
+}
+
+fn count_backslashes_before_quote(bytes: &[u8], start: usize) -> Option<(usize, u8)> {
+    let mut bs = 0usize;
+    while start + bs < bytes.len() && bytes[start + bs] == b'\\' && bs < 4 {
+        bs += 1;
+    }
+    if start + bs < bytes.len() && matches!(bytes[start + bs], b'"' | b'\'') {
+        Some((bs, bytes[start + bs]))
+    } else {
+        None
+    }
+}
+
+/// Recognises `Name: value`, JSON-quoted `"Name": "value"`, escaped nested JSON
+/// `\"Name\":\"value\"` / `\\\"Name\\\":\\\"value\\\"`, and `Name = value`
 /// after a sensitive header name, returning the value byte range to redact.
 fn sensitive_header_value_range(text: &str, name_end: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
@@ -226,8 +246,8 @@ fn sensitive_header_value_range(text: &str, name_end: usize) -> Option<(usize, u
     while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
         cursor += 1;
     }
-    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
-        cursor += 1;
+    if let Some((bs, _quote)) = count_backslashes_before_quote(bytes, cursor) {
+        cursor += bs + 1;
     }
     while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
         cursor += 1;
@@ -239,21 +259,27 @@ fn sensitive_header_value_range(text: &str, name_end: usize) -> Option<(usize, u
     while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
         cursor += 1;
     }
-    let quote = if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
-        let quote = bytes[cursor];
-        cursor += 1;
-        Some(quote)
+    let quote = if let Some((bs, q)) = count_backslashes_before_quote(bytes, cursor) {
+        cursor += bs + 1;
+        if bs == 0 {
+            HeaderQuoteKind::Plain(q)
+        } else {
+            HeaderQuoteKind::Escaped {
+                quote: q,
+                backslashes: bs,
+            }
+        }
     } else {
-        None
+        HeaderQuoteKind::None
     };
     Some((cursor, header_value_end(text, cursor, quote)))
 }
 
-fn header_value_end(text: &str, from: usize, quote: Option<u8>) -> usize {
+fn header_value_end(text: &str, from: usize, quote: HeaderQuoteKind) -> usize {
     let bytes = text.as_bytes();
     let mut index = from;
     match quote {
-        Some(quote) => {
+        HeaderQuoteKind::Plain(quote) => {
             while index < bytes.len() {
                 let byte = bytes[index];
                 if byte == b'\\' && index + 1 < bytes.len() {
@@ -266,7 +292,32 @@ fn header_value_end(text: &str, from: usize, quote: Option<u8>) -> usize {
                 index += 1;
             }
         }
-        None => {
+        HeaderQuoteKind::Escaped { quote, backslashes } => {
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte == b'\r' || byte == b'\n' {
+                    break;
+                }
+                if byte == b'\\' {
+                    let mut run = 0usize;
+                    while index + run < bytes.len() && bytes[index + run] == b'\\' {
+                        run += 1;
+                    }
+                    if index + run < bytes.len() && bytes[index + run] == quote {
+                        if run == backslashes {
+                            break;
+                        }
+                        // Deeper escaped quote inside the nested value (e.g. `\\\"` inside `\"...\"`).
+                        index += run + 1;
+                        continue;
+                    }
+                    index += run;
+                    continue;
+                }
+                index += 1;
+            }
+        }
+        HeaderQuoteKind::None => {
             while index < bytes.len() {
                 if bytes[index] == b'\\' && index + 1 < bytes.len() {
                     // Backslash-escaped quote inside a JSON string value.
@@ -2237,6 +2288,26 @@ mod tests {
             );
         }
         assert!(scrubbed_json.contains("\"ok\":\"keep\""), "{scrubbed_json}");
+
+        // Double-escaped nested JSON headers (`\"X-API-Key\":\"...\"`, etc.) are also redacted.
+        let nested_escaped = r#"{\"headers\":{\"X-API-Key\":\"SYNTH_API_KEY_VAL\",\"X-Goog-Api-Key\":\"SYNTH_GOOG_VAL\",\"Cookie\":\"sid=SYNTH_COOKIE_VAL\",\"Set-Cookie\":\"sid=\\\"SYNTH_SETCOOKIE_VAL\\\"; HttpOnly\",\"Proxy-Authorization\":\"NTLM SYNTH_NTLM_VAL\"},\"ok\":\"keep\"}"#;
+        let scrubbed_nested = scrubber.scrub(nested_escaped);
+        for leaked in [
+            "SYNTH_API_KEY_VAL",
+            "SYNTH_GOOG_VAL",
+            "SYNTH_COOKIE_VAL",
+            "SYNTH_SETCOOKIE_VAL",
+            "SYNTH_NTLM_VAL",
+        ] {
+            assert!(
+                !scrubbed_nested.contains(leaked),
+                "leaked {leaked}: {scrubbed_nested}"
+            );
+        }
+        assert!(
+            scrubbed_nested.contains(r#"\"ok\":\"keep\""#),
+            "{scrubbed_nested}"
+        );
     }
 
     #[test]

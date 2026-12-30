@@ -109,7 +109,7 @@ fn is_sensitive_eostage_filename(seg: &str) -> bool {
 
 /// Returns true only when components after `Library/Application Support` point
 /// strictly inside EOStage's managed workspace Zone W subtree
-/// (`(EOStage|org.eostage.desktop)/v3/workspaces/<workspace_id>/(scripts|scratch)(/...)?`)
+/// (`(EOStage|org.eostage.desktop|ScenePort|InSAR Studio|insar-studio)/v3/workspaces/<workspace_id>/(scripts|scratch)(/...)?`)
 /// and do not reference any protected EOStage database, vault, credential, or key file.
 fn is_managed_eostage_workspace_subpath(components: &[String], app_support_index: usize) -> bool {
     let rest = &components[app_support_index + 1..];
@@ -117,7 +117,10 @@ fn is_managed_eostage_workspace_subpath(components: &[String], app_support_index
         return false;
     }
     let app_dir_ok = rest[0].eq_ignore_ascii_case("eostage")
-        || rest[0].eq_ignore_ascii_case("org.eostage.desktop");
+        || rest[0].eq_ignore_ascii_case("org.eostage.desktop")
+        || rest[0].eq_ignore_ascii_case("sceneport")
+        || rest[0].eq_ignore_ascii_case("insar studio")
+        || rest[0].eq_ignore_ascii_case("insar-studio");
     let v3_ok = rest[1].eq_ignore_ascii_case("v3");
     let workspaces_ok = rest[2].eq_ignore_ascii_case("workspaces");
     let ws_id = &rest[3];
@@ -335,7 +338,7 @@ pub fn resolve_scoped_directory(
             )));
         }
     }
-    let final_path = if cleaned.exists() {
+    let raw_final_path = if cleaned.exists() {
         fs::canonicalize(&cleaned)?
     } else if let Some(prefix) = existing {
         let canonical = fs::canonicalize(&prefix)?;
@@ -350,6 +353,7 @@ pub fn resolve_scoped_directory(
     } else {
         cleaned.clone()
     };
+    let final_path = normalize_canonical_scoped_path(&raw_final_path)?;
     if final_path != cleaned {
         // A symlink shifted the path: only root-level links (macOS /var ->
         // /private/var) are system equivalence; any other link escapes the
@@ -629,6 +633,44 @@ fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, LocalFileError> 
     canonicalize_existing_prefix_depth(path, 0)
 }
 
+/// Lexically collapses `.` and `..` components without touching the filesystem.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_os_string());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ if has_root => {}
+                _ => parts.push(Component::ParentDir),
+            },
+            Component::Normal(_) => parts.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(pref) = prefix {
+        out.push(pref);
+    }
+    if has_root {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    out
+}
+
 fn canonicalize_existing_prefix_depth(path: &Path, depth: u8) -> Result<PathBuf, LocalFileError> {
     if depth > 16 {
         return Err(LocalFileError::PathDenied(format!(
@@ -644,11 +686,12 @@ fn canonicalize_existing_prefix_depth(path: &Path, depth: u8) -> Result<PathBuf,
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(path)?;
-            let joined = if link_target.is_absolute() {
+            let raw_joined = if link_target.is_absolute() {
                 link_target
             } else {
                 path.parent().unwrap_or(Path::new("/")).join(link_target)
             };
+            let joined = normalize_lexical_path(&raw_joined);
             return canonicalize_existing_prefix_depth(&joined, depth + 1);
         }
     }
@@ -665,7 +708,7 @@ fn canonicalize_existing_prefix_depth(path: &Path, depth: u8) -> Result<PathBuf,
             for part in tail.components() {
                 out.push(part.as_os_str());
             }
-            return Ok(out);
+            return Ok(normalize_lexical_path(&out));
         }
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
             if meta.file_type().is_symlink() {
@@ -677,11 +720,11 @@ fn canonicalize_existing_prefix_depth(path: &Path, depth: u8) -> Result<PathBuf,
                 for part in tail.components() {
                     out.push(part.as_os_str());
                 }
-                return Ok(out);
+                return Ok(normalize_lexical_path(&out));
             }
         }
     }
-    Ok(path.to_path_buf())
+    Ok(normalize_lexical_path(path))
 }
 
 fn workspace_forbidden_reason(
@@ -737,12 +780,28 @@ fn has_non_root_symlink(path: &Path) -> bool {
     false
 }
 
+fn normalize_canonical_scoped_path(path: &Path) -> Result<PathBuf, LocalFileError> {
+    let raw = path.to_string_lossy();
+    if is_unc_or_device_path(&raw) || has_disallowed_windows_prefix(path) {
+        return Err(LocalFileError::PathDenied(format!(
+            "UNC and device paths are not permitted: {raw}"
+        )));
+    }
+    Ok(PathBuf::from(strip_verbatim_drive_prefix(&raw)))
+}
+
 fn strip_verbatim_drive_prefix(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return rest.to_owned();
-        }
+    let norm_prefix = raw.as_bytes();
+    if norm_prefix.len() >= 7
+        && matches!(norm_prefix[0], b'\\' | b'/')
+        && matches!(norm_prefix[1], b'\\' | b'/')
+        && norm_prefix[2] == b'?'
+        && matches!(norm_prefix[3], b'\\' | b'/')
+        && norm_prefix[4].is_ascii_alphabetic()
+        && norm_prefix[5] == b':'
+        && matches!(norm_prefix[6], b'\\' | b'/')
+    {
+        return raw[4..].to_owned();
     }
     raw.to_owned()
 }
@@ -755,7 +814,10 @@ fn is_unc_or_device_path(raw: &str) -> bool {
     }
     if let Some(rest) = norm.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
-        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
         if !is_drive {
             return true;
         }
@@ -788,10 +850,25 @@ fn has_disallowed_windows_prefix(_path: &Path) -> bool {
 
 fn normalized_path_segments(path: &Path) -> Vec<String> {
     let raw = strip_verbatim_drive_prefix(&path.to_string_lossy());
-    raw.split(['/', '\\'])
-        .filter(|seg| !seg.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut segs: Vec<String> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let can_pop = match segs.as_slice() {
+                [] => false,
+                [only] if is_windows_drive_segment(only) => false,
+                _ => true,
+            };
+            if can_pop {
+                segs.pop();
+            }
+            continue;
+        }
+        segs.push(seg.to_owned());
+    }
+    segs
 }
 
 fn is_windows_drive_segment(seg: &str) -> bool {
@@ -6114,5 +6191,135 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_canonical_scoped_path_strips_verbatim_disk_and_rejects_unc_and_device() {
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new(r"\\?\C:\Users\alice\Downloads\scenes"))
+                .unwrap(),
+            PathBuf::from(r"C:\Users\alice\Downloads\scenes")
+        );
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new("//?/D:/EOStage/data")).unwrap(),
+            PathBuf::from("D:/EOStage/data")
+        );
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new(r"\\?/C:\Users\alice\data")).unwrap(),
+            PathBuf::from(r"C:\Users\alice\data")
+        );
+        for bad in [
+            r"\\?\UNC\fileserver\share\scenes",
+            r"\\?\unc\fileserver\share\scenes",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:",
+            r"\\?\C:relative",
+            r"\??\C:\Windows",
+            r"\\?\Volume{abc}\scenes",
+            r"\\fileserver\share\scenes",
+        ] {
+            assert!(
+                normalize_canonical_scoped_path(Path::new(bad)).is_err(),
+                "must reject UNC/device path: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_legacy_sceneport_and_insar_studio_managed_workspaces_remain_writable() {
+        let root = unique_dir("macos-legacy-brands");
+        let app_support = root.join("Library").join("Application Support");
+        for brand in ["ScenePort", "InSAR Studio", "insar-studio"] {
+            let ws_root = app_support
+                .join(brand)
+                .join("v3")
+                .join("workspaces")
+                .join("workspace-default");
+            let scripts_dir = ws_root.join("scripts");
+            let scratch_dir = ws_root.join("scratch");
+            fs::create_dir_all(&scripts_dir).unwrap();
+            fs::create_dir_all(&scratch_dir).unwrap();
+
+            let policy = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+            assert_eq!(
+                classify_workspace_path(&scratch_dir.join("out.tif"), &policy).unwrap(),
+                WorkspaceZone::WritableScratch,
+                "legacy brand {brand} scratch must stay WritableScratch"
+            );
+            assert_eq!(
+                classify_workspace_path(&scripts_dir.join("run.py"), &policy).unwrap(),
+                WorkspaceZone::WritableScripts,
+                "legacy brand {brand} scripts must stay WritableScripts"
+            );
+            assert_eq!(
+                classify_workspace_path(
+                    &app_support.join(brand).join("v3").join("tasks.sqlite3"),
+                    &policy
+                )
+                .unwrap(),
+                WorkspaceZone::Forbidden,
+                "legacy brand {brand} tasks.sqlite3 must remain Forbidden"
+            );
+            assert_eq!(
+                classify_workspace_path(
+                    &app_support
+                        .join(brand)
+                        .join("v3")
+                        .join("gee_credentials.json"),
+                    &policy
+                )
+                .unwrap(),
+                WorkspaceZone::Forbidden,
+                "legacy brand {brand} gee_credentials.json must remain Forbidden"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dangling_relative_symlink_with_parent_traversal_cannot_bypass_zone_w_confinement() {
+        // Pure lexical collapse check across both Unix and Windows-style paths.
+        assert!(!path_starts_with_normalized(
+            Path::new("/ws/scratch/missing_sub/../../../outside/escape.txt"),
+            Path::new("/ws/scratch")
+        ));
+        assert!(!path_starts_with_normalized(
+            Path::new(r"C:\ws\scratch\missing_sub\..\..\..\outside\escape.txt"),
+            Path::new(r"C:\ws\scratch")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root = unique_dir("dangling-rel-symlink");
+            let ws_root = root.join("ws");
+            let scratch_dir = ws_root.join("scratch");
+            fs::create_dir_all(&scratch_dir).unwrap();
+
+            let escape_link = scratch_dir.join("escape_link");
+            symlink("missing_sub/../../../outside", &escape_link).unwrap();
+
+            let policy = WorkspacePathPolicy::from_workspace_root(ws_root.clone(), Vec::new());
+            match classify_workspace_path(&escape_link, &policy) {
+                Err(LocalFileError::PathDenied(msg)) => {
+                    assert!(
+                        msg.contains("escapes its writable workspace zone via symlink")
+                            && msg.contains("outside"),
+                        "unexpected PathDenied message: {msg}"
+                    );
+                }
+                Ok(WorkspaceZone::Forbidden) => {}
+                other => panic!(
+                    "dangling relative symlink escaping Zone W must be rejected, got: {other:?}"
+                ),
+            }
+            match classify_workspace_path(&escape_link.join("payload.txt"), &policy) {
+                Err(LocalFileError::PathDenied(_)) | Ok(WorkspaceZone::Forbidden) => {}
+                other => panic!(
+                    "child through dangling escaping symlink must be rejected, got: {other:?}"
+                ),
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
