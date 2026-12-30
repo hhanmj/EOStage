@@ -2222,14 +2222,24 @@ def _parse_nisar_gslc_pairs_from_dirs(candidates: list[Path]) -> list[dict[str, 
                 center_utc_f = None
         except (TypeError, ValueError):
             center_utc_f = None
+        tif_epsg: int | None = None
+        try:
+            tif_epsg = inspect_raster_meta(str(unw_p)).get("epsg")
+        except Exception:
+            tif_epsg = None
+        effective_epsg = (
+            int(tif_epsg)
+            if tif_epsg is not None
+            else (int(meta["epsg"]) if meta.get("epsg") is not None else None)
+        )
         discovered.append({
             "pair_dir": pdir,
             "pair_stem": stem,
             "date1": d1,
             "date2": d2,
             "wavelength_m": float(lam),
-            "epsg": int(meta["epsg"]) if meta.get("epsg") is not None else None,
-            "utm_zone": meta.get("utm_zone"),
+            "epsg": effective_epsg,
+            "utm_zone": _utm_zone_from_epsg(effective_epsg) or meta.get("utm_zone"),
             "alooks": int(meta.get("azimuth_looks") or 1),
             "rlooks": int(meta.get("range_looks") or 1),
             "pass_direction": str(meta.get("pass_direction") or "DESCENDING").upper(),
@@ -2377,6 +2387,48 @@ def build_mintpy_inputs_from_nisar_gslc(
     az_arr = np.zeros((height, width), dtype=np.float32)
     wrote_dem = wrote_inc = wrote_az = False
 
+    # Prefer dominant-CRS reference geometry pair from clip_manifest.json when
+    # present so DEM / look-angle geometry avoids rotated minority-UTM corner wedges.
+    ref_geom_pair: str | None = None
+    manifest_path = gslc_dir / "aligned" / "clip_manifest.json"
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(mdata, dict) and isinstance(mdata.get("reference_geometry_pair"), str):
+                ref_geom_pair = mdata["reference_geometry_pair"].strip() or None
+        except Exception:
+            ref_geom_pair = None
+    geom_pair_order = sorted(
+        pairs,
+        key=lambda rec: (0 if ref_geom_pair and rec["pair_dir"].name == ref_geom_pair else 1),
+    )
+
+    for rec in geom_pair_order:
+        if not wrote_dem and rec.get("dem") is not None:
+            a, gt_a = _read_tif(rec["dem"])
+            dem_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            wrote_dem = True
+        if not wrote_inc and rec.get("lv_theta") is not None:
+            a, gt_a = _read_tif(rec["lv_theta"])
+            inc_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            inc_arr = np.where(
+                np.isfinite(inc_raw),
+                90.0 - np.degrees(inc_raw),
+                np.nan,
+            ).astype(np.float32)
+            wrote_inc = True
+        if not wrote_az and rec.get("lv_phi") is not None:
+            a, gt_a = _read_tif(rec["lv_phi"])
+            az_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
+            az_arr = np.where(
+                np.isfinite(az_raw),
+                ((np.degrees(az_raw) - 90.0 + 180.0) % 360.0 - 180.0),
+                np.nan,
+            ).astype(np.float32)
+            wrote_az = True
+        if wrote_dem and wrote_inc and wrote_az:
+            break
+
     for i, rec in enumerate(pairs):
         d1, d2 = rec["date1"], rec["date2"]
         if not _is_valid_yyyymmdd(d1) or not _is_valid_yyyymmdd(d2) or d1 == d2:
@@ -2394,32 +2446,6 @@ def build_mintpy_inputs_from_nisar_gslc(
             cc_a, cc_gt = _read_tif(rec["conncomp"])
             cc_al = _reproject_array_to_grid(cc_a, cc_gt, epsg, ref_gt, width, height, nearest=True)
             cc_stack[i] = np.where(np.isfinite(cc_al), cc_al, 0.0)
-        if not wrote_dem and rec.get("dem") is not None:
-            a, gt_a = _read_tif(rec["dem"])
-            dem_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
-            wrote_dem = True
-        if not wrote_inc and rec.get("lv_theta") is not None:
-            a, gt_a = _read_tif(rec["lv_theta"])
-            inc_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
-            # HyP3 / NISAR GSLC compat lv_theta is elevation angle in radians: rad(90 - incidence_deg).
-            inc_arr = np.where(
-                np.isfinite(inc_raw),
-                90.0 - np.degrees(inc_raw),
-                np.nan,
-            ).astype(np.float32)
-            wrote_inc = True
-        if not wrote_az and rec.get("lv_phi") is not None:
-            a, gt_a = _read_tif(rec["lv_phi"])
-            az_raw = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
-            # HyP3 / NISAR GSLC compat lv_phi is ENU east-counterclockwise radians: atan2(n, e).
-            # Convert to MintPy azimuthAngle (degrees, clockwise-negative from North, [-180, 180]),
-            # mathematically identical to np.degrees(np.arctan2(-lx, ly)).
-            az_arr = np.where(
-                np.isfinite(az_raw),
-                ((np.degrees(az_raw) - 90.0 + 180.0) % 360.0 - 180.0),
-                np.nan,
-            ).astype(np.float32)
-            wrote_az = True
 
     center_utc_val = pairs[0].get("center_line_utc")
     center_utc_str = (
@@ -2507,6 +2533,136 @@ def build_mintpy_inputs_from_nisar_gslc(
     }
 
 
+def _utm_zone_from_epsg(epsg: int | None) -> str | None:
+    if epsg is None:
+        return None
+    if 32601 <= epsg <= 32660:
+        return f"{epsg - 32600}N"
+    if 32701 <= epsg <= 32760:
+        return f"{epsg - 32700}S"
+    return None
+
+
+def _update_warped_pair_sidecars(
+    p_out_dir: Path,
+    crs_epsg: int | None,
+    width: int,
+    height: int,
+    gt: tuple[float, ...],
+) -> None:
+    utm_zone = _utm_zone_from_epsg(crs_epsg)
+    # 1. Update *_nisar_mintpy_meta.json sidecars so load_data sees warped CRS & grid.
+    for meta_path in sorted(p_out_dir.glob("*_nisar_mintpy_meta.json")):
+        if meta_path.is_symlink() or not meta_path.is_file():
+            continue
+        try:
+            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if crs_epsg is not None:
+            doc["epsg"] = int(crs_epsg)
+        if utm_zone is not None:
+            doc["utm_zone"] = utm_zone
+        doc["width"] = int(width)
+        doc["length"] = int(height)
+        doc["x_first"] = float(gt[0])
+        doc["y_first"] = float(gt[3])
+        doc["x_step"] = float(gt[1])
+        doc["y_step"] = float(gt[5])
+        meta_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # 2. Update *.rsc sidecars (`EPSG`, `UTM_ZONE`, `WIDTH`, `LENGTH`, `X_FIRST`, `Y_FIRST`, `X_STEP`, `Y_STEP`).
+    updates: dict[str, str] = {
+        "WIDTH": str(int(width)),
+        "LENGTH": str(int(height)),
+        "X_FIRST": f"{float(gt[0]):.8f}",
+        "Y_FIRST": f"{float(gt[3]):.8f}",
+        "X_STEP": f"{float(gt[1]):.8f}",
+        "Y_STEP": f"{float(gt[5]):.8f}",
+    }
+    if crs_epsg is not None:
+        updates["EPSG"] = str(int(crs_epsg))
+    if utm_zone is not None:
+        updates["UTM_ZONE"] = utm_zone
+    for rsc_path in sorted(p_out_dir.glob("*.rsc")):
+        if rsc_path.is_symlink() or not rsc_path.is_file():
+            continue
+        try:
+            lines = rsc_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            continue
+        seen_keys: set[str] = set()
+        new_lines: list[str] = []
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            parts = stripped.split(None, 1) if stripped and not stripped.startswith("#") else []
+            if len(parts) == 2 and parts[0].upper() in updates:
+                k = parts[0].upper()
+                seen_keys.add(k)
+                new_lines.append(f"{k:<16s} {updates[k]}")
+            else:
+                new_lines.append(raw_line)
+        for k, v in updates.items():
+            if k not in seen_keys:
+                new_lines.append(f"{k:<16s} {v}")
+        rsc_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def _warp_valid_footprint_mask(
+    src_path: str,
+    ref_wkt: str,
+    output_bounds: tuple[float, float, float, float],
+    dx: float,
+    dy: float,
+) -> Any | None:
+    import numpy as np
+    from osgeo import gdal
+
+    src_ds = gdal.Open(src_path, gdal.GA_ReadOnly)
+    if src_ds is None:
+        return None
+    try:
+        w = int(src_ds.RasterXSize)
+        h = int(src_ds.RasterYSize)
+        gt = src_ds.GetGeoTransform()
+        proj = src_ds.GetProjection()
+        band = src_ds.GetRasterBand(1)
+        src_nd = band.GetNoDataValue()
+        arr = band.ReadAsArray()
+        valid = np.ones((h, w), dtype=np.uint8)
+        if np.issubdtype(arr.dtype, np.floating):
+            valid &= np.isfinite(arr)
+        if src_nd is not None and not (isinstance(src_nd, float) and math.isnan(src_nd)):
+            valid &= (arr != src_nd)
+        mem = gdal.GetDriverByName("MEM")
+        mask_src = mem.Create("", w, h, 1, gdal.GDT_Byte)
+        mask_src.SetGeoTransform(gt)
+        mask_src.SetProjection(proj)
+        mask_src.GetRasterBand(1).WriteArray(valid)
+        mask_dst = gdal.Warp(
+            "",
+            mask_src,
+            options=gdal.WarpOptions(
+                format="MEM",
+                dstSRS=ref_wkt if ref_wkt else None,
+                outputBounds=output_bounds,
+                xRes=dx,
+                yRes=dy,
+                targetAlignedPixels=True,
+                resampleAlg=gdal.GRA_NearestNeighbour,
+                srcNodata=0,
+                dstNodata=0,
+            ),
+        )
+        if mask_dst is None:
+            return None
+        return mask_dst.GetRasterBand(1).ReadAsArray() > 0
+    finally:
+        src_ds = None
+
+
 def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
     from osgeo import gdal
     import numpy as np
@@ -2542,15 +2698,33 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
     ref_wkt = geom["crs_wkt"]
 
     layer_specs = [
-        ("unw_phase", "_unw_phase_clip.tif", gdal.GRA_Bilinear),
-        ("corr", "_corr_clip.tif", gdal.GRA_Bilinear),
-        ("conncomp", "_conncomp_clip.tif", gdal.GRA_NearestNeighbour),
-        ("dem", "_dem_clip.tif", gdal.GRA_Bilinear),
-        ("lv_theta", "_lv_theta_clip.tif", gdal.GRA_Bilinear),
-        ("lv_phi", "_lv_phi_clip.tif", gdal.GRA_Bilinear),
-        ("water_mask", "_water_mask_clip.tif", gdal.GRA_NearestNeighbour),
-        ("wrapped_phase", "_wrapped_phase_clip.tif", gdal.GRA_Bilinear),
+        ("unw_phase", "_unw_phase_clip.tif", gdal.GRA_Bilinear, 0.0),
+        ("corr", "_corr_clip.tif", gdal.GRA_Bilinear, 0.0),
+        ("conncomp", "_conncomp_clip.tif", gdal.GRA_NearestNeighbour, 0),
+        ("dem", "_dem_clip.tif", gdal.GRA_Bilinear, float("nan")),
+        ("lv_theta", "_lv_theta_clip.tif", gdal.GRA_Bilinear, float("nan")),
+        ("lv_phi", "_lv_phi_clip.tif", gdal.GRA_Bilinear, float("nan")),
+        ("water_mask", "_water_mask_clip.tif", gdal.GRA_NearestNeighbour, 0),
+        ("wrapped_phase", "_wrapped_phase_clip.tif", gdal.GRA_Bilinear, 0.0),
     ]
+
+    dominant_crs_key = (
+        ("epsg", int(geom["crs_epsg"]))
+        if geom.get("crs_epsg") is not None
+        else ("wkt", str(geom.get("crs_wkt") or "").strip())
+    )
+    reference_geometry_pair: str | None = None
+    for candidate in pairs:
+        cmeta = candidate.get("meta") or {}
+        if _crs_key(cmeta) == dominant_crs_key and candidate.get("dem") and candidate.get("lv_theta"):
+            reference_geometry_pair = candidate["name"]
+            break
+    if reference_geometry_pair is None:
+        for candidate in pairs:
+            cmeta = candidate.get("meta") or {}
+            if _crs_key(cmeta) == dominant_crs_key:
+                reference_geometry_pair = candidate["name"]
+                break
 
     coherence_rows: list[tuple[str, str, float]] = []
     aligned_pairs: list[dict[str, Any]] = []
@@ -2577,35 +2751,68 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
                 if sidecar.is_file():
                     shutil.copy2(sidecar, p_out_dir / sidecar.name)
 
+        pair_meta = pair.get("meta") or {}
+        pair_is_dominant_crs = _crs_key(pair_meta) == dominant_crs_key
         out_record: dict[str, Any] = {
             "name": pair["name"],
             "product_stem": prod_stem,
             "date1": pair["date1"],
             "date2": pair["date2"],
+            "source_crs_epsg": pair_meta.get("epsg"),
+            "is_dominant_crs": pair_is_dominant_crs,
             "layers": {},
         }
-        for key, out_suffix, resample in layer_specs:
+        pair_dims: tuple[int, int] | None = None
+        pair_gt: tuple[float, ...] | None = None
+
+        for key, out_suffix, resample, default_dst_nodata in layer_specs:
             src_path = pair.get(key)
             if not src_path:
                 continue
             dst_path = p_out_dir / f"{prod_stem}{out_suffix}"
             tmp_dst = p_out_dir / f".{prod_stem}{out_suffix}.tmp"
-            opts = gdal.WarpOptions(
-                format="GTiff",
-                dstSRS=ref_wkt if ref_wkt else None,
-                outputBounds=(min_x, min_y, max_x, max_y),
-                xRes=dx,
-                yRes=dy,
-                targetAlignedPixels=True,
-                resampleAlg=resample,
-                creationOptions=["COMPRESS=DEFLATE"],
-            )
+
+            src_nodata = None
+            src_dtype = None
+            src_probe = gdal.Open(src_path, gdal.GA_ReadOnly)
+            if src_probe is not None:
+                try:
+                    sb = src_probe.GetRasterBand(1)
+                    src_nodata = sb.GetNoDataValue()
+                    src_dtype = sb.DataType
+                finally:
+                    src_probe = None
+
+            is_float_band = src_dtype in (gdal.GDT_Float32, gdal.GDT_Float64)
+            if isinstance(default_dst_nodata, float) and math.isnan(default_dst_nodata) and not is_float_band:
+                dst_nodata: float | int = 0
+            else:
+                dst_nodata = default_dst_nodata
+
+            warp_kwargs: dict[str, Any] = {
+                "format": "GTiff",
+                "dstSRS": ref_wkt if ref_wkt else None,
+                "outputBounds": (min_x, min_y, max_x, max_y),
+                "xRes": dx,
+                "yRes": dy,
+                "targetAlignedPixels": True,
+                "resampleAlg": resample,
+                "dstNodata": dst_nodata,
+                "creationOptions": ["COMPRESS=DEFLATE"],
+            }
+            if src_nodata is not None:
+                warp_kwargs["srcNodata"] = src_nodata
+
+            opts = gdal.WarpOptions(**warp_kwargs)
             ds = gdal.Warp(str(tmp_dst), src_path, options=opts)
             if ds is None:
                 raise WorkerError("GDAL_WARP_FAILED", f"裁剪图层失败: {src_path}")
             ds_w = int(ds.RasterXSize)
             ds_h = int(ds.RasterYSize)
             ds_gt = ds.GetGeoTransform()
+            if pair_dims is None or key == "unw_phase":
+                pair_dims = (ds_w, ds_h)
+                pair_gt = tuple(float(v) for v in ds_gt)
             if out_dims is None:
                 out_dims = [ds_w, ds_h]
                 out_bounds = [
@@ -2614,6 +2821,29 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
                     float(ds_gt[0] + ds_w * ds_gt[1]),
                     float(ds_gt[3]),
                 ]
+
+            # On cross-UTM reprojection, enforce a GRA_NearestNeighbour valid-footprint
+            # mask so rotated out-of-footprint corner wedges always carry explicit
+            # `dst_nodata` and never retain bilinear edge-blend artifacts.
+            if not pair_is_dominant_crs:
+                valid_mask = _warp_valid_footprint_mask(
+                    src_path,
+                    ref_wkt,
+                    (min_x, min_y, max_x, max_y),
+                    dx,
+                    dy,
+                )
+                if valid_mask is not None and valid_mask.shape == (ds_h, ds_w):
+                    band = ds.GetRasterBand(1)
+                    arr = band.ReadAsArray()
+                    outside = ~valid_mask
+                    if np.any(outside):
+                        arr = arr.copy()
+                        arr[outside] = dst_nodata
+                        band.WriteArray(arr)
+                        band.SetNoDataValue(dst_nodata)
+                        band.FlushCache()
+
             if key == "corr":
                 arr = ds.GetRasterBand(1).ReadAsArray()
                 valid = np.isfinite(arr) & (arr > 0.0) & (arr <= 1.0)
@@ -2623,6 +2853,15 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
             ds = None
             os.replace(tmp_dst, dst_path)
             out_record["layers"][key] = str(dst_path.name)
+
+        if pair_dims is not None and pair_gt is not None:
+            _update_warped_pair_sidecars(
+                p_out_dir,
+                geom["crs_epsg"],
+                pair_dims[0],
+                pair_dims[1],
+                pair_gt,
+            )
 
         aligned_pairs.append(out_record)
 
@@ -2642,6 +2881,7 @@ def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
         "bounds": out_bounds or geom["common_bounds"],
         "crs_epsg": geom["crs_epsg"],
         "pixel_size": geom["pixel_size"],
+        "reference_geometry_pair": reference_geometry_pair,
         "coherence_rows": len(coherence_rows),
         "pairs": aligned_pairs,
     }

@@ -287,17 +287,69 @@ pub fn scrub_text(text: &str) -> String {
         }
     }
     output.push_str(&scrub_word(&token));
-    for marker in ["Bearer ", "bearer ", "api_key=", "token=", "password="] {
+    const CASE_INSENSITIVE_MARKERS: &[(&str, bool)] = &[
+        ("bearer ", false),
+        ("basic ", false),
+        ("api_key=", false),
+        ("apikey=", false),
+        ("token=", false),
+        ("password=", false),
+        ("x-api-key:", true),
+        ("api-key:", true),
+        ("authorization:", true),
+    ];
+    for &(marker, skip_ws_after_marker) in CASE_INSENSITIVE_MARKERS {
         let mut from = 0;
-        while let Some(relative) = output[from..].find(marker) {
-            let start = from + relative + marker.len();
+        while from < output.len() {
+            let lower_tail = output[from..].to_ascii_lowercase();
+            let Some(relative) = lower_tail.find(marker) else {
+                break;
+            };
+            let mut start = from + relative + marker.len();
+            if skip_ws_after_marker {
+                while let Some(ch) = output[start..].chars().next() {
+                    if ch == ' ' || ch == '\t' {
+                        start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
             if output[start..].starts_with("[redacted]") {
                 from = start + "[redacted]".len();
                 continue;
             }
-            let length = output[start..]
-                .find(char::is_whitespace)
+            // For `Authorization: Bearer <secret>` or `Authorization: Basic <secret>`,
+            // redact through the scheme + credential token cleanly.
+            let mut length = output[start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
+                })
                 .unwrap_or(output.len() - start);
+            if marker == "authorization:" {
+                let first_word = output[start..start + length].to_ascii_lowercase();
+                if matches!(first_word.as_str(), "bearer" | "basic") {
+                    let after_scheme = start + length;
+                    let ws_len = output[after_scheme..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if ws_len > 0 {
+                        let cred_start = after_scheme + ws_len;
+                        let cred_len = output[cred_start..]
+                            .find(|c: char| {
+                                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
+                            })
+                            .unwrap_or(output.len() - cred_start);
+                        length = (cred_start - start) + cred_len;
+                    }
+                }
+            }
+            if length == 0 {
+                from = start.saturating_add(1);
+                continue;
+            }
             output.replace_range(start..start + length, "[redacted]");
             from = start + "[redacted]".len();
         }
@@ -312,7 +364,11 @@ fn scrub_word(word: &str) -> String {
     let trailing = &word[prefix_len + candidate.len()..];
     if let Some(start) = candidate.find("://") {
         let scheme = &candidate[..start];
-        if matches!(scheme, "https" | "http") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if matches!(
+            scheme_lower.as_str(),
+            "https" | "http" | "socks5" | "socks5h" | "socks4"
+        ) {
             let without_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
             // Userinfo (`user:password@`) sits in the authority, before the path.
             let rest = &without_query[start + 3..];
@@ -533,4 +589,35 @@ fn tilde_home_at(word: &str) -> bool {
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
             .is_some_and(|offset| word[index + 1 + offset..].starts_with('/'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_text_redacts_basic_header_apikey_and_socks_userinfo() {
+        let raw = "Upstream rejected: Authorization: Basic dXNlcjpzZWNyZXQ=, x-api-key: custom-key-99, API-Key: k2, apikey=my_raw_secret via socks5h://alice:s3cr3t@proxy.example:1080 and socks5://bob:pw@10.0.0.1:1080 and socks4://carol:pw2@10.0.0.2:1080";
+        let scrubbed = scrub_text(raw);
+        for leaked in [
+            "dXNlcjpzZWNyZXQ=",
+            "custom-key-99",
+            "k2",
+            "my_raw_secret",
+            "alice:s3cr3t",
+            "bob:pw",
+            "carol:pw2",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret {leaked} leaked in scrubbed text: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("socks5h://proxy.example:1080"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("socks5://10.0.0.1:1080"), "{scrubbed}");
+        assert!(scrubbed.contains("socks4://10.0.0.2:1080"), "{scrubbed}");
+    }
 }

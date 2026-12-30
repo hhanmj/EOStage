@@ -221,6 +221,103 @@ class CrossUtmClipAlignTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "INSAR_CRS_MISMATCH")
 
+    def test_cross_utm_updates_nisar_gslc_sidecars_and_masks_rotated_corner_wedges(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="eostage_cross_utm_nisar_") as td:
+            root = Path(td)
+            input_dir = root / "gslc"
+            aligned_dir = input_dir / "aligned"
+            input_dir.mkdir(parents=True, exist_ok=True)
+
+            # Pair 1 is alphabetically FIRST in minority UTM 50N (32x32) inside
+            # wider 64x64 UTM 49N majority pairs so rotated corner wedges exist
+            # and geometry selection must prefer a dominant-CRS pair.
+            p1_name = "NISAR_20240101_20240113_0001"
+            p2_name = "NISAR_20240113_20240125_0002"
+            p3_name = "NISAR_20240125_20240206_0003"
+            p1_dir = _create_hyp3_pair(
+                input_dir, p1_name, epsg=32650, center_lon=114.0, center_lat=30.5, width=32, height=32, unw_value=2.5
+            )
+            p2_dir = _create_hyp3_pair(
+                input_dir, p2_name, epsg=32649, center_lon=114.0, center_lat=30.5, width=64, height=64, unw_value=1.5
+            )
+            p3_dir = _create_hyp3_pair(
+                input_dir, p3_name, epsg=32649, center_lon=114.0, center_lat=30.5, width=64, height=64, unw_value=3.0
+            )
+            for pdir, stem, d12, epsg_val, zone in [
+                (p1_dir, p1_name, "20240101_20240113", 32650, "50N"),
+                (p2_dir, p2_name, "20240113_20240125", 32649, "49N"),
+                (p3_dir, p3_name, "20240125_20240206", 32649, "49N"),
+            ]:
+                (pdir / f"{stem}_nisar_mintpy_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "platform": "NISAR",
+                            "date12": d12,
+                            "wavelength_m": 0.2384,
+                            "epsg": epsg_val,
+                            "utm_zone": zone,
+                            "pass_direction": "DESCENDING",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (pdir / f"{stem}.rsc").write_text(
+                    f"PLATFORM         NISAR\nEPSG             {epsg_val}\nUTM_ZONE         {zone}\n",
+                    encoding="utf-8",
+                )
+
+            res = self.worker.mode_clip_align(
+                {
+                    "input_dir": str(input_dir),
+                    "aligned_dir": str(aligned_dir),
+                    "coherence_table_path": str(root / "coherenceSpatialAvg.txt"),
+                    "source_kind": "nisar_gslc",
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["crs_epsg"], 32649)
+            self.assertEqual(res["reference_geometry_pair"], p2_name)
+
+            # 1. Verify copied sidecars for minority-UTM pair 1 were rewritten to EPSG 32649 / 49N.
+            warped_meta = json.loads(
+                (aligned_dir / p1_name / f"{p1_name}_nisar_mintpy_meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(warped_meta["epsg"], 32649)
+            self.assertEqual(warped_meta["utm_zone"], "49N")
+            warped_rsc = (aligned_dir / p1_name / f"{p1_name}.rsc").read_text(encoding="utf-8")
+            self.assertIn("32649", warped_rsc)
+            self.assertIn("49N", warped_rsc)
+
+            # 2. Verify discover_nisar_gslc_mintpy_pairs sees uniform EPSG 32649 (no NISAR_GSLC_MIXED_UTM).
+            discovered = self.worker.discover_nisar_gslc_mintpy_pairs(input_dir)
+            self.assertEqual(len(discovered), 3)
+            self.assertEqual({d["epsg"] for d in discovered}, {32649})
+
+            # 3. Verify rotated minority-UTM pair has explicit nodata & ZERO bilinear edge-blend ramps:
+            #    - unw_phase has dstNodata == 0.0 and every non-zero pixel == 2.5 (zero blended halo).
+            #    - dem has dstNodata == NaN and every finite pixel == 120.0 (zero 0.0 DEM wedge).
+            unw_ds = gdal.Open(str(aligned_dir / p1_name / f"{p1_name}_unw_phase_clip.tif"))
+            unw_nd = unw_ds.GetRasterBand(1).GetNoDataValue()
+            unw_arr = unw_ds.GetRasterBand(1).ReadAsArray()
+            unw_ds = None
+            self.assertEqual(unw_nd, 0.0)
+            self.assertGreater(int(np.sum(unw_arr == 0.0)), 0)
+            nz_unw = unw_arr[unw_arr != 0.0]
+            self.assertGreater(nz_unw.size, 0)
+            self.assertTrue(np.allclose(nz_unw, 2.5, atol=1e-4), f"edge blend detected: {nz_unw.min()}..{nz_unw.max()}")
+
+            dem_ds = gdal.Open(str(aligned_dir / p1_name / f"{p1_name}_dem_clip.tif"))
+            dem_nd = dem_ds.GetRasterBand(1).GetNoDataValue()
+            dem_arr = dem_ds.GetRasterBand(1).ReadAsArray()
+            dem_ds = None
+            self.assertTrue(dem_nd is not None and np.isnan(dem_nd))
+            self.assertGreater(int(np.isnan(dem_arr).sum()), 0)
+            fin_dem = dem_arr[np.isfinite(dem_arr)]
+            self.assertGreater(fin_dem.size, 0)
+            self.assertTrue(np.allclose(fin_dem, 120.0, atol=1e-3), f"DEM edge blend detected: {fin_dem.min()}..{fin_dem.max()}")
+
 
 if __name__ == "__main__":
     unittest.main()

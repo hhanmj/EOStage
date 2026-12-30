@@ -1181,37 +1181,57 @@ fn resolve_subprocess_proxy_env_entries(
     out
 }
 
+/// Resolves `(explicit_proxy, suppress_host_proxy)` from EOStage's persisted
+/// `network-settings.json` for external scientific / package-installer channels.
+fn resolve_subprocess_proxy_policy_for_app_data_dir(
+    app_data_dir: Option<&Path>,
+) -> (Option<String>, bool) {
+    let Some(dir) = app_data_dir else {
+        return (None, false);
+    };
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(dir);
+    if parsed.test_loopback {
+        return (None, true);
+    }
+    let mut explicit_proxy: Option<String> = None;
+    if matches!(parsed.global_mode, insar_core::GlobalProxyMode::Manual) {
+        explicit_proxy = sanitize_proxy_url_env(&parsed.proxy_url);
+        if explicit_proxy.is_some() {
+            return (explicit_proxy, false);
+        }
+    }
+    let mut any_system_channel = false;
+    for channel in [
+        insar_core::NetworkSourceChannel::Earthdata,
+        insar_core::NetworkSourceChannel::PublicData,
+        insar_core::NetworkSourceChannel::Gacos,
+        insar_core::NetworkSourceChannel::Gee,
+    ] {
+        match insar_core::resolve_channel_proxy(&parsed, channel) {
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                if let Some(clean) = sanitize_proxy_url_env(&url) {
+                    explicit_proxy = Some(clean);
+                    break;
+                }
+            }
+            insar_core::ResolvedProxyPolicy::System => {
+                any_system_channel = true;
+            }
+            insar_core::ResolvedProxyPolicy::Direct => {}
+        }
+    }
+    let suppress_host_proxy = explicit_proxy.is_none()
+        && !any_system_channel
+        && !matches!(parsed.global_mode, insar_core::GlobalProxyMode::System);
+    (explicit_proxy, suppress_host_proxy)
+}
+
 /// Injects EOStage's configured external proxy (or sanitized host proxy vars
 /// when none is configured) into isolated Conda / MintPy / package-installer
 /// subprocesses while preserving loopback exclusions in `NO_PROXY`/`no_proxy`.
 pub(crate) fn apply_subprocess_network_proxy_env(cmd: &mut Command, app_data_dir: Option<&Path>) {
-    let mut explicit_proxy: Option<String> = None;
-    let mut suppress_host_proxy = false;
-
-    if let Some(dir) = app_data_dir {
-        let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(dir);
-        if parsed.test_loopback {
-            suppress_host_proxy = true;
-        } else if matches!(parsed.global_mode, insar_core::GlobalProxyMode::Manual) {
-            explicit_proxy = sanitize_proxy_url_env(&parsed.proxy_url);
-        } else {
-            for channel in [
-                insar_core::NetworkSourceChannel::Earthdata,
-                insar_core::NetworkSourceChannel::PublicData,
-                insar_core::NetworkSourceChannel::Gacos,
-                insar_core::NetworkSourceChannel::Gee,
-            ] {
-                if let insar_core::ResolvedProxyPolicy::Manual(url) =
-                    insar_core::resolve_channel_proxy(&parsed, channel)
-                {
-                    if let Some(clean) = sanitize_proxy_url_env(&url) {
-                        explicit_proxy = Some(clean);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let (explicit_proxy, suppress_host_proxy) =
+        resolve_subprocess_proxy_policy_for_app_data_dir(app_data_dir);
 
     let mut host_env: Vec<(String, String)> = Vec::new();
     for key in [
@@ -1363,15 +1383,44 @@ fn redact_prefixed_tokens(input: &str) -> String {
             text.replace_range(pos..end, "[REDACTED]");
         }
     }
-    if let Some(scheme_pos) = text.find("://") {
-        if let Some(at_rel) = text[scheme_pos + 3..].find('@') {
-            let creds_slice = &text[scheme_pos + 3..scheme_pos + 3 + at_rel];
-            if creds_slice.contains(':') && !creds_slice.contains(' ') {
-                text.replace_range(scheme_pos + 3..scheme_pos + 3 + at_rel, "[REDACTED]");
+    redact_proxy_url_userinfo(&mut text);
+    text
+}
+
+fn redact_proxy_url_userinfo(text: &mut String) {
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let Some(rel) = text[search_from..].find("://") else {
+            break;
+        };
+        let scheme_end = search_from + rel;
+        let scheme_start = text[..scheme_end]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let scheme = text[scheme_start..scheme_end].to_ascii_lowercase();
+        let auth_start = scheme_end + 3;
+        if matches!(
+            scheme.as_str(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4"
+        ) {
+            let auth_end = text[auth_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '"' | '\'' | ')' | ',' | ';')
+                })
+                .map(|r| auth_start + r)
+                .unwrap_or(text.len());
+            if let Some(at_rel) = text[auth_start..auth_end].rfind('@') {
+                let userinfo_end = auth_start + at_rel;
+                if userinfo_end > auth_start {
+                    text.replace_range(auth_start..userinfo_end, "[REDACTED]");
+                    search_from = auth_start + "[REDACTED]".len() + 1;
+                    continue;
+                }
             }
         }
+        search_from = auth_start;
     }
-    text
 }
 
 fn probe_rustgis_mcp_version(executable: &Path, app_data_dir: &Path) -> Option<String> {
@@ -5741,6 +5790,82 @@ exit 2
         assert_eq!(
             sup_map.get("NO_PROXY").map(String::as_str),
             Some("127.0.0.1,localhost,::1")
+        );
+    }
+
+    #[test]
+    fn subprocess_proxy_policy_honors_all_direct_and_redacts_proxy_userinfo_in_logs() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "eostage_proxy_all_direct_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir_path);
+        fs::create_dir_all(&dir_path).expect("create temp dir");
+
+        // 1. Fresh app (no network-settings.json -> SmartSplit default) preserves host proxy.
+        let (explicit_default, suppress_default) =
+            resolve_subprocess_proxy_policy_for_app_data_dir(Some(&dir_path));
+        assert!(explicit_default.is_none());
+        assert!(
+            !suppress_default,
+            "SmartSplit default has System channels and must allow host proxy fallback"
+        );
+
+        // 2. Explicit All Direct suppresses host shell proxy env vars even in release mode.
+        fs::write(
+            dir_path.join("network-settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "global_mode": "direct",
+                "proxy_url": "",
+                "source_overrides": {
+                    "earthdata": "follow_global",
+                    "public_data": "follow_global",
+                    "gacos": "follow_global",
+                    "gee": "follow_global"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (explicit_direct, suppress_direct) =
+            resolve_subprocess_proxy_policy_for_app_data_dir(Some(&dir_path));
+        let _ = fs::remove_dir_all(&dir_path);
+        assert!(explicit_direct.is_none());
+        assert!(
+            suppress_direct,
+            "All Direct must suppress dead/blocked host shell proxy env vars"
+        );
+        let direct_entries = resolve_subprocess_proxy_env_entries(
+            explicit_direct.as_deref(),
+            suppress_direct,
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ],
+        );
+        let direct_map: std::collections::BTreeMap<String, String> =
+            direct_entries.into_iter().collect();
+        assert!(!direct_map.contains_key("HTTPS_PROXY"));
+        assert!(!direct_map.contains_key("HTTP_PROXY"));
+        assert_eq!(
+            direct_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
+
+        // 3. Authenticated HTTP and SOCKS5h proxy credentials are redacted from subprocess logs.
+        let raw_log = "ProxyError: tunnel failed via http://alice:s3cr3t@proxy.corp:8080 and socks5h://bob:p4ss@127.0.0.1:1080/path";
+        let redacted = redact_sensitive_text(raw_log);
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("s3cr3t"), "{redacted}");
+        assert!(!redacted.contains("bob"), "{redacted}");
+        assert!(!redacted.contains("p4ss"), "{redacted}");
+        assert!(
+            redacted.contains("http://[REDACTED]@proxy.corp:8080"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("socks5h://[REDACTED]@127.0.0.1:1080/path"),
+            "{redacted}"
         );
     }
 }

@@ -7193,7 +7193,10 @@ fn is_insar_diagnostic_wire_tool(tool_id: &str) -> bool {
     tool_id.starts_with("insar_")
         || tool_id.starts_with("hyp3_")
         || tool_id.starts_with("remote_compute_")
-        || matches!(tool_id, "ask_user_question" | "task_overview")
+        || matches!(
+            tool_id,
+            "propose_plan" | "ask_user_question" | "task_overview"
+        )
 }
 
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
@@ -16678,12 +16681,52 @@ where
         } else {
             let extension_tools = self.service.application_extension_tools();
             let mut all_tools = model_tools();
-            if !insar_diagnostic_focus {
-                add_plannable_extension_plan_steps(&mut all_tools, &extension_tools);
-            }
-            all_tools.extend(extension_tools);
             if insar_diagnostic_focus {
-                all_tools.retain(|tool| is_insar_diagnostic_wire_tool(&tool.name));
+                // Keep `propose_plan` with an InSAR-scoped `steps.items.anyOf`
+                // schema: clear generic download/GIS/MCP base steps first, then
+                // add only InSAR/HyP3/Remote-Compute extension plan steps so
+                // the wire payload stays lean while preserving `AgentPlanCard`
+                // approval for all InSAR side-effect workflows.
+                if let Some(plan) = all_tools
+                    .iter_mut()
+                    .find(|tool| tool.name == "propose_plan")
+                {
+                    if let Some(steps) = plan
+                        .parameters
+                        .pointer_mut("/properties/steps/items/anyOf")
+                        .and_then(Value::as_array_mut)
+                    {
+                        steps.retain(|step| {
+                            step.pointer("/properties/tool_id/enum/0")
+                                .and_then(Value::as_str)
+                                .is_some_and(|tid| {
+                                    tid.starts_with("insar_")
+                                        || tid.starts_with("hyp3_")
+                                        || tid.starts_with("remote_compute_")
+                                })
+                        });
+                    }
+                }
+                let scoped_extensions: Vec<ToolDescription> = extension_tools
+                    .iter()
+                    .filter(|tool| is_insar_diagnostic_wire_tool(&tool.name))
+                    .cloned()
+                    .collect();
+                add_plannable_extension_plan_steps(&mut all_tools, &scoped_extensions);
+                let plan_has_steps = all_tools
+                    .iter()
+                    .find(|tool| tool.name == "propose_plan")
+                    .and_then(|tool| tool.parameters.pointer("/properties/steps/items/anyOf"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| !steps.is_empty());
+                all_tools.extend(scoped_extensions);
+                all_tools.retain(|tool| {
+                    is_insar_diagnostic_wire_tool(&tool.name)
+                        && (tool.name != "propose_plan" || plan_has_steps)
+                });
+            } else {
+                add_plannable_extension_plan_steps(&mut all_tools, &extension_tools);
+                all_tools.extend(extension_tools);
             }
             all_tools
         };
