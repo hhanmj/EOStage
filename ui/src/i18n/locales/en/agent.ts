@@ -1011,6 +1011,7 @@ export const agent: Messages["agent"] = {
     logsToggleHide: "Hide logs",
     logsTruncated: "Logs truncated; full log at {path}",
     lineageBtn: "Lineage & Repro",
+    openInCodeRunnerBtn: "Open in Code Runner",
     drawerTitle: "Compute Lineage & Repro",
     drawerSubtitle: "Verify the SHA-256 lineage chain and export a standalone offline repro script.",
     chainVerified: "Chain Verified",
@@ -1129,6 +1130,10 @@ export const agent: Messages["agent"] = {
     layerRefreshedGoMap: "Map layer refreshed · View map",
     jsCloudGeeUnsupported: "Cloud GEE execution currently supports Python scripts only",
     readonlyUnregisteredNotice: "Read-only preview (script is not registered in a Workspace V2 Code Runner store)",
+    registerAndEnableEditingBtn: "Register & Enable Editing",
+    registeringScript: "Registering…",
+    registerScriptFailed: "Registration failed: {error}",
+    registerDisabledTruncated: "Preview truncated (> 1 MB); registration is disabled to avoid overwriting the full workspace file",
     historyUnavailableTooltip: "Version history and diff are available only for Workspace V2 registered scripts",
   },
   acp: {

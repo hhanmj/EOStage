@@ -2947,6 +2947,7 @@ fn run_desktop_with_application_service(
             compute_commands::compute_export_repro_script,
             compute_commands::compute_save_repro_script,
             code_runner_commands::code_runner_list_scripts,
+            code_runner_commands::code_runner_register_script,
             code_runner_commands::code_runner_get_script,
             code_runner_commands::code_runner_inspect_script,
             code_runner_commands::code_runner_inspect_inline_gee,

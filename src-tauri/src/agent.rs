@@ -99,7 +99,7 @@ fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
         && b[3] > b[1]
 }
 
-fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
+pub(crate) fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let bbox = if let Some(arr) = val.as_array() {
         if arr.len() != 4 {
@@ -131,6 +131,166 @@ fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
     } else {
         None
     }
+}
+
+pub(crate) fn upsert_geo_compute_script_in_code_runner(
+    ws_root: &Path,
+    policy: &insar_agent::local_files::WorkspacePathPolicy,
+    input: &insar_agent::geo_compute::GeoComputeInput,
+    mount_bindings: &[insar_agent::compute_target::MountBinding],
+    session_id: Option<&str>,
+    output: Option<&insar_agent::geo_compute::GeoComputeOutput>,
+) -> Option<insar_agent::script_artifact::ExecutableScriptArtifact> {
+    use insar_agent::geo_compute::sha256_hex;
+    use insar_agent::local_files::{classify_workspace_path, WorkspaceZone};
+    use insar_agent::script_artifact::{
+        validate_script_artifact, validate_script_rel_path_for_target, ExecutableScriptArtifact,
+        NetworkPolicy, ScriptComputeTarget, ScriptInputMount, ScriptOutputZoneW,
+        ScriptRevisionSource,
+    };
+
+    let raw_rel_path = output
+        .map(|o| o.script.rel_path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(input.script_rel_path.as_str());
+
+    let resolved_env_name = output
+        .map(|o| o.env_fingerprint.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            input
+                .env_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| crate::compute_local::resolve_workspace_conda_env(ws_root))
+        .unwrap_or_else(|| "auto".to_owned());
+
+    let target = ScriptComputeTarget::LocalPythonGeoCompute {
+        env_name: resolved_env_name,
+        network_policy: NetworkPolicy::Deny,
+    };
+    let norm_rel = validate_script_rel_path_for_target(raw_rel_path, &target).ok()?;
+
+    if std::fs::symlink_metadata(ws_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let script_abs = ws_root.join(&norm_rel);
+    if !script_abs.is_file()
+        || std::fs::symlink_metadata(&script_abs).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    if !matches!(
+        classify_workspace_path(&script_abs, policy),
+        Ok(WorkspaceZone::WritableScripts | WorkspaceZone::WritableScratch)
+    ) {
+        return None;
+    }
+
+    let code = std::fs::read_to_string(&script_abs).ok()?;
+    if code.trim().is_empty() || code.contains('\0') || code.len() > target.max_script_bytes() {
+        return None;
+    }
+
+    let store = crate::code_runner_store::CodeRunnerStore::from_workspace_root(ws_root);
+    let script_id =
+        crate::code_runner_commands::resolve_auto_script_id(&store, &input.workspace_id, &norm_rel);
+
+    let default_title = norm_rel
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&script_id)
+        .to_owned();
+    let sid_owned = session_id.unwrap_or("").trim().to_owned();
+    let selected_mounts: Vec<ScriptInputMount> = mount_bindings
+        .iter()
+        .filter(|m| input.input_mounts.is_empty() || input.input_mounts.contains(&m.alias))
+        .map(|m| ScriptInputMount {
+            mount_name: m.alias.clone(),
+            data_uri: m.uri.to_canonical_string(),
+            read_only: true,
+            expected_sha256: None,
+        })
+        .collect();
+    let timeout_sec = input.timeout_sec.clamp(5, 1800);
+
+    let (saved_art, saved_version) = match store.get_script(&script_id, None) {
+        Ok((mut existing_art, existing_snap, _, _))
+            if existing_art.zone_w_output.workspace_id == input.workspace_id =>
+        {
+            let next_sha = sha256_hex(code.as_bytes());
+            if existing_snap.script_sha256 == next_sha && existing_art.target == target {
+                (existing_art, existing_snap.version)
+            } else {
+                if !sid_owned.is_empty() {
+                    existing_art.session_id = sid_owned;
+                }
+                existing_art.target = target;
+                existing_art.script_rel_path = norm_rel;
+                existing_art.zone_r_inputs = selected_mounts;
+                existing_art.timeout_sec = timeout_sec;
+                validate_script_artifact(&existing_art).ok()?;
+                let (art, snap) = store
+                    .save_revision(
+                        existing_art,
+                        &code,
+                        ScriptRevisionSource::AgentGenerated,
+                        None,
+                    )
+                    .ok()?;
+                (art, snap.version)
+            }
+        }
+        _ => {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let artifact = ExecutableScriptArtifact {
+                schema_version: 1,
+                script_id: script_id.clone(),
+                title: default_title,
+                session_id: sid_owned,
+                origin_event_seq: None,
+                target,
+                script_rel_path: norm_rel,
+                current_version: 1,
+                parameters: Vec::new(),
+                zone_r_inputs: selected_mounts,
+                zone_w_output: ScriptOutputZoneW {
+                    workspace_id: input.workspace_id.clone(),
+                    output_rel_dir: format!("outputs/code_runs/{script_id}"),
+                    expected_layers: Vec::new(),
+                },
+                timeout_sec,
+                created_at_utc: now.clone(),
+                updated_at_utc: now,
+                last_run_id: None,
+                last_run_status: None,
+            };
+            validate_script_artifact(&artifact).ok()?;
+            let (art, snap) = store
+                .save_revision(artifact, &code, ScriptRevisionSource::AgentGenerated, None)
+                .ok()?;
+            (art, snap.version)
+        }
+    };
+
+    if let Some(out) = output {
+        let _ = store.record_run_result(
+            &saved_art.script_id,
+            saved_version,
+            &out.run_id,
+            out.status,
+            out.duration_ms,
+        );
+        if let Ok((refreshed_art, _, _, _)) = store.get_script(&saved_art.script_id, None) {
+            return Some(refreshed_art);
+        }
+    }
+    Some(saved_art)
 }
 
 const PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY: usize = 256;
@@ -4386,7 +4546,7 @@ impl DesktopGeeAgentService {
             obj.remove("_eostage_run_id");
             obj.remove("_eostage_approval_plan_id");
         }
-        let parsed: insar_agent::geo_compute::GeoComputeInput =
+        let mut parsed: insar_agent::geo_compute::GeoComputeInput =
             match serde_json::from_value(stripped) {
                 Ok(v) => v,
                 Err(err) => {
@@ -4459,6 +4619,12 @@ impl DesktopGeeAgentService {
             }
         }
         let ws_root_for_scrub = ws_root.clone();
+        let ws_root_for_store = ws_root.clone();
+        parsed.env_name = crate::compute_local::resolve_default_env_name(
+            &app_data_dir,
+            &ws_root,
+            parsed.env_name.as_deref(),
+        );
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
         let breaker_key = run_id.map(|rid| {
@@ -4498,12 +4664,53 @@ impl DesktopGeeAgentService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.upsert(key, breaker);
         }
+        let registered_artifact = upsert_geo_compute_script_in_code_runner(
+            &ws_root_for_store,
+            &policy,
+            &parsed,
+            &mount_bindings,
+            session_id,
+            exec_res.as_ref().ok(),
+        );
+        if let (Ok(ref out), Some(ref art)) = (&exec_res, &registered_artifact) {
+            if out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded {
+                let files: Vec<Value> = out
+                    .artifacts
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "rel_path": a.rel_path,
+                            "size_bytes": a.size_bytes,
+                            "kind": a.kind,
+                        })
+                    })
+                    .collect();
+                if let Some(ref rt) = self.insar_runtime {
+                    rt.emit(
+                        "code_runner:artifact_updated",
+                        json!({
+                            "run_id": out.run_id,
+                            "script_id": art.script_id,
+                            "workspace_id": out.workspace_id,
+                            "source_kind": "geo_compute",
+                            "lineage_entry_id": out.lineage_entry_id,
+                            "files": files,
+                            "layer_records": [],
+                            "artifact": art,
+                        }),
+                    );
+                }
+            }
+        }
         Ok(match exec_res {
             Ok(out) => {
                 let is_ok = out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded;
                 let mut val = serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("ok".to_owned(), json!(is_ok));
+                    if let Some(ref art) = registered_artifact {
+                        obj.insert("script_id".to_owned(), json!(art.script_id));
+                    }
                 }
                 // Strip local file:/// URIs and scrub absolute path tokens inline
                 // inside stdout/stderr so multi-line Python tracebacks survive
@@ -18371,5 +18578,116 @@ data: [DONE]
             unsafe_sanitized["physics_guard"]["findings"][0]["message"].as_str(),
             Some("[local]")
         );
+    }
+
+    #[test]
+    fn upsert_geo_compute_script_registers_on_success_and_failed_run_when_script_exists() {
+        let tmp = std::env::temp_dir().join(format!("eostage-agent-gc-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        std::fs::create_dir_all(ws_root.join("scripts")).unwrap();
+        let policy = insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(
+            ws_root.clone(),
+            Vec::new(),
+        );
+        let input = insar_agent::geo_compute::GeoComputeInput {
+            workspace_id: "ws-native".to_owned(),
+            script_rel_path: "scripts/compute_slope.py".to_owned(),
+            script_content: Some("print('slope')\n".to_owned()),
+            env_name: Some("geo-py311".to_owned()),
+            timeout_sec: 120,
+            ..Default::default()
+        };
+
+        // 1. Before script exists on disk (e.g. preflight blocked before write), must NOT register.
+        assert!(upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            None,
+        )
+        .is_none());
+
+        // 2. Write script to disk and simulate a failed run -> still registers so user can fix/re-run!
+        std::fs::write(
+            ws_root.join("scripts/compute_slope.py"),
+            "raise RuntimeError('boom')\n",
+        )
+        .unwrap();
+        let failed_out = insar_agent::geo_compute::GeoComputeOutput {
+            run_id: "gc_fail_1".to_owned(),
+            workspace_id: "ws-native".to_owned(),
+            target_id: "local".to_owned(),
+            status: insar_agent::geo_compute::GeoComputeStatus::Failed,
+            exit_code: 1,
+            duration_ms: 120,
+            script: insar_agent::geo_compute::GeoComputeScriptInfo {
+                rel_path: "scripts/compute_slope.py".to_owned(),
+                sha256: "abc".to_owned(),
+            },
+            env_fingerprint: insar_agent::compute_target::EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "geo-py311".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: Default::default(),
+            },
+            logs: insar_agent::geo_compute::GeoComputeLogs {
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                complete: true,
+                full_log_rel_path: None,
+            },
+            artifacts: Vec::new(),
+            lineage_entry_id: "lin_fail_1".to_owned(),
+            physics_guard: None,
+        };
+        let art_fail = upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            Some(&failed_out),
+        )
+        .expect("failed run with script on disk must register");
+        assert_eq!(art_fail.script_id, "compute_slope");
+        assert_eq!(art_fail.script_rel_path, "scripts/compute_slope.py");
+        assert_eq!(art_fail.current_version, 1);
+        assert_eq!(
+            art_fail.last_run_status,
+            Some(insar_agent::geo_compute::GeoComputeStatus::Failed)
+        );
+
+        // 3. Fix script and simulate succeeded run -> creates v2 and updates last_run_status.
+        std::fs::write(ws_root.join("scripts/compute_slope.py"), "print('ok')\n").unwrap();
+        let mut ok_out = failed_out;
+        ok_out.run_id = "gc_ok_2".to_owned();
+        ok_out.status = insar_agent::geo_compute::GeoComputeStatus::Succeeded;
+        ok_out.exit_code = 0;
+        let art_ok = upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            Some(&ok_out),
+        )
+        .expect("succeeded run must update revision");
+        assert_eq!(art_ok.script_id, "compute_slope");
+        assert_eq!(art_ok.current_version, 2);
+        assert_eq!(
+            art_ok.last_run_status,
+            Some(insar_agent::geo_compute::GeoComputeStatus::Succeeded)
+        );
+
+        let store = crate::code_runner_store::CodeRunnerStore::from_workspace_root(&ws_root);
+        let listed = store.list_scripts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].script_id, "compute_slope");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

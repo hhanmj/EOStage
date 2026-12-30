@@ -8,6 +8,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { GeoComputeCard, parseGeoComputeOutput } from "./compute/GeoComputeCard";
+import type { GeoComputeOutput } from "@/shell/api/workspaceComputeTypes";
 import { Bot, ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -196,6 +197,7 @@ export interface AgentToolGroupCardProps {
   onLocateOnMap?: (round: AgentToolRoundPayload) => void;
   onViewOnMap?: (round: AgentToolRoundPayload) => void;
   onOpenLineage?: (workspaceId: string, runId: string) => void;
+  onOpenGeoComputeInCodeRunner?: (output: GeoComputeOutput) => void;
 }
 
 export function AgentToolGroupCard({
@@ -212,6 +214,7 @@ export function AgentToolGroupCard({
   onLocateOnMap,
   onViewOnMap: _onViewOnMap,
   onOpenLineage,
+  onOpenGeoComputeInCodeRunner,
 }: AgentToolGroupCardProps) {
   const { t, locale } = useI18n();
   const [workStepsPrefs, setWorkStepsPrefsState] = useState(() => getWorkStepsPrefs());
@@ -830,6 +833,7 @@ export function AgentToolGroupCard({
                             <GeoComputeCard
                               output={geoComputeOutput}
                               onOpenLineage={onOpenLineage}
+                              onOpenInCodeRunner={onOpenGeoComputeInCodeRunner}
                             />
                           ) : (
                             <>
@@ -984,6 +988,7 @@ export function AgentToolGroupCard({
               key={`${out.workspace_id}:${out.run_id}`}
               output={out}
               onOpenLineage={onOpenLineage}
+              onOpenInCodeRunner={onOpenGeoComputeInCodeRunner}
             />
           ))}
         </div>

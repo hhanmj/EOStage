@@ -1004,6 +1004,7 @@ export const agent: Messages["agent"] = {
     logsToggleHide: "ログを隠す",
     logsTruncated: "ログは省略されました。完全版：{path}",
     lineageBtn: "来歴と再現スクリプト",
+    openInCodeRunnerBtn: "コードランナーで開く",
     drawerTitle: "計算来歴と再現",
     drawerSubtitle: "SHA-256 来歴チェーンを検証し、オフライン再現 Python スクリプトを出力します。",
     chainVerified: "来歴チェーン検証済み",
@@ -1122,6 +1123,10 @@ export const agent: Messages["agent"] = {
     layerRefreshedGoMap: "地図レイヤーを更新・地図へ",
     jsCloudGeeUnsupported: "GEE クラウド実行は現在 Python スクリプトのみ対応しています",
     readonlyUnregisteredNotice: "読み取り専用プレビュー（Workspace V2 コードランナー未登録スクリプト）",
+    registerAndEnableEditingBtn: "登録して編集を有効化",
+    registeringScript: "登録中…",
+    registerScriptFailed: "登録に失敗しました：{error}",
+    registerDisabledTruncated: "プレビューが省略されています（1 MB 超）。ワークスペースの元のファイルを上書きしないよう登録は無効です",
     historyUnavailableTooltip: "バージョン履歴と Diff 比較は Workspace V2 登録済みスクリプトでのみ利用できます",
   },
   acp: {

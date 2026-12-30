@@ -108,6 +108,35 @@ export function resolveWorkspaceRootDir(
   return parent || trimmed;
 }
 
+/**
+ * Resolves the originating workspace root directory for a `code_runner:artifact_updated`
+ * event without leaking the currently active workspace's root into another workspace's
+ * artifact when the user switches workspaces mid-run.
+ */
+export function resolveWorkspaceRootForCodeRunnerEvent(params: {
+  eventWorkspaceId: string;
+  activeWorkspaceId: string | null;
+  activeWorkspaceRootDir: string | null;
+  workspaceRootById: ReadonlyMap<string, string | null>;
+  registeredWorkspaceRootDir?: string | null;
+}): string | null {
+  const {
+    eventWorkspaceId,
+    activeWorkspaceId,
+    activeWorkspaceRootDir,
+    workspaceRootById,
+    registeredWorkspaceRootDir,
+  } = params;
+  if (registeredWorkspaceRootDir) return registeredWorkspaceRootDir;
+  if (workspaceRootById.has(eventWorkspaceId)) {
+    return workspaceRootById.get(eventWorkspaceId) ?? null;
+  }
+  if (activeWorkspaceId && eventWorkspaceId === activeWorkspaceId) {
+    return activeWorkspaceRootDir ?? null;
+  }
+  return null;
+}
+
 function resolveSpatialFilePath(relPath: string, workspaceRootDir?: string | null): string {
   const trimmed = relPath.trim();
   if (!trimmed || isAbsoluteFilePath(trimmed)) return trimmed;

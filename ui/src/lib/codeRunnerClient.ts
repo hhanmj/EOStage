@@ -7,6 +7,7 @@ import type {
   CodeRunnerGetScriptResponse,
   CodeRunnerInspectResponse,
   CodeRunnerLogChunkEvent,
+  CodeRunnerRegisterScriptRequest,
   CodeRunnerRollbackResponse,
   CodeRunnerStatusEvent,
   CodeRunnerVersionDiffResponse,
@@ -41,6 +42,9 @@ function invokeCodeRunner<T>(command: string, args: Record<string, unknown>): Pr
 
 export const codeRunnerListScripts = (workspaceId: string, sessionId?: string | null) =>
   invokeCodeRunner<ExecutableScriptArtifact[]>("code_runner_list_scripts", { workspaceId, sessionId: sessionId ?? null });
+
+export const codeRunnerRegisterScript = (payload: CodeRunnerRegisterScriptRequest) =>
+  invokeCodeRunner<CodeRunnerGetScriptResponse>("code_runner_register_script", { payload });
 
 export const codeRunnerGetScript = (workspaceId: string, scriptId: string, version?: number | null) =>
   invokeCodeRunner<CodeRunnerGetScriptResponse>("code_runner_get_script", { workspaceId, scriptId, version: version ?? null });
