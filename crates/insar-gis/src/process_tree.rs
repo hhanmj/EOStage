@@ -7,22 +7,25 @@
 //!   Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and reads
 //!   `PeakJobMemoryUsed` on completion.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 type LineCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 const MAX_CAPTURED_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessTreeOutcome {
     pub status_code: Option<i32>,
     pub cancelled: bool,
     pub timed_out: bool,
+    pub stalled: bool,
+    pub idle_duration_ms: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -210,27 +213,58 @@ impl Drop for WindowsJobGuard {
     }
 }
 
-fn read_stream_bounded<R: Read>(stream: R, on_line: Option<LineCallback>) -> Vec<u8> {
-    let mut reader = BufReader::new(stream);
+fn emit_pending_line(pending: &mut Vec<u8>, cb: &LineCallback) {
+    if pending.is_empty() {
+        return;
+    }
+    let decoded = String::from_utf8_lossy(pending);
+    let trimmed = decoded.trim_end_matches(['\r', '\n']);
+    if !trimmed.is_empty() {
+        cb(trimmed);
+    }
+    pending.clear();
+}
+
+fn read_stream_bounded<R: Read>(
+    mut stream: R,
+    on_line: Option<LineCallback>,
+    activity_tx: mpsc::Sender<Instant>,
+) -> Vec<u8> {
     let mut collected = Vec::new();
-    let mut line = String::new();
+    let mut pending_line = Vec::new();
+    let mut buf = [0u8; 4096];
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                if let Some(cb) = on_line.as_ref() {
+                    emit_pending_line(&mut pending_line, cb);
+                }
+                break;
+            }
+            Ok(n) => {
+                let _ = activity_tx.send(Instant::now());
+                let chunk = &buf[..n];
                 if collected.len() < MAX_CAPTURED_STREAM_BYTES {
-                    let take = (MAX_CAPTURED_STREAM_BYTES - collected.len()).min(line.len());
-                    collected.extend_from_slice(&line.as_bytes()[..take]);
+                    let take = (MAX_CAPTURED_STREAM_BYTES - collected.len()).min(n);
+                    collected.extend_from_slice(&chunk[..take]);
                 }
                 if let Some(cb) = on_line.as_ref() {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        cb(trimmed);
+                    for &byte in chunk {
+                        if byte == b'\n' {
+                            emit_pending_line(&mut pending_line, cb);
+                        } else if pending_line.len() < MAX_PENDING_LINE_BYTES {
+                            pending_line.push(byte);
+                        }
                     }
                 }
             }
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if let Some(cb) = on_line.as_ref() {
+                    emit_pending_line(&mut pending_line, cb);
+                }
+                break;
+            }
         }
     }
     collected
@@ -243,6 +277,20 @@ pub fn run_command_in_process_tree(
     command: &mut Command,
     controller: &ProcessTreeController,
     timeout: Duration,
+    on_line: Option<LineCallback>,
+) -> Result<ProcessTreeOutcome, String> {
+    run_command_in_process_tree_with_stall_timeout(command, controller, timeout, None, on_line)
+}
+
+/// Executes `command` inside an OS-managed process tree with streaming output
+/// callbacks, hard wall-clock `timeout`, optional non-blocking `stall_timeout`
+/// (reset on every stdout/stderr chunk received), and immediate process-tree
+/// termination on cancel, stall, or timeout.
+pub fn run_command_in_process_tree_with_stall_timeout(
+    command: &mut Command,
+    controller: &ProcessTreeController,
+    timeout: Duration,
+    stall_timeout: Option<Duration>,
     on_line: Option<LineCallback>,
 ) -> Result<ProcessTreeOutcome, String> {
     configure_platform_command(command);
@@ -285,19 +333,33 @@ pub fn run_command_in_process_tree(
 
     controller.set_target(Some(target.clone()));
 
+    let (activity_tx, activity_rx) = mpsc::channel::<Instant>();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let cb_out = on_line.clone();
     let cb_err = on_line;
-    let out_handle = stdout_pipe.map(|p| thread::spawn(move || read_stream_bounded(p, cb_out)));
-    let err_handle = stderr_pipe.map(|p| thread::spawn(move || read_stream_bounded(p, cb_err)));
+    let tx_out = activity_tx.clone();
+    let tx_err = activity_tx;
+    let out_handle =
+        stdout_pipe.map(|p| thread::spawn(move || read_stream_bounded(p, cb_out, tx_out)));
+    let err_handle =
+        stderr_pipe.map(|p| thread::spawn(move || read_stream_bounded(p, cb_err, tx_err)));
 
     let started = Instant::now();
+    let mut last_activity = started;
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut stalled = false;
+    let mut idle_duration_ms: Option<u64> = None;
     let mut exit_code: Option<i32> = None;
 
     loop {
+        while let Ok(ts) = activity_rx.try_recv() {
+            if ts > last_activity {
+                last_activity = ts;
+            }
+        }
+
         if controller.is_cancelled() {
             cancelled = true;
             terminate_target(&target, false);
@@ -320,12 +382,54 @@ pub fn run_command_in_process_tree(
             terminate_target(&target, true);
             break;
         }
+        if let Some(max_idle) = stall_timeout {
+            let idle = last_activity.elapsed();
+            if idle >= max_idle {
+                stalled = true;
+                idle_duration_ms = Some(idle.as_millis() as u64);
+                terminate_target(&target, false);
+                let _ = child.kill();
+                if let Ok(st) = child.wait() {
+                    exit_code = st.code();
+                }
+                #[cfg(unix)]
+                terminate_target(&target, true);
+                break;
+            }
+        }
         match child.try_wait() {
             Ok(Some(st)) => {
                 exit_code = st.code();
                 break;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Ok(None) => {
+                let mut wait = Duration::from_millis(25);
+                if let Some(rem) = timeout.checked_sub(started.elapsed()) {
+                    wait = wait.min(rem);
+                } else {
+                    wait = Duration::ZERO;
+                }
+                if let Some(max_idle) = stall_timeout {
+                    if let Some(rem_idle) = max_idle.checked_sub(last_activity.elapsed()) {
+                        wait = wait.min(rem_idle);
+                    } else {
+                        wait = Duration::ZERO;
+                    }
+                }
+                if !wait.is_zero() {
+                    match activity_rx.recv_timeout(wait) {
+                        Ok(ts) => {
+                            if ts > last_activity {
+                                last_activity = ts;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 controller.set_target(None);
                 return Err(format!("轮询处理子进程状态失败: {e}"));
@@ -335,7 +439,7 @@ pub fn run_command_in_process_tree(
 
     // Ensure no orphaned descendants outlive a normally exited parent on Unix
     #[cfg(unix)]
-    if !cancelled && !timed_out {
+    if !cancelled && !timed_out && !stalled {
         terminate_target(&target, true);
     }
 
@@ -355,6 +459,8 @@ pub fn run_command_in_process_tree(
         status_code: exit_code,
         cancelled,
         timed_out,
+        stalled,
+        idle_duration_ms,
         peak_memory_bytes,
         stdout,
         stderr,
@@ -435,5 +541,113 @@ mod tests {
             !alive,
             "descendant pid {child_pid} survived process tree cancellation"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stall_watchdog_terminates_silent_process_and_descendants_quickly() {
+        let marker =
+            std::env::temp_dir().join(format!("eostage-stall-proctree-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+
+        let script = format!(
+            "import subprocess, time, pathlib\n\
+             p = subprocess.Popen(['/bin/sleep', '60'])\n\
+             pathlib.Path(r'{}').write_text(str(p.pid))\n\
+             print('READY', flush=True)\n\
+             time.sleep(60)\n",
+            marker.display()
+        );
+        let python = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", &script]);
+
+        let ctrl = ProcessTreeController::new();
+        let t0 = Instant::now();
+        let res = run_command_in_process_tree_with_stall_timeout(
+            &mut cmd,
+            &ctrl,
+            Duration::from_secs(10),
+            Some(Duration::from_millis(250)),
+            None,
+        )
+        .expect("process tree run");
+        let elapsed = t0.elapsed();
+
+        assert!(res.stalled, "expected stalled=true, got {res:?}");
+        assert!(!res.cancelled, "expected cancelled=false");
+        assert!(!res.timed_out, "expected timed_out=false");
+        assert!(
+            res.idle_duration_ms.is_some_and(|ms| ms >= 200),
+            "expected idle_duration_ms >= 200, got {:?}",
+            res.idle_duration_ms
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stall watchdog should fire promptly, took {elapsed:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&res.stdout).contains("READY"),
+            "stdout before stall should be preserved"
+        );
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&marker) {
+            let _ = std::fs::remove_file(&marker);
+            if let Ok(child_pid) = raw_pid.trim().parse::<i32>() {
+                let mut alive = true;
+                for _ in 0..20 {
+                    let rc = unsafe { libc::kill(child_pid as libc::pid_t, 0) };
+                    if rc != 0 {
+                        alive = false;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    !alive,
+                    "descendant pid {child_pid} survived stall watchdog termination"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stall_watchdog_resets_clock_on_active_output() {
+        let script =
+            "import time\nfor i in range(5):\n    print(f'TICK_{i}', flush=True)\n    time.sleep(0.10)\n";
+        let python = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", script]);
+
+        let ctrl = ProcessTreeController::new();
+        let res = run_command_in_process_tree_with_stall_timeout(
+            &mut cmd,
+            &ctrl,
+            Duration::from_secs(10),
+            Some(Duration::from_millis(300)),
+            None,
+        )
+        .expect("process tree run");
+
+        assert!(
+            !res.stalled,
+            "active periodic output must reset the stall clock"
+        );
+        assert!(!res.timed_out);
+        assert!(!res.cancelled);
+        assert_eq!(res.status_code, Some(0));
+        let out = String::from_utf8_lossy(&res.stdout);
+        for i in 0..5 {
+            assert!(out.contains(&format!("TICK_{i}")), "missing TICK_{i}");
+        }
     }
 }

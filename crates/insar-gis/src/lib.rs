@@ -74,7 +74,10 @@ pub use optical_clip::{
     OpticalSceneFailureRecord, OpticalSceneInput, OpticalSourceKind, TestGeoTiffReadU16,
     OPTICAL_MOSAIC_MAX_SCENES,
 };
-pub use process_tree::{run_command_in_process_tree, ProcessTreeController, ProcessTreeOutcome};
+pub use process_tree::{
+    run_command_in_process_tree, run_command_in_process_tree_with_stall_timeout,
+    ProcessTreeController, ProcessTreeOutcome,
+};
 #[cfg(not(unix))]
 pub use stream_ops::NonUnixDirPublishLockGuard;
 pub use stream_ops::{

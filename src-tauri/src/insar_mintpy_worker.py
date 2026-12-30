@@ -16,12 +16,14 @@ import re
 import sys
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 FIXED_DBF_VECTOR_COLS = 7
 MAX_DBF_COLUMNS = 255
 MAX_DBF_EPOCH_COLS = MAX_DBF_COLUMNS - FIXED_DBF_VECTOR_COLS  # 248
+MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION = (1, 6, 1)
+LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 class WorkerError(Exception):
@@ -34,6 +36,247 @@ class WorkerError(Exception):
 
 def emit_json(payload: dict[str, Any]) -> None:
     print("EOSTAGE_JSON:" + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lstrip("vV")
+    match = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", cleaned)
+    if not match:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def format_numpy_downgrade_fix_command(conda_prefix: str | None = None) -> str:
+    prefix_raw = (conda_prefix or os.environ.get("CONDA_PREFIX") or "").strip()
+    if prefix_raw:
+        prefix_path = Path(prefix_raw)
+        if prefix_path.parent.name == "envs" and prefix_path.name:
+            return f'conda install -n {prefix_path.name} "numpy<2"'
+        return f'conda install -p "{prefix_raw}" "numpy<2"'
+    env_name = (os.environ.get("CONDA_DEFAULT_ENV") or "").strip()
+    if env_name:
+        return f'conda install -n {env_name} "numpy<2"'
+    return 'conda install -n <env> "numpy<2"'
+
+
+def configure_dask_worker_environment(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure MintPy and any Dask worker subprocesses inherit the isolated Conda environment."""
+    target = os.environ if env is None else env
+    target["PYTHONNOUSERSITE"] = "1"
+    target["PYTHONUNBUFFERED"] = "1"
+    target.pop("PYTHONPATH", None)
+    target.pop("PYTHONUSERBASE", None)
+
+    prefix_dirs: list[str] = []
+    py_exe = Path(sys.executable) if sys.executable else None
+    if py_exe is not None and py_exe.parent:
+        prefix_dirs.append(str(py_exe.parent))
+    conda_prefix = (target.get("CONDA_PREFIX") or "").strip()
+    if conda_prefix:
+        cp = Path(conda_prefix)
+        if os.name == "nt":
+            candidates = [cp, cp / "Library" / "bin", cp / "Scripts"]
+        else:
+            candidates = [cp / "bin"]
+        for cand in candidates:
+            cand_s = str(cand)
+            if cand_s not in prefix_dirs:
+                prefix_dirs.append(cand_s)
+
+    existing_path = target.get("PATH") or ""
+    path_entries = [p for p in existing_path.split(os.pathsep) if p]
+    merged_path: list[str] = []
+    for item in prefix_dirs + path_entries:
+        if item and item not in merged_path:
+            merged_path.append(item)
+    if merged_path:
+        target["PATH"] = os.pathsep.join(merged_path)
+
+    existing_no_proxy = target.get("NO_PROXY") or target.get("no_proxy") or ""
+    no_proxy_entries: list[str] = []
+    seen_lower: set[str] = set()
+    for part in existing_no_proxy.split(","):
+        item = part.strip()
+        if item and item.lower() not in seen_lower:
+            seen_lower.add(item.lower())
+            no_proxy_entries.append(item)
+    for host in LOOPBACK_NO_PROXY_HOSTS:
+        if host.lower() not in seen_lower:
+            seen_lower.add(host.lower())
+            no_proxy_entries.append(host)
+    merged_no_proxy = ",".join(no_proxy_entries)
+    target["NO_PROXY"] = merged_no_proxy
+    target["no_proxy"] = merged_no_proxy
+    return dict(target)
+
+
+def _is_numpy2_compat_exception(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    markers = (
+        "float_",
+        "string_",
+        "unicode_",
+        "numpy 2",
+        "numpy.dtype size changed",
+        "_array_api",
+        "compiled using numpy 1",
+        "np.inf",
+        "np.nan",
+    )
+    return isinstance(exc, (AttributeError, ImportError, ValueError, RuntimeError)) and any(
+        marker in msg for marker in markers
+    )
+
+
+def _default_mintpy_numpy2_compat_probe() -> None:
+    import mintpy  # noqa: F401
+    from mintpy.objects import cluster  # noqa: F401
+    from mintpy.utils import readfile  # noqa: F401
+
+    try:
+        import dask  # noqa: F401
+    except ModuleNotFoundError:
+        pass
+
+
+def check_mintpy_numpy_compatibility(
+    *,
+    numpy_version: str | None = None,
+    mintpy_version: str | None = None,
+    has_np_float_: bool | None = None,
+    compat_probe: Callable[[], None] | None = None,
+    conda_prefix: str | None = None,
+    require_mintpy: bool = False,
+) -> dict[str, Any]:
+    """Check NumPy 2.x compatibility before importing MintPy or spawning Dask workers."""
+    detected_numpy = numpy_version
+    detected_has_float_ = has_np_float_
+    live_probe_allowed = numpy_version is None and mintpy_version is None
+
+    if detected_numpy is None:
+        try:
+            import numpy as _np
+
+            detected_numpy = str(getattr(_np, "__version__", "") or "") or None
+            if detected_has_float_ is None:
+                detected_has_float_ = hasattr(_np, "float_")
+        except Exception:
+            detected_numpy = None
+
+    detected_mintpy = mintpy_version
+    mintpy_has_file = False
+    import_compat_error: str | None = None
+    if detected_mintpy is None:
+        try:
+            import importlib.metadata as _imeta
+
+            detected_mintpy = _imeta.version("mintpy")
+            mintpy_has_file = True
+        except Exception:
+            try:
+                import mintpy as _mintpy
+
+                detected_mintpy = str(getattr(_mintpy, "__version__", "") or "") or None
+                mintpy_has_file = bool(getattr(_mintpy, "__file__", None))
+            except Exception as exc:
+                if _is_numpy2_compat_exception(exc):
+                    import_compat_error = f"{type(exc).__name__}: {exc}"
+                detected_mintpy = None
+
+    fix_cmd = format_numpy_downgrade_fix_command(conda_prefix)
+    np_ver = parse_semver_tuple(detected_numpy)
+    mp_ver = parse_semver_tuple(detected_mintpy)
+
+    result: dict[str, Any] = {
+        "compatible": True,
+        "error_code": None,
+        "numpy_version": detected_numpy,
+        "mintpy_version": detected_mintpy,
+        "has_np_float_": detected_has_float_,
+        "fix_command": fix_cmd,
+        "reason": None,
+    }
+
+    if np_ver is None or np_ver[0] < 2:
+        return result
+
+    if import_compat_error is not None:
+        result["compatible"] = False
+        result["error_code"] = "MINTPY_NUMPY2_INCOMPATIBLE"
+        result["reason"] = (
+            f"Detected NumPy {detected_numpy} with MintPy {detected_mintpy or 'unknown'}: "
+            f"MintPy failed NumPy 2.x compatibility check ({import_compat_error}). "
+            f"Fix: {fix_cmd}"
+        )
+        return result
+
+    if detected_mintpy is None:
+        if not (require_mintpy and mintpy_has_file):
+            return result
+
+    if mp_ver is None or mp_ver < MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION:
+        float_note = " (np.float_ unavailable)" if detected_has_float_ is False else ""
+        result["compatible"] = False
+        result["error_code"] = "MINTPY_NUMPY2_INCOMPATIBLE"
+        result["reason"] = (
+            f"Detected NumPy {detected_numpy} (>= 2.0){float_note} with MintPy "
+            f"{detected_mintpy or 'unknown'} (verified NumPy 2.x support requires MintPy >= "
+            f"{'.'.join(str(v) for v in MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION)}). "
+            f"Fix: {fix_cmd}"
+        )
+        return result
+
+    probe_fn = compat_probe if compat_probe is not None else (_default_mintpy_numpy2_compat_probe if live_probe_allowed else None)
+    if probe_fn is not None:
+        try:
+            probe_fn()
+        except Exception as exc:
+            result["compatible"] = False
+            result["error_code"] = "MINTPY_NUMPY2_INCOMPATIBLE"
+            result["reason"] = (
+                f"Detected NumPy {detected_numpy} with MintPy {detected_mintpy}, "
+                f"but MintPy/Dask compatibility check failed ({type(exc).__name__}: {exc}). "
+                f"Fix: {fix_cmd}"
+            )
+            return result
+
+    return result
+
+
+def enforce_mintpy_numpy_compatibility(
+    *,
+    numpy_version: str | None = None,
+    mintpy_version: str | None = None,
+    has_np_float_: bool | None = None,
+    compat_probe: Callable[[], None] | None = None,
+    conda_prefix: str | None = None,
+    require_mintpy: bool = True,
+) -> dict[str, Any]:
+    report = check_mintpy_numpy_compatibility(
+        numpy_version=numpy_version,
+        mintpy_version=mintpy_version,
+        has_np_float_=has_np_float_,
+        compat_probe=compat_probe,
+        conda_prefix=conda_prefix,
+        require_mintpy=require_mintpy,
+    )
+    if not report["compatible"]:
+        raise WorkerError(
+            "MINTPY_NUMPY2_INCOMPATIBLE",
+            str(report.get("reason") or "NumPy 2.x is incompatible with the installed MintPy environment."),
+            {
+                "numpy_version": report.get("numpy_version"),
+                "mintpy_version": report.get("mintpy_version"),
+                "has_np_float_": report.get("has_np_float_"),
+                "fix_command": report.get("fix_command"),
+            },
+        )
+    return report
 
 
 def remove_appledouble_sidecars(root: Path) -> int:
@@ -391,6 +634,7 @@ def mode_probe(cfg: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             packages[label] = None
 
+    numpy_compat = check_mintpy_numpy_compatibility(require_mintpy=False)
     pairs = discover_hyp3_pairs(input_dir)
     if not pairs:
         nisar_files = discover_nisar_gunw_files(input_dir)
@@ -398,13 +642,27 @@ def mode_probe(cfg: dict[str, Any]) -> dict[str, Any]:
             geom = probe_nisar_gunw_stack(nisar_files)
             geom["packages"] = packages
             geom["python_version"] = sys.version.split()[0]
-            geom["mintpy_ready"] = bool(packages.get("mintpy") and packages.get("h5py") and packages.get("gdal"))
+            geom["numpy2_compatible"] = bool(numpy_compat["compatible"])
+            geom["numpy2_issue"] = None if numpy_compat["compatible"] else numpy_compat
+            geom["mintpy_ready"] = bool(
+                packages.get("mintpy")
+                and packages.get("h5py")
+                and packages.get("gdal")
+                and numpy_compat["compatible"]
+            )
             geom["shp_dbf_exceeds_255"] = (FIXED_DBF_VECTOR_COLS + geom["epoch_count"]) > MAX_DBF_COLUMNS
             return {"ok": True, "probe": geom}
     geom = analyze_pair_stack_geometry(pairs)
     geom["packages"] = packages
     geom["python_version"] = sys.version.split()[0]
-    geom["mintpy_ready"] = bool(packages.get("mintpy") and packages.get("h5py") and packages.get("gdal"))
+    geom["numpy2_compatible"] = bool(numpy_compat["compatible"])
+    geom["numpy2_issue"] = None if numpy_compat["compatible"] else numpy_compat
+    geom["mintpy_ready"] = bool(
+        packages.get("mintpy")
+        and packages.get("h5py")
+        and packages.get("gdal")
+        and numpy_compat["compatible"]
+    )
     geom["shp_dbf_exceeds_255"] = (FIXED_DBF_VECTOR_COLS + geom["epoch_count"]) > MAX_DBF_COLUMNS
     return {"ok": True, "probe": geom}
 
@@ -4006,6 +4264,9 @@ def _ensure_finite_height_reference_point_impl(
             if run_ref_step is not None:
                 run_ref_step(tmp_cfg)
             else:
+                configure_dask_worker_environment()
+                enforce_mintpy_numpy_compatibility(require_mintpy=True)
+
                 from mintpy.cli import smallbaselineApp
 
                 smallbaselineApp.main([str(tmp_cfg), "--dostep", "reference_point"])
@@ -4120,6 +4381,9 @@ def _mode_run_stage_impl(cfg: dict[str, Any]) -> dict[str, Any]:
             "timeseries_base_sha256": None,
             **nisar_res,
         }
+
+    configure_dask_worker_environment()
+    enforce_mintpy_numpy_compatibility(require_mintpy=True)
 
     from mintpy.cli import smallbaselineApp
 
@@ -9725,6 +9989,9 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        configure_dask_worker_environment()
+        if args.mode == "run_stage":
+            enforce_mintpy_numpy_compatibility(require_mintpy=True)
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
         handlers = {
             "probe": mode_probe,

@@ -1377,10 +1377,23 @@ fn compact_qgis_algorithms_json(raw: &str) -> Option<String> {
 
 fn redact_line_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
+    let mut redact_next_bearer = false;
     for word in line.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_end();
         let ws = &word[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();
+        if redact_next_bearer && !trimmed.is_empty() {
+            redact_next_bearer = false;
+            out.push_str("[REDACTED]");
+            out.push_str(ws);
+            continue;
+        }
+        if lower == "bearer" {
+            redact_next_bearer = true;
+            out.push_str(trimmed);
+            out.push_str(ws);
+            continue;
+        }
         if let Some(eq_idx) = trimmed.find('=') {
             let key = lower[..eq_idx].trim();
             if key.contains("secret")
@@ -4009,6 +4022,58 @@ fn resolve_conda_binary(prefix: &Path) -> Option<PathBuf> {
         .or_else(|| find_in_system_path(&["conda"]))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CondaGeoInstallSpecs {
+    pub conda_specs: &'static [&'static str],
+    pub pip_specs: Option<&'static [&'static str]>,
+    pub conda_only: bool,
+}
+
+pub(crate) fn conda_geo_package_install_specs(package_id: &str) -> Option<CondaGeoInstallSpecs> {
+    match package_id.trim().to_ascii_lowercase().as_str() {
+        "isce2" => Some(CondaGeoInstallSpecs {
+            conda_specs: &["isce2"],
+            pip_specs: None,
+            conda_only: true,
+        }),
+        "mintpy" => Some(CondaGeoInstallSpecs {
+            conda_specs: &["mintpy", "numpy<2"],
+            pip_specs: Some(&["mintpy", "numpy<2"]),
+            conda_only: false,
+        }),
+        "xdem" => Some(CondaGeoInstallSpecs {
+            conda_specs: &["xdem"],
+            pip_specs: Some(&["xdem"]),
+            conda_only: false,
+        }),
+        "pytmd" => Some(CondaGeoInstallSpecs {
+            conda_specs: &["pytmd"],
+            pip_specs: Some(&["pyTMD"]),
+            conda_only: false,
+        }),
+        "torchgeo" => Some(CondaGeoInstallSpecs {
+            conda_specs: &["torchgeo"],
+            pip_specs: Some(&["torchgeo"]),
+            conda_only: false,
+        }),
+        _ => None,
+    }
+}
+
+fn format_shell_display_specs(specs: &[&str]) -> String {
+    specs
+        .iter()
+        .map(|spec| {
+            if spec.contains('<') || spec.contains('>') || spec.contains(' ') {
+                format!("\"{spec}\"")
+            } else {
+                (*spec).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn install_conda_geo_package(
     runtime_root: &Path,
     app_data_dir: &Path,
@@ -4021,18 +4086,16 @@ pub fn install_conda_geo_package(
         );
     }
     let pkg = request.package_id.trim().to_ascii_lowercase();
-    let (conda_pkg, pip_pkg, conda_only) = match pkg.as_str() {
-        "isce2" => ("isce2", None, true),
-        "mintpy" => ("mintpy", Some("mintpy"), false),
-        "xdem" => ("xdem", Some("xdem"), false),
-        "pytmd" => ("pytmd", Some("pyTMD"), false),
-        "torchgeo" => ("torchgeo", Some("torchgeo"), false),
-        _ => {
-            return Err(format!(
-                "CONDA_UNSUPPORTED_GEO_PACKAGE: 仅允许安装白名单地学科学包 (isce2 / mintpy / xdem / pytmd / torchgeo)，收到 '{}'",
-                request.package_id
-            ));
-        }
+    let Some(CondaGeoInstallSpecs {
+        conda_specs,
+        pip_specs,
+        conda_only,
+    }) = conda_geo_package_install_specs(&pkg)
+    else {
+        return Err(format!(
+            "CONDA_UNSUPPORTED_GEO_PACKAGE: 仅允许安装白名单地学科学包 (isce2 / mintpy / xdem / pytmd / torchgeo)，收到 '{}'",
+            request.package_id
+        ));
     };
 
     let report = inspect_external_gis_toolchains(runtime_root, app_data_dir, false)?;
@@ -4042,20 +4105,21 @@ pub fn install_conda_geo_package(
 
     let env_kind = detect_python_env_kind(prefix);
     if matches!(env_kind, "venv" | "uv") {
-        let pip_target = pip_pkg.unwrap_or(conda_pkg);
+        let pip_target_display = format_shell_display_specs(pip_specs.unwrap_or(conda_specs));
+        let conda_target_display = format_shell_display_specs(conda_specs);
         return if conda_only {
             Err(format!(
-                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 {env_kind} 虚拟环境，无法安装原生 C++/Fortran 模块 {conda_pkg}，请改用 Conda / Miniforge 环境。",
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 {env_kind} 虚拟环境，无法安装原生 C++/Fortran 模块 {conda_target_display}，请改用 Conda / Miniforge 环境。",
                 env_info.name
             ))
         } else if env_kind == "uv" {
             Err(format!(
-                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 uv 虚拟环境，不支持 conda install。请在终端运行：uv pip install --python \"{}\" {pip_target}",
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 uv 虚拟环境，不支持 conda install。请在终端运行：uv pip install --python \"{}\" {pip_target_display}",
                 env_info.name, env_info.python_path
             ))
         } else {
             Err(format!(
-                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 Python venv 虚拟环境，不支持 conda install。请在终端运行：\"{}\" -m pip install {pip_target}",
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 Python venv 虚拟环境，不支持 conda install。请在终端运行：\"{}\" -m pip install {pip_target_display}",
                 env_info.name, env_info.python_path
             ))
         };
@@ -4064,8 +4128,9 @@ pub fn install_conda_geo_package(
     let resolved_conda = resolve_conda_binary(prefix);
 
     let (mut cmd, preview) = if let Some(conda_exe) = resolved_conda {
+        let conda_display = format_shell_display_specs(conda_specs);
         let preview_str = format!(
-            "conda install -y -p {} -c conda-forge {conda_pkg}",
+            "conda install -y -p {} -c conda-forge {conda_display}",
             env_info.env_prefix
         );
         let mut c = Command::new(&conda_exe);
@@ -4078,17 +4143,19 @@ pub fn install_conda_geo_package(
             &env_info.env_prefix,
             "-c",
             "conda-forge",
-            conda_pkg,
         ]);
+        c.args(conda_specs);
         (c, preview_str)
     } else if !conda_only {
-        let pip_target = pip_pkg.unwrap_or(conda_pkg);
-        let preview_str = format!("{} -m pip install {pip_target}", env_info.python_path);
+        let pip_targets = pip_specs.unwrap_or(conda_specs);
+        let pip_display = format_shell_display_specs(pip_targets);
+        let preview_str = format!("{} -m pip install {pip_display}", env_info.python_path);
         let mut c = Command::new(exe);
         apply_sanitized_subprocess_env(&mut c, Some(exe));
         apply_subprocess_network_proxy_env(&mut c, Some(app_data_dir));
         prepend_conda_env_path(&mut c, prefix);
-        c.args(["-m", "pip", "install", pip_target]);
+        c.args(["-m", "pip", "install"]);
+        c.args(pip_targets);
         (c, preview_str)
     } else {
         return Err(
@@ -5698,6 +5765,7 @@ exit 2
         .expect_err("conda install must refuse plain venv");
         assert!(venv_err.contains("CONDA_VENV_NOT_SUPPORTED"), "{venv_err}");
         assert!(venv_err.contains("pip install mintpy"), "{venv_err}");
+        assert!(venv_err.contains("\"numpy<2\""), "{venv_err}");
 
         // Installing via conda on a uv venv must be rejected with uv pip guidance.
         let uv_err = install_conda_geo_package(
@@ -5712,6 +5780,12 @@ exit 2
         .expect_err("conda install must refuse uv venv");
         assert!(uv_err.contains("CONDA_VENV_NOT_SUPPORTED"), "{uv_err}");
         assert!(uv_err.contains("uv pip install"), "{uv_err}");
+        assert!(uv_err.contains("\"numpy<2\""), "{uv_err}");
+
+        let specs = conda_geo_package_install_specs("mintpy").expect("mintpy install specs");
+        assert!(!specs.conda_only);
+        assert_eq!(specs.conda_specs, &["mintpy", "numpy<2"]);
+        assert_eq!(specs.pip_specs, Some(&["mintpy", "numpy<2"][..]));
 
         // P1-3: Untrusted cwd/.venv must NEVER be auto-discovered.
         let untrusted_ws = dir.path().join("untrusted_cwd_ws");
