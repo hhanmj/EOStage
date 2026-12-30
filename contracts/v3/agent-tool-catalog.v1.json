@@ -2609,6 +2609,81 @@
      }
     ]
    }
+  },
+  {
+   "tool_id": "open_science_discover",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Keyless federated discovery across DataCite, Zenodo, Figshare, STAC Index, CKAN spatial portals, Our World in Data (OWID), ArcGIS FeatureServer NTAD layers, and Curated Geoscience Picks (PANGAEA/BODC/FAO); paginated up to 100 hits per source."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "downloading files or mutating local workspace directories during discovery",
+      "redirect_to": "propose_plan",
+      "reason": "Use open_science_materialize via propose_plan to save files into the workspace"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "open_science_query_vector",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Bounded read-only ArcGIS FeatureServer /query?f=geojson preview (<= 10 pages, <= 5000 features, <= 250000 vertices, <= 32 MiB total); returns counts, bbox, truncation status, and sample feature properties without writing to disk."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "persisting GeoJSON vectors to disk or querying unrestricted nationwide extents (> 25 deg^2 without where_clause/max_features)",
+      "redirect_to": "propose_plan",
+      "reason": "Use open_science_materialize with approval to persist GeoJSON into downloads/open_science/arcgis/"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "open_science_materialize",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Always requires persisted plan approval bound to session_id/run_id; writes atomically inside <workspace_root>/downloads/open_science/ with SSRF DNS/IP pinning, 512 MiB cap, and OWID CSV + .meta.json provenance sidecar pairing."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing outside <workspace_root>/downloads/open_science/ or fetching private/loopback URLs without persisted approval",
+      "redirect_to": "unsupported",
+      "code": "OPEN_SCIENCE_BLOCKED_URL"
+     }
+    ]
+   }
   }
  ],
  "remote_mcp_default_boundaries": {

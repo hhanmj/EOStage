@@ -1,7 +1,8 @@
 /**
  * OpenScienceDiscoveryPanel.tsx
- * Federated Open Science discovery panel (DataCite / Zenodo / Figshare / STAC Index)
- * rendered inside DataSourceCatalogModal's "Open Science" tab.
+ * Federated Open Science discovery panel (DataCite / Zenodo / Figshare / STAC Index /
+ * Data.gov CKAN / OWID / NTAD ArcGIS / Curated Geoscience Picks) rendered inside
+ * DataSourceCatalogModal's "Open Science" tab.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -17,6 +18,8 @@ import {
   FolderOpen,
   Globe,
   AlertCircle,
+  AlertTriangle,
+  Layers,
   Loader2,
   RefreshCw,
   MapPin,
@@ -28,10 +31,17 @@ import { openExternalUrl, revealLocalFile, type Bbox } from "@/lib/bridge";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { explainMessageKey } from "@/shell/api/errorExplanations";
 import {
+  registerLayer,
+} from "@/lib/mapLayers/mapLayerRegistry";
+import type { MapLayerInput, MapLayerRecord, MapWorkspaceId } from "@/lib/mapLayers/types";
+import {
   downloadOpenScienceFileToWorkspace,
+  downloadOwidToWorkspace,
   listStacIndexCatalogs,
+  queryArcgisLayer,
   resolveOpenScienceRepoFiles,
   searchOpenScienceDatasets,
+  type ArcgisLayerQueryResult,
   type OpenScienceBbox,
   type OpenScienceDatasetHit,
   type OpenScienceDownloadFileResult,
@@ -39,6 +49,7 @@ import {
   type OpenScienceInvoker,
   type OpenScienceSearchResponse,
   type OpenScienceSource,
+  type OwidMaterializedResult,
 } from "@/lib/openScienceBridge";
 
 const ALL_OPEN_SCIENCE_SOURCES: readonly OpenScienceSource[] = [
@@ -46,14 +57,60 @@ const ALL_OPEN_SCIENCE_SOURCES: readonly OpenScienceSource[] = [
   "zenodo",
   "figshare",
   "stac_index",
+  "ckan",
+  "owid",
+  "arcgis_feature",
+  "curated_picks",
 ];
+
+const DEFAULT_OPEN_SCIENCE_SOURCES: readonly OpenScienceSource[] = [
+  "datacite",
+  "zenodo",
+  "figshare",
+  "stac_index",
+  "curated_picks",
+];
+
+const RESOURCE_FORMAT_FILTERS = [
+  "GEOJSON",
+  "CSV",
+  "GEOTIFF",
+  "SHAPEFILE",
+  "PARQUET",
+  "NETCDF",
+] as const;
 
 const SOURCE_LABELS: Record<OpenScienceSource, string> = {
   datacite: "DataCite",
   zenodo: "Zenodo",
   figshare: "Figshare",
   stac_index: "STAC Index",
+  ckan: "Data.gov / CKAN",
+  owid: "OWID",
+  arcgis_feature: "NTAD / ArcGIS",
+  curated_picks: "Curated Picks",
 };
+
+function shortOverlayHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function extractOwidSlug(hit: OpenScienceDatasetHit): string | null {
+  if (hit.source !== "owid") return null;
+  const stripped = hit.id.replace(/^owid:/i, "").trim();
+  return /^[a-z0-9][a-z0-9-]*$/.test(stripped) ? stripped : null;
+}
+
+function extractArcgisLayerId(hit: OpenScienceDatasetHit): string | null {
+  if (hit.source !== "arcgis_feature") return null;
+  const candidate = (hit.portal_id ?? hit.id.replace(/^arcgis:/i, "")).trim();
+  return candidate.length > 0 ? candidate : null;
+}
 
 function formatByteSize(bytes: number | null | undefined): string | null {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return null;
@@ -183,7 +240,9 @@ export function normalizeOpenScienceResolveTarget(hit: OpenScienceDatasetHit): s
     }
   }
   const rawId = (hit.id ?? "").trim();
-  const stripped = rawId.replace(/^(?:zenodo|figshare|datacite|stac_index):/i, "").trim();
+  const stripped = rawId
+    .replace(/^(?:zenodo|figshare|datacite|stac_index|ckan|owid|arcgis|curated_picks):/i, "")
+    .trim();
   return stripped || safeUrl || rawId;
 }
 
@@ -201,23 +260,39 @@ function toOpenScienceBbox(bbox?: Bbox | null): OpenScienceBbox | undefined {
   return [west, south, east, north];
 }
 
+export type OpenScienceRegisterLayerFn = (
+  workspaceId: MapWorkspaceId,
+  input: MapLayerInput,
+  options?: {
+    autoZoom?: boolean;
+    placeOnTop?: boolean;
+    preserveExistingStyle?: boolean;
+    zoomNonce?: number;
+  },
+) => MapLayerRecord;
+
 export interface OpenScienceDiscoveryPanelProps {
   initialQuery?: string;
   workingBbox?: Bbox | null;
   invoker?: OpenScienceInvoker;
+  mapWorkspaceId?: MapWorkspaceId;
+  onRegisterLayer?: OpenScienceRegisterLayerFn;
 }
 
 export function OpenScienceDiscoveryPanel({
   initialQuery = "",
   workingBbox,
   invoker,
+  mapWorkspaceId = "manual",
+  onRegisterLayer = registerLayer,
 }: OpenScienceDiscoveryPanelProps) {
   const { t } = useI18n();
 
   const [query, setQuery] = useState(initialQuery);
   const [selectedSources, setSelectedSources] = useState<OpenScienceSource[]>([
-    ...ALL_OPEN_SCIENCE_SOURCES,
+    ...DEFAULT_OPEN_SCIENCE_SOURCES,
   ]);
+  const [selectedFormats, setSelectedFormats] = useState<string[]>([]);
   const [useAoiBbox, setUseAoiBbox] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -236,6 +311,14 @@ export function OpenScienceDiscoveryPanel({
     Record<string, OpenScienceDownloadFileResult>
   >({});
   const [downloadErrorByKey, setDownloadErrorByKey] = useState<Record<string, string>>({});
+  const [owidSavingIds, setOwidSavingIds] = useState<Record<string, boolean>>({});
+  const [owidSavedById, setOwidSavedById] = useState<Record<string, OwidMaterializedResult>>({});
+  const [owidErrorById, setOwidErrorById] = useState<Record<string, string>>({});
+  const [arcgisOverlayLoadingIds, setArcgisOverlayLoadingIds] = useState<Record<string, boolean>>({});
+  const [arcgisOverlayById, setArcgisOverlayById] = useState<
+    Record<string, ArcgisLayerQueryResult>
+  >({});
+  const [arcgisOverlayErrorById, setArcgisOverlayErrorById] = useState<Record<string, string>>({});
   const [copiedDoiId, setCopiedDoiId] = useState<string | null>(null);
 
   const isMountedRef = useRef(true);
@@ -244,8 +327,21 @@ export function OpenScienceDiscoveryPanel({
   const copyTimerRef = useRef<number | null>(null);
   const loadingFilesIdsRef = useRef<Record<string, boolean>>({});
   const downloadingFileKeysRef = useRef<Record<string, boolean>>({});
+  const owidSavingIdsRef = useRef<Record<string, boolean>>({});
+  const arcgisOverlayLoadingIdsRef = useRef<Record<string, boolean>>({});
   const lastAutoQueryRef = useRef<string>("");
   const validBbox = toOpenScienceBbox(workingBbox);
+
+  const getSourceLabel = useCallback(
+    (source: OpenScienceSource | string): string => {
+      if (source === "ckan") return t("panels.catalogModal.openScienceSourceCkan");
+      if (source === "owid") return t("panels.catalogModal.openScienceSourceOwid");
+      if (source === "arcgis_feature") return t("panels.catalogModal.openScienceSourceArcgis");
+      if (source === "curated_picks") return t("panels.catalogModal.openScienceSourceCurated");
+      return SOURCE_LABELS[source as OpenScienceSource] ?? source;
+    },
+    [t],
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -268,14 +364,27 @@ export function OpenScienceDiscoveryPanel({
     downloadingFileKeysRef.current = {};
     setDownloadedFilesByKey({});
     setDownloadErrorByKey({});
+    setOwidSavingIds({});
+    owidSavingIdsRef.current = {};
+    setOwidSavedById({});
+    setOwidErrorById({});
+    setArcgisOverlayLoadingIds({});
+    arcgisOverlayLoadingIdsRef.current = {};
+    setArcgisOverlayById({});
+    setArcgisOverlayErrorById({});
   }, []);
 
   const runSearch = useCallback(
-    async (overrideQuery?: string, overrideSources?: OpenScienceSource[]) => {
+    async (
+      overrideQuery?: string,
+      overrideSources?: OpenScienceSource[],
+      overrideFormats?: string[],
+    ) => {
       const q = (overrideQuery ?? query).trim();
       const srcs = overrideSources ?? selectedSources;
+      const fmts = overrideFormats ?? selectedFormats;
       const bboxParam = useAoiBbox ? validBbox : undefined;
-      if (!q && !bboxParam) return;
+      if (!q && !bboxParam && fmts.length === 0) return;
       if (srcs.length === 0) return;
 
       const seq = ++searchSeqRef.current;
@@ -290,6 +399,7 @@ export function OpenScienceDiscoveryPanel({
             query: q,
             sources: srcs,
             bbox: bboxParam,
+            ...(fmts.length > 0 ? { resource_formats: fmts } : {}),
             page: 1,
             page_size: 20,
           },
@@ -307,7 +417,15 @@ export function OpenScienceDiscoveryPanel({
         }
       }
     },
-    [invoker, query, resetPerHitTransientState, selectedSources, useAoiBbox, validBbox]
+    [
+      invoker,
+      query,
+      resetPerHitTransientState,
+      selectedFormats,
+      selectedSources,
+      useAoiBbox,
+      validBbox,
+    ]
   );
 
   const handleBrowseStacIndex = useCallback(async () => {
@@ -349,6 +467,12 @@ export function OpenScienceDiscoveryPanel({
       }
       return [...prev, src];
     });
+  };
+
+  const toggleFormatFilter = (fmt: string) => {
+    setSelectedFormats((prev) =>
+      prev.includes(fmt) ? prev.filter((f) => f !== fmt) : [...prev, fmt],
+    );
   };
 
   const handleToggleFiles = async (hit: OpenScienceDatasetHit) => {
@@ -461,7 +585,114 @@ export function OpenScienceDiscoveryPanel({
     }
   };
 
-  const canSubmit = (query.trim().length > 0 || (useAoiBbox && Boolean(validBbox))) && !loading;
+  const handleMaterializeOwid = async (hit: OpenScienceDatasetHit, slug: string) => {
+    if (owidSavingIdsRef.current[hit.id]) return;
+    const gen = fileResolveGenRef.current;
+    owidSavingIdsRef.current[hit.id] = true;
+    setOwidSavingIds((prev) => ({ ...prev, [hit.id]: true }));
+    setOwidErrorById((prev) => {
+      const next = { ...prev };
+      delete next[hit.id];
+      return next;
+    });
+    try {
+      const saved = await downloadOwidToWorkspace(slug, undefined, invoker);
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setOwidSavedById((prev) => ({ ...prev, [hit.id]: saved }));
+    } catch (err) {
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setOwidErrorById((prev) => ({ ...prev, [hit.id]: formatOpenScienceError(err) }));
+    } finally {
+      if (gen === fileResolveGenRef.current) {
+        delete owidSavingIdsRef.current[hit.id];
+        if (isMountedRef.current) {
+          setOwidSavingIds((prev) => ({ ...prev, [hit.id]: false }));
+        }
+      }
+    }
+  };
+
+  const handleOverlayArcgisLayer = async (hit: OpenScienceDatasetHit, layerId: string) => {
+    if (!validBbox || arcgisOverlayLoadingIdsRef.current[hit.id]) return;
+    const gen = fileResolveGenRef.current;
+    arcgisOverlayLoadingIdsRef.current[hit.id] = true;
+    setArcgisOverlayLoadingIds((prev) => ({ ...prev, [hit.id]: true }));
+    setArcgisOverlayErrorById((prev) => {
+      const next = { ...prev };
+      delete next[hit.id];
+      return next;
+    });
+    try {
+      const res = await queryArcgisLayer(
+        {
+          layer_id: layerId,
+          bbox: validBbox,
+          save_to_workspace: true,
+        },
+        invoker,
+      );
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      const hash = shortOverlayHash(`${res.layer_id}:${validBbox.join(",")}`);
+      const color = res.default_style?.color || "#38bdf8";
+      onRegisterLayer(
+        mapWorkspaceId,
+        {
+          id: `os-arcgis:${res.layer_id}:${hash}`,
+          sourceKind: "catalog_overlay",
+          renderKind: "vector_geojson",
+          anchorSlot: "vector_top",
+          title: res.display_name || hit.title,
+          subtitle: res.publisher || hit.publisher || undefined,
+          bbox: validBbox,
+          renderSpec: {
+            renderKind: "vector_geojson",
+            data: res.feature_collection,
+            featureCount: res.feature_count,
+          },
+          style: {
+            opacity: 1,
+            visible: true,
+            vectorStrokeColor: color,
+            vectorStrokeWidth: res.default_style?.width ?? 2,
+            vectorFillColor: color,
+            vectorPointRadius: res.default_style?.radius ?? 4,
+          },
+          provenance: {
+            datasetId: res.layer_id,
+            localPath: res.workspace_relative_path ?? null,
+          },
+          metadata: {
+            source: "arcgis_feature",
+            layerId: res.layer_id,
+            featureCount: res.feature_count,
+            vertexCount: res.vertex_count,
+            truncated: res.truncated,
+            truncationReason: res.truncation_reason ?? null,
+            attribution: res.publisher,
+            workspaceRelativePath: res.workspace_relative_path ?? null,
+          },
+        },
+        { autoZoom: false, placeOnTop: true },
+      );
+      setArcgisOverlayById((prev) => ({ ...prev, [hit.id]: res }));
+    } catch (err) {
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setArcgisOverlayErrorById((prev) => ({ ...prev, [hit.id]: formatOpenScienceError(err) }));
+    } finally {
+      if (gen === fileResolveGenRef.current) {
+        delete arcgisOverlayLoadingIdsRef.current[hit.id];
+        if (isMountedRef.current) {
+          setArcgisOverlayLoadingIds((prev) => ({ ...prev, [hit.id]: false }));
+        }
+      }
+    }
+  };
+
+  const canSubmit =
+    (query.trim().length > 0 ||
+      (useAoiBbox && Boolean(validBbox)) ||
+      selectedFormats.length > 0) &&
+    !loading;
 
   return (
     <div
@@ -507,7 +738,7 @@ export function OpenScienceDiscoveryPanel({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                   e.stopPropagation();
                 }
               }}
@@ -546,7 +777,7 @@ export function OpenScienceDiscoveryPanel({
                       : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
                   )}
                 >
-                  {SOURCE_LABELS[src]}
+                  {getSourceLabel(src)}
                 </button>
               );
             })}
@@ -576,6 +807,36 @@ export function OpenScienceDiscoveryPanel({
           </button>
         </div>
 
+        {/* Resource Format Filter Chips */}
+        <div
+          data-testid="open-science-format-filters"
+          className="flex flex-wrap items-center gap-1.5 text-xs"
+        >
+          <span className="text-xs text-sp-text-muted shrink-0">
+            {t("panels.catalogModal.openScienceFormatFilterLabel")}:
+          </span>
+          {RESOURCE_FORMAT_FILTERS.map((fmt) => {
+            const active = selectedFormats.includes(fmt);
+            return (
+              <button
+                key={fmt}
+                type="button"
+                data-testid={`open-science-format-chip-${fmt}`}
+                aria-pressed={active}
+                onClick={() => toggleFormatFilter(fmt)}
+                className={cn(
+                  "h-6 px-2 text-xs rounded-full border transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                  active
+                    ? "bg-sp-selected border-sp-text text-sp-text font-medium"
+                    : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                )}
+              >
+                {fmt}
+              </button>
+            );
+          })}
+        </div>
+
         {/* Per-source status strip */}
         {response && response.per_source_status.length > 0 && (
           <div
@@ -596,11 +857,11 @@ export function OpenScienceDiscoveryPanel({
                 >
                   {st.ok
                     ? t("panels.catalogModal.openScienceSourceOk", {
-                        name: SOURCE_LABELS[st.source],
+                        name: getSourceLabel(st.source),
                         count: st.hit_count,
                       })
                     : t("panels.catalogModal.openScienceSourceFailed", {
-                        name: SOURCE_LABELS[st.source],
+                        name: getSourceLabel(st.source),
                       })}
                 </span>
               ))}
@@ -700,7 +961,15 @@ export function OpenScienceDiscoveryPanel({
               ? t("panels.catalogModal.openScienceCopiedDoi")
               : t("panels.catalogModal.openScienceCopyDoi");
 
-            const sourceLabel = SOURCE_LABELS[hit.source];
+            const sourceLabel = getSourceLabel(hit.source);
+            const owidSlug = extractOwidSlug(hit);
+            const arcgisLayerId = extractArcgisLayerId(hit);
+            const isOwidSaving = Boolean(owidSavingIds[hit.id]);
+            const owidSaved = owidSavedById[hit.id];
+            const owidErr = owidErrorById[hit.id];
+            const isArcgisOverlaying = Boolean(arcgisOverlayLoadingIds[hit.id]);
+            const arcgisOverlayRes = arcgisOverlayById[hit.id];
+            const arcgisOverlayErr = arcgisOverlayErrorById[hit.id];
             const trimmedPublisher = hit.publisher?.trim() ?? "";
             const showPublisher =
               trimmedPublisher.length > 0 &&
@@ -744,6 +1013,15 @@ export function OpenScienceDiscoveryPanel({
                           {hit.vertical_datum}
                         </span>
                       )}
+                      {typeof hit.overlap_ratio === "number" &&
+                        Number.isFinite(hit.overlap_ratio) &&
+                        hit.overlap_ratio > 0 && (
+                          <span className="px-1.5 py-0.5 rounded border border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary tabular-nums">
+                            {t("panels.catalogModal.openScienceOverlapBadge", {
+                              pct: Math.round(Math.min(1, Math.max(0, hit.overlap_ratio)) * 100),
+                            })}
+                          </span>
+                        )}
                     </div>
                     <div className="text-xs font-semibold text-sp-text leading-snug break-words">
                       {hit.title}
@@ -769,6 +1047,22 @@ export function OpenScienceDiscoveryPanel({
                   <p className="text-xs text-sp-text-secondary m-0 line-clamp-2 leading-relaxed">
                     {hit.description}
                   </p>
+                )}
+
+                {hit.units && hit.units.length > 0 && (
+                  <div className="text-xs text-sp-text-muted">
+                    {t("panels.catalogModal.openScienceUnitsLabel", {
+                      units: hit.units.join(", "),
+                    })}
+                  </div>
+                )}
+
+                {hit.citation_text && (
+                  <div className="text-xs text-sp-text-muted line-clamp-2">
+                    {t("panels.catalogModal.openScienceCitationLabel", {
+                      citation: hit.citation_text,
+                    })}
+                  </div>
                 )}
 
                 {/* Metadata + Actions Row */}
@@ -802,27 +1096,164 @@ export function OpenScienceDiscoveryPanel({
                     )}
                   </div>
 
-                  {canResolveFiles && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {owidSlug && (
+                      <button
+                        type="button"
+                        data-testid={`open-science-owid-materialize-${hit.id}`}
+                        disabled={isOwidSaving}
+                        onClick={() => void handleMaterializeOwid(hit, owidSlug)}
+                        className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:bg-sp-selected hover:text-sp-text disabled:opacity-50 cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                      >
+                        {isOwidSaving ? (
+                          <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                        ) : (
+                          <Download className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          {isOwidSaving
+                            ? t("panels.catalogModal.openScienceOwidSavingBtn")
+                            : t("panels.catalogModal.openScienceOwidSaveBtn")}
+                        </span>
+                      </button>
+                    )}
+
+                    {arcgisLayerId && (
+                      <button
+                        type="button"
+                        data-testid={`open-science-arcgis-overlay-${hit.id}`}
+                        disabled={!validBbox || isArcgisOverlaying}
+                        title={
+                          !validBbox
+                            ? t("panels.catalogModal.openScienceArcgisOverlayNeedAoi")
+                            : undefined
+                        }
+                        onClick={() => void handleOverlayArcgisLayer(hit, arcgisLayerId)}
+                        className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:bg-sp-selected hover:text-sp-text disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                      >
+                        {isArcgisOverlaying ? (
+                          <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                        ) : (
+                          <Layers className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          {isArcgisOverlaying
+                            ? t("panels.catalogModal.openScienceArcgisOverlayingBtn")
+                            : t("panels.catalogModal.openScienceArcgisOverlayBtn")}
+                        </span>
+                      </button>
+                    )}
+
+                    {canResolveFiles && (
+                      <button
+                        type="button"
+                        data-testid={`open-science-files-toggle-${hit.id}`}
+                        onClick={() => void handleToggleFiles(hit)}
+                        className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                      >
+                        <FileText className="h-3 w-3" />
+                        <span>
+                          {isExpanded
+                            ? t("panels.catalogModal.openScienceHideFiles")
+                            : t("panels.catalogModal.openScienceExpandFiles")}
+                        </span>
+                        {isExpanded ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* OWID Materialization Result */}
+                {owidSaved && (
+                  <div
+                    data-testid={`open-science-owid-saved-${hit.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-sp-line bg-sp-success-bg px-2 py-1 text-xs text-sp-success-text"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-success-text">
+                        <ShieldCheck className="h-3 w-3 shrink-0" />
+                        {t("panels.catalogModal.openScienceOwidSavedBadge")}
+                      </span>
+                      <span
+                        className="truncate font-mono text-xs"
+                        title={owidSaved.csv_saved_path}
+                      >
+                        {owidSaved.csv_relative_path}
+                      </span>
+                      <span
+                        className="truncate font-mono text-xs opacity-80"
+                        title={owidSaved.meta_saved_path}
+                      >
+                        + {owidSaved.meta_relative_path}
+                      </span>
+                    </div>
                     <button
                       type="button"
-                      data-testid={`open-science-files-toggle-${hit.id}`}
-                      onClick={() => void handleToggleFiles(hit)}
-                      className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                      data-testid={`open-science-owid-open-folder-${hit.id}`}
+                      onClick={() => {
+                        void revealLocalFile(owidSaved.csv_saved_path).catch(() => {});
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
                     >
-                      <FileText className="h-3 w-3" />
-                      <span>
-                        {isExpanded
-                          ? t("panels.catalogModal.openScienceHideFiles")
-                          : t("panels.catalogModal.openScienceExpandFiles")}
-                      </span>
-                      {isExpanded ? (
-                        <ChevronUp className="h-3 w-3" />
-                      ) : (
-                        <ChevronDown className="h-3 w-3" />
-                      )}
+                      <FolderOpen className="h-3 w-3 shrink-0" />
+                      <span>{t("panels.catalogModal.openScienceOpenInFolder")}</span>
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
+
+                {owidErr && (
+                  <div
+                    data-testid={`open-science-owid-error-${hit.id}`}
+                    className="rounded-[6px] border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text break-words"
+                  >
+                    {owidErr}
+                  </div>
+                )}
+
+                {/* ArcGIS MapLibre Overlay Result + Truncation Badge */}
+                {arcgisOverlayRes && (
+                  <div
+                    data-testid={`open-science-arcgis-status-${hit.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="tabular-nums font-medium text-sp-text">
+                        {t("panels.catalogModal.openScienceArcgisOverlayAdded", {
+                          features: arcgisOverlayRes.feature_count,
+                          vertices: arcgisOverlayRes.vertex_count,
+                        })}
+                      </span>
+                      {arcgisOverlayRes.truncated && (
+                        <span
+                          data-testid={`open-science-arcgis-truncated-${hit.id}`}
+                          title={arcgisOverlayRes.truncation_reason ?? undefined}
+                          className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-warning-bg px-1.5 py-0.5 text-xs font-medium text-sp-warning-text"
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" />
+                          <span>{t("panels.catalogModal.openScienceTruncatedBadge")}</span>
+                        </span>
+                      )}
+                      {arcgisOverlayRes.workspace_relative_path && (
+                        <span className="truncate font-mono text-xs text-sp-text-muted">
+                          {arcgisOverlayRes.workspace_relative_path}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {arcgisOverlayErr && (
+                  <div
+                    data-testid={`open-science-arcgis-error-${hit.id}`}
+                    className="rounded-[6px] border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text break-words"
+                  >
+                    {arcgisOverlayErr}
+                  </div>
+                )}
 
                 {/* Lazy File Manifest */}
                 {isExpanded && (

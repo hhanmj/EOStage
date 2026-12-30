@@ -1231,6 +1231,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend(crate::hyp3_agent::extension_tools());
         tools.extend(crate::insar_assistant_tools::extension_tools());
         tools.extend(crate::remote_compute_agent_tools::extension_tools());
+        tools.extend(crate::open_science_agent::extension_tools());
         if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
             .is_none_or(|v| v != "1")
         {
@@ -1659,6 +1660,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
     ) -> Option<Result<Value, ErrorClass>> {
         if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
             || crate::remote_compute_agent_tools::is_side_effect(tool_id)
+            || crate::open_science_agent::is_side_effect(tool_id)
         {
             let Some(plan_id) = input
                 .get("_eostage_approval_plan_id")
@@ -1694,6 +1696,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
             return Some(denied);
         }
         if let Some(denied) = crate::remote_compute_agent_tools::validate_input(tool_id, input) {
+            return Some(denied);
+        }
+        if let Some(denied) = crate::open_science_agent::validate_input(tool_id, input) {
             return Some(denied);
         }
         let host_session_id = host_session_scope_from_input(input);
@@ -1944,6 +1949,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
     fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
         if crate::insar_assistant_tools::is_read_only(tool_id)
             || crate::remote_compute_agent_tools::is_read_only(tool_id)
+            || crate::open_science_agent::is_read_only(tool_id)
         {
             return true;
         }
@@ -2045,6 +2051,68 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 &data_dir,
                 &rc_state,
                 self.insar_runtime.as_ref(),
+            )));
+        }
+        if tool_id.starts_with("open_science_")
+            && crate::open_science_agent::is_open_science_tool(tool_id)
+        {
+            if let Some(denied) =
+                crate::open_science_agent::validate_execution_input(tool_id, input)
+            {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::open_science_agent::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                }
+                clean
+            };
+            let proxy_policy = self.inner.0.ordinary_proxy_policy();
+            let resolved_ws: Option<(String, PathBuf)> =
+                if crate::open_science_agent::is_side_effect(tool_id) {
+                    let data_root = self.inner.data_root();
+                    let default_root = self.inner.application_default_output_root().ok().flatten();
+                    let requested_ws_id = clean
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.with_store(|store| {
+                        let ws_id = crate::workspace_commands::resolve_active_workspace_id_for_aoi(
+                            store,
+                            data_root.as_deref(),
+                            requested_ws_id.as_deref(),
+                        )?;
+                        let ws = store.get_workspace(&ws_id).ok().flatten()?;
+                        let root =
+                            crate::open_science_commands::resolve_open_science_download_root(
+                                ws.root_dir.as_deref(),
+                                default_root.as_deref(),
+                            )
+                            .ok()?;
+                        if !root.exists() {
+                            let _ = std::fs::create_dir_all(&root);
+                        }
+                        Some((ws_id, root))
+                    })
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+            return Some(Ok(crate::open_science_agent::execute(
+                tool_id,
+                &clean,
+                resolved_ws.as_ref().map(|(id, _)| id.as_str()),
+                resolved_ws.as_ref().map(|(_, p)| p.as_path()),
+                proxy_policy,
             )));
         }
         if tool_id.starts_with("hyp3_") {
@@ -12549,9 +12617,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 34 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools + 6 remote_compute tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 37 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools + 6 remote_compute tools + 3 open_science tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 34, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 37, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -12623,7 +12691,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 42);
+        assert_eq!(svc.application_extension_tools().len(), 45);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -12632,7 +12700,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 43);
+        assert_eq!(svc.application_extension_tools().len(), 46);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -12645,7 +12713,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 44);
+        assert_eq!(svc.application_extension_tools().len(), 47);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -12685,7 +12753,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 36);
+        assert_eq!(svc.application_extension_tools().len(), 39);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -12705,7 +12773,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 34);
+        assert_eq!(svc.application_extension_tools().len(), 37);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -12717,7 +12785,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 32);
+        assert_eq!(tools_web_disabled.len(), 35);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -12735,7 +12803,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 34);
+        assert_eq!(tools_web_reenabled.len(), 37);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -18751,5 +18819,101 @@ data: [DONE]
         assert_eq!(listed[0].script_id, "compute_slope");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_science_agent_readonly_classification_and_approval_gate() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-open-science-agent-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService {
+            inner: app,
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
+
+        // 1. All 3 tools declared and classified properly
+        let tools = svc.application_extension_tools();
+        assert!(tools.iter().any(|t| t.name == "open_science_discover"));
+        assert!(tools.iter().any(|t| t.name == "open_science_query_vector"));
+        assert!(tools.iter().any(|t| t.name == "open_science_materialize"));
+
+        assert!(svc.application_extension_tool_is_read_only("open_science_discover"));
+        assert!(svc.application_extension_tool_is_read_only("open_science_query_vector"));
+        assert!(!svc.application_extension_tool_is_read_only("open_science_materialize"));
+
+        // 2. Read-only open_science_discover executes without approval & passes safe_value
+        let disc = svc
+            .application_call_extension_tool_for_session(
+                "open_science_discover",
+                &json!({
+                    "query": "subsidence",
+                    "sources": ["curated_picks"]
+                }),
+                "sess-os-1",
+                "run-os-1",
+            )
+            .expect("open_science_discover handled")
+            .expect("open_science_discover ok");
+        assert_eq!(disc["ok"], true);
+        assert_eq!(
+            insar_agent::run::safe_value(&disc).expect("discover trace passes safe_value"),
+            disc
+        );
+
+        // 3. Side-effect open_science_materialize fails closed WITHOUT persisted approval
+        let unapproved = svc
+            .application_call_extension_tool_for_session(
+                "open_science_materialize",
+                &json!({
+                    "kind": "owid",
+                    "slug": "annual-co2-emissions"
+                }),
+                "sess-os-1",
+                "run-os-1",
+            )
+            .expect("open_science_materialize handled")
+            .expect("returns structured denial");
+        assert_eq!(unapproved["ok"], false);
+        assert_eq!(unapproved["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(!root.join("downloads").exists());
+
+        // 4. Side-effect open_science_materialize fails closed on mismatched session/run approval
+        let mismatched = svc
+            .application_call_extension_tool_for_session(
+                "open_science_materialize",
+                &json!({
+                    "kind": "owid",
+                    "slug": "annual-co2-emissions",
+                    "_eostage_approval_plan_id": "plan-nonexistent-other-session"
+                }),
+                "sess-os-1",
+                "run-os-1",
+            )
+            .expect("open_science_materialize handled")
+            .expect("returns structured denial");
+        assert_eq!(mismatched["ok"], false);
+        assert_eq!(mismatched["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(mismatched["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("session mismatch"));
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

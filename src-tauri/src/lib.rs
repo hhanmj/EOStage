@@ -53,6 +53,7 @@ pub mod mcp_client;
 mod nisar_gslc_cmd;
 mod nisar_l2_adapter;
 mod oauth_login;
+mod open_science_agent;
 pub mod open_science_commands;
 pub mod pmtiles_writer;
 pub mod qgis_interop;
@@ -3123,6 +3124,10 @@ fn run_desktop_with_application_service(
             open_science_commands::open_science_search,
             open_science_commands::open_science_resolve_files,
             open_science_commands::open_science_download_file_to_workspace,
+            open_science_commands::open_science_list_registries,
+            open_science_commands::open_science_inspect_owid,
+            open_science_commands::open_science_download_owid_to_workspace,
+            open_science_commands::open_science_query_arcgis_layer,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,
