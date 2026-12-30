@@ -1162,6 +1162,10 @@ impl TaskStore {
         }
         if current_version < STORE_SCHEMA_VERSION {
             retry_while_busy(|| migrate(&mut connection))?;
+        } else {
+            retry_while_busy(|| {
+                crate::workspaces::retry_pending_legacy_experiment_import(&mut connection)
+            })?;
         }
 
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -1815,12 +1819,24 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         }
         transaction.pragma_update(None, "user_version", 46)?;
     }
+    let mut post_commit_workspace_dirs = Vec::new();
     if current_version < 47 {
-        crate::workspaces::migrate_v46_to_v47(&transaction, store_path.as_deref())?;
+        post_commit_workspace_dirs.extend(crate::workspaces::migrate_v46_to_v47(
+            &transaction,
+            store_path.as_deref(),
+        )?);
     }
     verify_source_receipt_schema(&transaction)?;
     crate::workspaces::verify_workspace_schema(&transaction)?;
     transaction.commit()?;
+    for dir in post_commit_workspace_dirs {
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            eprintln!(
+                "[insar-store] warning: failed to create workspace scratch dir '{}': {err}",
+                dir.display()
+            );
+        }
+    }
     Ok(())
 }
 
