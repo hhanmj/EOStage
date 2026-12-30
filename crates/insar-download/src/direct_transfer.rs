@@ -677,10 +677,10 @@ impl DirectTransferFacade {
                         ema_bps = 0.0;
                         window_bytes = 0;
                         window_started = Instant::now();
-                        pending_delta = 0;
+                        let flushed_delta = std::mem::take(&mut pending_delta);
                         progress(DirectTransferProgress {
                             bytes_completed: prev_bytes,
-                            delta_bytes: 0,
+                            delta_bytes: flushed_delta,
                             total_bytes: last_total_bytes.or(req.expected_size),
                             bytes_per_second: 0.0,
                             attempt,
@@ -1325,6 +1325,82 @@ mod tests {
             verifying_indices[1],
             events.len() - 1,
             "no trailing progress event after final EnterVerifying"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preparing_retry_flushes_throttled_pending_delta_on_truncated_stream() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_direct_transfer_trunc_retry_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept truncated request");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(b"II*");
+            let _ = stream.flush();
+            first_chunk_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client must report initial 3-byte chunk");
+            let _ = stream.write_all(b"\0\0\0\0\0");
+            let _ = stream.flush();
+        });
+
+        let dest = tmp.join("truncated.tif");
+        let req = DirectTransferRequest::new(
+            "task-trunc",
+            "item-trunc",
+            format!("http://{addr}/truncated.tif"),
+            dest,
+        )
+        .with_allow_loopback(true)
+        .with_options(Some(TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(30),
+            chunk_size: 1024 * 1024,
+            max_accepted_polls: 1,
+            accepted_poll_timeout: Duration::from_secs(5),
+        }));
+
+        let mut events = Vec::<DirectTransferProgress>::new();
+        let mut notified_first_chunk = false;
+        let facade = DirectTransferFacade::new();
+        let result =
+            facade.transfer_to_dest(&req, &TransferAuth::None, &|| false, &|| false, &mut |p| {
+                if !notified_first_chunk && p.delta_bytes == 3 {
+                    notified_first_chunk = true;
+                    let _ = first_chunk_tx.send(());
+                }
+                events.push(p);
+            });
+        server.join().expect("server thread must exit cleanly");
+
+        assert!(result.is_err(), "truncated single-shot server must fail");
+        let prep_retry = events
+            .iter()
+            .find(|p| p.preparing_retry && p.attempt >= 2)
+            .expect("expected preparing_retry event before retry attempt");
+        assert_eq!(prep_retry.bytes_completed, 8);
+        let total_delta: u64 = events.iter().map(|p| p.delta_bytes).sum();
+        assert_eq!(
+            total_delta, 8,
+            "throttled bytes received before truncation must be flushed on PreparingRetry: {events:?}"
         );
 
         let _ = fs::remove_dir_all(&tmp);
