@@ -13,7 +13,7 @@ use insar_provider::boundary::{
     NominatimBoundaryProvider, ProviderBoundaryCandidate, ProviderBoundaryFeature,
 };
 use insar_provider::geoboundaries::{GeoBoundariesProvider, GeoBoundaryCatalog};
-use insar_store::{canonical_utc_identity_timestamp, StoreError, StoredAdministrativeBoundary};
+use insar_store::{canonical_utc_identity_timestamp, StoredAdministrativeBoundary};
 use serde_json::{Map, Value};
 
 use crate::admin_boundaries::{
@@ -229,7 +229,13 @@ impl BoundaryService {
         let province = request.province.trim();
         let city = request.city.trim();
         let district = request.district.trim();
+        let has_provider_object_id = request
+            .provider_object_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty());
         if query.is_empty()
+            || has_provider_object_id
             || !is_national(province)
             || !is_unrestricted(city)
             || !is_unrestricted(district)
@@ -624,7 +630,7 @@ impl BoundaryService {
         store: Option<&SharedTaskStore>,
     ) -> Result<AdminBoundaryResult, ApplicationServiceError> {
         let provider = request.provider.trim();
-        let provider_object_id = request.provider_object_id.trim();
+        let raw_object_id = request.provider_object_id.trim();
         if !matches!(provider, "nominatim" | "datav") {
             let context =
                 Map::from_iter([("reason".to_owned(), Value::String("provider".to_owned()))]);
@@ -637,6 +643,19 @@ impl BoundaryService {
                 .expect("bounded boundary error context"),
             ));
         }
+        let provider_object_id = if provider == "datav" {
+            raw_object_id
+                .strip_prefix("datav:")
+                .map(str::trim)
+                .unwrap_or(raw_object_id)
+        } else if provider == "nominatim" {
+            raw_object_id
+                .strip_prefix("nominatim:")
+                .map(str::trim)
+                .unwrap_or(raw_object_id)
+        } else {
+            raw_object_id
+        };
         if provider_object_id.is_empty() || provider_object_id.chars().count() > 128 {
             return Err(boundary_error(
                 "BOUNDARY_PROVIDER_IDENTITY_INVALID",
@@ -984,12 +1003,25 @@ fn load_persistent_boundary(
         .load_administrative_boundary(provider, provider_object_id)
     {
         Ok(stored) => stored,
-        Err(StoreError::InvalidSnapshot { .. } | StoreError::Corrupt(_)) => return Ok(None),
-        Err(error) => return Err(ApplicationServiceError::from(error)),
+        Err(error) => {
+            eprintln!(
+                "[boundary_service] optional persistent cache read failed, treating as miss: code={}",
+                error.code()
+            );
+            return Ok(None);
+        }
     };
-    stored
-        .map(|stored| normalize_feature(provider, stored_feature(stored), "hit"))
-        .transpose()
+    match stored.map(|stored| normalize_feature(provider, stored_feature(stored), "hit")) {
+        Some(Ok(result)) => Ok(Some(result)),
+        Some(Err(error)) => {
+            eprintln!(
+                "[boundary_service] optional persistent cache row invalid, treating as miss: code={}",
+                error.code()
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
 }
 
 fn persist_boundaries(
@@ -1021,7 +1053,7 @@ fn persist_boundary(
             reason: "administrative boundary cache timestamp is invalid".to_owned(),
         }
     })?;
-    store
+    if let Err(error) = store
         .lock()
         .map_err(|_| ApplicationServiceError::StatePoisoned)?
         .upsert_administrative_boundary(&StoredAdministrativeBoundary {
@@ -1042,7 +1074,13 @@ fn persist_boundary(
             attribution: result.attribution.clone(),
             cached_at,
         })
-        .map_err(ApplicationServiceError::from)
+    {
+        eprintln!(
+            "[boundary_service] optional persistent cache write failed, continuing with resolved boundary: code={}",
+            error.code()
+        );
+    }
+    Ok(())
 }
 
 fn stored_feature(stored: StoredAdministrativeBoundary) -> ProviderBoundaryFeature {
@@ -2042,5 +2080,164 @@ mod route_tests {
         assert_eq!(service.current_tianditu_token(), "tk_alpha");
         service.use_network_settings(ProxyPolicy::Direct, "   ");
         assert_eq!(service.current_tianditu_token(), "");
+    }
+
+    #[test]
+    fn resolve_strips_datav_and_nominatim_prefixes_and_rejects_empty_stripped_id() {
+        use insar_core::ProviderResult;
+        use insar_provider::boundary::{
+            ChinaAdminOptions, ChinaBoundaryProvider, GlobalBoundaryProvider,
+            ProviderBoundaryCandidate, ProviderBoundaryFeature,
+        };
+        use serde_json::json;
+
+        struct RecordingChinaProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ChinaBoundaryProvider for RecordingChinaProvider {
+            fn options(&self, _province: &str, _city: &str) -> ProviderResult<ChinaAdminOptions> {
+                Ok(ChinaAdminOptions {
+                    provinces: Vec::new(),
+                    cities: Vec::new(),
+                    districts: Vec::new(),
+                })
+            }
+
+            fn resolve_exact_adcode(
+                &self,
+                adcode: &str,
+            ) -> ProviderResult<ProviderBoundaryFeature> {
+                self.seen.lock().unwrap().push(adcode.to_owned());
+                Ok(ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: "那曲市".to_owned(),
+                    display_name: "那曲市".to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    geometry: json!({
+                        "type": "Polygon",
+                        "coordinates": [[[91.0, 31.0], [92.0, 31.0], [92.0, 32.0], [91.0, 32.0], [91.0, 31.0]]]
+                    }),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [91.0, 31.0, 92.0, 32.0],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+
+            fn search(
+                &self,
+                _province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct RecordingGlobalProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl GlobalBoundaryProvider for RecordingGlobalProvider {
+            fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+                Ok(Vec::new())
+            }
+
+            fn discover(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+                Ok(Vec::new())
+            }
+
+            fn resolve(&self, provider_object_id: &str) -> ProviderResult<ProviderBoundaryFeature> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(provider_object_id.to_owned());
+                Ok(ProviderBoundaryFeature {
+                    provider_object_id: provider_object_id.to_owned(),
+                    name: "Tokyo".to_owned(),
+                    display_name: "Tokyo, Japan".to_owned(),
+                    country_code: Some("JP".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    geometry: json!({
+                        "type": "Polygon",
+                        "coordinates": [[[139.0, 35.0], [140.0, 35.0], [140.0, 36.0], [139.0, 36.0], [139.0, 35.0]]]
+                    }),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [139.0, 35.0, 140.0, 36.0],
+                    source: "OpenStreetMap Nominatim".to_owned(),
+                    attribution: None,
+                })
+            }
+
+            fn discover_china(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let seen_china = Arc::new(Mutex::new(Vec::new()));
+        let seen_global = Arc::new(Mutex::new(Vec::new()));
+        let service = BoundaryService::with_providers(
+            Arc::new(RecordingGlobalProvider {
+                seen: Arc::clone(&seen_global),
+            }),
+            Arc::new(RecordingChinaProvider {
+                seen: Arc::clone(&seen_china),
+            }),
+        );
+
+        let req = super::AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "datav:540600".to_owned(),
+        };
+        let resolved = service.resolve(&req, None).expect("datav prefix resolves");
+        assert_eq!(resolved.provider_object_id, "540600");
+        assert_eq!(seen_china.lock().unwrap().as_slice(), &["540600"]);
+
+        let nom_req = super::AdminBoundaryResolveRequest {
+            provider: "nominatim".to_owned(),
+            provider_object_id: "nominatim:relation:1543125".to_owned(),
+        };
+        let resolved_nom = service
+            .resolve(&nom_req, None)
+            .expect("nominatim prefix resolves");
+        assert_eq!(resolved_nom.provider_object_id, "relation:1543125");
+        assert_eq!(
+            seen_global.lock().unwrap().as_slice(),
+            &["relation:1543125"]
+        );
+
+        for (provider, bad_id) in [
+            ("datav", "datav:"),
+            ("datav", "datav:   "),
+            ("nominatim", "nominatim:"),
+            ("nominatim", "nominatim:   "),
+        ] {
+            let err = service
+                .resolve(
+                    &super::AdminBoundaryResolveRequest {
+                        provider: provider.to_owned(),
+                        provider_object_id: bad_id.to_owned(),
+                    },
+                    None,
+                )
+                .expect_err("empty stripped id must be rejected");
+            assert!(matches!(err, super::ApplicationServiceError::Provider(_)));
+        }
     }
 }

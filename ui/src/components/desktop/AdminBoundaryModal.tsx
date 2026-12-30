@@ -13,6 +13,7 @@ import {
   type AdminBoundaryResult,
   type ApiError,
 } from "../../lib/bridge.ts";
+import { formatBridgeErrorValue } from "../../lib/bridgeErrorFormat.ts";
 import { canonicalAdministrativeAoiGeometry } from "../../lib/administrativeAoiGeometry.ts";
 import { createLatestResultGate } from "../../shell/api/latestResultGate.ts";
 import {
@@ -56,16 +57,38 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
 
   const composingRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchSessionRef = useRef(0);
+  const confirmSessionRef = useRef(0);
+  const confirmOwnerRef = useRef(0);
   const queryCacheRef = useRef(new Map<string, AdminBoundaryResult>());
   const searchGate = useMemo(createLatestResultGate, []);
   const mountedRef = useRef(true);
+
+  const cancelPendingSearch = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    searchSessionRef.current += 1;
+    setLoading(false);
+    void searchGate.run(async () => null, () => {});
+  }, [searchGate]);
+
+  const invalidatePendingConfirm = useCallback(() => {
+    confirmSessionRef.current += 1;
+    confirmOwnerRef.current += 1;
+    setSubmitting(false);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      searchSessionRef.current += 1;
+      confirmSessionRef.current += 1;
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
       }
     };
   }, []);
@@ -74,10 +97,11 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
     if (open) {
       setHistoryList(getAoiSearchHistory());
       setErrorMessage(null);
-    } else if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current);
+    } else {
+      cancelPendingSearch();
+      invalidatePendingConfirm();
     }
-  }, [open]);
+  }, [cancelPendingSearch, invalidatePendingConfirm, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -122,27 +146,35 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
           const cached = queryCacheRef.current.get(q);
           if (cached) return cached;
 
-          if (services?.search) {
-            const customRes = await services.search(q);
-            if (customRes.ok) {
-              queryCacheRef.current.set(q, customRes);
+          try {
+            if (services?.search) {
+              const customRes = await services.search(q);
+              if (customRes.ok) {
+                queryCacheRef.current.set(q, customRes);
+              }
+              return customRes;
             }
-            return customRes;
-          }
 
-          if (!isTauriDesktopHost()) {
+            if (!isTauriDesktopHost()) {
+              return {
+                ok: false,
+                error: t("mapWorkbench.admin.desktopOnly"),
+                code: "ADMIN_BOUNDARY_DESKTOP_REQUIRED",
+              };
+            }
+
+            const res = await searchAdminBoundaries(q);
+            if (res.ok) {
+              queryCacheRef.current.set(q, res);
+            }
+            return res;
+          } catch (reason) {
             return {
               ok: false,
-              error: t("mapWorkbench.admin.desktopOnly"),
-              code: "ADMIN_BOUNDARY_DESKTOP_REQUIRED",
+              error: formatBridgeErrorValue(reason) || (reason instanceof Error ? reason.message : t("mapWorkbench.admin.searchFailed")),
+              code: "ADMIN_BOUNDARY_SEARCH_FAILED",
             };
           }
-
-          const res = await searchAdminBoundaries(q);
-          if (res.ok) {
-            queryCacheRef.current.set(q, res);
-          }
-          return res;
         },
         (res) => {
           if (!mountedRef.current) return;
@@ -156,7 +188,9 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
             }
           } else {
             setCandidates([]);
-            setErrorMessage(res.error || t("mapWorkbench.admin.searchFailed"));
+            setErrorMessage(
+              formatBridgeErrorValue(res) || res.error || t("mapWorkbench.admin.searchFailed"),
+            );
           }
           setLoading(false);
         }
@@ -175,7 +209,10 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
       if (immediate || !nextValue.trim()) {
         void runSearch(nextValue);
       } else {
+        const scheduledSession = searchSessionRef.current;
         debounceTimerRef.current = setTimeout(() => {
+          debounceTimerRef.current = null;
+          if (scheduledSession !== searchSessionRef.current) return;
           void runSearch(nextValue);
         }, 300);
       }
@@ -203,6 +240,9 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
 
   const handleConfirm = useCallback(async () => {
     if (!selectedCandidate) return;
+    cancelPendingSearch();
+    const confirmSession = ++confirmSessionRef.current;
+    const confirmOwner = ++confirmOwnerRef.current;
     setSubmitting(true);
     setErrorMessage(null);
 
@@ -214,12 +254,19 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
       if (!canonicalGeometry) {
         const resolver = services?.resolve ?? resolveAdminBoundary;
         const resolveRes = await resolver(selectedCandidate);
-        if ("ok" in resolveRes && !resolveRes.ok) {
-          setErrorMessage(resolveRes.error || t("mapWorkbench.admin.resolveFailed"));
+        if (!mountedRef.current || confirmSession !== confirmSessionRef.current) return;
+        if (resolveRes && typeof resolveRes === "object" && "ok" in resolveRes && !resolveRes.ok) {
+          if (resolveRes.code === "BOUNDARY_GEOMETRY_UNAVAILABLE") {
+            setErrorMessage(t("mapWorkbench.admin.missingPolygon"));
+          } else {
+            setErrorMessage(
+              formatBridgeErrorValue(resolveRes) || resolveRes.error || t("mapWorkbench.admin.resolveFailed"),
+            );
+          }
           return;
         }
         resolved = resolveRes as AdminBoundary;
-        const freshRaw = resolved.geometry ?? resolved.geojson;
+        const freshRaw = resolved?.geometry ?? resolved?.geojson;
         canonicalGeometry = canonicalAdministrativeAoiGeometry(freshRaw) as Record<string, unknown> | null;
       }
 
@@ -249,16 +296,27 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
       );
 
       await onSelectBoundary(canonicalGeometry, displayName, bboxTuple);
+      if (!mountedRef.current || confirmSession !== confirmSessionRef.current) return;
       onClose();
-    } catch (err: any) {
-      setErrorMessage(err?.message || t("mapWorkbench.admin.applyFailed"));
+    } catch (err: unknown) {
+      if (!mountedRef.current || confirmSession !== confirmSessionRef.current) return;
+      setErrorMessage(
+        formatBridgeErrorValue(err)
+        || (err instanceof Error ? err.message : "")
+        || t("mapWorkbench.admin.applyFailed"),
+      );
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && confirmOwnerRef.current === confirmOwner) {
+        setSubmitting(false);
+      }
     }
-  }, [selectedCandidate, services, query, onSelectBoundary, onClose, t]);
+  }, [cancelPendingSearch, selectedCandidate, services, query, onSelectBoundary, onClose, t]);
 
   const handleApplyHistoryItem = useCallback(
     async (item: AoiHistoryItem) => {
+      cancelPendingSearch();
+      const confirmSession = ++confirmSessionRef.current;
+      const confirmOwner = ++confirmOwnerRef.current;
       setSubmitting(true);
       setErrorMessage(null);
       try {
@@ -286,14 +344,18 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
           })
         );
         await onSelectBoundary(canonicalGeometry, item.label, bboxTuple);
+        if (!mountedRef.current || confirmSession !== confirmSessionRef.current) return;
         onClose();
       } catch (err: any) {
+        if (!mountedRef.current || confirmSession !== confirmSessionRef.current) return;
         setErrorMessage(err?.message || t("mapWorkbench.admin.applyFailed"));
       } finally {
-        setSubmitting(false);
+        if (mountedRef.current && confirmOwnerRef.current === confirmOwner) {
+          setSubmitting(false);
+        }
       }
     },
-    [onSelectBoundary, onClose, t]
+    [cancelPendingSearch, onSelectBoundary, onClose, t]
   );
 
   if (!open) return null;
@@ -347,6 +409,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
               onChange={(e) => {
                 const next = e.target.value;
                 setQuery(next);
+                invalidatePendingConfirm();
                 scheduleSearch(next);
               }}
               onCompositionStart={() => {
@@ -360,6 +423,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
                 composingRef.current = false;
                 const next = e.currentTarget.value;
                 setQuery(next);
+                invalidatePendingConfirm();
                 scheduleSearch(next);
               }}
               onKeyDown={handleKeyDown}
@@ -380,6 +444,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
                 aria-label={t("mapWorkbench.admin.clearInputAria")}
                 onClick={() => {
                   setQuery("");
+                  invalidatePendingConfirm();
                   scheduleSearch("", true);
                 }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[6px] p-0.5 text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
@@ -430,7 +495,10 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
                     key={`${c.provider}-${c.provider_object_id || c.label}`}
                     type="button"
                     data-testid="admin-modal-candidate-item"
-                    onClick={() => setSelectedCandidate(c)}
+                    onClick={() => {
+                      cancelPendingSearch();
+                      setSelectedCandidate(c);
+                    }}
                     className={`w-full flex items-center justify-between rounded-[8px] p-2 text-left text-xs transition-colors duration-fast cursor-pointer ${
                       isSelected
                         ? "bg-sp-selected shadow-card text-sp-accent-strong ring-1 ring-sp-accent"
@@ -499,6 +567,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        cancelPendingSearch();
                         setSelectedCandidate({
                           boundary_id: item.id,
                           provider: "history",

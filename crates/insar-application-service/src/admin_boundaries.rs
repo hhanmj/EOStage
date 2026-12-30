@@ -422,15 +422,17 @@ fn unidentified_option(name: impl Into<String>) -> AdminBoundaryOption {
 impl ApplicationService {
     /// Search the provider-backed BoundaryService. Normal desktop construction
     /// supplies the existing Store lease for persistent resolved-boundary cache;
-    /// liveness-only tests retain a cache-free provider seam.
+    /// liveness-only tests retain a cache-free provider seam, and Store-open
+    /// failures gracefully degrade to cache-free online/in-memory resolution.
     pub fn admin_boundary_search(
         &self,
         request: &AdminBoundarySearchRequest,
     ) -> Result<AdminBoundarySearchResult, ApplicationServiceError> {
+        self.ensure_running()?;
         if let Some(local) = self.boundary_service.try_local_gazetteer_search(request)? {
             return Ok(local);
         }
-        let store = self.administrative_boundary_store()?;
+        let store = self.optional_administrative_boundary_store()?;
         self.use_saved_boundary_route();
         self.boundary_service.search(request, store.as_ref())
     }
@@ -439,7 +441,7 @@ impl ApplicationService {
         &self,
         request: &AdminBoundaryResolveRequest,
     ) -> Result<AdminBoundaryResult, ApplicationServiceError> {
-        let store = self.administrative_boundary_store()?;
+        let store = self.optional_administrative_boundary_store()?;
         self.use_saved_boundary_route();
         self.boundary_service.resolve(request, store.as_ref())
     }
@@ -470,6 +472,26 @@ impl ApplicationService {
             crate::network_routes::overseas_boundary_policy_for_settings(&settings).route(),
             &settings.tianditu_token,
         );
+    }
+
+    fn optional_administrative_boundary_store(
+        &self,
+    ) -> Result<Option<super::SharedTaskStore>, ApplicationServiceError> {
+        self.ensure_running()?;
+        match self.administrative_boundary_store() {
+            Ok(store) => Ok(store),
+            Err(
+                err @ (ApplicationServiceError::ShuttingDown
+                | ApplicationServiceError::StatePoisoned),
+            ) => Err(err),
+            Err(err) => {
+                eprintln!(
+                    "[admin_boundaries] optional store cache unavailable, falling back to cache-free mode: code={}",
+                    err.code()
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn administrative_boundary_store(
@@ -990,5 +1012,242 @@ mod tests {
         assert_eq!(res.results[0].name, "合肥市");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_boundary_resolve_and_search_degrade_store_schema_newer_to_optional_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use insar_core::ProviderResult;
+        use insar_provider::boundary::{
+            ChinaAdminOptions, ChinaBoundaryProvider, GlobalBoundaryProvider,
+            ProviderBoundaryCandidate, ProviderBoundaryFeature,
+        };
+        use serde_json::json;
+
+        use super::{AdminBoundaryResolveRequest, AdminBoundarySearchRequest};
+        use crate::{ApplicationService, ApplicationServiceConfig};
+
+        struct FixtureProviders {
+            china_resolves: Arc<AtomicUsize>,
+            global_discovers: Arc<AtomicUsize>,
+        }
+
+        impl ChinaBoundaryProvider for FixtureProviders {
+            fn options(&self, _province: &str, _city: &str) -> ProviderResult<ChinaAdminOptions> {
+                Ok(ChinaAdminOptions::default())
+            }
+
+            fn resolve_exact_adcode(
+                &self,
+                adcode: &str,
+            ) -> ProviderResult<ProviderBoundaryFeature> {
+                self.china_resolves.fetch_add(1, Ordering::Relaxed);
+                let (name, display_name, level) = match adcode {
+                    "340100" => ("合肥市", "合肥市", "city"),
+                    "340000" => ("安徽省", "安徽省", "province"),
+                    other => (other, other, "city"),
+                };
+                Ok(ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: name.to_owned(),
+                    display_name: display_name.to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some(level.to_owned()),
+                    geometry: json!({
+                        "type": "Polygon",
+                        "coordinates": [[[116.6, 30.9], [117.9, 30.9], [117.9, 32.5], [116.6, 32.5], [116.6, 30.9]]]
+                    }),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [116.6, 30.9, 117.9, 32.5],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+
+            fn search(
+                &self,
+                province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+                Ok(vec![ProviderBoundaryFeature {
+                    provider_object_id: "340000".to_owned(),
+                    name: province.to_owned(),
+                    display_name: province.to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("province".to_owned()),
+                    geometry: json!({
+                        "type": "Polygon",
+                        "coordinates": [[[114.8, 29.4], [119.6, 29.4], [119.6, 34.7], [114.8, 34.7], [114.8, 29.4]]]
+                    }),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [114.8, 29.4, 119.6, 34.7],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                }])
+            }
+        }
+
+        impl GlobalBoundaryProvider for FixtureProviders {
+            fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+                Ok(Vec::new())
+            }
+
+            fn discover(
+                &self,
+                query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+                self.global_discovers.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![ProviderBoundaryCandidate {
+                    provider_object_id: "relation:1543125".to_owned(),
+                    name: query.to_owned(),
+                    display_name: format!("{query}, Japan"),
+                    country_code: Some("JP".to_owned()),
+                    admin_level: Some("4".to_owned()),
+                    bbox: [138.9, 35.5, 139.9, 35.9],
+                    source: "Nominatim".to_owned(),
+                    attribution: None,
+                }])
+            }
+
+            fn resolve(&self, provider_object_id: &str) -> ProviderResult<ProviderBoundaryFeature> {
+                Ok(ProviderBoundaryFeature {
+                    provider_object_id: provider_object_id.to_owned(),
+                    name: "Tokyo".to_owned(),
+                    display_name: "Tokyo, Japan".to_owned(),
+                    country_code: Some("JP".to_owned()),
+                    admin_level: Some("4".to_owned()),
+                    geometry: json!({
+                        "type": "Polygon",
+                        "coordinates": [[[138.9, 35.5], [139.9, 35.5], [139.9, 35.9], [138.9, 35.9], [138.9, 35.5]]]
+                    }),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [138.9, 35.5, 139.9, 35.9],
+                    source: "Nominatim".to_owned(),
+                    attribution: None,
+                })
+            }
+
+            fn discover_china(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "insar-admin-boundary-schema-newer-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("tasks.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open temp sqlite");
+            conn.execute_batch("PRAGMA user_version = 999999;")
+                .expect("write newer schema version");
+        }
+
+        let china_resolves = Arc::new(AtomicUsize::new(0));
+        let global_discovers = Arc::new(AtomicUsize::new(0));
+        let providers = Arc::new(FixtureProviders {
+            china_resolves: Arc::clone(&china_resolves),
+            global_discovers: Arc::clone(&global_discovers),
+        });
+        let service = ApplicationService::with_boundary_providers(
+            ApplicationServiceConfig::existing_store(&db_path),
+            Arc::clone(&providers) as Arc<dyn GlobalBoundaryProvider>,
+            providers as Arc<dyn ChinaBoundaryProvider>,
+        );
+
+        // Confirm the underlying store truly fails with V3_STORE_SCHEMA_NEWER.
+        let store_err = service
+            .administrative_boundary_store()
+            .expect_err("newer schema store must fail direct open");
+        assert_eq!(store_err.code(), "V3_STORE_SCHEMA_NEWER");
+
+        // 1. admin_boundary_resolve succeeds via provider despite optional Store failure,
+        // and the second call hits the in-memory cache without re-invoking the provider.
+        let hefei = service
+            .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+                provider: "datav".to_owned(),
+                provider_object_id: "340100".to_owned(),
+            })
+            .expect("resolve succeeds with store=None fallback");
+        assert_eq!(hefei.provider_object_id, "340100");
+        assert_eq!(hefei.parent.as_deref(), Some("安徽省"));
+        assert!(hefei.geometry.is_some());
+        assert_eq!(china_resolves.load(Ordering::Relaxed), 1);
+
+        let hefei_cached = service
+            .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+                provider: "datav".to_owned(),
+                provider_object_id: "340100".to_owned(),
+            })
+            .expect("second resolve hits in-memory cache");
+        assert_eq!(hefei_cached.cache_status, "hit");
+        assert_eq!(china_resolves.load(Ordering::Relaxed), 1);
+
+        // 2. Non-offline global search (Tokyo) succeeds without failing closed on optional Store.
+        let tokyo = service
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: "Tokyo".to_owned(),
+                ..Default::default()
+            })
+            .expect("online global search succeeds with store=None fallback");
+        assert_eq!(tokyo.provider, "nominatim");
+        assert_eq!(tokyo.results.len(), 1);
+        assert_eq!(tokyo.results[0].provider_object_id, "relation:1543125");
+        assert_eq!(global_discovers.load(Ordering::Relaxed), 1);
+
+        // 3. Province search (ProvinceStoreFirst) still gets authoritative geometry online.
+        let anhui = service
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: "安徽省".to_owned(),
+                ..Default::default()
+            })
+            .expect("province search succeeds online with store=None fallback");
+        assert_eq!(anhui.provider, "datav");
+        assert!(anhui.results[0].geometry.is_some());
+
+        // 4. Scoped / provider_object_id search (BoundaryServiceOnly) succeeds online.
+        let by_id = service
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: "合肥".to_owned(),
+                province: "全国".to_owned(),
+                provider_object_id: Some("340100".to_owned()),
+                ..Default::default()
+            })
+            .expect("provider_object_id search succeeds with store=None fallback");
+        assert_eq!(by_id.results[0].provider_object_id, "340100");
+
+        // 5. Shutdown is still respected and never swallowed as optional cache failure.
+        let _ = service.shutdown();
+        let shutdown_resolve = service
+            .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+                provider: "datav".to_owned(),
+                provider_object_id: "340100".to_owned(),
+            })
+            .expect_err("resolve must reject during shutdown");
+        assert_eq!(shutdown_resolve.code(), "V3_APPLICATION_SHUTTING_DOWN");
+        let shutdown_search = service
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: "合肥".to_owned(),
+                ..Default::default()
+            })
+            .expect_err("search must reject during shutdown");
+        assert_eq!(shutdown_search.code(), "V3_APPLICATION_SHUTTING_DOWN");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
