@@ -64,6 +64,7 @@ import {
   exportWorkbenchVector,
   isCancelledWorkingAoiResult,
   isTauriDesktopHost,
+  normalizeMergedAoiGeometry,
   openExternalUrl,
   previewAoiFile,
   revealLocalFile,
@@ -3486,16 +3487,10 @@ function WorkbenchMapComponent({
             }
             onRectDraw(effectiveBbox);
           };
-          const hasNormalizeBridge =
-            mapWorkspaceId === "manual" &&
+          const hasAoiNormalizeBridge =
             isTauriDesktopHost() &&
             typeof getDesktopShellBridge().application.aoiNormalize === "function";
-          if (hasNormalizeBridge) {
-            const version = ++vectorImportVersionRef.current;
-            const epoch = advanceWorkingAoiMutationEpoch();
-            const isCurrent = () =>
-              version === vectorImportVersionRef.current &&
-              epoch === captureWorkingAoiMutationEpoch();
+          const buildFeatureCollection = (): Json => {
             const polygonFeatures =
               extracted.geometry.type === "MultiPolygon" &&
               Array.isArray(extracted.geometry.coordinates)
@@ -3511,10 +3506,18 @@ function WorkbenchMapComponent({
                       geometry: extracted.geometry,
                     },
                   ];
-            const featureCollection: Json = {
+            return {
               type: "FeatureCollection",
               features: polygonFeatures,
             };
+          };
+          if (mapWorkspaceId === "manual" && hasAoiNormalizeBridge) {
+            const version = ++vectorImportVersionRef.current;
+            const epoch = advanceWorkingAoiMutationEpoch();
+            const isCurrent = () =>
+              version === vectorImportVersionRef.current &&
+              epoch === captureWorkingAoiMutationEpoch();
+            const featureCollection = buildFeatureCollection();
             void setWorkingAoiGeojsonFeatures(
               featureCollection,
               [],
@@ -3525,6 +3528,39 @@ function WorkbenchMapComponent({
             )
               .then((res) => {
                 if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
+            return;
+          }
+          if (
+            mapWorkspaceId !== "manual" &&
+            hasAoiNormalizeBridge &&
+            extracted.geometry.type === "MultiPolygon"
+          ) {
+            const version = ++vectorImportVersionRef.current;
+            const isCurrent = () => version === vectorImportVersionRef.current;
+            const featureCollection = buildFeatureCollection();
+            void normalizeMergedAoiGeometry(featureCollection, extracted.geometry)
+              .then((res) => {
+                if (!isCurrent()) return;
                 if (res.ok && res.geometry && typeof res.geometry === "object") {
                   const normalizedBbox =
                     parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;

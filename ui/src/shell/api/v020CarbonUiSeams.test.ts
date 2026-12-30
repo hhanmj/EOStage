@@ -44,7 +44,7 @@ test("P1-2: WorkbenchMap handleSetGisLayerAsAoi extracts real Polygon/MultiPolyg
   );
   const fnAt = map.indexOf("const handleSetGisLayerAsAoi = useCallback(");
   assert.ok(fnAt >= 0);
-  const slice = map.slice(fnAt, fnAt + 3600);
+  const slice = map.slice(fnAt, fnAt + 6000);
   const extractAt = slice.indexOf("extractPolygonGeometryFromGeoJson(layer.source.geojson)");
   const rectAt = slice.indexOf("const rectGeometry:");
   assert.ok(extractAt > 0, "handleSetGisLayerAsAoi must extract polygon geometry from layer.source.geojson");
@@ -242,10 +242,24 @@ test("Carbon R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCar
     mapSrc.includes("setWorkingAoiGeojsonFeatures("),
     "WorkbenchMap handleSetGisLayerAsAoi must use setWorkingAoiGeojsonFeatures on manual workbench",
   );
+  assert.ok(
+    mapSrc.includes("normalizeMergedAoiGeometry(featureCollection, extracted.geometry)"),
+    "WorkbenchMap handleSetGisLayerAsAoi must use read-only normalizeMergedAoiGeometry for non-manual MultiPolygon",
+  );
   const qCardSrc = readSrc("../../components/desktop/agent/AgentQuestionCard.tsx");
   assert.ok(
-    qCardSrc.includes("localizeDecisionAxisHeader") && qCardSrc.includes("localizeDecisionOptionLabel"),
-    "AgentQuestionCard must localize decision_axes headers and options across locales",
+    qCardSrc.includes("localizeDecisionAxisHeader") &&
+      qCardSrc.includes("localizeDecisionAxisPrompt") &&
+      qCardSrc.includes("localizeDecisionOptionLabel"),
+    "AgentQuestionCard must localize decision_axes headers, prompts, and options across locales",
+  );
+  assert.ok(
+    !qCardSrc.includes("CJK_IDEOGRAPH_RE"),
+    "AgentQuestionCard must not strip CJK characters via CJK_IDEOGRAPH_RE",
+  );
+  assert.ok(
+    qCardSrc.includes("[draftByQid, normalizedQuestions, locale]"),
+    "AgentQuestionCard buildStructuredAnswers useMemo must include locale in dependencies",
   );
   assert.ok(
     qCardSrc.includes('const colonSep = locale === "zh-CN" ? "：" : ": ";'),
@@ -254,5 +268,59 @@ test("Carbon R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCar
   assert.ok(
     qCardSrc.includes('const listSep = locale === "zh-CN" ? "、" : ", ";'),
     "AgentQuestionCard must use locale-aware list separator",
+  );
+});
+
+test("Carbon R2 P2-2: 6 scientific basemaps max_zoom, agent sync rewrite, and planner prefix matching", async () => {
+  const specSrc = fs.readFileSync(
+    path.resolve(__dirname, "../../../../src-tauri/src/xyz_tile_task/spec.rs"),
+    "utf8",
+  );
+  assert.ok(
+    specSrc.includes("pub(crate) fn effective_xyz_source_max_zoom("),
+    "spec.rs must define effective_xyz_source_max_zoom",
+  );
+  assert.ok(
+    specSrc.includes("effective_xyz_source_max_zoom(&effective_source_key).min(XYZ_TILE_MAX_ZOOM_LIMIT)"),
+    "spec.rs validate_and_resolve must use effective_xyz_source_max_zoom",
+  );
+
+  const agentSrc = fs.readFileSync(
+    path.resolve(__dirname, "../../../../src-tauri/src/agent.rs"),
+    "utf8",
+  );
+  assert.ok(
+    agentSrc.includes("fn rewrite_scientific_basemap_sync_xyz_request("),
+    "agent.rs must rewrite 6 scientific basemaps to custom|wgs84 before calling frozen geodata_tools",
+  );
+  assert.ok(
+    agentSrc.includes("crate::xyz_tile_task::spec::scientific_basemap_url_template(&source_key).is_some()"),
+    "agent.rs validate_agent_xyz_tile_request must allow the 6 scientific basemaps",
+  );
+
+  const { inferHumanXyzProviderFromTitle } = await import("../../lib/xyzTileSubmitPlanner.ts");
+  assert.equal(
+    inferHumanXyzProviderFromTitle("Esri World Hillshade Dark · Z12-Z14"),
+    "Esri World Hillshade Dark",
+  );
+  assert.equal(
+    inferHumanXyzProviderFromTitle("Esri World Hillshade · Z12-Z14"),
+    "Esri World Hillshade",
+  );
+  assert.equal(
+    inferHumanXyzProviderFromTitle("Esri Light Gray Canvas · Z10"),
+    "Esri Light Gray Canvas",
+  );
+  assert.equal(
+    inferHumanXyzProviderFromTitle("Esri Dark Gray Canvas · Z10"),
+    "Esri Dark Gray Canvas",
+  );
+  assert.equal(
+    inferHumanXyzProviderFromTitle("Esri World Ocean · Z8"),
+    "Esri World Ocean",
+  );
+  assert.equal(
+    inferHumanXyzProviderFromTitle("EOX Black Marble · Z6"),
+    "EOX Black Marble",
   );
 });

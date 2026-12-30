@@ -84,8 +84,6 @@ interface QuestionDraft {
 
 const EMPTY_DRAFT: QuestionDraft = { values: [], customActive: false, customText: "" };
 
-const CJK_IDEOGRAPH_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
-
 const DECISION_AXIS_HEADER_LOCALE: Record<string, { "zh-CN": string; en: string; ja: string }> = {
   purpose: {
     "zh-CN": "研究目的（根决策）",
@@ -111,6 +109,34 @@ const DECISION_AXIS_HEADER_LOCALE: Record<string, { "zh-CN": string; en: string;
     "zh-CN": "检索时间窗口",
     en: "Search Time Window",
     ja: "検索時間ウィンドウ",
+  },
+};
+
+const DECISION_AXIS_PROMPT_LOCALE: Record<string, { "zh-CN": string; en: string; ja: string }> = {
+  purpose: {
+    "zh-CN": "这次数据检索主要用于什么分析？",
+    en: "What is the primary analysis goal for this data search?",
+    ja: "このデータ検索の主な解析目的は何ですか？",
+  },
+  sar_product_level: {
+    "zh-CN": "需要哪种 SAR 产品级别？",
+    en: "Which SAR product level do you need?",
+    ja: "どの SAR プロダクトレベルが必要ですか？",
+  },
+  sar_sensor_family: {
+    "zh-CN": "希望优先检索哪个 SAR 传感器家族？",
+    en: "Which SAR sensor family would you like to prioritize?",
+    ja: "どの SAR センサー系統を優先して検索しますか？",
+  },
+  optical_sensor_route: {
+    "zh-CN": "需要哪种光学传感器与获取路线？",
+    en: "Which optical sensor and data access route do you prefer?",
+    ja: "どの光学センサー・取得ルートを利用しますか？",
+  },
+  time_window: {
+    "zh-CN": "希望检索哪个时间窗口的数据？",
+    en: "Which time window should the search cover?",
+    ja: "どの時間ウィンドウのデータを検索しますか？",
   },
 };
 
@@ -223,13 +249,26 @@ export function localizeDecisionAxisHeader(
   locale: "zh-CN" | "en" | "ja",
 ): string {
   const mapped = DECISION_AXIS_HEADER_LOCALE[questionId];
+  const trimmed = rawHeader?.trim() || "";
   if (locale === "zh-CN") {
-    return (rawHeader && rawHeader.trim()) || mapped?.["zh-CN"] || "";
+    return trimmed || mapped?.["zh-CN"] || "";
   }
   if (mapped) return mapped[locale];
-  const trimmed = rawHeader?.trim() || "";
-  if (trimmed && !CJK_IDEOGRAPH_RE.test(trimmed)) return trimmed;
-  return questionId && questionId !== "q1" ? questionId.replace(/[_-]+/g, " ") : "";
+  return trimmed;
+}
+
+export function localizeDecisionAxisPrompt(
+  questionId: string,
+  rawPrompt: string | null | undefined,
+  locale: "zh-CN" | "en" | "ja",
+): string | null {
+  const mapped = DECISION_AXIS_PROMPT_LOCALE[questionId];
+  const trimmed = rawPrompt?.trim() || "";
+  if (locale === "zh-CN") {
+    return trimmed || mapped?.["zh-CN"] || null;
+  }
+  if (mapped) return mapped[locale];
+  return trimmed || null;
 }
 
 export function localizeDecisionOptionLabel(
@@ -237,23 +276,20 @@ export function localizeDecisionOptionLabel(
   locale: "zh-CN" | "en" | "ja",
 ): string {
   const mapped = DECISION_CHOICE_LABEL_LOCALE[opt.value];
+  const trimmed = opt.label_zh?.trim() || "";
   if (locale === "zh-CN") {
-    return (opt.label_zh && opt.label_zh.trim()) || mapped?.["zh-CN"] || opt.value;
+    return trimmed || mapped?.["zh-CN"] || opt.value;
   }
   if (mapped) return mapped[locale];
-  const trimmed = opt.label_zh?.trim() || "";
-  if (trimmed && !CJK_IDEOGRAPH_RE.test(trimmed)) return trimmed;
-  return opt.value;
+  return trimmed || opt.value;
 }
 
 export function localizeDecisionOptionDescription(
   rawDesc: string | null | undefined,
-  locale: "zh-CN" | "en" | "ja",
+  _locale: "zh-CN" | "en" | "ja",
 ): string | null {
   const trimmed = typeof rawDesc === "string" ? rawDesc.trim() : "";
-  if (!trimmed) return null;
-  if (locale === "zh-CN") return trimmed;
-  return CJK_IDEOGRAPH_RE.test(trimmed) ? null : trimmed;
+  return trimmed || null;
 }
 
 function draftHasAnswer(draft: QuestionDraft | undefined): boolean {
@@ -383,7 +419,7 @@ export function AgentQuestionCard({
   const { answeredCount, list: currentAnswers, summary: currentSummary } = useMemo(
     () => buildStructuredAnswers(),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [draftByQid, normalizedQuestions]
+    [draftByQid, normalizedQuestions, locale]
   );
 
   const focusStepFirstOption = (focusFirst = true) => {
@@ -651,16 +687,14 @@ export function AgentQuestionCard({
 
   const localizedTitle =
     titleZh && titleZh.trim().length > 0
-      ? locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(titleZh)
-        ? titleZh.trim()
-        : t("agent.question.badge")
+      ? titleZh.trim()
       : t("agent.question.badge");
   const headerTitleText = localizedTitle;
   const normalizedSummary = answerSummaryZh?.trim() ?? "";
 
   // Compact summary line for settled state when no explicit summary string was provided
   const computedSettledSummary = useMemo(() => {
-    if (normalizedSummary.length > 0 && (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(normalizedSummary))) {
+    if (normalizedSummary.length > 0) {
       return normalizedSummary;
     }
     if (!isLocked || isDismissed) return "";
@@ -800,11 +834,14 @@ export function AgentQuestionCard({
                         {qIdx + 1}. {localizeDecisionAxisHeader(q.id, q.header_zh, locale)}
                       </span>
                     )}
-                    {q.question_zh && (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(q.question_zh)) && (
-                      <span className="text-xs text-sp-text-secondary select-text">
-                        {q.question_zh}
-                      </span>
-                    )}
+                    {(() => {
+                      const settledPrompt = localizeDecisionAxisPrompt(q.id, q.question_zh, locale);
+                      return settledPrompt ? (
+                        <span className="text-xs text-sp-text-secondary select-text">
+                          {settledPrompt}
+                        </span>
+                      ) : null;
+                    })()}
                   </div>
                   {q.options.length > 0 && (
                     <div
@@ -959,11 +996,11 @@ export function AgentQuestionCard({
             locale,
           );
           const showHeaderBadge = Boolean(currentHeader && currentHeader !== headerTitleText);
-          const currentPromptText =
-            currentQuestion.question_zh &&
-            (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(currentQuestion.question_zh))
-              ? currentQuestion.question_zh
-              : null;
+          const currentPromptText = localizeDecisionAxisPrompt(
+            currentQuestion.id,
+            currentQuestion.question_zh,
+            locale,
+          );
           if (!showHeaderBadge && !(showCurrentPrompt && currentPromptText)) return null;
           return (
             <div className="flex flex-wrap items-baseline gap-2">

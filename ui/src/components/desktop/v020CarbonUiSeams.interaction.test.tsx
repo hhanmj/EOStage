@@ -251,8 +251,8 @@ test("Carbon R1 P1-1 interaction: extractPolygonGeometryFromGeoJson validates al
   assert.equal(extractPolygonGeometryFromGeoJson(collinear), null);
 });
 
-test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and separators in en and ja without Chinese leakage", () => {
-  const questions = [
+test("Carbon R1/R2 P1-1 & P2-2 interaction: AgentQuestionCard localizes all 5 decision_axes in en/ja and preserves free-form CJK/Kanji prompts without leaking raw keys", () => {
+  const decisionAxisQuestions = [
     {
       id: "purpose",
       header_zh: "研究目的（根决策）",
@@ -262,9 +262,29 @@ test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and 
         {
           value: "insar_deformation",
           label_zh: "InSAR 地表形变与干涉测量",
-          description_zh: "派生必须保留复数相位的 SAR 产品",
         },
       ],
+    },
+    {
+      id: "sar_product_level",
+      header_zh: "SAR 产品级别与相位能力",
+      question_zh: "请选择 SAR 产品级别",
+      multi_select: false,
+      options: [{ value: "SLC", label_zh: "Sentinel-1 SLC（保留复数相位）" }],
+    },
+    {
+      id: "sar_sensor_family",
+      header_zh: "SAR 传感器家族",
+      question_zh: "请选择 SAR 传感器",
+      multi_select: false,
+      options: [{ value: "sentinel-1", label_zh: "Sentinel-1（C 波段）" }],
+    },
+    {
+      id: "optical_sensor_route",
+      header_zh: "光学传感器与获取路线",
+      question_zh: "请选择光学路线",
+      multi_select: false,
+      options: [{ value: "sentinel-2-l2a", label_zh: "Sentinel-2 L2A（10m 整景下载）" }],
     },
     {
       id: "time_window",
@@ -285,10 +305,9 @@ test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and 
     const view = render(
       <I18nProvider>
         <AgentQuestionCard
-          titleZh="检索范围确认"
-          questionZh="请选择"
+          questionZh=""
           options={[]}
-          questions={questions}
+          questions={decisionAxisQuestions}
           onSubmitAnswers={(answers, summary) => {
             submitted.push({ answers, summary });
           }}
@@ -298,23 +317,23 @@ test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and 
     const text = view.container.textContent ?? "";
     assert.ok(!text.includes("研究目的（根决策）"), `${loc} must not leak zh-CN axis header`);
     assert.ok(!text.includes("地表形变"), `${loc} must not leak zh-CN option label`);
-    assert.ok(!text.includes("复数相位"), `${loc} must not leak zh-CN option description`);
+    assert.ok(!text.includes("请选择您的研究目的"), `${loc} must localize known axis prompt`);
     if (loc === "en") {
+      assert.ok(text.includes("Research Purpose"));
+      assert.ok(text.includes("What is the primary analysis goal for this data search?"));
       assert.ok(text.includes("InSAR Surface Deformation & Interferometry"));
     } else {
+      assert.ok(text.includes("研究目的"));
+      assert.ok(text.includes("このデータ検索の主な解析目的は何ですか？"));
       assert.ok(text.includes("InSAR 地表変動・干渉解析"));
     }
-    const opt0 = view.container.querySelector('[data-option-value="insar_deformation"]') as HTMLButtonElement;
-    assert.ok(opt0);
-    fireEvent.click(opt0);
-    const q2Opt0 = view.container.querySelector('[data-option-value="recent_3m"]') as HTMLButtonElement;
-    const q2Opt1 = view.container.querySelector('[data-option-value="recent_6m"]') as HTMLButtonElement;
-    assert.ok(q2Opt0 && q2Opt1);
-    fireEvent.click(q2Opt0);
-    fireEvent.click(q2Opt1);
-    const submitBtn = view.container.querySelector('[data-testid="agent-question-submit-btn"]') as HTMLButtonElement;
-    assert.ok(submitBtn);
-    fireEvent.click(submitBtn);
+    fireEvent.click(view.container.querySelector('[data-option-value="insar_deformation"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-option-value="SLC"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-option-value="sentinel-1"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-option-value="sentinel-2-l2a"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-option-value="recent_3m"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-option-value="recent_6m"]') as HTMLButtonElement);
+    fireEvent.click(view.container.querySelector('[data-testid="agent-question-submit-btn"]') as HTMLButtonElement);
     assert.equal(submitted.length, 1);
     assert.ok(!submitted[0]!.summary.includes("："), `${loc} summary must not use fullwidth Chinese colon`);
     assert.ok(!submitted[0]!.summary.includes("、"), `${loc} summary must not use Chinese enumeration comma`);
@@ -322,6 +341,54 @@ test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and 
     assert.ok(submitted[0]!.summary.includes(", "), `${loc} summary must use locale list separator`);
     cleanup();
   }
+
+  // ja: free-form prompt and Kanji admin region options must stay intact
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+  setCurrentLocale("ja");
+  const jaFreeView = render(
+    <I18nProvider>
+      <AgentQuestionCard
+        titleZh="対象地域の確認"
+        questionZh="どの行政区域を対象にしますか？"
+        options={[
+          { value: "nominatim:1543125", label_zh: "東京都 千代田区", description_zh: "都心部の研究エリア" },
+          { value: "opt_1", label_zh: "大阪府 大阪市" },
+        ]}
+      />
+    </I18nProvider>,
+  );
+  const jaText = jaFreeView.container.textContent ?? "";
+  assert.ok(jaText.includes("対象地域の確認"), "ja free-form title with Kanji must be preserved");
+  assert.ok(jaText.includes("どの行政区域を対象にしますか？"), "ja free-form prompt with Kanji must be preserved");
+  assert.ok(jaText.includes("東京都 千代田区"), "ja Kanji option label must be preserved");
+  assert.ok(jaText.includes("都心部の研究エリア"), "ja Kanji description must be preserved");
+  assert.ok(!jaText.includes("nominatim:1543125"), "ja must never degrade Kanji option to nominatim raw key");
+  assert.ok(!jaText.includes("opt_1"), "ja must never degrade Kanji option to opt_1");
+  cleanup();
+
+  // en: free-form CJK prompt & admin options must never become null or expose datav:/nominatim: raw keys
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  setCurrentLocale("en");
+  const enFreeView = render(
+    <I18nProvider>
+      <AgentQuestionCard
+        titleZh="行政区划确认"
+        questionZh="请选择要分析的武汉具体辖区"
+        options={[
+          { value: "datav:420100", label_zh: "湖北省 武汉市", description_zh: "市域完整边界" },
+          { value: "nominatim:998877", label_zh: "武汉市 武昌区" },
+        ]}
+      />
+    </I18nProvider>,
+  );
+  const enPrompt = enFreeView.container.querySelector('[data-testid="agent-question-prompt"]');
+  assert.ok(enPrompt, "en free-form prompt must not be nulled out");
+  assert.ok(enPrompt!.textContent?.includes("请选择要分析的武汉具体辖区"));
+  const enText = enFreeView.container.textContent ?? "";
+  assert.ok(enText.includes("湖北省 武汉市"), "en unmatched label_zh must be preserved instead of exposing datav: key");
+  assert.ok(!enText.includes("datav:420100"), "en must never expose datav: raw key");
+  assert.ok(!enText.includes("nominatim:998877"), "en must never expose nominatim: raw key");
+  cleanup();
 });
 
 test("Visual QA P1 #2 regression: MiddleTruncateText eliminates stray slack gap between ellipsis and tail", () => {

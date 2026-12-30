@@ -194,7 +194,7 @@ impl XyzTileTaskSpec {
         let max_source_zoom = if is_custom {
             XYZ_TILE_MAX_ZOOM_LIMIT
         } else {
-            xyz_source_max_zoom(&effective_source_key).min(XYZ_TILE_MAX_ZOOM_LIMIT)
+            effective_xyz_source_max_zoom(&effective_source_key).min(XYZ_TILE_MAX_ZOOM_LIMIT)
         };
         let mut zoom_levels = self.zoom_levels.clone();
         zoom_levels.sort_unstable();
@@ -764,6 +764,46 @@ pub fn is_known_source_key(source_key: &str) -> bool {
     )
 }
 
+pub(crate) fn scientific_basemap_url_template(source_key: &str) -> Option<&'static str> {
+    match source_key.trim().to_ascii_lowercase().as_str() {
+        "arcgis_hillshade" | "arcgishillshade" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_hillshade_dark" | "arcgishillshadedark" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_light_gray" | "arcgislightgray" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_dark_gray" | "arcgisdarkgray" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_ocean" | "arcgisocean" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "eox_black_marble" | "eoxblackmarble" => Some(
+            "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn effective_xyz_source_max_zoom(source_key: &str) -> u32 {
+    match source_key.trim().to_ascii_lowercase().as_str() {
+        "eox_black_marble" | "eoxblackmarble" => 8,
+        "arcgis_ocean" | "arcgisocean" => 13,
+        "arcgis_hillshade"
+        | "arcgishillshade"
+        | "arcgis_hillshade_dark"
+        | "arcgishillshadedark"
+        | "arcgis_light_gray"
+        | "arcgislightgray"
+        | "arcgis_dark_gray"
+        | "arcgisdarkgray" => 16,
+        _ => xyz_source_max_zoom(source_key),
+    }
+}
+
 pub fn is_tianditu_source_spec(source_key: &str, custom_url_template: &str) -> bool {
     let lower = source_key.trim().to_ascii_lowercase();
     if lower.starts_with("tianditu") {
@@ -874,27 +914,7 @@ pub fn build_async_xyz_tile_url(
             .replace("{tk}", &encoded_tk)
             .replace("{token}", &encoded_tk);
     }
-    if let Some(scientific_template) = match normalized_key.as_str() {
-        "arcgis_hillshade" | "arcgishillshade" => Some(
-            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
-        ),
-        "arcgis_hillshade_dark" | "arcgishillshadedark" => Some(
-            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
-        ),
-        "arcgis_light_gray" | "arcgislightgray" => Some(
-            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-        ),
-        "arcgis_dark_gray" | "arcgisdarkgray" => Some(
-            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-        ),
-        "arcgis_ocean" | "arcgisocean" => Some(
-            "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
-        ),
-        "eox_black_marble" | "eoxblackmarble" => Some(
-            "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
-        ),
-        _ => None,
-    } {
+    if let Some(scientific_template) = scientific_basemap_url_template(&normalized_key) {
         return scientific_template
             .replace("{z}", &z.to_string())
             .replace("{y}", &y.to_string())
