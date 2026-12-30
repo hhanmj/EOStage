@@ -12514,4 +12514,108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn application_open_geodata_query_routes_gee_diagnose_connection_to_cloud_suite() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_cmd_gee_diag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Obtain a guaranteed-closed loopback port so Step 1 fails fast offline without network I/O.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        std::fs::write(
+            root.join("network-settings.json"),
+            serde_json::json!({
+                "global_mode": "manual",
+                "proxy_url": format!("127.0.0.1:{closed_port}"),
+                "source_overrides": {
+                    "gee": "manual"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let req: crate::geodata_tools::OpenGeodataQueryRequest =
+            serde_json::from_value(serde_json::json!({
+                "dataset": "gee_diagnose_connection",
+                "gee_params": {}
+            }))
+            .expect("valid OpenGeodataQueryRequest");
+
+        let res = crate::commands::execute_open_geodata_query_for_desktop(
+            &root,
+            &req,
+            &|| true,
+            &|_| {},
+        )
+        .expect(
+            "gee_diagnose_connection must route to gee_cloud_suite, not UNSUPPORTED_OPEN_GEODATA_DATASET",
+        );
+        assert_eq!(res["ok"], serde_json::json!(false), "{res}");
+        assert_eq!(
+            res["failed_step"],
+            serde_json::json!("network_proxy"),
+            "{res}"
+        );
+        assert!(
+            res["effective_proxy_redacted"]
+                .as_str()
+                .is_some_and(|p| p.contains(&closed_port.to_string())),
+            "effective proxy must be reported: {res}"
+        );
+        assert!(
+            res["steps"].as_array().is_some_and(|s| !s.is_empty()),
+            "diagnostic steps must be populated: {res}"
+        );
+
+        // Reject invalid session_id and unsupported tool_name consistently with geodata_tools.
+        let bad_sid_req: crate::geodata_tools::OpenGeodataQueryRequest =
+            serde_json::from_value(serde_json::json!({
+                "dataset": "gee_diagnose_connection",
+                "session_id": "../escape"
+            }))
+            .unwrap();
+        let bad_sid_err = crate::commands::execute_open_geodata_query_for_desktop(
+            &root,
+            &bad_sid_req,
+            &|| true,
+            &|_| {},
+        )
+        .expect_err("invalid session_id must be rejected");
+        assert!(
+            bad_sid_err.contains("GEE_ARTIFACT_INVALID_SESSION_ID"),
+            "{bad_sid_err}"
+        );
+
+        let bad_tool_req: crate::geodata_tools::OpenGeodataQueryRequest =
+            serde_json::from_value(serde_json::json!({
+                "dataset": "gee_diagnose_connection",
+                "tool_name": "download"
+            }))
+            .unwrap();
+        let bad_tool_err = crate::commands::execute_open_geodata_query_for_desktop(
+            &root,
+            &bad_tool_req,
+            &|| true,
+            &|_| {},
+        )
+        .expect_err("unsupported tool_name must be rejected");
+        assert!(
+            bad_tool_err.contains("UNSUPPORTED_OPEN_GEODATA_TOOL"),
+            "{bad_tool_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
