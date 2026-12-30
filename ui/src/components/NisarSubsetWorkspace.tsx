@@ -1056,7 +1056,7 @@ export function NisarSubsetWorkspace({
           <aside className="flex min-h-[300px] min-w-0 flex-col bg-sp-surface md:min-h-0">
             <div className="flex h-[42px] shrink-0 items-center justify-between border-b border-sp-line bg-[#fafafa] dark:bg-[#141416] px-3.5 select-none">
               <h3 className="text-[13px] font-semibold tracking-tight text-sp-text">裁剪设置</h3>
-              <span className="text-[11px] text-sp-text-muted">按真实足迹计算</span>
+              <span className="text-[11px] text-sp-text-muted">按真实范围计算</span>
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-sp-line">
@@ -1202,7 +1202,7 @@ export function NisarSubsetWorkspace({
 
               {/* 派生交付说明与科学提示 */}
               <div className="space-y-1.5 px-3.5 py-3 text-xs leading-relaxed text-sp-text-secondary">
-                <p>每景实际范围会在后端读取产品结构后按真实足迹计算，不用外接矩形代替。</p>
+                <p>每景实际范围会在后端读取产品结构后按真实范围计算，不用外接矩形代替。</p>
                 <p data-testid="nisar-workspace-estimate-summary">{liveEstimateSummary}</p>
                 <p>输出：每景一个客户端派生、PROVISIONAL HDF5。</p>
               </div>

@@ -513,7 +513,7 @@ export function GlobalCommandPalette({
       {
         id: "cmd-insar-cloud",
         group: "workbench",
-        groupLabel: "功能与工作台",
+        groupLabel: wbGroupLabel,
         title: t("shell.nav.insar"),
         subtitle: "ASF HyP3 → MintPy",
         badge: "Beta",

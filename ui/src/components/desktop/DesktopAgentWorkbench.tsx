@@ -632,6 +632,8 @@ export interface DesktopAgentWorkbenchProps {
   onMapTerrainEnabledChange?: (enabled: boolean) => void;
   mapPlaceLabelMode?: PlaceLabelMode;
   onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  mapWorldBoundaryEnabled?: boolean;
+  onMapWorldBoundaryEnabledChange?: (enabled: boolean) => void;
   resizeSuspended?: boolean;
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
@@ -689,7 +691,7 @@ function writePersistedPanelWidth(width: number | null): void {
 }
 
 
-function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
+export function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (isEnabledMapProvider(trimmed as MapProviderKey)) {
@@ -742,10 +744,37 @@ function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
     gaodesatellite: "gaodeSatellite",
     gaode_map: "gaodeMap",
     gaodemap: "gaodeMap",
+    arcgis_hillshade: "arcgisHillshade",
+    arcgishillshade: "arcgisHillshade",
+    hillshade: "arcgisHillshade",
+    山体阴影: "arcgisHillshade",
+    arcgis_hillshade_dark: "arcgisHillshadeDark",
+    arcgishillshadedark: "arcgisHillshadeDark",
+    hillshade_dark: "arcgisHillshadeDark",
+    dark_hillshade: "arcgisHillshadeDark",
+    暗色山体阴影: "arcgisHillshadeDark",
+    arcgis_light_gray: "arcgisLightGray",
+    arcgislightgray: "arcgisLightGray",
+    light_gray: "arcgisLightGray",
+    浅灰: "arcgisLightGray",
+    arcgis_dark_gray: "arcgisDarkGray",
+    arcgisdarkgray: "arcgisDarkGray",
+    dark_gray: "arcgisDarkGray",
+    深灰: "arcgisDarkGray",
+    arcgis_ocean: "arcgisOcean",
+    arcgisocean: "arcgisOcean",
+    ocean: "arcgisOcean",
+    海洋: "arcgisOcean",
     eox_sentinel2: "eoxSentinel2",
     eoxsentinel2: "eoxSentinel2",
     eox_sentinel2_2024: "eoxSentinel2",
     eoxsentinel22024: "eoxSentinel2",
+    eox_black_marble: "eoxBlackMarble",
+    eoxblackmarble: "eoxBlackMarble",
+    black_marble: "eoxBlackMarble",
+    blackmarble: "eoxBlackMarble",
+    夜光: "eoxBlackMarble",
+    夜间灯光: "eoxBlackMarble",
     nasa_blue_marble: "nasaBlueMarble",
     nasabluemarble: "nasaBlueMarble",
     blue_marble: "nasaBlueMarble",
@@ -1732,6 +1761,8 @@ export function DesktopAgentWorkbench({
   onMapTerrainEnabledChange,
   mapPlaceLabelMode,
   onMapPlaceLabelModeChange,
+  mapWorldBoundaryEnabled,
+  onMapWorldBoundaryEnabledChange,
   resizeSuspended = false,
   globeRuntimeLoader,
   globeImageLoader,
@@ -6399,7 +6430,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             const activePlanStep = it.steps.find((st) => st.status === "running");
             if (activePlanStep) {
               runningToolHint =
-                activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                locale === "zh-CN"
+                  ? activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id)
+                  : resolveAgentToolDisplayName(activePlanStep.tool_id);
             }
           }
         } else if (
@@ -6744,7 +6777,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 const activePlanStep = sit.steps.find((st) => st.status === "running");
                 if (activePlanStep) {
                   segRunningToolHint =
-                    activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                    locale === "zh-CN"
+                      ? activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id)
+                      : resolveAgentToolDisplayName(activePlanStep.tool_id);
                 }
               }
             }
@@ -7262,34 +7297,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     : undefined;
                 const isVector = layer.layerKind === "vector";
                 const handleFallbackOrError = (reason?: string) => {
-                  if (!isVector) {
-                    setActionError(
-                      reason?.trim() || t("errors.bridgeText.localGisRasterPreviewMissing")
-                    );
-                    return;
-                  }
-                  registerLayer(
-                    targetWorkspace,
-                    {
-                      id: layer.layerId,
-                      title: layer.title,
-                      sourceKind: "local_file",
-                      localSubkind: "local_vector",
-                      localPath: layer.sourcePath || null,
-                      renderKind: "vector_geojson",
-                      renderSpec: {
-                        renderKind: "vector_geojson",
-                        data: { type: "FeatureCollection", features: [] },
-                      },
-                      bbox: validBbox ?? null,
-                      visible: true,
-                      opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
-                      provenance: {
-                        localPath: layer.sourcePath,
-                        toolName: "eostage_load_map_layer",
-                      },
-                    },
-                    { autoZoom: Boolean(layer.flyTo), placeOnTop: true }
+                  setActionError(
+                    reason?.trim() ||
+                      t(
+                        isVector
+                          ? "errors.bridgeText.localGisReadFailed"
+                          : "errors.bridgeText.localGisRasterPreviewMissing"
+                      )
                   );
                 };
                 if (
@@ -9582,6 +9596,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onTerrainEnabledChange={onMapTerrainEnabledChange}
                   placeLabelMode={mapPlaceLabelMode}
                   onPlaceLabelModeChange={onMapPlaceLabelModeChange}
+                  worldBoundaryEnabled={mapWorldBoundaryEnabled}
+                  onWorldBoundaryEnabledChange={onMapWorldBoundaryEnabledChange}
                   globeRuntimeLoader={globeRuntimeLoader}
                   globeImageLoader={globeImageLoader}
                   onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
@@ -11319,7 +11335,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                   onDismiss={() => handleQuestionDismiss(pendingQuestionInfo)}
                                   onSelectOption={(val, opt) => {
-                                    const label = opt.label_zh || val;
+                                    const label = locale === "zh-CN" ? (opt.label_zh || val) : val;
                                     const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
                                     if (passive) {
                                       void handleQuestionDismiss(pendingQuestionInfo);
@@ -11333,8 +11349,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     }
                                   }}
                                   onSubmitMulti={(vals, opts) => {
-                                    const labels = opts.map((o) => o.label_zh || o.value);
-                                    const summary = labels.join("、") || vals.join("、");
+                                    const labels = opts.map((o) =>
+                                      locale === "zh-CN" ? (o.label_zh || o.value) : o.value
+                                    );
+                                    const sep = locale === "zh-CN" ? "、" : ", ";
+                                    const summary = labels.join(sep) || vals.join(sep);
                                     const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
                                     void handleQuestionSubmitAnswers(
                                       pendingQuestionInfo,
@@ -11363,7 +11382,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   settled = {
                                     value: matchedOpt.value,
                                     values: [matchedOpt.value],
-                                    label: matchedOpt.label_zh || matchedOpt.value,
+                                    label:
+                                      locale === "zh-CN"
+                                        ? matchedOpt.label_zh || matchedOpt.value
+                                        : matchedOpt.value,
                                     passive: isPassiveDismissQuestionOption(
                                       matchedOpt.value,
                                       matchedOpt.label_zh

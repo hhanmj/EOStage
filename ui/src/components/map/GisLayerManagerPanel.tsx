@@ -1844,13 +1844,15 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               <span
                 data-testid={`gis-layer-title-${layer.id}`}
                 className={cn(
-                  "flex min-w-0 w-full items-baseline text-xs font-medium text-sp-text",
+                  "flex min-w-0 w-full overflow-hidden items-baseline text-xs font-medium text-sp-text",
                   !effectivelyVisible && "text-sp-text-muted line-through",
                 )}
                 title={displayTitle}
               >
                 <span className="min-w-0 truncate">{titleHead}</span>
-                {titleTail && <span className="shrink-0 whitespace-nowrap">{titleTail}</span>}
+                {titleTail && (
+                  <span className="min-w-0 shrink-0 max-w-full truncate whitespace-nowrap">{titleTail}</span>
+                )}
               </span>
             </button>
 

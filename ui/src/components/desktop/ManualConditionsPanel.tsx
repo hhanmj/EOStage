@@ -634,7 +634,7 @@ function shortPlatformBadgeLabel(plat: string): string {
 
 const DEM_DATASET_SPECS: Record<
   string,
-  { resolution: string; datum: string; geoid: string; channel: string }
+  { resolution: string; datum: string; geoid: "EGM2008" | "EGM96" | null; channel: string }
 > = {
   COP30: {
     resolution: "30m (1 arc-sec)",
@@ -675,13 +675,13 @@ const DEM_DATASET_SPECS: Record<
   SRTM_GL1_ELLIPSOIDAL: {
     resolution: "30m (1 arc-sec)",
     datum: "WGS84 椭球高",
-    geoid: "WGS84",
+    geoid: null,
     channel: "OpenTopography · 需 API Key",
   },
   AW3D30_ELLIPSOIDAL: {
     resolution: "30m (1 arc-sec)",
     datum: "WGS84 椭球高",
-    geoid: "WGS84",
+    geoid: null,
     channel: "OpenTopography · 需 API Key",
   },
   ASTER_GDEM_V3: {
@@ -711,7 +711,7 @@ const DEM_DATASET_SPECS: Record<
   NISAR_DEM: {
     resolution: "30m (1 arc-sec)",
     datum: "WGS84 椭球高",
-    geoid: "WGS84",
+    geoid: null,
     channel: "ASF Earthdata · 需账号",
   },
 };
@@ -2976,12 +2976,18 @@ export function ManualConditionsPanel({
                                 "arcgis_satellite",
                                 "esri_wayback",
                                 "eox_sentinel2_2024",
+                                "eox_black_marble",
                                 "nasa_blue_marble",
                                 "google_satellite",
                                 "google_hybrid",
                                 "gaode_satellite",
                                 "tianditu_satellite",
                                 "arcgis_topo",
+                                "arcgis_hillshade",
+                                "arcgis_hillshade_dark",
+                                "arcgis_light_gray",
+                                "arcgis_dark_gray",
+                                "arcgis_ocean",
                                 "opentopomap",
                                 "tianditu_terrain",
                                 "arcgis_street",
@@ -6223,7 +6229,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-0.5 min-w-0">
                           <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
                           <span className="text-xs text-sp-text-muted leading-snug">
-                            {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
+                            {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid ?? "EGM2008" })}
                           </span>
                         </div>
                       </label>

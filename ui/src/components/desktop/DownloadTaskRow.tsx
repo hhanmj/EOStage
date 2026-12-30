@@ -2191,10 +2191,10 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           {singleSceneName ? (
             <div
               data-testid="single-scene-name"
-              className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
+              className="h-[18px] leading-[18px] min-w-0 overflow-hidden font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              <MiddleTruncateText text={t(isOrbitTask ? "downloads.row.singleOrbitLabel" : "downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full" title={singleSceneName} />
+              <MiddleTruncateText text={t(isOrbitTask ? "downloads.row.singleOrbitLabel" : "downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full max-w-full overflow-hidden" title={singleSceneName} />
             </div>
           ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
             <div
@@ -2606,7 +2606,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                         />
                         <MiddleTruncateText
                           text={item.scene_id}
-                          className="font-mono text-xs flex-1 text-sp-text"
+                          className="font-mono text-xs flex-1 min-w-0 max-w-full overflow-hidden text-sp-text"
                         />
                         {(() => {
                           const extSummary = burstExtensionSummary(item.asset_basenames);
@@ -2935,7 +2935,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                       <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
                       <MiddleTruncateText
                         text={readableId}
-                        className="font-mono text-xs flex-1 text-sp-text"
+                        className="font-mono text-xs flex-1 min-w-0 max-w-full overflow-hidden text-sp-text"
                       />
                     </div>
                   );

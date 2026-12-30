@@ -1052,7 +1052,7 @@ export function AgentComposer({
                     <button
                       type="button"
                       data-testid={`composer-attachment-preview-${att.id}`}
-                      aria-label={`预览 ${att.name}`}
+                      aria-label={t("agent.composer.previewAttachmentAria", { name: att.name })}
                       onClick={() => setComposerLightboxIndex(Math.max(0, imgIdx))}
                       className="block h-full w-full cursor-zoom-in border-0 bg-transparent p-0"
                     >

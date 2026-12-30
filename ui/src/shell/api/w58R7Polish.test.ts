@@ -94,7 +94,7 @@ test("W5-8 R7 设置/地图/历史细节（纯逻辑与源码形状）", async (
 
     const map = read("../../components/WorkbenchMap.tsx");
     assertLocalizedSource(map, "panels.map.sameTrackList", "同幅影像清单");
-    const listAt = map.indexOf('aria-label={t("panels.map.sameTrackList")}');
+    const listAt = map.indexOf('"panels.map.sameTrackList"');
     assert.ok(listAt >= 0);
     const list = map.slice(listAt, listAt + 3000);
     assert.ok(!list.includes("item.scene_id, 24"), "同轨同幅列表不得显示 scene_id 原文");

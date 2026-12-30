@@ -608,7 +608,7 @@ import { observeOpticalPreparation } from "@/lib/opticalPreparation";
 
 function humanPreparationTitle(resourceId: string): string {
   const trimmed = (resourceId || "").trim();
-  if (!trimmed) return "数据下载任务";
+  if (!trimmed) return translateMessage(getCurrentLocale(), "mapWorkbench.desktop.defaultDownloadTaskTitle");
   const fromCatalog = CATALOG_METADATA_REGISTRY[trimmed]?.name;
   if (fromCatalog) return fromCatalog;
   return canonicalSourceDisplayName(trimmed);
@@ -1837,6 +1837,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [mapGlobeMode, setMapGlobeMode] = useState<boolean>(false);
   const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
   const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const [mapWorldBoundaryEnabled, setMapWorldBoundaryEnabled] = useState<boolean>(false);
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
   const [manualPanelToggles, setManualPanelToggles] = useState<WorkbenchPanelToggles | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
@@ -4786,7 +4787,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           newResourceId = "atmospheric.gacos.ztd.v1";
           companionNotice = {
             tone: "neutral",
-            text: "已切换至 GACOS 大气延迟改正：支持按当前 AOI 与日期主动申请天顶总延迟格网。",
+            text: translate("mapWorkbench.desktop.switchedToGacosNotice"),
           };
           if (activeResourceId === newResourceId) {
             setScientificMode("sar");
@@ -4801,7 +4802,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           newResourceId = "orbit.sentinel-1.poeorb.v1";
           companionNotice = {
             tone: "neutral",
-            text: "已切换至 Sentinel-1 精密轨道（POEORB/RESORB）：支持按 AOI + 日期检索下载或扫描本地影像文件夹。",
+            text: translate("mapWorkbench.desktop.switchedToPoerbNotice"),
           };
           if (activeResourceId === newResourceId) {
             setScientificMode("sar");
@@ -4861,15 +4862,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             setTaskOutcomeNotice({
               tone: "neutral",
               text: hasSpecificGeeAsset
-                ? `已切换 GEE 数据集：${afterOpts.geeAssetId}`
-                : "已留在 GEE 云端计算工作台",
+                ? translate("mapWorkbench.desktop.switchedGeeAssetNotice", { asset: afterOpts.geeAssetId })
+                : translate("mapWorkbench.desktop.stayedInGeeNotice"),
             });
             return;
           }
           if (hasSpecificGeeAsset) {
             companionNotice = {
               tone: "neutral",
-              text: `已选定 GEE 数据集：${afterOpts.geeAssetId}（当前在数据检索浏览与裁剪；如需云端合成/指数请切至「GEE 云端计算与制图」）`,
+              text: translate("mapWorkbench.desktop.selectedGeeAssetNotice", { asset: afterOpts.geeAssetId }),
             };
           }
         }
@@ -6513,7 +6514,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const existing = resolveConfiguredNonTmpDir(toolSpecificDir);
       if (existing) return existing;
       if (isTauriDesktopHost() && !isFixtureBackend()) {
-        const picked = await pickDirectory("选择数据下载保存目录", readLastDownloadDir() || undefined);
+        const picked = await pickDirectory(
+          translate("mapWorkbench.desktop.pickDownloadDirTitle"),
+          readLastDownloadDir() || undefined,
+        );
         if (picked && picked.ok && picked.path && nonTemporaryOutputDir(picked.path)) {
           const cleanPicked = picked.path.trim();
           updateWorkbenchToolOptions({ [optionKey]: cleanPicked });
@@ -7245,9 +7249,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           let lastRecordErr = "";
           lastXyzProducedOutputRef.current = false;
 
+          const SCIENTIFIC_BUILTIN_XYZ_TEMPLATES: Readonly<Record<string, string>> = {
+            arcgis_hillshade:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+            arcgis_hillshade_dark:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
+            arcgis_light_gray:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            arcgis_dark_gray:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            arcgis_ocean:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+            eox_black_marble:
+              "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
+          };
           const singleMultiZoomCall = isSingleFileTileArchive || !toolOpts.xyzTileStitchMosaic;
           for (const period of periodList) {
             const periodSrcPart = period ? `wayback_${period.releaseNum}` : srcPart;
+            const scientificBuiltinTemplate =
+              !isCustom && !period
+                ? SCIENTIFIC_BUILTIN_XYZ_TEMPLATES[periodSrcPart.toLowerCase()]
+                : undefined;
+            const ipcSrcPart = scientificBuiltinTemplate ? "custom|wgs84" : periodSrcPart;
+            const ipcCode = isCustom ? customUrl : scientificBuiltinTemplate;
             const wbSuffix = period ? `_wb_${period.releaseNum}` : "";
             const periodOutDir =
               period && targetOut.trim()
@@ -7268,10 +7292,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 resume: requestedResume,
                 overlay_source: requestedOverlaySource,
                 custom_headers: requestedCustomHeaders,
-                code: isCustom ? customUrl : undefined,
+                code: ipcCode,
                 year: primaryZoom,
                 zooms: zoomList,
-                keyword: `${periodSrcPart}:${primaryZoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
+                keyword: `${ipcSrcPart}:${primaryZoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
                 output_path: periodOutDir,
               });
               if (!isCurrentSearch()) {
@@ -7354,9 +7378,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_headers: requestedCustomHeaders,
-                  code: isCustom ? customUrl : undefined,
+                  code: ipcCode,
                   year: zoom,
-                  keyword: `${periodSrcPart}:${zoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
+                  keyword: `${ipcSrcPart}:${zoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
                   output_path: periodOutDir,
                 });
                 if (!isCurrentSearch()) {
@@ -9153,7 +9177,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   auto_convert_ellipsoid: effectiveAutoConvert,
                   export_sarscape: effectiveExportSarscape,
                   plan_msg: planMsg,
-                  dataset_label: `${effectiveDemSource} DEM (${tileCount} 块)`,
+                  dataset_label: translate("mapWorkbench.desktop.demDatasetLabel", {
+                    source: effectiveDemSource,
+                    count: tileCount,
+                  }),
                   resource_id: effectiveResourceId,
                   estimated_total_bytes: 0,
                 },
@@ -9529,7 +9556,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ? "EGM2008"
                   : null,
               requiresConversion: resolvedDatum.datum !== "WGS84_ELLIPSOID",
-              message: "高程转换已成功完成并写入磁盘",
+              message: translate("mapWorkbench.desktop.demConvertSuccess"),
               rawDemPath: String(res.raw_dem_path || localDemPath),
               ellipsoidDemPath: String(res.ellipsoid_dem_path || ""),
               sarscapeDemPath:
@@ -17304,6 +17331,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onMapTerrainEnabledChange={setMapTerrainEnabled}
                 mapPlaceLabelMode={mapPlaceLabelMode}
                 onMapPlaceLabelModeChange={setMapPlaceLabelMode}
+                mapWorldBoundaryEnabled={mapWorldBoundaryEnabled}
+                onMapWorldBoundaryEnabledChange={setMapWorldBoundaryEnabled}
                 tiandituToken={tiandituToken}
                 onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
                 forcedSubscene={
@@ -17696,6 +17725,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onMapTerrainEnabledChange={setMapTerrainEnabled}
               mapPlaceLabelMode={mapPlaceLabelMode}
               onMapPlaceLabelModeChange={setMapPlaceLabelMode}
+              mapWorldBoundaryEnabled={mapWorldBoundaryEnabled}
+              onMapWorldBoundaryEnabledChange={setMapWorldBoundaryEnabled}
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
