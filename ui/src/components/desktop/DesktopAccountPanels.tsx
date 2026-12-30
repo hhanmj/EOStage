@@ -629,7 +629,7 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
     <div className="space-y-3" data-provider-session-panel="usgs">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <CredentialInputField provider="USGS" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={configured} />
-        <CredentialInputField provider="USGS" label="Application Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" />
+        <CredentialInputField provider="USGS" label={t("accounts.fields.applicationToken")} value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" />
       </div>
       <PanelActions provider="USGS" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || (editing ? !complete : !configured)}
@@ -865,12 +865,12 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
             onClick={() => { setMode(value); setVerification(null); setNetrcValidity(null); }}
             className={`rounded-sp-sm px-3 py-1.5 text-[13px] ${mode === value ? "bg-sp-surface text-sp-text shadow-card" : "text-sp-text-secondary hover:text-sp-text"}`}
           >
-            {value === "token" ? "Token" : t("accounts.earthdata.loginMode")}
+            {value === "token" ? t("accounts.fields.token") : t("accounts.earthdata.loginMode")}
           </button>
         ))}
       </div>
       {mode === "token" ? (
-        <CredentialInputField provider="Earthdata" label="Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" />
+        <CredentialInputField provider="Earthdata" label={t("accounts.fields.token")} value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" />
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <CredentialInputField provider="Earthdata" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={hasSavedLogin} />

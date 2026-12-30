@@ -8499,8 +8499,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           finishSearchBusy();
           return false;
         }
-        const effectiveAutoConvert =
-          typeof overrideAutoConvertEllipsoid === "boolean"
+        const isAlreadyEllipsoidDem =
+          effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL");
+        const effectiveAutoConvert = isAlreadyEllipsoidDem
+          ? false
+          : typeof overrideAutoConvertEllipsoid === "boolean"
             ? overrideAutoConvertEllipsoid
             : frozenDem
               ? frozenDem.autoConvertEllipsoid
@@ -15821,11 +15824,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onStartNewChat={handleStartNewChat}
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        workspaces={paletteWorkspaces}
-        activeWorkspaceId={activeWorkspace?.workspace_id ?? null}
-        activeWorkspaceName={activeWorkspace?.name ?? null}
-        onSelectWorkspace={(wsId) => void handleSelectWorkspace(wsId)}
-        onCreateWorkspace={() => void handleCreateWorkspace()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
           adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";

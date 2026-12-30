@@ -532,6 +532,8 @@ export const shell = {
     noTasks: "暂无任务",
     switchWorkspaceTooltip: "快速切换工作区或功能模块",
     workspaceMenuAria: "工作区与模块切换菜单",
+    switchViewTooltip: "快速切换视图与功能模块",
+    viewMenuAria: "视图切换菜单",
     workspaceSectionLabel: "工作区",
     currentWorkspaceBadge: "当前",
     createWorkspace: "新建工作区",
@@ -1019,6 +1021,9 @@ export const shell = {
     installingBtn: "正在安装组件…",
     openSettingsBtn: "前往运行环境与工具",
     cancelBtn: "取消",
+    cancelInstallBtn: "取消安装",
+    cancellingBtn: "正在取消…",
+    cancelledNotice: "已取消本次组件安装，您可以随时重试或仅下载原始 GeoTIFF。",
     errorNoRegistryEntry: "组件库目录中未找到 {id} 的可用安装包，请打开「运行环境与工具」手动指定镜像或本地压缩包。",
     errorInstallFailed: "组件安装失败，请检查网络或尝试切换镜像源后重试。",
     componentNames: {

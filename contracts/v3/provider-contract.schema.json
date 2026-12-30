@@ -1628,7 +1628,8 @@
         "without_progress": {"type": "integer", "minimum": 0},
         "transferring": {"type": "integer", "minimum": 0},
         "idle": {"type": "integer", "minimum": 0},
-        "waiting": {"type": "integer", "minimum": 0}
+        "waiting": {"type": "integer", "minimum": 0},
+        "post_processing": {"type": "boolean", "default": false}
       }
     },
     "TaskOverviewFailureCode": {

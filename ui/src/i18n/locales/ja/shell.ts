@@ -534,6 +534,8 @@ export const shell: Messages["shell"] = {
     noTasks: "タスクなし",
     switchWorkspaceTooltip: "ワークスペース・表示切替",
     workspaceMenuAria: "ワークスペース・表示切替メニュー",
+    switchViewTooltip: "表示切替",
+    viewMenuAria: "表示切替メニュー",
     workspaceSectionLabel: "ワークスペース",
     currentWorkspaceBadge: "現在",
     createWorkspace: "新規ワークスペース",
@@ -1021,6 +1023,9 @@ export const shell: Messages["shell"] = {
     installingBtn: "導入中…",
     openSettingsBtn: "ランタイムとツールを開く",
     cancelBtn: "キャンセル",
+    cancelInstallBtn: "導入をキャンセル",
+    cancellingBtn: "キャンセル中…",
+    cancelledNotice: "コンポーネントの導入をキャンセルしました。いつでも再試行するか、生 GeoTIFF のみダウンロードできます。",
     errorNoRegistryEntry: "コンポーネント {id} の導入パッケージが見つかりませんでした。「ランタイムとツール」からミラー変更またはローカル導入をお試しください。",
     errorInstallFailed: "コンポーネントの導入に失敗しました。ネットワーク接続またはミラー設定を確認して再試行してください。",
     componentNames: {

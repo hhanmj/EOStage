@@ -534,6 +534,8 @@ export const shell: Messages["shell"] = {
     noTasks: "No tasks",
     switchWorkspaceTooltip: "Switch workspace or view",
     workspaceMenuAria: "Workspace and view switcher menu",
+    switchViewTooltip: "Switch view",
+    viewMenuAria: "View switcher menu",
     workspaceSectionLabel: "Workspaces",
     currentWorkspaceBadge: "Active",
     createWorkspace: "New workspace",
@@ -1021,6 +1023,9 @@ export const shell: Messages["shell"] = {
     installingBtn: "Installing...",
     openSettingsBtn: "Open Runtime & Tools",
     cancelBtn: "Cancel",
+    cancelInstallBtn: "Cancel Install",
+    cancellingBtn: "Cancelling…",
+    cancelledNotice: "Installation cancelled. You can retry anytime or download the raw GeoTIFF only.",
     errorNoRegistryEntry: "No matching package was found for {id} in the registry. Open Runtime & Tools to choose a mirror or local archive.",
     errorInstallFailed: "Component installation failed. Check your network connection or try another mirror.",
     componentNames: {
