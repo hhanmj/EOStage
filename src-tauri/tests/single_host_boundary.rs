@@ -1369,3 +1369,39 @@ fn open_science_commands_are_registered_and_guarded() {
         );
     }
 }
+
+#[test]
+fn wsl2_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let wsl2_cmds = include_str!("../src/wsl2_commands.rs");
+
+    assert!(
+        wsl2_cmds.contains("tauri::async_runtime::spawn_blocking("),
+        "wsl2_commands must offload blocking work via spawn_blocking"
+    );
+
+    for command in [
+        "wsl2_preflight",
+        "wsl2_install_rootfs",
+        "wsl2_uninstall_rootfs",
+        "wsl2_cancel_run",
+    ] {
+        assert!(
+            shell.contains(&format!("wsl2_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(wsl2_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("run_blocking(move ||"),
+            "{command} must run off the window thread"
+        );
+    }
+}

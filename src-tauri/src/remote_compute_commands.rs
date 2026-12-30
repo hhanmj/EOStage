@@ -9,23 +9,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use insar_agent::adapters::adapter_for_engine;
-use insar_agent::compute_target::{ComputeJobState, ComputeTargetKind};
+use insar_agent::adapters::isce3::{
+    parse_local_wsl2_exit_status, Isce3Adapter, LocalWsl2ExecutionRunner,
+};
+use insar_agent::compute_target::{ComputeJobState, ComputeTargetKind, LocalWsl2Target};
 use insar_agent::insar_engine_adapter::{
-    AdapterPreflightReport, GeneratedEnginePlan, InsarRemoteEngineKind, InsarStackJobSpec,
-    SubmittedJobHandle,
+    verify_engine_plan_digest, AdapterPreflightReport, GeneratedEnginePlan, InsarEngineAdapter,
+    InsarRemoteEngineKind, InsarStackJobSpec, SubmittedJobHandle,
 };
 use insar_agent::pullback_validator::PullbackManifest;
 use insar_agent::remote_job_ledger::{
     now_epoch_ms, RemoteJobLedger, RemoteJobRecord, REMOTE_JOB_LEDGER_FILENAME,
 };
 use insar_agent::remote_transport::{
-    ControlMasterConfig, OpenSshTransport, RemoteTransportExecutor, SshAuthConfig,
-    SshConnectionProfile, SshHostKeyPolicy,
+    AllowedRemoteCommand, ControlMasterConfig, OpenSshTransport, RemoteTransportExecutor,
+    SshAuthConfig, SshConnectionProfile, SshHostKeyPolicy,
 };
 use insar_agent::slurm_controller::{
-    SharedRemoteJobLedger, SharedTokenLocks, SlurmCancelReceipt, SlurmJobController,
-    SlurmReconcileResult,
+    ReconcileSource, SharedRemoteJobLedger, SharedTokenLocks, SlurmCancelReceipt,
+    SlurmJobController, SlurmReconcileResult,
 };
+use insar_agent::wsl2_transport::Wsl2LocalTransport;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
@@ -35,6 +39,10 @@ use crate::insar_assistant_tools::InsarEventEmitter;
 use crate::insar_project::{InsarProjectRuntimeState as ProjS, InsarSopRecipeId};
 use crate::remote_pullback_bridge::{
     is_safe_id, land_validated_pullback, validate_project_root_dir, RemotePullbackLandReceipt,
+};
+use crate::wsl2_bootstrap::{
+    cancel_run, launch_staged_wsl2_plan, redact_secrets_for_error, Wsl2BootstrapRuntimeState,
+    Wsl2CancelRequest,
 };
 use crate::ShellError;
 
@@ -65,6 +73,12 @@ fn d_port() -> u16 {
 }
 fn d_to() -> u64 {
     20
+}
+fn d_target_kind() -> ComputeTargetKind {
+    ComputeTargetKind::SlurmHpc
+}
+fn d_ssh_auth() -> SshAuthConfig {
+    SshAuthConfig::SshAgent
 }
 
 /// RAII guard that ensures `RemoteTransportExecutor::close()` is invoked on every
@@ -141,10 +155,17 @@ pub(crate) fn validate_slurm_identifier(raw: &str, label: &str) -> Res<()> {
 pub struct RemoteSshProfileRecord {
     pub profile_id: String,
     pub display_name: String,
+    #[serde(default = "d_target_kind")]
+    pub target_kind: ComputeTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl2_target: Option<LocalWsl2Target>,
+    #[serde(default)]
     pub host: String,
     #[serde(default = "d_port")]
     pub port: u16,
+    #[serde(default)]
     pub user: String,
+    #[serde(default = "d_ssh_auth")]
     pub auth: SshAuthConfig,
     #[serde(default)]
     pub host_key_policy: SshHostKeyPolicy,
@@ -159,6 +180,10 @@ pub struct RemoteSshProfileRecord {
 }
 
 impl RemoteSshProfileRecord {
+    pub fn is_local_wsl2(&self) -> bool {
+        self.target_kind == ComputeTargetKind::LocalWsl2
+    }
+
     pub fn validate(&self) -> Res<()> {
         if let SshAuthConfig::IdentityFile { identity_file, .. } = &self.auth {
             let r = identity_file.to_string_lossy();
@@ -171,9 +196,34 @@ impl RemoteSshProfileRecord {
                 return Err(rc_err("REMOTE_PROFILE_SECRET_REJECTED", "Path only"));
             }
         }
-        self.to_connection_profile()
-            .validate()
-            .map_err(|e| rc_err("REMOTE_PROFILE_INVALID", e.to_string()))?;
+        if self.is_local_wsl2() {
+            if self.profile_id.trim().is_empty()
+                || self.profile_id.len() > 64
+                || self.profile_id.starts_with('-')
+                || !self
+                    .profile_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(rc_err(
+                    "REMOTE_PROFILE_INVALID",
+                    "LocalWsl2 profile_id must match [A-Za-z0-9._-]{1,64} without leading '-'",
+                ));
+            }
+            let target = self.wsl2_target.as_ref().ok_or_else(|| {
+                rc_err(
+                    "REMOTE_PROFILE_INVALID",
+                    "LocalWsl2 profile requires wsl2_target configuration",
+                )
+            })?;
+            target
+                .validate()
+                .map_err(|e| rc_err("REMOTE_PROFILE_INVALID", e.to_string()))?;
+        } else {
+            self.to_connection_profile()
+                .validate()
+                .map_err(|e| rc_err("REMOTE_PROFILE_INVALID", e.to_string()))?;
+        }
         if let Some(root) = self
             .default_zone_r_root
             .as_deref()
@@ -352,6 +402,16 @@ pub fn delete_profile_in_dir(rc: &RcS, d: &Path, profile_id: &str, force: bool) 
 }
 
 pub(crate) fn open_tx(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransportExecutor>> {
+    if p.is_local_wsl2() {
+        let target = p.wsl2_target.as_ref().ok_or_else(|| {
+            rc_err(
+                "REMOTE_PROFILE_INVALID",
+                "LocalWsl2 profile is missing wsl2_target",
+            )
+        })?;
+        let tx = Wsl2LocalTransport::from_target(target).map_err(map_e("WSL2_TRANSPORT_INIT"))?;
+        return Ok(Arc::new(tx));
+    }
     if let SshAuthConfig::IdentityFile { identity_file, .. } = &p.auth {
         if !identity_file.exists() {
             return Err(rc_err(
@@ -369,6 +429,9 @@ pub(crate) fn open_tx(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransport
 }
 
 fn open_tx_short_timeout(p: &RemoteSshProfileRecord) -> Res<Arc<dyn RemoteTransportExecutor>> {
+    if p.is_local_wsl2() {
+        return open_tx(p);
+    }
     if let SshAuthConfig::IdentityFile { identity_file, .. } = &p.auth {
         if !identity_file.exists() {
             return Err(rc_err(
@@ -465,6 +528,270 @@ pub fn preflight_with_transport(
         .plan_and_generate_scripts(spec, &preflight)
         .map_err(map_e("REMOTE_PLAN_FAILED"))?;
     Ok(RemotePreflightResponse { preflight, plan })
+}
+
+pub fn preflight_with_profile_and_transport(
+    profile: &RemoteSshProfileRecord,
+    spec: &InsarStackJobSpec,
+    tx: &dyn RemoteTransportExecutor,
+    c: &Arc<AtomicBool>,
+) -> Res<RemotePreflightResponse> {
+    if profile.is_local_wsl2() {
+        if spec.engine != InsarRemoteEngineKind::Isce3CompassNisar {
+            return Err(rc_err(
+                "REMOTE_ENGINE_UNSUPPORTED",
+                "LocalWsl2 target currently supports Isce3CompassNisar engine workflows",
+            ));
+        }
+        let target = profile.wsl2_target.as_ref().ok_or_else(|| {
+            rc_err(
+                "REMOTE_PROFILE_INVALID",
+                "LocalWsl2 profile is missing wsl2_target",
+            )
+        })?;
+        let ad = Isce3Adapter::new();
+        let preflight = ad
+            .preflight(spec, tx, c)
+            .map_err(map_e("REMOTE_PREFLIGHT_FAILED"))?;
+        let wsl2_plan = ad
+            .plan_for_wsl2(spec, target, &preflight)
+            .map_err(map_e("REMOTE_PLAN_FAILED"))?;
+        return Ok(RemotePreflightResponse {
+            preflight,
+            plan: wsl2_plan.engine_plan,
+        });
+    }
+    preflight_with_transport(spec, tx, c)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_and_record_wsl2_job(
+    rc: &RcS,
+    d: &Path,
+    profile: &RemoteSshProfileRecord,
+    spec: &InsarStackJobSpec,
+    plan: &GeneratedEnginePlan,
+    expected_plan_digest_sha256: Option<&str>,
+    tx: Arc<dyn RemoteTransportExecutor>,
+    c: &Arc<AtomicBool>,
+    launch_runtime: Option<&Wsl2BootstrapRuntimeState>,
+) -> Res<SubmittedJobHandle> {
+    if !profile.is_local_wsl2() {
+        return Err(rc_err(
+            "REMOTE_PROFILE_INVALID",
+            "profile is not a LocalWsl2 target",
+        ));
+    }
+    if spec.engine != InsarRemoteEngineKind::Isce3CompassNisar {
+        return Err(rc_err(
+            "REMOTE_ENGINE_UNSUPPORTED",
+            "LocalWsl2 target currently supports Isce3CompassNisar engine workflows",
+        ));
+    }
+    if let Some(expected) = expected_plan_digest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if plan.plan_digest_sha256.trim() != expected {
+            return Err(rc_err(
+                "ERR_PLAN_DIGEST_MISMATCH",
+                "Computed LocalWsl2 plan digest does not match the approved plan digest",
+            ));
+        }
+    }
+    verify_engine_plan_digest(spec, plan).map_err(map_e("REMOTE_SUBMIT_FAILED"))?;
+    let target = profile.wsl2_target.as_ref().ok_or_else(|| {
+        rc_err(
+            "REMOTE_PROFILE_INVALID",
+            "LocalWsl2 profile is missing wsl2_target",
+        )
+    })?;
+    let ad = Isce3Adapter::new();
+    let preflight = ad
+        .preflight(spec, tx.as_ref(), c)
+        .map_err(map_e("REMOTE_PREFLIGHT_FAILED"))?;
+    let wsl2_plan = ad
+        .plan_for_wsl2(spec, target, &preflight)
+        .map_err(map_e("REMOTE_PLAN_FAILED"))?;
+    if wsl2_plan.engine_plan.plan_digest_sha256 != plan.plan_digest_sha256 {
+        return Err(rc_err(
+            "ERR_PLAN_DIGEST_MISMATCH",
+            "Approved LocalWsl2 plan digest does not match regenerated bwrap execution plan",
+        ));
+    }
+
+    let token = RemoteJobLedger::compute_submission_token(
+        &spec.project_id,
+        &spec.run_id,
+        &wsl2_plan.engine_plan.plan_digest_sha256,
+    );
+    let ledger = rc.shared_ledger(d)?;
+    if let Some(existing) = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .cloned()
+    {
+        if !existing.state.is_terminal() {
+            return Ok(SubmittedJobHandle {
+                engine: spec.engine,
+                project_id: existing.project_id,
+                run_id: existing.run_id,
+                plan_digest_sha256: existing.plan_digest_sha256,
+                client_submission_token: existing.client_submission_token,
+                slurm_job_id: existing
+                    .slurm_job_id
+                    .unwrap_or_else(|| format!("wsl2:{}", spec.run_id)),
+                slurm_job_name: existing.slurm_job_name,
+                dependent_job_ids: existing.dependent_job_ids,
+                zone_w_run_dir: existing.zone_w_run_dir,
+                reused_existing_job: true,
+            });
+        }
+    }
+
+    let runner = LocalWsl2ExecutionRunner::new();
+    runner
+        .stage_plan(spec, &wsl2_plan, tx.as_ref(), c)
+        .map_err(map_e("REMOTE_SUBMIT_FAILED"))?;
+
+    if let Some(rt) = launch_runtime {
+        launch_staged_wsl2_plan(rt, &spec.run_id, &wsl2_plan)
+            .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
+    }
+
+    let now = now_epoch_ms();
+    let job_id = format!("wsl2:{}", spec.run_id);
+    let job_name = format!("eo_wsl2_{token}");
+    let rec = RemoteJobRecord {
+        client_submission_token: token.clone(),
+        project_id: spec.project_id.clone(),
+        run_id: spec.run_id.clone(),
+        profile_id: profile.profile_id.clone(),
+        plan_digest_sha256: wsl2_plan.engine_plan.plan_digest_sha256.clone(),
+        slurm_job_name: job_name.clone(),
+        slurm_job_id: Some(job_id.clone()),
+        dependent_job_ids: vec![],
+        zone_w_run_dir: spec.zone_w_run_dir.clone(),
+        state: ComputeJobState::Running,
+        created_at_epoch_ms: now,
+        updated_at_epoch_ms: now,
+        last_exit_code: None,
+        last_reason: Some("local_wsl2_bwrap_started".to_owned()),
+        reconnect_history: vec![],
+    };
+    ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upsert_and_save(rec)
+        .map_err(map_e("REMOTE_LEDGER_IO"))?;
+
+    Ok(SubmittedJobHandle {
+        engine: spec.engine,
+        project_id: spec.project_id.clone(),
+        run_id: spec.run_id.clone(),
+        plan_digest_sha256: wsl2_plan.engine_plan.plan_digest_sha256,
+        client_submission_token: token,
+        slurm_job_id: job_id,
+        slurm_job_name: job_name,
+        dependent_job_ids: vec![],
+        zone_w_run_dir: spec.zone_w_run_dir.clone(),
+        reused_existing_job: false,
+    })
+}
+
+pub fn poll_wsl2_job_with_transport(
+    rc: &RcS,
+    d: &Path,
+    profile_id: &str,
+    client_submission_token: &str,
+    tx: &dyn RemoteTransportExecutor,
+    c: &Arc<AtomicBool>,
+) -> Res<SlurmReconcileResult> {
+    verify_token_profile_binding(rc, d, profile_id, client_submission_token)?;
+    let ledger = rc.shared_ledger(d)?;
+    let existing = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(client_submission_token)
+        .cloned()
+        .ok_or_else(|| rc_err("ERR_JOB_NOT_FOUND", "submission not found"))?;
+    if existing.state.is_terminal() {
+        return Ok(SlurmReconcileResult {
+            client_submission_token: existing.client_submission_token,
+            slurm_job_id: existing.slurm_job_id,
+            state: existing.state,
+            raw_slurm_state: None,
+            elapsed: None,
+            exit_code: existing.last_exit_code,
+            reason: existing.last_reason,
+            reconnected: false,
+            source: ReconcileSource::LedgerCached,
+        });
+    }
+    let sentinel = format!(
+        "{}/logs/local_{}.exit_status.json",
+        existing.zone_w_run_dir.trim_end_matches('/'),
+        existing.run_id
+    );
+    let out = tx
+        .exec_allowlisted(
+            AllowedRemoteCommand::ReadBoundedArtifact,
+            &["cat".to_owned(), "--".to_owned(), sentinel],
+            Duration::from_secs(10),
+            c,
+        )
+        .map_err(map_e("REMOTE_POLL_FAILED"))?;
+
+    let (new_state, exit_code, reason, source) = if out.exit_code == 0 {
+        let parsed =
+            parse_local_wsl2_exit_status(&out.stdout).map_err(map_e("REMOTE_POLL_FAILED"))?;
+        if parsed.exit_code == 0 {
+            (
+                ComputeJobState::Succeeded,
+                Some(0),
+                Some("local_wsl2_exit_0".to_owned()),
+                ReconcileSource::ExitStatusSentinel,
+            )
+        } else {
+            (
+                ComputeJobState::Failed,
+                Some(parsed.exit_code),
+                Some(format!("local_wsl2_exit_{}", parsed.exit_code)),
+                ReconcileSource::ExitStatusSentinel,
+            )
+        }
+    } else {
+        (
+            ComputeJobState::Running,
+            None,
+            Some("running_in_wsl2_bwrap".to_owned()),
+            ReconcileSource::LedgerCached,
+        )
+    };
+
+    let updated = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_record_and_save(client_submission_token, |rec| {
+            rec.state = new_state;
+            rec.last_exit_code = exit_code;
+            rec.last_reason = reason.clone();
+            rec.updated_at_epoch_ms = now_epoch_ms();
+        })
+        .map_err(map_e("REMOTE_LEDGER_IO"))?;
+
+    Ok(SlurmReconcileResult {
+        client_submission_token: updated.client_submission_token,
+        slurm_job_id: updated.slurm_job_id,
+        state: updated.state,
+        raw_slurm_state: None,
+        elapsed: None,
+        exit_code: updated.last_exit_code,
+        reason: updated.last_reason,
+        reconnected: false,
+        source,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,7 +1108,7 @@ pub async fn remote_compute_preflight(
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
-        preflight_with_transport(&spec, tx.as_ref(), &c)
+        preflight_with_profile_and_transport(&p, &spec, tx.as_ref(), &c)
     })
     .await
 }
@@ -790,6 +1117,7 @@ pub async fn remote_compute_preflight(
 pub async fn remote_compute_submit(
     window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
+    wsl2_rt: State<'_, Wsl2BootstrapRuntimeState>,
     spec: InsarStackJobSpec,
     plan: GeneratedEnginePlan,
     expected_plan_digest_sha256: Option<String>,
@@ -797,12 +1125,26 @@ pub async fn remote_compute_submit(
     crate::commands::validate_application_window(&window)?;
     let app_handle = window.app_handle().clone();
     let rc_state = rc.inner().clone();
+    let wsl2_state = wsl2_rt.inner().clone();
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let p = get_profile(&rc_state, &d, &spec.target_profile_id)?;
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
+        if p.is_local_wsl2() {
+            return stage_and_record_wsl2_job(
+                &rc_state,
+                &d,
+                &p,
+                &spec,
+                &plan,
+                expected_plan_digest_sha256.as_deref(),
+                tx,
+                &c,
+                Some(&wsl2_state),
+            );
+        }
         submit_with_shared_ledger(
             &rc_state,
             &d,
@@ -834,6 +1176,16 @@ pub async fn remote_compute_poll(
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
+        if p.is_local_wsl2() {
+            return poll_wsl2_job_with_transport(
+                &rc_state,
+                &d,
+                &p.profile_id,
+                &client_submission_token,
+                tx.as_ref(),
+                &c,
+            );
+        }
         open_shared_ctrl(&rc_state, &d, &p, tx)?
             .poll_and_reconcile(&client_submission_token, &c)
             .map_err(map_e("REMOTE_POLL_FAILED"))
@@ -845,16 +1197,65 @@ pub async fn remote_compute_poll(
 pub async fn remote_compute_cancel(
     window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
+    wsl2_rt: State<'_, Wsl2BootstrapRuntimeState>,
     profile_id: String,
     client_submission_token: String,
 ) -> Res<SlurmCancelReceipt> {
     crate::commands::validate_application_window(&window)?;
     let app_handle = window.app_handle().clone();
     let rc_state = rc.inner().clone();
+    let wsl2_state = wsl2_rt.inner().clone();
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let p = get_profile(&rc_state, &d, &profile_id)?;
         verify_token_profile_binding(&rc_state, &d, &p.profile_id, &client_submission_token)?;
+        if p.is_local_wsl2() {
+            let ledger = rc_state.shared_ledger(&d)?;
+            let rec = ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&client_submission_token)
+                .cloned()
+                .ok_or_else(|| rc_err("ERR_JOB_NOT_FOUND", "submission not found"))?;
+            let already_terminal = rec.state.is_terminal();
+            if already_terminal {
+                return Ok(SlurmCancelReceipt {
+                    client_submission_token,
+                    cancelled_job_ids: vec![],
+                    already_terminal: true,
+                });
+            }
+            let distro = p.wsl2_target.as_ref().map(|t| t.distro_name.clone());
+            let cancel_receipt = cancel_run(
+                &wsl2_state,
+                &Wsl2CancelRequest {
+                    run_id: rec.run_id.clone(),
+                    distro_name: distro,
+                    pgid: None,
+                    zone_w_run_dir: Some(rec.zone_w_run_dir.clone()),
+                },
+            )
+            .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
+            let _ = ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_record_and_save(&client_submission_token, |r| {
+                    r.state = ComputeJobState::Cancelled;
+                    r.updated_at_epoch_ms = now_epoch_ms();
+                    r.last_reason = Some(if cancel_receipt.distro_terminated {
+                        "cancelled_wsl2_terminated".to_owned()
+                    } else {
+                        "cancelled_wsl2_signal".to_owned()
+                    });
+                });
+            return Ok(SlurmCancelReceipt {
+                client_submission_token,
+                cancelled_job_ids: vec![rec
+                    .slurm_job_id
+                    .unwrap_or_else(|| format!("wsl2:{}", rec.run_id))],
+                already_terminal: cancel_receipt.already_exited,
+            });
+        }
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
@@ -919,6 +1320,33 @@ pub async fn remote_compute_list_jobs(
                 match open_tx_short_timeout(&p) {
                     Ok(tx) => {
                         let _guard = TransportCloseGuard(Arc::clone(&tx));
+                        if p.is_local_wsl2() {
+                            let toks: Vec<String> = shared_ledger
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .list_active()
+                                .into_iter()
+                                .filter(|r| r.profile_id == p.profile_id)
+                                .map(|r| r.client_submission_token.clone())
+                                .collect();
+                            for tok in toks {
+                                if let Err(err) = poll_wsl2_job_with_transport(
+                                    &rc_state,
+                                    &d,
+                                    &p.profile_id,
+                                    &tok,
+                                    tx.as_ref(),
+                                    &c,
+                                ) {
+                                    reconcile_warnings.push(format!(
+                                        "profile `{}` job `{tok}` WSL2 reconcile failed: {}",
+                                        p.profile_id,
+                                        err.context.unwrap_or(err.code)
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
                         match reconcile_active_jobs_with_transport(
                             Arc::clone(&shared_ledger),
                             rc_state.shared_token_locks(),
@@ -1403,6 +1831,182 @@ mod tests {
         assert_eq!(after.profile_id, "profile-a");
         assert_eq!(after.state, ComputeJobState::Running);
         assert_eq!(after.updated_at_epoch_ms, 1000);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_wsl2_profile_registration_preflight_stage_poll_and_pullback_dispatch() {
+        use insar_agent::compute_target::NetworkPolicy;
+        use insar_agent::wsl2_transport::MockWsl2Transport;
+
+        let tmp = std::env::temp_dir().join(format!("eostage_rc_wsl2_disp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let valid_wsl2: RemoteSshProfileRecord = serde_json::from_value(serde_json::json!({
+            "profile_id": "local-wsl2-isce3",
+            "display_name": "Local WSL2 ISCE3",
+            "target_kind": "local_wsl2",
+            "wsl2_target": {
+                "id": "local_wsl2:EOStage-ISCE3",
+                "distro_name": "EOStage-ISCE3",
+                "install_dir_win": "C:\\Users\\alice\\AppData\\Local\\EOStage\\wsl2\\EOStage-ISCE3",
+                "work_root_posix": "/var/eostage",
+                "conda_env_dir": "/opt/eostage-env",
+                "gpu_enabled": false,
+                "network_policy": "deny"
+            }
+        }))
+        .unwrap();
+        assert!(valid_wsl2.is_local_wsl2());
+        assert!(valid_wsl2.validate().is_ok());
+
+        // Colon in profile_id is rejected so InsarStackJobSpec.target_profile_id stays consistent.
+        let mut colon_id = valid_wsl2.clone();
+        colon_id.profile_id = "local_wsl2:EOStage-ISCE3".to_owned();
+        assert_eq!(
+            colon_id.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+
+        // AllowLocalhost fails closed during profile registration validation.
+        let mut bad_net = valid_wsl2.clone();
+        bad_net.wsl2_target.as_mut().unwrap().network_policy = NetworkPolicy::AllowLocalhost;
+        assert_eq!(
+            bad_net.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+
+        // Missing wsl2_target fails closed.
+        let mut missing_target = valid_wsl2.clone();
+        missing_target.wsl2_target = None;
+        assert_eq!(
+            missing_target.validate().unwrap_err().code,
+            "REMOTE_PROFILE_INVALID"
+        );
+
+        // open_tx dispatches to Wsl2LocalTransport cleanly!
+        let tx = open_tx(&valid_wsl2).unwrap();
+        assert_eq!(tx.target_kind(), ComputeTargetKind::LocalWsl2);
+
+        // Persist and reload LocalWsl2 profile cleanly alongside SSH profiles.
+        let rc = RcS::new();
+        with_profiles(&rc, &tmp, |l| {
+            l.push(valid_wsl2.clone());
+            Ok((true, ()))
+        })
+        .unwrap();
+        let loaded = get_profile(&rc, &tmp, "local-wsl2-isce3").unwrap();
+        assert!(loaded.is_local_wsl2());
+
+        // Preflight + stage + poll with MockWsl2Transport.
+        let mock = Arc::new(MockWsl2Transport::new("local-wsl2-isce3", "EOStage-ISCE3"));
+        let push_preflight_outputs = |m: &MockWsl2Transport| {
+            let ok = |s: &str| {
+                m.push_exec_result(Ok(RemoteCommandOutput {
+                    exit_code: 0,
+                    stdout: s.to_owned(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                    transport_used: ComputeTargetKind::LocalWsl2,
+                }));
+            };
+            let fail = || {
+                m.push_exec_result(Ok(RemoteCommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                    transport_used: ComputeTargetKind::LocalWsl2,
+                }));
+            };
+            ok("0.23.0\n"); // isce3
+            ok("0.14.0\n"); // nisar
+            ok("/opt/eostage-env/bin/insar.py\n"); // insar.py
+            ok("/usr/bin/bwrap\n"); // bwrap
+            for _ in 0..2 {
+                // slc + dem: test -r ok, test -w fail
+                ok("");
+                fail();
+            }
+            ok(""); // test -d ancestor
+            ok(""); // test -w ancestor
+            ok("FS 1024-blocks Used Available Cap Mounted\n/dev/sdc 1000000000 1000 524288000 1% /var/eostage\n");
+        };
+
+        let spec: InsarStackJobSpec = serde_json::from_value(serde_json::json!({
+            "target_profile_id": "local-wsl2-isce3",
+            "project_id": "proj_wsl2",
+            "run_id": "run_wsl2_01",
+            "engine": "isce3_compass_nisar",
+            "sensor": "NISAR",
+            "aoi_bbox_snwe": [35.0, 36.0, -120.0, -119.0],
+            "zone_r_slc_dir": "/mnt/d/SAR/NISAR_RSLC",
+            "zone_r_dem_path": "/mnt/d/DEM/cop30.tif",
+            "zone_w_run_dir": "/var/eostage/runs/run_wsl2_01",
+            "slurm_partition": "local",
+            "cpus_per_task": 4,
+            "mem_gb": 16,
+            "gpus": 0,
+            "walltime_hours": 2,
+            "engine_params": {"workflow": "nisar_insar", "frequency": "A", "polarizations": ["HH"]}
+        }))
+        .unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        push_preflight_outputs(&mock);
+        let pre_resp =
+            preflight_with_profile_and_transport(&loaded, &spec, mock.as_ref(), &cancel).unwrap();
+        assert!(pre_resp.preflight.passed);
+        assert!(pre_resp
+            .plan
+            .entry_sbatch_path
+            .ends_with("/scripts/eostage_isce3.sh"));
+
+        // Stage & record in shared ledger (without spawning real Windows thread on macOS/Linux).
+        push_preflight_outputs(&mock);
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        })); // mkdir -p
+        let handle = stage_and_record_wsl2_job(
+            &rc,
+            &tmp,
+            &loaded,
+            &spec,
+            &pre_resp.plan,
+            Some(&pre_resp.plan.plan_digest_sha256),
+            mock.clone(),
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert_eq!(handle.slurm_job_id, "wsl2:run_wsl2_01");
+
+        // Poll exit_status.json sentinel -> transitions Running -> Succeeded!
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 0,
+            stdout: r#"{"job_id":"run_wsl2_01","target_kind":"local_wsl2","exit_code":0}"#
+                .to_owned(),
+            stderr: String::new(),
+            duration_ms: 1,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        }));
+        let poll = poll_wsl2_job_with_transport(
+            &rc,
+            &tmp,
+            &loaded.profile_id,
+            &handle.client_submission_token,
+            mock.as_ref(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(poll.state, ComputeJobState::Succeeded);
+        assert_eq!(poll.exit_code, Some(0));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

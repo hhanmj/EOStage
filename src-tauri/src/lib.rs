@@ -66,6 +66,8 @@ pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
 pub mod web_tools;
 pub mod workspace_commands;
+pub mod wsl2_bootstrap;
+pub mod wsl2_commands;
 pub mod xyz_tile_task;
 
 use tauri::{Emitter, Manager};
@@ -2213,6 +2215,7 @@ fn run_desktop_with_application_service(
         insar_assistant_runtime,
     );
     let insar_burst_safe_runtime = insar_burst_safe::InsarBurstSafeRuntimeState::new();
+    let wsl2_bootstrap_runtime = wsl2_bootstrap::Wsl2BootstrapRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
@@ -2222,6 +2225,7 @@ fn run_desktop_with_application_service(
         .manage(insar_project_state)
         .manage(insar_burst_safe_runtime)
         .manage(remote_compute_runtime)
+        .manage(wsl2_bootstrap_runtime)
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
@@ -2541,6 +2545,12 @@ fn run_desktop_with_application_service(
                         .try_state::<remote_compute_commands::RemoteComputeRuntimeState>()
                     {
                         rc_state.cancel_all_local_ssh();
+                    }
+                    if let Some(wsl2_state) = window
+                        .app_handle()
+                        .try_state::<wsl2_bootstrap::Wsl2BootstrapRuntimeState>()
+                    {
+                        wsl2_state.cancel_all_active();
                     }
                     if let Some(cr_state) = window
                         .app_handle()
@@ -3098,6 +3108,10 @@ fn run_desktop_with_application_service(
             remote_compute_commands::remote_compute_cancel,
             remote_compute_commands::remote_compute_pullback,
             remote_compute_commands::remote_compute_list_jobs,
+            wsl2_commands::wsl2_preflight,
+            wsl2_commands::wsl2_install_rootfs,
+            wsl2_commands::wsl2_uninstall_rootfs,
+            wsl2_commands::wsl2_cancel_run,
             nisar_gslc_cmd::preflight_nisar_gslc_pair,
             nisar_gslc_cmd::run_nisar_gslc_pair,
             nisar_gslc_cmd::run_nisar_gslc_sbas,
