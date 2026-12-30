@@ -11820,20 +11820,41 @@ export interface ModelUsageBreakdownRow {
   route: string;
   channel_id: string;
   model_id: string;
+  is_local?: boolean;
   run_count: number;
   model_calls: number;
   tool_calls: number;
   prompt_tokens: number;
+  input_new_tokens?: number;
   completion_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
+}
+
+export type UsageTimeWindow = "day" | "week" | "month" | "year" | "all";
+
+export interface TopSessionUsageRow {
+  session_id: string;
+  title: string;
+  model: string;
+  run_count: number;
+  total_tokens: number;
+  input_new_tokens?: number;
+  cached_tokens?: number;
+  cache_creation_tokens?: number;
+  completion_tokens?: number;
+  reasoning_tokens?: number;
+  cache_hit_ratio: number;
+  updated_at: string;
 }
 
 export interface ApplicationUsageStatisticsResponse {
   ok: boolean;
   collected_at: string;
   data_root: string;
+  time_window?: UsageTimeWindow;
   sqlite_size_bytes: number;
   disk_free_bytes?: number | null;
   workspace_count: number;
@@ -11842,9 +11863,11 @@ export interface ApplicationUsageStatisticsResponse {
   completed_run_count: number;
   tool_call_count: number;
   prompt_tokens: number;
+  input_new_tokens?: number;
   completion_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
   model_breakdown: ModelUsageBreakdownRow[];
   download_total_tasks: number;
@@ -11855,6 +11878,35 @@ export interface ApplicationUsageStatisticsResponse {
   download_selected_items: number;
   installed_plugins_count: number;
   custom_skills_count: number;
+  daily_series?: Array<{
+    date: string;
+    prompt_tokens: number;
+    input_new_tokens?: number;
+    cached_tokens?: number;
+    cache_creation_tokens?: number;
+    completion_tokens: number;
+    reasoning_tokens: number;
+    runs: number;
+    download_bytes: number;
+  }>;
+  tool_breakdown?: Array<{
+    tool_id: string;
+    call_count: number;
+    success_count: number;
+  }>;
+  provider_download_breakdown?: Array<{
+    source_id: string;
+    display_name: string;
+    task_count: number;
+    bytes_transferred: number;
+  }>;
+  top_sessions?: TopSessionUsageRow[];
+  gee_quota_status?: {
+    configured: boolean;
+    verified: boolean;
+    project_id?: string | null;
+    auth_mode: string;
+  } | null;
 }
 
 export async function getPluginsStatus(): Promise<ApplicationPluginsStatusResponse | null> {
@@ -12121,17 +12173,20 @@ export async function testAgentWebSearchConnection(): Promise<
   };
 }
 
-export async function getApplicationUsageStatistics(): Promise<ApplicationUsageStatisticsResponse> {
+export async function getApplicationUsageStatistics(
+  timeWindow?: UsageTimeWindow,
+): Promise<ApplicationUsageStatisticsResponse> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof (bridge.application as any).getUsageStatistics === "function") {
-      return await (bridge.application as any).getUsageStatistics();
+      return await (bridge.application as any).getUsageStatistics(timeWindow);
     }
   }
   return {
     ok: true,
     collected_at: new Date().toISOString(),
     data_root: "D:\\EOStage",
+    time_window: timeWindow ?? "all",
     sqlite_size_bytes: 0,
     workspace_count: 1,
     session_count: 0,
@@ -12139,11 +12194,18 @@ export async function getApplicationUsageStatistics(): Promise<ApplicationUsageS
     completed_run_count: 0,
     tool_call_count: 0,
     prompt_tokens: 0,
+    input_new_tokens: 0,
     completion_tokens: 0,
     reasoning_tokens: 0,
     cached_tokens: 0,
+    cache_creation_tokens: 0,
     total_tokens: 0,
     model_breakdown: [],
+    top_sessions: [],
+    daily_series: [],
+    tool_breakdown: [],
+    provider_download_breakdown: [],
+    gee_quota_status: null,
     download_total_tasks: 0,
     download_completed_tasks: 0,
     download_active_tasks: 0,

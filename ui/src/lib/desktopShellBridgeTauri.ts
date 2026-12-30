@@ -4686,8 +4686,10 @@ export function createTauriDesktopShellBridge(
       installCustomSkillFromFolder: async (folderPath: string): Promise<any> => {
         return tauriInvoke("application_install_custom_skill_from_folder", { folderPath });
       },
-      getUsageStatistics: async (): Promise<any> => {
-        return tauriInvoke("application_usage_statistics");
+      getUsageStatistics: async (timeWindow?: string): Promise<any> => {
+        return timeWindow
+          ? tauriInvoke("application_usage_statistics", { timeWindow })
+          : tauriInvoke("application_usage_statistics");
       },
       gisRasterInspect: async (request: any): Promise<any> => {
         return tauriInvoke("application_gis_raster_inspect", { request });
