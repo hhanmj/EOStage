@@ -973,6 +973,8 @@ fn find_host_python3() -> Result<PathBuf, String> {
     for cand in candidates {
         let mut probe_cmd = Command::new(&cand);
         insar_gis::apply_no_window(&mut probe_cmd);
+        #[cfg(target_os = "linux")]
+        crate::local_file_actions::scrub_linux_appimage_env(&mut probe_cmd);
         let ok = probe_cmd
             .arg("--version")
             .stdout(Stdio::null())
@@ -1105,6 +1107,8 @@ pub fn ensure_gee_python_env_cancellable(
     if !py.is_file() {
         fs::create_dir_all(app_data_dir).map_err(|e| format!("GEE_VENV_DIR_FAILED: {e}"))?;
         let mut venv_cmd = Command::new(&base_py);
+        #[cfg(target_os = "linux")]
+        crate::local_file_actions::scrub_linux_appimage_env(&mut venv_cmd);
         venv_cmd.arg("-m").arg("venv").arg(&venv_dir);
         let (status, stderr) = run_bootstrap_command_cancellable(
             &mut venv_cmd,
@@ -1128,6 +1132,8 @@ pub fn ensure_gee_python_env_cancellable(
     }
 
     let mut pip_cmd = Command::new(&py);
+    #[cfg(target_os = "linux")]
+    crate::local_file_actions::scrub_linux_appimage_env(&mut pip_cmd);
     pip_cmd.args([
         "-m",
         "pip",

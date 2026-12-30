@@ -642,13 +642,19 @@ pub fn sanitize_linux_path_arg(path: &Path) -> Result<String, String> {
 }
 
 const APPIMAGE_SCRUB_REMOVE_KEYS: &[&str] = &[
+    "GDK_BACKEND",
+    "GTK_THEME",
     "GTK_PATH",
     "GTK_EXE_PREFIX",
     "GTK_DATA_PREFIX",
+    "GTK_IM_MODULE_FILE",
     "GDK_PIXBUF_MODULE_FILE",
     "GDK_PIXBUF_MODULEDIR",
+    "GI_TYPELIB_PATH",
     "GIO_EXTRA_MODULES",
     "GSETTINGS_SCHEMA_DIR",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
     "QT_PLUGIN_PATH",
     "PYTHONHOME",
     "PYTHONPATH",
@@ -715,7 +721,7 @@ pub fn compute_linux_appimage_env_scrub(
     };
 
     if let Some(appdir_prefix) = appdir {
-        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS", "PATH"] {
             if let Some(raw) = env.get(key) {
                 if let Some(cleaned) = strip_appdir_colon_list(raw, appdir_prefix) {
                     if cleaned.is_empty() {
@@ -751,6 +757,26 @@ pub fn scrub_linux_appimage_env_with_map(
 pub(crate) fn scrub_linux_appimage_env(cmd: &mut std::process::Command) {
     let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     scrub_linux_appimage_env_with_map(cmd, &env);
+}
+
+/// Spawn `xdg-open` on Linux with AppImage environment scrubbed, null stdio,
+/// and a lightweight background reaper thread so callers never leak `<defunct>`
+/// child processes or pollute host file managers with `$APPDIR` libraries.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn spawn_linux_xdg_open(target: &Path) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    scrub_linux_appimage_env(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("linux-xdg-open-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Build the ordered Linux reveal strategy for a file:
@@ -1489,6 +1515,26 @@ mod tests {
         }
         assert!(!plan.remove_keys.iter().any(|k| k == "LD_LIBRARY_PATH"));
         assert!(plan.set_vars.is_empty());
+    }
+
+    #[test]
+    fn linux_appimage_env_scrub_strips_appdir_entries_from_path() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "APPIMAGE".to_string(),
+            "/opt/eostage/EOStage.AppImage".to_string(),
+        );
+        env.insert("APPDIR".to_string(), "/tmp/.mount_EOStag77".to_string());
+        env.insert(
+            "PATH".to_string(),
+            "/tmp/.mount_EOStag77/usr/bin:/usr/local/bin:/usr/bin:/tmp/.mount_EOStag77/bin"
+                .to_string(),
+        );
+
+        let plan = compute_linux_appimage_env_scrub(&env);
+        assert!(plan
+            .set_vars
+            .contains(&("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string())));
     }
 
     #[test]

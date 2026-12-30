@@ -520,6 +520,7 @@ export const shell = {
     noNotifications: "暂无新通知",
     unread: "未读",
     windowControls: "窗口控制（Windows 原生）",
+    desktopWindowControls: "窗口控制",
     macosWindowControls: "窗口控制",
     minimize: "最小化",
     maximizeRestore: "最大化 / 还原",
@@ -556,7 +557,7 @@ export const shell = {
     routes: {
       agent: "智能检索",
       workbench: "地图工作台",
-      insar: "InSAR 处理",
+      insar: "InSAR 处理 (Beta)",
       downloads: "下载中心",
       history: "全部对话",
       plugins: "插件与技能",
@@ -1026,6 +1027,7 @@ export const shell = {
     cancellingBtn: "正在取消…",
     cancelledNotice: "已取消本次组件安装，您可以随时重试或仅下载原始 GeoTIFF。",
     errorNoRegistryEntry: "组件库目录中未找到 {id} 的可用安装包，请打开「运行环境与工具」手动指定镜像或本地压缩包。",
+    platformUnavailableNotice: "组件 {name} 暂未提供适用于 {platform} 的官方预编译包。可打开「运行环境与工具」查看说明或导入本地压缩包。",
     errorInstallFailed: "组件安装失败，请检查网络或尝试切换镜像源后重试。",
     componentNames: {
       nativeGis: "Native GIS 高级地理信息引擎",

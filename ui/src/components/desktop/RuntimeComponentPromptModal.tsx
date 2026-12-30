@@ -292,6 +292,14 @@ export function RuntimeComponentPromptModal({
         const entry = entries.find((item) => item.id === componentId);
         const resolvedPkg = entry ? resolveRegistryPackageForHost(entry, platform) : null;
         if (!resolvedPkg) {
+          if (entry && platform && Array.isArray(entry.platforms) && entry.platforms.length > 0) {
+            throw new Error(
+              t("shell.runtimeComponentPrompt.platformUnavailableNotice", {
+                name: meta.name,
+                platform,
+              }),
+            );
+          }
           throw new Error(
             t("shell.runtimeComponentPrompt.errorNoRegistryEntry", { id: meta.name }),
           );
@@ -347,6 +355,20 @@ export function RuntimeComponentPromptModal({
       }
     }
   };
+
+  const unsupportedPlatformNames = missingComponents
+    .filter((id) => {
+      if (!hostPlatform) return false;
+      const entry = registryEntries.find((item) => item.id === id);
+      return Boolean(
+        entry &&
+          Array.isArray(entry.platforms) &&
+          entry.platforms.length > 0 &&
+          resolveRegistryPackageForHost(entry, hostPlatform) === null,
+      );
+    })
+    .map((id) => labelForComponent(id).name);
+  const hasUnsupportedPlatformComponent = unsupportedPlatformNames.length > 0;
 
   return (
     <div
@@ -440,6 +462,19 @@ export function RuntimeComponentPromptModal({
           </div>
         )}
 
+        {hasUnsupportedPlatformComponent && !installing && !installError && (
+          <div
+            role="status"
+            data-testid="runtime-prompt-platform-unavailable"
+            className="mt-3 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-3 py-2 text-[13px] text-sp-text-secondary break-words"
+          >
+            {t("shell.runtimeComponentPrompt.platformUnavailableNotice", {
+              name: unsupportedPlatformNames.join(", "),
+              platform: hostPlatform || "",
+            })}
+          </div>
+        )}
+
         {installError && (
           <div
             role="alert"
@@ -500,9 +535,10 @@ export function RuntimeComponentPromptModal({
           ) : (
             <button
               type="button"
+              disabled={hasUnsupportedPlatformComponent}
               data-testid="runtime-prompt-install-btn"
               onClick={() => void handleInstallAll()}
-              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer"
+              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               <span>

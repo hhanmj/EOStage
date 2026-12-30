@@ -754,7 +754,7 @@ test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned st
   // Switch recipe to SOP-01 Local DInSAR: 3 executable nodes + 2 dashed planned downstream nodes.
   fireEvent.click(view.getByTestId("insar-sop-select"));
   const sop1Option = await waitFor(() =>
-    view.getByRole("option", { name: /SOP-01/ }),
+    view.getByRole("option", { name: /本地双景 DInSAR 差分/ }),
   );
   fireEvent.click(sop1Option);
   await waitFor(() => {
@@ -1606,10 +1606,10 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
     });
     fireEvent.click(emptyView.getByTestId("insar-project-initial-sop-select"));
     await waitFor(() => {
-      assert.ok(emptyView.getByRole("option", { name: /SOP-01/ }) !== null);
-      assert.ok(emptyView.getByRole("option", { name: /SOP-02/ }) !== null);
-      assert.ok(emptyView.getByRole("option", { name: /SOP-03/ }) !== null);
-      assert.ok(emptyView.getByRole("option", { name: /SOP-04/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /本地双景 DInSAR 差分/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /本地多景 SBAS 时序/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /云端 HyP3 \+ 本地 MintPy 时序/ }) !== null);
+      assert.ok(emptyView.getByRole("option", { name: /外部干涉栈 \/ 时序导入/ }) !== null);
     });
     emptyView.unmount();
   } finally {
@@ -1814,7 +1814,7 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
 
     // [P1 #5] Switching to SOP-02 (executable local SBAS) shows the epoch editor & clean idle SBAS log state.
     fireEvent.click(view.getByTestId("insar-sop-select"));
-    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-02/ })));
+    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /本地多景 SBAS 时序/ })));
     fireEvent.click(await waitFor(() => view.getByTestId("insar-pipeline-node-l1_rslc_pool")));
     fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
     await waitFor(() => {

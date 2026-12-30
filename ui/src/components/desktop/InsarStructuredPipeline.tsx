@@ -58,8 +58,15 @@ export interface InsarStructuredPipelineProps {
   totalOverridesCount?: number;
 }
 
-function statusLabelKey(status: StageQcStatus, isStale: boolean): MessageKey {
+function statusLabelKey(
+  status: StageQcStatus,
+  isStale: boolean,
+  isExternalLinked = false,
+): MessageKey {
   if (isStale) return "panels.insarWorkbench.staleBadge";
+  if (isExternalLinked && (status === "cached" || status === "pass")) {
+    return "panels.insarPipeline.statusExternalCompleted";
+  }
   switch (status) {
     case "pass":
       return "panels.insarPipeline.statusPass";
@@ -287,6 +294,7 @@ export function InsarStructuredPipeline({
         {recipe.nodes.map((node) => {
           const report = qcByNodeId.get(node.node_id);
           const rawStatus: StageQcStatus = report?.status ?? (isPlannedEngine ? "planned" : "pending");
+          const isExternalLinked = Boolean(report?.metrics?.external_linked);
           const isStale = !isPlannedEngine && (staleNodeIds.has(node.node_id) || Boolean(report?.stale_due_to_override));
           const isSelected = selectedNodeId === node.node_id;
           const isDashedPlanned = rawStatus === "planned";
@@ -351,7 +359,7 @@ export function InsarStructuredPipeline({
                           : "text-sp-text-muted",
                   )}
                 >
-                  {t(statusLabelKey(rawStatus, isStale))}
+                  {t(statusLabelKey(rawStatus, isStale, isExternalLinked))}
                 </span>
                 {durationText && (
                   <span className="font-mono text-xs tabular-nums text-sp-text-muted shrink-0">

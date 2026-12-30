@@ -386,6 +386,76 @@ fn redact_diagnostic_secret_tokens(input: &str) -> String {
     out
 }
 
+fn is_diagnostic_secret_delimiter(c: char) -> bool {
+    c.is_whitespace() || !c.is_ascii() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
+}
+
+fn redact_diagnostic_header_and_query_secrets(input: &str) -> String {
+    let mut output = input.to_owned();
+    const MARKERS: &[(&str, bool)] = &[
+        ("authorization:", true),
+        ("x-api-key:", true),
+        ("api-key:", true),
+        ("apikey=", false),
+    ];
+    for &(marker, skip_ws_after_marker) in MARKERS {
+        let mut from = 0usize;
+        while from < output.len() {
+            let lower_tail = output[from..].to_ascii_lowercase();
+            let Some(relative) = lower_tail.find(marker) else {
+                break;
+            };
+            let mut start = from + relative + marker.len();
+            if skip_ws_after_marker {
+                while let Some(ch) = output[start..].chars().next() {
+                    if ch == ' ' || ch == '\t' {
+                        start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if output[start..].starts_with("[redacted]") {
+                from = start + "[redacted]".len();
+                continue;
+            }
+            let mut length = output[start..]
+                .find(is_diagnostic_secret_delimiter)
+                .unwrap_or(output.len() - start);
+            if marker == "authorization:" {
+                let first_word = output[start..start + length].to_ascii_lowercase();
+                if matches!(first_word.as_str(), "bearer" | "basic") {
+                    let after_scheme = start + length;
+                    let ws_len: usize = output[after_scheme..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum();
+                    if ws_len > 0 {
+                        let cred_start = after_scheme + ws_len;
+                        let cred_len = output[cred_start..]
+                            .find(is_diagnostic_secret_delimiter)
+                            .unwrap_or(output.len() - cred_start);
+                        if cred_len > 0 {
+                            length = (cred_start - start) + cred_len;
+                        }
+                    }
+                }
+            }
+            if length == 0 {
+                from = output[start..]
+                    .chars()
+                    .next()
+                    .map_or(output.len(), |ch| start + ch.len_utf8());
+                continue;
+            }
+            output.replace_range(start..start + length, "[redacted]");
+            from = start + "[redacted]".len();
+        }
+    }
+    output
+}
+
 /// Scrubs credentials/tokens/urls, collapses control whitespace, and truncates
 /// upstream diagnostic fragments to a safe bounded single-line summary.
 pub fn sanitize_diagnostic_text(raw: &str) -> String {
@@ -393,7 +463,8 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
     let effective = extracted_html.as_deref().unwrap_or(raw);
     let stripped_url = strip_url_query_fragments(effective);
     let scrubbed = privacy::scrub_text(&stripped_url);
-    let token_scrubbed = redact_diagnostic_secret_tokens(&scrubbed);
+    let header_scrubbed = redact_diagnostic_header_and_query_secrets(&scrubbed);
+    let token_scrubbed = redact_diagnostic_secret_tokens(&header_scrubbed);
     let mut normalized = String::with_capacity(token_scrubbed.len().min(256));
     let mut prev_space = false;
     for ch in token_scrubbed.chars() {
@@ -691,6 +762,36 @@ mod blocking_cancellable_tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "timeout should fire promptly and signal cancel_flag"
+        );
+    }
+
+    #[test]
+    fn sanitize_diagnostic_text_redacts_http_headers_preserves_basic_prose_and_cjk() {
+        let raw = "Basic concepts: Authorization: Basic dXNlcjpzZWNyZXQ=，帮我看看 x-api-key: custom-key-99, API-Key: k2, apikey=my_raw_secret via socks5h://alice:s3cr3t@proxy.example:1080 token=\u{3000}secret x-api-key:\u{3000}empty";
+        let sanitized = sanitize_diagnostic_text(raw);
+        assert!(
+            sanitized.starts_with("Basic concepts:"),
+            "prose 'Basic concepts' must be preserved: {sanitized}"
+        );
+        assert!(
+            sanitized.contains("，帮我看看"),
+            "CJK punctuation and text after header must not be swallowed: {sanitized}"
+        );
+        for leaked in [
+            "dXNlcjpzZWNyZXQ=",
+            "custom-key-99",
+            "k2",
+            "my_raw_secret",
+            "alice:s3cr3t",
+        ] {
+            assert!(
+                !sanitized.contains(leaked),
+                "secret {leaked} leaked in sanitized diagnostic: {sanitized}"
+            );
+        }
+        assert!(
+            sanitized.contains("socks5h://proxy.example:1080"),
+            "{sanitized}"
         );
     }
 }

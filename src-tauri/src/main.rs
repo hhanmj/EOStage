@@ -29,11 +29,42 @@ fn detect_mcp_bridge_args() -> Option<Vec<std::ffi::OsString>> {
     None
 }
 
+/// Decides whether Linux WebKitGTK should default to disabling the DMABUF
+/// renderer to avoid NVIDIA proprietary driver, Wayland, and VM EGL/blank-screen
+/// failures. Explicit user `WEBKIT_DISABLE_DMABUF_RENDERER` or opt-in
+/// `EOSTAGE_LINUX_ENABLE_DMABUF=1` is always respected.
+#[cfg(any(target_os = "linux", test))]
+fn should_disable_linux_webkit_dmabuf(
+    existing_dmabuf_setting: Option<&std::ffi::OsStr>,
+    enable_dmabuf_override: Option<&str>,
+) -> bool {
+    if existing_dmabuf_setting.is_some() {
+        return false;
+    }
+    !matches!(
+        enable_dmabuf_override.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webview_graphics_env() {
+    let existing = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER");
+    let opt_in = std::env::var("EOSTAGE_LINUX_ENABLE_DMABUF").ok();
+    if should_disable_linux_webkit_dmabuf(existing.as_deref(), opt_in.as_deref()) {
+        // Called once at the very start of main() before any threads or GTK/WebKitGTK init.
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 fn main() {
     if let Some(mcp_args) = detect_mcp_bridge_args() {
         let exit_code = insar_agent::headless_cli::run_cli_from_os_args(mcp_args);
         std::process::exit(exit_code);
     }
+
+    #[cfg(target_os = "linux")]
+    configure_linux_webview_graphics_env();
 
     // A GUI-subsystem host started from a terminal has no console; its
     // command-line modes attach to the parent's (see cli_console).
@@ -160,5 +191,27 @@ fn main() {
     if result.is_err() {
         eprintln!("GUI003: shell runtime failed");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_disable_linux_webkit_dmabuf;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn linux_webkit_dmabuf_guard_defaults_to_disable_and_respects_overrides() {
+        assert!(should_disable_linux_webkit_dmabuf(None, None));
+        assert!(should_disable_linux_webkit_dmabuf(None, Some("0")));
+        assert!(!should_disable_linux_webkit_dmabuf(None, Some("1")));
+        assert!(!should_disable_linux_webkit_dmabuf(None, Some("true")));
+        assert!(!should_disable_linux_webkit_dmabuf(
+            Some(OsStr::new("0")),
+            None
+        ));
+        assert!(!should_disable_linux_webkit_dmabuf(
+            Some(OsStr::new("1")),
+            None
+        ));
     }
 }

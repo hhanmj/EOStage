@@ -842,7 +842,7 @@ export const agent: Messages["agent"] = {
   },
   homeStarters: {
     sarTag: "Sentinel-1 SAR",
-    sarTitle: "InSAR interferometry & orbit co-registration",
+    sarTitle: "Sentinel-1 SAR & InSAR imagery",
     sarPrompt: "Search Sentinel-1 IW SLC ascending scenes over the study area from the last 3 months, with matching precise orbits and atmospheric delay data.",
     opticalTag: "Landsat / S2 Optical",
     opticalTitle: "Low-cloud multispectral surface reflectance",

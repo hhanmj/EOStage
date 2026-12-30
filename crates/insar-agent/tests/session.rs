@@ -17372,6 +17372,148 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
         assert!(!body.contains(leaked), "{leaked} leaked: {body}");
     }
     assert!(body.contains("[insar-live-context]"), "{body}");
+    let outbound = first_outbound(&f, &run_id);
+    if let Some(tools) = outbound["tools"].as_array() {
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"map_workspace_action"),
+            "InSAR diagnostic turn must not inject unrelated map_workspace_action: {names:?}"
+        );
+        assert!(
+            names.len() <= 16,
+            "InSAR diagnostic turn wire tool catalog should stay lean, got {} tools: {names:?}",
+            names.len()
+        );
+    }
+}
+
+#[test]
+fn insar_diagnostic_focus_keeps_propose_plan_with_insar_scoped_steps_only() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture(
+        "insar-focus-propose-plan-scoped",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "insar_project_inspect_qc".into(),
+            description: "Inspect QC".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+        ToolDescription {
+            name: "insar_project_create_or_configure".into(),
+            description: "Create or configure InSAR project".into(),
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        },
+        ToolDescription {
+            name: "insar_run_local_dinsar".into(),
+            description: "Run local D-InSAR".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+        ToolDescription {
+            name: "hyp3_submit_jobs".into(),
+            description: "Submit HyP3 jobs".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+        ToolDescription {
+            name: "remote_compute_submit_slurm".into(),
+            description: "Submit Slurm job".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+        ToolDescription {
+            name: "gis_buffer".into(),
+            description: "Unrelated GIS buffer tool".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+        ToolDescription {
+            name: "mcp__demo__echo".into(),
+            description: "Unrelated MCP tool".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        },
+    ];
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {"stage_label": "inversion_done"},
+        "readiness": {"earthdata_status": "ready"},
+        "credits": {"remaining_credits": 10},
+        "staged": {},
+        "cloud_jobs": {},
+        "inversion": {"pipeline_status": "completed"},
+        "recent_errors": [],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "请进行本地 L2 编排并提交执行计划",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let outbound = first_outbound(&f, &run_id);
+    let tools = outbound["tools"]
+        .as_array()
+        .expect("outbound tools array must be present");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"propose_plan"),
+        "insar_diagnostic_focus must retain propose_plan for side-effect approvals: {names:?}"
+    );
+    assert!(
+        names.contains(&"insar_project_inspect_qc"),
+        "insar read tool must be present: {names:?}"
+    );
+    assert!(
+        !names.contains(&"map_workspace_action")
+            && !names.contains(&"gis_buffer")
+            && !names.contains(&"mcp__demo__echo")
+            && !names.contains(&"create_task"),
+        "unrelated GIS/MCP/download tools must be excluded on InSAR turns: {names:?}"
+    );
+    let propose_plan = tools
+        .iter()
+        .find(|t| t["function"]["name"] == "propose_plan")
+        .expect("propose_plan entry");
+    let step_ids: Vec<&str> = propose_plan["function"]["parameters"]
+        .pointer("/properties/steps/items/anyOf")
+        .and_then(Value::as_array)
+        .expect("propose_plan steps.items.anyOf array")
+        .iter()
+        .filter_map(|step| {
+            step.pointer("/properties/tool_id/enum/0")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    for expected in [
+        "insar_project_create_or_configure",
+        "insar_run_local_dinsar",
+        "hyp3_submit_jobs",
+        "remote_compute_submit_slurm",
+    ] {
+        assert!(
+            step_ids.contains(&expected),
+            "propose_plan must include InSAR-scoped step {expected}, got: {step_ids:?}"
+        );
+    }
+    for forbidden in ["create_task", "set_aoi", "gis_buffer", "mcp__demo__echo"] {
+        assert!(
+            !step_ids.contains(&forbidden),
+            "propose_plan must not leak unrelated step {forbidden}, got: {step_ids:?}"
+        );
+    }
 }
 
 #[test]

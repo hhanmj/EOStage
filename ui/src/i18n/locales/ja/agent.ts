@@ -835,7 +835,7 @@ export const agent: Messages["agent"] = {
   },
   homeStarters: {
     sarTag: "Sentinel-1 SAR",
-    sarTitle: "InSAR 干渉画像と精密軌道マッチング",
+    sarTitle: "Sentinel-1 SAR・InSAR 干渉画像検索",
     sarPrompt: "対象地域の直近 3 か月間の Sentinel-1 IW SLC 昇交軌道画像を検索し、精密軌道および大気遅延データを自動で照合してください",
     opticalTag: "Landsat / S2 光学",
     opticalTitle: "低雲量マルチスペクトル地表面反射率検索",

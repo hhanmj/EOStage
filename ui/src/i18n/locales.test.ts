@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MESSAGES } from "./locales.ts";
+import { recommendedPlaceLabelModeForBasemap } from "../lib/mapPlaceLabels.ts";
 import type { Locale } from "./types.ts";
 
 function flatten(value: unknown, prefix = ""): Map<string, string> {
@@ -74,4 +75,29 @@ test("missingAccountsBody uses general search/download wording without precise-o
   assert.doesNotMatch(MESSAGES["zh-CN"].agent.workbench.missingAccountsBody, /精轨配准/);
   assert.doesNotMatch(MESSAGES.en.agent.workbench.missingAccountsBody, /precise orbit/i);
   assert.doesNotMatch(MESSAGES.ja.agent.workbench.missingAccountsBody, /精密軌道/);
+});
+
+test("v0.2.0 UI polish: Home SAR card drops precise-orbit claim, InSAR labels drop raw internal IDs, and light hillshade uses terrain labels", () => {
+  assert.doesNotMatch(MESSAGES["zh-CN"].agent.homeStarters.sarTitle, /精轨配准/);
+  assert.doesNotMatch(MESSAGES.en.agent.homeStarters.sarTitle, /orbit co-registration/i);
+  assert.doesNotMatch(MESSAGES.ja.agent.homeStarters.sarTitle, /精密軌道/);
+
+  for (const locale of ["zh-CN", "en", "ja"] as const) {
+    const panels = MESSAGES[locale].panels;
+    assert.doesNotMatch(panels.hyp3.presetSolidEarthTidesLabel, /solidEarthTides/);
+    assert.doesNotMatch(panels.hyp3.presetDerampLabel, /deramp/);
+    assert.doesNotMatch(panels.hyp3.presetTopoResidualLabel, /topographicResidual/);
+    assert.doesNotMatch(panels.insarProject.bucketInputs, /01_Inputs/);
+    assert.doesNotMatch(panels.insarProject.bucketRslcPool, /02_RSLC_Pool/);
+    assert.doesNotMatch(panels.insarProject.bucketIfgStacks, /03_Ifg_Stacks/);
+    assert.doesNotMatch(panels.insarProject.bucketInversionRuns, /04_Inversion_Runs/);
+    assert.doesNotMatch(panels.insarSop.sop03Label, /SOP-03/);
+    assert.ok(MESSAGES[locale].shell.titlebar.routes.insar.includes("Beta"));
+  }
+
+  assert.equal(recommendedPlaceLabelModeForBasemap("arcgisHillshade"), "terrain");
+  assert.equal(recommendedPlaceLabelModeForBasemap("arcgisTopo"), "terrain");
+  assert.equal(recommendedPlaceLabelModeForBasemap("arcgisHillshadeDark"), "image");
+  assert.equal(recommendedPlaceLabelModeForBasemap("arcgisSatellite"), "image");
+  assert.equal(recommendedPlaceLabelModeForBasemap("cartoLight"), "image");
 });

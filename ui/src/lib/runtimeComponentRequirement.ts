@@ -151,21 +151,43 @@ export function detectMissingComponentsFromError(
   return uniqueOrderedComponents(missing);
 }
 
+function normalizeHostPlatformKey(hostPlatform?: string | null): string {
+  const raw = String(hostPlatform || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "darwin-arm64" || raw === "macos-arm64") return "macos-aarch64";
+  if (raw === "darwin-x64" || raw === "macos-x64") return "macos-x86_64";
+  if (raw === "win32-x64" || raw === "windows-x64") return "windows-x86_64";
+  if (raw === "win32-arm64" || raw === "windows-arm64") return "windows-aarch64";
+  if (raw === "linux-x64") return "linux-x86_64";
+  if (raw === "linux-arm64") return "linux-aarch64";
+  return raw;
+}
+
 export function resolveRegistryPackageForHost(
   entry: ExtensionRegistryEntry,
   hostPlatform?: string | null,
 ): { url: string; sha256?: string; size?: number; unpacked_size?: number } | null {
-  const platformKey = String(hostPlatform || "").trim();
-  if (platformKey && entry.platform_packages && entry.platform_packages[platformKey]) {
-    const pkg = entry.platform_packages[platformKey];
-    if (pkg && typeof pkg.package === "string" && pkg.package.trim()) {
-      return {
-        url: pkg.package.trim(),
-        sha256: pkg.sha256,
-        size: pkg.size,
-        ...(typeof pkg.unpacked_size === "number" ? { unpacked_size: pkg.unpacked_size } : {}),
-      };
-    }
+  const rawKey = String(hostPlatform || "").trim();
+  const platformKey = normalizeHostPlatformKey(rawKey);
+  if (
+    Array.isArray(entry.platforms) &&
+    entry.platforms.length > 0 &&
+    platformKey &&
+    !entry.platforms.some((p) => normalizeHostPlatformKey(p) === platformKey)
+  ) {
+    return null;
+  }
+  const directPkg =
+    (rawKey && entry.platform_packages && entry.platform_packages[rawKey]) ||
+    (platformKey && entry.platform_packages && entry.platform_packages[platformKey]) ||
+    null;
+  if (directPkg && typeof directPkg.package === "string" && directPkg.package.trim()) {
+    return {
+      url: directPkg.package.trim(),
+      sha256: directPkg.sha256,
+      size: directPkg.size,
+      ...(typeof directPkg.unpacked_size === "number" ? { unpacked_size: directPkg.unpacked_size } : {}),
+    };
   }
   if (typeof entry.package === "string" && entry.package.trim()) {
     return {

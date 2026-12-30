@@ -143,8 +143,15 @@ function qcToneClass(status: StageQcStatus, isStale: boolean): string {
   }
 }
 
-function statusLabelKey(status: StageQcStatus, isStale: boolean): MessageKey {
+function statusLabelKey(
+  status: StageQcStatus,
+  isStale: boolean,
+  isExternalLinked = false,
+): MessageKey {
   if (isStale) return "panels.insarWorkbench.staleBadge";
+  if (isExternalLinked && (status === "cached" || status === "pass")) {
+    return "panels.insarPipeline.statusExternalCompleted";
+  }
   switch (status) {
     case "pass":
       return "panels.insarPipeline.statusPass";
@@ -2770,7 +2777,7 @@ export function InsarNodeInspector({
               qcToneClass(status, isStale),
             )}
           >
-            {t(statusLabelKey(status, isStale))}
+            {t(statusLabelKey(status, isStale, Boolean(qcReport?.metrics?.external_linked)))}
           </span>
         </div>
 
@@ -2869,14 +2876,21 @@ export function InsarNodeInspector({
                 <p className="text-sp-text-muted">{t("panels.insarWorkbench.noUpstreamNodes")}</p>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {node.upstream_node_ids.map((uid) => (
-                    <span
-                      key={uid}
-                      className="rounded-sp-sm bg-sp-card px-2 py-0.5 font-mono text-xs text-sp-text-secondary"
-                    >
-                      {uid}
-                    </span>
-                  ))}
+                  {node.upstream_node_ids.map((uid) => {
+                    const upstreamNode = recipe?.nodes.find((n) => n.node_id === uid);
+                    const upstreamLabel = upstreamNode
+                      ? t(upstreamNode.label_key as MessageKey)
+                      : uid;
+                    return (
+                      <span
+                        key={uid}
+                        data-testid={`insar-upstream-chip-${uid}`}
+                        className="rounded-sp-sm bg-sp-card px-2 py-0.5 text-xs text-sp-text-secondary"
+                      >
+                        {upstreamLabel}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3331,6 +3345,7 @@ export function InsarNodeInspector({
                     .filter(
                       ([k, v]) =>
                         !k.endsWith("_data_url") &&
+                        k !== "external_linked" &&
                         !(hasSubswathSummaryCard && k === "subswath_merge_qc") &&
                         !(hasSbasSubswathSummaryCard && sbasDuplicateKeys.has(k)) &&
                         !(v !== null && typeof v === "object" && !Array.isArray(v)),

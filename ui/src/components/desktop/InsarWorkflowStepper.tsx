@@ -90,7 +90,7 @@ export function InsarWorkflowStepper({
       key: "03",
       labelKey: "panels.hyp3.workflowStep03Title",
       testId: "insar-module-03-btn",
-      badge: `(${stackCount})`,
+      badge: stackCount > 0 ? `${stackCount}` : null,
       done: stackCount > 0,
       prereqMissing: false,
       prereqTag: null,
@@ -178,17 +178,20 @@ export function InsarWorkflowStepper({
                     isActive
                       ? "border-sp-accent-fill bg-sp-accent-fill text-sp-canvas"
                       : step.done
-                        ? "border-sp-success-text/40 bg-sp-success-bg text-sp-success-text"
+                        ? "border-sp-success-text/45 bg-sp-success-bg text-sp-success-text"
                         : "border-sp-line bg-sp-surface text-sp-text-secondary",
                   )}
                 >
-                  {step.done && !isActive ? (
-                    <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                  ) : (
-                    step.key
-                  )}
+                  {step.key}
                 </span>
                 <span className="hidden lg:inline">{t(step.labelKey)}</span>
+                {step.done && !isActive && (
+                  <Check
+                    aria-hidden="true"
+                    className="h-3 w-3 shrink-0 text-sp-success-text"
+                    strokeWidth={2.4}
+                  />
+                )}
                 {step.badge && (
                   <span
                     className={cn(
@@ -218,15 +221,17 @@ export function InsarWorkflowStepper({
         {/* Earthdata / HyP3 Pill */}
         {earthdataReady ? (
           <div
-            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text-secondary whitespace-nowrap"
+            data-testid="hyp3-credits-badge"
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text-secondary whitespace-nowrap shrink-0"
             title={`${t("panels.hyp3.envEarthdataLabel")} · ${creditsSummary}`}
           >
             <span
               aria-hidden="true"
               className="h-2 w-2 rounded-full shrink-0 bg-sp-success-text"
             />
-            <span className="font-medium text-sp-text hidden xl:inline">Earthdata</span>
-            <span className="font-mono tabular-nums text-sp-text-secondary max-w-[110px] truncate">
+            <span className="font-medium text-sp-text">Earthdata</span>
+            <span aria-hidden="true" className="text-sp-divider">·</span>
+            <span className="font-mono tabular-nums text-sp-text-secondary whitespace-nowrap">
               {creditsSummary}
             </span>
           </div>
@@ -235,14 +240,17 @@ export function InsarWorkflowStepper({
             type="button"
             data-testid="insar-env-setup-earthdata-btn"
             onClick={onOpenAccountSettings}
-            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap cursor-pointer"
-            title={t("panels.hyp3.envEarthdataLabel")}
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2.5 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap shrink-0 cursor-pointer"
+            title={`${t("panels.hyp3.envEarthdataLabel")} · ${creditsSummary}`}
           >
             <span
               aria-hidden="true"
               className="h-2 w-2 rounded-full shrink-0 bg-sp-warning-text"
             />
             <span>Earthdata</span>
+            <span data-testid="hyp3-credits-badge" className="font-semibold">
+              {creditsSummary}
+            </span>
             <span className="hidden xl:inline font-semibold">
               {t("panels.hyp3.envConfigureAction")} →
             </span>
@@ -251,7 +259,7 @@ export function InsarWorkflowStepper({
 
         {/* MintPy Runtime Pill */}
         {probingMintpy ? (
-          <div className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text-muted whitespace-nowrap">
+          <div className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text-muted whitespace-nowrap shrink-0">
             <span
               aria-hidden="true"
               className="h-2 w-2 rounded-full shrink-0 bg-sp-text-muted animate-pulse"
@@ -260,15 +268,17 @@ export function InsarWorkflowStepper({
           </div>
         ) : mintpyReady ? (
           <div
-            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text-secondary whitespace-nowrap"
+            data-testid="insar-stepper-mintpy-pill"
+            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text-secondary whitespace-nowrap shrink-0"
             title={`${t("panels.hyp3.envMintpyLabel")} · ${mintpyLabel || t("panels.hyp3.envStatusReady")}`}
           >
             <span
               aria-hidden="true"
               className="h-2 w-2 rounded-full shrink-0 bg-sp-success-text"
             />
-            <span className="font-medium text-sp-text hidden xl:inline">MintPy</span>
-            <span className="font-mono text-sp-success-text font-semibold max-w-[90px] truncate">
+            <span className="font-medium text-sp-text">MintPy</span>
+            <span aria-hidden="true" className="text-sp-divider">·</span>
+            <span className="font-mono text-sp-success-text font-semibold whitespace-nowrap max-w-[180px] truncate">
               {mintpyLabel || t("panels.hyp3.envStatusReady")}
             </span>
           </div>

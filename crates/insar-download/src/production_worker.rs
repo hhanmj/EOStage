@@ -1617,28 +1617,14 @@ impl ProductionDownloadWorker {
     ) -> DownloadItemResult {
         let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
         let output_root = work.task.output_root.clone();
-        let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
-        if result.outcome == DownloadOutcome::Cancelled {
-            // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
-            // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
-            // only this item's temporary recovery workspace if unlocked.
-            let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
-        } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
-            // Once the final subset artifact and manifest are durably promoted on
-            // the destination volume, reclaim only dedicated off-volume sparse
-            // staging (never touching on-volume recovery or destination outputs).
-            if let Some(staging_base) = default_sparse_recovery_staging_base() {
-                if let Err(error) = cleanup_off_volume_sparse_staging_if_unlocked(
-                    &workspace_root,
-                    &output_root,
-                    &staging_base,
-                ) {
-                    eprintln!(
-                        "warning: failed to reclaim completed off-volume sparse staging error={error:?}"
-                    );
-                }
-            }
-        }
+        let cleanup_control = control.clone();
+        let mut result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
+        finalize_nisar_subset_v2_outcome_and_cleanup(
+            &mut result,
+            &cleanup_control,
+            &workspace_root,
+            &output_root,
+        );
         result
     }
 
@@ -3653,7 +3639,7 @@ impl ProductionDownloadWorker {
             }
         }
         let result = self.run_nisar_remote_subset(&work, &control, progress, evidence);
-        if control.is_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
+        if control.is_user_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
             let workspace_root = work
                 .task
                 .output_root
@@ -3679,8 +3665,10 @@ impl ProductionDownloadWorker {
                 DownloadItemResult {
                     task_id,
                     item_id,
-                    outcome: if control.is_cancelled() {
+                    outcome: if control.is_user_cancelled() {
                         DownloadOutcome::Cancelled
+                    } else if control.is_cancelled() {
+                        DownloadOutcome::Interrupted
                     } else {
                         DownloadOutcome::Completed
                     },
@@ -4460,13 +4448,18 @@ impl ProductionDownloadWorker {
     fn destination_lease_failure(
         work: &DownloadWork,
         destination: &std::path::Path,
+        control: &WorkerControl,
         error: DestinationLeaseError,
     ) -> DownloadItemResult {
         match error {
             DestinationLeaseError::Cancelled => DownloadItemResult {
                 task_id: work.task.task_id.clone(),
                 item_id: work.item.item_id.clone(),
-                outcome: DownloadOutcome::Cancelled,
+                outcome: if control.is_user_cancelled() {
+                    DownloadOutcome::Cancelled
+                } else {
+                    DownloadOutcome::Interrupted
+                },
                 destination: destination.to_path_buf(),
                 bytes_written: 0,
                 attempt_count: 0,
@@ -4677,7 +4670,9 @@ impl ProductionDownloadWorker {
         };
         let _destination_lease = match self.acquire_destination_lease(&destination, &control) {
             Ok(guard) => guard,
-            Err(error) => return Self::destination_lease_failure(&work, &destination, error),
+            Err(error) => {
+                return Self::destination_lease_failure(&work, &destination, &control, error)
+            }
         };
         // Downloader D3: an existing planned file is decided before the
         // session, resolution, credentials and network admission.
@@ -4743,12 +4738,13 @@ impl ProductionDownloadWorker {
             );
         match result {
             Ok(result) => {
-                let outcome =
-                    if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
-                        DownloadOutcome::Cancelled
-                    } else {
-                        result.outcome
-                    };
+                let outcome = if result.outcome == DownloadOutcome::Interrupted
+                    && control.is_user_cancelled()
+                {
+                    DownloadOutcome::Cancelled
+                } else {
+                    result.outcome
+                };
                 if outcome == DownloadOutcome::Completed {
                     record_local_landing(&gate_request, passage, None);
                 } else if outcome == DownloadOutcome::Skipped {
@@ -4769,7 +4765,7 @@ impl ProductionDownloadWorker {
                 task_id,
                 item_id,
                 outcome: if error.code() == "DL001" {
-                    if control.is_cancelled() {
+                    if control.is_user_cancelled() {
                         DownloadOutcome::Cancelled
                     } else {
                         DownloadOutcome::Interrupted
@@ -4844,7 +4840,9 @@ impl ProductionDownloadWorker {
         };
         let _destination_lease = match self.acquire_destination_lease(&destination, &control) {
             Ok(guard) => guard,
-            Err(error) => return Self::destination_lease_failure(&work, &destination, error),
+            Err(error) => {
+                return Self::destination_lease_failure(&work, &destination, &control, error)
+            }
         };
         let is_swot_hydrology = work
             .task
@@ -5007,7 +5005,7 @@ impl ProductionDownloadWorker {
         }
         classify_asf_dataset_access_restriction(&work, &mut result.failure);
         let mut outcome =
-            if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
+            if result.outcome == DownloadOutcome::Interrupted && control.is_user_cancelled() {
                 DownloadOutcome::Cancelled
             } else {
                 result.outcome
@@ -7386,12 +7384,46 @@ fn nisar_v2_science_auth_refresh_failure(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+fn finalize_nisar_subset_v2_outcome_and_cleanup(
+    result: &mut DownloadItemResult,
+    cleanup_control: &WorkerControl,
+    workspace_root: &std::path::Path,
+    output_root: &std::path::Path,
+) {
+    if result.outcome == DownloadOutcome::Interrupted && cleanup_control.is_user_cancelled() {
+        result.outcome = DownloadOutcome::Cancelled;
+    }
+    if result.outcome == DownloadOutcome::Cancelled && cleanup_control.is_user_cancelled() {
+        // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
+        // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
+        // only this item's temporary recovery workspace on explicit user
+        // cancellation (never on non-destructive scheduler shutdown or pause).
+        let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root);
+    } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
+        // Once the final subset artifact and manifest are durably promoted on
+        // the destination volume, reclaim only dedicated off-volume sparse
+        // staging (never touching on-volume recovery or destination outputs).
+        if let Some(staging_base) = default_sparse_recovery_staging_base() {
+            if let Err(error) = cleanup_off_volume_sparse_staging_if_unlocked(
+                workspace_root,
+                output_root,
+                &staging_base,
+            ) {
+                eprintln!(
+                    "warning: failed to reclaim completed off-volume sparse staging error={error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn nisar_v2_stopped_result(
     work: &DownloadWork,
     destination: PathBuf,
     control: &WorkerControl,
 ) -> DownloadItemResult {
-    let cancelled = control.is_cancelled();
+    let cancelled = control.is_user_cancelled();
     DownloadItemResult {
         task_id: work.task.task_id.clone(),
         item_id: work.item.item_id.clone(),
@@ -12473,5 +12505,84 @@ mod tests {
             &mut progress,
         );
         assert_eq!(exited.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_unwind_user_cancel_upgrades_interrupted_and_reclaims_workspace() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "insar-nisar-v2-unwind-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output_root = temp_root.join("out");
+        std::fs::create_dir_all(&output_root).unwrap();
+
+        let make_result = |outcome: DownloadOutcome| insar_core::DownloadItemResult {
+            task_id: "task-unwind".to_owned(),
+            item_id: "item-unwind".to_owned(),
+            outcome,
+            destination: output_root.clone(),
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-30T00:00:00Z".to_owned(),
+        };
+
+        // Case 1: Pause/shutdown froze outcome as Interrupted inside the body,
+        // then explicit user Cancel arrived while workspace handles unwound.
+        // Outcome must upgrade to Cancelled and reclaim the unlocked workspace.
+        let ws_cancel = output_root
+            .join(".nisar-subset-v2-recovery")
+            .join("item-cancel");
+        {
+            let ws = crate::Hdf5RangeWorkspaceV1::new(ws_cancel.clone()).unwrap();
+            std::fs::write(ws.part_path(), b"partial").unwrap();
+        }
+        assert!(ws_cancel.join("ranges.part").is_file());
+        let cancel_control = WorkerControl::default();
+        cancel_control.set_paused_for_test(true);
+        cancel_control.cancel_for_test();
+        let mut cancel_result = make_result(DownloadOutcome::Interrupted);
+        super::finalize_nisar_subset_v2_outcome_and_cleanup(
+            &mut cancel_result,
+            &cancel_control,
+            &ws_cancel,
+            &output_root,
+        );
+        assert_eq!(cancel_result.outcome, DownloadOutcome::Cancelled);
+        assert!(
+            !ws_cancel.exists(),
+            "explicit user cancel during unwind must upgrade Interrupted to Cancelled and reclaim workspace"
+        );
+
+        // Case 2: Non-destructive shutdown stop must keep Interrupted and preserve workspace.
+        let ws_shutdown = output_root
+            .join(".nisar-subset-v2-recovery")
+            .join("item-shutdown");
+        {
+            let ws = crate::Hdf5RangeWorkspaceV1::new(ws_shutdown.clone()).unwrap();
+            std::fs::write(ws.part_path(), b"partial").unwrap();
+        }
+        assert!(ws_shutdown.join("ranges.part").is_file());
+        let shutdown_control = WorkerControl::default();
+        shutdown_control.stop_preserving_recovery();
+        let mut shutdown_result = make_result(DownloadOutcome::Interrupted);
+        super::finalize_nisar_subset_v2_outcome_and_cleanup(
+            &mut shutdown_result,
+            &shutdown_control,
+            &ws_shutdown,
+            &output_root,
+        );
+        assert_eq!(shutdown_result.outcome, DownloadOutcome::Interrupted);
+        assert!(
+            ws_shutdown.join("ranges.part").is_file(),
+            "non-destructive shutdown must preserve recovery workspace on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

@@ -296,6 +296,7 @@ export function InsarProcessingPage({
     };
   }, [clearPendingVelocityDisplay]);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
@@ -1706,7 +1707,7 @@ export function InsarProcessingPage({
         : remainingCredits === null || remainingCredits === undefined
           ? t("panels.hyp3.creditsUnlimited")
           : t("panels.hyp3.creditsRemaining", {
-              remaining: String(remainingCredits),
+              remaining: remainingCredits.toLocaleString("en-US"),
             });
   const effectiveMintpyReady = inversionRuntime
     ? inversionRuntime.mintpyReady
@@ -1956,6 +1957,27 @@ export function InsarProcessingPage({
     const stageRecords = inversionRuntime?.stageRecords ?? [];
     const completedSteps = countCompletedInsarSteps(stageRecords);
     const stageFailed = stageRecords.filter((record) => record.status === "failed").length;
+    const effectiveProjectId =
+      activeProjectId ?? activeProjectRef.current?.manifest.project_id ?? null;
+
+    const overviewStats = inversionRuntime?.overviewStats ?? null;
+    const validPixels =
+      overviewStats?.full_valid_pixels ?? overviewStats?.valid_sampled_pixels ?? null;
+    const minSpatialCoh =
+      overviewStats?.applied_min_spatial_coh ?? inversionRuntime?.velocityMinSpatialCoh ?? null;
+
+    const overviewMetrics =
+      overviewStats || typeof minSpatialCoh === "number"
+        ? {
+            min_mm_yr: overviewStats?.min_mm_yr ?? null,
+            max_mm_yr: overviewStats?.max_mm_yr ?? null,
+            mean_mm_yr: overviewStats?.mean_mm_yr ?? null,
+            p98_abs_mm_yr: overviewStats?.p98_abs_mm_yr ?? null,
+            sigma_mad_mm_yr: overviewStats?.sigma_mad_mm_yr ?? null,
+            valid_pixels: validPixels,
+            min_spatial_coh: minSpatialCoh,
+          }
+        : null;
 
     const resultMetrics = inversionRuntime
       ? {
@@ -2009,6 +2031,8 @@ export function InsarProcessingPage({
       networkSummary: summaryParts.join("; "),
       pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
       completedSteps,
+      activeProjectId: effectiveProjectId,
+      overviewMetrics,
       resultMetrics,
       modeQuality: inversionRuntime?.modeQuality ?? null,
       recentErrors: insarErrorLog,
@@ -2201,6 +2225,7 @@ export function InsarProcessingPage({
           }}
           logsTail={inversionRuntime?.logsTail ?? []}
           logsByStep={inversionRuntime?.logsByStep ?? []}
+          stageRecords={inversionRuntime?.stageRecords ?? []}
           onDiagnoseError={(summary) =>
             triggerAssistantScenario("pipeline_error", summary)
           }
@@ -2218,6 +2243,7 @@ export function InsarProcessingPage({
               clearPendingVelocityDisplay();
             }
             activeProjectRef.current = insp;
+            setActiveProjectId((prev) => (prev === nextProjId ? prev : nextProjId));
           }}
           onRequestRunPipeline={(eff, linkedWs, linkedMid) => {
             const proj = activeProjectRef.current;
@@ -2386,16 +2412,6 @@ export function InsarProcessingPage({
                     options={deploymentOptions}
                     data-testid="hyp3-deployment-select"
                   />
-                </div>
-                <div
-                  data-testid="hyp3-credits-badge"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-[12px] font-semibold tabular-nums text-sp-text"
-                >
-                  <Coins
-                    className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                    strokeWidth={1.75}
-                  />
-                  <span>{creditsSummary}</span>
                 </div>
                 <button
                   type="button"
@@ -3428,13 +3444,15 @@ export function InsarProcessingPage({
 
                       {jobType === "INSAR_GAMMA" && (
                         <div className="space-y-2.5">
-                          <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-2.5">
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="text-[12px] text-sp-text-secondary">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[12px] text-sp-text-secondary whitespace-nowrap">
                                   {t("panels.hyp3.looksLabel")}
                                 </span>
-                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCreditsUnit")}</span>
+                                <span className="text-xs text-sp-text-muted whitespace-nowrap tabular-nums">
+                                  {t("panels.hyp3.hintLooksResolution")}
+                                </span>
                               </div>
                               <SpSelect
                                 value={insarLooks}
@@ -3453,14 +3471,16 @@ export function InsarProcessingPage({
                               />
                             </div>
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center justify-between gap-2">
                                 <label
                                   htmlFor="hyp3-phase-filter-input"
-                                  className="text-[12px] text-sp-text-secondary"
+                                  className="text-[12px] text-sp-text-secondary whitespace-nowrap"
                                 >
                                   {t("panels.hyp3.phaseFilterLabel")}
                                 </label>
-                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnitRange")}</span>
+                                <span className="text-xs text-sp-text-muted whitespace-nowrap tabular-nums">
+                                  {t("panels.hyp3.hintUnitRange")}
+                                </span>
                               </div>
                               <input
                                 id="hyp3-phase-filter-input"

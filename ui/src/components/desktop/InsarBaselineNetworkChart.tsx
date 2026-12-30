@@ -662,9 +662,9 @@ export function InsarBaselineNetworkChart({
           <div />
         )}
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
           {network.nodes.length <= 36 && (
-            <label className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary whitespace-nowrap shrink-0 cursor-pointer select-none">
               <input
                 type="checkbox"
                 data-testid="baseline-show-indices-toggle"
@@ -675,9 +675,10 @@ export function InsarBaselineNetworkChart({
             </label>
           )}
           {hasFilteredEdges && (
-            <label className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary whitespace-nowrap shrink-0 cursor-pointer select-none">
               <input
                 type="checkbox"
+                data-testid="baseline-show-filtered-toggle"
                 checked={showFiltered}
                 onChange={(e) => setShowFiltered(e.target.checked)}
               />
@@ -743,7 +744,7 @@ export function InsarBaselineNetworkChart({
       {/* Publication Open-Spine Chart Canvas */}
       <div
         className={cn(
-          "relative",
+          "relative min-w-0 overflow-hidden",
           framed
             ? "bg-sp-surface rounded-sp-card border border-sp-line p-3"
             : "bg-transparent",
@@ -753,7 +754,8 @@ export function InsarBaselineNetworkChart({
           <svg
             data-testid="insar-baseline-network-svg"
             viewBox={`0 0 ${dualWidth} ${dualHeight}`}
-            className="w-full h-auto block select-none"
+            preserveAspectRatio="xMidYMid meet"
+            className="w-full h-auto max-h-[380px] xl:max-h-[410px] mx-auto block select-none"
             role="img"
             aria-label={t("panels.hyp3.baselineChartTitle")}
           >
@@ -956,7 +958,8 @@ export function InsarBaselineNetworkChart({
           <svg
             data-testid="insar-baseline-network-svg"
             viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-            className="w-full h-auto block select-none"
+            preserveAspectRatio="xMidYMid meet"
+            className="w-full h-auto max-h-[380px] xl:max-h-[410px] mx-auto block select-none"
             role="img"
             aria-label={t("panels.hyp3.baselineChartTitle")}
           >

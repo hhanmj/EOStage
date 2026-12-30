@@ -361,3 +361,87 @@ async fn responses_downgrades_rejected_reasoning_summary_detailed_to_auto_and_om
         serde_json::json!({"effort": "high"})
     );
 }
+
+#[tokio::test]
+async fn http_400_surfaces_sanitized_trace_id_and_recovers_from_opaque_upstream_parameter_rejection(
+) {
+    // 1. Opaque HTTP 400 UPSTREAM_CHAT_PARAMETER_REJECTED recovers by dropping stream_options
+    //    and clamping max_tokens when subsequent retries succeed.
+    let (base, stop, server) = serve(vec![
+        reply(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":"UPSTREAM_CHAT_PARAMETER_REJECTED","message":"UPSTREAM CHAT PARAMETER REJECTED","traceId":"tr-cdmx-001"}}"#,
+        ),
+        reply(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":"UPSTREAM_CHAT_PARAMETER_REJECTED","message":"UPSTREAM CHAT PARAMETER REJECTED","traceId":"tr-cdmx-002"}}"#,
+        ),
+        sse("墨西哥城盆地存在显著沉降漏斗"),
+    ]);
+    let client = ModelClient::new(Duration::from_secs(5)).unwrap();
+    let route = ModelRoute::new(
+        Protocol::ChatCompletions,
+        &base,
+        "neohorse-1.5-flash-preview",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(128_000))
+    .with_prompt_cache_key(Some("eostage-cdmx".into()));
+    let model = CredentialedModel {
+        client: &client,
+        route: &route,
+        key: "fixture-only",
+    };
+    let cancel = CancellationToken::new();
+    let completion = model
+        .complete(&user(), &[], &cancel, &mut |_| {})
+        .await
+        .expect("opaque 400 should recover after omitting stream_options and clamping max_tokens");
+    assert_eq!(completion.text, "墨西哥城盆地存在显著沉降漏斗");
+    let bodies = finish(stop, server);
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["max_tokens"], 8192);
+    assert!(bodies[0].get("prompt_cache_key").is_none());
+    assert!(bodies[0].get("stream_options").is_some());
+    assert!(bodies[1].get("stream_options").is_none());
+    assert_eq!(bodies[1]["max_tokens"], 8192);
+    assert!(bodies[2].get("stream_options").is_none());
+    assert_eq!(bodies[2]["max_tokens"], 4096);
+
+    // 2. When HTTP 400 persists, ModelError surfaces sanitized traceId and upstream message
+    //    (and redacts secret-looking strings).
+    let (err_base, err_stop, err_server) = serve(vec![reply(
+        "400 Bad Request",
+        "application/json",
+        r#"{"error":{"code":"UPSTREAM_CHAT_PARAMETER_REJECTED","message":"Invalid max_tokens for token sk-secret1234567890","traceId":"tr-persist-999"}}"#,
+    )]);
+    let err_route = ModelRoute::new(
+        Protocol::ChatCompletions,
+        &err_base,
+        "neohorse-1.5-flash-preview",
+    )
+    .unwrap()
+    .with_omit_stream_options(true)
+    .with_max_output_tokens(Some(4_096));
+    let err_model = CredentialedModel {
+        client: &client,
+        route: &err_route,
+        key: "fixture-only",
+    };
+    let err = err_model
+        .complete(&user(), &[], &cancel, &mut |_| {})
+        .await
+        .expect_err("persistent 400 must fail with diagnostic");
+    let _ = finish(err_stop, err_server);
+    assert_eq!(err.status, Some(400));
+    let summary = err.sanitized_summary_zh();
+    assert!(summary.contains("HTTP 400"), "{summary}");
+    assert!(
+        summary.contains("UPSTREAM CHAT PARAMETER REJECTED"),
+        "{summary}"
+    );
+    assert!(summary.contains("[traceId: tr-persist-999]"), "{summary}");
+    assert!(!summary.contains("sk-secret1234567890"), "{summary}");
+}

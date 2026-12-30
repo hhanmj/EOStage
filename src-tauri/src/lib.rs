@@ -1983,9 +1983,18 @@ fn startup_error_dialog_allowed(switch: Option<std::ffi::OsString>, ui_smoke: bo
 }
 
 fn startup_failure_dialog_text(reason: &str) -> String {
-    format!(
-        "EOStage 无法打开主窗口：WebView2 初始化失败（例如 WebView2 数据目录无法写入或没有权限）。程序将退出，已有任务与断点均已保留。\n\n详细信息：{reason}"
-    )
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "EOStage 无法打开主窗口：WebKitGTK 初始化失败（例如图形渲染后端、显示服务或数据目录无法写入）。程序将退出，已有任务与断点均已保留。\n\n详细信息：{reason}"
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "EOStage 无法打开主窗口：WebView2 初始化失败（例如 WebView2 数据目录无法写入或没有权限）。程序将退出，已有任务与断点均已保留。\n\n详细信息：{reason}"
+        )
+    }
 }
 
 /// Reports a missing main window and returns the exit code of the process.
@@ -3255,6 +3264,9 @@ mod tests {
         );
         assert_eq!(person.stderr, [detail]);
         assert_eq!(person.dialogs.len(), 1);
+        #[cfg(target_os = "linux")]
+        assert!(person.dialogs[0].starts_with("EOStage 无法打开主窗口：WebKitGTK 初始化失败"));
+        #[cfg(not(target_os = "linux"))]
         assert!(person.dialogs[0].starts_with("EOStage 无法打开主窗口：WebView2 初始化失败"));
         assert!(person.dialogs[0].contains("已有任务与断点均已保留"));
         assert!(person.dialogs[0].ends_with("详细信息：the main window was not created"));

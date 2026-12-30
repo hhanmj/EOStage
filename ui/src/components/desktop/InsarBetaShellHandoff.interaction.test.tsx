@@ -237,14 +237,15 @@ test("SOP recipe dropdown sorts HyP3 + MintPy first with clear readiness tier la
     fireEvent.click(view.getByTestId("insar-sop-select"));
     const options = view.getAllByRole("option");
     assert.equal(options.length, 4);
-    assert.ok(options[0].textContent?.includes("SOP-03"));
+    assert.ok(options[0].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
+    assert.ok(!options[0].textContent?.includes("SOP-03"));
     assert.ok(options[0].textContent?.includes("推荐"));
     assert.ok(options[0].textContent?.includes("Beta"));
-    assert.ok(options[1].textContent?.includes("SOP-01"));
+    assert.ok(options[1].textContent?.includes("本地双景 DInSAR 差分"));
     assert.ok(options[1].textContent?.includes("实验性"));
-    assert.ok(options[2].textContent?.includes("SOP-02"));
+    assert.ok(options[2].textContent?.includes("本地多景 SBAS 时序"));
     assert.ok(options[2].textContent?.includes("实验性"));
-    assert.ok(options[3].textContent?.includes("SOP-04"));
+    assert.ok(options[3].textContent?.includes("外部干涉栈 / 时序导入"));
     assert.ok(options[3].textContent?.includes("进阶"));
   } finally {
     cleanup();
@@ -757,13 +758,14 @@ test("R1 P2-1 & P2-2: initial focusTabRequest preserves batchName and InsarAsset
     fireEvent.click(explorerView.getByTestId("insar-project-initial-sop-select"));
     const options = explorerView.getAllByRole("option");
     assert.equal(options.length, 4);
-    assert.ok(options[0].textContent?.includes("SOP-03"));
+    assert.ok(options[0].textContent?.includes("云端 HyP3 + 本地 MintPy 时序"));
+    assert.ok(!options[0].textContent?.includes("SOP-03"));
     assert.ok(options[0].textContent?.includes("推荐"));
-    assert.ok(options[1].textContent?.includes("SOP-01"));
+    assert.ok(options[1].textContent?.includes("本地双景 DInSAR 差分"));
     assert.ok(options[1].textContent?.includes("实验性"));
-    assert.ok(options[2].textContent?.includes("SOP-02"));
+    assert.ok(options[2].textContent?.includes("本地多景 SBAS 时序"));
     assert.ok(options[2].textContent?.includes("实验性"));
-    assert.ok(options[3].textContent?.includes("SOP-04"));
+    assert.ok(options[3].textContent?.includes("外部干涉栈 / 时序导入"));
     assert.ok(options[3].textContent?.includes("进阶"));
   } finally {
     cleanup();

@@ -289,7 +289,10 @@ pub fn scrub_text(text: &str) -> String {
     output.push_str(&scrub_word(&token));
     for marker in ["Bearer ", "bearer ", "api_key=", "token=", "password="] {
         let mut from = 0;
-        while let Some(relative) = output[from..].find(marker) {
+        while from < output.len() {
+            let Some(relative) = output[from..].find(marker) else {
+                break;
+            };
             let start = from + relative + marker.len();
             if output[start..].starts_with("[redacted]") {
                 from = start + "[redacted]".len();
@@ -298,6 +301,13 @@ pub fn scrub_text(text: &str) -> String {
             let length = output[start..]
                 .find(char::is_whitespace)
                 .unwrap_or(output.len() - start);
+            if length == 0 {
+                from = output[start..]
+                    .chars()
+                    .next()
+                    .map_or(output.len(), |ch| start + ch.len_utf8());
+                continue;
+            }
             output.replace_range(start..start + length, "[redacted]");
             from = start + "[redacted]".len();
         }
@@ -312,7 +322,11 @@ fn scrub_word(word: &str) -> String {
     let trailing = &word[prefix_len + candidate.len()..];
     if let Some(start) = candidate.find("://") {
         let scheme = &candidate[..start];
-        if matches!(scheme, "https" | "http") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if matches!(
+            scheme_lower.as_str(),
+            "https" | "http" | "socks5" | "socks5h" | "socks4"
+        ) {
             let without_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
             // Userinfo (`user:password@`) sits in the authority, before the path.
             let rest = &without_query[start + 3..];
@@ -533,4 +547,31 @@ fn tilde_home_at(word: &str) -> bool {
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
             .is_some_and(|offset| word[index + 1 + offset..].starts_with('/'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_text_redacts_socks_userinfo_preserves_basic_prose_and_handles_multibyte_ws() {
+        let raw = "Basic concepts and max_tokens guide via socks5h://alice:s3cr3t@proxy.example:1080 and socks5://bob:pw@10.0.0.1:1080 and socks4://carol:pw2@10.0.0.2:1080 token=\u{3000}secret";
+        let scrubbed = scrub_text(raw);
+        assert!(
+            scrubbed.starts_with("Basic concepts and max_tokens guide"),
+            "prose 'Basic concepts' must not be altered: {scrubbed}"
+        );
+        for leaked in ["alice:s3cr3t", "bob:pw", "carol:pw2"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret {leaked} leaked in scrubbed text: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("socks5h://proxy.example:1080"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("socks5://10.0.0.1:1080"), "{scrubbed}");
+        assert!(scrubbed.contains("socks4://10.0.0.2:1080"), "{scrubbed}");
+    }
 }

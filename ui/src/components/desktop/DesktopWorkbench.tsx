@@ -156,7 +156,10 @@ import type {
 } from "./InsarMintpyResultPanel";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
-import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  recommendedPlaceLabelModeForBasemap,
+  type PlaceLabelMode,
+} from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
   updateWorkbenchToolOptions,
@@ -1836,7 +1839,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [mapLayerKey, setMapLayerKey] = useState<MapLayerKey>("arcgisSatellite");
   const [mapGlobeMode, setMapGlobeMode] = useState<boolean>(false);
   const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
-  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>(() =>
+    recommendedPlaceLabelModeForBasemap("arcgisSatellite"),
+  );
+  const prevMapLayerKeyRef = useRef<MapLayerKey>(mapLayerKey);
+  useEffect(() => {
+    const prevKey = prevMapLayerKeyRef.current;
+    if (prevKey === mapLayerKey) return;
+    prevMapLayerKeyRef.current = mapLayerKey;
+    setMapPlaceLabelMode((prevMode) => {
+      if (prevMode === "off") return prevMode;
+      const prevRec = recommendedPlaceLabelModeForBasemap(prevKey);
+      const nextRec = recommendedPlaceLabelModeForBasemap(mapLayerKey);
+      if (
+        nextRec !== prevRec &&
+        (prevMode === prevRec || (nextRec !== "image" && prevMode === "image"))
+      ) {
+        return nextRec;
+      }
+      return prevMode;
+    });
+  }, [mapLayerKey]);
   const [mapWorldBoundaryEnabled, setMapWorldBoundaryEnabled] = useState<boolean>(false);
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
   const [manualPanelToggles, setManualPanelToggles] = useState<WorkbenchPanelToggles | null>(null);
@@ -5220,7 +5243,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       requestedMapDisplayRef.current = {
         colormap: normalizeVelocityColormap(layer.colormap),
         minSpatialCoh: layer.minSpatialCoh ?? 0.4,
-        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
+        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 0.0,
         vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
         stretchMode: layer.stretchMode ?? (layer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
         vminOverrideMmYr: layer.vminMmYr ?? null,
@@ -5381,7 +5404,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const latestOpts = requestedMapDisplayRef.current ?? {
           colormap: normalizeVelocityColormap(snapshotLayer.colormap),
           minSpatialCoh: snapshotLayer.minSpatialCoh ?? 0.4,
-          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
+          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 0.0,
           vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
           stretchMode: snapshotLayer.stretchMode ?? (snapshotLayer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
           vminOverrideMmYr: snapshotLayer.vminMmYr ?? null,
@@ -5484,7 +5507,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const baseReq = requestedMapDisplayRef.current ?? {
         colormap: normalizeVelocityColormap(snapshot.colormap),
         minSpatialCoh: snapshot.minSpatialCoh ?? 0.4,
-        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 15.0,
+        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 0.0,
         vabsOverrideMmYr: snapshot.vabsOverrideMmYr ?? null,
         stretchMode: snapshot.stretchMode ?? (snapshot.vabsOverrideMmYr != null ? "symmetric" : "auto"),
         vminOverrideMmYr: snapshot.vminMmYr ?? null,
