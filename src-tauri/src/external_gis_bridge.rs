@@ -1840,6 +1840,27 @@ fn canonical_geo_pkg_name(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn detect_python_env_kind(env_prefix: &Path) -> &'static str {
+    if env_prefix.join("conda-meta").is_dir() {
+        return "conda";
+    }
+    let pyvenv_cfg = env_prefix.join("pyvenv.cfg");
+    if pyvenv_cfg.is_file() {
+        if let Ok(content) = fs::read_to_string(&pyvenv_cfg) {
+            let head = &content[..content.len().min(4096)];
+            let is_uv = head.lines().any(|line| {
+                let lower = line.trim().to_ascii_lowercase();
+                lower.starts_with("uv =") || lower.starts_with("uv=")
+            });
+            if is_uv {
+                return "uv";
+            }
+        }
+        return "venv";
+    }
+    "python"
+}
+
 fn inspect_conda_geo_packages(env_prefix: &Path) -> Vec<String> {
     let mut found: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
 
@@ -1858,13 +1879,15 @@ fn inspect_conda_geo_packages(env_prefix: &Path) -> Vec<String> {
         }
     }
 
-    // 2) Read site-packages directories (`lib/python*/site-packages` on POSIX, `Lib/site-packages` on Windows).
+    // 2) Read site-packages directories (`lib/python*/site-packages` and `lib64/python*/site-packages` on POSIX, `Lib/site-packages` on Windows).
     let mut site_dirs = vec![env_prefix.join("Lib").join("site-packages")];
-    if let Ok(lib_entries) = fs::read_dir(env_prefix.join("lib")) {
-        for entry in lib_entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("python") {
-                site_dirs.push(entry.path().join("site-packages"));
+    for lib_name in ["lib", "lib64"] {
+        if let Ok(lib_entries) = fs::read_dir(env_prefix.join(lib_name)) {
+            for entry in lib_entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("python") {
+                    site_dirs.push(entry.path().join("site-packages"));
+                }
             }
         }
     }
@@ -2040,6 +2063,29 @@ pub(crate) fn discover_conda_environments(
         raw_candidates.push(("base".to_string(), root, "standard_root"));
     }
 
+    // 4. Standard uv / venv virtual environments (requires `pyvenv.cfg` marker).
+    if let Some(ref home) = home_dir {
+        let home_venv = home.join(".venv");
+        if is_safe_dir(&home_venv) && home_venv.join("pyvenv.cfg").is_file() {
+            raw_candidates.push((".venv".to_string(), home_venv, "venv"));
+        }
+        let venvs_dir = home.join(".venvs");
+        if let Ok(entries) = fs::read_dir(&venvs_dir) {
+            let mut sub_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            sub_paths.sort();
+            for sub in sub_paths {
+                if is_safe_dir(&sub) && sub.join("pyvenv.cfg").is_file() {
+                    let name = sub
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("venv")
+                        .to_string();
+                    raw_candidates.push((name, sub, "venv"));
+                }
+            }
+        }
+    }
+
     let mut seen_prefixes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut discovered = Vec::new();
@@ -2056,8 +2102,24 @@ pub(crate) fn discover_conda_environments(
             continue;
         }
 
+        let env_kind = detect_python_env_kind(&prefix);
+        let is_venv_like = matches!(env_kind, "venv" | "uv");
+        let effective_source = if source == "custom_path" {
+            match env_kind {
+                "uv" => "custom_uv",
+                "venv" => "custom_venv",
+                _ => "custom_path",
+            }
+        } else if is_venv_like {
+            env_kind
+        } else {
+            source
+        };
+
         let base_id = if source == "custom_path" {
             format!("custom:{raw_name}")
+        } else if is_venv_like {
+            format!("{env_kind}:{raw_name}")
         } else {
             format!("conda:{raw_name}")
         };
@@ -2075,20 +2137,29 @@ pub(crate) fn discover_conda_environments(
             None
         };
         let verified = !probe_versions || python_version.is_some();
+        let kind_label = match env_kind {
+            "uv" => "uv 虚拟环境",
+            "venv" => "venv 虚拟环境",
+            _ if source == "pixi" => "Pixi 环境",
+            _ => "Conda 环境",
+        };
         let pkg_note = if geo_packages.is_empty() {
             "未检测到地学扩展包（可执行基础 Python 检查）".to_string()
         } else {
             format!("地学科学包: {}", geo_packages.join(", "))
         };
         let detail = match (&python_version, &python_path) {
-            (Some(ver), py) => format!("Python {ver} ({}) · {pkg_note}", py.display()),
-            (None, py) => format!("已发现环境 ({}) · {pkg_note}", py.display()),
+            (Some(ver), py) => format!(
+                "{kind_label} · Python {ver} ({}) · {pkg_note}",
+                py.display()
+            ),
+            (None, py) => format!("已发现 {kind_label} ({}) · {pkg_note}", py.display()),
         };
 
         discovered.push(ExternalCondaEnvInfo {
             id: final_id,
             name: raw_name,
-            source: source.to_string(),
+            source: effective_source.to_string(),
             env_prefix: prefix.to_string_lossy().to_string(),
             python_path: python_path.to_string_lossy().to_string(),
             python_version,
@@ -3677,6 +3748,34 @@ fn execute_deliver_project(
     })
 }
 
+fn conda_binary_candidates_for_prefix(prefix: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![prefix.join("bin").join("conda")];
+    #[cfg(windows)]
+    {
+        candidates.push(prefix.join("Scripts").join("conda.exe"));
+        candidates.push(prefix.join("Library").join("bin").join("conda.exe"));
+        candidates.push(prefix.join("condabin").join("conda.bat"));
+    }
+    if let Some(root) = prefix.parent().and_then(|p| p.parent()) {
+        candidates.push(root.join("bin").join("conda"));
+        candidates.push(root.join("condabin").join("conda"));
+        #[cfg(windows)]
+        {
+            candidates.push(root.join("Scripts").join("conda.exe"));
+            candidates.push(root.join("Library").join("bin").join("conda.exe"));
+            candidates.push(root.join("condabin").join("conda.bat"));
+        }
+    }
+    candidates
+}
+
+fn resolve_conda_binary(prefix: &Path) -> Option<PathBuf> {
+    conda_binary_candidates_for_prefix(prefix)
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_in_system_path(&["conda"]))
+}
+
 pub fn install_conda_geo_package(
     runtime_root: &Path,
     app_data_dir: &Path,
@@ -3708,21 +3807,28 @@ pub fn install_conda_geo_package(
     let prefix = Path::new(&env_info.env_prefix);
     let exe = Path::new(&env_info.python_path);
 
-    let conda_bin_candidates = [
-        prefix.join("bin").join("conda"),
-        prefix
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|r| r.join("bin").join("conda"))
-            .unwrap_or_default(),
-        prefix
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|r| r.join("condabin").join("conda"))
-            .unwrap_or_default(),
-        PathBuf::from("conda"),
-    ];
-    let resolved_conda = conda_bin_candidates.into_iter().find(|p| p.is_file());
+    let env_kind = detect_python_env_kind(prefix);
+    if matches!(env_kind, "venv" | "uv") {
+        let pip_target = pip_pkg.unwrap_or(conda_pkg);
+        return if conda_only {
+            Err(format!(
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 {env_kind} 虚拟环境，无法安装原生 C++/Fortran 模块 {conda_pkg}，请改用 Conda / Miniforge 环境。",
+                env_info.name
+            ))
+        } else if env_kind == "uv" {
+            Err(format!(
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 uv 虚拟环境，不支持 conda install。请在终端运行：uv pip install --python \"{}\" {pip_target}",
+                env_info.name, env_info.python_path
+            ))
+        } else {
+            Err(format!(
+                "CONDA_VENV_NOT_SUPPORTED: 所选环境 '{}' 是 Python venv 虚拟环境，不支持 conda install。请在终端运行：\"{}\" -m pip install {pip_target}",
+                env_info.name, env_info.python_path
+            ))
+        };
+    }
+
+    let resolved_conda = resolve_conda_binary(prefix);
 
     let (mut cmd, preview) = if let Some(conda_exe) = resolved_conda {
         let preview_str = format!(
@@ -5253,5 +5359,156 @@ exit 2
         );
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_and_guard_custom_uv_and_venv_environments() {
+        let dir = TestTempDir::new();
+        let app_data = dir.path().join("appdata");
+        let runtime_root = dir.path().join("runtime_root");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&runtime_root).unwrap();
+
+        // Standard Python venv with mintpy in site-packages (no conda-meta).
+        let venv_dir = dir.path().join("my_venv");
+        let venv_bin = venv_dir.join("bin");
+        let venv_site = venv_dir
+            .join("lib")
+            .join("python3.11")
+            .join("site-packages");
+        fs::create_dir_all(&venv_bin).unwrap();
+        fs::create_dir_all(&venv_site).unwrap();
+        fs::write(
+            venv_dir.join("pyvenv.cfg"),
+            "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.11.9\n",
+        )
+        .unwrap();
+        fs::create_dir_all(venv_site.join("mintpy-1.6.1.dist-info")).unwrap();
+        write_executable_stub(&venv_bin, "python3", "#!/bin/sh\necho '3.11.9'\n");
+
+        // uv virtual environment with gdal in lib64 site-packages (no conda-meta).
+        let uv_dir = dir.path().join("my_uv_env");
+        let uv_bin = uv_dir.join("bin");
+        let uv_site = uv_dir
+            .join("lib64")
+            .join("python3.12")
+            .join("site-packages");
+        fs::create_dir_all(&uv_bin).unwrap();
+        fs::create_dir_all(&uv_site).unwrap();
+        fs::write(
+            uv_dir.join("pyvenv.cfg"),
+            "home = /usr/bin\nuv = 0.5.0\nversion_info = 3.12.7\n",
+        )
+        .unwrap();
+        fs::create_dir_all(uv_site.join("gdal-3.9.2.dist-info")).unwrap();
+        write_executable_stub(&uv_bin, "python3", "#!/bin/sh\necho '3.12.7'\n");
+
+        // Empty env list guard: install must fail cleanly instead of panicking.
+        let empty_report = ExternalGisInspectReport {
+            ok: true,
+            platform: std::env::consts::OS.to_string(),
+            prefs: ExternalGisPrefs::default(),
+            toolchains: Vec::new(),
+            conda_environments: Vec::new(),
+            log_dehydrator: crate::log_dehydrator::inspect_log_dehydrator(
+                None,
+                Some("builtin_only"),
+                &app_data,
+                false,
+            ),
+        };
+        assert!(select_conda_environment(&empty_report, None).is_err());
+
+        let mut prefs = ExternalGisPrefs::default();
+        prefs.conda_custom_envs.insert(
+            "insar_venv".to_string(),
+            venv_dir.to_string_lossy().to_string(),
+        );
+        prefs
+            .conda_custom_envs
+            .insert("insar_uv".to_string(), uv_dir.to_string_lossy().to_string());
+        save_external_gis_prefs(&app_data, &prefs).expect("save custom venv/uv prefs");
+
+        let report =
+            inspect_external_gis_toolchains(&runtime_root, &app_data, false).expect("inspect");
+        let found_venv = report
+            .conda_environments
+            .iter()
+            .find(|e| e.name == "insar_venv")
+            .expect("custom venv must be discovered");
+        assert_eq!(found_venv.source, "custom_venv");
+        assert!(found_venv.geo_packages.contains(&"mintpy".to_string()));
+        assert!(found_venv.detail.contains("venv"));
+
+        let found_uv = report
+            .conda_environments
+            .iter()
+            .find(|e| e.name == "insar_uv")
+            .expect("custom uv venv must be discovered");
+        assert_eq!(found_uv.source, "custom_uv");
+        assert!(found_uv.geo_packages.contains(&"gdal".to_string()));
+        assert!(found_uv.detail.contains("uv"));
+
+        // Installing via conda on a plain venv must be rejected with pip guidance.
+        let venv_err = install_conda_geo_package(
+            &runtime_root,
+            &app_data,
+            &CondaGeoInstallRequest {
+                package_id: "mintpy".to_string(),
+                conda_env: Some("insar_venv".to_string()),
+                confirmed: true,
+            },
+        )
+        .expect_err("conda install must refuse plain venv");
+        assert!(venv_err.contains("CONDA_VENV_NOT_SUPPORTED"), "{venv_err}");
+        assert!(venv_err.contains("pip install mintpy"), "{venv_err}");
+
+        // Installing via conda on a uv venv must be rejected with uv pip guidance.
+        let uv_err = install_conda_geo_package(
+            &runtime_root,
+            &app_data,
+            &CondaGeoInstallRequest {
+                package_id: "mintpy".to_string(),
+                conda_env: Some("insar_uv".to_string()),
+                confirmed: true,
+            },
+        )
+        .expect_err("conda install must refuse uv venv");
+        assert!(uv_err.contains("CONDA_VENV_NOT_SUPPORTED"), "{uv_err}");
+        assert!(uv_err.contains("uv pip install"), "{uv_err}");
+
+        // P1-3: Untrusted cwd/.venv must NEVER be auto-discovered.
+        let untrusted_ws = dir.path().join("untrusted_cwd_ws");
+        let untrusted_venv = untrusted_ws.join(".venv");
+        fs::create_dir_all(untrusted_venv.join("bin")).unwrap();
+        fs::write(untrusted_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        write_executable_stub(
+            &untrusted_venv.join("bin"),
+            "python3",
+            "#!/bin/sh\necho '9.9.9'\n",
+        );
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&untrusted_ws).unwrap();
+        let cwd_report =
+            inspect_external_gis_toolchains(&runtime_root, &app_data, false).expect("inspect cwd");
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        assert!(
+            !cwd_report
+                .conda_environments
+                .iter()
+                .any(|e| e.env_prefix.contains("untrusted_cwd_ws")),
+            "untrusted cwd/.venv must not be auto-discovered"
+        );
+
+        // P2-2: conda_binary_candidates_for_prefix covers Unix and Windows layouts
+        // without relying on a bare relative PathBuf::from("conda").
+        let fake_root = dir.path().join("miniforge3");
+        let fake_prefix = fake_root.join("envs").join("insar");
+        let candidates = conda_binary_candidates_for_prefix(&fake_prefix);
+        assert!(candidates.contains(&fake_prefix.join("bin").join("conda")));
+        assert!(candidates.contains(&fake_root.join("bin").join("conda")));
+        assert!(candidates.contains(&fake_root.join("condabin").join("conda")));
+        assert!(!candidates.contains(&PathBuf::from("conda")));
     }
 }

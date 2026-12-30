@@ -14,6 +14,14 @@ export type InsarWorkbenchViewMode = "workbench" | "classic_steps";
 
 const CREATE_PROJECT_OPTION_VALUE = "__create_new_project__";
 
+export interface InsarWorkbenchBackgroundJobStatus {
+  activeCount: number;
+  unreadSucceeded: number;
+  unreadFailed: number;
+  authPaused: boolean;
+  onOpenJobs: () => void;
+}
+
 export interface InsarWorkbenchTopbarProps {
   assetExplorerOpen: boolean;
   onToggleAssetExplorer: () => void;
@@ -36,6 +44,21 @@ export interface InsarWorkbenchTopbarProps {
   onToggleAssistant: () => void;
   onOpenAccountSettings: () => void;
   onOpenRuntimeSettings?: () => void;
+  backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
+}
+
+export function sopRecipeSortOrder(recipeId: InsarSopRecipeId): number {
+  if (recipeId === "sop_03_hyp3_mintpy_sbas") return 0;
+  if (recipeId === "sop_01_local_dinsar") return 1;
+  if (recipeId === "sop_02_local_sbas") return 2;
+  return 3;
+}
+
+export function sopRecipeTierKey(recipeId: InsarSopRecipeId): MessageKey {
+  if (recipeId === "sop_03_hyp3_mintpy_sbas") return "panels.hyp3.sopTierRecommendedHyp3";
+  if (recipeId === "sop_01_local_dinsar") return "panels.hyp3.sopTierExperimentalLocalPair";
+  if (recipeId === "sop_02_local_sbas") return "panels.hyp3.sopTierExperimentalLocalSbas";
+  return "panels.hyp3.sopTierAdvancedExternal";
 }
 
 function l2EngineLabelKey(engine: InsarL2EngineKind, isPlanned: boolean): MessageKey {
@@ -75,6 +98,7 @@ export function InsarWorkbenchTopbar({
   onToggleAssistant,
   onOpenAccountSettings,
   onOpenRuntimeSettings,
+  backgroundJobStatus = null,
 }: InsarWorkbenchTopbarProps) {
   const { t } = useI18n();
 
@@ -91,10 +115,13 @@ export function InsarWorkbenchTopbar({
     },
   ];
 
-  const recipeOptions: SpSelectOption[] = availableRecipes.map((recipe) => ({
-    value: recipe.recipe_id,
-    label: t(recipe.label_key as MessageKey),
-  }));
+  const recipeOptions: SpSelectOption[] = [...availableRecipes]
+    .sort((a, b) => sopRecipeSortOrder(a.recipe_id) - sopRecipeSortOrder(b.recipe_id))
+    .map((recipe) => ({
+      value: recipe.recipe_id,
+      label: t(recipe.label_key as MessageKey),
+      description: t(sopRecipeTierKey(recipe.recipe_id)),
+    }));
 
   const isLocalRustExecutableRecipe =
     activeRecipeId === "sop_01_local_dinsar" || activeRecipeId === "sop_02_local_sbas";
@@ -129,6 +156,13 @@ export function InsarWorkbenchTopbar({
             <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
           )}
         </button>
+
+        <span
+          data-testid="insar-header-beta-badge"
+          className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide leading-none text-sp-accent"
+        >
+          {t("panels.hyp3.betaBadge")}
+        </span>
 
         <div className="w-[152px] min-w-[120px] shrink">
           <SpSelect
@@ -186,8 +220,55 @@ export function InsarWorkbenchTopbar({
         )}
       </div>
 
-      {/* Row 2 / Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
+      {/* Row 2 / Right Cluster: Live HyP3 Status + 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
       <div className="flex flex-nowrap items-center gap-2 shrink-0 max-w-full">
+        {backgroundJobStatus &&
+          (backgroundJobStatus.authPaused ||
+            backgroundJobStatus.unreadFailed > 0 ||
+            backgroundJobStatus.unreadSucceeded > 0 ||
+            backgroundJobStatus.activeCount > 0) && (
+            <button
+              type="button"
+              data-testid="insar-bg-hyp3-status-pill"
+              onClick={backgroundJobStatus.onOpenJobs}
+              title={t("panels.hyp3.bgJobsViewAction")}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors",
+                backgroundJobStatus.authPaused || backgroundJobStatus.unreadFailed > 0
+                  ? "border-sp-danger-text/30 bg-sp-danger-bg text-sp-danger-text hover:opacity-90"
+                  : backgroundJobStatus.unreadSucceeded > 0
+                    ? "border-sp-success-text/30 bg-sp-success-bg text-sp-success-text hover:opacity-90"
+                    : "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:opacity-90",
+              )}
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full shrink-0",
+                  backgroundJobStatus.authPaused || backgroundJobStatus.unreadFailed > 0
+                    ? "bg-sp-danger-text"
+                    : backgroundJobStatus.unreadSucceeded > 0
+                      ? "bg-sp-success-text"
+                      : "bg-sp-accent animate-pulse",
+                )}
+                aria-hidden="true"
+              />
+              <span className="tabular-nums">
+                {backgroundJobStatus.authPaused
+                  ? t("panels.hyp3.bgJobsPollingPaused401")
+                  : backgroundJobStatus.unreadFailed > 0
+                    ? t("panels.hyp3.bgJobsFailedPill", {
+                        count: String(backgroundJobStatus.unreadFailed),
+                      })
+                    : backgroundJobStatus.unreadSucceeded > 0
+                      ? t("panels.hyp3.bgJobsCompletedPill", {
+                          count: String(backgroundJobStatus.unreadSucceeded),
+                        })
+                      : t("panels.hyp3.bgJobsRunningPill", {
+                          count: String(backgroundJobStatus.activeCount),
+                        })}
+              </span>
+            </button>
+          )}
         <div
           role="tablist"
           data-testid="insar-workbench-mode-switch"
@@ -256,16 +337,25 @@ export function InsarWorkbenchTopbar({
               disabled={!onOpenRuntimeSettings}
               title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
               aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
-              className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+              className={cn(
+                "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer disabled:cursor-default whitespace-nowrap",
+                mintpyReady
+                  ? "text-sp-text-secondary hover:bg-sp-hover"
+                  : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+              )}
             >
               <span
                 className={cn(
                   "h-2 w-2 rounded-full shrink-0",
-                  mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+                  mintpyReady ? "bg-sp-success-text" : "bg-sp-warning-text",
                 )}
                 aria-hidden="true"
               />
-              <span>MintPy</span>
+              <span>
+                {mintpyReady
+                  ? t("panels.insarWorkbench.envMintpyReady")
+                  : `${t("panels.insarWorkbench.envMintpyMissing")} →`}
+              </span>
             </button>
           </div>
         ) : (
@@ -287,7 +377,12 @@ export function InsarWorkbenchTopbar({
             onClick={onOpenAccountSettings}
             title={`${earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")} · ${creditsSummary}`}
             aria-label={earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")}
-            className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+            className={cn(
+              "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap",
+              earthdataReady
+                ? "text-sp-text-secondary hover:bg-sp-hover"
+                : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+            )}
           >
             <span
               className={cn(
@@ -296,7 +391,11 @@ export function InsarWorkbenchTopbar({
               )}
               aria-hidden="true"
             />
-            <span className="hidden xl:inline tabular-nums">{creditsSummary}</span>
+            <span className="hidden md:inline whitespace-nowrap">
+              {earthdataReady
+                ? t("panels.insarWorkbench.envEarthdataReady")
+                : `${t("panels.insarWorkbench.envEarthdataMissing")} →`}
+            </span>
           </button>
 
           <button
@@ -306,21 +405,30 @@ export function InsarWorkbenchTopbar({
             disabled={!onOpenRuntimeSettings}
             title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
             aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
-            className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+            className={cn(
+              "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer disabled:cursor-default whitespace-nowrap",
+              mintpyReady
+                ? "text-sp-text-secondary hover:bg-sp-hover"
+                : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+            )}
           >
             <span
               className={cn(
                 "h-2 w-2 rounded-full shrink-0",
-                mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+                mintpyReady ? "bg-sp-success-text" : "bg-sp-warning-text",
               )}
               aria-hidden="true"
             />
-            <span className="hidden xl:inline truncate max-w-[96px]">MintPy</span>
+            <span className="hidden md:inline whitespace-nowrap">
+              {mintpyReady
+                ? t("panels.insarWorkbench.envMintpyReady")
+                : `${t("panels.insarWorkbench.envMintpyMissing")} →`}
+            </span>
           </button>
 
           <span
             data-testid="insar-env-ready-count"
-            className="xl:hidden pr-1 font-mono text-xs tabular-nums text-sp-text-secondary whitespace-nowrap"
+            className="md:hidden pr-1 font-mono text-xs tabular-nums text-sp-text-secondary whitespace-nowrap"
             aria-hidden="true"
           >
             {t("panels.insarWorkbench.envReadyShort", {

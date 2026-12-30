@@ -37,6 +37,8 @@ import {
   Download,
   FileUp,
   Link2,
+  Copy,
+  ExternalLink,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
@@ -5420,6 +5422,7 @@ export function RuntimeToolsSettingsSection({
   const [rtkCustomPath, setRtkCustomPath] = useState<string>("");
   const [condaAliasInput, setCondaAliasInput] = useState<string>("");
   const [condaPathInput, setCondaPathInput] = useState<string>("");
+  const [copiedBootstrapCmdKey, setCopiedBootstrapCmdKey] = useState<string | null>(null);
   const [installingCondaPkgId, setInstallingCondaPkgId] = useState<string | null>(
     null,
   );
@@ -5926,6 +5929,46 @@ export function RuntimeToolsSettingsSection({
         type: "error",
         text: err?.context || err?.message || String(err || t("shell.pluginsPage.setCondaFailed")),
       });
+    }
+  };
+
+  const handlePickCustomCondaDir = async () => {
+    try {
+      const picked = await pickDirectory(t("shell.pluginsPage.condaPickDirTitle"));
+      if (!picked?.ok || !picked.path?.trim()) return;
+      const chosenPath = picked.path.trim();
+      setCondaPathInput(chosenPath);
+      if (!condaAliasInput.trim()) {
+        const seg =
+          chosenPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const cleaned = seg
+          .replace(/^\./, "")
+          .trim()
+          .replace(/[^A-Za-z0-9_.:-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 64);
+        setCondaAliasInput(cleaned || "custom-env");
+      }
+    } catch (err: any) {
+      setExternalGisBanner({
+        type: "error",
+        text: err?.context || err?.message || String(err || t("shell.pluginsPage.addCondaFailed")),
+      });
+    }
+  };
+
+  const handleCopyBootstrapCommand = async (key: string, cmd: string) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(cmd);
+      }
+      setCopiedBootstrapCmdKey(key);
+      emitTopToast({ text: t("shell.pluginsPage.condaBootstrapCopied"), tone: "success" });
+      window.setTimeout(() => {
+        setCopiedBootstrapCmdKey((prev) => (prev === key ? null : prev));
+      }, 1800);
+    } catch {
+      emitTopToast({ text: t("shell.pluginsPage.condaBootstrapCopy"), tone: "neutral" });
     }
   };
 
@@ -6662,20 +6705,204 @@ export function RuntimeToolsSettingsSection({
         {(() => {
           const condaEnvs = externalGisReport?.conda_environments || [];
           const preferredConda = externalGisReport?.prefs?.preferred_conda_env;
+          const hasExactPreferredId = Boolean(
+            preferredConda && condaEnvs.some((e) => e.id === preferredConda),
+          );
+          const targetCondaEnv =
+            (preferredConda
+              ? hasExactPreferredId
+                ? condaEnvs.find((e) => e.id === preferredConda)
+                : condaEnvs.find((e) => e.name === preferredConda)
+              : undefined) ??
+            condaEnvs.find((e) => (e.geo_packages || []).length > 0) ??
+            condaEnvs[0] ??
+            null;
+          const isTargetUv = Boolean(
+            targetCondaEnv &&
+              (targetCondaEnv.source === "uv" ||
+                targetCondaEnv.source === "custom_uv"),
+          );
+          const isTargetVenv = Boolean(
+            targetCondaEnv &&
+              (targetCondaEnv.source === "venv" ||
+                targetCondaEnv.source === "custom_venv"),
+          );
+          const isTargetVenvLike = isTargetUv || isTargetVenv;
+          const canInstallViaConda = condaEnvs.length > 0 && !isTargetVenvLike;
+          const detectedPackagesLower = new Set(
+            condaEnvs.flatMap((e) =>
+              (e.geo_packages || []).map((p) => p.toLowerCase()),
+            ),
+          );
+          const mintpyDetected = detectedPackagesLower.has("mintpy");
+          const showBootstrapGuide = condaEnvs.length === 0 || !mintpyDetected;
+
+          const osPlatform = (
+            externalGisReport?.platform ||
+            (typeof navigator !== "undefined" ? navigator.platform : "")
+          ).toLowerCase();
+          const isWin = osPlatform.includes("win");
+          const isMac = osPlatform.includes("mac") || osPlatform.includes("darwin");
+          const bootstrapCommands = isWin
+            ? [
+                {
+                  key: "miniforge",
+                  label: t("shell.pluginsPage.condaBootstrapRecommended"),
+                  cmd: "winget install CondaForge.Miniforge3 && conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
+                },
+                {
+                  key: "pixi",
+                  label: t("shell.pluginsPage.condaBootstrapPixi"),
+                  cmd: "winget install prefix-dev.pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
+                },
+              ]
+            : isMac
+              ? [
+                  {
+                    key: "miniforge",
+                    label: t("shell.pluginsPage.condaBootstrapRecommended"),
+                    cmd: "brew install --cask miniforge && conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
+                  },
+                  {
+                    key: "pixi",
+                    label: t("shell.pluginsPage.condaBootstrapPixi"),
+                    cmd: "brew install pixi && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
+                  },
+                ]
+              : [
+                  {
+                    key: "miniforge",
+                    label: t("shell.pluginsPage.condaBootstrapRecommended"),
+                    cmd: "conda create -n insar -c conda-forge mintpy gdal pyaps3 asf_search -y",
+                  },
+                  {
+                    key: "pixi",
+                    label: t("shell.pluginsPage.condaBootstrapPixi"),
+                    cmd: "curl -fsSL https://pixi.sh/install.sh | bash && pixi init insar && cd insar && pixi add mintpy gdal pyaps3 asf_search",
+                  },
+                ];
+
+          const targetVenvKindLabel = isTargetUv ? "uv" : "venv";
+          const targetVenvInstallHint = (pkgName: string) =>
+            isTargetUv
+              ? `uv pip install --python "${targetCondaEnv?.python_path || "python"}" ${pkgName}`
+              : `"${targetCondaEnv?.python_path || "python"}" -m pip install ${pkgName}`;
+
           return (
             <section
               aria-label={t("shell.pluginsPage.condaEnvsTitle")}
               data-testid="external-conda-section"
               className="rounded-sp-sm border border-sp-line bg-sp-card p-3 space-y-2.5"
             >
-              <div>
-                <h5 className="text-xs font-semibold text-sp-text">
-                  {t("shell.pluginsPage.condaEnvsTitle")}
-                </h5>
-                <p className="mt-0.5 text-xs text-sp-text-secondary">
-                  {t("shell.pluginsPage.condaEnvsSubtitle")}
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h5 className="text-xs font-semibold text-sp-text">
+                    {t("shell.pluginsPage.condaEnvsTitle")}
+                  </h5>
+                  <p className="mt-0.5 text-xs text-sp-text-secondary">
+                    {t("shell.pluginsPage.condaEnvsSubtitle")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="conda-rescan-btn"
+                  disabled={externalGisLoading}
+                  onClick={() => void fetchExternalGis(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3 w-3 shrink-0",
+                      externalGisLoading && "animate-spin",
+                    )}
+                    strokeWidth={1.75}
+                  />
+                  <span>{t("shell.pluginsPage.condaRescanBtn")}</span>
+                </button>
               </div>
+
+              {showBootstrapGuide && (
+                <div
+                  data-testid="conda-bootstrap-guide-card"
+                  className="rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 space-y-2"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-sp-text">
+                        {t("shell.pluginsPage.condaBootstrapTitle")}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <a
+                          href="https://github.com/conda-forge/miniforge/releases/latest"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-sp-text-secondary hover:text-sp-text underline underline-offset-2"
+                        >
+                          <span>{t("shell.pluginsPage.condaBootstrapDownloadMiniforge")}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                        </a>
+                        <a
+                          href="https://pixi.sh/"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-sp-text-secondary hover:text-sp-text underline underline-offset-2"
+                        >
+                          <span>{t("shell.pluginsPage.condaBootstrapDownloadPixi")}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                        </a>
+                      </div>
+                    </div>
+                    <p className="text-xs text-sp-text-secondary">
+                      {t("shell.pluginsPage.condaBootstrapDesc")}
+                    </p>
+                  </div>
+
+                  <p className="text-xs font-medium text-sp-text">
+                    {t("shell.pluginsPage.condaBootstrapStep1")}
+                  </p>
+                  <div className="space-y-1.5">
+                    {bootstrapCommands.map((item) => {
+                      const copied = copiedBootstrapCmdKey === item.key;
+                      return (
+                        <div
+                          key={item.key}
+                          className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="text-xs text-sp-text-muted">{item.label}</div>
+                            <code
+                              data-testid={`conda-bootstrap-cmd-${item.key}`}
+                              className="block font-mono text-xs text-sp-text break-all"
+                            >
+                              {item.cmd}
+                            </code>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`conda-bootstrap-copy-${item.key}`}
+                            onClick={() => void handleCopyBootstrapCommand(item.key, item.cmd)}
+                            className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer shrink-0"
+                          >
+                            {copied ? (
+                              <Check className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                            ) : (
+                              <Copy className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                            )}
+                            <span>
+                              {copied
+                                ? t("shell.pluginsPage.condaBootstrapCopied")
+                                : t("shell.pluginsPage.condaBootstrapCopy")}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-sp-text-muted">
+                    {t("shell.pluginsPage.condaBootstrapStep2")}
+                  </p>
+                </div>
+              )}
 
               {condaEnvs.length === 0 ? (
                 <p className="text-xs text-sp-text-muted">
@@ -6684,12 +6911,32 @@ export function RuntimeToolsSettingsSection({
               ) : (
                 <div className="grid grid-cols-1 gap-2">
                   {condaEnvs.map((env) => {
-                    const isDefault = preferredConda === env.name;
-                    const isCustom = env.source === "custom";
+                    const isDefault = Boolean(
+                      preferredConda &&
+                        (hasExactPreferredId
+                          ? preferredConda === env.id
+                          : targetCondaEnv?.id === env.id &&
+                            preferredConda === env.name),
+                    );
+                    const isCustom =
+                      env.source === "custom" ||
+                      env.source === "custom_path" ||
+                      env.source === "custom_venv" ||
+                      env.source === "custom_uv" ||
+                      env.id.startsWith("custom:");
+                    const envKindBadge =
+                      env.source === "uv" || env.source === "custom_uv"
+                        ? t("shell.pluginsPage.condaSourceUv")
+                        : env.source === "venv" || env.source === "custom_venv"
+                          ? t("shell.pluginsPage.condaSourceVenv")
+                          : env.source === "pixi"
+                            ? t("shell.pluginsPage.condaSourcePixi")
+                            : null;
                     return (
                       <div
                         key={env.id}
                         data-testid={`conda-env-card-${env.name}`}
+                        data-env-id={env.id}
                         className="rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 space-y-1.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -6702,6 +6949,14 @@ export function RuntimeToolsSettingsSection({
                                 ? t("shell.pluginsPage.condaSourceCustom")
                                 : t("shell.pluginsPage.condaSourceAuto")}
                             </span>
+                            {envKindBadge && (
+                              <span
+                                data-testid={`conda-env-kind-${env.name}`}
+                                className="rounded bg-sp-card px-1.5 py-0.5 text-xs font-mono text-sp-text-secondary border border-sp-line"
+                              >
+                                {envKindBadge}
+                              </span>
+                            )}
                             {env.python_version && (
                               <span className="font-mono text-xs text-sp-text-muted">
                                 {env.python_version}
@@ -6712,6 +6967,7 @@ export function RuntimeToolsSettingsSection({
                           {isDefault ? (
                             <span
                               data-testid={`conda-default-badge-${env.name}`}
+                              data-env-id={env.id}
                               className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
                             >
                               <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
@@ -6721,7 +6977,8 @@ export function RuntimeToolsSettingsSection({
                             <button
                               type="button"
                               data-testid={`conda-set-default-${env.name}`}
-                              onClick={() => void handleSetPreferredCondaEnv(env.name)}
+                              data-env-id={env.id}
+                              onClick={() => void handleSetPreferredCondaEnv(env.id)}
                               className="inline-flex h-6 items-center rounded-sp-sm border border-sp-line bg-sp-card px-2 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer"
                             >
                               {t("shell.pluginsPage.condaSetDefault")}
@@ -6770,6 +7027,15 @@ export function RuntimeToolsSettingsSection({
                 />
                 <button
                   type="button"
+                  onClick={() => void handlePickCustomCondaDir()}
+                  data-testid="conda-pick-dir-btn"
+                  className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  <FolderOpen className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                  <span>{t("shell.pluginsPage.condaPickDirBtn")}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleAddCustomCondaEnv()}
                   data-testid="conda-add-custom-btn"
                   disabled={!condaAliasInput.trim() || !condaPathInput.trim()}
@@ -6779,95 +7045,111 @@ export function RuntimeToolsSettingsSection({
                 </button>
               </div>
 
-              {(() => {
-                const detectedPackagesLower = new Set(
-                  condaEnvs.flatMap((e) =>
-                    (e.geo_packages || []).map((p) => p.toLowerCase()),
-                  ),
-                );
-                return (
-                  <div
-                    data-testid="curated-conda-geo-packages"
-                    className="pt-2.5 mt-2 border-t border-sp-line/70 space-y-2"
+              <div
+                data-testid="curated-conda-geo-packages"
+                className="pt-2.5 mt-2 border-t border-sp-line/70 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-sp-text">
+                    {t("shell.pluginsPage.condaCuratedTitle")}
+                  </span>
+                  <span className="text-xs text-sp-text-muted">
+                    {t("shell.pluginsPage.condaTargetEnv", {
+                      env:
+                        targetCondaEnv?.name ||
+                        preferredConda ||
+                        t("shell.pluginsPage.condaNoDefaultEnv"),
+                    })}
+                  </span>
+                </div>
+                {!canInstallViaConda && (
+                  <p
+                    data-testid="conda-install-guard-hint"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text-secondary"
                   >
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="text-xs font-semibold text-sp-text">
-                        {t("shell.pluginsPage.condaCuratedTitle")}
-                      </span>
-                      <span className="text-xs text-sp-text-muted">
-                        {t("shell.pluginsPage.condaTargetEnv", {
-                          env: preferredConda || condaEnvs[0]?.name || t("shell.pluginsPage.condaNoDefaultEnv"),
+                    {condaEnvs.length === 0
+                      ? t("shell.pluginsPage.condaHintNoEnv")
+                      : t("shell.pluginsPage.condaHintVenvOnly", {
+                          kind: targetVenvKindLabel,
+                          cmd: targetVenvInstallHint("mintpy"),
                         })}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 gap-1.5">
-                      {CURATED_CONDA_GEO_PACKAGES.map((pkg) => {
-                        const detected = detectedPackagesLower.has(
-                          pkg.id.toLowerCase(),
-                        );
-                        const busy = installingCondaPkgId === pkg.id;
-                        return (
-                          <div
-                            key={pkg.id}
-                            data-testid={`curated-conda-pkg-${pkg.id}`}
-                            className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-xs font-semibold text-sp-text">
-                                  {pkg.label}
-                                </span>
-                                {detected && (
-                                  <span
-                                    data-testid={`curated-conda-pkg-detected-${pkg.id}`}
-                                    className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
-                                  >
-                                    <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-                                    <span>{t("shell.pluginsPage.condaDetectedBadge")}</span>
-                                  </span>
-                                )}
-                                <code className="font-mono text-xs text-sp-text-muted">
-                                  {pkg.commandPreview}
-                                </code>
-                              </div>
-                              <p className="mt-0.5 text-xs text-sp-text-secondary">
-                                {condaPackageSummary(pkg.id, pkg.summary, t)}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              data-testid={`install-conda-pkg-btn-${pkg.id}`}
-                              disabled={Boolean(installingCondaPkgId)}
-                              onClick={(e) =>
-                                setPendingCondaInstall({
-                                  pkgId: pkg.id,
-                                  label: pkg.label,
-                                  commandPreview: pkg.commandPreview,
-                                  targetEnv:
-                                    preferredConda || condaEnvs[0]?.name || null,
-                                  anchorEl: e.currentTarget,
-                                })
-                              }
-                              className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 disabled:opacity-50"
-                            >
-                              {busy && (
-                                <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.75} />
-                              )}
-                              <span>
-                                {busy
-                                  ? t("shell.pluginsPage.condaInstallingBtn")
-                                  : detected
-                                    ? t("shell.pluginsPage.condaReinstallBtn")
-                                    : t("shell.pluginsPage.condaInstallBtn")}
+                  </p>
+                )}
+                <div className="grid grid-cols-1 gap-1.5">
+                  {CURATED_CONDA_GEO_PACKAGES.map((pkg) => {
+                    const detected = detectedPackagesLower.has(
+                      pkg.id.toLowerCase(),
+                    );
+                    const busy = installingCondaPkgId === pkg.id;
+                    const disabledReason =
+                      condaEnvs.length === 0
+                        ? t("shell.pluginsPage.condaInstallDisabledNoEnv")
+                        : isTargetVenvLike
+                          ? t("shell.pluginsPage.condaInstallDisabledVenv", {
+                              kind: targetVenvKindLabel,
+                              cmd: targetVenvInstallHint(pkg.id),
+                            })
+                          : undefined;
+                    return (
+                      <div
+                        key={pkg.id}
+                        data-testid={`curated-conda-pkg-${pkg.id}`}
+                        className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-semibold text-sp-text">
+                              {pkg.label}
+                            </span>
+                            {detected && (
+                              <span
+                                data-testid={`curated-conda-pkg-detected-${pkg.id}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
+                              >
+                                <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                                <span>{t("shell.pluginsPage.condaDetectedBadge")}</span>
                               </span>
-                            </button>
+                            )}
+                            <code className="font-mono text-xs text-sp-text-muted">
+                              {pkg.commandPreview}
+                            </code>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })()}
+                          <p className="mt-0.5 text-xs text-sp-text-secondary">
+                            {condaPackageSummary(pkg.id, pkg.summary, t)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid={`install-conda-pkg-btn-${pkg.id}`}
+                          disabled={Boolean(installingCondaPkgId) || !canInstallViaConda}
+                          title={disabledReason}
+                          onClick={(e) =>
+                            setPendingCondaInstall({
+                              pkgId: pkg.id,
+                              label: pkg.label,
+                              commandPreview: pkg.commandPreview,
+                              targetEnv: targetCondaEnv?.id || null,
+                              anchorEl: e.currentTarget,
+                            })
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {busy && (
+                            <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.75} />
+                          )}
+                          <span>
+                            {busy
+                              ? t("shell.pluginsPage.condaInstallingBtn")
+                              : detected
+                                ? t("shell.pluginsPage.condaReinstallBtn")
+                                : t("shell.pluginsPage.condaInstallBtn")}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </section>
           );
         })()}
