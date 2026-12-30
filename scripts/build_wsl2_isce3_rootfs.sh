@@ -151,15 +151,30 @@ chroot "${ROOTFS_DIR}" /usr/bin/env -i \
 chroot "${ROOTFS_DIR}" /usr/local/bin/micromamba clean -a -y
 rm -rf "${ROOTFS_DIR}/opt/micromamba" "${ROOTFS_DIR}/var/lib/apt/lists/"* "${ROOTFS_DIR}/var/cache/apt/archives/"*.deb
 
+for bin_name in python3 insar.py s1_cslc.py smallbaselineApp.py dolphin snaphu gdalinfo; do
+  if [[ -x "${ROOTFS_DIR}${CONDA_ENV_DIR}/bin/${bin_name}" ]]; then
+    ln -sf "${CONDA_ENV_DIR}/bin/${bin_name}" "${ROOTFS_DIR}/usr/local/bin/${bin_name}"
+  fi
+done
+
 echo "[5/7] Installing EOStage read-only preflight and verification helpers..."
 cat > "${ROOTFS_DIR}/opt/eostage/bin/verify_rootfs.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-grep -Eq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false[[:space:]]*$' /etc/wsl.conf
-grep -Eq '^[[:space:]]*appendWindowsPath[[:space:]]*=[[:space:]]*false[[:space:]]*$' /etc/wsl.conf
 id -u eostage >/dev/null 2>&1
 bwrap --version >/dev/null 2>&1
-/opt/eostage-env/bin/python3 -I -s -c "import isce3, mintpy, numpy; assert int(numpy.__version__.split('.')[0]) < 2"
+/usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  python3 -I -s - <<'PY'
+import configparser, isce3, mintpy, numpy
+assert int(numpy.__version__.split('.')[0]) < 2, f"numpy<2 required, got {numpy.__version__}"
+cfg = configparser.RawConfigParser(inline_comment_prefixes=('#', ';'))
+read_ok = cfg.read('/etc/wsl.conf', encoding='utf-8')
+assert read_ok and cfg.has_section('interop'), "missing [interop] section in /etc/wsl.conf"
+assert cfg.getboolean('interop', 'enabled') is False, "[interop] enabled must be false"
+assert cfg.getboolean('interop', 'appendWindowsPath') is False, "[interop] appendWindowsPath must be false"
+PY
+/usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  which insar.py s1_cslc.py smallbaselineApp.py >/dev/null
 echo "EOSTAGE_WSL2_ROOTFS_OK"
 EOF
 chmod 0755 "${ROOTFS_DIR}/opt/eostage/bin/verify_rootfs.sh"
@@ -168,7 +183,7 @@ cat > "${ROOTFS_DIR}/opt/eostage/bin/preflight_probe.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 /opt/eostage-env/bin/python3 -I -s - <<'PY'
-import errno, importlib, json, os, shutil, stat, subprocess, tempfile
+import configparser, errno, importlib, json, os, shutil, stat, subprocess, tempfile
 
 def pkg_ver(name):
     try:
@@ -239,13 +254,17 @@ def check_gpu():
 
 def check_wsl_conf():
     try:
-        text = open("/etc/wsl.conf", "r", encoding="utf-8").read()
-    except OSError:
+        cfg = configparser.RawConfigParser(inline_comment_prefixes=("#", ";"))
+        if not cfg.read("/etc/wsl.conf", encoding="utf-8"):
+            return False
+        if not cfg.has_section("interop"):
+            return False
+        return (
+            cfg.getboolean("interop", "enabled") is False
+            and cfg.getboolean("interop", "appendWindowsPath") is False
+        )
+    except Exception:
         return False
-    low = "\n".join(line.strip().lower() for line in text.splitlines())
-    return ("enabled=false" in low or "enabled = false" in low) and (
-        "appendwindowspath=false" in low or "appendwindowspath = false" in low
-    )
 
 bwrap_ok, bwrap_ver, bwrap_err = bwrap_ro_self_test()
 gpu_ok, gpu_model = check_gpu()
@@ -280,6 +299,9 @@ chmod 0755 "${ROOTFS_DIR}/opt/eostage/bin/preflight_probe.sh"
 echo "[6/7] Running rootfs smoke verification inside chroot..."
 chroot "${ROOTFS_DIR}" /opt/eostage/bin/verify_rootfs.sh
 
+NUMPY_INSTALLED="$(chroot "${ROOTFS_DIR}" "${CONDA_ENV_DIR}/bin/python3" -I -s -c 'import numpy; print(numpy.__version__)')"
+BWRAP_INSTALLED="$(chroot "${ROOTFS_DIR}" /usr/bin/bwrap --version | awk '{print $NF}')"
+
 umount "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/dev"
 
 echo "[7/7] Packing deterministic rootfs tarball and SHA-256 manifest..."
@@ -301,7 +323,9 @@ tar \
 UNCOMPRESSED_SHA256="$(sha256sum "${TAR_PATH}" | awk '{print $1}')"
 gzip -n -9 -c "${TAR_PATH}" > "${GZ_PATH}"
 COMPRESSED_SHA256="$(sha256sum "${GZ_PATH}" | awk '{print $1}')"
-COMPRESSED_BYTES="$(stat -c '%s' "${GZ_PATH}")"
+DOWNLOAD_ORIGIN="https://github.com/hhanmj/EOStage/releases/download/"
+DOWNLOAD_URL_TEMPLATE="${DOWNLOAD_ORIGIN}wsl2-rootfs-v{rootfs_version}/eostage-isce3-rootfs-{rootfs_version}-{arch}.tar.gz"
+DOWNLOAD_URL="${DOWNLOAD_ORIGIN}wsl2-rootfs-v${ROOTFS_VERSION}/${TAR_BASENAME}.gz"
 
 cat > "${MANIFEST_PATH}" <<EOF
 {
@@ -313,12 +337,17 @@ cat > "${MANIFEST_PATH}" <<EOF
   "rootfs_version": "${ROOTFS_VERSION}",
   "arch": "${ARCH}",
   "archive_format": "tar.gz",
-  "archive_filename": "${TAR_BASENAME}.gz",
-  "compressed_bytes": ${COMPRESSED_BYTES},
+  "allowed_https_origins": [
+    "${DOWNLOAD_ORIGIN}"
+  ],
+  "download_url_template": "${DOWNLOAD_URL_TEMPLATE}",
+  "download_url": "${DOWNLOAD_URL}",
   "compressed_sha256": "${COMPRESSED_SHA256}",
   "uncompressed_tar_sha256": "${UNCOMPRESSED_SHA256}",
+  "max_archive_bytes": 6442450944,
   "min_free_disk_gb": 25.0,
-  "min_wsl_kernel": "5.10.0",
+  "min_wsl_kernel": "5.15.0",
+  "recommended_gpu_wsl_kernel": "5.15.0",
   "expected_packages": {
     "isce3": "${ISCE3_VERSION}",
     "nisar": "${NISAR_VERSION}",
@@ -326,8 +355,17 @@ cat > "${MANIFEST_PATH}" <<EOF
     "dolphin": "${DOLPHIN_VERSION}",
     "mintpy": "${MINTPY_VERSION}",
     "snaphu": "${SNAPHU_VERSION}",
+    "numpy": "${NUMPY_INSTALLED}",
     "gdal": "${GDAL_VERSION}",
-    "h5py": "${H5PY_VERSION}"
+    "h5py": "${H5PY_VERSION}",
+    "bwrap": "${BWRAP_INSTALLED}"
+  },
+  "wsl_conf_policy": {
+    "default_user": "${WSL_USER}",
+    "automount_enabled": true,
+    "automount_options": "metadata,umask=22,fmask=11",
+    "interop_enabled": false,
+    "append_windows_path": false
   }
 }
 EOF

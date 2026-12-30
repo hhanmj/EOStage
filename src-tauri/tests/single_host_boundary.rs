@@ -1404,4 +1404,10 @@ fn wsl2_commands_are_registered_and_guarded() {
             "{command} must run off the window thread"
         );
     }
+
+    let install_body = command_block(wsl2_cmds, "wsl2_install_rootfs");
+    assert!(
+        install_body.contains("state.ordinary_proxy_policy()"),
+        "wsl2_install_rootfs must respect app network proxy policy"
+    );
 }

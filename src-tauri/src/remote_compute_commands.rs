@@ -41,8 +41,9 @@ use crate::remote_pullback_bridge::{
     is_safe_id, land_validated_pullback, validate_project_root_dir, RemotePullbackLandReceipt,
 };
 use crate::wsl2_bootstrap::{
-    cancel_run, launch_staged_wsl2_plan, redact_secrets_for_error, Wsl2BootstrapRuntimeState,
-    Wsl2CancelRequest,
+    cancel_run, launch_staged_wsl2_plan, preflight_wsl2, redact_secrets_for_error,
+    validate_eostage_managed_distro_name, Wsl2BootstrapPreflightReport, Wsl2BootstrapRuntimeState,
+    Wsl2CancelRequest, Wsl2PreflightRequest,
 };
 use crate::ShellError;
 
@@ -219,6 +220,8 @@ impl RemoteSshProfileRecord {
             target
                 .validate()
                 .map_err(|e| rc_err("REMOTE_PROFILE_INVALID", e.to_string()))?;
+            validate_eostage_managed_distro_name(&target.distro_name)
+                .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
         } else {
             self.to_connection_profile()
                 .validate()
@@ -484,6 +487,12 @@ pub(crate) fn open_shared_ctrl(
     p: &RemoteSshProfileRecord,
     tx: Arc<dyn RemoteTransportExecutor>,
 ) -> Res<SlurmJobController> {
+    if p.is_local_wsl2() || tx.target_kind() == ComputeTargetKind::LocalWsl2 {
+        return Err(rc_err(
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER",
+            "LocalWsl2 targets do not use SlurmJobController; use the LocalWsl2 execution runner",
+        ));
+    }
     SlurmJobController::with_shared_state(
         tx,
         rc.shared_ledger(d)?,
@@ -519,6 +528,12 @@ pub fn preflight_with_transport(
     tx: &dyn RemoteTransportExecutor,
     c: &Arc<AtomicBool>,
 ) -> Res<RemotePreflightResponse> {
+    if tx.target_kind() == ComputeTargetKind::LocalWsl2 {
+        return Err(rc_err(
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER",
+            "LocalWsl2 targets must use preflight_with_profile_and_transport, not SLURM preflight_with_transport",
+        ));
+    }
     let a =
         adapter_for_engine(spec.engine).ok_or_else(|| rc_err("REMOTE_ENGINE_UNSUPPORTED", "e"))?;
     let preflight = a
@@ -530,11 +545,45 @@ pub fn preflight_with_transport(
     Ok(RemotePreflightResponse { preflight, plan })
 }
 
+pub(crate) fn check_wsl2_bootstrap_preflight_report(
+    report: &Wsl2BootstrapPreflightReport,
+) -> Res<()> {
+    if report.available {
+        return Ok(());
+    }
+    let detail = if report.blockers.is_empty() {
+        "LocalWsl2 bootstrap preflight blocked".to_owned()
+    } else {
+        report.blockers.join("; ")
+    };
+    let code = if detail.contains("WSL2_SANDBOX_UNAVAILABLE") {
+        "WSL2_SANDBOX_UNAVAILABLE"
+    } else if detail.contains("WSL2_INTEROP_NOT_HARDENED") {
+        "WSL2_INTEROP_NOT_HARDENED"
+    } else {
+        "REMOTE_PREFLIGHT_FAILED"
+    };
+    Err(rc_err(code, redact_secrets_for_error(&detail)))
+}
+
+fn enforce_live_wsl2_bootstrap_preflight(distro_name: &str, c: &Arc<AtomicBool>) -> Res<()> {
+    let report = preflight_wsl2(
+        &Wsl2PreflightRequest {
+            distro_name: Some(distro_name.to_owned()),
+            allow_unconfined_fallback: false,
+        },
+        c,
+    )
+    .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
+    check_wsl2_bootstrap_preflight_report(&report)
+}
+
 pub fn preflight_with_profile_and_transport(
     profile: &RemoteSshProfileRecord,
     spec: &InsarStackJobSpec,
     tx: &dyn RemoteTransportExecutor,
     c: &Arc<AtomicBool>,
+    enforce_live_bootstrap_gate: bool,
 ) -> Res<RemotePreflightResponse> {
     if profile.is_local_wsl2() {
         if spec.engine != InsarRemoteEngineKind::Isce3CompassNisar {
@@ -549,6 +598,11 @@ pub fn preflight_with_profile_and_transport(
                 "LocalWsl2 profile is missing wsl2_target",
             )
         })?;
+        validate_eostage_managed_distro_name(&target.distro_name)
+            .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
+        if enforce_live_bootstrap_gate && cfg!(target_os = "windows") {
+            enforce_live_wsl2_bootstrap_preflight(&target.distro_name, c)?;
+        }
         let ad = Isce3Adapter::new();
         let preflight = ad
             .preflight(spec, tx, c)
@@ -606,6 +660,11 @@ pub fn stage_and_record_wsl2_job(
             "LocalWsl2 profile is missing wsl2_target",
         )
     })?;
+    validate_eostage_managed_distro_name(&target.distro_name)
+        .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
+    if launch_runtime.is_some() && cfg!(target_os = "windows") {
+        enforce_live_wsl2_bootstrap_preflight(&target.distro_name, c)?;
+    }
     let ad = Isce3Adapter::new();
     let preflight = ad
         .preflight(spec, tx.as_ref(), c)
@@ -655,11 +714,6 @@ pub fn stage_and_record_wsl2_job(
         .stage_plan(spec, &wsl2_plan, tx.as_ref(), c)
         .map_err(map_e("REMOTE_SUBMIT_FAILED"))?;
 
-    if let Some(rt) = launch_runtime {
-        launch_staged_wsl2_plan(rt, &spec.run_id, &wsl2_plan)
-            .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
-    }
-
     let now = now_epoch_ms();
     let job_id = format!("wsl2:{}", spec.run_id);
     let job_name = format!("eo_wsl2_{token}");
@@ -686,6 +740,35 @@ pub fn stage_and_record_wsl2_job(
         .upsert_and_save(rec)
         .map_err(map_e("REMOTE_LEDGER_IO"))?;
 
+    if let Some(rt) = launch_runtime {
+        if let Err(err) = launch_staged_wsl2_plan(
+            rt,
+            Arc::clone(&ledger),
+            token.clone(),
+            &spec.run_id,
+            &wsl2_plan,
+        ) {
+            let reason = format!(
+                "local_wsl2_launch_failed: {}",
+                redact_secrets_for_error(&err.to_string())
+            );
+            let _ = ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_record_and_save(&token, |r| {
+                    if !r.state.is_terminal() {
+                        r.state = ComputeJobState::Failed;
+                        r.last_reason = Some(reason);
+                        r.updated_at_epoch_ms = now_epoch_ms();
+                    }
+                });
+            return Err(rc_err(
+                err.code(),
+                redact_secrets_for_error(&err.to_string()),
+            ));
+        }
+    }
+
     Ok(SubmittedJobHandle {
         engine: spec.engine,
         project_id: spec.project_id.clone(),
@@ -707,6 +790,7 @@ pub fn poll_wsl2_job_with_transport(
     client_submission_token: &str,
     tx: &dyn RemoteTransportExecutor,
     c: &Arc<AtomicBool>,
+    wsl2_rt: Option<&Wsl2BootstrapRuntimeState>,
 ) -> Res<SlurmReconcileResult> {
     verify_token_profile_binding(rc, d, profile_id, client_submission_token)?;
     let ledger = rc.shared_ledger(d)?;
@@ -746,6 +830,15 @@ pub fn poll_wsl2_job_with_transport(
     let (new_state, exit_code, reason, source) = if out.exit_code == 0 {
         let parsed =
             parse_local_wsl2_exit_status(&out.stdout).map_err(map_e("REMOTE_POLL_FAILED"))?;
+        if parsed.job_id != existing.run_id {
+            return Err(rc_err(
+                "REMOTE_POLL_FAILED",
+                format!(
+                    "exit_status sentinel job_id '{}' does not match expected run_id '{}'",
+                    parsed.job_id, existing.run_id
+                ),
+            ));
+        }
         if parsed.exit_code == 0 {
             (
                 ComputeJobState::Succeeded,
@@ -761,6 +854,13 @@ pub fn poll_wsl2_job_with_transport(
                 ReconcileSource::ExitStatusSentinel,
             )
         }
+    } else if wsl2_rt.is_some_and(|rt| !rt.is_run_active(&existing.run_id)) {
+        (
+            ComputeJobState::Failed,
+            None,
+            Some("local_wsl2_exited_without_sentinel".to_owned()),
+            ReconcileSource::LedgerCached,
+        )
     } else {
         (
             ComputeJobState::Running,
@@ -774,6 +874,10 @@ pub fn poll_wsl2_job_with_transport(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .update_record_and_save(client_submission_token, |rec| {
+            // Never overwrite a terminal state (e.g. concurrent `Cancelled`) back to `Running`.
+            if rec.state.is_terminal() {
+                return;
+            }
             rec.state = new_state;
             rec.last_exit_code = exit_code;
             rec.last_reason = reason.clone();
@@ -805,6 +909,12 @@ pub fn submit_with_shared_ledger(
     tx: Arc<dyn RemoteTransportExecutor>,
     c: &Arc<AtomicBool>,
 ) -> Res<SubmittedJobHandle> {
+    if tx.target_kind() == ComputeTargetKind::LocalWsl2 {
+        return Err(rc_err(
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER",
+            "LocalWsl2 targets must use stage_and_record_wsl2_job, not SLURM submit_with_shared_ledger",
+        ));
+    }
     if let Some(expected) = expected_plan_digest_sha256
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1108,7 +1218,7 @@ pub async fn remote_compute_preflight(
         let c = rc_state.register_cancel_flag();
         let tx = open_tx(&p)?;
         let _guard = TransportCloseGuard(Arc::clone(&tx));
-        preflight_with_profile_and_transport(&p, &spec, tx.as_ref(), &c)
+        preflight_with_profile_and_transport(&p, &spec, tx.as_ref(), &c, true)
     })
     .await
 }
@@ -1163,12 +1273,14 @@ pub async fn remote_compute_submit(
 pub async fn remote_compute_poll(
     window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
+    wsl2_rt: State<'_, Wsl2BootstrapRuntimeState>,
     profile_id: String,
     client_submission_token: String,
 ) -> Res<SlurmReconcileResult> {
     crate::commands::validate_application_window(&window)?;
     let app_handle = window.app_handle().clone();
     let rc_state = rc.inner().clone();
+    let wsl2_state = wsl2_rt.inner().clone();
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let p = get_profile(&rc_state, &d, &profile_id)?;
@@ -1184,6 +1296,7 @@ pub async fn remote_compute_poll(
                 &client_submission_token,
                 tx.as_ref(),
                 &c,
+                Some(&wsl2_state),
             );
         }
         open_shared_ctrl(&rc_state, &d, &p, tx)?
@@ -1293,12 +1406,14 @@ pub async fn remote_compute_pullback(
 pub async fn remote_compute_list_jobs(
     window: tauri::WebviewWindow,
     rc: State<'_, RcS>,
+    wsl2_rt: State<'_, Wsl2BootstrapRuntimeState>,
     reconcile_active: Option<bool>,
     profile_id: Option<String>,
 ) -> Res<RemoteJobListResponse> {
     crate::commands::validate_application_window(&window)?;
     let app_handle = window.app_handle().clone();
     let rc_state = rc.inner().clone();
+    let wsl2_state = wsl2_rt.inner().clone();
     bg(move || {
         let d = resolve_app_data_dir(&app_handle.state::<AppS>());
         let profiles = list_profiles(&rc_state, &d)?;
@@ -1337,6 +1452,7 @@ pub async fn remote_compute_list_jobs(
                                     &tok,
                                     tx.as_ref(),
                                     &c,
+                                    Some(&wsl2_state),
                                 ) {
                                     reconcile_warnings.push(format!(
                                         "profile `{}` job `{tok}` WSL2 reconcile failed: {}",
@@ -1885,6 +2001,14 @@ mod tests {
             "REMOTE_PROFILE_INVALID"
         );
 
+        // P1-2: Personal distro `Ubuntu` fails closed during LocalWsl2 profile validation!
+        let mut ubuntu_profile = valid_wsl2.clone();
+        ubuntu_profile.wsl2_target.as_mut().unwrap().distro_name = "Ubuntu".to_owned();
+        assert_eq!(
+            ubuntu_profile.validate().unwrap_err().code,
+            "WSL2_UNINSTALL_FORBIDDEN_DISTRO"
+        );
+
         // open_tx dispatches to Wsl2LocalTransport cleanly!
         let tx = open_tx(&valid_wsl2).unwrap();
         assert_eq!(tx.target_kind(), ComputeTargetKind::LocalWsl2);
@@ -1956,12 +2080,60 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         push_preflight_outputs(&mock);
         let pre_resp =
-            preflight_with_profile_and_transport(&loaded, &spec, mock.as_ref(), &cancel).unwrap();
+            preflight_with_profile_and_transport(&loaded, &spec, mock.as_ref(), &cancel, false)
+                .unwrap();
         assert!(pre_resp.preflight.passed);
         assert!(pre_resp
             .plan
             .entry_sbatch_path
             .ends_with("/scripts/eostage_isce3.sh"));
+
+        // P2-2: Legacy SLURM helpers MUST reject LocalWsl2 profiles/transports fail-closed!
+        assert_eq!(
+            preflight_with_transport(&spec, mock.as_ref(), &cancel)
+                .unwrap_err()
+                .code,
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER"
+        );
+        assert_eq!(
+            submit_with_shared_ledger(
+                &rc,
+                &tmp,
+                "eostage".to_owned(),
+                &spec,
+                &pre_resp.plan,
+                None,
+                mock.clone(),
+                &cancel,
+            )
+            .unwrap_err()
+            .code,
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER"
+        );
+        assert_eq!(
+            open_shared_ctrl(&rc, &tmp, &loaded, mock.clone())
+                .err()
+                .expect("LocalWsl2 must be rejected by open_shared_ctrl")
+                .code,
+            "LOCAL_WSL2_REQUIRES_WSL2_RUNNER"
+        );
+
+        // P0-1: Live bootstrap gate fails closed on WSL2_SANDBOX_UNAVAILABLE and WSL2_INTEROP_NOT_HARDENED.
+        let mut blocked_rep = Wsl2BootstrapPreflightReport::unsupported_host("EOStage-ISCE3");
+        blocked_rep.blockers = vec!["WSL2_SANDBOX_UNAVAILABLE: userns denied".to_owned()];
+        assert_eq!(
+            check_wsl2_bootstrap_preflight_report(&blocked_rep)
+                .unwrap_err()
+                .code,
+            "WSL2_SANDBOX_UNAVAILABLE"
+        );
+        blocked_rep.blockers = vec!["WSL2_INTEROP_NOT_HARDENED: interop=true".to_owned()];
+        assert_eq!(
+            check_wsl2_bootstrap_preflight_report(&blocked_rep)
+                .unwrap_err()
+                .code,
+            "WSL2_INTEROP_NOT_HARDENED"
+        );
 
         // Stage & record in shared ledger (without spawning real Windows thread on macOS/Linux).
         push_preflight_outputs(&mock);
@@ -1986,6 +2158,29 @@ mod tests {
         .unwrap();
         assert_eq!(handle.slurm_job_id, "wsl2:run_wsl2_01");
 
+        // P0-2: Poll rejects sentinel with mismatched job_id!
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 0,
+            stdout: r#"{"job_id":"wrong_run","target_kind":"local_wsl2","exit_code":0}"#.to_owned(),
+            stderr: String::new(),
+            duration_ms: 1,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        }));
+        assert_eq!(
+            poll_wsl2_job_with_transport(
+                &rc,
+                &tmp,
+                &loaded.profile_id,
+                &handle.client_submission_token,
+                mock.as_ref(),
+                &cancel,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            "REMOTE_POLL_FAILED"
+        );
+
         // Poll exit_status.json sentinel -> transitions Running -> Succeeded!
         mock.push_exec_result(Ok(RemoteCommandOutput {
             exit_code: 0,
@@ -2002,10 +2197,67 @@ mod tests {
             &handle.client_submission_token,
             mock.as_ref(),
             &cancel,
+            None,
         )
         .unwrap();
         assert_eq!(poll.state, ComputeJobState::Succeeded);
         assert_eq!(poll.exit_code, Some(0));
+
+        // P0-2: Dead/crashed run without exit_status.json when run is not active transitions to Failed,
+        // and terminal Cancelled record is never overwritten back to Running!
+        let wsl2_rt = Wsl2BootstrapRuntimeState::new();
+        let tok2 = RemoteJobLedger::compute_submission_token("proj_wsl2", "run_wsl2_dead", "dead");
+        let dead_rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok2}","project_id":"proj_wsl2","run_id":"run_wsl2_dead","profile_id":"local-wsl2-isce3","plan_digest_sha256":"dead","slurm_job_name":"eo_wsl2_{tok2}","slurm_job_id":"wsl2:run_wsl2_dead","dependent_job_ids":[],"zone_w_run_dir":"/var/eostage/runs/run_wsl2_dead","state":"running","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(dead_rec)
+            .unwrap();
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "No such file".to_owned(),
+            duration_ms: 1,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        }));
+        let dead_poll = poll_wsl2_job_with_transport(
+            &rc,
+            &tmp,
+            &loaded.profile_id,
+            &tok2,
+            mock.as_ref(),
+            &cancel,
+            Some(&wsl2_rt),
+        )
+        .unwrap();
+        assert_eq!(dead_poll.state, ComputeJobState::Failed);
+
+        let tok3 = RemoteJobLedger::compute_submission_token("proj_wsl2", "run_wsl2_can", "can");
+        let cancelled_rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok3}","project_id":"proj_wsl2","run_id":"run_wsl2_can","profile_id":"local-wsl2-isce3","plan_digest_sha256":"can","slurm_job_name":"eo_wsl2_{tok3}","slurm_job_id":"wsl2:run_wsl2_can","dependent_job_ids":[],"zone_w_run_dir":"/var/eostage/runs/run_wsl2_can","state":"cancelled","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#
+        ))
+        .unwrap();
+        rc.shared_ledger(&tmp)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_and_save(cancelled_rec)
+            .unwrap();
+        let can_poll = poll_wsl2_job_with_transport(
+            &rc,
+            &tmp,
+            &loaded.profile_id,
+            &tok3,
+            mock.as_ref(),
+            &cancel,
+            Some(&wsl2_rt),
+        )
+        .unwrap();
+        assert_eq!(can_poll.state, ComputeJobState::Cancelled);
 
         let _ = fs::remove_dir_all(&tmp);
     }

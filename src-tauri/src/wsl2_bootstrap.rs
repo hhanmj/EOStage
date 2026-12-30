@@ -20,12 +20,17 @@ use insar_agent::adapters::isce3::{
     LocalWsl2Isce3Plan, WSL2_SANDBOX_ENFORCEMENT_BWRAP, WSL2_SANDBOX_ENFORCEMENT_UNCONFINED,
     WSL2_SANDBOX_UNAVAILABLE_CODE,
 };
+use insar_agent::compute_target::ComputeJobState;
+use insar_agent::remote_job_ledger::now_epoch_ms;
+use insar_agent::slurm_controller::SharedRemoteJobLedger;
 use insar_agent::wsl2_target::{
     evaluate_wsl2_preflight_raw, is_valid_drvfs_subpath, parse_kernel_semver,
     parse_wsl_list_verbose, validate_wsl2_distro_name, Wsl2DistroState, Wsl2PathTranslator,
     Wsl2PreflightRaw, Wsl2PreflightReport, DEFAULT_WSL2_CONDA_ENV_DIR, DEFAULT_WSL2_DISTRO_NAME,
     DEFAULT_WSL2_USER, DEFAULT_WSL2_WORK_ROOT_POSIX, WSL2_REQUIRES_WINDOWS_HOST_CODE,
 };
+use insar_core::ProxyPolicy;
+use insar_provider::network_proxy::blocking_builder_with_proxy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -47,6 +52,7 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const WSL_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const WSL_IMPORT_TIMEOUT: Duration = Duration::from_secs(600);
 const WSL_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const WSL_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const WSL_DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(1800);
 const CANCEL_SIGTERM_GRACE_SECS: u64 = 5;
 const CANCEL_SIGKILL_GRACE_SECS: u64 = 5;
@@ -56,7 +62,7 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Inline read-only Python probe fallback used if `/opt/eostage/bin/preflight_probe.sh`
 /// is absent in a custom or older `EOStage-ISCE3` image.
-const INLINE_DISTRO_PREFLIGHT_PY: &str = r#"import errno,importlib,json,os,shutil,stat,subprocess,tempfile
+const INLINE_DISTRO_PREFLIGHT_PY: &str = r##"import configparser,errno,importlib,json,os,shutil,stat,subprocess,tempfile
 def pv(n):
  try:
   m=importlib.import_module(n)
@@ -90,16 +96,18 @@ def gpu():
   except Exception: pass
  return bool(dxg and cuda and model),model
 def conf_ok():
- try: txt=open("/etc/wsl.conf","r",encoding="utf-8").read()
- except OSError: return False
- low="\n".join(l.strip().lower() for l in txt.splitlines())
- return ("enabled=false" in low or "enabled = false" in low) and ("appendwindowspath=false" in low or "appendwindowspath = false" in low)
+ try:
+  cfg=configparser.RawConfigParser(inline_comment_prefixes=("#",";"))
+  if not cfg.read("/etc/wsl.conf",encoding="utf-8"): return False
+  if not cfg.has_section("interop"): return False
+  return cfg.getboolean("interop","enabled") is False and cfg.getboolean("interop","appendWindowsPath") is False
+ except Exception: return False
 bo,bv,be=ro_test()
 go,gm=gpu()
 fs="/var/eostage" if os.path.isdir("/var/eostage") else "/"
 st=os.statvfs(fs)
 print(json.dumps({"bwrap_ro_verified":bo,"bwrap_version":bv,"bwrap_error":be,"wsl_conf_hardened":conf_ok(),"ext4_free_gb":round((st.f_bavail*st.f_frsize)/(1024.0**3),3),"gpu_available":go,"gpu_model":gm,"packages":{"isce3":pv("isce3"),"nisar":pv("nisar"),"compass":pv("compass"),"dolphin":pv("dolphin"),"mintpy":pv("mintpy"),"numpy":pv("numpy"),"gdal":pv("osgeo.gdal"),"h5py":pv("h5py")}},sort_keys=True))
-"#;
+"##;
 
 #[derive(Debug, Error)]
 pub enum Wsl2BootstrapError {
@@ -513,9 +521,9 @@ pub fn validate_offline_archive_path(
     let meta = fs::symlink_metadata(path).map_err(|e| {
         Wsl2BootstrapError::InvalidRequest(format!("offline archive cannot be inspected: {e}"))
     })?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Err(Wsl2BootstrapError::SecurityRejected(
-            "offline_archive_path must not be a symbolic link".to_owned(),
+            "offline_archive_path must not be a symbolic link or NTFS reparse point".to_owned(),
         ));
     }
     if !meta.is_file() {
@@ -538,12 +546,97 @@ pub fn validate_offline_archive_path(
     Ok(size)
 }
 
+/// Detects POSIX/Windows symbolic links AND Windows NTFS directory junctions
+/// (`FILE_ATTRIBUTE_REPARSE_POINT` `0x0400`) where `FileType::is_symlink()`
+/// returns `false` while `is_dir()` returns `true`.
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Strictly confines WSL2 lifecycle operations (`preflight`, `cancel`,
+/// `uninstall`, and `LocalWsl2` profile registration) to EOStage-managed
+/// distributions (`EOStage-ISCE3` or `EOStage-*`), protecting personal user
+/// distributions such as `Ubuntu` or `Debian`.
+pub fn validate_eostage_managed_distro_name(distro: &str) -> Result<(), Wsl2BootstrapError> {
+    validate_wsl2_distro_name(distro)
+        .map_err(|e| Wsl2BootstrapError::SecurityRejected(e.to_string()))?;
+    if distro != DEFAULT_WSL2_DISTRO_NAME && !distro.starts_with("EOStage-") {
+        return Err(Wsl2BootstrapError::UninstallForbiddenDistro(
+            distro.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that a WSL2 `zone_w_run_dir` is a canonical ext4 POSIX directory
+/// path outside DrvFS (`/mnt`), temp roots (`/tmp`, `/var/tmp`, `/dev/shm`),
+/// and system directories (`/dev`, `/proc`, `/sys`, `/etc`, etc.).
+pub fn validate_wsl2_ext4_zone_w_dir(path: &str) -> Result<(), Wsl2BootstrapError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed == "/"
+        || trimmed.contains("//")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(Wsl2BootstrapError::SecurityRejected(format!(
+            "zone_w_run_dir '{trimmed}' must be a clean absolute POSIX path"
+        )));
+    }
+    let norm = trimmed.trim_end_matches('/');
+    for seg in norm[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('-') {
+            return Err(Wsl2BootstrapError::SecurityRejected(format!(
+                "zone_w_run_dir '{trimmed}' contains invalid path segment '{seg}'"
+            )));
+        }
+    }
+    let first = norm[1..].split('/').next().unwrap_or("");
+    if matches!(
+        first,
+        "mnt"
+            | "tmp"
+            | "etc"
+            | "proc"
+            | "sys"
+            | "dev"
+            | "root"
+            | "bin"
+            | "sbin"
+            | "lib"
+            | "lib64"
+            | "usr"
+            | "zone_w"
+            | "zone_r"
+    ) || norm == "/var/tmp"
+        || norm.starts_with("/var/tmp/")
+    {
+        return Err(Wsl2BootstrapError::SecurityRejected(format!(
+            "zone_w_run_dir '{trimmed}' must reside on WSL2 ext4 outside DrvFS and system/temp dirs"
+        )));
+    }
+    Ok(())
+}
+
 fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<(), Wsl2BootstrapError> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 // Allow macOS standard system symlinks (/var -> /private/var, /tmp -> /private/tmp)
                 // when cur itself is the top-level /var or /tmp system alias, while still rejecting
                 // any user-level symlink beneath it!
@@ -554,7 +647,7 @@ fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<(), Wsl2Bootstra
                     }
                 }
                 return Err(Wsl2BootstrapError::SecurityRejected(format!(
-                    "{label} traverses or targets symbolic link '{}'",
+                    "{label} traverses or targets symbolic link or reparse point '{}'",
                     cur.display()
                 )));
             }
@@ -572,7 +665,7 @@ pub fn verify_wsl_conf_hardened(raw: &str) -> Result<(), Wsl2BootstrapError> {
     let mut append_win_path: Option<bool> = None;
 
     for line in raw.lines() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
+        let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
         if stripped.is_empty() {
             continue;
         }
@@ -900,6 +993,7 @@ pub struct ActiveWsl2RunEntry {
     pub distro_name: String,
     pub pgid: Option<u32>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub host_kill_flag: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default)]
@@ -929,9 +1023,10 @@ impl Wsl2BootstrapRuntimeState {
         run_id: impl Into<String>,
         distro_name: impl Into<String>,
         pgid: Option<u32>,
-    ) -> Arc<AtomicBool> {
+    ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         let run_id = run_id.into();
-        let flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let host_kill_flag = Arc::new(AtomicBool::new(false));
         let mut guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             run_id.clone(),
@@ -939,10 +1034,18 @@ impl Wsl2BootstrapRuntimeState {
                 run_id,
                 distro_name: distro_name.into(),
                 pgid,
-                cancel_flag: Arc::clone(&flag),
+                cancel_flag: Arc::clone(&cancel_flag),
+                host_kill_flag: Arc::clone(&host_kill_flag),
             },
         );
-        flag
+        (cancel_flag, host_kill_flag)
+    }
+
+    pub fn is_run_active(&self, run_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(run_id)
     }
 
     pub fn set_run_pgid(&self, run_id: &str, pgid: u32) {
@@ -957,6 +1060,8 @@ impl Wsl2BootstrapRuntimeState {
         guard.remove(run_id);
     }
 
+    /// Marks logical cancellation without immediately killing the host `wsl.exe`
+    /// wrapper so Linux `SIGTERM -> SIGKILL` graceful escalation can complete.
     pub fn mark_run_cancelled(&self, run_id: &str) -> Option<ActiveWsl2RunEntry> {
         let guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get(run_id) {
@@ -964,6 +1069,15 @@ impl Wsl2BootstrapRuntimeState {
             return Some(entry.clone());
         }
         None
+    }
+
+    /// Signals the background host `wsl.exe` waiter to terminate after Linux
+    /// `SIGTERM -> SIGKILL` (or distro termination) has finished.
+    pub fn trigger_host_kill(&self, run_id: &str) {
+        let guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(run_id) {
+            entry.host_kill_flag.store(true, Ordering::Release);
+        }
     }
 
     pub fn cancel_all_active(&self) {
@@ -982,6 +1096,7 @@ impl Wsl2BootstrapRuntimeState {
             .values()
         {
             entry.cancel_flag.store(true, Ordering::Release);
+            entry.host_kill_flag.store(true, Ordering::Release);
         }
     }
 }
@@ -1015,6 +1130,7 @@ pub trait Wsl2HostDriver: Send + Sync {
         allowed_origins: &[String],
         dest_tmp: &Path,
         max_bytes: u64,
+        proxy_policy: ProxyPolicy,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(u64, String), Wsl2BootstrapError>;
     fn sleep(&self, dur: Duration) {
@@ -1228,6 +1344,7 @@ impl Wsl2HostDriver for SystemWsl2HostDriver {
         allowed_origins: &[String],
         dest_tmp: &Path,
         max_bytes: u64,
+        proxy_policy: ProxyPolicy,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(u64, String), Wsl2BootstrapError> {
         validate_pinned_download_url(url, allowed_origins)?;
@@ -1262,15 +1379,17 @@ impl Wsl2HostDriver for SystemWsl2HostDriver {
             attempt.follow()
         });
 
-        let client = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .connect_timeout(WSL_DOWNLOAD_CONNECT_TIMEOUT)
-            .timeout(WSL_DOWNLOAD_TOTAL_TIMEOUT)
-            .redirect(policy)
+            .timeout(WSL_DOWNLOAD_READ_TIMEOUT)
+            .redirect(policy);
+        let client = blocking_builder_with_proxy(builder, proxy_policy)
             .build()
             .map_err(|e| {
                 Wsl2BootstrapError::DownloadFailed(redact_secrets_for_error(&e.to_string()))
             })?;
 
+        let started = Instant::now();
         let mut resp = client.get(url).send().map_err(|e| {
             Wsl2BootstrapError::DownloadFailed(redact_secrets_for_error(&e.to_string()))
         })?;
@@ -1306,6 +1425,11 @@ impl Wsl2HostDriver for SystemWsl2HostDriver {
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(Wsl2BootstrapError::Cancelled);
+            }
+            if started.elapsed() >= WSL_DOWNLOAD_TOTAL_TIMEOUT {
+                return Err(Wsl2BootstrapError::Timeout(
+                    WSL_DOWNLOAD_TOTAL_TIMEOUT.as_millis() as u64,
+                ));
             }
             let n = resp.read(&mut buf).map_err(|e| {
                 Wsl2BootstrapError::DownloadFailed(redact_secrets_for_error(&e.to_string()))
@@ -1357,8 +1481,7 @@ pub fn preflight_wsl2_with_driver(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_WSL2_DISTRO_NAME);
-    validate_wsl2_distro_name(distro)
-        .map_err(|e| Wsl2BootstrapError::SecurityRejected(e.to_string()))?;
+    validate_eostage_managed_distro_name(distro)?;
 
     if !driver.is_windows_host() {
         return Ok(Wsl2BootstrapPreflightReport::unsupported_host(distro));
@@ -1562,16 +1685,18 @@ pub fn preflight_wsl2_with_driver(
 
 pub fn install_rootfs(
     req: &Wsl2InstallRequest,
+    proxy_policy: ProxyPolicy,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Wsl2InstallReceipt, Wsl2BootstrapError> {
     let contract = Wsl2RootfsContract::load_pinned()?;
-    install_rootfs_with_driver(&SystemWsl2HostDriver, &contract, req, cancel)
+    install_rootfs_with_driver(&SystemWsl2HostDriver, &contract, req, proxy_policy, cancel)
 }
 
 pub fn install_rootfs_with_driver(
     driver: &dyn Wsl2HostDriver,
     contract: &Wsl2RootfsContract,
     req: &Wsl2InstallRequest,
+    proxy_policy: ProxyPolicy,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Wsl2InstallReceipt, Wsl2BootstrapError> {
     if cancel.load(Ordering::Acquire) {
@@ -1648,10 +1773,22 @@ pub fn install_rootfs_with_driver(
         });
     }
 
-    fs::create_dir_all(&req.install_dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
-    reject_symlink_ancestors(&req.install_dir, "install_dir")?;
+    // Stage the temporary archive in the validated parent directory of `req.install_dir`
+    // (same volume, strictly outside the distro's `BasePath`) so an in-place
+    // `reinstall: true` (`wsl --unregister`) cannot wipe the staged archive before import.
+    let stage_dir = req
+        .install_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            Wsl2BootstrapError::SecurityRejected(
+                "install_dir must have a valid parent directory".to_owned(),
+            )
+        })?;
+    fs::create_dir_all(stage_dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+    reject_symlink_ancestors(stage_dir, "install_dir_parent")?;
 
-    let tmp_archive = create_exclusive_tmp_path(&req.install_dir, archive_ext);
+    let tmp_archive = create_exclusive_tmp_path(stage_dir, archive_ext);
     let tmp_guard = TmpFileGuard::new(tmp_archive.clone());
 
     let (archive_bytes, actual_sha256) = if let Some(ref offline_path) = req.offline_archive_path {
@@ -1671,6 +1808,7 @@ pub fn install_rootfs_with_driver(
             &contract.allowed_https_origins,
             &tmp_archive,
             contract.max_archive_bytes,
+            proxy_policy,
             cancel,
         )?
     };
@@ -1713,6 +1851,9 @@ pub fn install_rootfs_with_driver(
         }
     }
 
+    fs::create_dir_all(&req.install_dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+    reject_symlink_ancestors(&req.install_dir, "install_dir")?;
+
     let import_path = tmp_guard.path().ok_or_else(|| {
         Wsl2BootstrapError::Io("staged archive temp path missing before wsl --import".to_owned())
     })?;
@@ -1739,62 +1880,88 @@ pub fn install_rootfs_with_driver(
     }
 
     // Post-import verification: verify /etc/wsl.conf hardening and conda env packages.
-    let conf_res = driver.run_wsl(
-        &[
-            "-d".to_owned(),
-            contract.distro_name.clone(),
-            "-u".to_owned(),
-            contract.default_user.clone(),
-            "--exec".to_owned(),
-            "/bin/cat".to_owned(),
-            "--".to_owned(),
-            "/etc/wsl.conf".to_owned(),
-        ],
-        WSL_CMD_TIMEOUT,
-        cancel,
-    )?;
-    if conf_res.exit_code != 0 {
-        return Err(Wsl2BootstrapError::PostImportVerificationFailed(format!(
-            "failed to read /etc/wsl.conf inside '{}' (exit={})",
-            contract.distro_name, conf_res.exit_code
-        )));
-    }
-    verify_wsl_conf_hardened(&conf_res.stdout)?;
+    // On ANY verification failure, roll back the newly registered distro via
+    // `wsl --terminate` + `wsl --unregister` so an unhardened/broken distro is never left behind.
+    let verify_result: Result<BTreeMap<String, String>, Wsl2BootstrapError> = (|| {
+        let conf_res = driver.run_wsl(
+            &[
+                "-d".to_owned(),
+                contract.distro_name.clone(),
+                "-u".to_owned(),
+                contract.default_user.clone(),
+                "--exec".to_owned(),
+                "/bin/cat".to_owned(),
+                "--".to_owned(),
+                "/etc/wsl.conf".to_owned(),
+            ],
+            WSL_CMD_TIMEOUT,
+            cancel,
+        )?;
+        if conf_res.exit_code != 0 {
+            return Err(Wsl2BootstrapError::PostImportVerificationFailed(format!(
+                "failed to read /etc/wsl.conf inside '{}' (exit={})",
+                contract.distro_name, conf_res.exit_code
+            )));
+        }
+        verify_wsl_conf_hardened(&conf_res.stdout)?;
 
-    let conda_check = driver.run_wsl(
-        &[
-            "-d".to_owned(),
-            contract.distro_name.clone(),
-            "-u".to_owned(),
-            contract.default_user.clone(),
-            "--exec".to_owned(),
-            format!("{}/bin/python3", contract.conda_env_dir.trim_end_matches('/')),
-            "-I".to_owned(),
-            "-s".to_owned(),
-            "-c".to_owned(),
-            "import json,isce3,mintpy;print(json.dumps({'isce3':getattr(isce3,'__version__','installed'),'mintpy':getattr(mintpy,'__version__','installed')}))".to_owned(),
-        ],
-        WSL_CMD_TIMEOUT,
-        cancel,
-    )?;
-    if conda_check.exit_code != 0 {
-        return Err(Wsl2BootstrapError::PostImportVerificationFailed(format!(
-            "conda environment verification failed inside '{}' (exit={}): {}",
-            contract.distro_name,
-            conda_check.exit_code,
-            redact_secrets_for_error(&conda_check.stderr)
-        )));
-    }
-    let detected_packages: BTreeMap<String, String> = serde_json::from_str(
-        conda_check
-            .stdout
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| l.starts_with('{'))
-            .unwrap_or("{}"),
-    )
-    .unwrap_or_default();
+        let conda_check = driver.run_wsl(
+            &[
+                "-d".to_owned(),
+                contract.distro_name.clone(),
+                "-u".to_owned(),
+                contract.default_user.clone(),
+                "--exec".to_owned(),
+                format!(
+                    "{}/bin/python3",
+                    contract.conda_env_dir.trim_end_matches('/')
+                ),
+                "-I".to_owned(),
+                "-s".to_owned(),
+                "-c".to_owned(),
+                "import json,isce3,mintpy;print(json.dumps({'isce3':getattr(isce3,'__version__','installed'),'mintpy':getattr(mintpy,'__version__','installed')}))".to_owned(),
+            ],
+            WSL_CMD_TIMEOUT,
+            cancel,
+        )?;
+        if conda_check.exit_code != 0 {
+            return Err(Wsl2BootstrapError::PostImportVerificationFailed(format!(
+                "conda environment verification failed inside '{}' (exit={}): {}",
+                contract.distro_name,
+                conda_check.exit_code,
+                redact_secrets_for_error(&conda_check.stderr)
+            )));
+        }
+        let detected_packages: BTreeMap<String, String> = serde_json::from_str(
+            conda_check
+                .stdout
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.starts_with('{'))
+                .unwrap_or("{}"),
+        )
+        .unwrap_or_default();
+        Ok(detected_packages)
+    })();
+
+    let detected_packages = match verify_result {
+        Ok(pkgs) => pkgs,
+        Err(verify_err) => {
+            let noop_cancel = Arc::new(AtomicBool::new(false));
+            let _ = driver.run_wsl(
+                &["--terminate".to_owned(), contract.distro_name.clone()],
+                WSL_CMD_TIMEOUT,
+                &noop_cancel,
+            );
+            let _ = driver.run_wsl(
+                &["--unregister".to_owned(), contract.distro_name.clone()],
+                WSL_CMD_TIMEOUT,
+                &noop_cancel,
+            );
+            return Err(verify_err);
+        }
+    };
 
     Ok(Wsl2InstallReceipt {
         distro_name: contract.distro_name.clone(),
@@ -1859,8 +2026,13 @@ pub fn cancel_run_with_driver(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_WSL2_DISTRO_NAME);
-    validate_wsl2_distro_name(distro)
-        .map_err(|e| Wsl2BootstrapError::SecurityRejected(e.to_string()))?;
+    validate_eostage_managed_distro_name(distro)?;
+
+    if let Some(ref zw_raw) = req.zone_w_run_dir {
+        if !zw_raw.trim().is_empty() {
+            validate_wsl2_ext4_zone_w_dir(zw_raw)?;
+        }
+    }
 
     let active_entry = runtime.mark_run_cancelled(run_id);
     if !driver.is_windows_host() {
@@ -1880,6 +2052,7 @@ pub fn cancel_run_with_driver(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{DEFAULT_WSL2_WORK_ROOT_POSIX}/runs/{run_id}"));
+        validate_wsl2_ext4_zone_w_dir(&zw)?;
         let pgid_path = format!("{}/logs/local_{run_id}.pgid", zw.trim_end_matches('/'));
         if let Ok(out) = driver.run_wsl(
             &[
@@ -1902,6 +2075,7 @@ pub fn cancel_run_with_driver(
     }
 
     let Some(pgid) = resolved_pgid.filter(|&p| p > 1) else {
+        runtime.trigger_host_kill(run_id);
         runtime.unregister_run(run_id);
         return Ok(Wsl2CancelReceipt {
             run_id: run_id.to_owned(),
@@ -1932,6 +2106,7 @@ pub fn cancel_run_with_driver(
         &noop_cancel,
     )?;
     if term_res.exit_code != 0 {
+        runtime.trigger_host_kill(run_id);
         runtime.unregister_run(run_id);
         return Ok(Wsl2CancelReceipt {
             run_id: run_id.to_owned(),
@@ -1953,6 +2128,7 @@ pub fn cancel_run_with_driver(
         timings.poll_interval,
         &noop_cancel,
     )? {
+        runtime.trigger_host_kill(run_id);
         runtime.unregister_run(run_id);
         return Ok(Wsl2CancelReceipt {
             run_id: run_id.to_owned(),
@@ -1990,6 +2166,7 @@ pub fn cancel_run_with_driver(
         timings.poll_interval,
         &noop_cancel,
     )? {
+        runtime.trigger_host_kill(run_id);
         runtime.unregister_run(run_id);
         return Ok(Wsl2CancelReceipt {
             run_id: run_id.to_owned(),
@@ -2009,6 +2186,7 @@ pub fn cancel_run_with_driver(
         WSL_CMD_TIMEOUT,
         &noop_cancel,
     )?;
+    runtime.trigger_host_kill(run_id);
     runtime.unregister_run(run_id);
     if escalate.exit_code != 0 {
         return Err(Wsl2BootstrapError::CommandFailed {
@@ -2085,8 +2263,7 @@ pub fn uninstall_rootfs_with_driver(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_WSL2_DISTRO_NAME);
-    validate_wsl2_distro_name(distro)
-        .map_err(|e| Wsl2BootstrapError::SecurityRejected(e.to_string()))?;
+    validate_eostage_managed_distro_name(distro)?;
 
     // Strict protection: NEVER allow unregistering user's personal distros (Ubuntu, Debian, etc.).
     if distro != DEFAULT_WSL2_DISTRO_NAME && !distro.starts_with("EOStage-") {
@@ -2140,9 +2317,9 @@ pub fn uninstall_rootfs_with_driver(
     if let Some(ref install_dir) = req.install_dir {
         match fs::symlink_metadata(install_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     return Err(Wsl2BootstrapError::SecurityRejected(
-                        "install_dir must not be a symbolic link".to_owned(),
+                        "install_dir must not be a symbolic link or NTFS junction".to_owned(),
                     ));
                 }
                 if !meta.is_dir() {
@@ -2166,11 +2343,25 @@ pub fn uninstall_rootfs_with_driver(
     })
 }
 
+fn remove_link_entry(path: &Path, meta: &fs::Metadata) -> Result<(), Wsl2BootstrapError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return fs::remove_dir(path).map_err(|e| Wsl2BootstrapError::Io(e.to_string()));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    fs::remove_file(path).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))
+}
+
 fn safe_remove_dir_no_symlinks(dir: &Path) -> Result<(), Wsl2BootstrapError> {
     let meta = fs::symlink_metadata(dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
         return Err(Wsl2BootstrapError::SecurityRejected(format!(
-            "refusing to remove symlink or non-directory '{}'",
+            "refusing to remove symlink, reparse point, or non-directory '{}'",
             dir.display()
         )));
     }
@@ -2178,8 +2369,9 @@ fn safe_remove_dir_no_symlinks(dir: &Path) -> Result<(), Wsl2BootstrapError> {
         let entry = entry_res.map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
         let p = entry.path();
         let em = fs::symlink_metadata(&p).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
-        if em.file_type().is_symlink() {
-            fs::remove_file(&p).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+        if is_symlink_or_reparse_point(&em) {
+            // Never recurse into symlinks or Windows NTFS directory junctions!
+            remove_link_entry(&p, &em)?;
         } else if em.is_dir() {
             safe_remove_dir_no_symlinks(&p)?;
         } else {
@@ -2189,9 +2381,10 @@ fn safe_remove_dir_no_symlinks(dir: &Path) -> Result<(), Wsl2BootstrapError> {
     fs::remove_dir(dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))
 }
 
-/// Builds a direct-argv WSL2 invocation that records the distro-level PGID into
-/// `plan.pgid_posix_path` and `exec`s the `bwrap` sandbox without shell string
-/// interpolation of any untrusted value.
+/// Builds a direct-argv WSL2 invocation using `setsid -w` so `wsl.exe --exec`
+/// waits for `bwrap` and propagates its exit code, clears any stale
+/// `local_<run_id>.{pgid,exit_status.json}` files, records the isolated
+/// distro-level PGID (`$$`), and `exec`s `bwrap` without shell interpolation.
 pub fn build_pgid_tracked_wsl_launch_argv(plan: &LocalWsl2Isce3Plan) -> Vec<String> {
     let mut argv = vec![
         "-d".to_owned(),
@@ -2201,38 +2394,103 @@ pub fn build_pgid_tracked_wsl_launch_argv(plan: &LocalWsl2Isce3Plan) -> Vec<Stri
         "--exec".to_owned(),
         "/usr/bin/env".to_owned(),
         "setsid".to_owned(),
+        "-w".to_owned(),
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "set -e; printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\"".to_owned(),
+        "set -e; rm -f -- \"$1\" \"$2\"; printf '%s\\n' \"$$\" > \"$1\"; shift 2; exec \"$@\""
+            .to_owned(),
         "eostage-wsl2-launch".to_owned(),
         plan.pgid_posix_path.clone(),
+        plan.exit_status_posix_path.clone(),
     ];
     argv.extend(plan.bwrap_argv.iter().cloned());
     argv
 }
 
+/// Reconciles the ledger record when a background `LocalWsl2` `wsl.exe` process
+/// exits (normal exit, crash before `trap EXIT`, OOM kill, or cancellation),
+/// never overwriting an already-terminal ledger state.
+pub fn reconcile_wsl2_process_exit(
+    ledger: &SharedRemoteJobLedger,
+    client_submission_token: &str,
+    cancel_flag: &AtomicBool,
+    run_result: Result<WslExecRawOutput, Wsl2BootstrapError>,
+) {
+    let cancelled = cancel_flag.load(Ordering::Acquire);
+    let (new_state, exit_code, reason) = if cancelled {
+        (
+            ComputeJobState::Cancelled,
+            None,
+            "cancelled_wsl2_run".to_owned(),
+        )
+    } else {
+        match run_result {
+            Ok(out) if out.exit_code == 0 => (
+                ComputeJobState::Succeeded,
+                Some(0),
+                "local_wsl2_process_exit_0".to_owned(),
+            ),
+            Ok(out) => (
+                ComputeJobState::Failed,
+                Some(out.exit_code),
+                format!("local_wsl2_process_exit_{}", out.exit_code),
+            ),
+            Err(err) => (
+                ComputeJobState::Failed,
+                None,
+                format!(
+                    "local_wsl2_process_error: {}",
+                    redact_secrets_for_error(&err.to_string())
+                ),
+            ),
+        }
+    };
+    let _ = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_record_and_save(client_submission_token, |rec| {
+            if rec.state.is_terminal() {
+                return;
+            }
+            rec.state = new_state;
+            rec.last_exit_code = exit_code;
+            rec.last_reason = Some(reason);
+            rec.updated_at_epoch_ms = now_epoch_ms();
+        });
+}
+
 /// Launches a staged `LocalWsl2Isce3Plan` on Windows via `wsl.exe` inside a
-/// detached background thread tracked by `Wsl2BootstrapRuntimeState`, failing
-/// closed with `WSL2_REQUIRES_WINDOWS_HOST` on non-Windows hosts.
+/// detached background thread tracked by `Wsl2BootstrapRuntimeState`, reconciling
+/// any crash/exit back into `SharedRemoteJobLedger` so jobs never remain stuck
+/// in `Running`, and failing closed with `WSL2_REQUIRES_WINDOWS_HOST` on
+/// non-Windows hosts.
 pub fn launch_staged_wsl2_plan(
     runtime: &Wsl2BootstrapRuntimeState,
+    ledger: SharedRemoteJobLedger,
+    client_submission_token: String,
     run_id: &str,
     plan: &LocalWsl2Isce3Plan,
 ) -> Result<(), Wsl2BootstrapError> {
     if !cfg!(target_os = "windows") {
         return Err(Wsl2BootstrapError::RequiresWindowsHost);
     }
-    let cancel_flag = runtime.register_run(run_id, &plan.distro_name, None);
+    let (cancel_flag, host_kill_flag) = runtime.register_run(run_id, &plan.distro_name, None);
     let launch_argv = build_pgid_tracked_wsl_launch_argv(plan);
     let runtime_clone = runtime.clone();
     let run_id_owned = run_id.to_owned();
     std::thread::Builder::new()
         .name(format!("eostage-wsl2-run-{run_id}"))
         .spawn(move || {
-            let _ = SystemWsl2HostDriver.run_wsl(
+            let run_result = SystemWsl2HostDriver.run_wsl(
                 &launch_argv,
                 Duration::from_secs(86_400),
+                &host_kill_flag,
+            );
+            reconcile_wsl2_process_exit(
+                &ledger,
+                &client_submission_token,
                 &cancel_flag,
+                run_result,
             );
             runtime_clone.unregister_run(&run_id_owned);
         })
@@ -2341,6 +2599,7 @@ mod tests {
             allowed_origins: &[String],
             dest_tmp: &Path,
             max_bytes: u64,
+            _proxy_policy: ProxyPolicy,
             cancel: &Arc<AtomicBool>,
         ) -> Result<(u64, String), Wsl2BootstrapError> {
             validate_pinned_download_url(url, allowed_origins)?;
@@ -2528,13 +2787,14 @@ mod tests {
                 expected_uncompressed_tar_sha256: None,
                 reinstall: false,
             },
+            ProxyPolicy::Direct,
             &cancel,
         )
         .unwrap_err();
         assert_eq!(err.code(), WSL2_ROOTFS_SHA256_UNPINNED_CODE);
         assert!(!install_dir.exists());
 
-        // 2. SHA-256 mismatch MUST clean `.tmp` and abort before `wsl --import`!
+        // 2. SHA-256 mismatch MUST clean `.tmp` (staged in parent dir) and abort before `wsl --import`!
         let d2 = MockWsl2HostDriver::new_windows(50.0);
         d2.push_ok("  NAME STATE VERSION\n* Ubuntu Stopped 2\n");
         let err_mm = install_rootfs_with_driver(
@@ -2548,11 +2808,19 @@ mod tests {
                 expected_uncompressed_tar_sha256: None,
                 reinstall: false,
             },
+            ProxyPolicy::Direct,
             &cancel,
         )
         .unwrap_err();
         assert_eq!(err_mm.code(), WSL2_ROOTFS_SHA256_MISMATCH_CODE);
-        assert_eq!(fs::read_dir(&install_dir).unwrap().count(), 0);
+        assert!(!install_dir.exists());
+        assert!(fs::read_dir(&tmp_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".eostage_wsl2_")));
         assert!(d2
             .calls()
             .iter()
@@ -2572,6 +2840,7 @@ mod tests {
                 expected_uncompressed_tar_sha256: None,
                 reinstall: false,
             },
+            ProxyPolicy::Direct,
             &cancel,
         )
         .unwrap_err();
@@ -2591,6 +2860,7 @@ mod tests {
                 expected_uncompressed_tar_sha256: None,
                 reinstall: false,
             },
+            ProxyPolicy::Direct,
             &cancel,
         )
         .unwrap_err();
@@ -2614,6 +2884,7 @@ mod tests {
                 expected_uncompressed_tar_sha256: Some(tar_sha),
                 reinstall: false,
             },
+            ProxyPolicy::Direct,
             &cancel,
         )
         .unwrap();
@@ -2642,16 +2913,84 @@ mod tests {
                 install_dir: install_dir.clone(),
                 offline_archive_path: None,
                 download_url: None,
-                expected_sha256: Some(gz_sha),
+                expected_sha256: Some(gz_sha.clone()),
                 expected_uncompressed_tar_sha256: None,
                 reinstall: false,
             },
+            ProxyPolicy::System,
             &cancel,
         )
         .unwrap();
         assert!(!dl_receipt.offline_import);
 
-        // 7. Symlink offline archive rejected!
+        // 7. Reinstall stages tmp_archive in install_dir's parent (outside BasePath) before --unregister.
+        let d_reinst = MockWsl2HostDriver::new_windows(80.0);
+        d_reinst.push_ok("  NAME STATE VERSION\n  EOStage-ISCE3 Stopped 2\n");
+        d_reinst.push_ok(""); // --terminate
+        d_reinst.push_ok(""); // --unregister
+        d_reinst.push_ok(""); // --import
+        d_reinst.push_ok("[interop]\nenabled=false\nappendWindowsPath=false\n");
+        d_reinst.push_ok(r#"{"isce3":"0.23.0","mintpy":"1.6.1"}"#);
+        let reinst_receipt = install_rootfs_with_driver(
+            &d_reinst,
+            &contract,
+            &Wsl2InstallRequest {
+                install_dir: install_dir.clone(),
+                offline_archive_path: Some(archive_path.clone()),
+                download_url: None,
+                expected_sha256: Some(gz_sha.clone()),
+                expected_uncompressed_tar_sha256: None,
+                reinstall: true,
+            },
+            ProxyPolicy::Direct,
+            &cancel,
+        )
+        .unwrap();
+        assert!(reinst_receipt.reinstalled);
+        let import_call = d_reinst
+            .calls()
+            .into_iter()
+            .find(|c| c.first().map(String::as_str) == Some("--import"))
+            .unwrap();
+        let staged_path = PathBuf::from(&import_call[3]);
+        assert_eq!(
+            staged_path.parent(),
+            Some(tmp_root.as_path()),
+            "tmp_archive must be staged in parent of install_dir, outside BasePath"
+        );
+
+        // 8. Post-import verification failure rolls back the distro via --terminate + --unregister!
+        let d_rb = MockWsl2HostDriver::new_windows(80.0);
+        d_rb.push_ok("  NAME STATE VERSION\n* Ubuntu Stopped 2\n");
+        d_rb.push_ok(""); // --import succeeds
+        d_rb.push_ok("[interop]\nenabled=true\nappendWindowsPath=true\n"); // fails wsl.conf check!
+        d_rb.push_ok(""); // rollback --terminate
+        d_rb.push_ok(""); // rollback --unregister
+        let rb_err = install_rootfs_with_driver(
+            &d_rb,
+            &contract,
+            &Wsl2InstallRequest {
+                install_dir: install_dir.clone(),
+                offline_archive_path: Some(archive_path.clone()),
+                download_url: None,
+                expected_sha256: Some(gz_sha),
+                expected_uncompressed_tar_sha256: None,
+                reinstall: false,
+            },
+            ProxyPolicy::Direct,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(rb_err.code(), "WSL2_POST_IMPORT_VERIFY_FAILED");
+        let rb_calls = d_rb.calls();
+        assert!(rb_calls
+            .iter()
+            .any(|c| c == &vec!["--terminate".to_owned(), "EOStage-ISCE3".to_owned()]));
+        assert!(rb_calls
+            .iter()
+            .any(|c| c == &vec!["--unregister".to_owned(), "EOStage-ISCE3".to_owned()]));
+
+        // 9. Symlink offline archive rejected!
         #[cfg(unix)]
         {
             let link = tmp_root.join("sym.tar.gz");
@@ -2763,5 +3102,237 @@ mod tests {
         assert!(clean.contains("http://<redacted>@127.0.0.1:7890/proxy"));
         assert!(clean.contains("Bearer <redacted>"));
         assert!(clean.contains("token=<redacted>"));
+    }
+
+    #[test]
+    fn p0_2_setsid_wait_stale_sentinel_cleanup_decoupled_host_kill_and_crash_reconciliation() {
+        use insar_agent::insar_engine_adapter::{GeneratedEnginePlan, InsarRemoteEngineKind};
+        use insar_agent::remote_job_ledger::{RemoteJobLedger, RemoteJobRecord};
+
+        let plan = LocalWsl2Isce3Plan {
+            engine_plan: GeneratedEnginePlan {
+                engine: InsarRemoteEngineKind::Isce3CompassNisar,
+                plan_digest_sha256: "a".repeat(64),
+                entry_sbatch_path: "/var/eostage/runs/r01/scripts/eostage_isce3.sh".to_owned(),
+                files_to_upload: vec![],
+                slurm_submit_argv: vec![],
+                stage_chain_count: 1,
+                estimated_disk_gb: 10.0,
+                empirical_guardrails_applied: vec![],
+                warnings: vec![],
+            },
+            distro_name: "EOStage-ISCE3".to_owned(),
+            linux_user: "eostage".to_owned(),
+            sandbox_enforcement: WSL2_SANDBOX_ENFORCEMENT_BWRAP.to_owned(),
+            bwrap_argv: vec![
+                "bwrap".to_owned(),
+                "--unshare-net".to_owned(),
+                "--".to_owned(),
+                "/bin/bash".to_owned(),
+            ],
+            wsl_exec_argv: vec![],
+            exit_status_posix_path: "/var/eostage/runs/r01/logs/local_r01.exit_status.json"
+                .to_owned(),
+            pgid_posix_path: "/var/eostage/runs/r01/logs/local_r01.pgid".to_owned(),
+            zone_r_mounts: vec![],
+            gpu_enabled: false,
+        };
+
+        // 1. Launch argv uses `setsid -w` and clears stale pgid + exit_status.json before exec.
+        let argv = build_pgid_tracked_wsl_launch_argv(&plan);
+        assert!(argv.windows(2).any(|w| w[0] == "setsid" && w[1] == "-w"));
+        assert!(argv.iter().any(|a| a.contains("rm -f -- \"$1\" \"$2\"")));
+        assert!(argv.contains(&plan.pgid_posix_path));
+        assert!(argv.contains(&plan.exit_status_posix_path));
+
+        // 2. mark_run_cancelled sets cancel_flag WITHOUT tripping host_kill_flag prematurely!
+        let rt = Wsl2BootstrapRuntimeState::new();
+        let (cancel_flag, host_kill_flag) = rt.register_run("r01", "EOStage-ISCE3", Some(2222));
+        assert!(rt.is_run_active("r01"));
+        let _ = rt.mark_run_cancelled("r01");
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(!host_kill_flag.load(Ordering::Acquire));
+        rt.trigger_host_kill("r01");
+        assert!(host_kill_flag.load(Ordering::Acquire));
+
+        // 3. Crash reconciliation transitions non-terminal Running -> Failed without overwriting Cancelled.
+        let tmp =
+            std::env::temp_dir().join(format!("eostage_wsl2_crash_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RemoteJobLedger::open(tmp.join("remote_jobs.v1.json")).unwrap(),
+        ));
+        let tok = RemoteJobLedger::compute_submission_token("p1", "r01", &"a".repeat(64));
+        let rec: RemoteJobRecord = serde_json::from_str(&format!(
+            r#"{{"client_submission_token":"{tok}","project_id":"p1","run_id":"r01","profile_id":"local-wsl2-isce3","plan_digest_sha256":"{}","slurm_job_name":"eo_wsl2_{tok}","slurm_job_id":"wsl2:r01","dependent_job_ids":[],"zone_w_run_dir":"/var/eostage/runs/r01","state":"running","created_at_epoch_ms":1000,"updated_at_epoch_ms":1000,"reconnect_history":[]}}"#,
+            "a".repeat(64)
+        ))
+        .unwrap();
+        ledger.lock().unwrap().upsert_and_save(rec).unwrap();
+
+        let no_cancel = AtomicBool::new(false);
+        reconcile_wsl2_process_exit(
+            &ledger,
+            &tok,
+            &no_cancel,
+            Ok(WslExecRawOutput {
+                exit_code: 137,
+                stdout: String::new(),
+                stderr: "OOM killed".to_owned(),
+            }),
+        );
+        let after_crash = ledger.lock().unwrap().get(&tok).cloned().unwrap();
+        assert_eq!(after_crash.state, ComputeJobState::Failed);
+        assert_eq!(after_crash.last_exit_code, Some(137));
+
+        // Once terminal, subsequent exit reconciliation NEVER overwrites terminal state.
+        reconcile_wsl2_process_exit(
+            &ledger,
+            &tok,
+            &AtomicBool::new(true),
+            Ok(WslExecRawOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        );
+        let still_failed = ledger.lock().unwrap().get(&tok).cloned().unwrap();
+        assert_eq!(still_failed.state, ComputeJobState::Failed);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_2_enforces_eostage_distro_isolation_and_validates_cancel_zone_w_run_dir() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let d = MockWsl2HostDriver::new_windows(50.0);
+        let rt = Wsl2BootstrapRuntimeState::new();
+        let fast = Wsl2CancelTimings {
+            sigterm_grace: Duration::from_millis(1),
+            sigkill_grace: Duration::from_millis(1),
+            poll_interval: Duration::from_millis(1),
+        };
+
+        // Personal distro `Ubuntu` MUST be rejected in preflight & cancel!
+        let pre_err = preflight_wsl2_with_driver(
+            &d,
+            &Wsl2PreflightRequest {
+                distro_name: Some("Ubuntu".to_owned()),
+                allow_unconfined_fallback: false,
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(pre_err.code(), WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE);
+
+        let can_err = cancel_run_with_driver(
+            &d,
+            &rt,
+            &Wsl2CancelRequest {
+                run_id: "run_01".to_owned(),
+                distro_name: Some("Ubuntu".to_owned()),
+                pgid: Some(1234),
+                zone_w_run_dir: None,
+            },
+            fast,
+        )
+        .unwrap_err();
+        assert_eq!(can_err.code(), WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE);
+
+        // Traversal, DrvFS /mnt, and /dev zone_w_run_dir MUST be rejected in cancel!
+        for bad_zw in [
+            "/mnt/c/Users/alice",
+            "/var/eostage/../etc",
+            "/dev/null",
+            "/proc/self",
+        ] {
+            let err = cancel_run_with_driver(
+                &d,
+                &rt,
+                &Wsl2CancelRequest {
+                    run_id: "run_01".to_owned(),
+                    distro_name: Some("EOStage-ISCE3".to_owned()),
+                    pgid: None,
+                    zone_w_run_dir: Some(bad_zw.to_owned()),
+                },
+                fast,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "WSL2_SECURITY_REJECTED",
+                "expected rejection for {bad_zw}"
+            );
+        }
+        assert!(d.calls().is_empty(), "rejected calls must never invoke wsl");
+    }
+
+    #[test]
+    fn p1_4_wsl_conf_rejects_commented_or_wrong_section_and_contract_matches_builder_schema() {
+        // Commented-out or wrong-section flags MUST fail closed!
+        assert!(verify_wsl_conf_hardened(
+            "[automount]\nenabled=false\n[interop]\nenabled=true\n; appendWindowsPath=false\n"
+        )
+        .is_err());
+        assert!(verify_wsl_conf_hardened(
+            "[interop]\nenabled=false ; ok\n# appendWindowsPath=false\n"
+        )
+        .is_err());
+        assert!(verify_wsl_conf_hardened(
+            "[interop]\nenabled = false ; hardened\nappendWindowsPath = false # hardened\n"
+        )
+        .is_ok());
+
+        // Pinned contract enforces min_wsl_kernel 5.15.0 matching Slice A MIN_WSL2_KERNEL_VERSION.
+        let pinned = Wsl2RootfsContract::load_pinned().unwrap();
+        assert_eq!(pinned.min_wsl_kernel, "5.15.0");
+
+        // Exact manifest JSON shape emitted by scripts/build_wsl2_isce3_rootfs.sh parses cleanly!
+        let builder_manifest = format!(
+            r#"{{
+              "schema_version": 1,
+              "distro_name": "EOStage-ISCE3",
+              "default_user": "eostage",
+              "work_root_posix": "/var/eostage",
+              "conda_env_dir": "/opt/eostage-env",
+              "rootfs_version": "0.2.1",
+              "arch": "x86_64",
+              "archive_format": "tar.gz",
+              "allowed_https_origins": ["https://github.com/hhanmj/EOStage/releases/download/"],
+              "download_url_template": "https://github.com/hhanmj/EOStage/releases/download/wsl2-rootfs-v{{rootfs_version}}/eostage-isce3-rootfs-{{rootfs_version}}-{{arch}}.tar.gz",
+              "download_url": "https://github.com/hhanmj/EOStage/releases/download/wsl2-rootfs-v0.2.1/eostage-isce3-rootfs-0.2.1-x86_64.tar.gz",
+              "compressed_sha256": "{}",
+              "uncompressed_tar_sha256": "{}",
+              "max_archive_bytes": 6442450944,
+              "min_free_disk_gb": 25.0,
+              "min_wsl_kernel": "5.15.0",
+              "recommended_gpu_wsl_kernel": "5.15.0",
+              "expected_packages": {{
+                "isce3": "0.23.0",
+                "nisar": "0.14.0",
+                "compass": "0.5.4",
+                "dolphin": "0.28.0",
+                "mintpy": "1.6.1",
+                "snaphu": "2.0.7",
+                "numpy": "1.26.4",
+                "gdal": "3.9.2",
+                "h5py": "3.11.0",
+                "bwrap": "0.9.0"
+              }},
+              "wsl_conf_policy": {{
+                "default_user": "eostage",
+                "automount_enabled": true,
+                "automount_options": "metadata,umask=22,fmask=11",
+                "interop_enabled": false,
+                "append_windows_path": false
+              }}
+            }}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let parsed = Wsl2RootfsContract::parse_json(&builder_manifest).unwrap();
+        assert_eq!(parsed.min_wsl_kernel, "5.15.0");
+        assert!(parsed.expected_packages.contains_key("numpy"));
+        assert!(parsed.expected_packages.contains_key("bwrap"));
     }
 }

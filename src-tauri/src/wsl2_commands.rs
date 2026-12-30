@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use crate::application::ApplicationServiceState;
 use crate::wsl2_bootstrap::{
     cancel_run, install_rootfs, preflight_wsl2, redact_secrets_for_error, uninstall_rootfs,
     Wsl2BootstrapError, Wsl2BootstrapPreflightReport, Wsl2BootstrapRuntimeState, Wsl2CancelReceipt,
@@ -56,12 +57,15 @@ pub async fn wsl2_preflight(
 #[tauri::command]
 pub async fn wsl2_install_rootfs(
     window: tauri::WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
     wsl2_rt: State<'_, Wsl2BootstrapRuntimeState>,
     request: Wsl2InstallRequest,
 ) -> Res<Wsl2InstallReceipt> {
     crate::commands::validate_application_window(&window)?;
+    let proxy_policy = state.ordinary_proxy_policy();
     let cancel = wsl2_rt.register_install_cancel();
-    run_blocking(move || install_rootfs(&request, &cancel).map_err(map_wsl2_error)).await
+    run_blocking(move || install_rootfs(&request, proxy_policy, &cancel).map_err(map_wsl2_error))
+        .await
 }
 
 #[tauri::command]

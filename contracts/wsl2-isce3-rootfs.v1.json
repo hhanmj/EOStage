@@ -16,7 +16,7 @@
   "uncompressed_tar_sha256": "__RELEASE_ARTIFACT_TAR_SHA256__",
   "max_archive_bytes": 6442450944,
   "min_free_disk_gb": 25.0,
-  "min_wsl_kernel": "5.10.0",
+  "min_wsl_kernel": "5.15.0",
   "recommended_gpu_wsl_kernel": "5.15.0",
   "expected_packages": {
     "isce3": "0.23.0",
