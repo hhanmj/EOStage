@@ -205,8 +205,10 @@ export interface InsarMintpyResultPanelProps {
   mapActive?: boolean;
   /** Hide the inline single-pixel time-series card when an external drawer renders it. */
   hideInlinePixelTimeSeries?: boolean;
-  /** Optional top slot (e.g., InsarTimeSeriesDrawer) rendered inside the result panel. */
+  /** Optional top slot rendered inside the result panel. */
   topSlot?: ReactNode;
+  /** Optional bottom slot (e.g., InsarTimeSeriesDrawer) docked below the velocity map to avoid layout jumps. */
+  bottomSlot?: ReactNode;
   /** Optional controlled pinned comparison pixels shared with external drawer. */
   pinnedPoints?: PinnedPixelSeriesInput[];
   onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
@@ -287,6 +289,7 @@ export function InsarMintpyResultPanel({
   mapActive = true,
   hideInlinePixelTimeSeries = false,
   topSlot,
+  bottomSlot,
   pinnedPoints: controlledPinnedPoints,
   onChangePinnedPoints,
   velocityColormap,
@@ -965,7 +968,7 @@ export function InsarMintpyResultPanel({
                 onChange={(e) => setCoordJumpText(e.target.value)}
                 placeholder={t("panels.hyp3.inversionCoordJumpPlaceholder")}
                 aria-label={t("panels.hyp3.inversionCoordJumpPlaceholder")}
-                className="eo-settings-input h-8 w-40 px-2 font-mono text-[13px] tabular-nums"
+                className="eo-settings-input h-8 w-52 sm:w-56 px-2.5 font-mono text-[13px] tabular-nums"
               />
               <button
                 type="submit"
@@ -1727,6 +1730,8 @@ export function InsarMintpyResultPanel({
         </div>
         )}
       </div>
+
+      {bottomSlot}
 
       {/* Reversible Post-Processing Bar + Transit Weather */}
       <div className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-3">

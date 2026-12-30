@@ -234,7 +234,7 @@ test("flat unverified-ROI card renders only one Info icon on the badge and none 
     assert.ok(badge.textContent?.includes("已通过 · 未提供外部ROI校验"));
     assert.equal(badge.querySelectorAll("svg").length, 1);
     const transitionEl = Array.from(view.getByTestId("insar-mode-quality-card").querySelectorAll("span"))
-      .find((el) => el.textContent === "no → height_correlation");
+      .find((el) => el.textContent === "未启用 → 高程相关经验法");
     assert.ok(transitionEl);
     assert.equal(transitionEl.previousElementSibling, badge);
   } finally {

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  ALLOWED_RESULT_METRIC_KEYS,
   INSAR_LIVE_CONTEXT_MAX_BYTES,
   INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS,
   INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS,
@@ -494,4 +495,114 @@ test("preserves real Hyp3/MintPy error codes in the recent_errors identity", () 
     entries.some((e) => e.includes("[03/INSAR_DISCONNECTED_NETWORK]")),
     entries.join(" | "),
   );
+});
+
+test("preserves strict 10-key v3 result_metrics schema while encoding velocity, coherence, RMS, DEM corr, resultMeta, and safe project_id", () => {
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "05",
+      activeProjectId: "proj_mexico_2025",
+      overviewMetrics: {
+        min_mm_yr: -144.42,
+        max_mm_yr: 18.6,
+        mean_mm_yr: -22.3,
+        p98_abs_mm_yr: 121.5,
+        sigma_mad_mm_yr: 4.8,
+        valid_pixels: 84210,
+        min_spatial_coh: 0.45,
+      },
+      modeQuality: {
+        status: "PASS",
+        base_mode: "no",
+        corrected_mode: "pyaps",
+        verdict_id: "c".repeat(64),
+        reasons: [],
+        metrics: {
+          stable_rms: { no_median_mm: 5.12, corrected_median_mm: 2.84 },
+          dem_correlation: { no: 0.41, corrected: 0.12 },
+          valid_pixels: { retention_ratio: 0.962 },
+          high_signal_retention: { retention_ratio: 0.915 },
+        },
+      },
+      resultMetrics: {
+        epochs: 11,
+        pairs: 24,
+        summary: "40x50 · 11 epochs",
+        min_mm_yr: -144.42,
+        project_id: "undeclared-must-drop",
+        secret_field: "must-be-dropped",
+      },
+    }),
+  );
+
+  // Strict v3 contract parity: ONLY the 10 declared AgentInsarResultMetrics keys may exist.
+  const metricKeys = Object.keys(snapshot.inversion?.result_metrics ?? {});
+  assert.ok(metricKeys.length > 0);
+  for (const key of metricKeys) {
+    assert.ok(
+      ALLOWED_RESULT_METRIC_KEYS.has(key),
+      `Undeclared v3 key leaked onto result_metrics: ${key}`,
+    );
+  }
+  assert.equal(snapshot.inversion?.result_metrics?.epochs, 11);
+  assert.equal(snapshot.inversion?.result_metrics?.pairs, 24);
+
+  // resultMeta survives alongside modeQuality inside result_metrics.summary.
+  const resultSummary = String(snapshot.inversion?.result_metrics?.summary ?? "");
+  assert.ok(resultSummary.includes("mode_quality=PASS"), resultSummary);
+  assert.ok(resultSummary.includes("40x50 · 11 epochs"), resultSummary);
+  assert.ok(resultSummary.includes("rms=5.12->2.84mm"), resultSummary);
+
+  // Full compact scientific digest survives in inversion.network_summary.
+  const netSummary = String(snapshot.inversion?.network_summary ?? "");
+  assert.ok(netSummary.includes("proj=proj_mexico_2025"), netSummary);
+  assert.ok(netSummary.includes("vel=[-144.4..18.6,mean=-22.3,p98=121.5,mad=4.8]mm/yr"), netSummary);
+  assert.ok(netSummary.includes("valid_px=84210"), netSummary);
+  assert.ok(netSummary.includes("min_coh=0.45"), netSummary);
+  assert.ok(netSummary.includes("rms=5.12->2.84mm"), netSummary);
+  assert.ok(netSummary.includes("dem_r=0.41->0.12"), netSummary);
+  assert.ok(netSummary.includes("valid_ret=96.2%"), netSummary);
+  assert.ok(netSummary.includes("sig_ret=91.5%"), netSummary);
+
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+
+  // Without modeQuality, result_metrics.summary carries proj + resultMeta + velocity stats.
+  const noMqSnapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "05",
+      activeProjectId: "proj_cdmx_clean",
+      overviewMetrics: {
+        min_mm_yr: -80.2,
+        max_mm_yr: 9.5,
+        valid_pixels: 12000,
+        min_spatial_coh: 0.4,
+      },
+      resultMetrics: {
+        epochs: 8,
+        summary: "32x32 · 8 epochs",
+      },
+    }),
+  );
+  const noMqSummary = String(noMqSnapshot.inversion?.result_metrics?.summary ?? "");
+  assert.ok(noMqSummary.includes("proj=proj_cdmx_clean"), noMqSummary);
+  assert.ok(noMqSummary.includes("32x32 · 8 epochs"), noMqSummary);
+  assert.ok(noMqSummary.includes("vel=[-80.2..9.5]mm/yr"), noMqSummary);
+  assert.equal(validateInsarLiveContextSnapshot(noMqSnapshot).ok, true);
+
+  // Local filesystem paths supplied via activeProjectId or summary must always be redacted.
+  const leakedPathSnapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "05",
+      activeProjectId: "/Users/demo/eostage/mexico-city",
+      overviewMetrics: { min_mm_yr: -120.5, max_mm_yr: 5.0 },
+      resultMetrics: {
+        summary: "output at C:\\Users\\demo\\eostage\\mexico-city",
+      },
+    }),
+  );
+  const serialized = serializeInsarLiveContext(leakedPathSnapshot);
+  assert.ok(!serialized.includes("/Users/demo"), `POSIX path leaked: ${serialized}`);
+  assert.ok(!serialized.includes("C:\\\\Users\\\\demo"), `Windows path leaked: ${serialized}`);
+  assert.ok(serialized.includes("vel=[-120.5..5]mm/yr"), serialized);
+  assert.equal(validateInsarLiveContextSnapshot(leakedPathSnapshot).ok, true);
 });

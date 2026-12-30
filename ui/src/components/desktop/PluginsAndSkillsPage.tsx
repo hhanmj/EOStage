@@ -6868,11 +6868,11 @@ export function RuntimeToolsSettingsSection({
                           key={item.key}
                           className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5"
                         >
-                          <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="min-w-0 flex-1 overflow-hidden space-y-0.5">
                             <div className="text-xs text-sp-text-muted">{item.label}</div>
                             <code
                               data-testid={`conda-bootstrap-cmd-${item.key}`}
-                              className="block font-mono text-xs text-sp-text break-all"
+                              className="block font-mono text-xs text-sp-text whitespace-pre overflow-x-auto pb-0.5"
                             >
                               {item.cmd}
                             </code>

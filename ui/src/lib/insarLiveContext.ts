@@ -20,7 +20,10 @@
  * recent error keeps its `{module, error_code, message, occurred_at}` identity
  * encoded inside one bounded string rather than as a nested object.
  */
-import type { AgentInsarLiveContextSnapshot } from "./generated/v3-contracts";
+import type {
+  AgentInsarLiveContextSnapshot,
+  AgentInsarResultMetrics,
+} from "./generated/v3-contracts";
 
 export type { AgentInsarLiveContextSnapshot } from "./generated/v3-contracts";
 
@@ -83,13 +86,40 @@ export interface InsarCloudJobInput {
   deployment?: string | null;
 }
 
-/** Canonical quality identity copied from the Step 05 verdict. */
+/** Canonical quality identity and numeric diagnostics copied from Step 05 verdict. */
 export interface InsarModeQualityContextInput {
   status: string;
   base_mode: string;
   corrected_mode: string;
   verdict_id: string;
   reasons?: ReadonlyArray<{ code: string }>;
+  metrics?: {
+    stable_rms?: {
+      no_median_mm?: number | null;
+      corrected_median_mm?: number | null;
+    } | null;
+    dem_correlation?: {
+      no?: number | null;
+      corrected?: number | null;
+    } | null;
+    valid_pixels?: {
+      retention_ratio?: number | null;
+    } | null;
+    high_signal_retention?: {
+      retention_ratio?: number | null;
+    } | null;
+  } | null;
+}
+
+/** Optional scientific overview statistics encoded into existing v3 summary fields. */
+export interface InsarOverviewMetricsContextInput {
+  min_mm_yr?: number | null;
+  max_mm_yr?: number | null;
+  mean_mm_yr?: number | null;
+  p98_abs_mm_yr?: number | null;
+  sigma_mad_mm_yr?: number | null;
+  valid_pixels?: number | null;
+  min_spatial_coh?: number | null;
 }
 
 /** One captured diagnostic; the four fields are encoded into a bounded string. */
@@ -134,6 +164,10 @@ export interface InsarLiveContextInput {
   networkSummary?: string | null;
   pipelineStatus?: string | null;
   completedSteps?: readonly string[];
+  /** Safe non-path active InSAR project identifier (scrubbed and encoded in summary fields). */
+  activeProjectId?: string | null;
+  /** Real scientific velocity/coherence stats (encoded into existing v3 summary fields). */
+  overviewMetrics?: InsarOverviewMetricsContextInput | null;
   resultMetrics?: Readonly<Record<string, unknown>> | null;
   /** Canonical correction verdict shown by the UI; never inferred from status. */
   modeQuality?: InsarModeQualityContextInput | null;
@@ -200,7 +234,7 @@ interface InternalInversion {
   network_summary: string | null;
   pipeline_status: string;
   completed_steps: string[];
-  result_metrics: Record<string, unknown> | null;
+  result_metrics: AgentInsarResultMetrics | null;
 }
 
 interface InternalSnapshot {
@@ -228,7 +262,11 @@ const STAGE_BY_MODULE: Record<string, string> = {
   "05": "results_publish",
 };
 
-/** Allowed keys for `inversion.result_metrics`; everything else is dropped. */
+/**
+ * Strictly the 10 declared v3 schema keys on `AgentInsarResultMetrics`
+ * (`#[serde(deny_unknown_fields)]` on the Rust desktop contract).
+ * Never add undeclared keys here.
+ */
 const RESULT_METRIC_NUMBER_KEYS = [
   "rows",
   "cols",
@@ -239,6 +277,10 @@ const RESULT_METRIC_NUMBER_KEYS = [
   "steps_failed",
 ] as const;
 const RESULT_METRIC_STRING_KEYS = ["summary", "units", "stack"] as const;
+export const ALLOWED_RESULT_METRIC_KEYS: ReadonlySet<string> = new Set<string>([
+  ...RESULT_METRIC_NUMBER_KEYS,
+  ...RESULT_METRIC_STRING_KEYS,
+]);
 const MODE_QUALITY_MAX_REASON_CODES = 3;
 const MODE_QUALITY_REASON_CODE_MAX = 32;
 
@@ -304,14 +346,26 @@ export function buildInsarLiveContextSnapshot(
     },
     inversion: {
       stack_ready: Boolean(input.stackReady),
-      network_summary: optionalText(input.networkSummary, NETWORK_SUMMARY_MAX, flags),
+      network_summary: buildNetworkSummary(
+        input.networkSummary,
+        input.activeProjectId,
+        input.overviewMetrics,
+        input.modeQuality,
+        flags,
+      ),
       pipeline_status: text(
         input.pipelineStatus ?? "idle",
         MANDATORY_FIELD_MAX.pipeline_status,
         flags,
       ),
       completed_steps: buildCompletedSteps(input.completedSteps, flags),
-      result_metrics: buildResultMetrics(input.resultMetrics, input.modeQuality, flags),
+      result_metrics: buildResultMetrics(
+        input.resultMetrics,
+        input.modeQuality,
+        input.activeProjectId,
+        input.overviewMetrics,
+        flags,
+      ),
     },
     recent_errors: buildRecentErrors(input.recentErrors, flags),
     truncated: flags.truncated,
@@ -401,6 +455,14 @@ export function validateInsarLiveContextSnapshot(
     }
   }
 
+  if (snapshot.inversion?.result_metrics) {
+    for (const key of Object.keys(snapshot.inversion.result_metrics)) {
+      if (!ALLOWED_RESULT_METRIC_KEYS.has(key)) {
+        errors.push(`inversion.result_metrics contains undeclared v3 key: ${key}`);
+      }
+    }
+  }
+
   const serialized = serializeInsarLiveContext(snapshot);
   if (utf8ByteLength(serialized) > INSAR_LIVE_CONTEXT_MAX_BYTES) {
     errors.push("serialized snapshot exceeds the 6KB budget");
@@ -470,12 +532,108 @@ function buildCompletedSteps(
     .map((step) => text(step, COMPLETED_STEP_MAX, flags));
 }
 
+function fmtMetricNum(val: number | null | undefined, digits = 2): string | null {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  const fixed = val.toFixed(digits);
+  return fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+}
+
+function buildOverviewDigestParts(
+  overview: InsarOverviewMetricsContextInput | null | undefined,
+): string[] {
+  if (!overview) return [];
+  const parts: string[] = [];
+  const minStr = fmtMetricNum(overview.min_mm_yr, 1);
+  const maxStr = fmtMetricNum(overview.max_mm_yr, 1);
+  const meanStr = fmtMetricNum(overview.mean_mm_yr, 1);
+  const p98Str = fmtMetricNum(overview.p98_abs_mm_yr, 1);
+  const madStr = fmtMetricNum(overview.sigma_mad_mm_yr, 1);
+  const velSegs: string[] = [];
+  if (minStr !== null && maxStr !== null) velSegs.push(`${minStr}..${maxStr}`);
+  else if (minStr !== null) velSegs.push(`min=${minStr}`);
+  else if (maxStr !== null) velSegs.push(`max=${maxStr}`);
+  if (meanStr !== null) velSegs.push(`mean=${meanStr}`);
+  if (p98Str !== null) velSegs.push(`p98=${p98Str}`);
+  if (madStr !== null) velSegs.push(`mad=${madStr}`);
+  if (velSegs.length > 0) parts.push(`vel=[${velSegs.join(",")}]mm/yr`);
+  if (typeof overview.valid_pixels === "number" && Number.isFinite(overview.valid_pixels)) {
+    parts.push(`valid_px=${Math.round(overview.valid_pixels)}`);
+  }
+  const cohStr = fmtMetricNum(overview.min_spatial_coh, 2);
+  if (cohStr !== null) parts.push(`min_coh=${cohStr}`);
+  return parts;
+}
+
+function buildModeQualityMetricParts(
+  verdict: InsarModeQualityContextInput | null | undefined,
+): string[] {
+  const m = verdict?.metrics;
+  if (!m) return [];
+  const parts: string[] = [];
+  const rmsNo = fmtMetricNum(m.stable_rms?.no_median_mm, 2);
+  const rmsCorr = fmtMetricNum(m.stable_rms?.corrected_median_mm, 2);
+  if (rmsNo !== null && rmsCorr !== null) {
+    parts.push(`rms=${rmsNo}->${rmsCorr}mm`);
+  }
+  const demNo = fmtMetricNum(m.dem_correlation?.no, 2);
+  const demCorr = fmtMetricNum(m.dem_correlation?.corrected, 2);
+  if (demNo !== null && demCorr !== null) {
+    parts.push(`dem_r=${demNo}->${demCorr}`);
+  }
+  const validRet = m.valid_pixels?.retention_ratio;
+  if (typeof validRet === "number" && Number.isFinite(validRet)) {
+    parts.push(`valid_ret=${(validRet * 100).toFixed(1)}%`);
+  }
+  const sigRet = m.high_signal_retention?.retention_ratio;
+  if (typeof sigRet === "number" && Number.isFinite(sigRet)) {
+    parts.push(`sig_ret=${(sigRet * 100).toFixed(1)}%`);
+  }
+  return parts;
+}
+
+function formatSafeProjectSegment(
+  activeProjectId: string | null | undefined,
+  flags: TrimFlags,
+): string | null {
+  if (typeof activeProjectId !== "string" || !activeProjectId.trim()) return null;
+  const cleaned = text(activeProjectId, COMPLETED_STEP_MAX, flags);
+  if (!cleaned) return null;
+  return `proj=${cleaned}`;
+}
+
+function buildNetworkSummary(
+  rawNetworkSummary: string | null | undefined,
+  activeProjectId: string | null | undefined,
+  overview: InsarOverviewMetricsContextInput | null | undefined,
+  modeQuality: InsarModeQualityContextInput | null | undefined,
+  flags: TrimFlags,
+): string | null {
+  const digestParts: string[] = [];
+  const projSeg = formatSafeProjectSegment(activeProjectId, flags);
+  if (projSeg) digestParts.push(projSeg);
+  digestParts.push(...buildOverviewDigestParts(overview));
+  digestParts.push(...buildModeQualityMetricParts(modeQuality));
+  const cleanedBase =
+    rawNetworkSummary && rawNetworkSummary.trim()
+      ? text(rawNetworkSummary, NETWORK_SUMMARY_MAX, flags)
+      : "";
+  if (digestParts.length === 0) {
+    return cleanedBase || null;
+  }
+  const combined = cleanedBase
+    ? `${digestParts.join("; ")}; ${cleanedBase}`
+    : digestParts.join("; ");
+  return text(combined, NETWORK_SUMMARY_MAX, flags) || null;
+}
+
 function buildResultMetrics(
   metrics: Readonly<Record<string, unknown>> | null | undefined,
   modeQuality: InsarModeQualityContextInput | null | undefined,
+  activeProjectId: string | null | undefined,
+  overview: InsarOverviewMetricsContextInput | null | undefined,
   flags: TrimFlags,
-): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {};
+): AgentInsarResultMetrics | null {
+  const out: AgentInsarResultMetrics = {};
   if (metrics) {
     for (const key of RESULT_METRIC_NUMBER_KEYS) {
       if (!(key in metrics)) continue;
@@ -488,15 +646,36 @@ function buildResultMetrics(
       if (!(key in metrics)) continue;
       const value = metrics[key];
       if (typeof value === "string") {
-        out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+        const cleaned = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+        if (cleaned) out[key] = cleaned;
       }
     }
   }
+  const existingSummary = typeof out.summary === "string" && out.summary ? out.summary : null;
   if (modeQuality) {
     // Keep the complete canonical identity inside the existing whitelisted
-    // summary field.  This is additive at the wire-contract level: older
-    // snapshots simply omit it, while the backend preserves the string.
-    out.summary = formatModeQualitySummary(modeQuality, flags);
+    // summary field, appending resultMeta and compact numeric metrics only
+    // when they fit within the 240-char cap without clipping the verdict.
+    let combined = formatModeQualitySummary(modeQuality, flags);
+    const extraParts: string[] = [];
+    if (existingSummary) extraParts.push(existingSummary);
+    extraParts.push(...buildModeQualityMetricParts(modeQuality));
+    for (const part of extraParts) {
+      const candidate = `${combined};${part}`;
+      if (charLength(candidate) <= INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS) {
+        combined = candidate;
+      }
+    }
+    out.summary = text(combined, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+  } else {
+    const digestParts: string[] = [];
+    const projSeg = formatSafeProjectSegment(activeProjectId, flags);
+    if (projSeg) digestParts.push(projSeg);
+    if (existingSummary) digestParts.push(existingSummary);
+    digestParts.push(...buildOverviewDigestParts(overview));
+    if (digestParts.length > 0) {
+      out.summary = text(digestParts.join("; "), INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+    }
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -750,7 +929,7 @@ function emergencyTrim(snapshot: InternalSnapshot): void {
 }
 
 function asContract(snapshot: InternalSnapshot): AgentInsarLiveContextSnapshot {
-  return snapshot as unknown as AgentInsarLiveContextSnapshot;
+  return snapshot;
 }
 
 // ---------------------------------------------------------------------------

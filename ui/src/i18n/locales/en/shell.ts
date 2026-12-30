@@ -558,7 +558,7 @@ export const shell: Messages["shell"] = {
     routes: {
       agent: "Smart Search",
       workbench: "Map Workbench",
-      insar: "InSAR Processing",
+      insar: "InSAR Processing (Beta)",
       downloads: "Download Center",
       history: "All chats",
       plugins: "Plugins & Skills",

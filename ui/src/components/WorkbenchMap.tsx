@@ -241,7 +241,10 @@ function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boo
   return extractEditableSingleRingAoi(geometry) !== null;
 }
 import { TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
-import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  recommendedPlaceLabelModeForBasemap,
+  type PlaceLabelMode,
+} from "@/lib/mapPlaceLabels";
 import {
   isOpticalScene,
   MAP_ASC_COLOR,
@@ -2663,7 +2666,9 @@ function WorkbenchMapComponent({
     : requestedLayerKey;
   const layer = MAP_LAYERS[effectiveLayerKey];
   const providerCrs = layer.crs;
-  const [uncontrolledPlaceLabelMode, setUncontrolledPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const [uncontrolledPlaceLabelMode, setUncontrolledPlaceLabelMode] = useState<PlaceLabelMode>(
+    () => recommendedPlaceLabelModeForBasemap(effectiveLayerKey),
+  );
   const placeLabelMode = placeLabelModeProp ?? uncontrolledPlaceLabelMode;
   const setPlaceLabelMode = useCallback(
     (next: PlaceLabelMode) => {
@@ -2672,6 +2677,21 @@ function WorkbenchMapComponent({
     },
     [placeLabelModeProp, onPlaceLabelModeChange],
   );
+  const prevEffectiveLayerKeyRef = useRef<MapProviderKey>(effectiveLayerKey);
+  useEffect(() => {
+    const prevKey = prevEffectiveLayerKeyRef.current;
+    if (prevKey === effectiveLayerKey) return;
+    prevEffectiveLayerKeyRef.current = effectiveLayerKey;
+    if (placeLabelMode === "off") return;
+    const prevRec = recommendedPlaceLabelModeForBasemap(prevKey);
+    const nextRec = recommendedPlaceLabelModeForBasemap(effectiveLayerKey);
+    if (
+      nextRec !== prevRec &&
+      (placeLabelMode === prevRec || (nextRec !== "image" && placeLabelMode === "image"))
+    ) {
+      setPlaceLabelMode(nextRec);
+    }
+  }, [effectiveLayerKey, placeLabelMode, setPlaceLabelMode]);
   const [uncontrolledWorldBoundary, setUncontrolledWorldBoundary] = useState<boolean>(false);
   const worldBoundaryEnabled = worldBoundaryEnabledProp ?? uncontrolledWorldBoundary;
   const setWorldBoundaryEnabled = useCallback(
@@ -7142,6 +7162,17 @@ function WorkbenchMapComponent({
                       event.preventDefault();
                       event.stopPropagation();
                       if (locked || active) return;
+                      if (placeLabelMode !== "off") {
+                        const prevRecommended = recommendedPlaceLabelModeForBasemap(effectiveLayerKey);
+                        const nextRecommended = recommendedPlaceLabelModeForBasemap(provider.key);
+                        if (
+                          nextRecommended !== prevRecommended &&
+                          (placeLabelMode === prevRecommended ||
+                            (nextRecommended !== "image" && placeLabelMode === "image"))
+                        ) {
+                          setPlaceLabelMode(nextRecommended);
+                        }
+                      }
                       window.requestAnimationFrame(() => onLayerChange(provider.key));
                     }}
                     className={cn(

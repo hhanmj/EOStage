@@ -558,7 +558,7 @@ export const shell: Messages["shell"] = {
     routes: {
       agent: "スマート検索",
       workbench: "マップワークベンチ",
-      insar: "InSAR 処理",
+      insar: "InSAR 処理 (Beta)",
       downloads: "ダウンロードセンター",
       history: "すべてのチャット",
       plugins: "プラグインとスキル",

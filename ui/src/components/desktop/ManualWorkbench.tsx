@@ -2177,7 +2177,7 @@ export function ManualWorkbench({
           {!panelTogglesInTitlebar && (
             <div
               data-testid="manual-workbench-panel-toggles"
-              className="flex h-8 shrink-0 items-center justify-between border-b border-sp-line/70 bg-sp-canvas px-1.5"
+              className="flex h-8 shrink-0 items-center justify-between border-b border-sp-line/70 bg-sp-canvas px-2.5"
             >
               <button
                 type="button"
@@ -2235,7 +2235,7 @@ export function ManualWorkbench({
                 {columnLayout.collapsed.results && rightBadgeCount > 0 && (
                   <span
                     data-testid="workbench-right-panel-badge"
-                    className="pointer-events-none absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] font-mono text-xs font-semibold leading-[16px] text-center tabular-nums"
+                    className="pointer-events-none absolute -top-1 -right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] font-mono text-xs font-semibold leading-[16px] text-center tabular-nums shadow-xs"
                   >
                     {rightBadgeCount > 99 ? "99+" : rightBadgeCount}
                   </span>

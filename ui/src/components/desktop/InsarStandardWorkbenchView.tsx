@@ -35,6 +35,8 @@ import {
   type LocalSbasPreflightResponse,
   type LocalSbasStackInputs,
   type SbasNetworkPlan,
+  type StageQcReport,
+  type StageQcStatus,
 } from "@/shell/api/insarProject";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
@@ -111,6 +113,7 @@ export interface InsarStandardWorkbenchViewProps {
   onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
+  stageRecords?: ReadonlyArray<{ step: string; status: string; duration_ms?: number | null }>;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
   onTriggerLocalQcDiagnose?: () => void;
@@ -185,6 +188,7 @@ export function InsarStandardWorkbenchView({
   onChangeVelocityDisplay,
   logsTail,
   logsByStep,
+  stageRecords = [],
   onDiagnoseError,
   onInterpretResults,
   onTriggerLocalQcDiagnose,
@@ -211,12 +215,16 @@ export function InsarStandardWorkbenchView({
   const [assetExplorerOpen, setAssetExplorerOpen] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   );
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1080 : true,
+  );
 
   // [P2 #7] Auto-collapse Asset Explorer on live resize below 1024px so backdrop never traps viewport.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleResize = () => {
       setAssetExplorerOpen(window.innerWidth >= 1024);
+      setIsDesktopViewport(window.innerWidth >= 1080);
     };
     window.addEventListener("resize", handleResize);
     if (typeof window.matchMedia === "function") {
@@ -1263,19 +1271,115 @@ export function InsarStandardWorkbenchView({
     };
   }, [active, isCloudJobsNodeSelected, onCloudJobsNodeActiveChange]);
 
+  const effectiveQcReports = useMemo<StageQcReport[]>(() => {
+    if (!inspection) return [];
+    const byNode = new Map<string, StageQcReport>();
+    for (const rep of inspection.qc_reports) {
+      byNode.set(rep.node_id, rep);
+    }
+
+    const mapStageStatus = (raw: string): StageQcStatus | null => {
+      switch (raw) {
+        case "completed":
+          return "pass";
+        case "skipped_cached":
+          return "cached";
+        case "skipped_disabled":
+        case "skipped":
+          return "skipped";
+        case "failed":
+          return "block";
+        case "running":
+          return "running";
+        default:
+          return null;
+      }
+    };
+
+    const recipe = inspection.recipe;
+    const nodeLayerById = new Map(recipe.nodes.map((n) => [n.node_id, n.layer] as const));
+
+    for (const rec of stageRecords) {
+      const mapped = mapStageStatus(rec.status);
+      if (!mapped) continue;
+      const existing = byNode.get(rec.step);
+      const layer = existing?.layer ?? nodeLayerById.get(rec.step);
+      if (!layer) continue;
+      if (!existing || existing.status === "pending") {
+        byNode.set(rec.step, {
+          node_id: rec.step,
+          layer,
+          status: mapped,
+          stale_due_to_override: existing?.stale_due_to_override ?? false,
+          metrics: existing?.metrics ?? {},
+          warnings: existing?.warnings ?? [],
+          info_notes: existing?.info_notes,
+          blocking_error: existing?.blocking_error ?? null,
+          evidence_paths: existing?.evidence_paths ?? [],
+          duration_ms: rec.duration_ms ?? existing?.duration_ms ?? null,
+          fingerprint: existing?.fingerprint ?? null,
+        });
+      }
+    }
+
+    const isLocalBurst = inspection.manifest.active_recipe_id === "sop_01_local_dinsar";
+    const isPlanned =
+      !isLocalBurst &&
+      inspection.manifest.active_recipe_id !== "sop_02_local_sbas" &&
+      recipe.engine_support_state === "planned_l2";
+    const linkedWs =
+      inspection.manifest.linked_mintpy_workspace_dir?.trim() || workspaceDir?.trim() || "";
+    const postQc = byNode.get("post_process");
+    const hasCompletedMintpyState =
+      Boolean(linkedWs) &&
+      (hasResults ||
+        pipelineState === "completed" ||
+        postQc?.status === "pass" ||
+        postQc?.status === "warn" ||
+        postQc?.status === "cached");
+
+    if (hasCompletedMintpyState && !isPlanned && !isLocalBurst) {
+      for (const node of recipe.nodes) {
+        const existing = byNode.get(node.node_id);
+        if (!existing || existing.status === "pending") {
+          const hydratedStatus: StageQcStatus =
+            node.node_id === "post_process" ? "pass" : "cached";
+          byNode.set(node.node_id, {
+            node_id: node.node_id,
+            layer: existing?.layer ?? node.layer,
+            status: hydratedStatus,
+            stale_due_to_override: existing?.stale_due_to_override ?? false,
+            metrics: {
+              ...(existing?.metrics ?? {}),
+              external_linked: true,
+            },
+            warnings: existing?.warnings ?? [],
+            info_notes: existing?.info_notes ?? [t("panels.insarPipeline.statusExternalCompleted")],
+            blocking_error: existing?.blocking_error ?? null,
+            evidence_paths: existing?.evidence_paths ?? [],
+            duration_ms: existing?.duration_ms ?? null,
+            fingerprint: existing?.fingerprint ?? null,
+          });
+        }
+      }
+    }
+
+    return Array.from(byNode.values());
+  }, [hasResults, inspection, pipelineState, stageRecords, t, workspaceDir]);
+
   const staleNodeIds = useMemo(() => {
     if (!activeRecipe || !inspection) return new Set<string>();
     return computePipelineNodeStaleSet(
       activeRecipe,
       inspection.manifest.param_overrides,
-      inspection.qc_reports,
+      effectiveQcReports,
     );
-  }, [activeRecipe, inspection]);
+  }, [activeRecipe, effectiveQcReports, inspection]);
 
   const activeQcReport = useMemo(() => {
-    if (!inspection || !activeNode) return null;
-    return inspection.qc_reports.find((r) => r.node_id === activeNode.node_id) ?? null;
-  }, [activeNode, inspection]);
+    if (!activeNode) return null;
+    return effectiveQcReports.find((r) => r.node_id === activeNode.node_id) ?? null;
+  }, [activeNode, effectiveQcReports]);
 
   // STRICTLY bound to manifest.linked_manifest_id — never silently fall back to availableStacks[0].
   const linkedStack = useMemo(() => {
@@ -1675,7 +1779,7 @@ export function InsarStandardWorkbenchView({
         recipe={activeRecipe}
         activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
         onSelectL2Engine={(eng) => void handleSelectL2Engine(eng)}
-        qcReports={inspection?.qc_reports ?? []}
+        qcReports={effectiveQcReports}
         staleNodeIds={staleNodeIds}
         selectedNodeId={activeNode?.node_id ?? null}
         onSelectNode={(nid) => setSelectedNodeId(nid)}
@@ -1927,6 +2031,7 @@ export function InsarStandardWorkbenchView({
           )}
         >
           <InsarSyncedViewport
+            active={active && (isDesktopViewport || mobilePane === "viewport")}
             activeNodeId={activeNode?.node_id ?? null}
             activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
             localBurstQcReport={localBurstCoregQc}
@@ -1937,6 +2042,7 @@ export function InsarStandardWorkbenchView({
             runs={inspection?.manifest.runs ?? []}
             selectedCompareRunIds={selectedCompareRunIds}
             scenes={scenes}
+            projectAoiBbox={inspection?.manifest.aoi_summary?.bbox_wgs84 ?? null}
             pairingNetwork={pairingNetwork}
             linkedStack={linkedStack}
             linkedWorkspaceDir={inspection?.manifest.linked_mintpy_workspace_dir ?? null}

@@ -1875,7 +1875,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             <span
               data-testid={`gis-layer-origin-badge-${layer.id}`}
               className={cn(
-                "shrink-0 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+                "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-1.5 py-0.5 text-xs font-medium leading-[1.35]",
                 originBadgeToneClass(layer.origin),
               )}
             >
@@ -2544,7 +2544,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         </div>
       )}
 
-      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-1.5">
         {groupedEntries.length === 0 ? (
           <p
             data-testid="gis-layer-empty-state"

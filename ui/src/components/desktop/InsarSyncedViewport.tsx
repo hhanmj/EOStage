@@ -104,6 +104,7 @@ export interface InsarVelocityDisplayPatch {
 }
 
 export interface InsarSyncedViewportProps {
+  active?: boolean;
   activeNodeId: string | null;
   activeRecipeId?: InsarSopRecipeId | null;
   localBurstQcReport?: StageQcReport | null;
@@ -114,6 +115,7 @@ export interface InsarSyncedViewportProps {
   runs: readonly InsarProjectRunEntry[];
   selectedCompareRunIds: readonly string[];
   scenes: readonly SceneRow[];
+  projectAoiBbox?: readonly number[] | null;
   pairingNetwork: InsarBaselineNetwork | null;
   linkedStack: IfgStackSummary | null;
   linkedWorkspaceDir?: string | null;
@@ -167,6 +169,7 @@ export interface InsarSyncedViewportProps {
  * sanitized InsarLogDrawer at the bottom.
  */
 export function InsarSyncedViewport({
+  active = true,
   activeNodeId,
   activeRecipeId = null,
   localBurstQcReport = null,
@@ -177,6 +180,7 @@ export function InsarSyncedViewport({
   runs,
   selectedCompareRunIds,
   scenes,
+  projectAoiBbox = null,
   pairingNetwork,
   linkedStack,
   linkedWorkspaceDir = null,
@@ -825,15 +829,19 @@ export function InsarSyncedViewport({
               <ArrowRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             </button>
           </div>
-          <div className="flex-1 min-h-0 overflow-hidden p-3">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden p-3">
             {l1View === "map" ? (
               <InsarMapPreview
-                active={true}
+                active={active && l1View === "map"}
+                className="flex-1 h-full min-h-[340px]"
                 scenes={scenes}
+                aoiBbox={projectAoiBbox}
+                referenceLat={referenceLat}
+                referenceLon={referenceLon}
                 testId="insar-viewport-footprint-map"
               />
             ) : pairingNetwork ? (
-              <div className="h-full overflow-y-auto">
+              <div className="flex-1 min-h-0 overflow-y-auto">
                 <InsarBaselineNetworkChart network={pairingNetwork} framed={false} />
               </div>
             ) : (

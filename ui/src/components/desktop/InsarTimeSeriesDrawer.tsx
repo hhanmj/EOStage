@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 import {
   MINTPY_PLOT_COLORS,
   PINNED_SERIES_COLORS,
+  computeNiceTimeSeriesTicks,
+  formatNiceTickLabel,
   formatPixelSeriesTsv,
   selectTimeSeriesXAxisLabelIndexes,
   type PinnedPixelSeriesInput,
@@ -268,11 +270,9 @@ export function InsarTimeSeriesDrawer({
       }
     }
     const allY = [...series.valuesMm, ...fittedSeries, ...pinnedYValues, 0];
-    let minY = Math.min(...allY);
-    let maxY = Math.max(...allY);
-    const pad = Math.abs(maxY - minY) < 1e-6 ? 5 : (maxY - minY) * 0.12;
-    minY -= pad;
-    maxY += pad;
+    const niceAxis = computeNiceTimeSeriesTicks(Math.min(...allY), Math.max(...allY), 5);
+    const minY = niceAxis.min;
+    const maxY = niceAxis.max;
     const midY = (minY + maxY) / 2;
     const innerW = chartWidth - PAD_L - PAD_R;
     const innerH = CHART_H - PAD_T - PAD_B;
@@ -286,6 +286,11 @@ export function InsarTimeSeriesDrawer({
           ? PAD_L + ((xs[i] - xs[0]) / xSpan) * innerW
           : PAD_L + (i / (n - 1)) * innerW;
     const mapY = (v: number) => PAD_T + ((maxY - v) / (maxY - minY)) * innerH;
+    const yTicks = niceAxis.ticks.map((val) => ({
+      valueMm: val,
+      y: mapY(val),
+      label: formatNiceTickLabel(val, niceAxis.step),
+    }));
     const points = series.valuesMm.map((v, i) => {
       const fitV = fittedSeries[i] ?? v;
       const rawV = series.reReferenced
@@ -329,7 +334,7 @@ export function InsarTimeSeriesDrawer({
     const polyPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
     const trendPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.trendY.toFixed(1)}`).join(" ");
     const xLabelIndexes = new Set(
-      selectTimeSeriesXAxisLabelIndexes(points, { minGapPx: 60, maxLabels: 6 }),
+      selectTimeSeriesXAxisLabelIndexes(points, { minGapPx: 76, maxLabels: 6 }),
     );
     return {
       points,
@@ -337,6 +342,7 @@ export function InsarTimeSeriesDrawer({
       trendPath,
       pinnedPolylines,
       xLabelIndexes,
+      yTicks,
       minY,
       midY,
       maxY,
@@ -556,10 +562,10 @@ export function InsarTimeSeriesDrawer({
         <div className="flex flex-col justify-between gap-2.5">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
-              <span className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiLosVelocity")}</span>
+              <span className="text-xs text-sp-text-muted whitespace-nowrap">{t("panels.hyp3.kpiLosVelocity")}</span>
               <span
                 data-testid="insar-ts-drawer-velocity"
-                className="flex items-center gap-1 font-mono text-xs font-semibold tabular-nums text-sp-text"
+                className="flex items-center gap-1 font-mono text-xs font-semibold tabular-nums text-sp-text whitespace-nowrap shrink-0"
               >
                 {effectiveVelocity != null ? (
                   <>
@@ -722,69 +728,34 @@ export function InsarTimeSeriesDrawer({
                   aria-label={t("panels.hyp3.tsDrawerChartAria")}
                   onMouseLeave={() => setHoverIdx(null)}
                 >
-                  <line
-                    x1={PAD_L}
-                    x2={chartWidth - PAD_R}
-                    y1={PAD_T}
-                    y2={PAD_T}
-                    stroke={MINTPY_PLOT_COLORS.grid}
-                    strokeWidth={1}
-                  />
-                  <line
-                    x1={PAD_L}
-                    x2={chartWidth - PAD_R}
-                    y1={geometry.midYCoord}
-                    y2={geometry.midYCoord}
-                    stroke={MINTPY_PLOT_COLORS.grid}
-                    strokeDasharray="2,4"
-                    strokeWidth={1}
-                  />
-                  <line
-                    x1={PAD_L}
-                    x2={chartWidth - PAD_R}
-                    y1={CHART_H - PAD_B}
-                    y2={CHART_H - PAD_B}
-                    stroke={MINTPY_PLOT_COLORS.grid}
-                    strokeWidth={1}
-                  />
-                  {geometry.zeroY >= PAD_T && geometry.zeroY <= CHART_H - PAD_B && (
-                    <line
-                      x1={PAD_L}
-                      x2={chartWidth - PAD_R}
-                      y1={geometry.zeroY}
-                      y2={geometry.zeroY}
-                      stroke={MINTPY_PLOT_COLORS.zeroLine}
-                      strokeDasharray="3,3"
-                      strokeWidth={1}
-                    />
-                  )}
-                  <text
-                    x={PAD_L - 6}
-                    y={PAD_T + 4}
-                    textAnchor="end"
-                    fontSize={11}
-                    fill={MINTPY_PLOT_COLORS.axis}
-                  >
-                    {geometry.maxY.toFixed(1)}
-                  </text>
-                  <text
-                    x={PAD_L - 6}
-                    y={geometry.midYCoord + 4}
-                    textAnchor="end"
-                    fontSize={11}
-                    fill={MINTPY_PLOT_COLORS.axis}
-                  >
-                    {geometry.midY.toFixed(1)}
-                  </text>
-                  <text
-                    x={PAD_L - 6}
-                    y={CHART_H - PAD_B + 3}
-                    textAnchor="end"
-                    fontSize={11}
-                    fill={MINTPY_PLOT_COLORS.axis}
-                  >
-                    {geometry.minY.toFixed(1)}
-                  </text>
+                  {geometry.yTicks.map((tick) => {
+                    const isZero = Math.abs(tick.valueMm) < 1e-9;
+                    const isEdge =
+                      Math.abs(tick.y - PAD_T) < 1 || Math.abs(tick.y - (CHART_H - PAD_B)) < 1;
+                    return (
+                      <g key={`ytick-${tick.valueMm}`}>
+                        <line
+                          x1={PAD_L}
+                          x2={chartWidth - PAD_R}
+                          y1={tick.y}
+                          y2={tick.y}
+                          stroke={isZero ? MINTPY_PLOT_COLORS.zeroLine : MINTPY_PLOT_COLORS.grid}
+                          strokeDasharray={isZero ? "3,3" : isEdge ? undefined : "2,4"}
+                          strokeWidth={1}
+                        />
+                        <text
+                          data-testid="insar-ts-drawer-ytick"
+                          x={PAD_L - 6}
+                          y={tick.y + 4}
+                          textAnchor="end"
+                          fontSize={11}
+                          fill={MINTPY_PLOT_COLORS.axis}
+                        >
+                          {tick.label}
+                        </text>
+                      </g>
+                    );
+                  })}
 
                   {geometry.pinnedPolylines.map((pin) => (
                     <polyline
@@ -857,18 +828,22 @@ export function InsarTimeSeriesDrawer({
                 </svg>
               </div>
 
-              {activeHover && (
-                <div
-                  data-testid="insar-ts-drawer-tooltip"
-                  className="mt-1 flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
-                >
-                  <span>{formatShortDate(activeHover.date)}</span>
-                  <span className="font-semibold text-sp-text">
-                    {activeHover.valueMm >= 0 ? "+" : ""}
-                    {activeHover.valueMm.toFixed(2)} mm
-                  </span>
-                </div>
-              )}
+              <div
+                data-testid={activeHover ? "insar-ts-drawer-tooltip" : "insar-ts-drawer-tooltip-slot"}
+                className="mt-1 flex h-5 items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
+              >
+                {activeHover ? (
+                  <>
+                    <span>{formatShortDate(activeHover.date)}</span>
+                    <span className="font-semibold text-sp-text">
+                      {activeHover.valueMm >= 0 ? "+" : ""}
+                      {activeHover.valueMm.toFixed(2)} mm
+                    </span>
+                  </>
+                ) : (
+                  <span aria-hidden="true" />
+                )}
+              </div>
 
               {showDataTable && (
                 <div

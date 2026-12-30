@@ -65,6 +65,49 @@ export interface Hyp3JobsPanelProps {
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
 
+function extractSortablePairKey(tracked: Hyp3TrackedJob): string | null {
+  for (const file of tracked.job.files ?? []) {
+    const parsed = extractPairDatesFromFilename(file.filename);
+    if (parsed) {
+      return `${parsed.refDate}_${parsed.secDate}`;
+    }
+  }
+  const granules = (tracked.job.job_parameters as { granules?: unknown } | undefined)?.granules;
+  if (Array.isArray(granules) && granules.length >= 2) {
+    const joined = granules.filter((g): g is string => typeof g === "string").join("_");
+    const parsed = extractPairDatesFromFilename(joined);
+    if (parsed) {
+      return `${parsed.refDate}_${parsed.secDate}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministic chronological ordering for HyP3 jobs:
+ * 1. When both jobs have SAR pair dates, sort by refDate then secDate ascending
+ *    so interferogram pairs read chronologically from earliest to latest.
+ * 2. Otherwise fall back to request_time descending (newest first), then job_id.
+ */
+export function compareHyp3TrackedJobsChronologically(
+  a: Hyp3TrackedJob,
+  b: Hyp3TrackedJob,
+): number {
+  const pairA = extractSortablePairKey(a);
+  const pairB = extractSortablePairKey(b);
+  if (pairA && pairB && pairA !== pairB) {
+    return pairA.localeCompare(pairB);
+  }
+  if (pairA && !pairB) return -1;
+  if (!pairA && pairB) return 1;
+  const reqA = a.job.request_time ?? "";
+  const reqB = b.job.request_time ?? "";
+  if (reqA !== reqB) {
+    return reqB.localeCompare(reqA);
+  }
+  return a.job.job_id.localeCompare(b.job.job_id);
+}
+
 function mergeTrackedJobs(
   existing: readonly Hyp3TrackedJob[],
   incoming: readonly Hyp3TrackedJob[],
@@ -573,7 +616,23 @@ export function Hyp3JobsPanel({
       }
       map.set(name, existing);
     }
-    return Array.from(map.values());
+    const groups = Array.from(map.values());
+    for (const group of groups) {
+      group.items.sort(compareHyp3TrackedJobsChronologically);
+    }
+    groups.sort((a, b) => {
+      const latestA = a.items.reduce(
+        (acc, it) => ((it.job.request_time ?? "") > acc ? (it.job.request_time ?? "") : acc),
+        "",
+      );
+      const latestB = b.items.reduce(
+        (acc, it) => ((it.job.request_time ?? "") > acc ? (it.job.request_time ?? "") : acc),
+        "",
+      );
+      if (latestA !== latestB) return latestB.localeCompare(latestA);
+      return a.name.localeCompare(b.name);
+    });
+    return groups;
   }, [filteredJobs]);
 
   const statusLabel = (status: Hyp3StatusCode) => {
@@ -1043,7 +1102,7 @@ export function Hyp3JobsPanel({
                                           )}
 
                                           <span
-                                            className="font-mono text-[12px] font-medium text-sp-text truncate min-w-0 max-w-[320px]"
+                                            className="font-mono text-[12px] font-medium text-sp-text truncate min-w-[200px] flex-1"
                                             title={`${file.filename} · ID: ${job.job_id}`}
                                           >
                                             {file.filename}
