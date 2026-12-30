@@ -813,8 +813,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 );
               }
               const tier = detectNisarSceneReleaseTier(scene) ?? metaDisplay.tier;
+              const secondaryBadges: React.ReactNode[] = [];
               if (tier) {
-                secondaryItems.push(
+                secondaryBadges.push(
                   <span
                     key="tier"
                     data-testid="row-nisar-tier-badge"
@@ -835,7 +836,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 );
               }
               if (swotScaleBadge) {
-                secondaryItems.push(swotScaleBadge);
+                secondaryBadges.push(swotScaleBadge);
               }
 
               return (
@@ -868,8 +869,24 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                       )}
                     </div>
                   )}
-                  {secondaryItems.length > 0 &&
-                    renderDotSeparated(secondaryItems, "row-meta-sar-secondary")}
+                  {(secondaryItems.length > 0 || secondaryBadges.length > 0) && (
+                    <div
+                      data-testid="row-meta-sar-secondary"
+                      className="flex flex-wrap items-center gap-1.5 text-xs leading-5 text-sp-text-muted"
+                    >
+                      {secondaryItems.map((item, idx) => (
+                        <span key={idx} className="inline-flex items-center gap-x-1.5">
+                          {idx > 0 && (
+                            <span aria-hidden="true" className="select-none text-sp-text-muted/60">
+                              ·
+                            </span>
+                          )}
+                          {item}
+                        </span>
+                      ))}
+                      {secondaryBadges}
+                    </div>
+                  )}
                 </div>
               );
             }

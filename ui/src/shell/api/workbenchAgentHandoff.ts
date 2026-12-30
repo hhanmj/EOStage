@@ -6,7 +6,9 @@
  * Agent session; this snapshot only owns the pending chip and reverse-sync data.
  */
 
-import type { Bbox, SceneRow } from "../../lib/bridge.ts";
+import type { Bbox, Json, SceneRow } from "../../lib/bridge.ts";
+import { deriveWrappedAoiEnvelope } from "../../lib/antimeridian.ts";
+import { getMultiSourceBatchColor } from "../../lib/resultBatchViewStateStore.ts";
 import type { RowTaskState } from "./types.ts";
 
 export interface WorkbenchHandoffSnapshot {
@@ -15,6 +17,8 @@ export interface WorkbenchHandoffSnapshot {
   sourceBatchId: string;
   /** Detached Agent-session batch identity, present after backend import. */
   importedBatchId?: string;
+  /** All detached Agent-session batch identities when multiple batches are imported together. */
+  importedBatchIds?: string[];
   sourceId: string;
   sourceLabel: string;
   totalCount: number;
@@ -33,6 +37,8 @@ export interface ManualWorkbenchHandoffAvailability {
   loadedCount: number;
   totalCount: number;
   selectedCount: number;
+  /** Context-aware display mode computed for the composer reference button. */
+  referenceMode?: SmartWorkbenchReferenceMode;
 }
 
 export interface CreateWorkbenchHandoffInput {
@@ -1058,4 +1064,513 @@ export function inferSearchParamsFromSyncedScenes(
     startDate: minDate,
     endDate: maxDate,
   };
+}
+
+/**
+ * Complete left-panel search filter snapshot captured per multi-source batch
+ * so switching capsules restores all user-configured parameters cleanly.
+ */
+export interface WorkbenchBatchFilterSnapshot {
+  platforms: string[];
+  productType: string;
+  nisarProductLevel?: string | null;
+  polarizations: string[];
+  beamModes: string[];
+  lookDirection: string | null;
+  orbitDirection: string;
+  relativeOrbit: string;
+  path: string;
+  frame: string;
+  startDate: string | null;
+  endDate: string | null;
+  opticalDraft?: Record<string, unknown> | null;
+}
+
+/**
+ * A single dataset batch preserved inside Manual Map Workbench's multi-source state
+ * (e.g. after syncing 2+ heterogeneous batches from an Agent conversation).
+ */
+export interface WorkbenchMultiSourceBatch {
+  batchId: string;
+  resourceId: string;
+  sourceLabel: string;
+  revision: number;
+  scenes: SceneRow[];
+  totalCount: number;
+  rowStates: Map<string, RowTaskState>;
+  visible: boolean;
+  color: string;
+  searchParams: {
+    productType: string | null;
+    nisarProductLevel: string | null;
+    startDate: string | null;
+    endDate: string | null;
+  };
+  /** Optional full left-panel form draft preserved across capsule switches. */
+  filterSnapshot?: WorkbenchBatchFilterSnapshot;
+  fromAgentSessionId?: string | null;
+  updatedAtMs: number;
+}
+
+/**
+ * Lightweight batch entry for resolving N-batch reverse sync without losing any
+ * non-empty dataset from the Agent session.
+ */
+export interface AgentReverseSyncBatchCandidate {
+  batchId: string;
+  resourceId: string | null;
+  revision: number;
+  scenes: SceneRow[];
+  rowStates?: Map<string, RowTaskState>;
+  totalCount?: number;
+  sourceLabel?: string | null;
+  updatedAtMs?: number;
+}
+
+/**
+ * Resolves ALL effective batches for `Agent -> 同步到地图工作台` handoff.
+ * Filters out empty 0-scene placeholder batches whenever at least one non-empty
+ * batch exists (matching Agent split-screen counts), normalizes resource IDs,
+ * infers per-batch search parameters, and assigns deterministic colors from the
+ * shared `MULTI_SOURCE_BATCH_COLORS` SSOT palette.
+ */
+export function resolveAllAgentReverseSyncBatches(input: {
+  sessionId: string | null;
+  batches: readonly AgentReverseSyncBatchCandidate[];
+  targetBatchId?: string | null;
+  activeBatchFilter?: "all" | string | null;
+  registeredIds?: ReadonlySet<string>;
+  resolveShortLabel?: (batch: AgentReverseSyncBatchCandidate, normalizedResourceId: string) => string;
+  fallbackResourceId?: string;
+}): {
+  batches: WorkbenchMultiSourceBatch[];
+  activeBatchId: string | null;
+} {
+  const {
+    sessionId,
+    batches,
+    targetBatchId,
+    activeBatchFilter,
+    registeredIds,
+    resolveShortLabel,
+    fallbackResourceId = "science.sentinel-1.standard.v1",
+  } = input;
+
+  const withId = batches.filter((b) => Boolean(b.batchId && b.batchId.trim().length > 0));
+  if (withId.length === 0) {
+    return { batches: [], activeBatchId: null };
+  }
+
+  const nonEmpty = withId.filter((b) => b.scenes.length > 0 || (b.totalCount ?? 0) > 0);
+  const effective = nonEmpty.length > 0 ? nonEmpty : withId;
+
+  // Deduplicate by batchId (preserving distinct NISAR product levels, distinct GEE sub-assets,
+  // and distinct independent search batches that share a coarse workbench resourceId).
+  const deduped = new Map<string, { candidate: AgentReverseSyncBatchCandidate; normalizedResourceId: string }>();
+  for (const candidate of effective) {
+    const cleanBatchId = candidate.batchId.trim();
+    const normalizedResourceId =
+      normalizeReverseSyncResourceId(candidate.resourceId, candidate.scenes, registeredIds) ??
+      (candidate.resourceId?.trim() || fallbackResourceId);
+    const prev = deduped.get(cleanBatchId);
+    if (
+      !prev ||
+      candidate.revision > prev.candidate.revision ||
+      (candidate.updatedAtMs ?? 0) >= (prev.candidate.updatedAtMs ?? 0)
+    ) {
+      deduped.set(cleanBatchId, { candidate, normalizedResourceId });
+    }
+  }
+
+  const resolved: WorkbenchMultiSourceBatch[] = [];
+  let idx = 0;
+  for (const { candidate, normalizedResourceId } of deduped.values()) {
+    const clonedScenes = candidate.scenes.map(cloneSceneRow);
+    const totalCount = Math.max(
+      typeof candidate.totalCount === "number" && Number.isFinite(candidate.totalCount)
+        ? Math.floor(candidate.totalCount)
+        : clonedScenes.length,
+      clonedScenes.length
+    );
+    const sourceLabel =
+      resolveShortLabel?.(candidate, normalizedResourceId) ||
+      candidate.sourceLabel?.trim() ||
+      normalizedResourceId;
+    resolved.push({
+      batchId: candidate.batchId.trim(),
+      resourceId: normalizedResourceId,
+      sourceLabel,
+      revision:
+        typeof candidate.revision === "number" && Number.isFinite(candidate.revision)
+          ? candidate.revision
+          : 0,
+      scenes: clonedScenes,
+      totalCount,
+      rowStates: new Map<string, RowTaskState>(candidate.rowStates ?? []),
+      visible: true,
+      color: getMultiSourceBatchColor(idx),
+      searchParams: inferSearchParamsFromSyncedScenes(normalizedResourceId, clonedScenes),
+      fromAgentSessionId: sessionId,
+      updatedAtMs: candidate.updatedAtMs ?? Date.now(),
+    });
+    idx += 1;
+  }
+
+  const preferredId =
+    (targetBatchId && resolved.some((b) => b.batchId === targetBatchId) ? targetBatchId : null) ??
+    (activeBatchFilter && activeBatchFilter !== "all" && resolved.some((b) => b.batchId === activeBatchFilter)
+      ? activeBatchFilter
+      : null) ??
+    resolved[resolved.length - 1]?.batchId ??
+    null;
+
+  return { batches: resolved, activeBatchId: preferredId };
+}
+
+function splitAntimeridianBbox(bbox: Bbox | null | undefined): Bbox[] {
+  const c = cloneBbox(bbox);
+  if (!c) return [];
+  if (c.west <= c.east) return [c];
+  // Antimeridian-crossing bbox (`west > east`): split into east-of-date-line & west-of-date-line windows.
+  return [
+    { west: c.west, south: c.south, east: 180, north: c.north, crs: "EPSG:4326" },
+    { west: -180, south: c.south, east: c.east, north: c.north, crs: "EPSG:4326" },
+  ];
+}
+
+function envelopeWindowsForRegion(
+  bbox: Bbox | null | undefined,
+  geometry: Record<string, unknown> | null | undefined
+): readonly Bbox[] {
+  const polygon = normalizeReverseSyncPolygonGeometry(geometry, null);
+  if (polygon) {
+    try {
+      const wrapped = deriveWrappedAoiEnvelope(polygon as Json);
+      if (wrapped && wrapped.requestWindows.length > 0) {
+        return wrapped.requestWindows;
+      }
+    } catch {
+      // Fall through to bbox splitting when geometry cannot be unwrapped.
+    }
+  }
+  return splitAntimeridianBbox(bbox);
+}
+
+/** Returns true when two EPSG:4326 bounding boxes overlap or touch (antimeridian-safe). */
+export function bboxesIntersect(
+  a: Bbox | null | undefined,
+  b: Bbox | null | undefined
+): boolean {
+  const wa = splitAntimeridianBbox(a);
+  const wb = splitAntimeridianBbox(b);
+  if (wa.length === 0 || wb.length === 0) return false;
+  for (const ca of wa) {
+    for (const cb of wb) {
+      if (!(ca.east < cb.west || ca.west > cb.east || ca.north < cb.south || ca.south > cb.north)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+type Ring2D = Array<[number, number]>;
+
+function extractOuterRings(geometry: Record<string, unknown> | null | undefined): Ring2D[] {
+  const poly = normalizeReverseSyncPolygonGeometry(geometry, null);
+  if (!poly) return [];
+  const toRing = (raw: unknown): Ring2D | null => {
+    if (!Array.isArray(raw) || raw.length < 3) return null;
+    const pts: Ring2D = [];
+    for (const item of raw) {
+      if (
+        Array.isArray(item) &&
+        item.length >= 2 &&
+        typeof item[0] === "number" &&
+        typeof item[1] === "number" &&
+        Number.isFinite(item[0]) &&
+        Number.isFinite(item[1])
+      ) {
+        pts.push([item[0], item[1]]);
+      }
+    }
+    return pts.length >= 3 ? pts : null;
+  };
+  const out: Ring2D[] = [];
+  if (poly.type === "Polygon" && Array.isArray(poly.coordinates)) {
+    const outer = toRing(poly.coordinates[0]);
+    if (outer) out.push(outer);
+  } else if (poly.type === "MultiPolygon" && Array.isArray(poly.coordinates)) {
+    for (const sub of poly.coordinates) {
+      if (Array.isArray(sub)) {
+        const outer = toRing(sub[0]);
+        if (outer) out.push(outer);
+      }
+    }
+  }
+  return out;
+}
+
+function pointInRing(pt: [number, number], ring: Ring2D): boolean {
+  const [x, y] = pt;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersect =
+      yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || Number.EPSILON) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function orient2d(a: [number, number], b: [number, number], c: [number, number]): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+function onSegment(a: [number, number], b: [number, number], p: [number, number]): boolean {
+  return (
+    Math.min(a[0], b[0]) - 1e-12 <= p[0] &&
+    p[0] <= Math.max(a[0], b[0]) + 1e-12 &&
+    Math.min(a[1], b[1]) - 1e-12 <= p[1] &&
+    p[1] <= Math.max(a[1], b[1]) + 1e-12
+  );
+}
+
+function segmentsIntersect(
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+  d: [number, number]
+): boolean {
+  const o1 = orient2d(a, b, c);
+  const o2 = orient2d(a, b, d);
+  const o3 = orient2d(c, d, a);
+  const o4 = orient2d(c, d, b);
+  if ((o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) && (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0)) {
+    return true;
+  }
+  if (Math.abs(o1) <= 1e-12 && onSegment(a, b, c)) return true;
+  if (Math.abs(o2) <= 1e-12 && onSegment(a, b, d)) return true;
+  if (Math.abs(o3) <= 1e-12 && onSegment(c, d, a)) return true;
+  if (Math.abs(o4) <= 1e-12 && onSegment(c, d, b)) return true;
+  return false;
+}
+
+function ringsIntersect(ra: Ring2D, rb: Ring2D): boolean {
+  for (let i = 0; i < ra.length; i++) {
+    const a1 = ra[i];
+    const a2 = ra[(i + 1) % ra.length];
+    for (let j = 0; j < rb.length; j++) {
+      const b1 = rb[j];
+      const b2 = rb[(j + 1) % rb.length];
+      if (segmentsIntersect(a1, a2, b1, b2)) return true;
+    }
+  }
+  if (pointInRing(ra[0], rb) || pointInRing(rb[0], ra)) return true;
+  return false;
+}
+
+/**
+ * Antimeridian-safe spatial overlap check between two regions using wrapped
+ * envelope windows and (for non-wrapping polygons) 2D polygon intersection.
+ */
+export function geometriesOrBboxesIntersect(
+  aBbox: Bbox | null | undefined,
+  aGeometry: Record<string, unknown> | null | undefined,
+  bBbox: Bbox | null | undefined,
+  bGeometry: Record<string, unknown> | null | undefined
+): boolean {
+  const wa = envelopeWindowsForRegion(aBbox, aGeometry);
+  const wb = envelopeWindowsForRegion(bBbox, bGeometry);
+  if (wa.length === 0 || wb.length === 0) return false;
+  let windowOverlap = false;
+  for (const ca of wa) {
+    for (const cb of wb) {
+      if (!(ca.east < cb.west || ca.west > cb.east || ca.north < cb.south || ca.south > cb.north)) {
+        windowOverlap = true;
+        break;
+      }
+    }
+    if (windowOverlap) break;
+  }
+  if (!windowOverlap) return false;
+  // Refine diagonal bbox corner false-positives when both polygons are non-wrapping.
+  if (wa.length === 1 && wb.length === 1 && aGeometry && bGeometry) {
+    const ringsA = extractOuterRings(aGeometry);
+    const ringsB = extractOuterRings(bGeometry);
+    if (ringsA.length > 0 && ringsB.length > 0) {
+      for (const ra of ringsA) {
+        for (const rb of ringsB) {
+          if (ringsIntersect(ra, rb)) return true;
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Builds a deterministic sorted signature for a set/list of checked scene IDs. */
+export function buildWorkbenchSelectionSignature(
+  selectedSceneIds: ReadonlySet<string> | readonly string[] | null | undefined
+): string {
+  const normalized = normalizeSelectedIds(selectedSceneIds);
+  if (normalized.length === 0) return "";
+  normalized.sort();
+  return normalized.join("\0");
+}
+
+export type SmartWorkbenchReferenceMode =
+  | "hidden"
+  | "recent"
+  | "new_batch"
+  | "new_selection";
+
+export interface SmartWorkbenchReferenceInput {
+  availability: ManualWorkbenchHandoffAvailability | null | undefined;
+  /** All batch IDs currently loaded in Manual Workbench (single or multi-source). */
+  workbenchBatchIds: readonly string[];
+  /** Canonical sorted signature of checked scene IDs currently selected in Manual Workbench. */
+  workbenchSelectionSignature: string;
+  /** Active AOI bbox (or geometry/scene bbox fallback) in Manual Workbench. */
+  workbenchAoi: Bbox | null;
+  /** Optional active AOI polygon geometry in Manual Workbench. */
+  workbenchGeometry?: Record<string, unknown> | null;
+  /** True when the Agent conversation is still a new empty draft (before first message / bound AOI). */
+  isNewEmptyConversation: boolean;
+  /** Active Agent conversation's bound working AOI bbox (`null` if global / unbound). */
+  conversationAoi: Bbox | null;
+  /** Optional active Agent conversation's bound working AOI polygon geometry. */
+  conversationGeometry?: Record<string, unknown> | null;
+  /** False when the current workbench results have no importable backend batch snapshot. */
+  hasImportableBatch?: boolean;
+  /** Batch IDs already present in this conversation (originated here, synced from here, or attached earlier). */
+  conversationKnownBatchIds: ReadonlySet<string>;
+  /** Full reference keys (`batchKey::selectionSig`) already attached/sent in this conversation. */
+  conversationKnownReferenceKeys: ReadonlySet<string>;
+  /** Whether a workbench handoff chip is currently attached in the composer. */
+  hasActiveHandoffChip: boolean;
+}
+
+export interface SmartWorkbenchReferenceResult {
+  visible: boolean;
+  mode: SmartWorkbenchReferenceMode;
+  referenceKey: string;
+}
+
+/**
+ * Computes context-aware visibility for `引用工作台最近检索` in AgentComposer.
+ * Eliminates noise when the workbench is empty, already in the current chat,
+ * already attached, or belongs to a disjoint study area.
+ */
+export function computeSmartWorkbenchReferenceState(
+  input: SmartWorkbenchReferenceInput
+): SmartWorkbenchReferenceResult {
+  const {
+    availability,
+    workbenchBatchIds,
+    workbenchSelectionSignature,
+    workbenchAoi,
+    workbenchGeometry,
+    isNewEmptyConversation,
+    conversationAoi,
+    conversationGeometry,
+    hasImportableBatch = true,
+    conversationKnownBatchIds,
+    conversationKnownReferenceKeys,
+    hasActiveHandoffChip,
+  } = input;
+
+  if (!availability?.hasResults || !hasImportableBatch) {
+    return { visible: false, mode: "hidden", referenceKey: "" };
+  }
+
+  const cleanBatchIds = normalizeSelectedIds(workbenchBatchIds).sort();
+  const batchKey = cleanBatchIds.length > 0 ? cleanBatchIds.join(",") : (availability.sourceId || "").trim();
+  const referenceKey = `${batchKey}::${workbenchSelectionSignature}`;
+
+  // Hide once attached in the composer until another genuinely new batch/selection appears.
+  if (hasActiveHandoffChip) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  // Prevent cross-region context contamination when both conversation & workbench have AOIs/extents.
+  const hasConvRegion = Boolean(conversationAoi || conversationGeometry);
+  const hasWbRegion = Boolean(workbenchAoi || workbenchGeometry);
+  if (
+    hasConvRegion &&
+    hasWbRegion &&
+    !geometriesOrBboxesIntersect(conversationAoi, conversationGeometry, workbenchAoi, workbenchGeometry)
+  ) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  const hasNewBatch =
+    cleanBatchIds.length > 0
+      ? cleanBatchIds.some((id) => !conversationKnownBatchIds.has(id))
+      : false;
+  const hasSelection = workbenchSelectionSignature.length > 0;
+  const alreadyReferencedExact = conversationKnownReferenceKeys.has(referenceKey);
+
+  // If every workbench batch is already present in this conversation:
+  if (cleanBatchIds.length > 0 && !hasNewBatch) {
+    if (!hasSelection || alreadyReferencedExact) {
+      return { visible: false, mode: "hidden", referenceKey };
+    }
+    return { visible: true, mode: "new_selection", referenceKey };
+  }
+
+  // Avoid re-showing the exact same batch+selection that was already attached/sent.
+  if (alreadyReferencedExact) {
+    return { visible: false, mode: "hidden", referenceKey };
+  }
+
+  // New / empty conversation with recent workbench results.
+  if (isNewEmptyConversation) {
+    return { visible: true, mode: "recent", referenceKey };
+  }
+
+  // Mid-conversation: same/overlapping AOI with a new search batch or updated selection.
+  if (hasNewBatch) {
+    return { visible: true, mode: "new_batch", referenceKey };
+  }
+  if (hasSelection) {
+    return { visible: true, mode: "new_selection", referenceKey };
+  }
+
+  return { visible: false, mode: "hidden", referenceKey };
+}
+
+/**
+ * Resolves the multi-source capsule index to update or activate for a batch page.
+ * Always prefers an exact `batchId` match first so coexisting capsules sharing a
+ * coarse `resourceId` (e.g. separate NISAR product-level searches A and B) never
+ * overwrite an earlier capsule or create duplicate batch IDs. Falls back to the
+ * active capsule on the same `resourceId`, and only then to the first capsule
+ * sharing `resourceId`.
+ */
+export function findMatchingMultiSourceBatchIndex(
+  batches: readonly WorkbenchMultiSourceBatch[],
+  batchId: string | null | undefined,
+  resourceId: string | null | undefined,
+  activeBatchId?: string | null,
+): number {
+  const cleanBatchId = typeof batchId === "string" ? batchId.trim() : "";
+  if (cleanBatchId) {
+    const exactIdx = batches.findIndex((b) => b.batchId === cleanBatchId);
+    if (exactIdx >= 0) return exactIdx;
+  }
+  const cleanResourceId = typeof resourceId === "string" ? resourceId.trim() : "";
+  if (cleanResourceId) {
+    const cleanActiveId = typeof activeBatchId === "string" ? activeBatchId.trim() : "";
+    if (cleanActiveId) {
+      const activeSameResourceIdx = batches.findIndex(
+        (b) => b.batchId === cleanActiveId && b.resourceId === cleanResourceId,
+      );
+      if (activeSameResourceIdx >= 0) return activeSameResourceIdx;
+    }
+    return batches.findIndex((b) => b.resourceId === cleanResourceId);
+  }
+  return -1;
 }

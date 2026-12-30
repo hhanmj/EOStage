@@ -12,6 +12,7 @@ import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
+import { clearResultBatchViewStateStoreForTest } from "@/lib/resultBatchViewStateStore";
 import { updateWorkbenchToolOptions } from "@/components/desktop/ManualConditionsPanel";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import type { SearchProgress, SourceDescriptor, SourceView } from "@/shell/api/types";
@@ -244,6 +245,7 @@ function row(rendered: ReturnType<typeof render>, itemId: string) {
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
+  clearResultBatchViewStateStoreForTest();
   window.localStorage.clear();
   window.location.hash = "";
   updateWorkbenchToolOptions({

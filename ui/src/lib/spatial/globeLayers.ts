@@ -42,6 +42,8 @@ export type GlobeExtraVectorLayer = {
   casingWidth?: number;
   casingOpacity?: number;
   opacity?: number;
+  /** Optional layer/anchor id to insert strictly beneath (e.g. `"globe-hovered-halo"`). */
+  beforeAnchor?: string;
 };
 
 /**

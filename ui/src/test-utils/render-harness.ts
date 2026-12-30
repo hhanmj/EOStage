@@ -1,12 +1,13 @@
 import "./setup-dom";
 import {
   render as rtlRender,
-  cleanup,
+  cleanup as rtlCleanup,
   fireEvent,
   type RenderOptions,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
+import { clearResultBatchViewStateStoreForTest } from "../lib/resultBatchViewStateStore";
 import { testDom } from "./setup-dom";
 
 export function setupUser() {
@@ -17,4 +18,9 @@ export function renderComponent(ui: ReactElement, options?: Omit<RenderOptions, 
   return rtlRender(ui, { ...options });
 }
 
-export { cleanup, fireEvent, rtlRender as render };
+export function cleanup() {
+  rtlCleanup();
+  clearResultBatchViewStateStoreForTest();
+}
+
+export { fireEvent, rtlRender as render };

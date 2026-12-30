@@ -286,6 +286,11 @@ test("Item 1: NISAR Validated granule with _L1_PR_ name renders official Validat
   const validBadge = validView.getByTestId("row-nisar-tier-badge");
   assert.equal(validBadge.textContent?.trim(), "Validated");
   assert.equal(validBadge.textContent?.includes("V1"), false);
+  const secondaryMeta = validView.getByTestId("row-meta-sar-secondary");
+  assert.ok(secondaryMeta.className.includes("flex-wrap"));
+  assert.ok(secondaryMeta.className.includes("gap-1.5"));
+  assert.equal(validBadge.parentElement, secondaryMeta, "Validated badge must be a direct flex child so no leading dot wraps with it");
+  assert.equal(validBadge.previousSibling?.textContent?.trim() === "·", false, "Validated badge must not have a leading separator dot");
   assert.equal(detectNisarSceneReleaseTier(nisarValidated), "validated");
   assert.equal(
     canonicalAgentDatasetShortName("science.nisar.l.rslc.v1", [nisarValidated]),

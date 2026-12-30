@@ -6,7 +6,7 @@
  * - 统一接入排序（数据源 / 日期 / 大小）、左图/右图卷帘对比、行内下载任务状态与「在地图工作台打开」。
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   CheckSquare,
   ChevronDown,
@@ -23,6 +23,13 @@ import {
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
+import {
+  getResultBatchViewStateStoreVersion,
+  peekResultBatchViewState,
+  setResultBatchScrollTop,
+  setResultBatchSort,
+  subscribeResultBatchViewState,
+} from "@/lib/resultBatchViewStateStore";
 import type { ApplicationTask, RowAction, RowTaskState } from "@/shell/api/types";
 import {
   canonicalAgentDatasetShortName,
@@ -105,7 +112,7 @@ export function AgentMultiBatchPillBar({
       role="tablist"
       aria-label={t("agent.multiBatch.datasetTabsAria")}
       className={cn(
-        "flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar select-none",
+        "flex flex-wrap shrink-0 items-center gap-1 select-none",
         compact ? "py-0.5" : "px-3 py-1.5 border-b border-sp-divider bg-sp-surface",
         className
       )}
@@ -128,8 +135,13 @@ export function AgentMultiBatchPillBar({
 
       {batches.map((b) => {
         const isSelected = !isAllActive && activeFilter === b.batchId;
+        // Agent split-screen renders native solid outlines for every visible source
+        // (all sources in "all" mode, or only the selected source in single-source mode;
+        // it never renders background dashed overlay layers).
+        const isVisibleOnMap = isAllActive || isSelected;
         const count = Math.max(b.totalCount, b.scenes.length);
         const name = resolveAgentBatchShortName(b, sourceNames, batchLabelsById);
+        const label = t("agent.multiBatch.datasetCount", { name, count });
         return (
           <button
             key={b.batchId}
@@ -137,15 +149,29 @@ export function AgentMultiBatchPillBar({
             role="tab"
             data-testid={`agent-batch-pill-${b.batchId}`}
             aria-selected={isSelected}
+            title={label}
             onClick={() => onSelectFilter(b.batchId)}
             className={cn(
-              "shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
+              "inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer tabular-nums",
               isSelected
                 ? "bg-sp-text text-sp-surface shadow-xs"
                 : "bg-sp-surface-muted text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text border border-sp-line"
             )}
           >
-            {t("agent.multiBatch.datasetCount", { name, count })}
+            <span
+              data-testid={`agent-batch-dot-${b.batchId}`}
+              data-indicator-kind={isVisibleOnMap ? "active-solid" : "inactive-hidden"}
+              className={cn(
+                "h-2 w-2 shrink-0 rounded-full",
+                isVisibleOnMap
+                  ? "bg-current"
+                  : "border border-current opacity-45",
+              )}
+              aria-hidden="true"
+            />
+            <span className="max-w-[10.5rem] truncate" title={label}>
+              {label}
+            </span>
           </button>
         );
       })}
@@ -193,6 +219,8 @@ export interface AgentUnifiedResultsDeckProps {
   onCollapseSplit?: () => void;
   /** Optional controlled SSOT grouping state owned by `DesktopAgentWorkbench` so map Eye/Solo stays live. */
   grouping?: SceneResultGroupingState;
+  /** Optional explicit per-batch view-state key (e.g. isolated `agent-all:<sessionId>` for merged tab). */
+  batchViewKey?: string | null;
   /** Optional controlled sort state (`null` means use the active domain default) so sort order survives split-dock collapse/tab switches. */
   sortState?: SortState | null;
   onSortStateChange?: (next: SortState | null) => void;
@@ -234,6 +262,7 @@ export function AgentUnifiedResultsDeck({
   onToggleFullscreenDock,
   onCollapseSplit,
   grouping: controlledGrouping,
+  batchViewKey: explicitBatchViewKey = null,
   sortState: controlledSortState,
   onSortStateChange,
   className,
@@ -253,26 +282,86 @@ export function AgentUnifiedResultsDeck({
     () => (activeDomain ? defaultSortForDomain(activeDomain) : DEFAULT_SORT_STATE),
     [activeDomain]
   );
-  const [internalSortState, setInternalSortState] = useState<SortState>(() => domainDefaultSort);
-  const isControlledSort = onSortStateChange !== undefined;
-  const sortState = isControlledSort
-    ? (controlledSortState ?? domainDefaultSort)
-    : internalSortState;
-  const setSortState = onSortStateChange ?? setInternalSortState;
-  const prevActiveDomainRef = useRef(activeDomain);
-  useEffect(() => {
-    if (prevActiveDomainRef.current !== activeDomain) {
-      prevActiveDomainRef.current = activeDomain;
-      if (isControlledSort) {
-        onSortStateChange(null);
-      } else {
-        setInternalSortState(domainDefaultSort);
-      }
+  const activeBatchViewKey = useMemo(() => {
+    if (explicitBatchViewKey && explicitBatchViewKey.trim().length > 0) {
+      return explicitBatchViewKey.trim();
     }
-  }, [activeDomain, domainDefaultSort, isControlledSort, onSortStateChange]);
+    if (activeFilter !== "all" && batches.some((b) => b.batchId === activeFilter)) {
+      return activeFilter;
+    }
+    if (batches.length === 1) return batches[0].batchId;
+    if (batches.length >= 2) {
+      return `agent-all:${batches.map((b) => b.batchId).sort().join(",")}`;
+    }
+    return defaultBatchId?.trim() || "";
+  }, [explicitBatchViewKey, activeFilter, batches, defaultBatchId]);
+  const viewStoreVersion = useSyncExternalStore(
+    subscribeResultBatchViewState,
+    getResultBatchViewStateStoreVersion,
+    getResultBatchViewStateStoreVersion
+  );
+  const storedBatchView = useMemo(
+    () => (activeBatchViewKey ? peekResultBatchViewState(activeBatchViewKey) : null),
+    [activeBatchViewKey, viewStoreVersion]
+  );
+  const [internalSortState, setInternalSortState] = useState<SortState | null>(null);
+  const isControlledSort = onSortStateChange !== undefined;
+  const prevControlledSortRef = useRef<SortState | null | undefined>(controlledSortState);
+  const prevControlledBatchKeyRef = useRef<string>(activeBatchViewKey);
+  const explicitControlledResetRef = useRef(false);
+  if (isControlledSort) {
+    if (prevControlledBatchKeyRef.current !== activeBatchViewKey) {
+      explicitControlledResetRef.current = false;
+    } else if (
+      prevControlledSortRef.current !== null &&
+      prevControlledSortRef.current !== undefined &&
+      controlledSortState === null
+    ) {
+      // Explicit parent reset (e.g. switching sessions sharing a batchId) overrides stored sort.
+      explicitControlledResetRef.current = true;
+    } else if (controlledSortState !== null && controlledSortState !== undefined) {
+      explicitControlledResetRef.current = false;
+    }
+    prevControlledSortRef.current = controlledSortState;
+    prevControlledBatchKeyRef.current = activeBatchViewKey;
+  }
+  const storedSortFallback: SortState =
+    storedBatchView?.sortBy && storedBatchView?.sortDir
+      ? { key: storedBatchView.sortBy, dir: storedBatchView.sortDir }
+      : domainDefaultSort;
+  const sortState: SortState = isControlledSort
+    ? (controlledSortState ?? (explicitControlledResetRef.current ? domainDefaultSort : storedSortFallback))
+    : (internalSortState ?? storedSortFallback);
+  const setSortState = (next: SortState | null) => {
+    if (next && activeBatchViewKey) {
+      setResultBatchSort(activeBatchViewKey, next.key, next.dir);
+    }
+    if (isControlledSort) {
+      onSortStateChange(next);
+    } else {
+      setInternalSortState(next);
+    }
+  };
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
   const [highlightedLocateId, setHighlightedLocateId] = useState<string | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
+  const restoringScrollRef = useRef(false);
+  useLayoutEffect(() => {
+    const el = resultsScrollRef.current;
+    if (!el) return;
+    const targetScroll = activeBatchViewKey
+      ? (peekResultBatchViewState(activeBatchViewKey)?.scrollTop ?? 0)
+      : 0;
+    restoringScrollRef.current = true;
+    el.scrollTop = targetScroll;
+    const timer = window.setTimeout(() => {
+      restoringScrollRef.current = false;
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      restoringScrollRef.current = false;
+    };
+  }, [activeBatchViewKey]);
 
   const batchResourceById = useMemo(() => {
     const map = new Map<string, string>();
@@ -340,11 +429,6 @@ export function AgentUnifiedResultsDeck({
     () => resolveEffectiveSortState(sortState, availableSortKeys, domainDefaultSort),
     [availableSortKeys, sortState, domainDefaultSort]
   );
-  useEffect(() => {
-    if (sortState.key !== effectiveSort.key || sortState.dir !== effectiveSort.dir) {
-      setSortState(effectiveSort);
-    }
-  }, [sortState.key, sortState.dir, effectiveSort]);
 
   const toggleFailureExpand = (id: string) => {
     setExpandedFailureIds((prev) => {
@@ -367,6 +451,7 @@ export function AgentUnifiedResultsDeck({
   );
 
   const internalGrouping = useSceneResultGrouping({
+    batchId: controlledGrouping ? null : (activeBatchViewKey || null),
     scenes: controlledGrouping ? [] : sortedScenes,
     mapBaseScenes: controlledGrouping ? [] : scenes,
     supportsStackGrouping: controlledGrouping ? false : supportsStackGrouping,
@@ -659,6 +744,10 @@ export function AgentUnifiedResultsDeck({
       <div
         ref={resultsScrollRef}
         data-testid="agent-results-scroll-container"
+        onScroll={(e) => {
+          if (restoringScrollRef.current || !activeBatchViewKey) return;
+          setResultBatchScrollTop(activeBatchViewKey, e.currentTarget.scrollTop);
+        }}
         className="flex-1 min-h-0 overflow-y-auto flex flex-col"
       >
         <SceneGroupedResultsList

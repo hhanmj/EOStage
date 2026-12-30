@@ -344,6 +344,24 @@ export interface SyncedAgentMapLayer {
   syncedAtMs: number;
 }
 
+/** Simultaneous multi-source footprint overlay layer rendered beneath the active batch. */
+export interface MultiSourceMapOverlayLayer {
+  batchId: string;
+  resourceId: string;
+  sourceLabel: string;
+  color: string;
+  scenes: readonly SceneRow[];
+  visible: boolean;
+}
+
+export interface MultiSourceActiveLegendSpec {
+  batchId: string;
+  sourceLabel: string;
+  color: string;
+  sceneCount: number;
+  visible: boolean;
+}
+
 type MapLayerConfig = {
   label: string;
   desc: string;
@@ -1862,6 +1880,10 @@ export interface WorkbenchMapProps {
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Non-active visible multi-source batches rendered simultaneously beneath the active batch footprints. */
+  multiSourceOverlayLayers?: readonly MultiSourceMapOverlayLayer[];
+  /** Active batch legend metadata when Map Workbench holds 2+ multi-source batches. */
+  multiSourceActiveLegend?: MultiSourceActiveLegendSpec | null;
   /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
   insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
@@ -2076,6 +2098,8 @@ function WorkbenchMapComponent({
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
+  multiSourceOverlayLayers = [],
+  multiSourceActiveLegend = null,
   insarMapBinding = null,
   mapWorkspaceId = "manual",
   sessionResetKey,
@@ -4131,17 +4155,19 @@ function WorkbenchMapComponent({
   );
   const declutterLegendItems = useMemo(() => {
     if (!declutter) return [];
-    const items: { key: string; dot: ReactNode; label: string }[] = [];
+    const items: { key: string; dot: ReactNode; label: string; section: "primary" | "multisource" }[] = [];
 
     if (aoiOverlayRendered || hasResolvedAdminPreview) {
       items.push({
         key: "aoi",
+        section: "primary",
         dot: <span className="w-2.5 h-2.5 rounded-full bg-white ring-[1.5px] ring-[#0f172a] shrink-0" />,
         label: t("panels.map.legendAoiBoundary"),
       });
     } else if (hasBboxFallbackPreview) {
       items.push({
         key: "aoi-fallback",
+        section: "primary",
         dot: <span className="w-2.5 h-2.5 rounded-full border border-dashed border-slate-500 shrink-0" />,
         label: t("panels.map.legendBoundaryBboxFallback"),
       });
@@ -4150,6 +4176,7 @@ function WorkbenchMapComponent({
     if (renderedDemEnvelopeBbox) {
       items.push({
         key: "dem",
+        section: "primary",
         dot: (
           <span className="w-2 h-2 rounded-full bg-amber-500 ring-1 ring-amber-700/60 shrink-0" />
         ),
@@ -4160,6 +4187,7 @@ function WorkbenchMapComponent({
     if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
       items.push({
         key: "xyz-tile-coverage",
+        section: "primary",
         dot: (
           <span
             className="w-2 h-2 rounded-full shrink-0"
@@ -4194,10 +4222,12 @@ function WorkbenchMapComponent({
       if (hasAsc) {
         items.push({
           key: "asc",
+          section: "primary",
           dot: (
             <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ background: MAP_ASC_COLOR }}
+              data-testid="legend-orbit-asc-swatch"
+              className="w-3.5 h-0 border-t-[2px] border-solid shrink-0"
+              style={{ borderColor: MAP_ASC_COLOR }}
             />
           ),
           label: orbitLabels?.ascending ?? t("panels.map.ascending"),
@@ -4206,10 +4236,12 @@ function WorkbenchMapComponent({
       if (hasDesc) {
         items.push({
           key: "desc",
+          section: "primary",
           dot: (
             <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ background: MAP_DESC_COLOR }}
+              data-testid="legend-orbit-desc-swatch"
+              className="w-3.5 h-0 border-t-[2px] border-solid shrink-0"
+              style={{ borderColor: MAP_DESC_COLOR }}
             />
           ),
           label: orbitLabels?.descending ?? t("panels.map.descending"),
@@ -4218,10 +4250,12 @@ function WorkbenchMapComponent({
       if (hasUnknown) {
         items.push({
           key: "unknown",
+          section: "primary",
           dot: (
             <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+              data-testid="legend-orbit-unknown-swatch"
+              className="w-3.5 h-0 border-t-[2px] border-solid shrink-0"
+              style={{ borderColor: MAP_GENERAL_FOOTPRINT_COLOR }}
             />
           ),
           label: hasOrbitDirection
@@ -4232,10 +4266,46 @@ function WorkbenchMapComponent({
       if (hasOpt) {
         items.push({
           key: "optical",
-          dot: <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "#8b5cf6" }} />,
+          section: "primary",
+          dot: (
+            <span
+              data-testid="legend-optical-swatch"
+              className="w-3.5 h-0 border-t-[2px] border-solid shrink-0"
+              style={{ borderColor: "#8b5cf6" }}
+            />
+          ),
           label: t("panels.map.optical"),
         });
       }
+    }
+
+    if (footprintCount > 0 && multiSourceActiveLegend && multiSourceActiveLegend.visible && multiSourceActiveLegend.sceneCount > 0) {
+      items.push({
+        key: `ms-active-${multiSourceActiveLegend.batchId}`,
+        section: "multisource",
+        dot: (
+          <span
+            data-testid="legend-ms-active-swatch"
+            className="w-3.5 h-0 border-t-[2px] border-solid border-sp-text shrink-0"
+          />
+        ),
+        label: `${multiSourceActiveLegend.sourceLabel} (${multiSourceActiveLegend.sceneCount})`,
+      });
+    }
+    for (const overlay of multiSourceOverlayLayers) {
+      if (!overlay.visible || overlay.scenes.length === 0) continue;
+      items.push({
+        key: `ms-overlay-${overlay.batchId}`,
+        section: "multisource",
+        dot: (
+          <span
+            data-testid={`legend-ms-overlay-swatch-${overlay.batchId}`}
+            className="w-3.5 h-0 border-t-[2px] border-dashed shrink-0"
+            style={{ borderColor: overlay.color }}
+          />
+        ),
+        label: `${overlay.sourceLabel} (${overlay.scenes.length})`,
+      });
     }
 
     return items;
@@ -4249,6 +4319,8 @@ function WorkbenchMapComponent({
     visibleScenes,
     hasOrbitDirection,
     orbitLabels,
+    multiSourceActiveLegend,
+    multiSourceOverlayLayers,
     t,
   ]);
 
@@ -5283,6 +5355,7 @@ function WorkbenchMapComponent({
       casingWidth?: number;
       casingOpacity?: number;
       opacity?: number;
+      beforeAnchor?: string;
     }> = [];
     const bboxToGeom = (b: Bbox) => ({
       type: "Polygon" as const,
@@ -5397,6 +5470,37 @@ function WorkbenchMapComponent({
           lineWidth: 1.8,
           dashArray: [4, 3],
           opacity: agentOpacity,
+        });
+      }
+    }
+
+    // Simultaneous non-active visible multi-source batches render subtly underneath
+    // the active batch's prominent footprints (no purple ghost provenance badge).
+    for (const overlay of multiSourceOverlayLayers) {
+      if (!overlay.visible || overlay.scenes.length === 0) continue;
+      const features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> = [];
+      for (const sc of overlay.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT)) {
+        const geom = sc.footprint_geojson ?? (isValidBbox(sc.footprint_bbox) ? bboxToGeom(sc.footprint_bbox) : null);
+        if (geom) {
+          features.push({
+            type: "Feature",
+            properties: { kind: "multisource-scene", batchId: overlay.batchId },
+            geometry: geom,
+          });
+        }
+      }
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: `multisource-overlay-${overlay.batchId}`,
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: overlay.color,
+          fillColor: overlay.color,
+          // Subtle hollow/near-hollow outlines strictly beneath active footprints & selected highlights.
+          fillOpacity: 0,
+          lineWidth: 1.4,
+          dashArray: [3, 2],
+          opacity: 0.88,
+          beforeAnchor: "globe-hovered-halo",
         });
       }
     }
@@ -5558,7 +5662,7 @@ function WorkbenchMapComponent({
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
     adminPreviewGeometry, adminPreviewIsBboxFallback, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
     unifiedSwipeState,
-    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers,
+    renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible,
     insarMapBinding?.layer,
@@ -6366,31 +6470,96 @@ function WorkbenchMapComponent({
                   aria-hidden={!legendOpen}
                 >
                   <div className="sp-dock-grid-inner">
-                    <div
-                      ref={legendGridContentRef}
-                      data-testid="map-dock-legend-grid"
-                      className={cn(
-                        "grid gap-x-3 gap-y-1 px-2.5 pb-2 pt-1.5 text-xs w-max border-t border-sp-divider",
-                        declutterLegendItems.length === 1
-                          ? "grid-cols-[max-content]"
-                          : "grid-cols-[max-content_max-content]"
-                      )}
-                    >
-                      {declutterLegendItems.map((item, idx) => (
+                    {(() => {
+                      const primaryItems = declutterLegendItems.filter((item) => item.section === "primary");
+                      const multiSourceItems = declutterLegendItems.filter((item) => item.section === "multisource");
+                      const hasSplitSections = primaryItems.length > 0 && multiSourceItems.length > 0;
+                      if (!hasSplitSections) {
+                        return (
+                          <div
+                            ref={legendGridContentRef}
+                            data-testid="map-dock-legend-grid"
+                            className={cn(
+                              "grid gap-x-3 gap-y-1 px-2.5 pb-2 pt-1.5 text-xs w-max border-t border-sp-divider",
+                              declutterLegendItems.length === 1
+                                ? "grid-cols-[max-content]"
+                                : "grid-cols-[max-content_max-content]"
+                            )}
+                          >
+                            {declutterLegendItems.map((item, idx) => (
+                              <div
+                                key={item.key}
+                                className="sp-dock-item"
+                                style={{ "--sp-dock-idx": idx } as React.CSSProperties}
+                                title={item.label}
+                              >
+                                <span className="sp-dock-item-bg" />
+                                <span className="relative z-10 flex items-center gap-2 min-w-0">
+                                  {item.dot}
+                                  <span className="whitespace-nowrap text-sp-text">{item.label}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      }
+                      return (
                         <div
-                          key={item.key}
-                          className="sp-dock-item"
-                          style={{ "--sp-dock-idx": idx } as React.CSSProperties}
-                          title={item.label}
+                          ref={legendGridContentRef}
+                          data-testid="map-dock-legend-grid"
+                          className="flex flex-col gap-1.5 px-2.5 pb-2 pt-1.5 text-xs w-max border-t border-sp-divider"
                         >
-                          <span className="sp-dock-item-bg" />
-                          <span className="relative z-10 flex items-center gap-2 min-w-0">
-                            {item.dot}
-                            <span className="whitespace-nowrap text-sp-text">{item.label}</span>
-                          </span>
+                          <div
+                            data-testid="map-dock-legend-primary-section"
+                            className={cn(
+                              "grid gap-x-3 gap-y-1",
+                              primaryItems.length === 1
+                                ? "grid-cols-[max-content]"
+                                : "grid-cols-[max-content_max-content]"
+                            )}
+                          >
+                            {primaryItems.map((item, idx) => (
+                              <div
+                                key={item.key}
+                                className="sp-dock-item"
+                                style={{ "--sp-dock-idx": idx } as React.CSSProperties}
+                                title={item.label}
+                              >
+                                <span className="sp-dock-item-bg" />
+                                <span className="relative z-10 flex items-center gap-2 min-w-0">
+                                  {item.dot}
+                                  <span className="whitespace-nowrap text-sp-text">{item.label}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                          <div
+                            data-testid="map-dock-legend-multisource-divider"
+                            className="border-t border-sp-divider"
+                            aria-hidden="true"
+                          />
+                          <div
+                            data-testid="map-dock-legend-multisource-section"
+                            className="grid grid-cols-[max-content] gap-y-1"
+                          >
+                            {multiSourceItems.map((item, idx) => (
+                              <div
+                                key={item.key}
+                                className="sp-dock-item"
+                                style={{ "--sp-dock-idx": primaryItems.length + idx } as React.CSSProperties}
+                                title={item.label}
+                              >
+                                <span className="sp-dock-item-bg" />
+                                <span className="relative z-10 flex items-center gap-2 min-w-0">
+                                  {item.dot}
+                                  <span className="whitespace-nowrap text-sp-text">{item.label}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      ))}
-                    </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>

@@ -655,6 +655,8 @@ export const agent = {
     dismissWorkbenchHandoff: "移除工作台检索引用",
     viewWorkbenchHandoffOnMap: "在 Agent 地图中查看带入的工作台检索结果",
     pullWorkbenchResults: "引用工作台最近检索",
+    pullWorkbenchNewSearch: "引用工作台新检索",
+    pullWorkbenchSelected: "引用工作台已选 {selected} 景",
     cancelWorkbenchResults: "取消引用工作台最近检索",
     pullWorkbenchResultsTooltip: "导入工作台：{name} · {count} 景",
     pullWorkbenchResultsTooltipSelected: "导入工作台：{name} · {count} 景（已选 {selected} 景）",
