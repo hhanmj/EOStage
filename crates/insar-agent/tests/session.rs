@@ -17372,6 +17372,26 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
         assert!(!body.contains(leaked), "{leaked} leaked: {body}");
     }
     assert!(body.contains("[insar-live-context]"), "{body}");
+    let outbound = first_outbound(&f, &run_id);
+    if let Some(tools) = outbound["tools"].as_array() {
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"propose_plan"),
+            "InSAR diagnostic turn must not inject generic propose_plan mega-schema: {names:?}"
+        );
+        assert!(
+            !names.contains(&"map_workspace_action"),
+            "InSAR diagnostic turn must not inject unrelated map_workspace_action: {names:?}"
+        );
+        assert!(
+            names.len() <= 16,
+            "InSAR diagnostic turn wire tool catalog should stay lean, got {} tools: {names:?}",
+            names.len()
+        );
+    }
 }
 
 #[test]

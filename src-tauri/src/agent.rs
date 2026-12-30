@@ -8145,10 +8145,14 @@ impl DesktopModels {
             raw_key.as_str(),
             route,
         );
-        let cache_key = session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(session_prompt_cache_key);
+        let cache_key = if crate::eostage_account::is_official_channel_id(&channel_id) {
+            None
+        } else {
+            session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(session_prompt_cache_key)
+        };
         let route = route.with_prompt_cache_key(cache_key);
         // Idle read timeout (not total wall-clock cap): slow reasoning models
         // streaming chunks over several minutes will never be cut mid-thought.

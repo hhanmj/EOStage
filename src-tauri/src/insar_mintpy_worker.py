@@ -6514,7 +6514,11 @@ DEFAULT_VELOCITY_COLORMAP = "roma"
 DEFAULT_COHERENCE_COLORMAP = "oslo"
 DEFAULT_WRAPPED_PHASE_COLORMAP = "romaO"
 DEFAULT_DISPLAY_MIN_SPATIAL_COH = 0.40
-DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR = 15.0
+# Velocity standard error scales inversely with T^(3/2); on short (<1 yr) SBAS stacks
+# even tCoh=0.997 pixels legitimately have velocityStd=30-70 mm/yr. Keep velocityStd
+# display masking opt-in (0.0 = disabled by default) so short-span subsidence is never erased.
+DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR = 0.0
+VELOCITY_STD_MAX_DROP_FRACTION = 0.80
 MIN_DISPLAY_VALID_PIXELS = 500
 NOISE_FLOOR_VELOCITY_MM_YR = 2.0
 NOISE_FLOOR_DISPLACEMENT_MM = 2.0
@@ -7093,15 +7097,17 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
     if not math.isfinite(req_min_coh):
         req_min_coh = DEFAULT_DISPLAY_MIN_SPATIAL_COH
     raw_max_std = cfg.get("max_velocity_std_mm_yr")
-    req_max_std = (
-        DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR
-        if raw_max_std is None
-        else float(raw_max_std)
-    )
-    if not math.isfinite(req_max_std):
-        req_max_std = DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR
-    if req_max_std <= 0.0:
+    if req_min_coh <= 0.0:
+        # Raw mode (min_spatial_coh <= 0.0) must never apply velocityStd masking.
         req_max_std = 0.0
+    else:
+        req_max_std = (
+            DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR
+            if raw_max_std is None
+            else float(raw_max_std)
+        )
+        if not math.isfinite(req_max_std) or req_max_std <= 0.0:
+            req_max_std = 0.0
     raw_vabs_override = cfg.get("vabs_override_mm_yr")
     vabs_override: float | None = None
     if raw_vabs_override is not None:
@@ -7249,7 +7255,22 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         applied_min_coh = req_min_coh if has_coh else 0.0
         applied_max_std = req_max_std if has_std else 0.0
         filter_relaxed = False
-        if has_coh or has_std:
+        velocity_std_warning: dict[str, Any] | None = None
+        if has_std:
+            coh_only_probe = _strip_pass(applied_min_coh, 0.0, build_outputs=False)
+            std_probe = _strip_pass(applied_min_coh, applied_max_std, build_outputs=False)
+            valid_before = int(coh_only_probe["full_count"])
+            valid_after = int(std_probe["full_count"])
+            if valid_before > 0 and (valid_before - valid_after) > VELOCITY_STD_MAX_DROP_FRACTION * valid_before:
+                applied_max_std = 0.0
+                filter_relaxed = True
+                velocity_std_warning = {
+                    "code": "velocity_std_filter_bypassed_short_span",
+                    "requested_max_velocity_std_mm_yr": round(req_max_std, 3),
+                    "valid_pixels_before": valid_before,
+                    "valid_pixels_after": valid_after,
+                }
+        if has_coh or applied_max_std > 0.0:
             probe = _strip_pass(applied_min_coh, applied_max_std, build_outputs=False)
             if probe["full_count"] < MIN_DISPLAY_VALID_PIXELS:
                 step_coh = min(applied_min_coh, 0.25) if has_coh else 0.0
@@ -7318,10 +7339,14 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
             display_vmin = -display_vabs
             display_vmax = display_vabs
             applied_stretch_mode = req_stretch_mode
+        p2_signed = normalize_zero(round(float(np.percentile(signed_samples, 2.0)), 3))
+        p98_signed = normalize_zero(round(float(np.percentile(signed_samples, 98.0)), 3))
         stats = {
             "min_mm_yr": normalize_zero(round(float(res_pass["min_v"]), 3)),
             "max_mm_yr": normalize_zero(round(float(res_pass["max_v"]), 3)),
             "mean_mm_yr": normalize_zero(round(float(res_pass["sum_v"] / full_valid_pixels), 3)),
+            "p2_mm_yr": p2_signed,
+            "p98_mm_yr": p98_signed,
             "p95_abs_mm_yr": round(p95_abs, 3),
             "sigma_mad_mm_yr": round(bounds_est["sigma_bg"], 3),
             "display_vabs_mm_yr": round(display_vabs, 3),
@@ -7332,11 +7357,16 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
             "vabs_applied_mm_yr": round(display_vabs, 3),
             "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
             "full_valid_pixels": full_valid_pixels,
+            "valid_pixel_count": full_valid_pixels,
             "valid_sampled_pixels": sampled_valid_count,
             "applied_min_spatial_coh": round(applied_min_coh, 3),
             "applied_max_velocity_std_mm_yr": round(applied_max_std, 3),
             "filter_relaxed": filter_relaxed,
         }
+        if velocity_std_warning is not None:
+            stats["velocity_std_filter_warning"] = velocity_std_warning["code"]
+            stats["velocity_std_valid_pixels_before"] = velocity_std_warning["valid_pixels_before"]
+            stats["velocity_std_valid_pixels_after"] = velocity_std_warning["valid_pixels_after"]
         vabs = display_vabs
     else:
         vabs = vabs_override if vabs_override is not None else NOISE_FLOOR_VELOCITY_MM_YR
@@ -7347,6 +7377,8 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
             "min_mm_yr": None,
             "max_mm_yr": None,
             "mean_mm_yr": None,
+            "p2_mm_yr": None,
+            "p98_mm_yr": None,
             "p95_abs_mm_yr": None,
             "sigma_mad_mm_yr": None,
             "display_vabs_mm_yr": round(vabs, 3),
@@ -7357,11 +7389,16 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
             "vabs_applied_mm_yr": round(vabs, 3),
             "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
             "full_valid_pixels": 0,
+            "valid_pixel_count": 0,
             "valid_sampled_pixels": 0,
             "applied_min_spatial_coh": round(applied_min_coh, 3),
             "applied_max_velocity_std_mm_yr": round(applied_max_std, 3),
             "filter_relaxed": filter_relaxed,
         }
+        if velocity_std_warning is not None:
+            stats["velocity_std_filter_warning"] = velocity_std_warning["code"]
+            stats["velocity_std_valid_pixels_before"] = velocity_std_warning["valid_pixels_before"]
+            stats["velocity_std_valid_pixels_after"] = velocity_std_warning["valid_pixels_after"]
 
     # Build scientific RGBA image with alpha=0 for masked/NaN ONLY (0.0 stays opaque)
     rgba = render_velocity_rgba(

@@ -701,8 +701,8 @@ fn chat_completions_carries_prompt_cache_key_and_anthropic_uses_four_rolling_bre
 
     let chat = ModelRoute::new(
         Protocol::ChatCompletions,
-        "https://example.invalid/v1",
-        "glm-5.3-flash",
+        "https://api.openai.com/v1",
+        "gpt-4o",
     )
     .unwrap()
     .with_prompt_cache_key(Some("eostage-chatkey123".into()));
@@ -1008,4 +1008,97 @@ fn codex_and_responses_reasoning_summary_detailed_only_when_thinking_enabled() {
     let (_, body_off) = codex_off.request(&msgs, &[]).unwrap();
     assert_eq!(body_off["reasoning"], json!({"effort": "minimal"}));
     assert!(body_off["reasoning"].get("summary").is_none());
+}
+
+#[test]
+fn proxy_and_free_models_cap_max_tokens_and_omit_prompt_cache_key_while_openai_direct_keeps_them() {
+    let msgs = [Message {
+        role: "user".into(),
+        content: "解读墨西哥城 InSAR 形变速率异常".into(),
+    }];
+
+    // 1. Default free model neohorse-1.5-flash-preview on api.eostage.org with 128000 catalog cap:
+    //    MUST cap max_tokens to 8192 and omit OpenAI-only prompt_cache_key.
+    let neohorse = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://api.eostage.org/v1",
+        "neohorse-1.5-flash-preview",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(128_000))
+    .with_prompt_cache_key(Some("eostage-sess-cdmx".into()));
+    let (_, neo_body) = neohorse.request(&msgs, &[]).unwrap();
+    assert_eq!(neo_body["max_tokens"], 8192, "{neo_body}");
+    assert!(
+        neo_body.get("prompt_cache_key").is_none(),
+        "official EOStage proxy must not receive OpenAI-only prompt_cache_key: {neo_body}"
+    );
+
+    // 2. xing4.1-preview on api.eostage.org (Responses API) with 196608 catalog cap:
+    //    MUST cap max_output_tokens to 8192 and omit prompt_cache_key.
+    let xing = ModelRoute::new(
+        Protocol::Responses,
+        "https://api.eostage.org/v1",
+        "xing4.1-preview",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(196_608))
+    .with_prompt_cache_key(Some("eostage-sess-cdmx".into()));
+    let (_, xing_body) = xing.request(&msgs, &[]).unwrap();
+    assert_eq!(xing_body["max_output_tokens"], 8192, "{xing_body}");
+    assert!(
+        xing_body.get("prompt_cache_key").is_none(),
+        "official EOStage proxy Responses route must omit prompt_cache_key: {xing_body}"
+    );
+
+    // 3. glm-5.3-flash on api.eostage.org with 131072 catalog cap: capped to 8192, no prompt_cache_key.
+    let glm_official = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://api.eostage.org/v1",
+        "glm-5.3-flash",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(131_072))
+    .with_prompt_cache_key(Some("eostage-sess-cdmx".into()));
+    let (_, glm_body) = glm_official.request(&msgs, &[]).unwrap();
+    assert_eq!(glm_body["max_tokens"], 8192, "{glm_body}");
+    assert!(glm_body.get("prompt_cache_key").is_none());
+
+    // 4. Generic third-party OpenAI-compatible ChatCompletions gateway:
+    //    never sends 128000 verbatim (capped to 16384) and omits OpenAI-only prompt_cache_key.
+    let third_party = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://example.invalid/v1",
+        "custom-reasoner",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(128_000))
+    .with_prompt_cache_key(Some("eostage-sess-third".into()));
+    let (_, tp_body) = third_party.request(&msgs, &[]).unwrap();
+    assert_eq!(tp_body["max_tokens"], 16384, "{tp_body}");
+    assert!(tp_body.get("prompt_cache_key").is_none());
+
+    // 5. OpenAI direct ChatCompletions retains declared cap and prompt_cache_key.
+    let openai_direct = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://api.openai.com/v1",
+        "gpt-4o",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(16_384))
+    .with_prompt_cache_key(Some("eostage-sess-openai".into()));
+    let (_, oai_body) = openai_direct.request(&msgs, &[]).unwrap();
+    assert_eq!(oai_body["max_tokens"], 16384, "{oai_body}");
+    assert_eq!(oai_body["prompt_cache_key"], "eostage-sess-openai");
+
+    // 6. Smaller explicit cap (e.g. probe with 64 tokens) is preserved verbatim.
+    let probe = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://api.eostage.org/v1",
+        "neohorse-1.5-flash-preview",
+    )
+    .unwrap()
+    .with_max_output_tokens(Some(64));
+    let (_, probe_body) = probe.request(&msgs, &[]).unwrap();
+    assert_eq!(probe_body["max_tokens"], 64);
 }

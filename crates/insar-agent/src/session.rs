@@ -717,6 +717,7 @@ struct RunState<S> {
     web_tainted: bool,
     source_ledger: crate::web::SourceLedger,
     casual_fast_path: bool,
+    insar_diagnostic_focus: bool,
     session_epoch: u64,
     workspace_generation: u64,
     truncated: Arc<AtomicBool>,
@@ -7186,6 +7187,13 @@ pub(crate) fn build_wire_tool_catalog(
         MAX_WIRE_TOOLS
     );
     out
+}
+
+fn is_insar_diagnostic_wire_tool(tool_id: &str) -> bool {
+    tool_id.starts_with("insar_")
+        || tool_id.starts_with("hyp3_")
+        || tool_id.starts_with("remote_compute_")
+        || matches!(tool_id, "ask_user_question" | "task_overview")
 }
 
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
@@ -15783,7 +15791,9 @@ where
             self.clear_resume_checkpoint_for_run(&session_id, run_epoch, &truncated);
             None
         };
-        let casual_fast_path = earlier.is_empty()
+        let insar_diagnostic_focus = passive_insar_block.is_some();
+        let casual_fast_path = !insar_diagnostic_focus
+            && earlier.is_empty()
             && context.attachments.is_empty()
             && resumed_from.is_none()
             && !outbound_text.trim().is_empty()
@@ -16339,6 +16349,7 @@ where
             web_tainted,
             source_ledger: crate::web::SourceLedger::new(),
             casual_fast_path,
+            insar_diagnostic_focus,
             session_epoch: run_epoch,
             workspace_generation,
             truncated,
@@ -16476,6 +16487,7 @@ where
             web_tainted,
             source_ledger,
             casual_fast_path,
+            insar_diagnostic_focus,
             session_epoch,
             workspace_generation,
             truncated,
@@ -16666,8 +16678,13 @@ where
         } else {
             let extension_tools = self.service.application_extension_tools();
             let mut all_tools = model_tools();
-            add_plannable_extension_plan_steps(&mut all_tools, &extension_tools);
+            if !insar_diagnostic_focus {
+                add_plannable_extension_plan_steps(&mut all_tools, &extension_tools);
+            }
             all_tools.extend(extension_tools);
+            if insar_diagnostic_focus {
+                all_tools.retain(|tool| is_insar_diagnostic_wire_tool(&tool.name));
+            }
             all_tools
         };
         let refused = Mutex::new(None);
@@ -17014,6 +17031,7 @@ where
             web_tainted,
             source_ledger,
             casual_fast_path,
+            insar_diagnostic_focus,
             session_epoch,
             workspace_generation,
             truncated: Arc::clone(&truncated),
