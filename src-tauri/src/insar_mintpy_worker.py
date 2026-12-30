@@ -8044,12 +8044,1076 @@ def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
     raise WorkerError("UNSUPPORTED_EXPORT_FORMAT", f"不支持的导出格式: {fmt}")
 
 
+DINSAR_S1_WAVELENGTH_MM = 55.465763
+DINSAR_HALF_WAVELENGTH_MM = DINSAR_S1_WAVELENGTH_MM / 2.0
+DINSAR_PHASE_TO_LOS_MM = -(DINSAR_S1_WAVELENGTH_MM / (4.0 * math.pi))
+DINSAR_MANIFEST_FILENAME = "dinsar_pair_manifest.json"
+DINSAR_SOURCES_FILENAME = ".dinsar_sources.json"
+DINSAR_VALID_LAYERS = ("los_displacement", "wrapped_phase", "coherence")
+DINSAR_DEFAULT_COLORMAPS = {
+    "los_displacement": "vik",
+    "wrapped_phase": "romaO",
+    "coherence": "grayC",
+}
+DINSAR_LAYER_UNITS = {
+    "los_displacement": "mm",
+    "wrapped_phase": "rad",
+    "coherence": "",
+}
+DINSAR_LAYER_PNG_NAMES = {
+    "los_displacement": "los_displacement_3857.png",
+    "wrapped_phase": "wrapped_phase_3857.png",
+    "coherence": "coherence_3857.png",
+}
+
+
+def _dinsar_write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    import uuid
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _dinsar_extract_date_from_token(token: str | None) -> str | None:
+    if not token:
+        return None
+    m = re.search(r"(20\d{2})(\d{2})(\d{2})T\d{6}", token)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m2 = re.search(r"(20\d{2})(\d{2})(\d{2})", token)
+    if m2:
+        return f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)}"
+    return None
+
+
+def _dinsar_extract_dates_from_pair_id(pair_id: str) -> tuple[str | None, str | None]:
+    matches = re.findall(r"(20\d{2})(\d{2})(\d{2})T\d{6}", pair_id)
+    if len(matches) >= 2:
+        d1 = f"{matches[0][0]}-{matches[0][1]}-{matches[0][2]}"
+        d2 = f"{matches[1][0]}-{matches[1][1]}-{matches[1][2]}"
+        return d1, d2
+    matches2 = re.findall(r"(20\d{2})(\d{2})(\d{2})", pair_id)
+    if len(matches2) >= 2:
+        d1 = f"{matches2[0][0]}-{matches2[0][1]}-{matches2[0][2]}"
+        d2 = f"{matches2[1][0]}-{matches2[1][1]}-{matches2[1][2]}"
+        return d1, d2
+    return None, None
+
+
+def _dinsar_parse_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    m = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", str(raw).strip())
+    if not m:
+        return None
+    try:
+        val = float(m.group(0))
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def _dinsar_parse_hyp3_metadata(txt_path: Path | None, pair_id: str) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "reference_lat": None,
+        "reference_lon": None,
+        "reference_granule": None,
+        "secondary_granule": None,
+        "reference_date": None,
+        "secondary_date": None,
+        "pass_direction": None,
+        "baseline_m": None,
+        "resolution_m": None,
+    }
+    if txt_path is not None and txt_path.is_file():
+        kv: dict[str, str] = {}
+        try:
+            text = txt_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            kv[key.strip().lower()] = val.strip()
+
+        meta["reference_lat"] = _dinsar_parse_float(
+            kv.get("latitude of the reference point (wgs84)")
+        )
+        meta["reference_lon"] = _dinsar_parse_float(
+            kv.get("longitude of the reference point (wgs84)")
+        )
+        ref_gran = kv.get("reference granule")
+        sec_gran = kv.get("secondary granule")
+        meta["reference_granule"] = ref_gran if ref_gran else None
+        meta["secondary_granule"] = sec_gran if sec_gran else None
+        pass_dir = kv.get("reference pass direction") or kv.get("pass direction")
+        meta["pass_direction"] = pass_dir.upper() if pass_dir else None
+        meta["baseline_m"] = _dinsar_parse_float(kv.get("baseline"))
+        meta["resolution_m"] = _dinsar_parse_float(kv.get("resolution of output (m)"))
+        meta["reference_date"] = _dinsar_extract_date_from_token(meta["reference_granule"])
+        meta["secondary_date"] = _dinsar_extract_date_from_token(meta["secondary_granule"])
+
+    if not meta["reference_date"] or not meta["secondary_date"]:
+        d1, d2 = _dinsar_extract_dates_from_pair_id(pair_id)
+        if not meta["reference_date"]:
+            meta["reference_date"] = d1
+        if not meta["secondary_date"]:
+            meta["secondary_date"] = d2
+    return meta
+
+
+def _dinsar_discover_pair_files(pair_dir: Path) -> dict[str, Any]:
+    if not pair_dir.is_dir():
+        raise WorkerError("DINSAR_INVALID_INPUT_DIR", f"HyP3 pair directory not found: {pair_dir}")
+
+    search_dirs: list[Path] = [pair_dir]
+    try:
+        for child in sorted(pair_dir.iterdir()):
+            if child.name.startswith(".") or child.name == "__MACOSX":
+                continue
+            if not child.is_symlink() and child.is_dir():
+                search_dirs.append(child)
+    except OSError:
+        pass
+
+    def _find_suffix(suffix: str) -> Path | None:
+        s_low = suffix.lower()
+        for d in search_dirs:
+            try:
+                for p in sorted(d.iterdir()):
+                    if p.name.startswith("._") or p.is_symlink() or not p.is_file():
+                        continue
+                    if p.name.lower().endswith(s_low):
+                        return p
+            except OSError:
+                continue
+        return None
+
+    unw_path = _find_suffix("_unw_phase.tif")
+    if unw_path is None:
+        raise WorkerError(
+            "DINSAR_MISSING_UNW_PHASE",
+            f"Missing required *_unw_phase.tif in HyP3 pair directory: {pair_dir}",
+        )
+    corr_path = _find_suffix("_corr.tif")
+    if corr_path is None:
+        raise WorkerError(
+            "DINSAR_MISSING_CORR",
+            f"Missing required *_corr.tif in HyP3 pair directory: {pair_dir}",
+        )
+
+    stem_name = unw_path.name
+    pair_id = stem_name[: -len("_unw_phase.tif")] if stem_name.lower().endswith("_unw_phase.tif") else unw_path.stem
+    wrapped_path = _find_suffix("_wrapped_phase.tif")
+    los_disp_path = _find_suffix("_los_disp.tif")
+    dem_path = _find_suffix("_dem.tif")
+    water_mask_path = _find_suffix("_water_mask.tif")
+
+    txt_path: Path | None = None
+    exact_txt = unw_path.parent / f"{pair_id}.txt"
+    if exact_txt.is_file() and not exact_txt.is_symlink():
+        txt_path = exact_txt
+    else:
+        txt_path = _find_suffix(".txt")
+
+    return {
+        "pair_id": pair_id,
+        "unw_phase_tif": str(unw_path),
+        "corr_tif": str(corr_path),
+        "native_wrapped_tif": str(wrapped_path) if wrapped_path is not None else None,
+        "los_disp_tif": str(los_disp_path) if los_disp_path is not None else None,
+        "dem_tif": str(dem_path) if dem_path is not None else None,
+        "water_mask_tif": str(water_mask_path) if water_mask_path is not None else None,
+        "metadata_txt": str(txt_path) if txt_path is not None else None,
+    }
+
+
+def _dinsar_read_geotiff(path: Path) -> tuple[Any, tuple[float, ...], str, int, int]:
+    import numpy as np
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        raise WorkerError("DINSAR_GDAL_OPEN_FAILED", f"Failed to open GeoTIFF: {path}")
+    try:
+        band = ds.GetRasterBand(1)
+        arr = np.array(band.ReadAsArray(), dtype=np.float64)
+        nodata = band.GetNoDataValue()
+        if nodata is not None:
+            if isinstance(nodata, float) and math.isnan(nodata):
+                arr = np.where(np.isfinite(arr), arr, np.nan)
+            else:
+                arr = np.where(np.isfinite(arr) & (arr != float(nodata)), arr, np.nan)
+        else:
+            arr = np.where(np.isfinite(arr), arr, np.nan)
+        gt = tuple(float(v) for v in ds.GetGeoTransform())
+        proj_wkt = str(ds.GetProjection() or "")
+        width = int(ds.RasterXSize)
+        height = int(ds.RasterYSize)
+        return arr, gt, proj_wkt, width, height
+    finally:
+        ds = None
+
+
+def _dinsar_write_geotiff_atomic(
+    path: Path,
+    array_f32: Any,
+    gt: tuple[float, ...],
+    proj_wkt: str,
+    unit: str = "",
+) -> None:
+    import uuid
+    import numpy as np
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.stem}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.tif"
+    arr = np.asarray(array_f32, dtype=np.float32)
+    h, w = arr.shape
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(
+        str(tmp_path),
+        w,
+        h,
+        1,
+        gdal.GDT_Float32,
+        options=["COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES"],
+    )
+    if ds is None:
+        raise WorkerError("DINSAR_GDAL_WRITE_FAILED", f"Failed to create GeoTIFF: {path}")
+    try:
+        ds.SetGeoTransform(list(gt))
+        if proj_wkt:
+            ds.SetProjection(proj_wkt)
+        ds.SetMetadataItem("AREA_OR_POINT", "Area")
+        band = ds.GetRasterBand(1)
+        band.SetNoDataValue(float("nan"))
+        if unit:
+            band.SetUnitType(unit)
+        band.WriteArray(arr)
+        band.FlushCache()
+        ds.FlushCache()
+    finally:
+        ds = None
+    os.replace(tmp_path, path)
+
+
+def _dinsar_make_srs_from_wkt(proj_wkt: str) -> Any:
+    from osgeo import osr
+
+    srs = osr.SpatialReference()
+    if proj_wkt and proj_wkt.strip():
+        srs.ImportFromWkt(proj_wkt)
+    else:
+        srs.ImportFromEPSG(4326)
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
+
+
+def _dinsar_make_epsg_srs(epsg: int) -> Any:
+    from osgeo import osr
+
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(int(epsg))
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
+
+
+def _dinsar_lalo_to_row_col_gdal(
+    lat: float,
+    lon: float,
+    gt: tuple[float, ...],
+    proj_wkt: str,
+) -> tuple[int, int]:
+    from osgeo import gdal, osr
+
+    srs_wgs84 = _dinsar_make_epsg_srs(4326)
+    srs_src = _dinsar_make_srs_from_wkt(proj_wkt)
+    ct = osr.CoordinateTransformation(srs_wgs84, srs_src)
+    x_map, y_map, _ = ct.TransformPoint(float(lon), float(lat))
+    inv_gt = gdal.InvGeoTransform(list(gt))
+    if inv_gt is None:
+        raise WorkerError("DINSAR_INVALID_GEOTRANSFORM", "Singular GeoTransform in raster")
+    px = inv_gt[0] + inv_gt[1] * x_map + inv_gt[2] * y_map
+    py = inv_gt[3] + inv_gt[4] * x_map + inv_gt[5] * y_map
+    col = int(math.floor(px))
+    row = int(math.floor(py))
+    return row, col
+
+
+def _dinsar_resolve_colormap_lut(
+    raw_colormap: str | None,
+    layer_kind: str,
+    ssot_path: str | Path | None = None,
+) -> tuple[str, Any, bool]:
+    import colorsys
+    import numpy as np
+
+    default_cmap = DINSAR_DEFAULT_COLORMAPS.get(layer_kind, "vik")
+    trimmed = str(raw_colormap or "").strip() or default_cmap
+    lower = trimmed.lower()
+
+    if lower in ("classic_fringe", "classic_fringe_r"):
+        xs = np.linspace(0.0, 1.0, 256, endpoint=False)
+        lut = np.zeros((256, 3), dtype=np.uint8)
+        for i, h in enumerate(xs):
+            r, g, b = colorsys.hsv_to_rgb(float(h), 0.90, 0.95)
+            lut[i] = [int(round(r * 255.0)), int(round(g * 255.0)), int(round(b * 255.0))]
+        if lower.endswith("_r"):
+            return "classic_fringe_r", lut[::-1].copy(), False
+        return "classic_fringe", lut, False
+
+    if lower in ("grayc", "grayc_r"):
+        vals = np.round(np.linspace(0.0, 255.0, 256)).astype(np.uint8)
+        lut = np.stack([vals, vals, vals], axis=-1)
+        if lower.endswith("_r"):
+            return "grayC_r", lut[::-1].copy(), False
+        return "grayC", lut, False
+
+    canonical, _ = normalize_velocity_colormap(trimmed, fallback=default_cmap, ssot_path=ssot_path)
+    lut = get_crameri_lut(canonical, ssot_path=ssot_path)
+    zero_anchored = (
+        layer_kind == "los_displacement"
+        and is_zero_anchored_colormap(canonical, ssot_path=ssot_path)
+    )
+    return canonical, lut, zero_anchored
+
+
+def _dinsar_save_rgba_png_atomic(out_png_path: Path, rgba_u8: Any) -> None:
+    import uuid
+
+    out_png_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = out_png_path.parent / f".{out_png_path.stem}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.png"
+    try:
+        from PIL import Image
+
+        Image.fromarray(rgba_u8, mode="RGBA").save(str(tmp_png), format="PNG", compress_level=6)
+    except ImportError:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        plt.imsave(str(tmp_png), rgba_u8.astype("float32") / 255.0)
+    os.replace(tmp_png, out_png_path)
+
+
+def _dinsar_render_3857_overlay(
+    values_2d: Any,
+    valid_mask_2d: Any,
+    gt: tuple[float, ...],
+    proj_wkt: str,
+    layer_kind: str,
+    colormap: str | None,
+    vmin: float,
+    vmax: float,
+    out_png_path: Path,
+    ssot_path: str | Path | None = None,
+) -> dict[str, Any]:
+    import numpy as np
+    from osgeo import gdal, osr
+
+    gdal.UseExceptions()
+    src_h, src_w = values_2d.shape
+    if src_h <= 0 or src_w <= 0:
+        raise WorkerError("DINSAR_EMPTY_RASTER", "Source raster has zero dimensions")
+
+    srs_src = _dinsar_make_srs_from_wkt(proj_wkt)
+    srs_3857 = _dinsar_make_epsg_srs(3857)
+    srs_wgs84 = _dinsar_make_epsg_srs(4326)
+
+    masked_src = np.where(valid_mask_2d & np.isfinite(values_2d), values_2d, np.nan).astype(np.float32)
+    mem_drv = gdal.GetDriverByName("MEM")
+    src_ds = mem_drv.Create("", src_w, src_h, 1, gdal.GDT_Float32)
+    src_ds.SetGeoTransform(list(gt))
+    src_ds.SetProjection(srs_src.ExportToWkt())
+    src_band = src_ds.GetRasterBand(1)
+    src_band.SetNoDataValue(float("nan"))
+    src_band.WriteArray(masked_src)
+
+    vrt = gdal.AutoCreateWarpedVRT(
+        src_ds,
+        srs_src.ExportToWkt(),
+        srs_3857.ExportToWkt(),
+        gdal.GRA_NearestNeighbour,
+    )
+    if vrt is None:
+        src_ds = None
+        raise WorkerError("DINSAR_WARP_FAILED", "Failed to build EPSG:3857 warped VRT")
+    try:
+        vrt_w = max(1, int(vrt.RasterXSize))
+        vrt_h = max(1, int(vrt.RasterYSize))
+        vgt = vrt.GetGeoTransform()
+        vx0 = float(vgt[0])
+        vy0 = float(vgt[3])
+        vx1 = vx0 + vrt_w * float(vgt[1])
+        vy1 = vy0 + vrt_h * float(vgt[5])
+        out_bounds = [min(vx0, vx1), min(vy0, vy1), max(vx0, vx1), max(vy0, vy1)]
+    finally:
+        vrt = None
+
+    max_edge = 1024
+    if max(vrt_w, vrt_h) > max_edge:
+        scale = max_edge / float(max(vrt_w, vrt_h))
+        out_w = max(1, int(round(vrt_w * scale)))
+        out_h = max(1, int(round(vrt_h * scale)))
+    else:
+        out_w = vrt_w
+        out_h = vrt_h
+
+    warp_opts = gdal.WarpOptions(
+        format="MEM",
+        dstSRS="EPSG:3857",
+        width=out_w,
+        height=out_h,
+        outputBounds=out_bounds,
+        srcNodata=float("nan"),
+        dstNodata=float("nan"),
+        resampleAlg=gdal.GRA_NearestNeighbour,
+    )
+    dst_ds = gdal.Warp("", src_ds, options=warp_opts)
+    src_ds = None
+    if dst_ds is None:
+        raise WorkerError("DINSAR_WARP_FAILED", "GDAL Warp to EPSG:3857 returned None")
+
+    try:
+        warped = np.array(dst_ds.GetRasterBand(1).ReadAsArray(), dtype=np.float64)
+        gt_w = tuple(float(v) for v in dst_ds.GetGeoTransform())
+        w_w = int(dst_ds.RasterXSize)
+        h_w = int(dst_ds.RasterYSize)
+    finally:
+        dst_ds = None
+
+    canonical_cmap, lut, zero_anchored = _dinsar_resolve_colormap_lut(
+        colormap,
+        layer_kind=layer_kind,
+        ssot_path=ssot_path,
+    )
+    warped_valid = np.isfinite(warped)
+    u = zero_anchored_normalize(
+        np.where(warped_valid, warped, 0.0),
+        vmin,
+        vmax,
+        zero_anchored=zero_anchored,
+    )
+    rgb_u8 = sample_lut_rgb(lut, u)
+    rgba_u8 = np.zeros((h_w, w_w, 4), dtype=np.uint8)
+    rgba_u8[..., :3] = rgb_u8
+    rgba_u8[warped_valid, 3] = 255
+    rgba_u8[~warped_valid, 3] = 0
+    _dinsar_save_rgba_png_atomic(out_png_path, rgba_u8)
+
+    ct_3857_to_wgs84 = osr.CoordinateTransformation(srs_3857, srs_wgs84)
+    x_min_w = min(gt_w[0], gt_w[0] + w_w * gt_w[1])
+    x_max_w = max(gt_w[0], gt_w[0] + w_w * gt_w[1])
+    y_min_w = min(gt_w[3], gt_w[3] + h_w * gt_w[5])
+    y_max_w = max(gt_w[3], gt_w[3] + h_w * gt_w[5])
+
+    nw_lon, nw_lat, _ = ct_3857_to_wgs84.TransformPoint(x_min_w, y_max_w)
+    ne_lon, ne_lat, _ = ct_3857_to_wgs84.TransformPoint(x_max_w, y_max_w)
+    se_lon, se_lat, _ = ct_3857_to_wgs84.TransformPoint(x_max_w, y_min_w)
+    sw_lon, sw_lat, _ = ct_3857_to_wgs84.TransformPoint(x_min_w, y_min_w)
+    corners_wgs84 = [
+        [float(nw_lon), float(nw_lat)],
+        [float(ne_lon), float(ne_lat)],
+        [float(se_lon), float(se_lat)],
+        [float(sw_lon), float(sw_lat)],
+    ]
+    lons_c = [c[0] for c in corners_wgs84]
+    lats_c = [c[1] for c in corners_wgs84]
+    bounds_wgs84 = [float(min(lons_c)), float(min(lats_c)), float(max(lons_c)), float(max(lats_c))]
+
+    ct_src_to_3857 = osr.CoordinateTransformation(srs_src, srs_3857)
+    ct_src_to_wgs84 = osr.CoordinateTransformation(srs_src, srs_wgs84)
+    ct_wgs84_to_src = osr.CoordinateTransformation(srs_wgs84, srs_src)
+    inv_gt_src = gdal.InvGeoTransform(list(gt))
+
+    valid_pts = np.argwhere(valid_mask_2d & np.isfinite(values_2d))
+    errs_m: list[float] = []
+    exact_roundtrip = 0
+    tested_pts = 0
+    if valid_pts.shape[0] > 0 and inv_gt_src is not None:
+        sample_step = max(1, valid_pts.shape[0] // 25)
+        samples = valid_pts[::sample_step][:25]
+        for sr, sc in samples:
+            r_i = int(sr)
+            c_i = int(sc)
+            x_nat = gt[0] + (c_i + 0.5) * gt[1] + (r_i + 0.5) * gt[2]
+            y_nat = gt[3] + (c_i + 0.5) * gt[4] + (r_i + 0.5) * gt[5]
+            mx, my, _ = ct_src_to_3857.TransformPoint(x_nat, y_nat)
+            cw = min(w_w - 1, max(0, int(math.floor((mx - gt_w[0]) / gt_w[1]))))
+            rw = min(h_w - 1, max(0, int(math.floor((my - gt_w[3]) / gt_w[5]))))
+            cx_w = gt_w[0] + (cw + 0.5) * gt_w[1]
+            cy_w = gt_w[3] + (rw + 0.5) * gt_w[5]
+            errs_m.append(math.hypot(mx - cx_w, my - cy_w))
+
+            lon_rt, lat_rt, _ = ct_src_to_wgs84.TransformPoint(x_nat, y_nat)
+            x_rt, y_rt, _ = ct_wgs84_to_src.TransformPoint(lon_rt, lat_rt)
+            px_rt = inv_gt_src[0] + inv_gt_src[1] * x_rt + inv_gt_src[2] * y_rt
+            py_rt = inv_gt_src[3] + inv_gt_src[4] * x_rt + inv_gt_src[5] * y_rt
+            if int(math.floor(py_rt)) == r_i and int(math.floor(px_rt)) == c_i:
+                exact_roundtrip += 1
+            tested_pts += 1
+
+    pixel_size_m = max(abs(gt_w[1]), abs(gt_w[5]))
+    rms_m = math.sqrt(sum(e * e for e in errs_m) / len(errs_m)) if errs_m else 0.0
+    return {
+        "colormap": canonical_cmap,
+        "overlay_png_path": str(out_png_path),
+        "bounds_wgs84": bounds_wgs84,
+        "corners_wgs84": corners_wgs84,
+        "width": w_w,
+        "height": h_w,
+        "pixel_size_m": round(float(pixel_size_m), 4),
+        "alignment": {
+            "rms_m": round(float(rms_m), 4),
+            "tested_pts": tested_pts,
+            "exact_roundtrip": exact_roundtrip,
+        },
+    }
+
+
+def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
+    import numpy as np
+
+    workspace_dir = Path(str(cfg["workspace_dir"]))
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    render_only = bool(cfg.get("render_only", False))
+
+    layer_kind = str(cfg.get("layer_kind") or "los_displacement").strip()
+    if layer_kind not in DINSAR_VALID_LAYERS:
+        raise WorkerError(
+            "DINSAR_INVALID_LAYER_KIND",
+            f"Unsupported D-InSAR layer_kind '{layer_kind}'; expected one of {DINSAR_VALID_LAYERS}",
+        )
+
+    raw_min_coh = cfg.get("min_coherence")
+    min_coherence = 0.25 if raw_min_coh is None else float(raw_min_coh)
+    if not math.isfinite(min_coherence) or min_coherence < 0.0 or min_coherence > 1.0:
+        raise WorkerError("DINSAR_INVALID_PARAM", f"min_coherence out of range [0, 1]: {min_coherence}")
+
+    apply_water_mask = True if cfg.get("apply_water_mask") is None else bool(cfg.get("apply_water_mask"))
+
+    raw_fringe_scale = cfg.get("fringe_scale")
+    fringe_scale = 1.0 if raw_fringe_scale is None else float(raw_fringe_scale)
+    if not math.isfinite(fringe_scale) or fringe_scale <= 0.0 or fringe_scale > 16.0:
+        raise WorkerError("DINSAR_INVALID_PARAM", f"fringe_scale must be in (0, 16]: {fringe_scale}")
+
+    raw_stretch = cfg.get("stretch_vabs_mm")
+    stretch_vabs_mm: float | None = None
+    if raw_stretch is not None:
+        stretch_vabs_mm = float(raw_stretch)
+        if not math.isfinite(stretch_vabs_mm) or stretch_vabs_mm <= 0.0:
+            raise WorkerError("DINSAR_INVALID_PARAM", f"stretch_vabs_mm must be finite and > 0: {stretch_vabs_mm}")
+
+    ref_lat_raw = cfg.get("ref_lat")
+    ref_lon_raw = cfg.get("ref_lon")
+    if (ref_lat_raw is None) != (ref_lon_raw is None):
+        raise WorkerError("DINSAR_INVALID_REF_POINT", "ref_lat and ref_lon must be provided together")
+    custom_ref: tuple[float, float] | None = None
+    if ref_lat_raw is not None and ref_lon_raw is not None:
+        rlat = float(ref_lat_raw)
+        rlon = float(ref_lon_raw)
+        if not (math.isfinite(rlat) and math.isfinite(rlon) and -90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0):
+            raise WorkerError("DINSAR_INVALID_REF_POINT", f"Invalid WGS84 reference coordinate: ({rlat}, {rlon})")
+        custom_ref = (rlat, rlon)
+
+    colormap_ssot_path = cfg.get("colormap_ssot_path")
+    manifest_path = workspace_dir / DINSAR_MANIFEST_FILENAME
+    sources_path = workspace_dir / DINSAR_SOURCES_FILENAME
+
+    if render_only:
+        if not manifest_path.is_file():
+            raise WorkerError(
+                "DINSAR_MANIFEST_MISSING",
+                f"Workspace does not contain {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
+            )
+        if not sources_path.is_file():
+            raise WorkerError(
+                "DINSAR_SOURCES_MISSING",
+                f"Workspace does not contain {DINSAR_SOURCES_FILENAME}: {workspace_dir}",
+            )
+        sources = json.loads(sources_path.read_text(encoding="utf-8"))
+        pair_id = str(sources["pair_id"])
+        meta = dict(sources["metadata"])
+        unw_tif_path = Path(sources["unw_phase_tif"])
+        corr_tif_path = Path(sources["corr_tif"])
+        native_wrapped_path = Path(sources["native_wrapped_tif"]) if sources.get("native_wrapped_tif") else None
+        water_mask_path = Path(sources["water_mask_tif"]) if sources.get("water_mask_tif") else None
+        dem_tif_str = sources.get("dem_tif")
+    else:
+        pair_dir = Path(str(cfg["pair_dir"]))
+        discovered = _dinsar_discover_pair_files(pair_dir)
+        pair_id = discovered["pair_id"]
+        txt_path = Path(discovered["metadata_txt"]) if discovered.get("metadata_txt") else None
+        meta = _dinsar_parse_hyp3_metadata(txt_path, pair_id)
+        unw_tif_path = Path(discovered["unw_phase_tif"])
+        corr_tif_path = Path(discovered["corr_tif"])
+        native_wrapped_path = Path(discovered["native_wrapped_tif"]) if discovered.get("native_wrapped_tif") else None
+        water_mask_path = Path(discovered["water_mask_tif"]) if discovered.get("water_mask_tif") else None
+        dem_tif_str = discovered.get("dem_tif")
+        sources = {
+            "pair_id": pair_id,
+            "unw_phase_tif": str(unw_tif_path),
+            "corr_tif": str(corr_tif_path),
+            "native_wrapped_tif": str(native_wrapped_path) if native_wrapped_path else None,
+            "los_disp_tif": discovered.get("los_disp_tif"),
+            "dem_tif": dem_tif_str,
+            "water_mask_tif": str(water_mask_path) if water_mask_path else None,
+            "metadata_txt": discovered.get("metadata_txt"),
+            "metadata": meta,
+            "ref_phase_rad": 0.0,
+        }
+
+    unw_arr, gt, proj_wkt, width, height = _dinsar_read_geotiff(unw_tif_path)
+    corr_arr, _, _, corr_w, corr_h = _dinsar_read_geotiff(corr_tif_path)
+    if (corr_h, corr_w) != (height, width):
+        raise WorkerError(
+            "DINSAR_GRID_MISMATCH",
+            f"Coherence grid ({corr_w}x{corr_h}) does not match unwrapped phase grid ({width}x{height})",
+        )
+
+    water_arr = None
+    if water_mask_path is not None and water_mask_path.is_file():
+        w_arr, _, _, wm_w, wm_h = _dinsar_read_geotiff(water_mask_path)
+        if (wm_h, wm_w) == (height, width):
+            water_arr = w_arr
+
+    ref_phase_rad = 0.0
+    reference_lat: float | None = meta.get("reference_lat")
+    reference_lon: float | None = meta.get("reference_lon")
+    reference_row: int | None = None
+    reference_col: int | None = None
+
+    if custom_ref is not None:
+        r_lat, r_lon = custom_ref
+        rr, rc = _dinsar_lalo_to_row_col_gdal(r_lat, r_lon, gt, proj_wkt)
+        if rr < 0 or rr >= height or rc < 0 or rc >= width:
+            raise WorkerError(
+                "DINSAR_INVALID_REF_POINT",
+                f"Reference point ({r_lat:.6f}, {r_lon:.6f}) maps outside raster bounds ({width}x{height})",
+            )
+        ref_val = float(unw_arr[rr, rc])
+        if not math.isfinite(ref_val):
+            raise WorkerError(
+                "DINSAR_INVALID_REF_POINT",
+                f"Reference point ({r_lat:.6f}, {r_lon:.6f}) at pixel ({rr}, {rc}) has NoData unwrapped phase",
+            )
+        ref_phase_rad = ref_val
+        reference_lat = r_lat
+        reference_lon = r_lon
+        reference_row = rr
+        reference_col = rc
+    elif reference_lat is not None and reference_lon is not None:
+        try:
+            rr, rc = _dinsar_lalo_to_row_col_gdal(reference_lat, reference_lon, gt, proj_wkt)
+            if 0 <= rr < height and 0 <= rc < width:
+                reference_row = rr
+                reference_col = rc
+        except Exception:
+            reference_row = None
+            reference_col = None
+
+    unw_adj = unw_arr - ref_phase_rad
+    los_mm = DINSAR_PHASE_TO_LOS_MM * unw_adj
+
+    use_native_wrapped = (
+        native_wrapped_path is not None
+        and native_wrapped_path.is_file()
+        and abs(fringe_scale - 1.0) < 1e-9
+    )
+    if use_native_wrapped:
+        w_native, _, _, nw_w, nw_h = _dinsar_read_geotiff(native_wrapped_path)
+        if (nw_h, nw_w) == (height, width):
+            if abs(ref_phase_rad) > 1e-12:
+                shifted = w_native - ref_phase_rad
+                wrapped_rad = np.where(
+                    np.isfinite(w_native),
+                    np.arctan2(np.sin(shifted), np.cos(shifted)),
+                    np.nan,
+                )
+            else:
+                wrapped_rad = w_native
+            wrapped_source = "native_wrapped_tif"
+        else:
+            use_native_wrapped = False
+    if not use_native_wrapped:
+        scaled = fringe_scale * unw_adj
+        wrapped_rad = np.where(
+            np.isfinite(scaled),
+            np.arctan2(np.sin(scaled), np.cos(scaled)),
+            np.nan,
+        )
+        wrapped_source = "rewrapped_from_unw"
+
+    coh_clamped = np.where(np.isfinite(corr_arr), np.clip(corr_arr, 0.0, 1.0), np.nan)
+
+    los_tif_path = workspace_dir / "los_displacement_mm.tif"
+    wrapped_tif_path = workspace_dir / "wrapped_phase_rad.tif"
+    coh_tif_path = workspace_dir / "coherence.tif"
+    unw_adj_tif_path = workspace_dir / "unwrapped_phase_rad.tif"
+
+    _dinsar_write_geotiff_atomic(los_tif_path, los_mm.astype(np.float32), gt, proj_wkt, unit="mm")
+    _dinsar_write_geotiff_atomic(wrapped_tif_path, wrapped_rad.astype(np.float32), gt, proj_wkt, unit="rad")
+    _dinsar_write_geotiff_atomic(unw_adj_tif_path, unw_adj.astype(np.float32), gt, proj_wkt, unit="rad")
+    if not render_only or not coh_tif_path.is_file():
+        _dinsar_write_geotiff_atomic(coh_tif_path, coh_clamped.astype(np.float32), gt, proj_wkt, unit="")
+
+    coh_ok = np.isfinite(coh_clamped) & (coh_clamped >= min_coherence)
+    water_ok = np.ones((height, width), dtype=bool)
+    if apply_water_mask and water_arr is not None:
+        water_ok = np.isfinite(water_arr) & (water_arr != 0.0)
+
+    los_valid = np.isfinite(los_mm) & coh_ok & water_ok
+    wrap_valid = np.isfinite(wrapped_rad) & coh_ok & water_ok
+    coh_valid = np.isfinite(coh_clamped)
+
+    valid_los_vals = los_mm[los_valid]
+    total_pixels = int(height * width)
+    valid_pixels = int(valid_los_vals.size)
+    valid_ratio = round(float(valid_pixels) / float(total_pixels), 6) if total_pixels > 0 else 0.0
+    if valid_pixels > 0:
+        min_mm = float(np.min(valid_los_vals))
+        max_mm = float(np.max(valid_los_vals))
+        mean_mm = float(np.mean(valid_los_vals))
+        p2_mm = float(np.percentile(valid_los_vals, 2.0))
+        p98_mm = float(np.percentile(valid_los_vals, 98.0))
+        auto_bounds = estimate_robust_insar_bounds(valid_los_vals, kind="displacement")
+        display_vabs_mm = float(stretch_vabs_mm) if stretch_vabs_mm is not None else float(auto_bounds["vabs_auto"])
+    else:
+        min_mm = 0.0
+        max_mm = 0.0
+        mean_mm = 0.0
+        p2_mm = 0.0
+        p98_mm = 0.0
+        display_vabs_mm = float(stretch_vabs_mm) if stretch_vabs_mm is not None else NOISE_FLOOR_DISPLACEMENT_MM
+
+    finite_coh = coh_clamped[coh_valid]
+    median_coherence = float(np.median(finite_coh)) if finite_coh.size > 0 else 0.0
+
+    req_colormap = cfg.get("colormap")
+
+    def _render_layer(kind: str, cmap_override: str | None) -> dict[str, Any]:
+        png_path = workspace_dir / DINSAR_LAYER_PNG_NAMES[kind]
+        if kind == "los_displacement":
+            return _dinsar_render_3857_overlay(
+                los_mm,
+                los_valid,
+                gt,
+                proj_wkt,
+                layer_kind=kind,
+                colormap=cmap_override,
+                vmin=-display_vabs_mm,
+                vmax=display_vabs_mm,
+                out_png_path=png_path,
+                ssot_path=colormap_ssot_path,
+            )
+        if kind == "wrapped_phase":
+            return _dinsar_render_3857_overlay(
+                wrapped_rad,
+                wrap_valid,
+                gt,
+                proj_wkt,
+                layer_kind=kind,
+                colormap=cmap_override,
+                vmin=-math.pi,
+                vmax=math.pi,
+                out_png_path=png_path,
+                ssot_path=colormap_ssot_path,
+            )
+        return _dinsar_render_3857_overlay(
+            coh_clamped,
+            coh_valid,
+            gt,
+            proj_wkt,
+            layer_kind="coherence",
+            colormap=cmap_override,
+            vmin=0.0,
+            vmax=1.0,
+            out_png_path=png_path,
+            ssot_path=colormap_ssot_path,
+        )
+
+    active_render: dict[str, Any] | None = None
+    if render_only:
+        active_render = _render_layer(layer_kind, req_colormap)
+    else:
+        for kind in DINSAR_VALID_LAYERS:
+            cmap_for_kind = req_colormap if kind == layer_kind else None
+            rendered = _render_layer(kind, cmap_for_kind)
+            if kind == layer_kind:
+                active_render = rendered
+
+    assert active_render is not None
+    sources["ref_phase_rad"] = float(ref_phase_rad)
+    _dinsar_write_atomic_json(sources_path, sources)
+
+    fringe_mm = round(DINSAR_HALF_WAVELENGTH_MM / fringe_scale, 5)
+    manifest_payload: dict[str, Any] = {
+        "pair_id": pair_id,
+        "workspace_dir": str(workspace_dir),
+        "manifest_path": str(manifest_path),
+        "source_kind": "hyp3_dinsar",
+        "active_layer_kind": layer_kind,
+        "colormap": active_render["colormap"],
+        "unit": DINSAR_LAYER_UNITS[layer_kind],
+        "wrapped_source": wrapped_source,
+        "fringe_scale": float(fringe_scale),
+        "fringe_mm": float(fringe_mm),
+        "wavelength_mm": float(DINSAR_S1_WAVELENGTH_MM),
+        "applied_min_coherence": float(min_coherence),
+        "applied_water_mask": bool(apply_water_mask),
+        "overlay_png_path": active_render["overlay_png_path"],
+        "overlay_data_url": "",
+        "los_displacement_tif": str(los_tif_path),
+        "wrapped_phase_tif": str(wrapped_tif_path),
+        "coherence_tif": str(coh_tif_path),
+        "dem_tif": dem_tif_str,
+        "bounds_wgs84": active_render["bounds_wgs84"],
+        "corners_wgs84": active_render["corners_wgs84"],
+        "width": int(active_render["width"]),
+        "height": int(active_render["height"]),
+        "reference_lat": reference_lat,
+        "reference_lon": reference_lon,
+        "reference_row": reference_row,
+        "reference_col": reference_col,
+        "reference_granule": meta.get("reference_granule"),
+        "secondary_granule": meta.get("secondary_granule"),
+        "reference_date": meta.get("reference_date"),
+        "secondary_date": meta.get("secondary_date"),
+        "pass_direction": meta.get("pass_direction"),
+        "baseline_m": meta.get("baseline_m"),
+        "resolution_m": meta.get("resolution_m"),
+        "stats": {
+            "min_mm": round(min_mm, 4),
+            "max_mm": round(max_mm, 4),
+            "mean_mm": round(mean_mm, 4),
+            "p2_mm": round(p2_mm, 4),
+            "p98_mm": round(p98_mm, 4),
+            "display_vabs_mm": round(display_vabs_mm, 4),
+            "median_coherence": round(median_coherence, 6),
+            "valid_pixels": valid_pixels,
+            "total_pixels": total_pixels,
+            "valid_ratio": valid_ratio,
+        },
+        "alignment": active_render["alignment"],
+    }
+    _dinsar_write_atomic_json(manifest_path, manifest_payload)
+    out = dict(manifest_payload)
+    out["ok"] = True
+    out["pixel_size_m"] = active_render["pixel_size_m"]
+    return out
+
+
+def _dinsar_read_single_pixel(path: Path, row: int, col: int) -> float | None:
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        return None
+    try:
+        if row < 0 or row >= ds.RasterYSize or col < 0 or col >= ds.RasterXSize:
+            return None
+        band = ds.GetRasterBand(1)
+        arr = band.ReadAsArray(col, row, 1, 1)
+        if arr is None:
+            return None
+        val = float(arr[0, 0])
+        nodata = band.GetNoDataValue()
+        if not math.isfinite(val):
+            return None
+        if nodata is not None and not (isinstance(nodata, float) and math.isnan(nodata)):
+            if val == float(nodata):
+                return None
+        return val
+    finally:
+        ds = None
+
+
+def _dinsar_read_pixel_at_lalo(path: Path, lat: float, lon: float) -> float | None:
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        return None
+    try:
+        gt = tuple(float(v) for v in ds.GetGeoTransform())
+        proj_wkt = str(ds.GetProjection() or "")
+        row, col = _dinsar_lalo_to_row_col_gdal(lat, lon, gt, proj_wkt)
+        if row < 0 or row >= ds.RasterYSize or col < 0 or col >= ds.RasterXSize:
+            return None
+        band = ds.GetRasterBand(1)
+        arr = band.ReadAsArray(col, row, 1, 1)
+        if arr is None:
+            return None
+        val = float(arr[0, 0])
+        nodata = band.GetNoDataValue()
+        if not math.isfinite(val):
+            return None
+        if nodata is not None and not (isinstance(nodata, float) and math.isnan(nodata)):
+            if val == float(nodata):
+                return None
+        return val
+    finally:
+        ds = None
+
+
+def mode_dinsar_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    workspace_dir = Path(str(cfg["workspace_dir"]))
+    manifest_path = workspace_dir / DINSAR_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        raise WorkerError(
+            "DINSAR_MANIFEST_MISSING",
+            f"Workspace does not contain {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sources_path = workspace_dir / DINSAR_SOURCES_FILENAME
+    sources = json.loads(sources_path.read_text(encoding="utf-8")) if sources_path.is_file() else {}
+
+    lat = float(cfg["lat"])
+    lon = float(cfg["lon"])
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        raise WorkerError("DINSAR_INVALID_COORD", f"Invalid WGS84 coordinate: ({lat}, {lon})")
+
+    raw_min_coh = cfg.get("min_coherence")
+    min_coherence = (
+        float(manifest.get("applied_min_coherence", 0.25))
+        if raw_min_coh is None
+        else float(raw_min_coh)
+    )
+    if not math.isfinite(min_coherence) or min_coherence < 0.0 or min_coherence > 1.0:
+        raise WorkerError("DINSAR_INVALID_PARAM", f"min_coherence out of range [0, 1]: {min_coherence}")
+    apply_water_mask = (
+        bool(manifest.get("applied_water_mask", True))
+        if cfg.get("apply_water_mask") is None
+        else bool(cfg.get("apply_water_mask"))
+    )
+
+    los_path = Path(manifest.get("los_displacement_tif") or (workspace_dir / "los_displacement_mm.tif"))
+    wrap_path = Path(manifest.get("wrapped_phase_tif") or (workspace_dir / "wrapped_phase_rad.tif"))
+    coh_path = Path(manifest.get("coherence_tif") or (workspace_dir / "coherence.tif"))
+    unw_adj_path = workspace_dir / "unwrapped_phase_rad.tif"
+    dem_path = Path(manifest["dem_tif"]) if manifest.get("dem_tif") else None
+    water_mask_path = Path(sources["water_mask_tif"]) if sources.get("water_mask_tif") else None
+
+    ds_los = gdal.Open(str(los_path), gdal.GA_ReadOnly)
+    if ds_los is None:
+        raise WorkerError("DINSAR_GDAL_OPEN_FAILED", f"Failed to open LOS GeoTIFF: {los_path}")
+    try:
+        gt = tuple(float(v) for v in ds_los.GetGeoTransform())
+        proj_wkt = str(ds_los.GetProjection() or "")
+        width = int(ds_los.RasterXSize)
+        height = int(ds_los.RasterYSize)
+    finally:
+        ds_los = None
+
+    row, col = _dinsar_lalo_to_row_col_gdal(lat, lon, gt, proj_wkt)
+    ref_lat = manifest.get("reference_lat")
+    ref_lon = manifest.get("reference_lon")
+
+    if row < 0 or row >= height or col < 0 or col >= width:
+        return {
+            "ok": True,
+            "status": "out_of_bounds",
+            "lat": lat,
+            "lon": lon,
+            "row": None,
+            "col": None,
+            "los_displacement_mm": None,
+            "unwrapped_phase_rad": None,
+            "wrapped_phase_rad": None,
+            "coherence": None,
+            "dem_m": None,
+            "masked": True,
+            "reference_lat": ref_lat,
+            "reference_lon": ref_lon,
+        }
+
+    los_val = _dinsar_read_single_pixel(los_path, row, col)
+    wrap_val = _dinsar_read_single_pixel(wrap_path, row, col) if wrap_path.is_file() else None
+    coh_val = _dinsar_read_single_pixel(coh_path, row, col) if coh_path.is_file() else None
+    unw_val = (
+        _dinsar_read_single_pixel(unw_adj_path, row, col)
+        if unw_adj_path.is_file()
+        else (los_val / DINSAR_PHASE_TO_LOS_MM if los_val is not None else None)
+    )
+    dem_val = _dinsar_read_pixel_at_lalo(dem_path, lat, lon) if (dem_path is not None and dem_path.is_file()) else None
+
+    water_masked = False
+    if apply_water_mask and water_mask_path is not None and water_mask_path.is_file():
+        w_val = _dinsar_read_single_pixel(water_mask_path, row, col)
+        if w_val is not None and w_val == 0.0:
+            water_masked = True
+
+    coh_masked = coh_val is None or coh_val < min_coherence
+    is_masked = (los_val is None) or coh_masked or water_masked
+
+    if is_masked:
+        return {
+            "ok": True,
+            "status": "masked_nodata",
+            "lat": lat,
+            "lon": lon,
+            "row": row,
+            "col": col,
+            "los_displacement_mm": None,
+            "unwrapped_phase_rad": None,
+            "wrapped_phase_rad": None,
+            "coherence": round(coh_val, 6) if coh_val is not None else None,
+            "dem_m": round(dem_val, 3) if dem_val is not None else None,
+            "masked": True,
+            "reference_lat": ref_lat,
+            "reference_lon": ref_lon,
+        }
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "lat": lat,
+        "lon": lon,
+        "row": row,
+        "col": col,
+        "los_displacement_mm": round(los_val, 4),
+        "unwrapped_phase_rad": round(unw_val, 6) if unw_val is not None else None,
+        "wrapped_phase_rad": round(wrap_val, 6) if wrap_val is not None else None,
+        "coherence": round(coh_val, 6) if coh_val is not None else None,
+        "dem_m": round(dem_val, 3) if dem_val is not None else None,
+        "masked": False,
+        "reference_lat": ref_lat,
+        "reference_lon": ref_lon,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="EOStage InSAR MintPy Worker")
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["probe", "clip_align", "adapt_nisar_gunw", "run_stage", "apply_corrections", "mode_quality", "phase_closure_qc", "query_result", "query_pixel", "export"],
+        choices=[
+            "probe",
+            "clip_align",
+            "adapt_nisar_gunw",
+            "run_stage",
+            "apply_corrections",
+            "mode_quality",
+            "phase_closure_qc",
+            "query_result",
+            "query_pixel",
+            "export",
+            "dinsar_prepare_pair",
+            "dinsar_query_pixel",
+        ],
     )
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
@@ -8067,6 +9131,8 @@ def main() -> int:
             "query_result": mode_query_result,
             "query_pixel": mode_query_pixel,
             "export": mode_export,
+            "dinsar_prepare_pair": mode_dinsar_prepare_pair,
+            "dinsar_query_pixel": mode_dinsar_query_pixel,
         }
         result = handlers[args.mode](cfg)
         emit_json(result)

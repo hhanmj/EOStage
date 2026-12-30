@@ -52,6 +52,10 @@ pub struct QgisExportRequest {
     #[serde(default)]
     pub coherence_tif: Option<String>,
     #[serde(default)]
+    pub wrapped_phase_tif: Option<String>,
+    #[serde(default)]
+    pub wrapped_phase_colormap_id: Option<String>,
+    #[serde(default)]
     pub mdow_hillshade_tif: Option<String>,
     #[serde(default)]
     pub reference_lat_lon: Option<[f64; 2]>,
@@ -512,6 +516,8 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
     let def_norm = normalize_qgis_input_path("deformation_tif", &req.deformation_tif)?;
     let coh_norm =
         normalize_optional_qgis_input_path("coherence_tif", req.coherence_tif.as_deref())?;
+    let wrapped_norm =
+        normalize_optional_qgis_input_path("wrapped_phase_tif", req.wrapped_phase_tif.as_deref())?;
     let mdow_norm = normalize_optional_qgis_input_path(
         "mdow_hillshade_tif",
         req.mdow_hillshade_tif.as_deref(),
@@ -522,6 +528,7 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
     )?;
     let def_src = validate_input_file_path("deformation_tif", &def_norm)?;
     let coh_src = validate_optional_input_file("coherence_tif", coh_norm.as_deref())?;
+    let wrapped_src = validate_optional_input_file("wrapped_phase_tif", wrapped_norm.as_deref())?;
     let mdow_src = validate_optional_input_file("mdow_hillshade_tif", mdow_norm.as_deref())?;
     let ref_gj_src =
         validate_optional_input_file("reference_point_geojson", ref_gj_norm.as_deref())?;
@@ -555,7 +562,13 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
     // Fail closed on invalid/non-GeoTIFF raster inputs and extract real CRS & extents.
     let def_meta = read_geotiff_meta(&def_src)?;
     let coh_meta = coh_src.as_deref().map(read_geotiff_meta).transpose()?;
+    let wrapped_meta = wrapped_src.as_deref().map(read_geotiff_meta).transpose()?;
     let mdow_meta = mdow_src.as_deref().map(read_geotiff_meta).transpose()?;
+
+    let wrapped_colormap_id = insar_colormap::resolve_colormap_id(
+        req.wrapped_phase_colormap_id.as_deref(),
+        insar_colormap::DEFAULT_WRAPPED_PHASE_COLORMAP,
+    );
 
     let colormap_id = insar_colormap::resolve_colormap_id(
         req.colormap_id.as_deref(),
@@ -714,6 +727,42 @@ pub(crate) fn export_insar_qgis_project_sync_with_root(
             )),
             vector_renderer: None,
         });
+
+        if let (Some(ref src), Some(ref meta)) = (wrapped_src, wrapped_meta) {
+            let wrap_stretch = insar_colormap::ZeroAnchoredStretch::linear(
+                -std::f64::consts::PI,
+                std::f64::consts::PI,
+            );
+            copy_synced(src, &layers_dir.join("wrapped_phase_rad.tif"))?;
+            write_synced(
+                &layers_dir.join("wrapped_phase_rad.qml"),
+                build_crameri_raster_qml(
+                    &wrapped_colormap_id,
+                    wrap_stretch,
+                    "rad",
+                    QGIS_BLEND_MODE_NORMAL,
+                )
+                .as_bytes(),
+            )?;
+            let rel = "./layers/wrapped_phase_rad.tif";
+            included.push(rel.to_owned());
+            specs.push(LayerSpec {
+                id: "insar_wrapped_phase".into(),
+                name: "Wrapped Fringes (-pi to +pi rad)".into(),
+                rel: rel.into(),
+                is_vec: false,
+                checked: false, // Unchecked by default so LOS displacement composites cleanly over hillshade
+                blend: QGIS_BLEND_MODE_NORMAL,
+                epsg: meta.epsg,
+                extent: meta.extent,
+                pipe: Some(build_crameri_raster_renderer_xml(
+                    &wrapped_colormap_id,
+                    wrap_stretch,
+                    "rad",
+                )),
+                vector_renderer: None,
+            });
+        }
 
         if let (Some(ref src), Some(ref meta)) = (coh_src, coh_meta) {
             copy_synced(src, &layers_dir.join("coherence.tif"))?;
@@ -1306,6 +1355,72 @@ mod tests {
             });
             assert!(err.is_err(), "expected error for [{vmin}, {vmax}]");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_insar_qgis_dinsar_with_wrapped_fringes_includes_romao_qml() {
+        let dir = tmp_dir("dinsar_wrapped");
+        let (los, coh, wrap) = (
+            dir.join("los_displacement_mm.tif"),
+            dir.join("coherence.tif"),
+            dir.join("wrapped_phase_rad.tif"),
+        );
+        let los_data: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 12.5).collect();
+        let wrap_data: Vec<f32> = (0..64)
+            .map(|i| -std::f32::consts::PI + (i as f32 / 63.0) * 2.0 * std::f32::consts::PI)
+            .collect();
+        write_wgs84_float32_geotiff(&los, 8, 8, &los_data, 87.0, 29.0, 0.01, 0.01).expect("los");
+        write_wgs84_float32_geotiff(&coh, 8, 8, &[0.82_f32; 64], 87.0, 29.0, 0.01, 0.01)
+            .expect("coh");
+        write_wgs84_float32_geotiff(&wrap, 8, 8, &wrap_data, 87.0, 29.0, 0.01, 0.01).expect("wrap");
+
+        let resp = export_insar_qgis_project_sync(&QgisExportRequest {
+            project_slug: "dingri_dinsar".into(),
+            project_title: Some("Dingri Mw 7.1 D-InSAR".into()),
+            output_dir: dir.join("out").to_string_lossy().into_owned(),
+            deformation_tif: los.to_string_lossy().into_owned(),
+            deformation_kind: Some("los_displacement_mm".into()),
+            colormap_id: Some("vik".into()),
+            coherence_tif: Some(coh.to_string_lossy().into_owned()),
+            wrapped_phase_tif: Some(wrap.to_string_lossy().into_owned()),
+            wrapped_phase_colormap_id: None, // defaults to cyclic Crameri romaO
+            reference_lat_lon: Some([28.51, 87.62]),
+            ..Default::default()
+        })
+        .expect("dinsar qgis export");
+
+        assert!(resp
+            .included_layers
+            .contains(&"./layers/los_displacement_mm.tif".to_owned()));
+        assert!(resp
+            .included_layers
+            .contains(&"./layers/coherence.tif".to_owned()));
+        assert!(resp
+            .included_layers
+            .contains(&"./layers/wrapped_phase_rad.tif".to_owned()));
+
+        let pkg = PathBuf::from(&resp.package_dir);
+        assert!(pkg.join("layers/los_displacement_mm.tif").is_file());
+        assert!(pkg.join("layers/los_displacement_mm.qml").is_file());
+        assert!(pkg.join("layers/coherence.tif").is_file());
+        assert!(pkg.join("layers/wrapped_phase_rad.tif").is_file());
+
+        let wqml = fs::read_to_string(pkg.join("layers/wrapped_phase_rad.qml")).expect("wqml");
+        assert_xml_ok(&wqml);
+        assert!(wqml.contains("classificationMin=\"-3.141593\""));
+        assert!(wqml.contains("classificationMax=\"3.141593\""));
+        assert!(wqml.contains(" rad\""));
+        assert_eq!(wqml.matches("<item alpha=\"255\"").count(), 256);
+        let [r0, g0, b0] = insar_colormap::sample_rgb("romaO", 0.0);
+        assert!(wqml.contains(&format!("color=\"#{r0:02X}{g0:02X}{b0:02X}\"")));
+
+        let qgs = read_qgs(&resp.qgz_path);
+        assert_xml_ok(&qgs);
+        assert!(qgs.contains("id=\"insar_wrapped_phase\""));
+        assert!(qgs.contains("./layers/wrapped_phase_rad.tif"));
+        assert!(qgs.contains("id=\"insar_wrapped_phase\" name=\"Wrapped Fringes (-pi to +pi rad)\" source=\"./layers/wrapped_phase_rad.tif\" providerKey=\"gdal\" checked=\"Qt::Unchecked\""));
 
         let _ = fs::remove_dir_all(&dir);
     }
