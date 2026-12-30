@@ -676,14 +676,14 @@ export const settings = {
     probeServiceError: "网络探测服务异常",
     providerSiteFailed: "无法打开提供方官网链接。",
     title: "网络与代理策略",
-    description: "一键选择网络场景预设或按数据源独立设置分流；智能分流下大流量遥感源保持直连，GEE / Google GEM-15、ISRO Bhoonidhi 与公开科研数据仓默认走系统代理。",
+    description: "一键选择网络场景预设或按数据源独立设置分流；智能分流下大流量遥感源保持直连，GEE / Google GEM-15、ISRO Bhoonidhi、公开科研数据仓与 COMET-LiCSAR 默认走系统代理。",
     presetsTitle: "一键网络场景预设",
     presetsDescription: "点击预设可快速应用推荐分流方案，也可在下方针对单个数据源独立调整。",
     presets: {
       smart_split: {
         title: "智能分流",
         badge: "中国大陆推荐",
-        description: "ASF、CDSE、USGS、MPC、DEM、GACOS、LiCSAR 等高带宽源直连；GEE / GEM-15、Bhoonidhi 与 GitHub / HuggingFace 走系统代理",
+        description: "ASF、CDSE、USGS、MPC、DEM、GACOS 等高带宽源直连；GEE / GEM-15、Bhoonidhi、GitHub / HuggingFace 与 COMET-LiCSAR 走系统代理",
       },
       all_system: {
         title: "全走系统代理",
@@ -755,6 +755,7 @@ export const settings = {
       comet_licsar: "全球 Sentinel-1 InSAR 干涉图、相干性与形变序列门户",
     },
     switchChannelToSystemProxyAndRetry: "切换该数据源为系统代理并重试",
+    checkNetworkProxySettings: "检查网络与代理设置",
     switchedChannelToSystemProxyToast: "已将「{channel}」切换为系统代理并正在重试",
     probeTitle: "连通性探测",
     probeDescription: "逐提供方探测各数据中心入口（按当前代理策略）。",

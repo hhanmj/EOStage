@@ -127,6 +127,16 @@ function sanitizeOpenGeodataContext(raw: string): string {
   if (/^TIANDITU_TOKEN_REQUIRED\b/.test(trimmed)) {
     return t("errors.bridgeText.tiandituTokenRequired");
   }
+  const licsarMatch = trimmed.match(
+    /^(LICSAR_JASMIN_UNAVAILABLE|LICSAR_UPSTREAM_NOT_FOUND|LICSAR_UPSTREAM_TIMEOUT|LICSAR_TRACK_DISCOVERY_FAILED)\b/,
+  );
+  if (licsarMatch) {
+    const localized = lookupErrorText("bridge", licsarMatch[1]);
+    if (localized) {
+      const httpStatusMatch = trimmed.match(/\bHTTP\s+([45]\d{2})\b/i);
+      return httpStatusMatch ? `${localized} (HTTP ${httpStatusMatch[1]})` : localized;
+    }
+  }
   const isDlrEnmapError = /^(?:DLR_ENMAP_STAC_HTTP_ERROR|DLR_ENMAP_STAC_SEARCH_FAILED)\b/.test(trimmed);
   const scrubbed = trimmed
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gi, "[REDACTED_KEY]")

@@ -38,8 +38,19 @@ export function estimateDisplayWidth(text: string): number {
 }
 
 const STRICT_EXT_RE = /^\.[A-Za-z0-9]{1,10}$/;
+const COMPOUND_EXT_RE =
+  /(?:\.geo\.[A-Za-z0-9_]{1,12}\.tiff?|\.cog\.tiff?|\.SAFE\.zip|\.tar\.(?:gz|bz2|xz|zst)|\.(?:tif|tiff|nc|h5|json|csv|xml)\.gz|\.v\d+\.\d+)$/i;
 
 function findExtensionIndex(chars: string[], maxExtLength = 12): number {
+  const joined = chars.join("");
+  const compoundMatch = COMPOUND_EXT_RE.exec(joined);
+  if (compoundMatch && compoundMatch.index > 0) {
+    const extCharLen = segmentGraphemes(compoundMatch[0]).length;
+    const compoundStart = chars.length - extCharLen;
+    if (compoundStart > 0) {
+      return compoundStart;
+    }
+  }
   const dotIdx = chars.lastIndexOf(".");
   // Leading dotfiles (e.g. `.gitignore`) are not treated as extensions.
   if (dotIdx <= 0) return -1;

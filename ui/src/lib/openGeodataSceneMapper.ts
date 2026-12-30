@@ -3,6 +3,24 @@ import type { Bbox, Json, SceneRow } from "./bridge.ts";
 import { localizedSourceDisplayName } from "./dataSourceCatalogLogic.ts";
 import { getDataSourceFilterSpec } from "./dataSourceFilterContract.ts";
 
+function formatLicsarProductTypeLabel(rawType: string): string {
+  const locale = getCurrentLocale();
+  const up = rawType.trim().toUpperCase();
+  if (up === "GEOCODED_COHERENCE_GEOTIFF") {
+    return locale === "en" ? "Coherence" : locale === "ja" ? "コヒーレンス" : "相干图";
+  }
+  if (up === "GEOCODED_UNW_GEOTIFF") {
+    return locale === "en" ? "Unwrapped" : locale === "ja" ? "アンラップ位相" : "解缠相位";
+  }
+  if (up === "GEOCODED_WRAPPED_PHA_GEOTIFF") {
+    return locale === "en" ? "Wrapped Phase" : locale === "ja" ? "ラップ位相" : "缠绕相位";
+  }
+  if (up === "GEOCODED_HGT_GEOTIFF") {
+    return "DEM";
+  }
+  return rawType;
+}
+
 export function bboxToGeoJsonPolygon(b: Bbox): Json {
   return {
     type: "Polygon",
@@ -95,12 +113,17 @@ export function mapOpenGeodataResponseToScenes(
         file_name: String(item.title || idStr),
         scene_id: idStr,
         platform: String(item.platform || displayTitle),
-        product_type: String(
-          item.product_type ||
-            item.science_level ||
-            item.asset_key ||
-            (typeof item.magnitude === "number" ? `Mw ${item.magnitude.toFixed(1)}` : ""),
-        ),
+        product_type: (() => {
+          const rawProductType = String(
+            item.product_type ||
+              item.science_level ||
+              item.asset_key ||
+              (typeof item.magnitude === "number" ? `Mw ${item.magnitude.toFixed(1)}` : ""),
+          );
+          return resourceId === "science.comet.licsar.v1" && rawProductType
+            ? formatLicsarProductTypeLabel(rawProductType)
+            : rawProductType;
+        })(),
         beam_mode: String(item.beam_mode || item.science_level || ""),
         polarization: String(item.polarization || ""),
         acquisition_datetime: dtStr,

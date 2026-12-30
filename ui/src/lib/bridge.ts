@@ -2519,8 +2519,21 @@ let mockCredentials: CredentialStatus = {
 };
 let mockNetworkSettings: NetworkSettings = {
   ok: true,
-  proxy_enabled: true,
+  proxy_enabled: false,
   proxy_url: "",
+  global_mode: "direct",
+  source_overrides: {
+    gee: "system",
+    bhoonidhi: "system",
+    public_data: "system",
+    earthdata: "follow_global",
+    cdse: "follow_global",
+    usgs_m2m: "follow_global",
+    dem: "follow_global",
+    gacos: "follow_global",
+    mpc: "follow_global",
+    comet_licsar: "system",
+  },
   cache_enabled: true,
   cache_dir: "C:\\Users\\<user>\\AppData\\Local\\EOStage\\cache",
   cache_limit_mb: 10240,
@@ -12569,9 +12582,20 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
         const record = error && typeof error === "object"
           ? error as Record<string, unknown>
           : null;
+        const rawContext =
+          typeof record?.context === "string"
+            ? record.context
+            : typeof record?.error === "string"
+              ? record.error
+              : typeof error === "string"
+                ? error
+                : "";
+        const extractedSubCode =
+          rawContext.trim().match(/^([A-Z][A-Z0-9_]{3,})\s*:/)?.[1] ?? null;
         return {
           ok: false,
           code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_QUERY_FAILED",
+          ...(extractedSubCode ? { error_code: extractedSubCode } : {}),
           error: formatBridgeErrorValue(error),
         };
       }

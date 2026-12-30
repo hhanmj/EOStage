@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { errors as enErrors } from "../../i18n/locales/en/errors.ts";
+import { errors as jaErrors } from "../../i18n/locales/ja/errors.ts";
+import { errors as zhCnErrors } from "../../i18n/locales/zh-CN/errors.ts";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
   KNOWN_NETWORK_SOURCES,
@@ -83,7 +86,7 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
   }
 });
 
-test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData through proxy while 7 direct-friendly channels stay direct (10/10 parity)", () => {
+test("per-channel Smart Split defaults route GEE, Bhoonidhi, PublicData, and COMET-LiCSAR through proxy while 6 direct-friendly channels stay direct (10/10 parity)", () => {
   assert.deepEqual(
     KNOWN_NETWORK_SOURCES.map((s) => s.id),
     [
@@ -117,7 +120,12 @@ test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData thro
       defaults.global_mode,
       defaults.source_overrides[src.id]!,
     );
-    if (src.id === "gee" || src.id === "bhoonidhi" || src.id === "public_data") {
+    if (
+      src.id === "gee" ||
+      src.id === "bhoonidhi" ||
+      src.id === "public_data" ||
+      src.id === "comet_licsar"
+    ) {
       assert.equal(eff, "system");
     } else {
       assert.equal(eff, "direct");
@@ -138,6 +146,24 @@ test("per-channel Smart Split defaults route GEE, Bhoonidhi, and PublicData thro
   assert.equal(resolveEffectiveChannelMode("direct", normalized.bhoonidhi), "direct");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.public_data), "system");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.earthdata), "direct");
+});
+
+test("fresh clean profile defaults comet_licsar to system proxy with smart_split preset active", () => {
+  const defaults = getDefaultNetworkProxySettings();
+  assert.equal(defaults.global_mode, "direct");
+  assert.equal(defaults.source_overrides.comet_licsar, "system");
+  assert.equal(
+    resolveEffectiveChannelMode(defaults.global_mode, defaults.source_overrides.comet_licsar),
+    "system",
+  );
+  assert.equal(
+    detectActiveNetworkScenePreset(defaults.global_mode, defaults.source_overrides),
+    "smart_split",
+  );
+
+  const normalizedEmpty = normalizeSourceOverrides(undefined);
+  assert.equal(normalizedEmpty.comet_licsar, "system");
+  assert.equal(detectActiveNetworkScenePreset("direct", normalizedEmpty), "smart_split");
 });
 
 test("three one-click network scene presets apply and detect cleanly", () => {
@@ -229,6 +255,151 @@ test("GEM-15 routes to gee, FABDEM & Active Faults route to public_data, and tra
     }),
     false,
   );
+  assert.equal(
+    isNetworkTransportFailure({ codes: ["LICSAR_JASMIN_UNAVAILABLE"] }),
+    true,
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+      channelId: "comet_licsar",
+      codes: ["LICSAR_JASMIN_UNAVAILABLE"],
+    }),
+    true,
+  );
+  // Regression for Bug #1: COMET-LiCSAR must map to comet_licsar even when stale demSource="COP30" is present,
+  // and must NOT offer "switch to system proxy" when comet_licsar is already set to "system".
+  assert.equal(
+    resolveNetworkChannelForContext({
+      resourceId: "science.comet.licsar.v1",
+      demSource: "COP30",
+      errorText: "无法连接 COMET-LiCSAR (JASMIN) 上游目录服务。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试。",
+    }),
+    "comet_licsar",
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: defaults.source_overrides,
+      channelId: "comet_licsar",
+      codes: ["LICSAR_JASMIN_UNAVAILABLE"],
+    }),
+    false,
+  );
+});
+
+test("P1-1: localized zh-CN, en, and ja LICSAR & openGeodataNetworkProxy messages trigger transport recovery even when codes is null", () => {
+  const localizedCases: Array<{ locale: string; label: string; message: string }> = [
+    { locale: "zh-CN", label: "LICSAR_JASMIN_UNAVAILABLE", message: zhCnErrors.bridge.LICSAR_JASMIN_UNAVAILABLE },
+    { locale: "en", label: "LICSAR_JASMIN_UNAVAILABLE", message: enErrors.bridge.LICSAR_JASMIN_UNAVAILABLE },
+    { locale: "ja", label: "LICSAR_JASMIN_UNAVAILABLE", message: jaErrors.bridge.LICSAR_JASMIN_UNAVAILABLE },
+    { locale: "zh-CN", label: "LICSAR_UPSTREAM_TIMEOUT", message: zhCnErrors.bridge.LICSAR_UPSTREAM_TIMEOUT },
+    { locale: "en", label: "LICSAR_UPSTREAM_TIMEOUT", message: enErrors.bridge.LICSAR_UPSTREAM_TIMEOUT },
+    { locale: "ja", label: "LICSAR_UPSTREAM_TIMEOUT", message: jaErrors.bridge.LICSAR_UPSTREAM_TIMEOUT },
+    { locale: "zh-CN", label: "LICSAR_TRACK_DISCOVERY_FAILED", message: zhCnErrors.bridge.LICSAR_TRACK_DISCOVERY_FAILED },
+    { locale: "en", label: "LICSAR_TRACK_DISCOVERY_FAILED", message: enErrors.bridge.LICSAR_TRACK_DISCOVERY_FAILED },
+    { locale: "ja", label: "LICSAR_TRACK_DISCOVERY_FAILED", message: jaErrors.bridge.LICSAR_TRACK_DISCOVERY_FAILED },
+    { locale: "zh-CN", label: "openGeodataNetworkProxy", message: zhCnErrors.bridgeText.openGeodataNetworkProxy },
+    { locale: "en", label: "openGeodataNetworkProxy", message: enErrors.bridgeText.openGeodataNetworkProxy },
+    { locale: "ja", label: "openGeodataNetworkProxy", message: jaErrors.bridgeText.openGeodataNetworkProxy },
+  ];
+
+  const defaults = getDefaultNetworkProxySettings();
+  for (const tc of localizedCases) {
+    assert.equal(
+      isNetworkTransportFailure({ codes: null, message: tc.message }),
+      true,
+      `${tc.locale} ${tc.label} must be classified as a network transport failure when codes is null`,
+    );
+    assert.equal(
+      shouldOfferSwitchToSystemProxyRetry({
+        globalMode: defaults.global_mode,
+        sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+        channelId: "comet_licsar",
+        codes: null,
+        message: tc.message,
+      }),
+      true,
+      `${tc.locale} ${tc.label} must offer switch-to-system-proxy retry when channel is direct`,
+    );
+    assert.equal(
+      shouldOfferSwitchToSystemProxyRetry({
+        globalMode: defaults.global_mode,
+        sourceOverrides: defaults.source_overrides,
+        channelId: "comet_licsar",
+        codes: null,
+        message: tc.message,
+      }),
+      false,
+      `${tc.locale} ${tc.label} must not offer switch-to-system-proxy retry when channel is already system`,
+    );
+  }
+
+  // Structured code recognition for Step-1 CMR track discovery failures while still excluding 4xx HTTP errors.
+  assert.equal(
+    isNetworkTransportFailure({ codes: ["LICSAR_TRACK_DISCOVERY_FAILED"], message: null }),
+    true,
+  );
+  assert.equal(
+    isNetworkTransportFailure({
+      codes: ["LICSAR_TRACK_DISCOVERY_FAILED"],
+      message: `${enErrors.bridge.LICSAR_TRACK_DISCOVERY_FAILED} (HTTP 403)`,
+    }),
+    false,
+  );
+  assert.equal(
+    isNetworkTransportFailure({
+      codes: null,
+      message: `${enErrors.bridge.LICSAR_TRACK_DISCOVERY_FAILED} (HTTP 429)`,
+    }),
+    false,
+  );
+
+  // All-404 LICSAR_UPSTREAM_NOT_FOUND must never be treated as a transport failure or trigger proxy-retry prompts.
+  assert.equal(
+    isNetworkTransportFailure({ codes: ["LICSAR_UPSTREAM_NOT_FOUND"], message: null }),
+    false,
+  );
+  assert.equal(
+    shouldOfferSwitchToSystemProxyRetry({
+      globalMode: defaults.global_mode,
+      sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+      channelId: "comet_licsar",
+      codes: ["LICSAR_UPSTREAM_NOT_FOUND"],
+      message: null,
+    }),
+    false,
+  );
+  for (const [locale, text] of [
+    ["zh-CN", zhCnErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+    ["en", enErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+    ["ja", jaErrors.bridge.LICSAR_UPSTREAM_NOT_FOUND],
+  ] as const) {
+    for (const msg of [text, `${text} (HTTP 404)`]) {
+      assert.equal(
+        isNetworkTransportFailure({ codes: ["LICSAR_UPSTREAM_NOT_FOUND"], message: msg }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND with code must return false`,
+      );
+      assert.equal(
+        isNetworkTransportFailure({ codes: null, message: msg }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND without code must return false`,
+      );
+      assert.equal(
+        shouldOfferSwitchToSystemProxyRetry({
+          globalMode: defaults.global_mode,
+          sourceOverrides: { ...defaults.source_overrides, comet_licsar: "direct" },
+          channelId: "comet_licsar",
+          codes: ["LICSAR_UPSTREAM_NOT_FOUND"],
+          message: msg,
+        }),
+        false,
+        `${locale} LICSAR_UPSTREAM_NOT_FOUND must not offer proxy-retry prompt`,
+      );
+    }
+  }
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {

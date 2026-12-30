@@ -2076,7 +2076,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     searchingRef.current = next;
     setSearchingState(next);
   }, []);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchError, setSearchErrorState] = useState<string | null>(null);
+  const [searchErrorCode, setSearchErrorCode] = useState<string | null>(null);
+  const setSearchError = useCallback((next: string | null, code?: string | null) => {
+    setSearchErrorState(next);
+    setSearchErrorCode(next ? (code ?? null) : null);
+  }, []);
   const [failoverBanner, setFailoverBanner] = useState<{
     datasetKey: string;
     message: string;
@@ -7693,7 +7698,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else if (effectiveResourceId === "science.aria.s1-gunw.v1") {
             keyword = `${openStartDate}..${openEndDate}|GUNW${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.comet.licsar.v1") {
-            keyword = `${openStartDate}..${openEndDate}|${pickSub(["GEOCODED_UNW_COH", "UNW_GEOTIFF", "COH_GEOTIFF"], "GEOCODED_UNW_COH")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+            keyword = `${openStartDate}..${openEndDate}|${pickSub(["coherence", "unwrapped", "wrapped", "dem", "all"], "coherence")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "event.usgs.earthquake.v1") {
             const minMag = sanitizeToken(toolOpts.usgsMinMagnitude) || "4.5";
             const cleanMaxMag = sanitizeToken(toolOpts.usgsMaxMagnitude);
@@ -8221,9 +8226,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setBatchDelivery(null);
                 setRowStates(new Map());
               }
-              setInlineToolResult({ ok: false, message: errMsg });
-              setTaskOutcomeNotice({ tone: "danger", text: errMsg });
-              setSearchError(errMsg);
+              if (isExplicitDownload) {
+                setInlineToolResult({ ok: false, message: errMsg });
+                setTaskOutcomeNotice({ tone: "danger", text: errMsg });
+              } else {
+                // Search errors render once in the right-hand results EmptyState card (avoid triple echo).
+                const openGeodataErrCode =
+                  typeof res?.error_code === "string" && res.error_code.trim()
+                    ? res.error_code.trim()
+                    : typeof res?.code === "string" &&
+                        res.code.trim() &&
+                        res.code.trim() !== "V3_OPEN_GEODATA_QUERY_FAILED"
+                      ? res.code.trim()
+                      : null;
+                setInlineToolResult(null);
+                setTaskOutcomeNotice(null);
+                setSearchError(errMsg, openGeodataErrCode);
+              }
             }
             finishSearchBusy();
             return false;
@@ -16312,6 +16331,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFrameChange={setFrame}
               searching={searching}
               searchError={searchError}
+              searchErrorCode={searchErrorCode}
               onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}
@@ -16544,6 +16564,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   const { generation: _generation, ...retryRequest } = retry;
                   await executeDownloadTask(retryRequest);
                 }
+              }}
+              onOpenNetworkProxySettings={() => {
+                setSettingsCategory("network_proxy");
+                navigate("settings");
               }}
               onOpenSettings={(accountId) => {
                 const fromCompanion = Boolean(
