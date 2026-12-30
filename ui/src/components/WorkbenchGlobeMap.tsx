@@ -175,7 +175,20 @@ function bboxFromGeometry(geometry: unknown): Bbox | null {
   if (![west, east, south, north].every(Number.isFinite) || west >= east || south >= north) {
     return null;
   }
-  return { west, south, east, north, crs: "EPSG:4326" };
+  if (
+    Math.abs(south) > 90.5 ||
+    Math.abs(north) > 90.5 ||
+    Math.abs(west) > 360 ||
+    Math.abs(east) > 360
+  ) {
+    return null;
+  }
+  const clampedSouth = Math.max(-90, Math.min(90, south));
+  const clampedNorth = Math.max(-90, Math.min(90, north));
+  if (clampedSouth >= clampedNorth) {
+    return null;
+  }
+  return { west, south: clampedSouth, east, north: clampedNorth, crs: "EPSG:4326" };
 }
 
 function normalizeOrbitBearing(bearing: number): number {
@@ -1458,33 +1471,46 @@ export function WorkbenchGlobeMap({
     if (!cmd) return;
     const targetBearing = isMercator ? 0 : cmd.bearing;
     const mercatorPitch = isMercator ? { pitch: 0 } : {};
-    if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
-      map.flyTo({
-        center: cmd.center,
-        zoom: cmd.zoom,
-        bearing: targetBearing,
-        ...mercatorPitch,
-        duration: effectiveDuration ?? cmd.duration,
-      });
-    } else if (cmd.kind === "fitBounds") {
-      map.fitBounds(cmd.bounds, {
-        padding: cmd.padding,
-        maxZoom: cmd.maxZoom,
-        bearing: targetBearing,
-        ...mercatorPitch,
-        duration: effectiveDuration ?? cmd.duration,
-      });
-    } else {
-      map.fitBounds(
-        [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-        {
-          padding: effectivePadding,
-          maxZoom: effectiveMaxZoom,
-          bearing: isMercator ? 0 : map.getBearing(),
+    try {
+      if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
+        map.flyTo({
+          center: cmd.center,
+          zoom: cmd.zoom,
+          bearing: targetBearing,
           ...mercatorPitch,
-          duration: effectiveDuration ?? 0,
-        },
-      );
+          duration: effectiveDuration ?? cmd.duration,
+        });
+      } else if (cmd.kind === "fitBounds") {
+        map.fitBounds(cmd.bounds, {
+          padding: cmd.padding,
+          maxZoom: cmd.maxZoom,
+          bearing: targetBearing,
+          ...mercatorPitch,
+          duration: effectiveDuration ?? cmd.duration,
+        });
+      } else {
+        const clampedSouth = Math.max(-90, Math.min(90, targetBbox.south));
+        const clampedNorth = Math.max(-90, Math.min(90, targetBbox.north));
+        if (
+          Math.abs(targetBbox.south) > 90.5 ||
+          Math.abs(targetBbox.north) > 90.5 ||
+          clampedSouth >= clampedNorth
+        ) {
+          return;
+        }
+        map.fitBounds(
+          [[targetBbox.west, clampedSouth], [targetBbox.east, clampedNorth]],
+          {
+            padding: effectivePadding,
+            maxZoom: effectiveMaxZoom,
+            bearing: isMercator ? 0 : map.getBearing(),
+            ...mercatorPitch,
+            duration: effectiveDuration ?? 0,
+          },
+        );
+      }
+    } catch {
+      return;
     }
     const center = map.getCenter();
     defaultMapFitReporter.reportFit({

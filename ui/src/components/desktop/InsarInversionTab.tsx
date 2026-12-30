@@ -642,6 +642,9 @@ export function InsarInversionTab({
   const fallbackPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const receivedLiveEventRef = useRef<boolean>(false);
   const hydrateGenRef = useRef<number>(0);
+  const pipelineRunOpRef = useRef<number>(0);
+  const weatherOpRef = useRef<number>(0);
+  const exportOpRef = useRef<number>(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1310,6 +1313,7 @@ export function InsarInversionTab({
     overrideManifestId?: string | null,
     projectContext?: InsarPipelineProjectContext | null,
   ) => {
+    const runGen = hydrateGenRef.current;
     const invokedFromWorkbench =
       overrideManifestId !== undefined || overrideWorkspaceDir !== undefined;
     const explicitWs = overrideWorkspaceDir?.trim() || "";
@@ -1329,6 +1333,7 @@ export function InsarInversionTab({
         let pool = manifestStacks;
         if (!hasLoadedManifestOnce) {
           pool = await refreshManifest();
+          if (!mountedRef.current || hydrateGenRef.current !== runGen) return;
         }
         resolvedStack = pool.find((st) => st.stack_id === explicitMid) ?? null;
         if (!resolvedStack && !explicitWs) {
@@ -1346,6 +1351,7 @@ export function InsarInversionTab({
       return;
     }
 
+    const pipelineOpId = ++pipelineRunOpRef.current;
     setRunningPipeline(true);
     setPipelineError(null);
     setPipelineErrorCode(null);
@@ -1508,6 +1514,12 @@ export function InsarInversionTab({
 
     let lastObservedRunId: string | null = null;
     let lastObservedMintpyDir: string | null = null;
+    const isCurrentPipelineContext = () => {
+      if (!mountedRef.current || hydrateGenRef.current !== runGen) return false;
+      const trimmedTarget = targetWsDir.trim();
+      if (trimmedTarget && activeWorkspaceRef.current !== trimmedTarget) return false;
+      return true;
+    };
 
     try {
       if (canProceedWithExistingWs && (!resolvedStack || !resolvedStack.mintpy_ready)) {
@@ -1525,7 +1537,7 @@ export function InsarInversionTab({
               invokedFromWorkbench ? overrideWorkspaceDir ?? null : undefined,
             )
           : workspaceResult;
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || hydrateGenRef.current !== runGen) return;
         if (needsPrep) {
           setWorkspaceResult(prep);
         }
@@ -1536,16 +1548,18 @@ export function InsarInversionTab({
           workspaceDir: targetWsDir,
         });
       }
+      if (!mountedRef.current || hydrateGenRef.current !== runGen) return;
       setPipelinePrepDone(true);
       phase = "mintpy";
 
+      activeWorkspaceRef.current = targetWsDir.trim();
       setActivePipelineWs(targetWsDir);
 
       cleanupStream();
       receivedLiveEventRef.current = false;
       const normWs = targetWsDir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
       unsubPipelineRef.current = subscribeInsarPipelineEvents((evt) => {
-        if (!mountedRef.current) return;
+        if (!isCurrentPipelineContext()) return;
         const evtWs = evt.workspace_dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
         if (evtWs !== normWs) return;
         receivedLiveEventRef.current = true;
@@ -1558,10 +1572,10 @@ export function InsarInversionTab({
 
       // Fallback recovery poll only if no structured host event has arrived yet
       fallbackPollTimerRef.current = setInterval(() => {
-        if (!mountedRef.current || receivedLiveEventRef.current) return;
+        if (!isCurrentPipelineContext() || receivedLiveEventRef.current) return;
         void insarMintpyGetRunStatus(targetWsDir)
           .then((snap) => {
-            if (mountedRef.current && !receivedLiveEventRef.current) {
+            if (isCurrentPipelineContext() && !receivedLiveEventRef.current) {
               setPipelineStatus(snap);
             }
           })
@@ -1598,7 +1612,7 @@ export function InsarInversionTab({
           ...nisarOpts,
         },
       });
-      if (!mountedRef.current) return;
+      if (!isCurrentPipelineContext()) return;
       lastObservedRunId = runStatus.run_id || null;
       lastObservedMintpyDir = runStatus.mintpy_dir || null;
       setPipelineStatus(runStatus);
@@ -1646,7 +1660,7 @@ export function InsarInversionTab({
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
-      if (!mountedRef.current) return;
+      if (!isCurrentPipelineContext()) return;
       setCorrectionsReport(corrRes);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
@@ -1663,7 +1677,7 @@ export function InsarInversionTab({
         vmin_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vminOverrideMmYr : null,
         vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
       })) as MintpyOverviewData;
-      if (!mountedRef.current) return;
+      if (!isCurrentPipelineContext()) return;
       setOverviewData(ov);
       const finalQuality = ov.mode_quality ?? corrRes.mode_quality ?? runStatus.mode_quality ?? null;
       setPipelineStatus((prev) =>
@@ -1678,7 +1692,7 @@ export function InsarInversionTab({
         await loadPixelSeries(targetWsDir, midR, midC, fitModel);
       }
 
-      if (!mountedRef.current) return;
+      if (!isCurrentPipelineContext()) return;
       emitTopToast({
         tone: "success",
         text: t("panels.hyp3.inversionPipelineDoneToast"),
@@ -1699,7 +1713,7 @@ export function InsarInversionTab({
         totalElapsed,
       );
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrentPipelineContext()) return;
       const errCode = extractInsarErrorCode(err);
       const errMessage = extractHyp3ErrorMessage(err);
       const cancelled = errCode === "INSAR_RUN_CANCELLED";
@@ -1720,7 +1734,7 @@ export function InsarInversionTab({
       if (phase !== "post" && targetWsDir) {
         try {
           const finalSnap = await insarMintpyGetRunStatus(targetWsDir);
-          if (!mountedRef.current) return;
+          if (!isCurrentPipelineContext()) return;
           lastObservedRunId = finalSnap.run_id || lastObservedRunId;
           lastObservedMintpyDir = finalSnap.mintpy_dir || lastObservedMintpyDir;
           setPipelineStatus(finalSnap);
@@ -1743,9 +1757,11 @@ export function InsarInversionTab({
         runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null,
       );
     } finally {
-      cleanupStream();
-      if (mountedRef.current) {
-        setRunningPipeline(false);
+      if (pipelineRunOpRef.current === pipelineOpId) {
+        cleanupStream();
+        if (mountedRef.current) {
+          setRunningPipeline(false);
+        }
       }
     }
   };
@@ -1974,7 +1990,19 @@ export function InsarInversionTab({
         const gen = ++hydrateGenRef.current;
         const dGen = ++velocityDisplayGenRef.current;
         applyingCorrectionsOpRef.current += 1;
+        pipelineRunOpRef.current += 1;
+        weatherOpRef.current += 1;
+        exportOpRef.current += 1;
+        unsubPipelineRef.current?.();
+        unsubPipelineRef.current = null;
+        if (fallbackPollTimerRef.current) {
+          clearInterval(fallbackPollTimerRef.current);
+          fallbackPollTimerRef.current = null;
+        }
         setApplyingCorrections(false);
+        setRunningPipeline(false);
+        setCheckingWeather(false);
+        setExportingFormat(null);
         const trimmed = wsDir?.trim() ?? "";
         activeWorkspaceRef.current = trimmed;
         const resetDisplay = {
@@ -2385,6 +2413,9 @@ export function InsarInversionTab({
 
   const handleCheckWeather = async () => {
     if (!overviewData?.dates || overviewData.dates.length === 0) return;
+    const targetWsDir = activePipelineWs.trim();
+    const runGen = hydrateGenRef.current;
+    const opId = ++weatherOpRef.current;
     setCheckingWeather(true);
     setPipelineError(null);
     setPipelineErrorCode(null);
@@ -2405,21 +2436,39 @@ export function InsarInversionTab({
         latitude: lat,
         longitude: lon,
         dates: overviewData.dates,
-        workspace_dir: activePipelineWs || undefined,
+        workspace_dir: targetWsDir || undefined,
       });
+      if (
+        !mountedRef.current ||
+        hydrateGenRef.current !== runGen ||
+        activeWorkspaceRef.current !== targetWsDir
+      ) {
+        return;
+      }
       setWeatherReport(report);
     } catch (err) {
-      setPipelineErrorCode(extractInsarErrorCode(err));
-      setPipelineError(extractHyp3ErrorMessage(err));
+      if (
+        mountedRef.current &&
+        hydrateGenRef.current === runGen &&
+        activeWorkspaceRef.current === targetWsDir
+      ) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      }
     } finally {
-      setCheckingWeather(false);
+      if (mountedRef.current && weatherOpRef.current === opId) {
+        setCheckingWeather(false);
+      }
     }
   };
 
   const handleExportFormat = async (
     fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief"
   ) => {
-    if (!activePipelineWs) return;
+    const targetWsDir = activePipelineWs.trim();
+    if (!targetWsDir) return;
+    const runGen = hydrateGenRef.current;
+    const opId = ++exportOpRef.current;
     setExportingFormat(fmt);
     setPipelineError(null);
     setPipelineErrorCode(null);
@@ -2430,8 +2479,8 @@ export function InsarInversionTab({
       csv: "pixel_timeseries.csv",
       qc_brief: "processing_qc_brief.md",
     };
-    const sep = activePipelineWs.includes("\\") ? "\\" : "/";
-    const outPath = `${activePipelineWs.replace(/[\\/]+$/, "")}${sep}exports${sep}${extMap[fmt]}`;
+    const sep = targetWsDir.includes("\\") ? "\\" : "/";
+    const outPath = `${targetWsDir.replace(/[\\/]+$/, "")}${sep}exports${sep}${extMap[fmt]}`;
     try {
       const csvRefParams =
         fmt === "csv" && drawerReferencePixel
@@ -2447,7 +2496,7 @@ export function InsarInversionTab({
               : {}
           : {};
       const res = await insarMintpyExport({
-        workspace_dir: activePipelineWs,
+        workspace_dir: targetWsDir,
         format: fmt,
         output_path: outPath,
         conda_env_path: effectiveCondaPrefix,
@@ -2457,6 +2506,13 @@ export function InsarInversionTab({
         fit_model: fitModel,
         ...csvRefParams,
       });
+      if (
+        !mountedRef.current ||
+        hydrateGenRef.current !== runGen ||
+        activeWorkspaceRef.current !== targetWsDir
+      ) {
+        return;
+      }
       const outStr = String(res.output_path || outPath);
       const sizeNum = Number(res.size_bytes || 0);
       setLastExportInfo({ format: fmt, output_path: outStr, size_bytes: sizeNum });
@@ -2469,10 +2525,18 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
-      setPipelineErrorCode(extractInsarErrorCode(err));
-      setPipelineError(extractHyp3ErrorMessage(err));
+      if (
+        mountedRef.current &&
+        hydrateGenRef.current === runGen &&
+        activeWorkspaceRef.current === targetWsDir
+      ) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      }
     } finally {
-      setExportingFormat(null);
+      if (mountedRef.current && exportOpRef.current === opId) {
+        setExportingFormat(null);
+      }
     }
   };
 

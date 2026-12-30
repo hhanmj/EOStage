@@ -894,3 +894,52 @@ test("committed antimeridian rectangle through buildGlobeLayers keeps constant-l
     assert.ok(southPts.length >= 4, "south parallel must contain densified constant-latitude vertices");
   }
 });
+
+test("P2-5: computeSceneFocusCamera clamps minor polar overshoot to [-90, 90] and rejects unprojected |lat| > 90.5", () => {
+  // Minor polar floating-point overshoot (e.g. north: 90.0001) clamps safely into [-90, 90]
+  const polarSmall = computeSceneFocusCamera({
+    bbox: { west: 10, south: 82, east: 20, north: 90.0001, crs: "EPSG:4326" },
+    currentBearing: 0,
+    width: 800,
+  });
+  assert.ok(polarSmall !== null);
+  assert.equal(polarSmall.kind, "fitBounds");
+  if (polarSmall.kind === "fitBounds") {
+    assert.equal(polarSmall.bounds[0][1], 82);
+    assert.equal(polarSmall.bounds[1][1], 90);
+  }
+
+  // Wide polar overshoot (flyTo path) clamps center latitude safely into [-90, 90]
+  const polarWide = computeSceneFocusCamera({
+    bbox: { west: -120, south: -90.2, east: 120, north: -75, crs: "EPSG:4326" },
+    geojson: {
+      type: "Polygon",
+      coordinates: [[[-120, -90.2], [120, -90.2], [120, -75], [-120, -75], [-120, -90.2]]],
+    },
+    currentBearing: 12,
+    width: 800,
+  });
+  assert.ok(polarWide !== null);
+  assert.equal(polarWide.kind, "flyTo");
+  if (polarWide.kind === "flyTo") {
+    assert.ok(polarWide.center[1] >= -90 && polarWide.center[1] <= 90);
+  }
+
+  // Unprojected meter coordinates or |lat| > 90.5 are rejected cleanly (returns null instead of throwing in MapLibre)
+  assert.equal(
+    computeSceneFocusCamera({
+      bbox: { west: 500000, south: 3500000, east: 600000, north: 3600000, crs: "EPSG:4326" },
+      currentBearing: 0,
+      width: 800,
+    }),
+    null,
+  );
+  assert.equal(
+    computeSceneFocusCamera({
+      bbox: { west: 10, south: 80, east: 20, north: 91.2, crs: "EPSG:4326" },
+      currentBearing: 0,
+      width: 800,
+    }),
+    null,
+  );
+});

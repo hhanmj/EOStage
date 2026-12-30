@@ -14,6 +14,7 @@ import {
   getResultBatchViewStateStoreVersion,
   peekResultBatchViewState,
   setResultBatchCollapsedKeys,
+  setResultBatchGroupMapVisibility,
   setResultBatchGroupMode,
   subscribeResultBatchViewState,
 } from "@/lib/resultBatchViewStateStore";
@@ -101,7 +102,7 @@ export function useSceneResultGrouping({
 
   const [localGroupingMode, setLocalGroupingMode] = useState<ResultGroupingMode>("flat");
   const [localCollapsedKeys, setLocalCollapsedKeys] = useState<Set<string>>(() => new Set());
-  const [groupMapVisibility, setGroupMapVisibility] = useState<GroupMapVisibilityState>(
+  const [localGroupMapVisibility, setLocalGroupMapVisibility] = useState<GroupMapVisibilityState>(
     EMPTY_GROUP_MAP_VISIBILITY
   );
 
@@ -123,6 +124,21 @@ export function useSceneResultGrouping({
         ? new Set(storedBatchState?.collapsedGroupKeys ?? [])
         : localCollapsedKeys,
     [normalizedBatchId, collapsedKeysSig, localCollapsedKeys]
+  );
+
+  const hiddenGroupKeysSig = normalizedBatchId
+    ? (storedBatchState?.hiddenGroupKeys?.join("\0") ?? "")
+    : "";
+  const storedSoloGroupKey = normalizedBatchId ? (storedBatchState?.soloGroupKey ?? null) : null;
+  const groupMapVisibility = useMemo<GroupMapVisibilityState>(
+    () =>
+      normalizedBatchId
+        ? {
+            hiddenGroupKeys: new Set(storedBatchState?.hiddenGroupKeys ?? []),
+            soloGroupKey: storedSoloGroupKey,
+          }
+        : localGroupMapVisibility,
+    [normalizedBatchId, hiddenGroupKeysSig, storedSoloGroupKey, localGroupMapVisibility]
   );
 
   const setGroupingMode = useCallback(
@@ -254,18 +270,46 @@ export function useSceneResultGrouping({
   const handleToggleGroupMapVisibility = useCallback(
     (groupKey: string, overrideGroupKeys?: readonly string[]) => {
       const keys = overrideGroupKeys ?? activeGroupKeys;
-      setGroupMapVisibility((prev) => toggleGroupMapVisibility(prev, groupKey, keys));
+      if (normalizedBatchId) {
+        const current = peekResultBatchViewState(normalizedBatchId);
+        const prev: GroupMapVisibilityState = {
+          hiddenGroupKeys: new Set(current?.hiddenGroupKeys ?? []),
+          soloGroupKey: current?.soloGroupKey ?? null,
+        };
+        setResultBatchGroupMapVisibility(
+          normalizedBatchId,
+          toggleGroupMapVisibility(prev, groupKey, keys)
+        );
+        return;
+      }
+      setLocalGroupMapVisibility((prev) => toggleGroupMapVisibility(prev, groupKey, keys));
     },
-    [activeGroupKeys]
+    [activeGroupKeys, normalizedBatchId]
   );
 
-  const handleToggleGroupMapSolo = useCallback((groupKey: string) => {
-    setGroupMapVisibility((prev) => toggleGroupMapSolo(prev, groupKey));
-  }, []);
+  const handleToggleGroupMapSolo = useCallback(
+    (groupKey: string) => {
+      if (normalizedBatchId) {
+        const current = peekResultBatchViewState(normalizedBatchId);
+        const prev: GroupMapVisibilityState = {
+          hiddenGroupKeys: new Set(current?.hiddenGroupKeys ?? []),
+          soloGroupKey: current?.soloGroupKey ?? null,
+        };
+        setResultBatchGroupMapVisibility(normalizedBatchId, toggleGroupMapSolo(prev, groupKey));
+        return;
+      }
+      setLocalGroupMapVisibility((prev) => toggleGroupMapSolo(prev, groupKey));
+    },
+    [normalizedBatchId]
+  );
 
   const handleRestoreAllMapGroups = useCallback(() => {
-    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
-  }, []);
+    if (normalizedBatchId) {
+      setResultBatchGroupMapVisibility(normalizedBatchId, EMPTY_GROUP_MAP_VISIBILITY);
+      return;
+    }
+    setLocalGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, [normalizedBatchId]);
 
   useEffect(() => {
     // Only clamp local (unbacked) mode; batch-backed mode preserves the user's saved
@@ -280,30 +324,76 @@ export function useSceneResultGrouping({
   }, [normalizedBatchId, supportsStackGrouping, supportsTrackGrouping, localGroupingMode]);
 
   useEffect(() => {
-    if (hasOrphanedSoloKey) {
-      setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+    if (!hasOrphanedSoloKey) return;
+    if (normalizedBatchId) {
+      const current = peekResultBatchViewState(normalizedBatchId);
+      setResultBatchGroupMapVisibility(normalizedBatchId, {
+        hiddenGroupKeys: current?.hiddenGroupKeys ?? [],
+        soloGroupKey: null,
+      });
+      return;
     }
-  }, [hasOrphanedSoloKey]);
+    setLocalGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, [hasOrphanedSoloKey, normalizedBatchId]);
 
+  const prevVisibilityScopeRef = useRef<{ batchId: string; resetKey: string }>({
+    batchId: normalizedBatchId,
+    resetKey: visibilityResetKey,
+  });
   useEffect(() => {
-    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+    const prev = prevVisibilityScopeRef.current;
+    prevVisibilityScopeRef.current = {
+      batchId: normalizedBatchId,
+      resetKey: visibilityResetKey,
+    };
     if (!normalizedBatchId) {
-      setLocalCollapsedKeys(new Set());
+      if (prev.resetKey !== visibilityResetKey) {
+        setLocalGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+        setLocalCollapsedKeys(new Set());
+      }
+      return;
+    }
+    // Preserve persisted per-orbit Eye/Solo visibility across batch/capsule switches;
+    // only reset when visibilityResetKey changes within the same batch.
+    if (prev.batchId === normalizedBatchId && prev.resetKey !== visibilityResetKey) {
+      setResultBatchGroupMapVisibility(normalizedBatchId, EMPTY_GROUP_MAP_VISIBILITY);
     }
   }, [visibilityResetKey, normalizedBatchId]);
 
+  const prevModeScopeRef = useRef<{ batchId: string; mode: ResultGroupingMode }>({
+    batchId: normalizedBatchId,
+    mode: effectiveGroupingMode,
+  });
   useEffect(() => {
-    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
-  }, [effectiveGroupingMode]);
+    const prev = prevModeScopeRef.current;
+    prevModeScopeRef.current = {
+      batchId: normalizedBatchId,
+      mode: effectiveGroupingMode,
+    };
+    if (prev.mode === effectiveGroupingMode) return;
+    if (!normalizedBatchId) {
+      setLocalGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+      return;
+    }
+    // Only reset persisted visibility when the user switches grouping mode within the
+    // SAME batch (never when switching capsules whose saved grouping modes differ).
+    if (prev.batchId === normalizedBatchId) {
+      setResultBatchGroupMapVisibility(normalizedBatchId, EMPTY_GROUP_MAP_VISIBILITY);
+    }
+  }, [effectiveGroupingMode, normalizedBatchId]);
 
   const prevSearchingRef = useRef(Boolean(isSearching));
   useEffect(() => {
     const nowSearching = Boolean(isSearching);
     if (!prevSearchingRef.current && nowSearching) {
-      setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+      if (normalizedBatchId) {
+        setResultBatchGroupMapVisibility(normalizedBatchId, EMPTY_GROUP_MAP_VISIBILITY);
+      } else {
+        setLocalGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+      }
     }
     prevSearchingRef.current = nowSearching;
-  }, [isSearching]);
+  }, [isSearching, normalizedBatchId]);
 
   useEffect(() => {
     if (!autoExpandSceneId || effectiveGroupingMode === "flat") return;

@@ -6,7 +6,7 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { setCurrentLocale } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
-import { setHyp3TestAdapter, type Hyp3TrackedJob } from "@/shell/api/hyp3";
+import { setHyp3TestAdapter, type Hyp3AccountAndCosts, type Hyp3Deployment, type Hyp3TrackedJob } from "@/shell/api/hyp3";
 import {
   setInsarProjectTestAdapterForTests,
   type InsarProjectInspection,
@@ -16,6 +16,14 @@ import {
   setIfgManifestTestAdapterForTests,
   type IfgStackSummary,
 } from "@/shell/api/ifgManifest";
+import {
+  setInsarMintpyTestAdapterForTests,
+  type InsarPipelineRunStatus,
+} from "@/shell/api/insarMintpy";
+import {
+  InsarInversionTab,
+  type InsarInversionWorkbenchController,
+} from "./InsarInversionTab";
 import {
   INSAR_BETA_BANNER_DISMISSED_KEY,
   InsarProcessingPage,
@@ -758,6 +766,255 @@ test("R1 P2-1 & P2-2: initial focusTabRequest preserves batchName and InsarAsset
   } finally {
     cleanup();
     setHyp3TestAdapter(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});
+
+test("P1-12: useHyp3BackgroundMonitor refreshes account credits when last active job finishes (activeCount -> 0) and discards stale response on deployment switch", async () => {
+  let resolveAccountA: ((acc: Hyp3AccountAndCosts) => void) | null = null;
+  let resolveAccountB: ((acc: Hyp3AccountAndCosts) => void) | null = null;
+  const syncedAccounts: Array<Hyp3AccountAndCosts | null> = [];
+  let refreshCall = 0;
+
+  const makeAccount = (remaining: number, deployment: Hyp3Deployment): Hyp3AccountAndCosts =>
+    ({
+      deployment,
+      quota: {
+        user_id: "u1",
+        remaining_credits: remaining,
+        max_jobs_per_month: 1000,
+        unlimited: false,
+      },
+      costs: {},
+    }) as unknown as Hyp3AccountAndCosts;
+
+  function CreditMonitorHarness({
+    initialJobs,
+    deployment,
+  }: {
+    initialJobs: Hyp3TrackedJob[];
+    deployment: Hyp3Deployment;
+  }) {
+    const [jobs, setJobs] = React.useState(initialJobs);
+    const status = useHyp3BackgroundMonitor({
+      jobs,
+      initialized: true,
+      deployment,
+      readiness: "ready",
+      baseIntervalMs: 15,
+      maxBackoffMs: 60,
+      onJobsSynced: (next) => setJobs(next),
+      onAccountSynced: (acc) => syncedAccounts.push(acc),
+      syncFn: async (dep) => ({
+        jobs: [{ ...makeJob("job-last", "SUCCEEDED"), deployment: dep }],
+        truncated: false,
+      }),
+      refreshAccountFn: async (dep) => {
+        refreshCall += 1;
+        if (refreshCall === 1) {
+          return await new Promise<Hyp3AccountAndCosts>((resolve) => {
+            resolveAccountA = resolve;
+          });
+        }
+        return await new Promise<Hyp3AccountAndCosts>((resolve) => {
+          resolveAccountB = resolve;
+        });
+      },
+    });
+    return React.createElement(
+      "div",
+      null,
+      React.createElement("span", { "data-testid": "active-count" }, String(status.activeCount)),
+    );
+  }
+
+  try {
+    // 1. Last active job completes -> onJobsSynced drops activeCount 1 -> 0 (running polling effect cleanup)
+    //    while refreshAccountFn is still in flight; resolving afterward MUST still deliver credits!
+    const view = render(
+      React.createElement(CreditMonitorHarness, {
+        initialJobs: [makeJob("job-last", "RUNNING")],
+        deployment: "basic",
+      }),
+    );
+    await waitFor(
+      () => {
+        assert.equal(view.getByTestId("active-count").textContent, "0");
+        assert.equal(refreshCall, 1);
+      },
+      { timeout: 1000 },
+    );
+
+    await act(async () => {
+      resolveAccountA?.(makeAccount(842, "basic"));
+      await Promise.resolve();
+    });
+    assert.equal(syncedAccounts.length, 1);
+    assert.equal(
+      (syncedAccounts[0] as unknown as { quota?: { remaining_credits?: number } })?.quota
+        ?.remaining_credits,
+      842,
+    );
+
+    // 2. Switching deployment while refreshAccountFn is in flight MUST discard stale deployment credits
+    cleanup();
+    const view2 = render(
+      React.createElement(CreditMonitorHarness, {
+        initialJobs: [makeJob("job-last", "RUNNING")],
+        deployment: "basic",
+      }),
+    );
+    await waitFor(
+      () => {
+        assert.equal(view2.getByTestId("active-count").textContent, "0");
+        assert.equal(refreshCall, 2);
+      },
+      { timeout: 1000 },
+    );
+    view2.rerender(
+      React.createElement(CreditMonitorHarness, {
+        initialJobs: [makeJob("job-last", "RUNNING")],
+        deployment: "plus",
+      }),
+    );
+    await act(async () => {
+      resolveAccountB?.(makeAccount(123, "basic"));
+      await Promise.resolve();
+    });
+    assert.equal(
+      syncedAccounts.length,
+      1,
+      "stale account refresh from previous deployment must be discarded",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("P1-12: InsarInversionTab discards Project A MintPy completion after switching workspace to Project B", async () => {
+  let resolveRunA: ((status: InsarPipelineRunStatus) => void) | null = null;
+  let applyCorrectionsCalls = 0;
+  const settledEvents: Array<{ workspaceDir: string | null; finalState: string }> = [];
+  const controllerRef: React.MutableRefObject<InsarInversionWorkbenchController | null> = {
+    current: null,
+  };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [],
+      manifest_path: "/tmp/manifest.json",
+      reconciled_hyp3_count: 0,
+    }),
+  });
+  setInsarMintpyTestAdapterForTests({
+    probe: async () => ({
+      ready: true,
+      has_mintpy: true,
+      has_gdal: true,
+      has_pyaps: false,
+      python_path: "/usr/bin/python3",
+      conda_env_path: "/opt/env",
+      versions: {},
+      missing: [],
+      message_zh: "ok",
+    }),
+    runPipeline: async () =>
+      await new Promise<InsarPipelineRunStatus>((resolve) => {
+        resolveRunA = resolve;
+      }),
+    applyCorrections: async () => {
+      applyCorrectionsCalls += 1;
+      return { status: "ok" } as never;
+    },
+    getRunStatus: async (wsDir: string) => ({
+      run_id: wsDir.includes("projB") ? "run-proj-b" : "run-proj-a",
+      workspace_dir: wsDir,
+      mintpy_dir: `${wsDir}/mintpy`,
+      state: wsDir.includes("projB") ? "completed" : "running",
+      current_stage: null,
+      stages: [],
+      started_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:01:00Z",
+      ended_at: wsDir.includes("projB") ? "2026-12-29T00:01:00Z" : null,
+      error: null,
+      mode_quality: null,
+    }),
+    queryResult: async (req) => ({
+      status: "ok",
+      workspace_dir: req.workspace_dir,
+      dates: ["20260101", "20260113"],
+      shape: [2, 2],
+      colormap: "roma",
+      bounds_latlon: [30, 114, 31, 115],
+      stats: {
+        min_mm_yr: req.workspace_dir.includes("projB") ? -12.5 : -99.9,
+        max_mm_yr: req.workspace_dir.includes("projB") ? 8.2 : 99.9,
+        mean_mm_yr: 0,
+        p98_abs_mm_yr: 10,
+        valid_sampled_pixels: 4,
+      },
+    }),
+  });
+
+  try {
+    render(
+      React.createElement(InsarInversionTab, {
+        active: true,
+        pageActive: true,
+        deployment: "basic",
+        jobs: [],
+        selectedBatchName: null,
+        onSelectBatchName: () => {},
+        activeSubStep: "04",
+        controlledByParent: true,
+        workbenchControllerRef: controllerRef,
+        onPipelineSettled: (evt) =>
+          settledEvents.push({ workspaceDir: evt.workspaceDir, finalState: evt.finalState }),
+      }),
+    );
+
+    await waitFor(() => assert.ok(controllerRef.current !== null));
+
+    // Start MintPy run on Project A
+    const runPromise = controllerRef.current!.runPipeline(undefined, "/tmp/ws-projA", null, null);
+    await waitFor(() => assert.ok(resolveRunA !== null));
+
+    // User switches to Project B while Project A's runPipeline is still in flight
+    await act(async () => {
+      await controllerRef.current!.hydrateWorkspace("/tmp/ws-projB");
+    });
+
+    // Now Project A's runPipeline resolves late -> MUST be discarded (no applyCorrections, no settled pollution)
+    await act(async () => {
+      resolveRunA!({
+        run_id: "run-proj-a",
+        workspace_dir: "/tmp/ws-projA",
+        mintpy_dir: "/tmp/ws-projA/mintpy",
+        state: "completed",
+        current_stage: null,
+        stages: [],
+        started_at: "2026-12-29T00:00:00Z",
+        updated_at: "2026-12-29T00:02:00Z",
+        ended_at: "2026-12-29T00:02:00Z",
+        error: null,
+        mode_quality: null,
+      });
+      await runPromise;
+    });
+
+    assert.equal(
+      applyCorrectionsCalls,
+      0,
+      "stale Project A pipeline must not proceed to applyCorrections after switching to Project B",
+    );
+    assert.equal(
+      settledEvents.length,
+      0,
+      "stale Project A pipeline must not emit settled results over Project B",
+    );
+  } finally {
+    cleanup();
+    setInsarMintpyTestAdapterForTests(null);
     setIfgManifestTestAdapterForTests(null);
   }
 });
