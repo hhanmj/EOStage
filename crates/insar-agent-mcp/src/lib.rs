@@ -1,8 +1,14 @@
 //! MCP boundary; explicit, reviewed servers only; no credential or Store ownership.
 use std::{future::Future, pin::Pin, time::Duration};
 
+pub mod catalog_protocol;
+pub mod output_confinement;
+pub mod recoverable_error;
 pub mod replay;
 pub mod rmcp_client;
+pub mod session_jobs;
+
+pub use catalog_protocol::{CatalogMcpClient, LegacyMcpCatalogAdapter};
 
 use insar_agent_model::{privacy, ErrorKind, ModelError};
 use serde_json::Value;
@@ -546,4 +552,43 @@ fn truncate_serialized_result(text: &str, max_bytes: usize) -> String {
         }
     }
     format!("{}{}", &text[..boundaries[low]], SUFFIX)
+}
+
+pub(crate) fn is_safe_boundary_value(
+    value: &Value,
+    arguments: bool,
+    limited: bool,
+    allow_redacted: bool,
+) -> bool {
+    safe_boundary_value(value, arguments, limited, allow_redacted)
+}
+
+pub(crate) fn scrub_boundary_result_value(
+    value: &Value,
+) -> Result<Value, recoverable_error::StructuredMcpError> {
+    const MAX_RAW_RESULT_BYTES: usize = 1024 * 1024;
+    if serde_json::to_vec(value).map_or(true, |raw| raw.len() > MAX_RAW_RESULT_BYTES) {
+        return Err(recoverable_error::StructuredMcpError::quota_exceeded(
+            "MCP result payload exceeds maximum 1 MiB boundary limit.",
+        ));
+    }
+    const MAX_RESULT_CHARS: usize = 16_384;
+    let scrubbed = if safe_boundary_value(value, false, false, false) {
+        value.clone()
+    } else {
+        privacy::scrub(value)
+    };
+    if !safe_boundary_value(&scrubbed, false, false, true) {
+        return Err(recoverable_error::StructuredMcpError::permission_denied(
+            "MCP result payload contains unsafe boundary content that cannot be redacted.",
+        ));
+    }
+    let json = scrubbed.to_string();
+    if json.len() > MAX_RESULT_CHARS {
+        return Ok(Value::String(truncate_serialized_result(
+            &json,
+            MAX_RESULT_CHARS,
+        )));
+    }
+    Ok(scrubbed)
 }
