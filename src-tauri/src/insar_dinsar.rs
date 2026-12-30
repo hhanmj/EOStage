@@ -414,6 +414,17 @@ fn validate_min_coherence(raw: Option<f64>) -> Result<f64, ShellError> {
     Ok(val)
 }
 
+fn validate_optional_min_coherence(raw: Option<f64>) -> Result<Option<f64>, ShellError> {
+    match raw {
+        None => Ok(None),
+        Some(val) if val.is_finite() && (0.0..=1.0).contains(&val) => Ok(Some(val)),
+        Some(val) => Err(err(
+            "DINSAR_INVALID_PARAM",
+            format!("min_coherence must be finite within [0.0, 1.0], got {val}."),
+        )),
+    }
+}
+
 fn validate_fringe_scale(raw: Option<f64>) -> Result<f64, ShellError> {
     let val = raw.unwrap_or(1.0);
     if !val.is_finite() || val <= 0.0 || val > 16.0 {
@@ -482,7 +493,7 @@ fn validate_wgs84_coord(lat: f64, lon: f64) -> Result<(), ShellError> {
 pub(crate) fn validate_hyp3_pair_dir_files(
     pair_dir: &Path,
 ) -> Result<Option<Hyp3TextMetadata>, ShellError> {
-    let mut dirs = vec![pair_dir.to_path_buf()];
+    let mut subdirs: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = fs::read_dir(pair_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -493,21 +504,23 @@ pub(crate) fn validate_hyp3_pair_dir_files(
             }
             if let Ok(meta) = fs::symlink_metadata(&p) {
                 if !meta.file_type().is_symlink() && meta.is_dir() {
-                    dirs.push(p);
+                    subdirs.push(p);
                 }
             }
         }
     }
-    let mut unw_stem: Option<String> = None;
-    let mut has_corr = false;
-    let mut txt_candidates: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    subdirs.sort();
+    let mut dirs = vec![pair_dir.to_path_buf()];
+    dirs.extend(subdirs);
+
+    let mut selected_pair: Option<(PathBuf, String)> = None;
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
+            let name_s = entry.file_name().to_string_lossy().into_owned();
             if name_s.starts_with("._") {
                 continue;
             }
@@ -518,18 +531,19 @@ pub(crate) fn validate_hyp3_pair_dir_files(
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            let lower = name_s.to_ascii_lowercase();
-            if lower.ends_with("_unw_phase.tif") && unw_stem.is_none() {
-                let stem = &name_s[..name_s.len() - "_unw_phase.tif".len()];
-                unw_stem = Some(stem.to_owned());
-            } else if lower.ends_with("_corr.tif") {
-                has_corr = true;
-            } else if lower.ends_with(".txt") {
-                txt_candidates.push(p);
-            }
+            files.push((name_s, p));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((name_s, _)) = files
+            .iter()
+            .find(|(n, _)| n.to_ascii_lowercase().ends_with("_unw_phase.tif"))
+        {
+            let stem = &name_s[..name_s.len() - "_unw_phase.tif".len()];
+            selected_pair = Some((dir.clone(), stem.to_owned()));
+            break;
         }
     }
-    let Some(pair_id) = unw_stem else {
+    let Some((selected_dir, pair_id)) = selected_pair else {
         return Err(err(
             "DINSAR_MISSING_UNW_PHASE",
             format!(
@@ -538,24 +552,42 @@ pub(crate) fn validate_hyp3_pair_dir_files(
             ),
         ));
     };
+
+    // Resolve companion coherence and metadata strictly within the selected pair's
+    // directory and matching its exact stem prefix (never borrowing another pair's files).
+    let expected_corr = format!("{pair_id}_corr.tif");
+    let expected_txt = format!("{pair_id}.txt");
+    let mut has_corr = false;
+    let mut chosen_txt: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(&selected_dir) {
+        for entry in entries.flatten() {
+            let name_s = entry.file_name().to_string_lossy().into_owned();
+            if name_s.starts_with("._") {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if name_s.eq_ignore_ascii_case(&expected_corr) {
+                has_corr = true;
+            } else if name_s.eq_ignore_ascii_case(&expected_txt) {
+                chosen_txt = Some(p);
+            }
+        }
+    }
     if !has_corr {
         return Err(err(
             "DINSAR_MISSING_CORR",
             format!(
-                "Missing required *_corr.tif in HyP3 pair directory: {}",
-                pair_dir.display()
+                "Missing required {expected_corr} in HyP3 pair directory: {}",
+                selected_dir.display()
             ),
         ));
     }
-    let expected_txt_name = format!("{pair_id}.txt");
-    let chosen_txt = txt_candidates
-        .iter()
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(&expected_txt_name))
-        })
-        .or_else(|| txt_candidates.first());
     let parsed_meta = chosen_txt
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|txt| parse_hyp3_metadata_txt(&txt, &pair_id));
@@ -1410,23 +1442,30 @@ pub fn render_overlay_sync(
     parse_pair_result_with_data_url(raw, &canon_ws)
 }
 
+fn build_query_pixel_worker_cfg(
+    canon_ws: &Path,
+    req: &Hyp3DinsarPixelQueryRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_wgs84_coord(req.lat, req.lon)?;
+    let min_coherence = validate_optional_min_coherence(req.min_coherence)?;
+    Ok(serde_json::json!({
+        "workspace_dir": canon_ws.to_string_lossy(),
+        "lat": req.lat,
+        "lon": req.lon,
+        "min_coherence": min_coherence,
+        "apply_water_mask": req.apply_water_mask,
+    }))
+}
+
 pub fn query_pixel_sync(
     app_data_dir: &Path,
     data_root: Option<&Path>,
     req: &Hyp3DinsarPixelQueryRequest,
 ) -> Result<Hyp3DinsarPixelQueryResult, ShellError> {
     validate_wgs84_coord(req.lat, req.lon)?;
-    let min_coherence = validate_min_coherence(req.min_coherence)?;
-    let apply_water_mask = req.apply_water_mask.unwrap_or(true);
+    let _ = validate_optional_min_coherence(req.min_coherence)?;
     let canon_ws = validate_existing_workspace_dir(&req.workspace_dir, data_root)?;
-
-    let cfg = serde_json::json!({
-        "workspace_dir": canon_ws.to_string_lossy(),
-        "lat": req.lat,
-        "lon": req.lon,
-        "min_coherence": min_coherence,
-        "apply_water_mask": apply_water_mask,
-    });
+    let cfg = build_query_pixel_worker_cfg(&canon_ws, req)?;
 
     let raw = run_dinsar_worker_json(
         app_data_dir,
@@ -1866,6 +1905,71 @@ Longitude of the reference point (WGS84): 87.620000
             ),
             Some(String::new())
         );
+    }
+
+    #[test]
+    fn query_pixel_cfg_preserves_omitted_mask_options_as_null_and_passes_explicit_values() {
+        let ws = Path::new("/tmp/dinsar_ws_demo");
+        let omitted = build_query_pixel_worker_cfg(
+            ws,
+            &Hyp3DinsarPixelQueryRequest {
+                workspace_dir: ws.to_string_lossy().into_owned(),
+                lat: 28.6012,
+                lon: 87.3815,
+                min_coherence: None,
+                apply_water_mask: None,
+            },
+        )
+        .expect("omitted options must serialize as null");
+        assert!(omitted["min_coherence"].is_null());
+        assert!(omitted["apply_water_mask"].is_null());
+
+        let explicit = build_query_pixel_worker_cfg(
+            ws,
+            &Hyp3DinsarPixelQueryRequest {
+                workspace_dir: ws.to_string_lossy().into_owned(),
+                lat: 28.6012,
+                lon: 87.3815,
+                min_coherence: Some(0.4),
+                apply_water_mask: Some(false),
+            },
+        )
+        .expect("explicit options must pass through");
+        assert_eq!(explicit["min_coherence"], serde_json::json!(0.4));
+        assert_eq!(explicit["apply_water_mask"], serde_json::json!(false));
+
+        let invalid = build_query_pixel_worker_cfg(
+            ws,
+            &Hyp3DinsarPixelQueryRequest {
+                workspace_dir: ws.to_string_lossy().into_owned(),
+                lat: 28.6012,
+                lon: 87.3815,
+                min_coherence: Some(1.5),
+                apply_water_mask: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(invalid.code, "DINSAR_INVALID_PARAM");
+    }
+
+    #[test]
+    fn validate_pair_dir_does_not_borrow_companion_corr_or_txt_from_other_pair() {
+        let dir = make_tmp_dir("multi_pair_isolation");
+        // Pair A has unw_phase only (missing A_corr.tif), while Pair B has B_corr.tif and B.txt.
+        fs::write(dir.join("pairA_unw_phase.tif"), b"stub").expect("write");
+        fs::write(dir.join("pairB_unw_phase.tif"), b"stub").expect("write");
+        fs::write(dir.join("pairB_corr.tif"), b"stub").expect("write");
+        fs::write(dir.join("pairB.txt"), b"Baseline: 99.0\n").expect("write");
+
+        let err = validate_hyp3_pair_dir_files(&dir).unwrap_err();
+        assert_eq!(err.code, "DINSAR_MISSING_CORR");
+
+        // Once pairA_corr.tif exists, pairA must NOT borrow pairB.txt metadata!
+        fs::write(dir.join("pairA_corr.tif"), b"stub").expect("write");
+        let meta = validate_hyp3_pair_dir_files(&dir).expect("pairA valid");
+        assert!(meta.is_none(), "pairA must not borrow pairB.txt");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

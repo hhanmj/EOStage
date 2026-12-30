@@ -640,6 +640,57 @@ class TestHyp3DinsarWorker(unittest.TestCase):
                 WORKER.mode_dinsar_prepare_pair({"pair_dir": str(no_corr_dir), "workspace_dir": str(root / "ws2")})
             self.assertEqual(cm_corr.exception.code, "DINSAR_MISSING_CORR")
 
+    def test_multi_pair_directory_does_not_borrow_companion_rasters_from_other_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair_dir = root / "multi_pair"
+            ws_dir = root / "ws"
+            pair_dir.mkdir(parents=True, exist_ok=True)
+            gt = (536000.0, 80.0, 0.0, 3166000.0, 0.0, -80.0)
+            h, w = 16, 16
+
+            # Pair A (lexicographically first) has unw_phase + corr only, NO wrapped_phase/dem/water_mask/txt.
+            unw_a = np.full((h, w), 2.0 * math.pi, dtype=np.float32)
+            corr_a = np.full((h, w), 0.80, dtype=np.float32)
+            _write_geotiff(pair_dir / "S1AA_20250101T001100_20250113T001100_pairA_unw_phase.tif", unw_a, gt, epsg=32645)
+            _write_geotiff(pair_dir / "S1AA_20250101T001100_20250113T001100_pairA_corr.tif", corr_a, gt, epsg=32645)
+
+            # Pair B (in the same directory) has a distinct wrapped_phase, dem, water_mask, and txt.
+            unw_b = np.full((h, w), -3.0 * math.pi, dtype=np.float32)
+            corr_b = np.full((h, w), 0.50, dtype=np.float32)
+            wrap_b = np.full((h, w), 1.2345, dtype=np.float32)
+            dem_b = np.full((h, w), 9999.0, dtype=np.float32)
+            water_b = np.zeros((h, w), dtype=np.float32)
+            _write_geotiff(pair_dir / "S1AA_20250113T001100_20250125T001100_pairB_unw_phase.tif", unw_b, gt, epsg=32645)
+            _write_geotiff(pair_dir / "S1AA_20250113T001100_20250125T001100_pairB_corr.tif", corr_b, gt, epsg=32645)
+            _write_geotiff(pair_dir / "S1AA_20250113T001100_20250125T001100_pairB_wrapped_phase.tif", wrap_b, gt, epsg=32645)
+            _write_geotiff(pair_dir / "S1AA_20250113T001100_20250125T001100_pairB_dem.tif", dem_b, gt, epsg=32645)
+            _write_geotiff(pair_dir / "S1AA_20250113T001100_20250125T001100_pairB_water_mask.tif", water_b, gt, epsg=32645)
+            (pair_dir / "S1AA_20250113T001100_20250125T001100_pairB.txt").write_text(
+                "Baseline: 123.4\nReference Pass Direction: ASCENDING\n",
+                encoding="utf-8",
+            )
+
+            res = WORKER.mode_dinsar_prepare_pair(
+                {
+                    "pair_dir": str(pair_dir),
+                    "workspace_dir": str(ws_dir),
+                    "layer_kind": "wrapped_phase",
+                    "fringe_scale": 1.0,
+                    "colormap_ssot_path": str(SSOT_PATH),
+                }
+            )
+            self.assertEqual(res["pair_id"], "S1AA_20250101T001100_20250113T001100_pairA")
+            # Pair A must NOT borrow Pair B's wrapped_phase, dem, water_mask, or txt!
+            self.assertEqual(res["wrapped_source"], "rewrapped_from_unw")
+            self.assertIsNone(res["dem_tif"])
+            self.assertIsNone(res["baseline_m"])
+            self.assertIsNone(res["pass_direction"])
+            self.assertEqual(res["stats"]["valid_pixels"], h * w)
+            wrap_arr, _, _, _, _ = WORKER._dinsar_read_geotiff(ws_dir / "wrapped_phase_rad.tif")
+            # unw_a = 2*pi -> rewrapped = 0.0 (not Pair B's 1.2345!)
+            self.assertLess(float(np.max(np.abs(wrap_arr))), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

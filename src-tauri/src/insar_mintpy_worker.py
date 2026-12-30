@@ -8199,26 +8199,35 @@ def _dinsar_discover_pair_files(pair_dir: Path) -> dict[str, Any]:
             "DINSAR_MISSING_UNW_PHASE",
             f"Missing required *_unw_phase.tif in HyP3 pair directory: {pair_dir}",
         )
-    corr_path = _find_suffix("_corr.tif")
-    if corr_path is None:
-        raise WorkerError(
-            "DINSAR_MISSING_CORR",
-            f"Missing required *_corr.tif in HyP3 pair directory: {pair_dir}",
-        )
 
     stem_name = unw_path.name
     pair_id = stem_name[: -len("_unw_phase.tif")] if stem_name.lower().endswith("_unw_phase.tif") else unw_path.stem
-    wrapped_path = _find_suffix("_wrapped_phase.tif")
-    los_disp_path = _find_suffix("_los_disp.tif")
-    dem_path = _find_suffix("_dem.tif")
-    water_mask_path = _find_suffix("_water_mask.tif")
+    selected_dir = unw_path.parent
 
-    txt_path: Path | None = None
-    exact_txt = unw_path.parent / f"{pair_id}.txt"
-    if exact_txt.is_file() and not exact_txt.is_symlink():
-        txt_path = exact_txt
-    else:
-        txt_path = _find_suffix(".txt")
+    def _find_companion(suffix: str) -> Path | None:
+        expected_low = f"{pair_id}{suffix}".lower()
+        try:
+            for p in sorted(selected_dir.iterdir()):
+                if p.name.startswith("._") or p.is_symlink() or not p.is_file():
+                    continue
+                if p.name.lower() == expected_low:
+                    return p
+        except OSError:
+            return None
+        return None
+
+    corr_path = _find_companion("_corr.tif")
+    if corr_path is None:
+        raise WorkerError(
+            "DINSAR_MISSING_CORR",
+            f"Missing required {pair_id}_corr.tif in HyP3 pair directory: {selected_dir}",
+        )
+
+    wrapped_path = _find_companion("_wrapped_phase.tif")
+    los_disp_path = _find_companion("_los_disp.tif")
+    dem_path = _find_companion("_dem.tif")
+    water_mask_path = _find_companion("_water_mask.tif")
+    txt_path = _find_companion(".txt")
 
     return {
         "pair_id": pair_id,
