@@ -330,6 +330,16 @@ impl RemoteComputeRuntimeState {
     pub(crate) fn shared_token_locks(&self) -> SharedTokenLocks {
         Arc::clone(&self.in_flight_tokens)
     }
+
+    pub(crate) fn token_mutex(&self, token: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .in_flight_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(token.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
 }
 
 fn with_profiles<T>(
@@ -662,28 +672,17 @@ pub fn stage_and_record_wsl2_job(
     })?;
     validate_eostage_managed_distro_name(&target.distro_name)
         .map_err(|e| rc_err(e.code(), redact_secrets_for_error(&e.to_string())))?;
-    if launch_runtime.is_some() && cfg!(target_os = "windows") {
-        enforce_live_wsl2_bootstrap_preflight(&target.distro_name, c)?;
-    }
-    let ad = Isce3Adapter::new();
-    let preflight = ad
-        .preflight(spec, tx.as_ref(), c)
-        .map_err(map_e("REMOTE_PREFLIGHT_FAILED"))?;
-    let wsl2_plan = ad
-        .plan_for_wsl2(spec, target, &preflight)
-        .map_err(map_e("REMOTE_PLAN_FAILED"))?;
-    if wsl2_plan.engine_plan.plan_digest_sha256 != plan.plan_digest_sha256 {
-        return Err(rc_err(
-            "ERR_PLAN_DIGEST_MISMATCH",
-            "Approved LocalWsl2 plan digest does not match regenerated bwrap execution plan",
-        ));
-    }
 
+    // Serialize overlapping submissions for the same deterministic submission token
+    // across existing-record check, preflight, staging, ledger save, and launch.
     let token = RemoteJobLedger::compute_submission_token(
         &spec.project_id,
         &spec.run_id,
-        &wsl2_plan.engine_plan.plan_digest_sha256,
+        &plan.plan_digest_sha256,
     );
+    let token_lock = rc.token_mutex(&token);
+    let _token_guard = token_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let ledger = rc.shared_ledger(d)?;
     if let Some(existing) = ledger
         .lock()
@@ -707,6 +706,23 @@ pub fn stage_and_record_wsl2_job(
                 reused_existing_job: true,
             });
         }
+    }
+
+    if launch_runtime.is_some() && cfg!(target_os = "windows") {
+        enforce_live_wsl2_bootstrap_preflight(&target.distro_name, c)?;
+    }
+    let ad = Isce3Adapter::new();
+    let preflight = ad
+        .preflight(spec, tx.as_ref(), c)
+        .map_err(map_e("REMOTE_PREFLIGHT_FAILED"))?;
+    let wsl2_plan = ad
+        .plan_for_wsl2(spec, target, &preflight)
+        .map_err(map_e("REMOTE_PLAN_FAILED"))?;
+    if wsl2_plan.engine_plan.plan_digest_sha256 != plan.plan_digest_sha256 {
+        return Err(rc_err(
+            "ERR_PLAN_DIGEST_MISMATCH",
+            "Approved LocalWsl2 plan digest does not match regenerated bwrap execution plan",
+        ));
     }
 
     let runner = LocalWsl2ExecutionRunner::new();
@@ -2258,6 +2274,136 @@ mod tests {
         )
         .unwrap();
         assert_eq!(can_poll.state, ComputeJobState::Cancelled);
+
+        // P1: Overlapping submissions for the same client_submission_token serialize cleanly
+        // via shared per-token mutex so staging/launch only runs ONCE!
+        struct SlowFirstStageTransport {
+            inner: Arc<MockWsl2Transport>,
+            mkdir_calls: Arc<AtomicU64>,
+        }
+        impl RemoteTransportExecutor for SlowFirstStageTransport {
+            fn target_kind(&self) -> ComputeTargetKind {
+                self.inner.target_kind()
+            }
+            fn profile_id(&self) -> &str {
+                self.inner.profile_id()
+            }
+            fn ensure_connected(
+                &self,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<(), insar_agent::remote_transport::TransportError> {
+                self.inner.ensure_connected(cancel)
+            }
+            fn exec_allowlisted(
+                &self,
+                kind: AllowedRemoteCommand,
+                argv: &[String],
+                timeout: Duration,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<RemoteCommandOutput, insar_agent::remote_transport::TransportError>
+            {
+                if kind == AllowedRemoteCommand::PrepareZoneWRunDir {
+                    self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                self.inner.exec_allowlisted(kind, argv, timeout, cancel)
+            }
+            fn upload_text_file(
+                &self,
+                remote_path: &str,
+                content: &str,
+                mode: u32,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<String, insar_agent::remote_transport::TransportError> {
+                self.inner
+                    .upload_text_file(remote_path, content, mode, cancel)
+            }
+            fn pull_artifact(
+                &self,
+                remote_path: &str,
+                local_dest: &Path,
+                max_bytes: u64,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<
+                insar_agent::remote_transport::PulledArtifactReceipt,
+                insar_agent::remote_transport::TransportError,
+            > {
+                self.inner
+                    .pull_artifact(remote_path, local_dest, max_bytes, cancel)
+            }
+            fn close(&self) -> Result<(), insar_agent::remote_transport::TransportError> {
+                self.inner.close()
+            }
+        }
+
+        let mut conc_spec = spec.clone();
+        conc_spec.run_id = "run_wsl2_conc".to_owned();
+        conc_spec.zone_w_run_dir = "/var/eostage/runs/run_wsl2_conc".to_owned();
+        let conc_mock = Arc::new(MockWsl2Transport::new("local-wsl2-isce3", "EOStage-ISCE3"));
+        push_preflight_outputs(&conc_mock);
+        let conc_pre = preflight_with_profile_and_transport(
+            &loaded,
+            &conc_spec,
+            conc_mock.as_ref(),
+            &cancel,
+            false,
+        )
+        .unwrap();
+
+        // Seed ONLY ONE set of preflight + mkdir responses: if both threads raced
+        // past the token lock, the second thread would also attempt preflight/mkdir!
+        push_preflight_outputs(&conc_mock);
+        conc_mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        }));
+
+        let mkdir_calls = Arc::new(AtomicU64::new(0));
+        let tx_wrapped: Arc<dyn RemoteTransportExecutor> = Arc::new(SlowFirstStageTransport {
+            inner: Arc::clone(&conc_mock),
+            mkdir_calls: Arc::clone(&mkdir_calls),
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let rc_c = rc.clone();
+            let tmp_c = tmp.clone();
+            let loaded_c = loaded.clone();
+            let spec_c = conc_spec.clone();
+            let plan_c = conc_pre.plan.clone();
+            let tx_c = Arc::clone(&tx_wrapped);
+            let cancel_c = Arc::clone(&cancel);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                stage_and_record_wsl2_job(
+                    &rc_c,
+                    &tmp_c,
+                    &loaded_c,
+                    &spec_c,
+                    &plan_c,
+                    Some(&plan_c.plan_digest_sha256),
+                    tx_c,
+                    &cancel_c,
+                    None,
+                )
+            }));
+        }
+        let r_a = handles.remove(0).join().unwrap().unwrap();
+        let r_b = handles.remove(0).join().unwrap().unwrap();
+        assert_eq!(r_a.client_submission_token, r_b.client_submission_token);
+        assert_ne!(
+            r_a.reused_existing_job, r_b.reused_existing_job,
+            "exactly one concurrent submit must stage and the other must reuse the existing job"
+        );
+        assert_eq!(
+            mkdir_calls.load(Ordering::SeqCst),
+            1,
+            "staging must execute exactly once under per-token lock"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

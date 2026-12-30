@@ -44,6 +44,8 @@ pub const WSL2_UNTRUSTED_ORIGIN_CODE: &str = "WSL2_UNTRUSTED_ORIGIN";
 pub const WSL2_DISTRO_ALREADY_EXISTS_CODE: &str = "WSL2_DISTRO_ALREADY_EXISTS";
 pub const WSL2_INSUFFICIENT_DISK_SPACE_CODE: &str = "WSL2_INSUFFICIENT_DISK_SPACE";
 pub const WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE: &str = "WSL2_UNINSTALL_FORBIDDEN_DISTRO";
+pub const WSL2_UNINSTALL_DIR_UNVERIFIED_CODE: &str = "WSL2_UNINSTALL_DIR_UNVERIFIED";
+pub const WSL2_INSTALL_MARKER_FILENAME: &str = ".eostage_wsl2_install_marker.json";
 pub const WSL2_INTEROP_NOT_HARDENED_CODE: &str = "WSL2_INTEROP_NOT_HARDENED";
 pub const WSL2_EXT4_LOW_DISK_CODE: &str = "WSL2_EXT4_LOW_DISK";
 
@@ -135,6 +137,8 @@ pub enum Wsl2BootstrapError {
         "{WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE}: refusing to uninstall non-EOStage distro '{0}'"
     )]
     UninstallForbiddenDistro(String),
+    #[error("{WSL2_UNINSTALL_DIR_UNVERIFIED_CODE}: {0}")]
+    UninstallDirUnverified(String),
     #[error("WSL2 archive exceeds size limit ({actual} > {limit} bytes)")]
     ArchiveTooLarge { actual: u64, limit: u64 },
     #[error("WSL2 operation cancelled")]
@@ -164,6 +168,7 @@ impl Wsl2BootstrapError {
             Self::DistroAlreadyExists(_) => WSL2_DISTRO_ALREADY_EXISTS_CODE,
             Self::InsufficientDiskSpace { .. } => WSL2_INSUFFICIENT_DISK_SPACE_CODE,
             Self::UninstallForbiddenDistro(_) => WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE,
+            Self::UninstallDirUnverified(_) => WSL2_UNINSTALL_DIR_UNVERIFIED_CODE,
             Self::ArchiveTooLarge { .. } => "WSL2_ARCHIVE_TOO_LARGE",
             Self::Cancelled => "WSL2_CANCELLED",
             Self::Timeout(_) => "WSL2_TIMEOUT",
@@ -911,6 +916,14 @@ pub struct Wsl2InstallRequest {
     pub reinstall: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wsl2InstallMarker {
+    pub schema_version: u32,
+    pub distro_name: String,
+    pub install_dir: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Wsl2InstallReceipt {
     pub distro_name: String,
@@ -1222,6 +1235,35 @@ fn windows_free_disk_gb(dir: &Path) -> Result<f64, Wsl2BootstrapError> {
     Ok((free_avail as f64) / (1024.0 * 1024.0 * 1024.0))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const MAX_WSL_CAPTURE_BYTES: usize = 512 * 1024;
+
+/// Captures up to `max_capture_bytes` of child stdout/stderr for diagnostics
+/// and continues draining the stream to EOF so long-running WSL2 commands
+/// never receive `SIGPIPE` / `BrokenPipeError` when output exceeds 512 KiB.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn read_bounded_and_drain_to_eof<R: Read>(
+    mut reader: R,
+    max_capture_bytes: usize,
+) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_capture_bytes {
+                    let take = (max_capture_bytes - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
 #[cfg(target_os = "windows")]
 fn run_wsl_exe_windows(
     args: &[String],
@@ -1233,7 +1275,6 @@ fn run_wsl_exe_windows(
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const MAX_CAPTURE_BYTES: u64 = 512 * 1024;
 
     if cancel.load(Ordering::Acquire) {
         return Err(Wsl2BootstrapError::Cancelled);
@@ -1257,18 +1298,14 @@ fn run_wsl_exe_windows(
     let result: Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), Wsl2BootstrapError> =
         std::thread::scope(|scope| {
             let out_h = scope.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(s) = child_stdout {
-                    let _ = s.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-                }
-                buf
+                child_stdout
+                    .map(|s| read_bounded_and_drain_to_eof(s, MAX_WSL_CAPTURE_BYTES))
+                    .unwrap_or_default()
             });
             let err_h = scope.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(s) = child_stderr {
-                    let _ = s.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-                }
-                buf
+                child_stderr
+                    .map(|s| read_bounded_and_drain_to_eof(s, MAX_WSL_CAPTURE_BYTES))
+                    .unwrap_or_default()
             });
             let st_res = loop {
                 if cancel.load(Ordering::Acquire) {
@@ -1942,6 +1979,7 @@ pub fn install_rootfs_with_driver(
                 .unwrap_or("{}"),
         )
         .unwrap_or_default();
+        write_install_marker(&req.install_dir, &contract.distro_name)?;
         Ok(detected_packages)
     })();
 
@@ -2315,24 +2353,7 @@ pub fn uninstall_rootfs_with_driver(
 
     let mut install_dir_removed = false;
     if let Some(ref install_dir) = req.install_dir {
-        match fs::symlink_metadata(install_dir) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(Wsl2BootstrapError::SecurityRejected(
-                        "install_dir must not be a symbolic link or NTFS junction".to_owned(),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(Wsl2BootstrapError::SecurityRejected(
-                        "install_dir is not a directory".to_owned(),
-                    ));
-                }
-                safe_remove_dir_no_symlinks(install_dir)?;
-                install_dir_removed = true;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Wsl2BootstrapError::Io(e.to_string())),
-        }
+        install_dir_removed = remove_verified_eostage_install_dir(install_dir, distro)?;
     }
 
     Ok(Wsl2UninstallReceipt {
@@ -2343,42 +2364,170 @@ pub fn uninstall_rootfs_with_driver(
     })
 }
 
-fn remove_link_entry(path: &Path, meta: &fs::Metadata) -> Result<(), Wsl2BootstrapError> {
+fn normalize_install_dir_for_marker(install_dir: &Path) -> String {
+    let canonical = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+    let raw = canonical.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return fs::remove_dir(path).map_err(|e| Wsl2BootstrapError::Io(e.to_string()));
-        }
+        raw.trim_end_matches(['\\', '/']).to_ascii_lowercase()
     }
     #[cfg(not(windows))]
-    let _ = meta;
-    fs::remove_file(path).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))
+    {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
 }
 
-fn safe_remove_dir_no_symlinks(dir: &Path) -> Result<(), Wsl2BootstrapError> {
-    let meta = fs::symlink_metadata(dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-        return Err(Wsl2BootstrapError::SecurityRejected(format!(
-            "refusing to remove symlink, reparse point, or non-directory '{}'",
-            dir.display()
+fn write_install_marker(install_dir: &Path, distro_name: &str) -> Result<(), Wsl2BootstrapError> {
+    reject_symlink_ancestors(install_dir, "install_dir")?;
+    let marker_path = install_dir.join(WSL2_INSTALL_MARKER_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&marker_path) {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            return Err(Wsl2BootstrapError::SecurityRejected(
+                "install marker path must be a regular non-symlink file".to_owned(),
+            ));
+        }
+    }
+    let marker = Wsl2InstallMarker {
+        schema_version: 1,
+        distro_name: distro_name.to_owned(),
+        install_dir: normalize_install_dir_for_marker(install_dir),
+    };
+    let bytes = serde_json::to_vec_pretty(&marker)
+        .map_err(|e| Wsl2BootstrapError::Io(format!("failed to serialize install marker: {e}")))?;
+    let tmp = create_exclusive_tmp_path(install_dir, "marker.tmp");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(Wsl2BootstrapError::Io(err.to_string()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &marker_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Wsl2BootstrapError::Io(err.to_string()));
+    }
+    Ok(())
+}
+
+fn is_known_eostage_wsl2_install_artifact(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "ext4.vhdx"
+        || lower.starts_with("ext4.vhdx.")
+        || lower == WSL2_INSTALL_MARKER_FILENAME
+        || lower.starts_with(".eostage_wsl2_")
+}
+
+/// Removes ONLY verified EOStage WSL2 installation artifacts from `install_dir`
+/// after confirming `.eostage_wsl2_install_marker.json` matches `distro` and no
+/// unexpected user files, subdirectories, symlinks, or NTFS junctions exist.
+/// Never recursively wipes unverified directories!
+fn remove_verified_eostage_install_dir(
+    install_dir: &Path,
+    distro: &str,
+) -> Result<bool, Wsl2BootstrapError> {
+    let meta = match fs::symlink_metadata(install_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Wsl2BootstrapError::Io(e.to_string())),
+    };
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(Wsl2BootstrapError::SecurityRejected(
+            "install_dir must not be a symbolic link or NTFS junction".to_owned(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(Wsl2BootstrapError::SecurityRejected(
+            "install_dir is not a directory".to_owned(),
+        ));
+    }
+    reject_symlink_ancestors(install_dir, "install_dir")?;
+
+    let marker_path = install_dir.join(WSL2_INSTALL_MARKER_FILENAME);
+    let marker_meta = fs::symlink_metadata(&marker_path).map_err(|_| {
+        Wsl2BootstrapError::UninstallDirUnverified(format!(
+            "refusing to delete '{}': missing EOStage install marker '{WSL2_INSTALL_MARKER_FILENAME}'",
+            install_dir.display()
+        ))
+    })?;
+    if is_symlink_or_reparse_point(&marker_meta) || !marker_meta.is_file() {
+        return Err(Wsl2BootstrapError::UninstallDirUnverified(format!(
+            "refusing to delete '{}': install marker is not a regular file",
+            install_dir.display()
         )));
     }
-    for entry_res in fs::read_dir(dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))? {
+    let marker_raw = fs::read_to_string(&marker_path).map_err(|e| {
+        Wsl2BootstrapError::UninstallDirUnverified(format!(
+            "refusing to delete '{}': unreadable install marker ({e})",
+            install_dir.display()
+        ))
+    })?;
+    let marker: Wsl2InstallMarker = serde_json::from_str(&marker_raw).map_err(|e| {
+        Wsl2BootstrapError::UninstallDirUnverified(format!(
+            "refusing to delete '{}': invalid install marker ({e})",
+            install_dir.display()
+        ))
+    })?;
+    let expected_norm_dir = normalize_install_dir_for_marker(install_dir);
+    let marker_dir_matches = if cfg!(windows) {
+        marker.install_dir.eq_ignore_ascii_case(&expected_norm_dir)
+    } else {
+        marker.install_dir == expected_norm_dir
+    };
+    if marker.schema_version != 1
+        || !marker.distro_name.eq_ignore_ascii_case(distro)
+        || !marker_dir_matches
+    {
+        return Err(Wsl2BootstrapError::UninstallDirUnverified(format!(
+            "refusing to delete '{}': install marker does not match distro '{distro}' and directory",
+            install_dir.display(),
+        )));
+    }
+
+    // Pass 1 (fail-closed inspection): verify EVERY entry is a known regular
+    // EOStage/WSL2 install artifact before deleting anything!
+    let mut known_files = Vec::new();
+    for entry_res in fs::read_dir(install_dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))? {
         let entry = entry_res.map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
         let p = entry.path();
         let em = fs::symlink_metadata(&p).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
-        if is_symlink_or_reparse_point(&em) {
-            // Never recurse into symlinks or Windows NTFS directory junctions!
-            remove_link_entry(&p, &em)?;
-        } else if em.is_dir() {
-            safe_remove_dir_no_symlinks(&p)?;
-        } else {
-            fs::remove_file(&p).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+        if is_symlink_or_reparse_point(&em) || !em.is_file() {
+            return Err(Wsl2BootstrapError::UninstallDirUnverified(format!(
+                "refusing to delete '{}': contains unexpected subdirectory, symlink, or NTFS junction '{}'",
+                install_dir.display(),
+                entry.file_name().to_string_lossy()
+            )));
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_known_eostage_wsl2_install_artifact(&name) {
+            return Err(Wsl2BootstrapError::UninstallDirUnverified(format!(
+                "refusing to delete '{}': contains unrecognized user file '{name}'",
+                install_dir.display()
+            )));
+        }
+        known_files.push(p);
     }
-    fs::remove_dir(dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))
+
+    // Pass 2: remove ONLY the verified known artifact files, then remove the
+    // directory via non-recursive `fs::remove_dir` strictly when empty.
+    for file_path in known_files {
+        fs::remove_file(&file_path).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+    }
+    fs::remove_dir(install_dir).map_err(|e| Wsl2BootstrapError::Io(e.to_string()))?;
+    Ok(true)
 }
 
 /// Builds a direct-argv WSL2 invocation using `setsid -w` so `wsl.exe --exec`
@@ -2892,7 +3041,11 @@ mod tests {
         assert_eq!(receipt.verified_sha256, gz_sha);
         assert!(receipt.wsl_conf_hardened);
         assert!(receipt.offline_import);
-        assert_eq!(fs::read_dir(&install_dir).unwrap().count(), 0);
+        assert!(install_dir.join(WSL2_INSTALL_MARKER_FILENAME).is_file());
+        assert!(fs::read_dir(&install_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| e.file_name().to_string_lossy() == WSL2_INSTALL_MARKER_FILENAME));
         assert!(d5
             .calls()
             .iter()
@@ -3068,12 +3221,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_user.code(), WSL2_UNINSTALL_FORBIDDEN_DISTRO_CODE);
 
-        // 4. Uninstall EOStage-ISCE3 terminates, unregisters, and safely removes install_dir.
+        // 4. Uninstall EOStage-ISCE3 verifies install marker and removes ONLY known artifacts + empty dir.
         let tmp_dir =
             std::env::temp_dir().join(format!("eostage_wsl2_uninst_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
         fs::write(tmp_dir.join("ext4.vhdx"), b"mock").unwrap();
+        write_install_marker(&tmp_dir, "EOStage-ISCE3").unwrap();
 
         let d_ok = MockWsl2HostDriver::new_windows(50.0);
         d_ok.push_ok("  NAME STATE VERSION\n* Ubuntu Running 2\n  EOStage-ISCE3 Stopped 2\n");
@@ -3090,6 +3244,103 @@ mod tests {
         .unwrap();
         assert!(un_rec.terminated && un_rec.unregistered && un_rec.install_dir_removed);
         assert!(!tmp_dir.exists());
+
+        // 5. Uninstall refuses unverified dir (missing marker, mismatched distro, or unrelated user files)
+        //    leaving every user file 100% untouched!
+        let user_dir =
+            std::env::temp_dir().join(format!("eostage_wsl2_uninst_safe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&user_dir);
+        fs::create_dir_all(&user_dir).unwrap();
+        let important_file = user_dir.join("important_thesis.docx");
+        fs::write(&important_file, b"keep-me").unwrap();
+
+        let d_missing = MockWsl2HostDriver::new_windows(50.0);
+        d_missing.push_ok("  NAME STATE VERSION\n* Ubuntu Running 2\n");
+        let err_missing = uninstall_rootfs_with_driver(
+            &d_missing,
+            &Wsl2UninstallRequest {
+                distro_name: None,
+                install_dir: Some(user_dir.clone()),
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.code(), WSL2_UNINSTALL_DIR_UNVERIFIED_CODE);
+        assert_eq!(fs::read(&important_file).unwrap(), b"keep-me");
+
+        // Even with a valid marker present, an unrelated user file blocks deletion!
+        write_install_marker(&user_dir, "EOStage-ISCE3").unwrap();
+        let d_extra = MockWsl2HostDriver::new_windows(50.0);
+        d_extra.push_ok("  NAME STATE VERSION\n* Ubuntu Running 2\n");
+        let err_extra = uninstall_rootfs_with_driver(
+            &d_extra,
+            &Wsl2UninstallRequest {
+                distro_name: None,
+                install_dir: Some(user_dir.clone()),
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_extra.code(), WSL2_UNINSTALL_DIR_UNVERIFIED_CODE);
+        assert_eq!(fs::read(&important_file).unwrap(), b"keep-me");
+
+        // Mismatched distro_name in marker also blocks deletion!
+        let _ = fs::remove_file(&important_file);
+        write_install_marker(&user_dir, "EOStage-Other").unwrap();
+        let d_mismatch = MockWsl2HostDriver::new_windows(50.0);
+        d_mismatch.push_ok("  NAME STATE VERSION\n* Ubuntu Running 2\n");
+        let err_mm = uninstall_rootfs_with_driver(
+            &d_mismatch,
+            &Wsl2UninstallRequest {
+                distro_name: Some("EOStage-ISCE3".to_owned()),
+                install_dir: Some(user_dir.clone()),
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_mm.code(), WSL2_UNINSTALL_DIR_UNVERIFIED_CODE);
+        assert!(user_dir.is_dir());
+
+        // Marker copied from a different install_dir also blocks deletion!
+        let forged = Wsl2InstallMarker {
+            schema_version: 1,
+            distro_name: "EOStage-ISCE3".to_owned(),
+            install_dir: "/some/other/install_dir".to_owned(),
+        };
+        fs::write(
+            user_dir.join(WSL2_INSTALL_MARKER_FILENAME),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        let d_forged = MockWsl2HostDriver::new_windows(50.0);
+        d_forged.push_ok("  NAME STATE VERSION\n* Ubuntu Running 2\n");
+        let err_forged = uninstall_rootfs_with_driver(
+            &d_forged,
+            &Wsl2UninstallRequest {
+                distro_name: Some("EOStage-ISCE3".to_owned()),
+                install_dir: Some(user_dir.clone()),
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err_forged.code(), WSL2_UNINSTALL_DIR_UNVERIFIED_CODE);
+        assert!(user_dir.is_dir());
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn read_bounded_and_drain_to_eof_caps_capture_and_drains_large_streams_without_closing_pipe() {
+        let total_len = MAX_WSL_CAPTURE_BYTES * 2 + 12345;
+        let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        let mut cursor = io::Cursor::new(payload.clone());
+        let captured = read_bounded_and_drain_to_eof(&mut cursor, MAX_WSL_CAPTURE_BYTES);
+        assert_eq!(captured.len(), MAX_WSL_CAPTURE_BYTES);
+        assert_eq!(captured.as_slice(), &payload[..MAX_WSL_CAPTURE_BYTES]);
+        assert_eq!(
+            cursor.position() as usize,
+            total_len,
+            "reader must drain full stream to EOF so writer never hits SIGPIPE/BrokenPipe"
+        );
     }
 
     #[test]

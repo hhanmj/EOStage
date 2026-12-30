@@ -313,8 +313,6 @@ MANIFEST_PATH="${OUT_DIR}/wsl2-isce3-rootfs.manifest.json"
 tar \
   --sort=name \
   --mtime="@${SOURCE_DATE_EPOCH}" \
-  --owner=0 \
-  --group=0 \
   --numeric-owner \
   --xattrs \
   -cf "${TAR_PATH}" \
