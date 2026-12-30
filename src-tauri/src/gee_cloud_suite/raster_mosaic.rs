@@ -1,6 +1,9 @@
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path};
 
 pub const CHUNK_TILE_MAX_PX: u32 = 512;
@@ -375,8 +378,72 @@ pub fn decode_npy_tile(bytes: &[u8]) -> Result<DecodedNpyTile, String> {
     })
 }
 
-/// Write a standards-compliant uncompressed little-endian IEEE-754 float32 GeoTIFF (`II*\0`)
-/// with EPSG:4326 geographic tiepoint & pixel scale tags (`33550`, `33922`, `34735`).
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_gdal_metadata_xml(band_names: &[String]) -> Option<Vec<u8>> {
+    if band_names.is_empty() {
+        return None;
+    }
+    let mut xml = String::from("<GDALMetadata>\n");
+    for (idx, name) in band_names.iter().enumerate() {
+        let label = xml_escape(name.trim());
+        if !label.is_empty() {
+            xml.push_str(&format!(
+                "  <Item name=\"DESCRIPTION\" sample=\"{idx}\">{label}</Item>\n"
+            ));
+        }
+    }
+    xml.push_str("</GDALMetadata>\0");
+    Some(xml.into_bytes())
+}
+
+fn write_geotiff_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<u64, String> {
+    if out_path.as_os_str().is_empty()
+        || out_path.file_name().is_none()
+        || out_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(
+            "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝包含路径穿越(..)或缺少文件名的目标路径".to_owned(),
+        );
+    }
+
+    crate::geodata_tools::write_bytes_exclusive_anchored_no_overwrite(
+        out_path,
+        bytes,
+        "UNSAFE_GEOTIFF_OUTPUT_PATH",
+    )
+    .map_err(|e| {
+        if e.contains("TARGET_ALREADY_EXISTS") || e.contains("目标文件已存在") {
+            format!(
+                "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
+                out_path.display()
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Write a standards-compliant little-endian IEEE-754 float32 GeoTIFF (`II*\0`)
+/// with EPSG:4326 geographic tiepoint & pixel scale tags (`33550`, `33922`, `34735`),
+/// `GDAL_NODATA` (`42113` = `"nan"`), optional `GDAL_METADATA` (`42112`) band
+/// descriptions, and optional Adobe DEFLATE compression (`259` = `8` via `flate2`).
 pub fn write_geotiff_f32_epsg4326(
     out_path: &Path,
     width: u32,
@@ -385,7 +452,38 @@ pub fn write_geotiff_f32_epsg4326(
     bbox: [f64; 4],
     pixels: &[f32],
 ) -> Result<u64, String> {
-    let expected_len = (width as usize) * (height as usize) * (num_bands as usize);
+    write_geotiff_f32_epsg4326_with_options(
+        out_path,
+        width,
+        height,
+        num_bands,
+        bbox,
+        pixels,
+        &[],
+        true,
+    )
+}
+
+/// Extended GeoTIFF writer supporting `GDAL_METADATA` band descriptions and
+/// selectable DEFLATE compression (`compress_deflate = true`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_geotiff_f32_epsg4326_with_options(
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    num_bands: u16,
+    bbox: [f64; 4],
+    pixels: &[f32],
+    band_names: &[String],
+    compress_deflate: bool,
+) -> Result<u64, String> {
+    if width == 0 || height == 0 || num_bands == 0 {
+        return Err("GEOTIFF_INVALID_DIMENSIONS: 宽、高与波段数必须大于 0".to_owned());
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(num_bands as usize))
+        .ok_or_else(|| "GEOTIFF_DIMENSIONS_OVERFLOW: 像元总数溢出".to_owned())?;
     if pixels.len() != expected_len {
         return Err(format!(
             "GEOTIFF_BUFFER_MISMATCH: 期望 {expected_len} 个像素值，实际 {}",
@@ -399,13 +497,34 @@ pub fn write_geotiff_f32_epsg4326(
     let scale_x = (max_lon - min_lon) / (width as f64);
     let scale_y = (max_lat - min_lat) / (height as f64);
 
-    let pixel_bytes_len = (expected_len * 4) as u32;
+    let mut raw_pixel_bytes = Vec::with_capacity(expected_len * 4);
+    for &px in pixels {
+        raw_pixel_bytes.extend_from_slice(&px.to_le_bytes());
+    }
+
+    let (compression_tag, strip_payload): (u32, Vec<u8>) = if compress_deflate {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&raw_pixel_bytes)
+            .map_err(|e| format!("GEOTIFF_DEFLATE_ENCODE_FAILED: {e}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("GEOTIFF_DEFLATE_FINISH_FAILED: {e}"))?;
+        (8u32, compressed) // 8 = Adobe DEFLATE (zlib stream)
+    } else {
+        (1u32, raw_pixel_bytes) // 1 = Uncompressed
+    };
+    let strip_bytes_len = u32::try_from(strip_payload.len()).map_err(|_| {
+        "GEOTIFF_STRIP_TOO_LARGE: 压缩后条带超过 classic TIFF 4 GiB 上限".to_owned()
+    })?;
+
+    let gdal_metadata = build_gdal_metadata_xml(band_names);
 
     // Layout:
     // [0..8]: Header ("II*\0" + IFD offset = 8)
-    // [8..8 + 2 + 14*12 + 4]: 14 ascending TIFF/GeoTIFF tags
+    // [8..8 + 2 + entry_count*12 + 4]: ascending TIFF/GeoTIFF + GDAL tags
     // Extra value blocks immediately after IFD, then pixel strip data
-    let entry_count: u16 = 14;
+    let entry_count: u16 = if gdal_metadata.is_some() { 16 } else { 15 };
     let ifd_offset: u32 = 8;
     let ifd_bytes_len: u32 = 2 + (entry_count as u32) * 12 + 4;
     let mut aux_offset: u32 = ifd_offset + ifd_bytes_len;
@@ -416,7 +535,8 @@ pub fn write_geotiff_f32_epsg4326(
     // 3. ModelPixelScaleTag (3 * f64 = 24 bytes)
     // 4. ModelTiepointTag (6 * f64 = 48 bytes)
     // 5. GeoKeyDirectoryTag (16 * u16 = 32 bytes)
-    let mut aux_buf: Vec<u8> = Vec::with_capacity(256);
+    // 6. Optional GDAL_METADATA ASCII XML (null-terminated)
+    let mut aux_buf: Vec<u8> = Vec::with_capacity(512);
 
     let (bps_count, bps_val_or_off) = if num_bands == 1 {
         (1u32, 32u32)
@@ -475,34 +595,53 @@ pub fn write_geotiff_f32_epsg4326(
     for gk in geokeys {
         aux_buf.extend_from_slice(&gk.to_le_bytes());
     }
+    aux_offset = ifd_offset + ifd_bytes_len + (aux_buf.len() as u32);
+
+    let gdal_meta_entry = gdal_metadata.as_ref().map(|xml_bytes| {
+        let off = aux_offset;
+        let count = xml_bytes.len() as u32;
+        aux_buf.extend_from_slice(xml_bytes);
+        (count, off)
+    });
+
     while !(ifd_offset + ifd_bytes_len + aux_buf.len() as u32).is_multiple_of(4) {
         aux_buf.push(0);
     }
     let strip_offset: u32 = ifd_offset + ifd_bytes_len + (aux_buf.len() as u32);
 
-    // PhotometricInterpretation: 1 (BlackIsZero) for 1/2/4+ bands, 2 (RGB) when 3 bands? Keep 1 (MinIsBlack) so scientific float32 values are never clamped by GIS readers!
+    // PhotometricInterpretation: 1 (MinIsBlack) so scientific float32 values are never clamped by GIS readers.
     let photometric: u32 = 1;
+    // GDAL_NODATA ASCII value "nan\0" (4 bytes) fits inline in the 4-byte TIFF IFD value slot.
+    let nodata_inline: u32 = u32::from_le_bytes(*b"nan\0");
 
     // Ascending tag order is REQUIRED by TIFF 6.0 spec!
-    // Types: 3 = SHORT (u16), 4 = LONG (u32), 12 = DOUBLE (f64)
-    let tags: [(u16, u16, u32, u32); 14] = [
+    // Types: 2 = ASCII, 3 = SHORT (u16), 4 = LONG (u32), 12 = DOUBLE (f64)
+    let mut tags: Vec<(u16, u16, u32, u32)> = Vec::with_capacity(entry_count as usize);
+    tags.extend_from_slice(&[
         (256, 4, 1, width),                  // ImageWidth
         (257, 4, 1, height),                 // ImageLength
         (258, 3, bps_count, bps_val_or_off), // BitsPerSample
-        (259, 3, 1, 1),                      // Compression = None (1)
+        (259, 3, 1, compression_tag),        // Compression = DEFLATE (8) or None (1)
         (262, 3, 1, photometric),            // PhotometricInterpretation = BlackIsZero
         (273, 4, 1, strip_offset),           // StripOffsets
         (277, 3, 1, num_bands as u32),       // SamplesPerPixel
         (278, 4, 1, height),                 // RowsPerStrip
-        (279, 4, 1, pixel_bytes_len),        // StripByteCounts
+        (279, 4, 1, strip_bytes_len),        // StripByteCounts
         (284, 3, 1, 1),                      // PlanarConfiguration = Contiguous (1)
         (339, 3, sf_count, sf_val_or_off),   // SampleFormat = IEEEFP (3)
         (33550, 12, 3, pixel_scale_off),     // ModelPixelScaleTag
         (33922, 12, 6, tiepoint_off),        // ModelTiepointTag
         (34735, 3, 16, geokey_off),          // GeoKeyDirectoryTag
-    ];
+    ]);
+    if let Some((meta_count, meta_off)) = gdal_meta_entry {
+        tags.push((42112, 2, meta_count, meta_off)); // GDAL_METADATA
+    }
+    tags.push((42113, 2, 4, nodata_inline)); // GDAL_NODATA = "nan\0"
+    debug_assert_eq!(tags.len(), entry_count as usize);
 
-    let total_file_bytes = (strip_offset as usize) + (pixel_bytes_len as usize);
+    let total_file_bytes = (strip_offset as usize)
+        .checked_add(strip_payload.len())
+        .ok_or_else(|| "GEOTIFF_FILE_SIZE_OVERFLOW".to_owned())?;
     let mut out = Vec::with_capacity(total_file_bytes);
     out.extend_from_slice(b"II*\0");
     out.extend_from_slice(&ifd_offset.to_le_bytes());
@@ -516,38 +655,9 @@ pub fn write_geotiff_f32_epsg4326(
     out.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
     out.extend_from_slice(&aux_buf);
     debug_assert_eq!(out.len(), strip_offset as usize);
+    out.extend_from_slice(&strip_payload);
 
-    for &px in pixels {
-        out.extend_from_slice(&px.to_le_bytes());
-    }
-
-    if out_path.as_os_str().is_empty()
-        || out_path.file_name().is_none()
-        || out_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(
-            "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝包含路径穿越(..)或缺少文件名的目标路径".to_owned(),
-        );
-    }
-    crate::geodata_tools::write_bytes_exclusive_anchored_no_overwrite(
-        out_path,
-        &out,
-        "UNSAFE_GEOTIFF_OUTPUT_PATH",
-    )
-    .map_err(|e| {
-        if e.contains("TARGET_ALREADY_EXISTS") || e.contains("目标文件已存在") {
-            format!(
-                "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
-                out_path.display()
-            )
-        } else {
-            e
-        }
-    })?;
-
-    Ok(out.len() as u64)
+    write_geotiff_bytes_atomic(out_path, &out)
 }
 
 pub fn summarize_raster_stats(pixels: &[f32], band_names: &[String]) -> RasterStatsSummary {
@@ -672,6 +782,115 @@ mod tests {
             b"EXISTING_GEOTIFF_SENTINEL",
             "existing GeoTIFF bytes must remain intact"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_geotiff_deflate_writes_gdal_nodata_and_metadata_and_round_trips_pixels() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage_geotiff_deflate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let width = 32u32;
+        let height = 32u32;
+        let num_bands = 2u16;
+        let mut pixels = Vec::with_capacity((width * height * num_bands as u32) as usize);
+        for i in 0..(width * height) {
+            if i % 17 == 0 {
+                pixels.push(f32::NAN);
+                pixels.push(0.25);
+            } else {
+                pixels.push(0.5);
+                pixels.push(-0.125);
+            }
+        }
+        let bands = vec!["NDVI".to_owned(), "B8 & B4 <raw>".to_owned()];
+        let out_path = root.join("compressed.tif");
+        let written = write_geotiff_f32_epsg4326_with_options(
+            &out_path,
+            width,
+            height,
+            num_bands,
+            [117.0, 31.0, 117.5, 31.5],
+            &pixels,
+            &bands,
+            true,
+        )
+        .expect("write deflated geotiff");
+
+        // Compressed file must be substantially smaller than raw 8192-byte pixel buffer
+        assert!(
+            written < (pixels.len() * 4) as u64,
+            "DEFLATE should shrink repetitive float32 raster, got {written} B"
+        );
+
+        let raw = fs::read(&out_path).unwrap();
+        assert_eq!(&raw[0..4], b"II*\0");
+        let entry_count = u16::from_le_bytes([raw[8], raw[9]]) as usize;
+        assert_eq!(entry_count, 16);
+
+        let mut tags = std::collections::HashMap::new();
+        let mut prev_tag = 0u16;
+        for i in 0..entry_count {
+            let off = 10 + i * 12;
+            let tag = u16::from_le_bytes([raw[off], raw[off + 1]]);
+            let ftype = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+            let count =
+                u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+            let val =
+                u32::from_le_bytes([raw[off + 8], raw[off + 9], raw[off + 10], raw[off + 11]]);
+            assert!(tag > prev_tag, "tags must be strictly ascending");
+            prev_tag = tag;
+            tags.insert(tag, (ftype, count, val));
+        }
+
+        // Compression = 8 (Adobe DEFLATE)
+        assert_eq!(tags[&259].2, 8);
+        // GDAL_NODATA = "nan\0"
+        assert_eq!(tags[&42113], (2, 4, u32::from_le_bytes(*b"nan\0")));
+        // GDAL_METADATA XML with escaped band descriptions
+        let (meta_type, meta_count, meta_off) = tags[&42112];
+        assert_eq!(meta_type, 2);
+        let meta_slice = &raw[meta_off as usize..(meta_off + meta_count) as usize];
+        assert_eq!(*meta_slice.last().unwrap(), 0u8);
+        let meta_xml = std::str::from_utf8(&meta_slice[..meta_slice.len() - 1]).unwrap();
+        assert!(meta_xml.contains("<GDALMetadata>"), "{meta_xml}");
+        assert!(
+            meta_xml.contains("<Item name=\"DESCRIPTION\" sample=\"0\">NDVI</Item>"),
+            "{meta_xml}"
+        );
+        assert!(
+            meta_xml
+                .contains("<Item name=\"DESCRIPTION\" sample=\"1\">B8 &amp; B4 &lt;raw&gt;</Item>"),
+            "{meta_xml}"
+        );
+
+        // Decompress strip and verify bit-exact f32 pixel round-trip including NaN
+        let strip_off = tags[&273].2 as usize;
+        let strip_len = tags[&279].2 as usize;
+        let mut decoder = ZlibDecoder::new(&raw[strip_off..strip_off + strip_len]);
+        let mut decoded_bytes = Vec::new();
+        decoder.read_to_end(&mut decoded_bytes).unwrap();
+        assert_eq!(decoded_bytes.len(), pixels.len() * 4);
+        for (idx, &chunk) in decoded_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let val = f32::from_le_bytes(chunk);
+            if pixels[idx].is_nan() {
+                assert!(val.is_nan(), "expected NaN at pixel {idx}");
+            } else {
+                assert_eq!(val.to_bits(), pixels[idx].to_bits());
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

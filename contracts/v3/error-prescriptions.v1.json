@@ -115,6 +115,30 @@
       "action_route": "adjust_query"
     },
     {
+      "code": "CDSE_ODATA_HTTP_SERVER",
+      "error_class": "upstream_unavailable",
+      "retryable": true,
+      "user_guidance": "Copernicus Data Space Ecosystem returned a temporary server error. Try again later; your search filters are preserved.",
+      "agent_next_step": "Report upstream service unavailability rather than empty scene coverage, and offer a bounded retry.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "CDSE_OAUTH_TRANSPORT_FAILED",
+      "error_class": "network",
+      "retryable": true,
+      "user_guidance": "The Copernicus Data Space Ecosystem sign-in request could not reach the identity server. Check network or proxy settings and retry.",
+      "agent_next_step": "Distinguish OAuth transport failures from invalid credentials; advise checking network or proxy routing before retrying.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "CDS_LICENCE_NOT_ACCEPTED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "Copernicus Climate Data Store rejected the request (HTTP 403) because the dataset licence has not been accepted for this account. Sign in to the CDS portal, accept the dataset licence terms, and retry.",
+      "agent_next_step": "Stop automatic retries; direct the user to accept the required dataset licence in the Copernicus Climate Data Store portal without echoing any API credentials.",
+      "action_route": "settings_credentials"
+    },
+    {
       "code": "ASF_RATE_LIMITED",
       "error_class": "rate_limit",
       "retryable": true,
@@ -168,6 +192,30 @@
       "retryable": true,
       "user_guidance": "USGS M2M reported a remote service error. Retry later or check upstream service availability.",
       "agent_next_step": "Preserve upstream diagnostic details and distinguish service errors from zero scene matches.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "USGS_M2M_RATE_LIMITED",
+      "error_class": "rate_limit",
+      "retryable": true,
+      "user_guidance": "USGS M2M temporarily rate-limited requests. Wait briefly before retrying and avoid repeated sign-ins.",
+      "agent_next_step": "Apply bounded backoff and avoid repeating login or duplicate search calls while throttled.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "USGS_M2M_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The USGS M2M request timed out. Check network or proxy stability and retry; a timeout does not prove credentials are invalid.",
+      "agent_next_step": "Report the timeout clearly without invalidating saved credentials; suggest retrying or narrowing the query window.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "USGS_M2M_TRANSPORT_FAILED",
+      "error_class": "network",
+      "retryable": true,
+      "user_guidance": "Unable to establish a network connection to USGS M2M. Check DNS, system proxy, and TLS certificates before retrying.",
+      "agent_next_step": "Distinguish transport or TLS errors from invalid USGS M2M credentials and advise inspecting network routing.",
       "action_route": "retry_task"
     },
     {

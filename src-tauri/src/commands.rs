@@ -7773,6 +7773,65 @@ pub async fn application_nisar_subset_submit_background(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+pub(crate) fn execute_open_geodata_query_for_desktop(
+    app_data_dir: &std::path::Path,
+    request: &crate::geodata_tools::OpenGeodataQueryRequest,
+    restyle_guard: &dyn Fn() -> bool,
+    on_progress: &(dyn Fn(serde_json::Value) + Send + Sync),
+) -> Result<serde_json::Value, String> {
+    let dataset = request.dataset.trim();
+    if dataset.eq_ignore_ascii_case("gee_restyle_layer") {
+        return crate::geodata_tools::execute_gee_restyle_query_with_guard(
+            app_data_dir,
+            request,
+            restyle_guard,
+        );
+    }
+    if dataset.eq_ignore_ascii_case("gee_diagnose_connection") {
+        let session_scope = match request.session_id.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(sid) => {
+                if !crate::gee_cloud_suite::is_safe_artifact_segment(sid) {
+                    return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned());
+                }
+                Some(sid)
+            }
+        };
+        if let Some(tool) = request
+            .tool_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let tool_lower = tool.to_ascii_lowercase();
+            if !matches!(
+                tool_lower.as_str(),
+                "search" | "status" | "diagnose" | "verify"
+            ) {
+                return Err(format!(
+                    "UNSUPPORTED_OPEN_GEODATA_TOOL: gee_diagnose_connection 不支持 tool_name={tool}"
+                ));
+            }
+        }
+        return crate::gee_cloud_suite::dispatch_gee_geodata_query_scoped(
+            app_data_dir,
+            "gee_diagnose_connection",
+            request.keyword.as_deref(),
+            request.bbox,
+            request.start_date.as_deref(),
+            request.end_date.as_deref(),
+            request.output_path.as_deref(),
+            request.gee_params.as_ref(),
+            session_scope,
+        );
+    }
+    crate::geodata_tools::execute_open_geodata_query_with_progress(
+        app_data_dir,
+        request,
+        on_progress,
+    )
+}
+
 #[tauri::command]
 pub async fn application_open_geodata_query(
     window: tauri::WebviewWindow,
@@ -7801,36 +7860,25 @@ pub async fn application_open_geodata_query(
         let origin_truncate_epoch = card_host
             .as_ref()
             .and_then(|(host, sid)| host.session_truncate_epoch(sid).ok());
-        let query_res = if request
-            .dataset
-            .trim()
-            .eq_ignore_ascii_case("gee_restyle_layer")
-        {
-            let restyle_guard = || {
-                if session_scope.is_none() {
-                    return true;
+        let restyle_guard = || {
+            if session_scope.is_none() {
+                return true;
+            }
+            match (card_host.as_ref(), origin_truncate_epoch) {
+                (Some((host, host_sid)), Some(before)) => {
+                    host.session_truncate_epoch(host_sid).ok() == Some(before)
                 }
-                match (card_host.as_ref(), origin_truncate_epoch) {
-                    (Some((host, host_sid)), Some(before)) => {
-                        host.session_truncate_epoch(host_sid).ok() == Some(before)
-                    }
-                    _ => false,
-                }
-            };
-            crate::geodata_tools::execute_gee_restyle_query_with_guard(
-                &app_data,
-                &request,
-                &restyle_guard,
-            )
-        } else {
-            crate::geodata_tools::execute_open_geodata_query_with_progress(
-                &app_data,
-                &request,
-                &move |progress_ev| {
-                    let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
-                },
-            )
+                _ => false,
+            }
         };
+        let query_res = execute_open_geodata_query_for_desktop(
+            &app_data,
+            &request,
+            &restyle_guard,
+            &move |progress_ev| {
+                let _ = app_for_emit.emit("geodata:xyz-tiles-progress", progress_ev);
+            },
+        );
         let mut result = query_res.map_err(|err| {
             ShellError::application_service_with_context("V3_OPEN_GEODATA_QUERY_FAILED", err)
         })?;

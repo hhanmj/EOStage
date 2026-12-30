@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
+use tauri::Manager;
 
 use crate::desktop_ui_prefs::{get_diagnostics_upload_enabled, set_diagnostics_upload_enabled};
 use crate::oauth_login::build_http_client;
@@ -122,6 +123,30 @@ pub struct DiagnosticsUploadOutcome {
     pub uploaded: usize,
     pub failed: usize,
     pub message_zh: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportDiagnosticsConnectivityItem {
+    pub id: String,
+    pub site: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub error_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportDiagnosticsBundle {
+    pub schema_version: u32,
+    pub generated_at: String,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub active_network_mode: String,
+    pub diagnostics_upload_enabled: bool,
+    pub connectivity_summary: Vec<SupportDiagnosticsConnectivityItem>,
+    pub recent_errors: Vec<SanitizedErrorReport>,
 }
 
 fn diagnostics_file_path(app_data_dir: &Path) -> PathBuf {
@@ -263,6 +288,103 @@ fn scrub_secrets_and_emails(input: &str) -> String {
         let rem: String = chars[i..].iter().collect();
         let lower = rem.to_ascii_lowercase();
 
+        // Redact PEM private key blocks
+        if lower.starts_with("-----begin ") && lower.contains("private key-----") {
+            out.push_str("<redacted_private_key>");
+            if let Some(end_idx) = lower.find("private key-----") {
+                let after_begin = end_idx + "private key-----".len();
+                if let Some(end_marker) = lower[after_begin..].find("-----end ") {
+                    let tail_start = after_begin + end_marker;
+                    if let Some(end_dashes) = lower[tail_start..].find("private key-----") {
+                        let skip_bytes = tail_start + end_dashes + "private key-----".len();
+                        i += rem[..skip_bytes].chars().count();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        // Redact embedded URL credentials: scheme://user:pass@host -> scheme://<redacted>@host
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks5h://")
+        {
+            if let Some(scheme_end) = rem.find("://") {
+                let auth_start = scheme_end + 3;
+                let rest = &rem[auth_start..];
+                let authority_end = rest
+                    .find([
+                        '/', '?', '#', ' ', '\t', '\n', '\r', '"', '\'', ')', ']', '>',
+                    ])
+                    .unwrap_or(rest.len());
+                let authority = &rest[..authority_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    out.push_str(&rem[..auth_start]);
+                    out.push_str("<redacted>@");
+                    i += rem[..auth_start + at_pos + 1].chars().count();
+                    continue;
+                }
+            }
+        }
+
+        // Redact JSON-quoted secret fields: "access_token": "..." -> "access_token": "<redacted>"
+        if chars[i] == '"' {
+            let mut matched_json_key: Option<usize> = None;
+            for jkey in [
+                "\"access_token\"",
+                "\"refresh_token\"",
+                "\"session_token\"",
+                "\"id_token\"",
+                "\"api_key\"",
+                "\"apikey\"",
+                "\"password\"",
+                "\"passwd\"",
+                "\"client_secret\"",
+                "\"private_key\"",
+                "\"secret\"",
+                "\"authorization\"",
+                "\"cookie\"",
+                "\"token\"",
+            ] {
+                if lower.starts_with(jkey) {
+                    matched_json_key = Some(jkey.len());
+                    break;
+                }
+            }
+            if let Some(jklen) = matched_json_key {
+                let mut probe = i + jklen;
+                while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
+                    probe += 1;
+                }
+                if probe < chars.len() && chars[probe] == ':' {
+                    probe += 1;
+                    while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
+                        probe += 1;
+                    }
+                    if probe < chars.len() && chars[probe] == '"' {
+                        out.push_str(&rem[..jklen]);
+                        out.push_str(":\"<redacted>\"");
+                        probe += 1;
+                        while probe < chars.len() {
+                            if chars[probe] == '\\' && probe + 1 < chars.len() {
+                                probe += 2;
+                                continue;
+                            }
+                            if chars[probe] == '"' {
+                                probe += 1;
+                                break;
+                            }
+                            probe += 1;
+                        }
+                        i = probe;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Redact Authorization headers: Bearer / Basic <token>
         if lower.starts_with("bearer ") || lower.starts_with("basic ") {
             let head_len = if lower.starts_with("bearer ") { 7 } else { 6 };
@@ -283,9 +405,13 @@ fn scrub_secrets_and_emails(input: &str) -> String {
             "access_token=",
             "refresh_token=",
             "session_token=",
+            "client_secret=",
+            "private_key=",
             "token=",
             "password=",
+            "passwd=",
             "secret=",
+            "cookie=",
             "authorization=",
             "authorization:",
         ] {
@@ -319,17 +445,53 @@ fn scrub_secrets_and_emails(input: &str) -> String {
             continue;
         }
 
-        // Redact known API key / token prefixes when embedded standalone
+        // Redact standalone JWTs (eyJ<hdr>.eyJ<payload>.<sig>) and Google OAuth (ya29.*)
         let at_boundary = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if at_boundary && rem.starts_with("eyJ") {
+            let mut end = i;
+            let mut dots = 0usize;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '_' | '-' | '.'))
+            {
+                if chars[end] == '.' {
+                    dots += 1;
+                }
+                end += 1;
+            }
+            if dots >= 2 && end - i >= 24 {
+                out.push_str("<redacted_jwt>");
+                i = end;
+                continue;
+            }
+        }
+        if at_boundary && lower.starts_with("ya29.") {
+            let mut end = i + 5;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '_' | '-' | '.'))
+            {
+                end += 1;
+            }
+            if end - i >= 10 {
+                out.push_str("<redacted_token>");
+                i = end;
+                continue;
+            }
+        }
+
+        // Redact known API key / token prefixes when embedded standalone
         if at_boundary {
             let key_prefix = [
                 "sk-ant-",
                 "sk-",
                 "eos_sess_",
                 "eos_",
+                "github_pat_",
                 "ghp_",
                 "gho_",
+                "hf_",
+                "akia",
                 "aiza",
+                "gocspx-",
             ]
             .into_iter()
             .find(|p| lower.starts_with(p));
@@ -342,7 +504,8 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                 {
                     end += 1;
                 }
-                if end - i >= 12 {
+                let min_len = if pref == "hf_" { 10 } else { 12 };
+                if end - i >= min_len {
                     out.push_str("<redacted_key>");
                     i = end;
                     continue;
@@ -501,6 +664,114 @@ pub fn clear_diagnostics(app_data_dir: &Path) -> Result<DiagnosticsStateView, St
         }
     }
     Ok(diagnostics_state(app_data_dir))
+}
+
+/// Assemble a strictly scrubbed support diagnostics bundle (app version, OS/arch,
+/// active network mode, connectivity summary, and bounded recent errors) safe to
+/// copy or attach to a bug report with zero credentials, home paths, or AOI data.
+pub fn build_support_diagnostics_bundle(
+    app_data_dir: &Path,
+    app_version: &str,
+    active_network_mode: &str,
+    connectivity_probes: &[SupportDiagnosticsConnectivityItem],
+) -> SupportDiagnosticsBundle {
+    let state = diagnostics_state(app_data_dir);
+    let recent_errors: Vec<SanitizedErrorReport> = list_diagnostics(app_data_dir)
+        .into_iter()
+        .take(MAX_LOCAL_REPORTS)
+        .map(|mut rec| {
+            rec.source = sanitize_diagnostic_text(&rec.source, MAX_SOURCE_LEN);
+            rec.sanitized_message =
+                sanitize_diagnostic_text(&rec.sanitized_message, MAX_MESSAGE_LEN);
+            rec.sanitized_stack = sanitize_diagnostic_text(&rec.sanitized_stack, MAX_STACK_LEN);
+            rec
+        })
+        .collect();
+
+    let connectivity_summary = connectivity_probes
+        .iter()
+        .map(|item| SupportDiagnosticsConnectivityItem {
+            id: sanitize_diagnostic_text(&item.id, 64),
+            site: sanitize_diagnostic_text(&item.site, 200),
+            ok: item.ok,
+            latency_ms: item.latency_ms,
+            http_status: item.http_status,
+            error_code: sanitize_diagnostic_text(&item.error_code, 64),
+        })
+        .collect();
+
+    let clean_mode = sanitize_diagnostic_text(active_network_mode, 64);
+    SupportDiagnosticsBundle {
+        schema_version: 1,
+        generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        app_version: truncate_chars(app_version.trim(), 48),
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        active_network_mode: if clean_mode.is_empty() {
+            "auto".to_owned()
+        } else {
+            clean_mode
+        },
+        diagnostics_upload_enabled: state.enabled,
+        connectivity_summary,
+        recent_errors,
+    }
+}
+
+pub fn serialize_support_diagnostics_bundle_json(
+    bundle: &SupportDiagnosticsBundle,
+) -> Result<String, String> {
+    serde_json::to_string_pretty(bundle).map_err(|err| format!("序列化诊断包失败: {err}"))
+}
+
+fn read_active_network_mode(app_data_dir: &Path) -> String {
+    let path = app_data_dir.join("network-settings.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return "auto".to_owned();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return "auto".to_owned();
+    };
+    doc.get("global_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "auto".to_owned())
+}
+
+#[tauri::command]
+pub async fn shell_diagnostics_export_bundle(
+    window: tauri::WebviewWindow,
+) -> Result<String, crate::ShellError> {
+    crate::commands::validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let app_version = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<crate::application::ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let active_mode = read_active_network_mode(&app_data);
+        let probes: Vec<SupportDiagnosticsConnectivityItem> = state
+            .probe_provider_connectivity()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| SupportDiagnosticsConnectivityItem {
+                id: item.id,
+                site: item.site,
+                ok: item.ok,
+                latency_ms: item.latency_ms,
+                http_status: item.http_status,
+                error_code: item.error_code,
+            })
+            .collect();
+        let bundle =
+            build_support_diagnostics_bundle(&app_data, &app_version, &active_mode, &probes);
+        serialize_support_diagnostics_bundle_json(&bundle).map_err(|msg| {
+            crate::ShellError::application_service_with_context("DIAGNOSTICS_EXPORT_FAILED", msg)
+        })
+    })
+    .await
+    .map_err(|_| crate::ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 pub fn build_sanitized_report(
@@ -983,5 +1254,114 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn support_diagnostics_bundle_combines_metadata_connectivity_and_scrubs_all_secrets() {
+        let dir = temp_dir("support-bundle");
+        let report = build_sanitized_report(
+            DiagnosticsRecordInput {
+                category: "backend_error".to_owned(),
+                error_code: Some("STAC_SERVER_ERROR".to_owned()),
+                http_status: Some(503),
+                source: Some("http://proxyuser:proxypass@127.0.0.1:7890/search".to_owned()),
+                message: "Request failed at /Users/alice/work with Bearer topSecretToken999 and sk-secret1234567890".to_owned(),
+                stack: Some("email alice@example.com query https://host.example/api?token=abc123".to_owned()),
+            },
+            "0.2.0",
+        );
+        append_local_diagnostic_report(&dir, report).unwrap();
+
+        let probes = vec![SupportDiagnosticsConnectivityItem {
+            id: "mpc".to_owned(),
+            site: "https://user:pass@planetarycomputer.microsoft.com/api?sig=supersecret"
+                .to_owned(),
+            ok: false,
+            latency_ms: 420,
+            http_status: Some(503),
+            error_code: "STAC_SERVER_ERROR".to_owned(),
+        }];
+
+        let bundle = build_support_diagnostics_bundle(
+            &dir,
+            "0.2.0",
+            "proxy:http://admin:s3cr3t@127.0.0.1:7890",
+            &probes,
+        );
+        let serialized = serialize_support_diagnostics_bundle_json(&bundle).unwrap();
+
+        assert_eq!(bundle.schema_version, 1);
+        assert_eq!(bundle.app_version, "0.2.0");
+        assert_eq!(bundle.os, std::env::consts::OS);
+        assert_eq!(bundle.arch, std::env::consts::ARCH);
+        assert_eq!(bundle.connectivity_summary.len(), 1);
+        assert_eq!(bundle.recent_errors.len(), 1);
+
+        for forbidden in [
+            "proxyuser",
+            "proxypass",
+            "topSecretToken999",
+            "sk-secret1234567890",
+            "alice",
+            "abc123",
+            "supersecret",
+            "s3cr3t",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "support diagnostics bundle leaked secret {forbidden}: {serialized}"
+            );
+        }
+        assert!(serialized.contains("<redacted>"));
+        assert!(serialized.contains("<HOME>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_redacts_json_secrets_ya29_jwt_pem_and_cloud_tokens() {
+        let tok_ya29 = format!("{}{}", "ya29.", "syntheticOAuthFixture99");
+        let tok_pwd = format!("{}{}", "syntheticPwd", "Fixture123");
+        let tok_csec = format!("{}{}", "GOCSPX-", "syntheticClientVal");
+        let tok_aws = format!("{}{}", "AKIA", "SYNTHETICTEST0001");
+        let tok_rt = format!("{}{}", "rt_synthetic_", "fixture_val");
+        let pem_body = "MIIEvAIBADANBgkqhkiG";
+        let tok_jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "syntheticSigPart123"
+        );
+        let tok_gh = format!("{}{}", "github_pat_", "11SYNTHETIC1234567");
+        let tok_hf = format!("{}{}", "hf_", "syntheticHfToken99");
+        let tok_ya29_2 = format!("{}{}", "ya29.", "standaloneFixture987");
+        let tok_aws_2 = format!("{}{}", "AKIA", "SYNTHETICTEST0002");
+
+        let raw = format!(
+            r#"{{"access_token":"{tok_ya29}","password":"{tok_pwd}","client_secret":"{tok_csec}","api_key":"{tok_aws}","refresh_token":"{tok_rt}","private_key":"-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----"}} jwt={tok_jwt} gh={tok_gh} hf={tok_hf} oauth={tok_ya29_2} aws={tok_aws_2}"#
+        );
+        let scrubbed = sanitize_diagnostic_text(&raw, 2000);
+        for leaked in [
+            "syntheticOAuthFixture99",
+            "syntheticPwdFixture123",
+            "syntheticClientVal",
+            "SYNTHETICTEST0001",
+            "rt_synthetic_fixture_val",
+            pem_body,
+            "syntheticSigPart123",
+            "11SYNTHETIC1234567",
+            "syntheticHfToken99",
+            "standaloneFixture987",
+            "SYNTHETICTEST0002",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "sanitizer leaked secret {leaked}: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted_jwt>"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted_token>"), "{scrubbed}");
+        assert!(scrubbed.contains("<redacted_key>"), "{scrubbed}");
     }
 }
