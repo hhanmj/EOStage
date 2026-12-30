@@ -1617,11 +1617,13 @@ impl ProductionDownloadWorker {
     ) -> DownloadItemResult {
         let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
         let output_root = work.task.output_root.clone();
+        let cleanup_control = control.clone();
         let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
-        if result.outcome == DownloadOutcome::Cancelled {
+        if result.outcome == DownloadOutcome::Cancelled && cleanup_control.is_user_cancelled() {
             // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
             // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
-            // only this item's temporary recovery workspace if unlocked.
+            // only this item's temporary recovery workspace on explicit user
+            // cancellation (never on non-destructive scheduler shutdown or pause).
             let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
         } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
             // Once the final subset artifact and manifest are durably promoted on
@@ -3653,7 +3655,7 @@ impl ProductionDownloadWorker {
             }
         }
         let result = self.run_nisar_remote_subset(&work, &control, progress, evidence);
-        if control.is_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
+        if control.is_user_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
             let workspace_root = work
                 .task
                 .output_root
@@ -3679,8 +3681,10 @@ impl ProductionDownloadWorker {
                 DownloadItemResult {
                     task_id,
                     item_id,
-                    outcome: if control.is_cancelled() {
+                    outcome: if control.is_user_cancelled() {
                         DownloadOutcome::Cancelled
+                    } else if control.is_cancelled() {
+                        DownloadOutcome::Interrupted
                     } else {
                         DownloadOutcome::Completed
                     },
@@ -4460,13 +4464,18 @@ impl ProductionDownloadWorker {
     fn destination_lease_failure(
         work: &DownloadWork,
         destination: &std::path::Path,
+        control: &WorkerControl,
         error: DestinationLeaseError,
     ) -> DownloadItemResult {
         match error {
             DestinationLeaseError::Cancelled => DownloadItemResult {
                 task_id: work.task.task_id.clone(),
                 item_id: work.item.item_id.clone(),
-                outcome: DownloadOutcome::Cancelled,
+                outcome: if control.is_user_cancelled() {
+                    DownloadOutcome::Cancelled
+                } else {
+                    DownloadOutcome::Interrupted
+                },
                 destination: destination.to_path_buf(),
                 bytes_written: 0,
                 attempt_count: 0,
@@ -4677,7 +4686,9 @@ impl ProductionDownloadWorker {
         };
         let _destination_lease = match self.acquire_destination_lease(&destination, &control) {
             Ok(guard) => guard,
-            Err(error) => return Self::destination_lease_failure(&work, &destination, error),
+            Err(error) => {
+                return Self::destination_lease_failure(&work, &destination, &control, error)
+            }
         };
         // Downloader D3: an existing planned file is decided before the
         // session, resolution, credentials and network admission.
@@ -4743,12 +4754,13 @@ impl ProductionDownloadWorker {
             );
         match result {
             Ok(result) => {
-                let outcome =
-                    if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
-                        DownloadOutcome::Cancelled
-                    } else {
-                        result.outcome
-                    };
+                let outcome = if result.outcome == DownloadOutcome::Interrupted
+                    && control.is_user_cancelled()
+                {
+                    DownloadOutcome::Cancelled
+                } else {
+                    result.outcome
+                };
                 if outcome == DownloadOutcome::Completed {
                     record_local_landing(&gate_request, passage, None);
                 } else if outcome == DownloadOutcome::Skipped {
@@ -4769,7 +4781,7 @@ impl ProductionDownloadWorker {
                 task_id,
                 item_id,
                 outcome: if error.code() == "DL001" {
-                    if control.is_cancelled() {
+                    if control.is_user_cancelled() {
                         DownloadOutcome::Cancelled
                     } else {
                         DownloadOutcome::Interrupted
@@ -4844,7 +4856,9 @@ impl ProductionDownloadWorker {
         };
         let _destination_lease = match self.acquire_destination_lease(&destination, &control) {
             Ok(guard) => guard,
-            Err(error) => return Self::destination_lease_failure(&work, &destination, error),
+            Err(error) => {
+                return Self::destination_lease_failure(&work, &destination, &control, error)
+            }
         };
         let is_swot_hydrology = work
             .task
@@ -5007,7 +5021,7 @@ impl ProductionDownloadWorker {
         }
         classify_asf_dataset_access_restriction(&work, &mut result.failure);
         let mut outcome =
-            if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
+            if result.outcome == DownloadOutcome::Interrupted && control.is_user_cancelled() {
                 DownloadOutcome::Cancelled
             } else {
                 result.outcome
@@ -7391,7 +7405,7 @@ fn nisar_v2_stopped_result(
     destination: PathBuf,
     control: &WorkerControl,
 ) -> DownloadItemResult {
-    let cancelled = control.is_cancelled();
+    let cancelled = control.is_user_cancelled();
     DownloadItemResult {
         task_id: work.task.task_id.clone(),
         item_id: work.item.item_id.clone(),

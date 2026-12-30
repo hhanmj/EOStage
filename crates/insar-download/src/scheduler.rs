@@ -703,6 +703,7 @@ type VerifyPhaseCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct WorkerControl {
     paused: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    user_cancelled: Arc<AtomicBool>,
     verifying: Arc<AtomicBool>,
     on_enter_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
     on_exit_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
@@ -755,6 +756,14 @@ impl WorkerControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` only when the worker was cancelled due to explicit
+    /// user/task cancellation (e.g. `CancelItems`, `CancelTask`, or task
+    /// deletion), never for non-destructive stops such as scheduler shutdown
+    /// or pause-aborting a queued prefetch worker.
+    pub fn is_user_cancelled(&self) -> bool {
+        self.user_cancelled.load(Ordering::SeqCst)
     }
 
     pub fn is_verifying(&self) -> bool {
@@ -810,6 +819,15 @@ impl WorkerControl {
     }
 
     pub(crate) fn cancel(&self) {
+        self.user_cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Signals a worker to unwind promptly (sets `is_cancelled() == true`)
+    /// without marking it as user-cancelled, so on-disk recovery workspaces
+    /// and resumable checkpoints are preserved across scheduler shutdown or
+    /// pause-triggered prefetch eviction.
+    pub(crate) fn stop_preserving_recovery(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
@@ -2166,7 +2184,11 @@ impl VerifySlotState {
             self.deferred_results.remove(&key);
             self.replayed_snapshots.remove(&key);
             if let Some(worker) = running.get(&key) {
-                worker.control.cancel();
+                if pause_only {
+                    worker.control.stop_preserving_recovery();
+                } else {
+                    worker.control.cancel();
+                }
                 self.discarded_prefetch.insert(key.clone());
                 if pause_only {
                     self.aborted_for_pause.insert(key);
@@ -3058,7 +3080,9 @@ fn coordinate(
                 for (tid, _) in running.keys() {
                     worker.cancel_task_lookahead(tid);
                 }
-                running.values().for_each(|worker| worker.control.cancel());
+                running
+                    .values()
+                    .for_each(|worker| worker.control.stop_preserving_recovery());
                 for task_id in active_lookahead_tasks.drain() {
                     worker.cancel_task_lookahead(&task_id);
                 }
@@ -8480,6 +8504,99 @@ mod tests {
         assert_eq!(slots.network_active_count_for_task(task_id, &running), 1);
 
         if let Some(worker) = running.remove(&key) {
+            let _ = worker.handle.join();
+        }
+    }
+
+    #[test]
+    fn worker_control_stop_preserving_recovery_distinguishes_shutdown_and_pause_from_user_cancel() {
+        let shutdown_control = WorkerControl::default();
+        assert!(!shutdown_control.is_cancelled());
+        assert!(!shutdown_control.is_user_cancelled());
+        shutdown_control.stop_preserving_recovery();
+        assert!(shutdown_control.is_cancelled());
+        assert!(!shutdown_control.is_user_cancelled());
+
+        let user_cancel_control = WorkerControl::default();
+        user_cancel_control.cancel();
+        assert!(user_cancel_control.is_cancelled());
+        assert!(user_cancel_control.is_user_cancelled());
+        // A later non-destructive shutdown must never clear an explicit user cancel.
+        user_cancel_control.stop_preserving_recovery();
+        assert!(user_cancel_control.is_cancelled());
+        assert!(user_cancel_control.is_user_cancelled());
+
+        // Prefetch reconciliation: pause_only preserves recovery; user cancel marks user_cancelled.
+        let task_id = "task-prefetch-recovery-distinction";
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-prefetch-recovery".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: "2026-12-30T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: vec!["item-pause".to_owned(), "item-cancel".to_owned()],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: None,
+            orbit_association: None,
+        };
+        let mut slots = VerifySlotState::default();
+        let mut running = HashMap::new();
+        let pause_key = (task_id.to_owned(), "item-pause".to_owned());
+        let cancel_key = (task_id.to_owned(), "item-cancel".to_owned());
+        let pause_control = WorkerControl::default();
+        let cancel_control = WorkerControl::default();
+        running.insert(
+            pause_key.clone(),
+            RunningWorker {
+                control: pause_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot: snapshot.clone(),
+                runtime_revision: 1,
+            },
+        );
+        running.insert(
+            cancel_key.clone(),
+            RunningWorker {
+                control: cancel_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot,
+                runtime_revision: 1,
+            },
+        );
+        slots.prefetch.insert(pause_key.clone());
+        slots.prefetch.insert(cancel_key.clone());
+
+        let runtime = TaskRuntimeSnapshot {
+            task_id: task_id.to_owned(),
+            status: TaskLifecycleStatus::Paused,
+            selected_item_ids: vec!["item-pause".to_owned(), "item-cancel".to_owned()],
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: Vec::new(),
+            paused_item_ids: vec!["item-pause".to_owned()],
+            queued_item_ids: Vec::new(),
+            completed_item_ids: Vec::new(),
+            failed_item_ids: Vec::new(),
+            skipped_item_ids: Vec::new(),
+            cancelled_item_ids: vec!["item-cancel".to_owned()],
+            task_paused: true,
+            concurrency: 1,
+            revision: 2,
+            updated_at: "2026-12-30T00:00:01Z".to_owned(),
+        };
+        slots.reconcile_task_runtime(task_id, &runtime, None, &running);
+        assert!(pause_control.is_cancelled());
+        assert!(!pause_control.is_user_cancelled());
+        assert!(cancel_control.is_cancelled());
+        assert!(cancel_control.is_user_cancelled());
+
+        for (_, worker) in running.drain() {
             let _ = worker.handle.join();
         }
     }
