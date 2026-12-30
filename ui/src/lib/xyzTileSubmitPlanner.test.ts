@@ -281,7 +281,7 @@ test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/
     "different AOIs must not collide on output_name",
   );
 
-  // Explicit WGS84 override on a GCJ-02 host sets rectify_gcj02 = false
+  // Explicit WGS84 override on a GCJ-02 host sets coord_sys_override="wgs84" and rectify_gcj02=false
   const explicitWgs = planXyzTileAsyncSubmission(
     [
       makeSnap({
@@ -304,6 +304,31 @@ test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/
   );
   assert.equal(explicitWgs.mode, "async");
   assert.equal(explicitWgs.specs[0]!.rectify_gcj02, false);
+  assert.equal(explicitWgs.specs[0]!.coord_sys_override, "wgs84");
+
+  // Default "auto" omits coord_sys_override completely
+  const autoCoord = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        isCustom: true,
+        customUrl: "https://tiles.example.org/{z}/{x}/{y}.png",
+        toolOptions: {
+          xyzTileSource: "custom",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 16,
+          xyzTileResume: true,
+          xyzTileCoordSys: "auto",
+        },
+      }),
+    ],
+    "/tmp/out-tiles",
+  );
+  assert.equal(autoCoord.mode, "async");
+  assert.equal("coord_sys_override" in autoCoord.specs[0]!, false);
 });
 
 test("non-TIFF formats omit compression key completely (never null) and custom GCJ-02 coordSys triggers Native GIS gate", () => {

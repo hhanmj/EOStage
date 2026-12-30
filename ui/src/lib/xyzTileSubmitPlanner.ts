@@ -376,6 +376,9 @@ export function planXyzTileAsyncSubmission(
     const rawOverlay = (snap.toolOptions.xyzTileOverlaySource || "").trim();
     const overlaySource =
       rawOverlay.length > 0 && rawOverlay.toLowerCase() !== "none" ? rawOverlay : null;
+    const rawCoordSys = (snap.toolOptions.xyzTileCoordSys || "").trim().toLowerCase();
+    const coordSysOverride: "wgs84" | "gcj02" | undefined =
+      rawCoordSys === "wgs84" || rawCoordSys === "gcj02" ? rawCoordSys : undefined;
     const isGcj02 = isGcj02PlannerSource(
       snap.isCustom ? "custom" : snap.toolOptions.xyzTileSource,
       snap.isCustom ? snap.customUrl : "",
@@ -408,6 +411,7 @@ export function planXyzTileAsyncSubmission(
       outputCrs ?? "",
       overlaySource ?? "",
       rectifyGcj02 ? "rectify" : "norectify",
+      coordSysOverride ?? "",
       gridSplitMaxPx ? `split${gridSplitMaxPx}` : "",
       normalizedGibsDate ?? "",
     ].join("|");
@@ -470,6 +474,7 @@ export function planXyzTileAsyncSubmission(
         ...(outputCrs ? { output_crs: outputCrs } : {}),
         overlay_source: overlaySource,
         rectify_gcj02: rectifyGcj02,
+        ...(coordSysOverride ? { coord_sys_override: coordSysOverride } : {}),
         grid_split_max_px: gridSplitMaxPx,
         allow_missing_tiles: allowMissingTiles,
         date: normalizedGibsDate,

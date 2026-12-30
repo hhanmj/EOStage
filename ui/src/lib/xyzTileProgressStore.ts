@@ -77,6 +77,7 @@ export interface XyzTileTaskSpec {
   output_crs?: string;
   overlay_source?: string | null;
   rectify_gcj02?: boolean;
+  coord_sys_override?: "wgs84" | "gcj02";
   grid_split_max_px?: number | null;
   allow_missing_tiles?: boolean;
   date?: string | null;
