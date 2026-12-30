@@ -167,10 +167,7 @@ impl XyzTileTaskSpec {
         }
 
         // Validate custom URL template when custom source or explicitly provided.
-        let is_custom = matches!(
-            effective_source_key.to_ascii_lowercase().as_str(),
-            "custom" | "custom_xyz" | "custom_tms"
-        );
+        let is_custom = is_custom_xyz_source_key(&effective_source_key);
         let custom_url_template = match self
             .custom_url_template
             .as_deref()
@@ -497,6 +494,14 @@ pub fn validate_host_ssrf(host: &str, allow_loopback: bool) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+/// Single source of truth for custom XYZ/TMS source keys (case-insensitive).
+pub fn is_custom_xyz_source_key(source_key: &str) -> bool {
+    matches!(
+        source_key.trim().to_ascii_lowercase().as_str(),
+        "custom" | "custom_xyz" | "custom_tms"
+    )
 }
 
 pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
@@ -830,11 +835,7 @@ pub fn build_async_xyz_tile_url(
         return wayback::wayback_tile_url(version_id, z, x, y);
     }
     let normalized_key = source_key.trim().to_ascii_lowercase();
-    if matches!(
-        normalized_key.as_str(),
-        "custom" | "custom_xyz" | "custom_tms"
-    ) && !custom_url_template.is_empty()
-    {
+    if is_custom_xyz_source_key(&normalized_key) && !custom_url_template.is_empty() {
         let tms_y = (1u64 << z.min(26))
             .saturating_sub(1)
             .saturating_sub(u64::from(y));

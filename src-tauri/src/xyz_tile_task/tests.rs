@@ -2524,18 +2524,51 @@ fn xyz_hop_transport_enforces_proxy_ssrf_for_custom_and_allows_builtin_official(
         }
     );
 
-    // 2. Custom source or unknown cross-origin redirect under Manual proxy MUST block loopback/metadata/TUN/unresolvable DNS
+    // 2. Custom source (all aliases & case variants) or unknown cross-origin redirect under proxy
+    //    MUST block loopback/metadata/TUN/unresolvable DNS and fail closed on invalid system proxy
     let nip_io = reqwest::Url::parse("https://127.0.0.1.nip.io/0/0/0.png").unwrap();
-    assert!(resolve_xyz_hop_transport_with(
-        &nip_io,
-        "custom",
-        false,
-        manual,
-        false,
-        &no_sys,
-        &dns_loopback
-    )
-    .is_err());
+    for custom_key in ["custom", "custom_xyz", "custom_tms", "CUSTOM", "Custom_Xyz"] {
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io,
+                custom_key,
+                false,
+                manual,
+                false,
+                &no_sys,
+                &dns_loopback
+            )
+            .is_err(),
+            "custom key '{custom_key}' must block loopback reflection under Manual proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io,
+                custom_key,
+                false,
+                ProxyPolicy::System,
+                false,
+                &os_sys,
+                &dns_loopback
+            )
+            .is_err(),
+            "custom key '{custom_key}' must block loopback reflection under System proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io, custom_key, false, manual, false, &no_sys, &dns_tun
+            )
+            .is_err(),
+            "custom key '{custom_key}' must reject TUN Fake-IP under proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io, custom_key, false, manual, false, &no_sys, &dns_fail
+            )
+            .is_err(),
+            "custom key '{custom_key}' must reject unresolvable DNS under proxy"
+        );
+    }
     assert!(resolve_xyz_hop_transport_with(
         &official,
         "arcgis_satellite",
@@ -2546,33 +2579,43 @@ fn xyz_hop_transport_enforces_proxy_ssrf_for_custom_and_allows_builtin_official(
         &dns_loopback
     )
     .is_err());
-    assert!(resolve_xyz_hop_transport_with(
-        &nip_io, "custom", false, manual, false, &no_sys, &dns_tun
+
+    let bad_sys = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> {
+        Err("malformed proxy URL".to_owned())
+    };
+    let sys_err = resolve_xyz_hop_transport_with(
+        &official,
+        "arcgis_satellite",
+        false,
+        ProxyPolicy::System,
+        false,
+        &bad_sys,
+        &dns_public,
     )
-    .is_err());
-    assert!(resolve_xyz_hop_transport_with(
-        &nip_io, "custom", false, manual, false, &no_sys, &dns_fail
-    )
-    .is_err());
+    .expect_err("invalid system proxy configuration must fail closed, not fall back to Direct");
+    assert!(sys_err.starts_with("XYZ_HTTP_PROXY_INVALID"), "{sys_err}");
 
     // 3. Custom HTTPS source resolving to strictly public IP under Manual proxy routes through CustomPinnedProxy
     let custom_pub = reqwest::Url::parse("https://tiles.example.org/0/0/0.png").unwrap();
-    assert_eq!(
-        resolve_xyz_hop_transport_with(
-            &custom_pub,
-            "custom",
-            false,
-            manual,
-            false,
-            &no_sys,
-            &dns_public
-        )
-        .unwrap(),
-        XyzHopTransport::CustomPinnedProxy {
-            proxy_url: "http://127.0.0.1:7890".to_owned(),
-            public_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443))],
-        }
-    );
+    for custom_key in ["custom", "custom_xyz", "custom_tms", "CUSTOM"] {
+        assert_eq!(
+            resolve_xyz_hop_transport_with(
+                &custom_pub,
+                custom_key,
+                false,
+                manual,
+                false,
+                &no_sys,
+                &dns_public
+            )
+            .unwrap(),
+            XyzHopTransport::CustomPinnedProxy {
+                proxy_url: "http://127.0.0.1:7890".to_owned(),
+                public_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443))],
+            },
+            "custom key '{custom_key}' must pin public IP via CustomPinnedProxy"
+        );
+    }
 
     // 4. Direct route (System with no active proxy) with TUN Fake-IP does NOT pin the Fake-IP
     assert_eq!(

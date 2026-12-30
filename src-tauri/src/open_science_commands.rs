@@ -558,7 +558,7 @@ const OPEN_SCIENCE_TRUSTED_PROXY_HOSTS: &[&str] = &[
 ];
 
 const OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES: &[&str] =
-    &["amazonaws.com", "cloudfront.net", "digitaloceanspaces.com"];
+    &["cloudfront.net", "digitaloceanspaces.com"];
 
 fn host_matches_domain_or_subdomain(host: &str, domain: &str) -> bool {
     host == domain
@@ -573,8 +573,52 @@ fn host_is_strict_subdomain(host: &str, suffix: &str) -> bool {
         && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
+fn is_valid_aws_region_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.contains('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && label
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && label
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Strictly match public AWS S3 object storage endpoints while excluding VPC
+/// interface endpoints (`.vpce.`) and arbitrary EC2/ELB/API hosts under `amazonaws.com`.
+fn is_trusted_aws_s3_host(host: &str) -> bool {
+    if host.contains(".vpce.") {
+        return false;
+    }
+    let Some(prefix) = host.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    match labels.as_slice() {
+        ["s3"] | ["s3-accelerate"] => true,
+        [.., "s3"] | [.., "s3-accelerate"] => labels.len() >= 2,
+        ["s3", region] => is_valid_aws_region_label(region),
+        [.., "s3", region] => labels.len() >= 3 && is_valid_aws_region_label(region),
+        [.., s3_region] => s3_region
+            .strip_prefix("s3-")
+            .is_some_and(is_valid_aws_region_label),
+        [] => false,
+    }
+}
+
 fn is_trusted_open_science_proxy_host(url: &reqwest::Url) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
         return false;
     }
     let Some(raw_host) = url.host_str() else {
@@ -587,6 +631,7 @@ fn is_trusted_open_science_proxy_host(url: &reqwest::Url) -> bool {
     OPEN_SCIENCE_TRUSTED_PROXY_HOSTS
         .iter()
         .any(|domain| host_matches_domain_or_subdomain(&host, domain))
+        || is_trusted_aws_s3_host(&host)
         || OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES
             .iter()
             .any(|suffix| host_is_strict_subdomain(&host, suffix))
@@ -676,65 +721,70 @@ fn build_hop_client_with_resolvers(
         };
 
         if let Some(upstream_proxy) = active_proxy {
-            // 1. Always screen local DNS first when resolvable so any domain resolving
-            //    to non-public, non-TUN targets (loopback, RFC1918, metadata, *.nip.io)
-            //    fails closed immediately even under an active proxy.
-            let local_dns = dns_lookup(host, port)
-                .ok()
-                .filter(|addrs| !addrs.is_empty());
-            if let Some(ref addrs) = local_dns {
-                validate_resolved_addrs_for_hop(url, host, addrs)?;
-            }
-
-            // 2. When local DNS resolved to pure public (non-TUN) IPs, prefer an
-            //    IP-pinned CONNECT tunnel so arbitrary public science hosts work safely.
-            let pure_public_addrs = local_dns
-                .as_ref()
-                .filter(|addrs| !addrs.iter().any(|a| is_tun_fake_ip(a.ip())));
-            if let Some(addrs) = pure_public_addrs {
-                if let Ok((guard, local_proxy_url)) =
-                    insar_download::IpPinnedConnectProxyGuard::spawn(
-                        &upstream_proxy,
-                        host,
-                        port,
-                        addrs,
-                        idle_timeout.as_secs().max(5),
+            // Tier 1 (trusted open-science & S3/CDN HTTPS:443 hosts):
+            // Skip local DNS and IpPinnedConnectProxyGuard, sending domain CONNECT
+            // directly to the upstream proxy so ISP/GFW DNS poisoning (sinkhole IPs or
+            // loopback/0.0.0.0), TUN Fake-IP, proxy-only networks, and LAN/https proxies
+            // cannot stall or break official science downloads.
+            if is_trusted_open_science_proxy_host(url) {
+                let proxy = reqwest::Proxy::all(&upstream_proxy).map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_BLOCKED_URL",
+                        "open_science.blocked_url",
+                        format!("invalid proxy URL: {err}"),
                     )
-                {
-                    let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
-                        open_science_err(
-                            "OPEN_SCIENCE_UPSTREAM_ERROR",
-                            "open_science.upstream_error",
-                            format!("failed to configure pinned proxy client: {err}"),
-                        )
-                    })?;
-                    let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
-                        open_science_err(
-                            "OPEN_SCIENCE_UPSTREAM_ERROR",
-                            "open_science.upstream_error",
-                            format!("failed to build download HTTP client: {err}"),
-                        )
-                    })?;
-                    return Ok((client, Some(guard)));
-                }
+                })?;
+                let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_UPSTREAM_ERROR",
+                        "open_science.upstream_error",
+                        format!("failed to build download HTTP client: {err}"),
+                    )
+                })?;
+                return Ok((client, None));
             }
 
-            // 3. Fallback when TUN Fake-IP is active, local DNS is unavailable (proxy-only
-            //    network), or upstream proxy is a LAN/https ManualProxy that
-            //    IpPinnedConnectProxyGuard cannot attach to: allow hostname CONNECT ONLY
-            //    for trusted HTTPS open-science repositories and official object storage.
-            if !is_trusted_open_science_proxy_host(url) {
-                return Err(open_science_err(
-                    "OPEN_SCIENCE_BLOCKED_URL",
-                    "open_science.blocked_url",
-                    format!("unpinned proxy routing rejected for non-allowlisted host '{host}'"),
-                ));
-            }
-            let proxy = reqwest::Proxy::all(&upstream_proxy).map_err(|err| {
+            // Tier 2 (non-allowlisted third-party hosts under an active proxy):
+            // Require local DNS to resolve strictly to pure public non-TUN IPs and
+            // enforce IP pinning via `IpPinnedConnectProxyGuard`, failing closed with
+            // `OPEN_SCIENCE_BLOCKED_URL` on DNS failure, non-public/TUN IPs, or unpinnable proxy.
+            let addrs = dns_lookup(host, port).map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_BLOCKED_URL",
                     "open_science.blocked_url",
-                    format!("invalid proxy URL: {err}"),
+                    format!(
+                        "DNS resolution failed for non-allowlisted proxied host '{host}': {err}"
+                    ),
+                )
+            })?;
+            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                return Err(open_science_err(
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!(
+                        "non-allowlisted proxied host '{host}' resolved to non-public or empty IPs"
+                    ),
+                ));
+            }
+            let (guard, local_proxy_url) = insar_download::IpPinnedConnectProxyGuard::spawn(
+                &upstream_proxy,
+                host,
+                port,
+                &addrs,
+                idle_timeout.as_secs().max(5),
+            )
+            .map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!("failed to pin upstream proxy connection for '{host}': {err}"),
+                )
+            })?;
+            let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_UPSTREAM_ERROR",
+                    "open_science.upstream_error",
+                    format!("failed to configure pinned proxy client: {err}"),
                 )
             })?;
             let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
@@ -744,7 +794,7 @@ fn build_hop_client_with_resolvers(
                     format!("failed to build download HTTP client: {err}"),
                 )
             })?;
-            return Ok((client, None));
+            return Ok((client, Some(guard)));
         }
 
         // Direct route (`ProxyPolicy::Direct`, or `ProxyPolicy::System` with no active proxy):
@@ -2299,5 +2349,77 @@ mod tests {
             &dns_tun,
         )
         .is_ok());
+
+        // 6. PIT-006: under 127.0.0.1:7890 proxy with poisoned local DNS (loopback OR public sinkhole IP),
+        //    trusted zenodo.org MUST bypass local DNS & IpPinnedConnectProxyGuard (guard.is_none()) so
+        //    the upstream proxy receives the real domain name in CONNECT.
+        let local_clash =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
+        let dns_sinkhole = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([31, 13, 66, 1], port))])
+        };
+        let (_c1, g1) = build_hop_client_with_resolvers(
+            &zenodo,
+            local_clash,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_loopback,
+        )
+        .expect(
+            "trusted zenodo.org under 127.0.0.1:7890 proxy must tolerate loopback-poisoned DNS",
+        );
+        assert!(
+            g1.is_none(),
+            "trusted zenodo.org under proxy must use domain CONNECT (guard.is_none())"
+        );
+        let (_c2, g2) = build_hop_client_with_resolvers(
+            &zenodo,
+            local_clash,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_sinkhole,
+        )
+        .expect(
+            "trusted zenodo.org under 127.0.0.1:7890 proxy must tolerate sinkhole-poisoned DNS",
+        );
+        assert!(
+            g2.is_none(),
+            "trusted zenodo.org under proxy must not pin sinkhole IP via IpPinnedConnectProxyGuard"
+        );
+
+        // 7. Strict S3 & HTTPS:443 allowlist checks: `.vpce.amazonaws.com`, non-S3 AWS hosts, and non-443 MUST NOT match
+        assert!(is_trusted_open_science_proxy_host(&s3));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://s3.amazonaws.com/bucket/key.tif").unwrap()
+        ));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://bucket.s3-accelerate.amazonaws.com/key.tif").unwrap()
+        ));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://bucket.s3-us-west-2.amazonaws.com/key.tif").unwrap()
+        ));
+        let vpce = reqwest::Url::parse(
+            "https://vpce-0123456789abcdef-abc.s3.us-east-1.vpce.amazonaws.com/key.tif",
+        )
+        .unwrap();
+        assert!(
+            !is_trusted_open_science_proxy_host(&vpce),
+            ".vpce.amazonaws.com must NOT be admitted by open-science proxy allowlist"
+        );
+        assert!(
+            !is_trusted_open_science_proxy_host(
+                &reqwest::Url::parse("https://ec2-10-0-0-1.compute-1.amazonaws.com/key.tif")
+                    .unwrap()
+            ),
+            "non-S3 amazonaws.com host must NOT be admitted"
+        );
+        assert!(
+            !is_trusted_open_science_proxy_host(
+                &reqwest::Url::parse("https://zenodo.org:8443/records/1/files/a.tif").unwrap()
+            ),
+            "non-443 port must NOT be admitted by open-science proxy allowlist"
+        );
     }
 }

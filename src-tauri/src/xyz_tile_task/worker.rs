@@ -30,8 +30,8 @@ use crate::xyz_tile_task::cursor::XyzTileCursor;
 use crate::xyz_tile_task::pmtiles_v2::MAX_PMTILES_TILE_BYTES;
 use crate::xyz_tile_task::registry::XyzTileControl;
 use crate::xyz_tile_task::spec::{
-    build_async_xyz_tile_url, is_blocked_ip, is_tianditu_source_spec, is_tun_fake_ip,
-    validate_url_ssrf, ResolvedXyzTileSpec, XyzExportFormat,
+    build_async_xyz_tile_url, is_blocked_ip, is_custom_xyz_source_key, is_tianditu_source_spec,
+    is_tun_fake_ip, validate_url_ssrf, ResolvedXyzTileSpec, XyzExportFormat,
 };
 use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
 use crate::xyz_tile_task::writers::{FinalizeOutcome, WriterFinalizeSummary, XyzTileWriterSession};
@@ -149,13 +149,12 @@ pub(crate) fn resolve_xyz_hop_transport_with(
             ProxyPolicy::Direct => None,
             ProxyPolicy::Manual(manual) => Some(manual.url().to_owned()),
             ProxyPolicy::System => system_proxy_lookup(current_url.scheme(), host, port)
-                .ok()
-                .flatten(),
+                .map_err(|e| format!("XYZ_HTTP_PROXY_INVALID: {e}"))?,
         }
     };
 
     if let Some(proxy_url) = active_proxy {
-        let is_builtin_official_https = source_key != "custom"
+        let is_builtin_official_https = !is_custom_xyz_source_key(source_key)
             && !unknown_cross_origin_redirect
             && current_url.scheme() == "https";
         if is_builtin_official_https {
