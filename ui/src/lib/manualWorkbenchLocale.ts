@@ -618,7 +618,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
     },
     sar: {
       processingLevel: "处理级别 (Processing Level)",
-      s2L2aTitle: "L2A地表反射率",
+      s2L2aTitle: "L2A 地表反射率",
       s2L1cTitle: "L1C 表观反射率",
       s1RetiredHint: "S1B 已于 2021 年 12 月停止成像，近期时间段建议同时勾选 S1A / S1C / S1D 或保持全不选（默认全选）。",
       s1RecentSwitchHint: "提示：近期轨道多由 S1C / S1D 接替成像，若结果较少可勾选 S1C / S1D 或切换为「近1年」。",

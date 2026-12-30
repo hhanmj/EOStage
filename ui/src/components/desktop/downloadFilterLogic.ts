@@ -1463,6 +1463,8 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   "copernicus.dataspace.odata": "Copernicus Data Space",
   "isro.nrsc.bhoonidhi": "ISRO Bhoonidhi",
   "comet.licsar.portal": "COMET-LiCSAR",
+  comet_licsar: "COMET-LiCSAR",
+  COMET_LICSAR: "COMET-LiCSAR",
   "usgs.earthquake.fdsn": "USGS Earthquake",
   "unr.ngl.geodesy": "NGL GNSS",
   "ecmwf.era5.arco": "ECMWF ERA5",
@@ -1475,11 +1477,21 @@ export function taskDataChannelLabel(provider: string | null | undefined): strin
   return CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? t("downloads.row.unknownChannel");
 }
 
+function stripInternalLicsarHash(raw: string): string {
+  // Remove internal deterministic dedup hex hash embedded between Frame ID and date pair:
+  // e.g. "LiCSAR_062D_05831_131313_bb31a0fdcaf1566eb22df28e8f_20240606_20240712.geo.cc.tif"
+  //   -> "LiCSAR_062D_05831_131313_20240606_20240712.geo.cc.tif"
+  return raw.replace(
+    /(LiCSAR_\d{3}[AD]_\d{5}_\d{6})_[0-9a-f]{16,}_(\d{8}_\d{8})/gi,
+    "$1_$2",
+  );
+}
+
 const LEGACY_PRODUCT_COUNT_SUFFIX_RE =
   /\s*\(\d+\s*(?:个产品|products?|個のプロダクト)\)$/i;
 
 function stripLegacyProductCountSuffix(raw: string): string {
-  return raw.replace(LEGACY_PRODUCT_COUNT_SUFFIX_RE, "").trim();
+  return stripInternalLicsarHash(raw.replace(LEGACY_PRODUCT_COUNT_SUFFIX_RE, "").trim());
 }
 
 /**

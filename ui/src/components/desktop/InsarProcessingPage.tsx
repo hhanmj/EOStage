@@ -1696,14 +1696,18 @@ export function InsarProcessingPage({
 
   const earthdataReady = readiness === "ready";
   const creditsSummary = !earthdataReady
-    ? t("panels.hyp3.envStatusMissing")
+    ? t("panels.hyp3.creditsNeedAccount")
     : loadingAccount
       ? t("panels.hyp3.creditsLoading")
-      : remainingCredits === null || remainingCredits === undefined
-        ? t("panels.hyp3.creditsUnlimited")
-        : t("panels.hyp3.creditsRemaining", {
-            remaining: String(remainingCredits),
-          });
+      : accountCosts === null
+        ? accountError
+          ? t("panels.hyp3.creditsNeedAccount")
+          : "—"
+        : remainingCredits === null || remainingCredits === undefined
+          ? t("panels.hyp3.creditsUnlimited")
+          : t("panels.hyp3.creditsRemaining", {
+              remaining: String(remainingCredits),
+            });
   const effectiveMintpyReady = inversionRuntime
     ? inversionRuntime.mintpyReady
     : entryMintpyReady;
@@ -2391,15 +2395,7 @@ export function InsarProcessingPage({
                     className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
                     strokeWidth={1.75}
                   />
-                  <span>
-                    {loadingAccount
-                      ? t("panels.hyp3.creditsLoading")
-                      : remainingCredits === null || remainingCredits === undefined
-                      ? t("panels.hyp3.creditsUnlimited")
-                      : t("panels.hyp3.creditsRemaining", {
-                          remaining: String(remainingCredits),
-                        })}
-                  </span>
+                  <span>{creditsSummary}</span>
                 </div>
                 <button
                   type="button"

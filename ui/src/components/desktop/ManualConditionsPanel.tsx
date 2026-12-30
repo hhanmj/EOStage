@@ -1337,10 +1337,11 @@ export function ManualConditionsPanel({
       outputs.push({ role: "ellipsoid_dem", path: `${stem}_ellipsoid.tif` });
     }
     if (sarscape) {
+      const sarscapeBase = /_dem$/i.test(stem) ? stem : `${stem}_dem`;
       outputs.push(
-        { role: "sarscape_dem", path: `${stem}_dem` },
-        { role: "sarscape_hdr", path: `${stem}_dem.hdr` },
-        { role: "sarscape_sml", path: `${stem}_dem.sml` },
+        { role: "sarscape_dem", path: sarscapeBase },
+        { role: "sarscape_hdr", path: `${sarscapeBase}.hdr` },
+        { role: "sarscape_sml", path: `${sarscapeBase}.sml` },
       );
     }
     return outputs;
@@ -2488,7 +2489,7 @@ export function ManualConditionsPanel({
                   className="ml-auto text-xs font-normal text-sp-text-muted truncate min-w-0"
                   title={activeSourceCardTitle}
                 >
-                  {activeSourceCardTitle}
+                  {(activeSourceCardTitle || "").replace(/\s*[（(][^()（）]+[)）]\s*$/, "")}
                 </span>
               </button>
               {groupState.source && (

@@ -49,6 +49,8 @@ export interface AgentComposerEyebrowProps {
   onEditQueued: (id: string) => void;
   onRemoveQueued: (id: string) => void;
   isRunning?: boolean;
+  /** True when the active run is paused awaiting a user answer or approval card; hides the live steer queue bar to avoid contradicting the paused prompt. */
+  awaitingUserResponse?: boolean;
   steerQueue?: readonly SteerItem[];
   onEnqueueSteer?: (channel: SteerChannel, text: string) => Promise<void> | void;
   onWithdrawSteer?: (steerId: string) => Promise<void> | void;
@@ -79,6 +81,7 @@ export function AgentComposerEyebrow({
   onEditQueued,
   onRemoveQueued,
   isRunning = false,
+  awaitingUserResponse = false,
   steerQueue = [],
   onEnqueueSteer,
   onWithdrawSteer,
@@ -110,7 +113,9 @@ export function AgentComposerEyebrow({
         ? t("agent.steerQueue.channelAside")
         : t("agent.steerQueue.channelSteer");
 
-  const showSteerBar = Boolean(onEnqueueSteer && (isRunning || steerQueue.length > 0));
+  const showSteerBar = Boolean(
+    onEnqueueSteer && !awaitingUserResponse && (isRunning || steerQueue.length > 0),
+  );
 
   if (isSteering || queuedMessages.length > 0 || showSteerBar) {
     return (

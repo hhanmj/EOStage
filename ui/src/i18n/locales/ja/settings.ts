@@ -242,7 +242,7 @@ export const settings: Messages["settings"] = {
     shareCardCopied: "統計カードをクリップボードにコピーしました",
     shareCardCopyUnsupported: "この環境では画像のコピーに対応していません。PNG 書き出しをご利用ください",
     shareCardExportFailed: "統計カードの書き出しに失敗しました。再試行してください",
-    shareCardBrandFooter: "EOStage オフライン統計サマリー · 集計値のみ",
+    shareCardBrandFooter: "EOStage オフライン利用サマリー · 集計値のみ",
     shareCardEoSummary: "EO転送: {tasks} タスク · {bytes}",
     shareCardRunsMetric: "{runs} 回実行",
     shareCardTopModelsHeading: "主要モデル比率",
@@ -709,7 +709,7 @@ export const settings: Messages["settings"] = {
         },
         admin_boundary_cache: {
           label: "行政境界キャッシュ",
-          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（30日 TTL・容量上限で自動削除）",
+          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（90日 TTL・容量上限で自動削除）",
         },
         catalog_and_preview_cache: {
           label: "カタログ・プレビューキャッシュ",

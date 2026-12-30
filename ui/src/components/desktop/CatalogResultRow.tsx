@@ -923,7 +923,28 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
               if (metaDisplay.sizeLabel) line2Items.push(<span key="size" className="font-mono tabular-nums">{metaDisplay.sizeLabel}</span>);
             }
             if (swotScaleBadge) {
-              line2Items.push(swotScaleBadge);
+              const primaryRowItems: React.ReactNode[] = [];
+              if (acqDate) {
+                primaryRowItems.push(<span key="date" className="tabular-nums whitespace-nowrap">{acqDate}</span>);
+              }
+              if (metaDisplay.platform) primaryRowItems.push(<span key="plat" className="whitespace-nowrap">{metaDisplay.platform}</span>);
+              if (metaDisplay.levelOrType) primaryRowItems.push(<span key="type" className="whitespace-nowrap">{metaDisplay.levelOrType}</span>);
+              return (
+                <div className="flex flex-col gap-0.5">
+                  {renderDotSeparated(primaryRowItems)}
+                  <div
+                    data-testid="row-swot-meta-secondary"
+                    className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5 text-sp-text-muted"
+                  >
+                    {metaDisplay.sizeLabel && (
+                      <span className="font-mono tabular-nums whitespace-nowrap">
+                        {metaDisplay.sizeLabel}
+                      </span>
+                    )}
+                    {swotScaleBadge}
+                  </div>
+                </div>
+              );
             }
             return renderDotSeparated(line2Items);
           })()}
