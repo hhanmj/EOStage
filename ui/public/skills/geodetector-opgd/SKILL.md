@@ -25,10 +25,13 @@ Activate whenever a user wants to:
 
 ## Execution Protocol (`scripts/opgd_analysis.py`)
 
-Run `scripts/opgd_analysis.py` inside `geo_compute` and write all deliverables to `Zone-W`:
+In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. Before running `geo_compute`, materialize the script into the active workspace's `scripts/` directory:
+1. Call `skill_read` on `geodetector-opgd` for `scripts/opgd_analysis.py`.
+2. Write the verbatim script into `scripts/opgd_analysis.py` inside the active workspace via `workspace_fs`.
+3. Execute `scripts/opgd_analysis.py` via `geo_compute` (passing `script_rel_path="scripts/opgd_analysis.py"`) and write all deliverables to `Zone-W`:
 
 ```bash
-python3 <skill-dir>/geodetector-opgd/scripts/opgd_analysis.py \
+python3 scripts/opgd_analysis.py \
   --input Zone-R/subsidence_samples.csv \
   --target velocity_mm_yr \
   --factors elevation,slope,groundwater_drop,fault_dist \

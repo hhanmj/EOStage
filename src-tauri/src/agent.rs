@@ -2854,9 +2854,12 @@ fn sanitize_skill_rel_path(raw: Option<&str>) -> Result<PathBuf, &'static str> {
 
 fn candidate_builtin_skills_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    roots.push(manifest_dir.join("../ui/public/skills"));
-    roots.push(manifest_dir.join("../ui/dist/skills"));
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        roots.push(manifest_dir.join("../ui/public/skills"));
+        roots.push(manifest_dir.join("../ui/dist/skills"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             roots.push(parent.join("skills"));

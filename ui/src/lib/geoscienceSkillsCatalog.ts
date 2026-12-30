@@ -301,7 +301,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "获取当前 AOI 中心坐标点的未来 5 天逐 6 小时降水与风速站点预报序列"
     ],
     "fileCount": 10,
-    "totalBytes": 99132,
+    "totalBytes": 99628,
     "files": [
       {
         "path": "LICENSE",
@@ -315,7 +315,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "SKILL.md",
-        "sizeBytes": 9960,
+        "sizeBytes": 10456,
         "kind": "skill_md"
       },
       {
@@ -2083,11 +2083,11 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "在已配置 CloudGEE 环境下计算研究区 QA_PIXEL 逐像元晴空有效观测次数栅格"
     ],
     "fileCount": 3,
-    "totalBytes": 37984,
+    "totalBytes": 38393,
     "files": [
       {
         "path": "SKILL.md",
-        "sizeBytes": 6832,
+        "sizeBytes": 7241,
         "kind": "skill_md"
       },
       {
@@ -2125,11 +2125,11 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "从对齐的多源环境因子 GeoTIFF 栈采样并计算 InSAR 速率场的 OPGD 归因与 JSON 血缘清单"
     ],
     "fileCount": 3,
-    "totalBytes": 63349,
+    "totalBytes": 63789,
     "files": [
       {
         "path": "SKILL.md",
-        "sizeBytes": 5479,
+        "sizeBytes": 5919,
         "kind": "skill_md"
       },
       {

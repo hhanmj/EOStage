@@ -1,5 +1,107 @@
 # 更新日志
 
+## [0.2.0] - 2026-12-30
+
+## 概要
+EOStage v0.2.0 正式升级为 AI-Native 遥感科研工作台，引入「项目即工作区」多工作区内核、可编辑 Python/GEE Code Runner、35 套开放科研技能（含 6 套全新洁净室地学技能）以及 InSAR 处理工作台 Beta（ASF HyP3 云端干涉 + 本地 MintPy 时序反演闭环）。同时带来多源检索标签条与同屏叠显、6 套免密钥科研底图、天地图全球境界与 Crameri v8.0.1 感知均匀配色体系，并打通内置零配置 5 客户端 MCP 桥接、4 家本机 ACP 代理、开放科研一键下载、PROV-O/STAC 血缘导出与科研风使用统计仪表盘。
+
+## 问题修复
+- **中文/空格文件路径 URI、无损 `v46 -> v47` 升级与校验槽位解耦（#263）：** 严密解码含中文与空格的百分号编码 `file://` 路径并保持路径穿越、双编码与控制字符 Fail-Closed 拦截；为旧版工程数据库接入幂等无损迁移与逐行保存点隔离；在直连下载桥接中解耦网络传输槽位与本地校验（校验阶段准确回报 `0 B/s`），避免大文件校验阻塞并发队列或引发重试活锁。
+- **行政区边界解析容错、单调失效防串写与如实报错（#267）：** 将行政区边界检索的本地缓存降级为可选以兼容高版本 Schema 回退，为快速输入、关闭与切换引入单调会话失效守卫，防止迟到响应覆盖新研究区或残留幽灵预览，并在搜索框与弹窗中统一展示本地化 `BOUNDARY_*` 真实错误。
+- **智能体审批标签、分屏研究区真值与结果行长文件名防重叠修复（#259）：** 统一分屏地图与会话研究区单一真值来源，修复审批状态标签、下载胶囊、续传计时器、本地导出确认卡片与顶栏计数不一致问题；加固检索结果行（`CatalogResultRow`）弹性布局与溢出裁切约束，防止长光学/SAR 颗粒名在窄抽屉宽度下与右侧「预览」「裁剪」「下载」按钮重叠，同时保留 COMET-LiCSAR 17 字符 Frame ID 完整可见。
+- **前序稳定性与跨平台兼容修复（#184、#190、#215、#217、#218、#220、#250、#257）：** 同步合入 SWOT 跨日期变更线筛选与图表灯箱、GEE 代理 CONNECT 隧道、3D 地球缩放稳定性、Sentinel-1 Burst 安全护栏与伴随轨道并集包络、代理更新响应头超时与冷启动更新提示、AOI 白色外描边及 macOS DMG 打包余量修复。
+
+## 新功能
+- **AI-Native 遥感科研工作台与多工作区内核（#172、#182、#183、#188、#196–#200、#204、#207、#208、#212、#214）：** 全面升级为左侧「项目即工作区」多工作区模型（支持 `.eostage/workspace.toml` 与外部数据只读挂载），新增沙盒化 `geo_compute` 科学计算闭环、4 域确定性物理防幻觉门禁（`PHY-VDATUM`/`CRS`/`SAR`/`OPT`）、Handle-First 大输出溢写、Zone-W 树状检查点与分支回退、隔离 `Scout`/`Verifier` 子代理、可插拔 `ComputeTarget` 规划器、无头 `eostage-cli` 及声明式 STAC/HTTP 目录插件引擎。
+- **科研检索决策轴、6 套洁净室科研开放技能与可编辑 Code Runner（#232、#234、#239、#258、#260、#271）：** 新增结构化检索决策轴、宿主分级澄清门与提问选项备注；内置开放技能扩展至 35 套（另含 13 套插件技能），新增空间数据预检、地学数据许可与血缘溯源、Landsat 年度可用性与有效观测评估、最优参数地理探测器（OPGD）、Zarr/Dask 立方体及物理量纲/不确定度传播（附离线期刊样式模板）6 套洁净室技能；推出零依赖可编辑 Python/GEE Code Runner，支持跨平台 Conda/Pixi/uv/Python 环境自动发现、Zone-W 脚本隔离、自动注册与产物自动叠加地图。
+- **InSAR 处理工作台 Beta（HyP3 + MintPy 五步闭环，#16、#225–#229、#231、#233、#235–#238、#242、#247、#262、#270）：** 推出标准工作台（L1–L3）与经典 01–05 五步闭环双视图，集成后台 HyP3 任务轮询、6 类典型形变场景经验参数预设与 9 条物理红线、InSAR 诊断助手、OPERA/GACOS 对流层预检、一键导出 QGIS `.qgz/.qml` 工程，以及 Sentinel-1 下载前 ANX 5.0 ms 同步预检与反演前流式缠绕相位三元组闭合差 QC；同步内置 NISAR L2 `GSLC`/`GUNW` 适配器、纯 Rust 局部 Burst 干涉预览引擎与远程 SSH/SLURM 引擎适配器骨架（v0.2.0 主开箱闭环面向云端 HyP3 + 本地 MintPy，标注 Beta 预览）。
+- **多源检索标签条、同屏叠显、6 套免密钥科研底图、天地图 `ibo_w` 与 Crameri v8.0.1 配色（#199、#213、#216、#222、#223、#245、#254、#261、#264）：** 多源共存时自动浮现多源结果标签条与独立批次视图状态记忆，地图采用同屏叠显配色（活跃源实线保留 SAR 升降轨与光学语义，背景源采用 6 色不冲突虚线并支持逐批显隐）；新增 6 套免密钥 EPSG:3857 科研底图与天地图全球境界 `ibo_w`；全面接入 19 套 Fabio Crameri v8.0.1 感知均匀色带，实现单波段 GeoTIFF 语义自动选色与图例联动；新增统一图层栈排序、像元探针、一键无损导出 AOI/矢量及异步 XYZ/Wayback PMTiles/MBTiles 瓦片下载。
+- **内置零配置 5 客户端 MCP 桥接与本机 4 家 ACP 代理互联（#191、#241、#244、#248、#251、#255、#268）：** 将洁净 stdio `mcp-bridge` 直接内嵌进主程序并托管本机回环 256-bit 令牌自动发现，向 Claude Desktop、Cursor、Gemini CLI、Codex 与 Claude Code 提供零配置一键接入（开放 10 个遥感科研 MCP 工具）；原生接入本机 Gemini CLI、Claude Code、Codex CLI、OpenCode 4 家 ACP 代理，支持安全发现、Node/npm 运行时探测、一键安装适配器、会话模型切换与持久化历史恢复。
+- **开放科研一键下载、PROV-O/STAC 血缘导出、脱敏诊断包与科研风使用统计（#193、#194、#209、#252、#266、#269、#272）：** 支持 DataCite/Zenodo/Figshare/STAC Index 联邦检索与一键安全校验下载至当前项目；支持一键导出 W3C PROV-O / STAC 血缘复现包、V2 项目双向 AOI 同步与侧栏历史直达；新增一键脱敏诊断包与 6 项结构化错误处方、纯 SVG 科研风五维 Token 使用统计仪表盘与离线 Retina PNG 分享卡；新增 Linux x86_64 `.AppImage`/`.deb` 发布流水线并嵌入正式 Ed25519 主发布验签公钥。
+
+## 体验优化
+- **0-LLM 本地状态快通道与统一传输引擎（#181、#186、#189、#192、#266）：** 明确只读的本机任务队列、服务就绪度与账号状态查询走零 LLM 快通道毫秒返回；统一 `DirectTransferFacade` 直连传输底座（含 DEM 多瓦片并发与 ExFAT 安全暂存），补齐 STAC 重试、GEE 连通诊断/原子 GeoTIFF 与 ECMWF 精度升级，并提供跨平台原生文件操作与离线缩略图。
+- **COMET-LiCSAR 专项代理、子产品与无边框快视重构（#273）：** 独立模块化抽取并默认在智能分流下走系统代理，优先接入 JASMIN `.public` 公共归档与 6 并发并行拉取，新增结构化子产品筛选（相干性/解缠/缠绕/DEM），排除带标注边框的 `.geo.unw.png` 地图叠图，并以不截断 Frame ID 的独立卡片清晰区分干涉像对。
+- **极简顶栏、非 GEE 卷帘对比、DEM 椭球高防呆与可取消运行时安装（#195、#201、#203、#205、#206、#219、#240、#265）：** 统一极简顶栏与左侧工作区入口，解除地图卷帘对比的 GEE 专属限制（支持本地快视、DEM 与 `geo_compute` 栅格左右对比）；为原生 WGS84 椭球高 DEM 隐藏矛盾的大地水准面转换项并拆分 13 类 DEM 下载/转换阶段；运行时组件安装弹窗支持取消关闭，账号配置补齐显式保存校验，同时精简智能体极简时间轴与浮动卡片交互。
+
+---
+
+## Summary
+EOStage v0.2.0 evolves into an AI-Native Earth-observation research workbench, introducing a multi-workspace (Project = Workspace) kernel, an editable Python/GEE Code Runner, 35 built-in scientific open skills (including 6 new clean-room skills), and the InSAR Processing Workbench Beta (cloud ASF HyP3 + local MintPy closed loop). It also adds multi-source result tabs with simultaneous map overlays, 6 keyless scientific basemaps, Tianditu global boundaries and Crameri v8.0.1 perceptual colormaps, zero-config 5-client bundled MCP bridging, 4-vendor local ACP agent integration, 1-click Open Science downloads, PROV-O/STAC lineage export, and a scientific usage analytics dashboard.
+
+## Bug Fixes
+- **CJK/space `file://` URIs, lossless `v46 -> v47` upgrade, and verification slot decoupling (#263):** Strictly decoded percent-encoded CJK/space `file://` paths with fail-closed path-traversal guards; added idempotent lossless legacy project migration with per-row savepoint isolation; decoupled network transfer slots from local checksum verification (`0 B/s` verifying telemetry) to prevent slot starvation and retry livelocks.
+- **Resilient administrative boundary resolution, monotonic invalidation, and truthful errors (#267):** Made the Store cache optional during boundary resolution (surviving newer-schema fallback), added monotonic dropdown session invalidation to prevent stale async overwrites, and surfaced localized `BOUNDARY_*` errors consistently across search and modal flows.
+- **Truthful approval labels, split-screen AOI SSOT, and result-row long-filename containment (#259):** Unified split-screen and session AOI single source of truth and fixed approval labels, download pills, continuation timers, local export cards, and header counts; hardened `CatalogResultRow` flex and overflow constraints so long optical and SAR granule IDs never overlap right-side preview, clip, or download controls at narrow drawer widths while keeping 17-character COMET-LiCSAR Frame IDs intact.
+- **Forward-ported stability and cross-platform fixes (#184, #190, #215, #217, #218, #220, #250, #257):** Included SWOT antimeridian filtering and chart lightbox fixes, GEE proxy CONNECT tunneling, 3D globe zoom stability, Sentinel-1 Burst safeguards and union companion envelopes, bounded updater proxy timeouts and cold-start update toasts, white AOI casing, and macOS DMG sizing headroom.
+
+## New Features
+- **AI-Native EO research harness and multi-workspace kernel (#172, #182, #183, #188, #196–#200, #204, #207, #208, #212, #214):** Replaced the global singleton map context with Project = Workspace (`.eostage/workspace.toml` + read-only external data mounts); added sandboxed `geo_compute`, 4-domain deterministic `geo_physics_guard` (`PHY-VDATUM`/`CRS`/`SAR`/`OPT`), handle-first `ArtifactSpiller`, content-addressed Zone-W checkpoint/branch DAGs, isolated `Scout`/`Verifier` subagents, pluggable `ComputeTarget` planners, headless `eostage-cli`, and a declarative STAC/HTTP catalog plugin engine.
+- **Scientific retrieval decision axes, 6 clean-room open skills, and editable Code Runner (#232, #234, #239, #258, #260, #271):** Added structured retrieval decision axes, a host clarification gate, and question option notes; expanded bundled skills to 35 (+ 13 plugin skills) with 6 new clean-room skills (`spatial-data-preflight`, `geodata-license-provenance`, `landsat-observation-availability`, `geodetector-opgd`, `zarr-dask-datacube`, and `uncertainty-and-units` with offline `publication.mplstyle`); launched a zero-dependency editable Python/GEE Code Runner with cross-platform Conda/Pixi/uv/Python auto-discovery, Zone-W script confinement, auto-registration, and map overlay sync.
+- **InSAR Processing Workbench Beta (HyP3 + MintPy closed loop, #16, #225–#229, #231, #233, #235–#238, #242, #247, #262, #270):** Delivered dual Standard Workbench (L1–L3) and Classic 01–05 Stepper views with background HyP3 job polling, 6 study-area empirical presets with 9 physical redlines, an InSAR diagnostic assistant, OPERA/GACOS tropospheric preflight, one-click QGIS `.qgz/.qml` export, Sentinel-1 pre-download ANX 5.0 ms burst-sync preflight, and streaming wrapped phase triplet closure QC; also added NISAR L2 `GSLC`/`GUNW` adapters, a pure-Rust local Burst preview engine, and remote SSH/SLURM adapter scaffolding (v0.2.0 out-of-the-box Beta loop targets cloud HyP3 + local MintPy).
+- **Multi-source result tabs, simultaneous map overlays, 6 keyless scientific basemaps, Tianditu `ibo_w`, and Crameri v8.0.1 colormaps (#199, #213, #216, #222, #223, #245, #254, #261, #264):** Added a multi-source capsule bar with per-batch LRU view state and Option 1 simultaneous map overlays (solid native SAR/optical colors for the active source, non-colliding 6-color dashed overlays for background batches); added 6 keyless EPSG:3857 scientific basemaps and Tianditu global boundaries (`ibo_w`); integrated all 19 Fabio Crameri v8.0.1 colormaps with semantic GeoTIFF preview auto-coloring; added unified layer Z-order management, pixel probes, lossless AOI/vector export, and async XYZ/Wayback PMTiles/MBTiles downloads.
+- **Zero-config 5-client bundled MCP bridge and 4-vendor local ACP agents (#191, #241, #244, #248, #251, #255, #268):** Bundled stdio `mcp-bridge` directly into the EOStage executable with loopback 256-bit token auto-discovery and zero-config snippets for Claude Desktop, Cursor, Gemini CLI, Codex, and Claude Code (10 remote-sensing MCP tools); integrated 4 local ACP agents (Gemini CLI, Claude Code, Codex CLI, OpenCode) with safe discovery, Node/npm runtime detection, 1-click adapter install, session model switching, and persistent history resume.
+- **1-click Open Science download, PROV-O/STAC lineage export, scrubbed diagnostics, and quiet SVG usage analytics (#193, #194, #209, #252, #266, #269, #272):** Added federated DataCite/Zenodo/Figshare/STAC Index discovery with 1-click checksum-verified project download, W3C PROV-O / STAC lineage bundle export, bidirectional V2 project AOI sync, and sidebar history links; added one-click scrubbed diagnostics with 6 structured error prescriptions, a pure-SVG 5-way token usage dashboard with offline Retina PNG share cards, Linux x86_64 `.AppImage`/`.deb` builds, and the active primary Ed25519 release signing key.
+
+## Improvements
+- **0-LLM local status fast-path and unified transfer engine (#181, #186, #189, #192, #266):** Handled unambiguous read-only local task queue, service readiness, and account status queries locally with zero LLM calls; converged direct downloads and concurrent multi-tile DEM transfers onto `DirectTransferFacade` with ExFAT-safe staging, STAC retries, GEE/ECMWF upgrades, and native cross-platform file actions with offline thumbnails.
+- **COMET-LiCSAR proxy defaults, product subtypes, and borderless quicklooks (#273):** Modularized COMET-LiCSAR with Smart Split system-proxy defaults, JASMIN `.public` root priority and 404/403 fallback, 6-worker parallel fetching, structured sub-product filtering (`coherence`/`unwrapped`/`wrapped`/`dem`), exclusion of annotated bordered `.geo.unw.png` quicklooks from map draping, and distinct interferogram cards preserving untruncated Frame IDs.
+- **Minimal topbar, non-GEE swipe comparison, DEM WGS84 guards, and cancelable runtime install (#195, #201, #203, #205, #206, #219, #240, #265):** Unified the minimal topbar and left-sidebar Project = Workspace navigation, unlocked L/R map swipe for non-GEE layers (local quicklooks, DEMs, and `geo_compute` rasters), hid contradictory geoid transforms on native WGS84 ellipsoidal DEMs while splitting download/convert phases across all 13 DEM families, made runtime component installation cancelable, added explicit Save/validation for OpenTopography and GACOS accounts, and polished minimalist timelines and floating map cards.
+
+[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.4...v0.2.0)
+
+## [0.1.5] - 2026-12-28
+
+## 概要
+EOStage v0.1.5 修复了自动更新在代理环境下的响应头超时、镜像切换计时、行政区搜索与中文输入法问题、分景明细刷新竞态与下载任务卡片切换闪烁，并为 Sentinel-1 `SLC-BURST` 补齐多轨混选防护、可选 ASF 邻近 Burst 实时查询及全栈配套数据覆盖保障。本次更新同时将研究区边界升级为高对比度纯白线配深炭灰描边、修正 2D/3D 矩形几何投影、解耦下载网络槽与磁盘校验尾阶段，并统一简洁的任务卡片标题。
+
+## 问题修复
+- **自动更新代理超时与镜像回退体验修复：** 在代理环境下对响应头阶段施加有界超时，在 GitHub 与 GitCode 镜像切换时重置故障转移计时器，收紧发布页链接白名单并在更新弹窗中提供可复制的发布页链接与更诚实的可重试错误提示；同时补充冷启动新版本提醒弹窗（支持查看更新、跳过此版或关闭提示）。
+- **行政区搜索离线优先、输入法防护与存储降级提示：** 检索中国地名（如「合肥」）时优先使用内置离线地名库而不依赖本地数据库启动；补充中文输入法组词态（IME `isComposing`）防护避免发送未上屏拼音；透传边界服务与存储降级错误上下文并补齐三语提示，同时为桌面端补齐 `dialog:allow-message` 权限。
+- **2D/3D 矩形几何投影修复：** 2D 平面（Mercator）模式下不再对矩形与多边形执行大圆测地加密以保持直线经纬边界；3D 地球（Globe）模式下对矩形东西向边界沿等纬线（平行圈）加密，消除高纬度大范围矩形的异常弧形畸变。
+- **分景明细刷新竞态修复：** 当下载分景完成导致后端任务版本单调前移时，接受更高版本快照并忽略过期旧响应，消除「分景明细刷新失败 [重试]」误报红条。
+- **凭据设置一键「登录」与标签统一：** 消除失焦自动保存与点击「登录」按钮的竞态吞点击问题，支持输入凭据后一次点击原子完成保存与在线验证，并将 CDSE、NASA Earthdata、ISRO Bhoonidhi 与 USGS M2M 主按钮统一为「登录」。
+- **下载任务创建零闪烁交接与目录回滚防护：** 在真实任务进入列表前保留已标记任务 ID 的占位卡片并在同一渲染帧原子切换（附带 10 秒安全兜底），消除任务卡片先消失再出现的闪烁与高度跳变；同时为上次确认下载目录的持久化回滚增加代次围栏，避免迟到的异步回滚覆盖用户最新选择。
+- **地图左下角图例防裁切：** 调整左下角图例容器贴合文案宽度，避免较宽的中文图例标签被截断。
+
+## 新功能
+- **Sentinel-1 `SLC-BURST` 多轨混选防护与默认分轨子目录隔离：** 当选择结果混合多条相对轨道或升降轨时，在确认弹窗中显示醒目警告横幅（筛选收敛至单轨后自动转为平静确认提示），展示分轨 SBAS 公共 Burst 栈摘要（如 `轨道 62 · 降轨`）与快捷单轨筛选胶囊；默认按轨道拆分子目录输出（如 `T062_DESC/`、`T128_ASC/`）并与顶部保存结构摘要联动，同时保持为单一批次任务而不拆分任务记录。
+- **可选的 ASF 相邻 Burst 实时查询（ESD 精密配准）：** 将单 Burst 重构 `.SAFE` 提示折叠收敛，并提供按需勾选的 ASF 相邻 Burst 实时查询开关，预览将补全的期数、方向、Burst ID 与估算增量体积；提交时严格投影后端契约字段并在筛选预览加载中禁用确认按钮，防止使用过期摘要或数量建单。
+- **配套 DEM / GACOS / 精密轨道覆盖最终重构 `.SAFE` 并集范围：** 扩展配套 DEM、GACOS 与精密轨道规划包络以完整覆盖最终重构 `.SAFE` 栈（含 ASF 自动补全的 ESD 邻近 Burst）的空间与时间并集，并在跨反日界线场景下于最小包裹经度空间展开后拆分为合法的 `[-180, 180]` 请求窗口。
+
+## 体验优化
+- **下载网络槽与磁盘校验尾阶段解耦：** 在分段、单流及 NISAR 子集下载完成网络传输、进入合并/校验/哈希/落盘阶段时立即释放网络并发槽并提前拉起下一景请求，显著缓解多景批量下载尾部速度骤降为 0 的停顿（任务仍严格等待全部校验完成后再标记完成）。
+- **统一简洁的任务卡片标题：** 全面移除所有任务类型标题中的冗余 `(N个产品)` 后缀（同时自动清理历史任务已落盘的旧后缀），并去重标题与右侧产品类型徽章之间的重复词条。
+- **高对比度纯白研究区描边与统一青色瓦片范围显示：** 将研究区边界升级为纯白主线（`#ffffff`）配深炭灰底衬描边（`#0f172a`）并同步更新图层管理器与左下角图例色点，兼顾浅色与深色底图可读性；同时统一 XYZ 瓦片覆盖范围的青色线框样式并配套精简紧凑的图例标签（`瓦片覆盖范围`）。
+- **智能体模型选择器双卡片布局升级：** 重构模型选择器为顶部对齐的双卡片渠道切换布局，消除切换时的高度跳动；宽屏下支持悬停与点击展开渠道列表、新增「返回」操作，并配备清晰可见的 6px 滚动条。
+
+---
+
+## Summary
+EOStage v0.1.5 fixes auto-updater response-header timeouts under proxies, mirror failover timing, administrative boundary search and IME handling, download detail refresh races, and optimistic task-card handoff flicker, while adding Sentinel-1 `SLC-BURST` multi-track subfolder isolation, opt-in live ASF adjacent-burst lookup, and full-union companion planning envelopes. It also upgrades AOI outlines to pure white with deep charcoal casing, fixes 2D/3D rectangle geometry, decouples network transfer slots from disk verification tails, unifies task card titles, and introduces a zero-jump dual-card assistant model picker.
+
+## Bug Fixes
+- **Auto-updater proxy timeout and mirror failover:** Bounded response-header timeouts under proxies, reset failover timers when switching between GitHub and GitCode mirrors, enforced a strict release URL allowlist with copyable manual Release links, delivered honest retryable error messages, and added a cold-start update notification toast (with view, skip, and dismiss actions).
+- **Offline-first boundary search, IME guard, and store-downgrade clarity:** Consulted the bundled China gazetteer before opening the local task store so domestic city searches work independently of store initialization, guarded `onChange` queries during IME composition, preserved diagnostic context with trilingual messages for boundary provider and newer-schema database errors, and added `dialog:allow-message` ACL permission.
+- **2D/3D rectangle geometry fix:** Skipped great-circle geodesic densification in 2D Mercator mode so rectangles and polygons keep straight edges, and densified east-west rectangle edges along constant-latitude parallels in 3D globe mode to prevent bowing distortion.
+- **Scene detail refresh race fix:** Accepted monotonic forward revisions when a burst or scene completes mid-flight and silently ignored strictly older responses, eliminating spurious scene-detail refresh failure banners.
+- **One-click account Sign in and label unification:** Fixed the blur auto-save race that swallowed the first click on primary account buttons so typing credentials and clicking once atomically saves and verifies online, and unified CDSE, NASA Earthdata, ISRO Bhoonidhi, and USGS M2M primary buttons to `Sign in`.
+- **Zero-flicker download card handoff and directory rollback fence:** Held `createdTaskId`-stamped placeholder cards until reconciliation atomically swaps in the real task row (with a 10-second safety fallback), aligned compact placeholder sizing, and added an epoch fence to last-download-directory rollback writes so late failures cannot overwrite newer selections.
+- **Bottom-left map legend label clipping:** Tightened the bottom-left legend container to hug content so wide localized legend labels are no longer clipped.
+
+## New Features
+- **Sentinel-1 `SLC-BURST` multi-track mix safeguards and per-track subfolders:** Added a prominent warning banner when selected bursts span multiple tracks or pass directions (transitioning to a calm confirmation state when filtered to one track), per-track SBAS common burst stack summaries (`Track N · Ascending/Descending`), quick single-track filter pills, and default per-track subfolder output (e.g., `T062_DESC/`, `T128_ASC/`) synced with the top Save Mode summary without splitting batch jobs.
+- **Opt-in live ASF adjacent-burst lookup for ESD coregistration:** Collapsed the single-burst `.SAFE` reconstruction notice cleanly and added an opt-in ASF adjacent-burst lookup toggle previewing added epochs, direction, burst ID, and estimated size; projected IPC payloads strictly to the backend schema and guarded confirmation while filtered all-matching previews are still loading.
+- **Full-union companion DEM / GACOS / Orbit planning envelopes:** Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial and temporal union of the final reconstructed `.SAFE` stack (including ASF-added ESD neighbors) and wrapped antimeridian AOIs cleanly back into valid `[-180, 180]` capability windows.
+
+## Improvements
+- **Decoupled download network slots from disk verification:** Released the active network transfer slot as soon as remote bytes finish (including NISAR subset transfers) and an item enters the merge/verify/hash/promote tail phase so queued scenes start immediately while task completion still waits for verification to finish.
+- **Unified deduplicated task card titles:** Removed redundant `(N products)` suffixes across all task types (and stripped legacy persisted suffixes on render) and deduplicated trailing product tokens that duplicate the adjacent product pill.
+- **High-contrast white AOI outline with dark casing and unified cyan XYZ tile extent:** Upgraded AOI outlines to pure white (`#ffffff`) over deep charcoal casing (`#0f172a`) with matching layer-manager and legend swatches, unified the cyan XYZ tile coverage extent styling, and paired it with a compact, tight legend label (`Tile coverage extent`).
+- **Dual-card assistant model picker layout:** Reworked the model picker into a top-aligned dual-card provider switching layout with zero-jump height stability, hover/click expansion on wide screens, a Back control, and a visible 6px scrollbar.
+
+[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.4...v0.1.5)
+
 ## [0.1.4] - 2026-12-24
 
 ### 概要

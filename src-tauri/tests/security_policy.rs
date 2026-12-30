@@ -79,9 +79,14 @@ fn native_progress_subscriptions_are_allowed_only_for_the_local_main_window() {
         "capabilities/production.json",
         "capabilities/development.json",
     ] {
-        for target in [Target::Windows, Target::MacOS] {
+        for target in [Target::Windows, Target::MacOS, Target::Linux] {
             let authority = runtime_authority(path, target);
-            for command in ["plugin:event|listen", "plugin:event|unlisten"] {
+            for command in [
+                "plugin:event|listen",
+                "plugin:event|unlisten",
+                "plugin:window|close",
+                "plugin:dialog|open",
+            ] {
                 assert!(
                     authority
                         .resolve_access(command, "main", "main", &Origin::Local)
@@ -528,4 +533,82 @@ fn development_acl_allows_local_dev_page_commands_and_rejects_remote_origins() {
             );
         }
     }
+}
+
+#[test]
+fn tauri_bundle_category_and_user_agent_version_stay_valid() {
+    let config = read_json("tauri.conf.json");
+    let category = config["bundle"]["category"]
+        .as_str()
+        .expect("tauri.conf.json must declare bundle.category");
+    let valid_app_categories = [
+        "Business",
+        "DeveloperTool",
+        "Education",
+        "Entertainment",
+        "Finance",
+        "Game",
+        "ActionGame",
+        "AdventureGame",
+        "ArcadeGame",
+        "BoardGame",
+        "CardGame",
+        "CasinoGame",
+        "DiceGame",
+        "EducationalGame",
+        "FamilyGame",
+        "KidsGame",
+        "MusicGame",
+        "PuzzleGame",
+        "RacingGame",
+        "RolePlayingGame",
+        "SimulationGame",
+        "SportsGame",
+        "StrategyGame",
+        "TriviaGame",
+        "WordGame",
+        "GraphicsAndDesign",
+        "HealthcareAndFitness",
+        "Lifestyle",
+        "Medical",
+        "Music",
+        "News",
+        "Photography",
+        "Productivity",
+        "Reference",
+        "SocialNetworking",
+        "Sports",
+        "Travel",
+        "Utility",
+        "Video",
+        "Weather",
+    ];
+    assert_ne!(
+        category, "Science",
+        "tauri-bundler v2 rejects 'Science' as bundle.category on all platforms"
+    );
+    assert!(
+        valid_app_categories.contains(&category),
+        "bundle.category={category:?} is not a valid tauri-bundler v2 AppCategory"
+    );
+    assert_eq!(
+        config["bundle"]["linux"]["deb"]["section"].as_str(),
+        Some("science"),
+        "Debian package section should remain 'science'"
+    );
+
+    let app_version = config["version"]
+        .as_str()
+        .expect("tauri.conf.json must declare version");
+    assert_eq!(
+        app_version,
+        env!("CARGO_PKG_VERSION"),
+        "tauri.conf.json version must equal src-tauri Cargo.toml version"
+    );
+    let expected_ua_prefix = format!("EOStage/{app_version}");
+    assert!(
+        insar_provider::boundary::EOSTAGE_USER_AGENT.contains(&expected_ua_prefix),
+        "EOSTAGE_USER_AGENT ({}) must contain {expected_ua_prefix}",
+        insar_provider::boundary::EOSTAGE_USER_AGENT
+    );
 }

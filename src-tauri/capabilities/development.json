@@ -4,7 +4,7 @@
   "description": "Single-host development permissions for the reviewed loopback Vite server.",
   "local": true,
   "windows": ["main"],
-  "platforms": ["windows", "macOS"],
+  "platforms": ["windows", "macOS", "linux"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

@@ -28,10 +28,13 @@ Activate when a user asks:
 
 ## Track 1: Credential-Free Annual `archive_scene_count` (MPC STAC)
 
-Run `scripts/landsat_mpc_availability.py` via `geo_compute` (or local Python outside offline sandboxes) targeting anonymous Microsoft Planetary Computer STAC (`https://planetarycomputer.microsoft.com/api/stac/v1/search`, collection `landsat-c2-l2`):
+In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. Materialize the script before executing:
+1. Call `skill_read` on `landsat-observation-availability` for `scripts/landsat_mpc_availability.py`.
+2. Write the verbatim script into `scripts/landsat_mpc_availability.py` inside the active workspace via `workspace_fs`.
+3. Run `scripts/landsat_mpc_availability.py` via `geo_compute` (passing `script_rel_path="scripts/landsat_mpc_availability.py"`, or local Python outside offline sandboxes) targeting anonymous Microsoft Planetary Computer STAC (`https://planetarycomputer.microsoft.com/api/stac/v1/search`, collection `landsat-c2-l2`):
 
 ```bash
-python3 <skill-dir>/landsat-observation-availability/scripts/landsat_mpc_availability.py \
+python3 scripts/landsat_mpc_availability.py \
   --bbox 103.5 30.2 104.2 30.8 \
   --start-year 1984 \
   --end-year 2025 \

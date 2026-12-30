@@ -33,16 +33,14 @@ Note that `odpoint.py` requires Python 3.10+ and `earthkit` (`~/.venvs/ecmwf`); 
 
 ## Scripts
 
-Run them; don't read them. Run them from the user's working directory and write
-files there, never inside the skill directory. Commands use the installed path; all accept `--help`
-and `--json`.
+In packaged EOStage builds, bundled scripts (`scripts/odcatalog.py`, `scripts/odpoint.py`, and `scripts/ecmwf_status.py`) are embedded in the binary rather than unpacked on disk. Before running a script, call `skill_read` on `ecmwf-open-data` for the needed `scripts/*.py` file, write it verbatim into the active workspace's `scripts/` directory via `workspace_fs`, and then execute it via `geo_compute` (`script_rel_path="scripts/..."`) or the local `~/.venvs/ecmwf` environment (for `odpoint.py`). Always write outputs into `Zone-W`, never inside the skill bundle; all scripts accept `--help` and `--json`.
 
-| Need | Run |
+| Need | Run (after materializing into workspace `scripts/`) |
 |---|---|
-| Forecast or meteogram data at a place | `~/.venvs/ecmwf/bin/python <skill-dir>/ecmwf-open-data/scripts/odpoint.py --lat LAT --lon LON` |
-| Latest run, steps, URLs, fields in a run | `python3 <skill-dir>/ecmwf-open-data/scripts/odcatalog.py latest\|steps\|url\|fields` |
-| Size before downloading | `python3 <skill-dir>/ecmwf-open-data/scripts/odcatalog.py estimate --param 2t,tp --step 0-240` |
-| Raw GRIB of selected fields only | `python3 <skill-dir>/ecmwf-open-data/scripts/odcatalog.py download --param 2t --step 24 -o out.grib2` |
+| Forecast or meteogram data at a place | `~/.venvs/ecmwf/bin/python scripts/odpoint.py --lat LAT --lon LON` |
+| Latest run, steps, URLs, fields in a run | `python3 scripts/odcatalog.py latest\|steps\|url\|fields` |
+| Size before downloading | `python3 scripts/odcatalog.py estimate --param 2t,tp --step 0-240` |
+| Raw GRIB of selected fields only | `python3 scripts/odcatalog.py download --param 2t --step 24 -o out.grib2` |
 | Decode or process GRIB | earthkit-data in `~/.venvs/ecmwf` (see Dependencies); figures the user will iterate on render publication figures with Matplotlib/Cartopy, one-off plots are plain PNGs |
 
 Prefer ECMWF sources. If no ECMWF route works, say so; another open source (such as
@@ -53,8 +51,8 @@ Open-Meteo) may then be used, named as the source.
 ```
 - [ ] 1. Coordinates: geocode the place (ask the user if ambiguous)
 - [ ] 2. Window: --next-hours N for "the next N hours/days" (or --steps 0-END from the run start)
-- [ ] 3. Run (first use: create ~/.venvs/ecmwf, see Dependencies):
-        ~/.venvs/ecmwf/bin/python <skill-dir>/ecmwf-open-data/scripts/odpoint.py --lat LAT --lon LON --next-hours 48 --tz ZONE --json > point.json
+- [ ] 3. Materialize `scripts/odpoint.py` via `skill_read` -> `workspace_fs` into `scripts/odpoint.py`, then run (first use: create `~/.venvs/ecmwf`, see Dependencies):
+        ~/.venvs/ecmwf/bin/python scripts/odpoint.py --lat LAT --lon LON --next-hours 48 --tz ZONE --json > point.json
 - [ ] 4. Check: "series" non-empty and gridpoint distance_km small (<20 km on land)
 - [ ] 5. Answer in the user's local time; relay "note" once and the attribution
 ```
@@ -145,7 +143,7 @@ steps in full and follow the agent instruction, and never ask for passwords or k
 If ECMWF stays unreachable, another open source may be used as above, named as the source.
 
 If a service can't be reached, the report includes what ECMWF's own status service says
-(`python3 <skill-dir>/ecmwf-open-data/scripts/ecmwf_status.py open-data`; the service name is `open-data`;
+(materialize `scripts/ecmwf_status.py` via `skill_read` -> `workspace_fs` and run `python3 scripts/ecmwf_status.py open-data` via `geo_compute`; the service name is `open-data`;
 https://status.ecmwf.int). Say whether ECMWF
 reports an outage or maintenance, or that the problem is likely local (network, proxy).
 

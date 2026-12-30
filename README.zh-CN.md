@@ -46,7 +46,7 @@
 </p>
 
 > [!NOTE]
-> EOStage **v0.1.4** 目前处于 **Beta** 阶段，仍在快速迭代中。如果遇到问题或有想接入的新数据源，欢迎随时提交 [GitHub Issue](https://github.com/hhanmj/EOStage/issues)。
+> EOStage **v0.2.0** 目前处于 **Beta** 阶段，仍在快速迭代中。如果遇到问题或有想接入的新数据源，欢迎随时提交 [GitHub Issue](https://github.com/hhanmj/EOStage/issues)。
 
 ## 为什么用 EOStage
 
@@ -199,8 +199,9 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 
 | 平台 | 架构 | GitHub 发布版 | 国内镜像 (GitCode) |
 | --- | --- | --- | --- |
-| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
-| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **Linux** | `x86_64` (`.AppImage` / `.deb`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 
 > 如果当前提交尚未发布预编译安装包，请按下方 [从源码构建](#从源码构建) 在本机编译运行。
 
@@ -263,7 +264,7 @@ npm --prefix ui run tauri:dev
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.4},
+  version = {0.2.0},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}

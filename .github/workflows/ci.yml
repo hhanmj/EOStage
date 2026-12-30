@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, release/v0.1]
+    branches: [main, "release/**"]
   pull_request:
   schedule:
     # Daily off-peak full Windows workspace nextest sweep (02:00 CST / 18:00 UTC).

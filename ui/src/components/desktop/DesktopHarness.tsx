@@ -237,20 +237,20 @@ export function DesktopHarness({
 
   const sampleAvailableUpdate = useMemo<AppUpdateCheckResultView>(
     () => ({
-      current_version: "0.1.4",
-      latest_version: "0.2.0-beta.1",
-      has_update: skippedDemoVersion !== "0.2.0-beta.1",
-      release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
-      published_at: "2026-12-05T10:00:00Z",
-      installer_asset_name: "EOStage_0.2.0-beta.1_universal.dmg",
+      current_version: "0.2.0",
+      latest_version: "0.3.0-beta.1",
+      has_update: skippedDemoVersion !== "0.3.0-beta.1",
+      release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.3.0-beta.1",
+      published_at: "2026-12-30T10:00:00Z",
+      installer_asset_name: "EOStage_0.3.0-beta.1_universal.dmg",
       installer_download_url:
-        "https://github.com/hhanmj/EOStage/releases/download/v0.2.0-beta.1/EOStage_0.2.0-beta.1_universal.dmg",
+        "https://github.com/hhanmj/EOStage/releases/download/v0.3.0-beta.1/EOStage_0.3.0-beta.1_universal.dmg",
       installer_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       installer_size_bytes: 58_400_000,
       install_strategy: "macos_dmg_mount",
-      checked_at: "2026-11-30T06:20:00Z",
+      checked_at: "2026-12-30T06:20:00Z",
       status: "update_available",
-      message_zh: "发现新版本 v0.2.0-beta.1",
+      message_zh: "发现新版本 v0.3.0-beta.1",
       release_notes: [
         "### 新功能",
         "- 地图支持 Google/ArcGIS 最高 21 级超清放大及缩小时父级瓦片流畅预热",
@@ -269,14 +269,14 @@ export function DesktopHarness({
     if (updateFlowMode === "installed") {
       return {
         kind: "success",
-        version: "0.2.0-beta.1",
+        version: "0.3.0-beta.1",
         text: "安装包校验通过并已启动安装向导，完成覆盖或重启安装后即可体验新版本。",
       };
     }
     if (updateFlowMode === "error") {
       return {
         kind: "error",
-        version: "0.2.0-beta.1",
+        version: "0.3.0-beta.1",
         text: "安装包下载超时或校验未通过，可重试下载或前往发布页手动安装。",
       };
     }
@@ -293,7 +293,7 @@ export function DesktopHarness({
       >
         <DesktopTitlebar
           activeRoute="workbench"
-          contextSubtitle="更新样式与交互预览（v0.1.4 -> v0.2.0-beta.1）"
+          contextSubtitle="更新样式与交互预览（v0.2.0 -> v0.3.0-beta.1）"
           availableUpdate={sampleAvailableUpdate}
           updateInstallBusy={updateFlowMode === "downloading"}
           updateInstallStatus={sampleUpdateStatusMessage}
