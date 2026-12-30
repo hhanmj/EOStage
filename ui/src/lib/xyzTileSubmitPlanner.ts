@@ -362,17 +362,17 @@ export function planXyzTileAsyncSubmission(
       nativeFormat === "png" ||
       nativeFormat === "jpg" ||
       nativeFormat === "envi";
-    const compression: TiffCompression | null =
+    const compression: TiffCompression | undefined =
       nativeFormat === "gtiff" || nativeFormat === "cog"
         ? normalizeXyzTiffCompression(snap.toolOptions.xyzTileCompression)
-        : null;
+        : undefined;
     const buildPyramids =
       nativeFormat === "gtiff" || nativeFormat === "cog"
         ? snap.toolOptions.xyzTileBuildPyramids !== false
         : false;
     const outputCrs = isRasterMosaicFormat
       ? (snap.toolOptions.xyzTileOutputCrs?.trim() || "EPSG:3857")
-      : "EPSG:3857";
+      : undefined;
     const rawOverlay = (snap.toolOptions.xyzTileOverlaySource || "").trim();
     const overlaySource =
       rawOverlay.length > 0 && rawOverlay.toLowerCase() !== "none" ? rawOverlay : null;
@@ -405,7 +405,7 @@ export function planXyzTileAsyncSubmission(
       nativeFormat,
       compression ?? "",
       buildPyramids ? "pyr" : "nopyr",
-      outputCrs,
+      outputCrs ?? "",
       overlaySource ?? "",
       rectifyGcj02 ? "rectify" : "norectify",
       gridSplitMaxPx ? `split${gridSplitMaxPx}` : "",
@@ -434,9 +434,9 @@ export function planXyzTileAsyncSubmission(
           max_qps: maxQps ?? null,
           resume,
           display_name: displayName,
-          compression,
+          ...(compression ? { compression } : {}),
           build_pyramids: buildPyramids,
-          output_crs: outputCrs,
+          ...(outputCrs ? { output_crs: outputCrs } : {}),
           overlay_source: overlaySource,
           rectify_gcj02: false,
           grid_split_max_px: gridSplitMaxPx,
@@ -465,9 +465,9 @@ export function planXyzTileAsyncSubmission(
         display_name: normalizedGibsDate && normalizedGibsDate !== "default"
           ? `${sourceLabel} (${normalizedGibsDate}) · ${zoomTag}`
           : `${sourceLabel} · ${zoomTag}`,
-        compression,
+        ...(compression ? { compression } : {}),
         build_pyramids: buildPyramids,
-        output_crs: outputCrs,
+        ...(outputCrs ? { output_crs: outputCrs } : {}),
         overlay_source: overlaySource,
         rectify_gcj02: rectifyGcj02,
         grid_split_max_px: gridSplitMaxPx,

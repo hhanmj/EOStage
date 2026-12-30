@@ -72,9 +72,9 @@ export interface XyzTileTaskSpec {
   resume?: boolean;
   custom_headers?: Record<string, string> | null;
   display_name?: string | null;
-  compression?: TiffCompression | null;
+  compression?: TiffCompression;
   build_pyramids?: boolean;
-  output_crs?: string | null;
+  output_crs?: string;
   overlay_source?: string | null;
   rectify_gcj02?: boolean;
   grid_split_max_px?: number | null;

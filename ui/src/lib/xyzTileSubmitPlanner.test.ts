@@ -305,3 +305,76 @@ test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/
   assert.equal(explicitWgs.mode, "async");
   assert.equal(explicitWgs.specs[0]!.rectify_gcj02, false);
 });
+
+test("non-TIFF formats omit compression key completely (never null) and custom GCJ-02 coordSys triggers Native GIS gate", () => {
+  for (const fmt of ["png", "jpg", "envi", "vrt", "zip", "raw_folder", "pmtiles", "mbtiles"] as const) {
+    const plan = planXyzTileAsyncSubmission(
+      [
+        makeSnap({
+          isWayback: false,
+          waybackPeriods: [],
+          zoomList: [14],
+          toolOptions: {
+            xyzTileSource: "arcgis_satellite",
+            xyzTileExportFormat: fmt,
+            xyzTileStitchMosaic: fmt !== "raw_folder",
+            xyzTileClipToAoi: false,
+            xyzTileMaxQps: 0,
+            xyzTileResume: true,
+            xyzTileCompression: "DEFLATE",
+          },
+        }),
+      ],
+      "/tmp/out-non-tiff",
+    );
+    assert.equal(plan.mode, "async");
+    const spec = plan.specs[0]!;
+    assert.equal(
+      "compression" in spec,
+      false,
+      `${fmt} payload must omit compression key completely so Rust #[serde(default)] never sees null`,
+    );
+    assert.equal(JSON.stringify(spec).includes('"compression":null'), false);
+    if (fmt === "pmtiles" || fmt === "mbtiles" || fmt === "zip" || fmt === "raw_folder" || fmt === "vrt") {
+      assert.equal(
+        "output_crs" in spec,
+        false,
+        `${fmt} archive payload must omit output_crs key when unset`,
+      );
+    }
+  }
+
+  // Custom non-AutoNavi tile host with explicit coordSys="gcj02" sets rectify_gcj02=true and requires Native GIS
+  const customGcjPlan = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        isCustom: true,
+        customUrl: "https://custom-tiles.example.org/{z}/{x}/{y}.png",
+        toolOptions: {
+          xyzTileSource: "custom",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 12,
+          xyzTileResume: true,
+          xyzTileCoordSys: "gcj02",
+        },
+      }),
+    ],
+    "/tmp/out-custom-gcj02",
+  );
+  assert.equal(customGcjPlan.mode, "async");
+  const gcjSpec = customGcjPlan.specs[0]!;
+  assert.equal(gcjSpec.rectify_gcj02, true);
+  assert.equal(
+    requiresNativeGisRuntime({
+      format: gcjSpec.export_format,
+      outputCrs: gcjSpec.output_crs,
+      isGcj02Source: Boolean(gcjSpec.rectify_gcj02),
+      rectifyGcj02: Boolean(gcjSpec.rectify_gcj02),
+    }),
+    true,
+  );
+});

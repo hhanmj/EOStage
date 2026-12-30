@@ -12,6 +12,7 @@ import {
   formatXyzByteSize,
   getXyzMaxTilesLimit,
   getXyzSourceMaxZoom,
+  isGcj02XyzSource,
   lat2tile,
   lon2tile,
   normalizeXyzZooms,
@@ -428,4 +429,18 @@ test("estimateXyzTilesForBbox accounts for overlay traffic without inflating til
   assert.equal(withTdtOverlay.overlayDatumMismatch, false);
   assert.equal(withGaodeMismatch.overlayDatumMismatch, true);
   assert.equal(gaodeMatched.overlayDatumMismatch, false);
+
+  // Estimator GCJ-02 detection matches planner across autonavi/amap/qq/gtimg domains
+  assert.equal(
+    isGcj02XyzSource("custom", "auto", "https://rt0.map.gtimg.com/tile?z={z}&x={x}&y={y}"),
+    true,
+  );
+  assert.equal(
+    isGcj02XyzSource("custom", "auto", "https://p0.map.qq.com/sateTiles/{z}/{x}/{y}.jpg"),
+    true,
+  );
+  assert.equal(
+    isGcj02XyzSource("custom", "wgs84", "https://rt0.map.gtimg.com/tile?z={z}&x={x}&y={y}"),
+    false,
+  );
 });

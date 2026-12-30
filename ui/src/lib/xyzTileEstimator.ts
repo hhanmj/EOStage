@@ -210,7 +210,12 @@ export function isGcj02XyzSource(
   }
   if (key === "custom" || key === "custom_xyz" || key === "custom_tms") {
     const urlLower = (customUrl || "").trim().toLowerCase();
-    return urlLower.includes("autonavi.com") || urlLower.includes("amap.com");
+    return (
+      urlLower.includes("autonavi.com") ||
+      urlLower.includes("amap.com") ||
+      urlLower.includes("qq.com") ||
+      urlLower.includes("gtimg.com")
+    );
   }
   return false;
 }

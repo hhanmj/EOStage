@@ -108,3 +108,53 @@ test("parseCustomTileHeadersText validates HTTP headers strictly", () => {
   );
   assert.ok(tooMany.error);
 });
+
+test("ovitalTileTemplate rejects structurally malformed HTTPS URLs, credentials, whitespace, and HTML metacharacters", () => {
+  const invalidUrls = [
+    "https:///{z}/{x}/{y}.png",
+    "https://user:pass@tiles.example.org/{z}/{x}/{y}.png",
+    "https://tiles.example.org/{z}/{x}/{y}.png?q=\"quoted\"",
+    "https://tiles.example.org/{z}/{x}/{y}.png?q=<script>",
+    "https://tiles.example.org/{z}/{x}/{y} .png",
+    "https://tiles.example.org/{z}/{x}/{y}.png`backtick`",
+  ];
+  for (const url of invalidUrls) {
+    const parsed = parseOvitalTileTemplate(url, "en");
+    assert.equal(parsed.ok, false, `expected malformed URL to be rejected: ${url}`);
+  }
+  const badOvi = detectAndConvertOvitalUrl("https:///{$z}/{$x}/{$y}.png", "en");
+  assert.equal(badOvi.detected, true);
+  assert.ok(badOvi.error && !/[\u4e00-\u9fff]/.test(badOvi.error));
+});
+
+test("ovitalTileTemplate returns localized errors in en and ja with zero hardcoded Chinese leaks", () => {
+  const enCases = [
+    parseOvitalTileTemplate("", "en"),
+    parseOvitalTileTemplate("{bad json", "en"),
+    parseOvitalTileTemplate("[]", "en"),
+    parseOvitalTileTemplate("http://tiles.example.org/{z}/{x}/{y}.png", "en"),
+    parseOvitalTileTemplate("https://tiles.example.org/{x}/{y}.png", "en"),
+    parseOvitalTileTemplate("https://user:pass@tiles.example.org/{z}/{x}/{y}.png", "en"),
+  ];
+  for (const res of enCases) {
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(
+        /[\u4e00-\u9fff]/.test(res.error),
+        false,
+        `en error must contain zero Chinese characters, got: ${res.error}`,
+      );
+    }
+  }
+  const enHeaderErr = parseCustomTileHeadersText("Host: evil.example", "en");
+  assert.ok(enHeaderErr.error && !/[\u4e00-\u9fff]/.test(enHeaderErr.error));
+
+  const jaHttpErr = parseOvitalTileTemplate("http://tiles.example.org/{z}/{x}/{y}.png", "ja");
+  assert.equal(jaHttpErr.ok, false);
+  if (!jaHttpErr.ok) {
+    assert.ok(jaHttpErr.error.includes("テンプレート"));
+    assert.equal(jaHttpErr.error.includes("模板"), false);
+  }
+  const jaHeaderErr = parseCustomTileHeadersText("Host: evil.example", "ja");
+  assert.ok(jaHeaderErr.error && jaHeaderErr.error.includes("ヘッダ"));
+});

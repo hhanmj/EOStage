@@ -1116,8 +1116,8 @@ export function ManualConditionsPanel({
     text: string;
   } | null>(null);
   const customHeadersValidation = useMemo(
-    () => parseCustomTileHeadersText(toolOptions.xyzTileCustomHeadersText),
-    [toolOptions.xyzTileCustomHeadersText],
+    () => parseCustomTileHeadersText(toolOptions.xyzTileCustomHeadersText, locale),
+    [toolOptions.xyzTileCustomHeadersText, locale],
   );
   const xyzStaticMaxZoom = getXyzSourceMaxZoom(toolOptions.xyzTileSource);
   const xyzSourceMaxZoom =
@@ -1187,11 +1187,15 @@ export function ManualConditionsPanel({
     if (activeResourceId !== "auxiliary.xyz-tiles.v1" || !workingAoi || selectedXyzZooms.length === 0) {
       return null;
     }
+    const effectiveCompression =
+      toolOptions.xyzTileCompression === "LZW" || toolOptions.xyzTileCompression === "JPEG"
+        ? toolOptions.xyzTileCompression
+        : "DEFLATE";
     return estimateXyzTilesForBbox(workingAoi, selectedXyzZooms, {
       source: toolOptions.xyzTileSource,
       exportFormat: toolOptions.xyzTileExportFormat,
       stitchMosaic: toolOptions.xyzTileStitchMosaic,
-      compression: toolOptions.xyzTileCompression,
+      compression: effectiveCompression,
       includeOverviews: toolOptions.xyzTileBuildPyramids,
       maxZoomOverride: isWaybackSource ? toolOptions.xyzWaybackProbedMaxZoom : undefined,
       aoiGeometry: workingGeometry,
@@ -3134,7 +3138,7 @@ export function ManualConditionsPanel({
                                     type="button"
                                     data-testid="xyz-ovital-import-apply"
                                     onClick={() => {
-                                      const parsed = parseOvitalTileTemplate(ovitalImportText);
+                                      const parsed = parseOvitalTileTemplate(ovitalImportText, locale);
                                       if (!parsed.ok) {
                                         setOvitalImportFeedback({ kind: "error", text: parsed.error });
                                         return;
@@ -3181,7 +3185,7 @@ export function ManualConditionsPanel({
                               className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 font-mono text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1 focus:ring-sp-accent"
                             />
                             {(() => {
-                              const detectedOvi = detectAndConvertOvitalUrl(toolOptions.xyzTileCustomUrl);
+                              const detectedOvi = detectAndConvertOvitalUrl(toolOptions.xyzTileCustomUrl, locale);
                               if (!detectedOvi.detected) return null;
                               return (
                                 <div
@@ -3497,18 +3501,22 @@ export function ManualConditionsPanel({
                             label: XYZ_EXPORT_FORMAT_LOCALE[locale][val] ?? val,
                           }),
                         );
-                        const xyzCompressionOptions = (["DEFLATE", "LZW", "JPEG", "WEBP", "NONE"] as const).map(
+                        const xyzCompressionOptions = (["DEFLATE", "LZW", "JPEG"] as const).map(
                           (val) => ({
                             value: val,
                             label: XYZ_COMPRESSION_LOCALE[locale][val] ?? val,
                           }),
                         );
+                        const activeCompressionValue =
+                          toolOptions.xyzTileCompression === "LZW" || toolOptions.xyzTileCompression === "JPEG"
+                            ? toolOptions.xyzTileCompression
+                            : "DEFLATE";
                         const activeXyzExportFormatLabel =
                           xyzExportFormatOptions.find((o) => o.value === toolOptions.xyzTileExportFormat)?.label ??
                           toolOptions.xyzTileExportFormat.toUpperCase();
                         const activeXyzCompressionLabel =
-                          xyzCompressionOptions.find((o) => o.value === toolOptions.xyzTileCompression)?.label ??
-                          toolOptions.xyzTileCompression;
+                          xyzCompressionOptions.find((o) => o.value === activeCompressionValue)?.label ??
+                          activeCompressionValue;
 
                         return (
                           <>
@@ -3658,8 +3666,8 @@ export function ManualConditionsPanel({
                               </div>
                             )}
 
-                            {toolOptions.xyzTileExportFormat !== "mbtiles" &&
-                              toolOptions.xyzTileExportFormat !== "pmtiles" &&
+                            {(toolOptions.xyzTileExportFormat === "gtiff" ||
+                              toolOptions.xyzTileExportFormat === "cog") &&
                               toolOptions.xyzTileStitchMosaic && (
                               <div className="flex flex-col gap-2.5 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2.5">
                                 <div className="grid grid-cols-1 gap-2">
@@ -3670,7 +3678,7 @@ export function ManualConditionsPanel({
                                   >
                                     <span className="text-xs text-sp-text-secondary whitespace-nowrap">{L.xyz.compressionLabel}</span>
                                     <SpSelect
-                                      value={toolOptions.xyzTileCompression}
+                                      value={activeCompressionValue}
                                       onChange={(val) =>
                                         updateWorkbenchToolOptions({
                                           xyzTileCompression: val as WorkbenchToolOptionsSnapshot["xyzTileCompression"],

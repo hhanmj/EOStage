@@ -4,7 +4,7 @@ import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { act, waitFor } from "@testing-library/react";
 import type { ApplicationTask } from "../../shell/api/types.ts";
-import { TaskCard } from "./DesktopDownloadDrawer.tsx";
+import { TaskCard, TaskDetailView } from "./DesktopDownloadDrawer.tsx";
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
 import { createTauriDesktopShellBridge } from "../../lib/desktopShellBridgeTauri.ts";
 import {
@@ -153,6 +153,8 @@ test("DownloadTaskRow renders live 2 Hz tile telemetry without redundant single-
   };
   await bridge.application.xyzTilesSubmitTask!(spec);
   assert.equal(invoked[0]?.cmd, "application_xyz_tiles_submit_task");
+  const submitArgs = invoked[0]?.args as Record<string, unknown>;
+  assert.ok(submitArgs.spec && submitArgs.request, "submit IPC must pass dual spec/request keys");
 
   const paused: string[] = [];
   const task = makeXyzTask({
@@ -240,6 +242,11 @@ test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired c
     allow_missing_fallback: false,
   });
   assert.equal(invoked[0]?.cmd, "application_xyz_tiles_repair_missing");
+  const repairArgs = invoked[0]?.args as Record<string, unknown>;
+  assert.equal(repairArgs.taskId, "geodata-xyz_tiles-repair-001");
+  assert.equal(repairArgs.task_id, "geodata-xyz_tiles-repair-001");
+  assert.equal(repairArgs.allowMissingFallback, false);
+  assert.equal(repairArgs.allow_missing_fallback, false);
 
   const pointDates = await bridge.application.waybackInspectPointDates!({
     lon: 114.3,
@@ -248,6 +255,9 @@ test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired c
     release_ids: [43291],
   });
   assert.equal(invoked[1]?.cmd, "application_wayback_inspect_point_dates");
+  const pointArgs = invoked[1]?.args as Record<string, unknown>;
+  assert.deepEqual(pointArgs.releaseIds, [43291]);
+  assert.deepEqual(pointArgs.release_ids, [43291]);
   assert.equal(pointDates.length, 1);
   assert.equal(pointDates[0]?.capture_date, "2026-08-15");
 
@@ -336,17 +346,59 @@ test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired c
 
   // Verify DownloadTaskRow also renders the 1-click Repair Missing Tiles button when failed with missing tiles
   const rowRepaired: string[] = [];
+  let resolveRowRepair!: () => void;
+  const rowRepairPromise = new Promise<void>((resolve) => {
+    resolveRowRepair = resolve;
+  });
   view.rerender(
     <DownloadTaskRow
       task={makeXyzTask({ task_id: task.task_id, status: "failed" })}
-      onRepairMissingTiles={() => {
+      onRepairMissingTiles={async () => {
         rowRepaired.push(task.task_id);
+        await rowRepairPromise;
       }}
     />,
   );
   await waitFor(() => {
-    assert.ok(view.getByTestId("task-repair-missing-tiles-btn"));
+    assert.ok(view.queryByTestId("task-repair-missing-tiles-btn") !== null);
   });
-  fireEvent.click(view.getByTestId("task-repair-missing-tiles-btn"));
-  assert.deepEqual(rowRepaired, [task.task_id]);
+  // Rapid double-click must fire only ONE repair call and disable the button while in-flight
+  const rowBtn = view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement;
+  fireEvent.click(rowBtn);
+  fireEvent.click(rowBtn);
+  assert.equal(rowRepaired.length, 1, "rapid double-click on DownloadTaskRow repair button must fire only once");
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, true);
+  });
+  resolveRowRepair();
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  // Verify TaskDetailView renders task-repair-missing-tiles-btn and guards against double-click races
+  const detailRepaired: string[] = [];
+  let resolveDetailRepair!: () => void;
+  const detailRepairPromise = new Promise<void>((resolve) => {
+    resolveDetailRepair = resolve;
+  });
+  view.rerender(
+    <TaskDetailView
+      task={makeXyzTask({ task_id: task.task_id, status: "failed" })}
+      onRepairMissingTiles={async () => {
+        detailRepaired.push(task.task_id);
+        await detailRepairPromise;
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("task-repair-missing-tiles-btn") !== null);
+  });
+  const detailBtn = view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement;
+  fireEvent.click(detailBtn);
+  fireEvent.click(detailBtn);
+  assert.equal(detailRepaired.length, 1, "rapid double-click on TaskDetailView repair button must fire only once");
+  resolveDetailRepair();
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
+  });
 });

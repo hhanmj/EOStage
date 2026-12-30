@@ -220,6 +220,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       limitExceededErr: string;
       gridSplitSuggestNotice: string;
       jpegLimitErr: string;
+      waybackPeriodRequiredErr: string;
+      invalidCustomHeadersErr: string;
+      zoomRangeExceededErr: string;
       zoomSupportNote: string;
       exportFormatTitle: string;
       exportFormatLabel: string;
@@ -793,6 +796,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低层级、勾选多边形裁剪，或在 GeoTIFF 中开启「大区域分幅网格 + VRT 索引」，或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
       gridSplitSuggestNotice: "提示：当前单幅 GeoTIFF 超过 500,000 张瓦片上限，建议在下方开启「大区域分幅网格 + VRT 索引」或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
       jpegLimitErr: "超出 JPEG 格式单边 65,535 px 极限（当前为 {w} × {h} px），已禁止创建任务。请缩小研究区或改选 GeoTIFF / COG / MBTiles。",
+      waybackPeriodRequiredErr: "请先在 Wayback 面板选择一个或多个有效的历史版本期次。",
+      invalidCustomHeadersErr: "自定义 HTTP 请求头无效：{error}",
+      zoomRangeExceededErr: "当前图源 {source} 仅支持 Z1–Z{maxZoom} 缩放级别，请调整已选层级后重试。",
       zoomSupportNote: "当前图源支持 Z1–Z{maxZoom}；高于上限的层级已自动禁用。若高倍率局部区域无原生切片，支持范围内的父级高清瓦片会自动回退裁剪补全。",
       exportFormatTitle: "导出栅格格式：{label}",
       exportFormatLabel: "导出栅格 / 归档格式",
@@ -1365,6 +1371,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, enable polygon clipping, enable Grid Auto-Split + VRT index for GeoTIFF, or switch to PMTiles/MBTiles (cap 2,000,000).",
       gridSplitSuggestNotice: "Tip: Single BigTIFF exceeds 500,000 tiles. Enable Grid Auto-Split + VRT index below or switch to PMTiles / MBTiles (cap 2,000,000).",
       jpegLimitErr: "Exceeds JPEG 65,535 px limit ({w} × {h} px). Narrow AOI or choose GeoTIFF/COG/MBTiles.",
+      waybackPeriodRequiredErr: "Select one or more valid Esri Wayback historical releases first.",
+      invalidCustomHeadersErr: "Invalid custom HTTP headers: {error}",
+      zoomRangeExceededErr: "Source {source} supports only Z1–Z{maxZoom}. Adjust selected zoom levels and retry.",
       zoomSupportNote: "Supports Z1–Z{maxZoom}; zooms above cap fall back or remain disabled.",
       exportFormatTitle: "Output Format: {label}",
       exportFormatLabel: "Output Raster / Archive Format",
@@ -1937,6 +1946,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか、GeoTIFF の「グリッド自動分割 + VRT」を有効にするか、PMTiles/MBTiles（上限 2,000,000 枚）に切り替えてください。",
       gridSplitSuggestNotice: "ヒント：単一 BigTIFF の上限 500,000 枚を超えています。下の「グリッド自動分割 + VRT」または PMTiles / MBTiles（上限 2,000,000 枚）をご利用ください。",
       jpegLimitErr: "JPEG の 1 辺 65,535 px 上限を超えています（{w} × {h} px）。GeoTIFF / COG / MBTiles をお選びください。",
+      waybackPeriodRequiredErr: "Wayback パネルで有効な履歴リリースを 1 つ以上選択してください。",
+      invalidCustomHeadersErr: "カスタム HTTP ヘッダが無効です：{error}",
+      zoomRangeExceededErr: "現在のソース {source} は Z1–Z{maxZoom} のみ対応しています。ズームレベルを調整して再試行してください。",
       zoomSupportNote: "最大 Z{maxZoom} まで対応。高倍率タイルが欠損する領域は上位レベルから自動補間されます。",
       exportFormatTitle: "出力形式：{label}",
       exportFormatLabel: "出力ラスタ / アーカイブ形式",

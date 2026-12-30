@@ -4766,15 +4766,19 @@ export function createTauriDesktopShellBridge(
       ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> => {
         return dependencies.invoke("application_xyz_tiles_submit_task", {
           spec,
+          request: spec,
         }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
       },
       xyzTilesRepairMissing: async (request: {
         task_id: string;
         allow_missing_fallback?: boolean | null;
       }): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> => {
+        const allowMissing = request.allow_missing_fallback ?? null;
         return dependencies.invoke("application_xyz_tiles_repair_missing", {
           taskId: request.task_id,
-          allowMissingFallback: request.allow_missing_fallback ?? null,
+          task_id: request.task_id,
+          allowMissingFallback: allowMissing,
+          allow_missing_fallback: allowMissing,
         }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
       },
       waybackInspectPointDates: async (request: {
@@ -4788,6 +4792,7 @@ export function createTauriDesktopShellBridge(
           lat: request.lat,
           zoom: request.zoom,
           releaseIds: request.release_ids,
+          release_ids: request.release_ids,
         });
         return Array.isArray(res)
           ? (res as import("./waybackLogic.ts").WaybackReleaseCaptureInfo[])

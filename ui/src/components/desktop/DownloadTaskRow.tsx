@@ -1181,6 +1181,29 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
     }
   };
+  const repairBusyRef = useRef(false);
+  const [repairBusy, setRepairBusy] = useState(false);
+  useEffect(() => {
+    repairBusyRef.current = false;
+    setRepairBusy(false);
+  }, [task.task_id]);
+  const handleRepairMissingClick = async () => {
+    if (repairBusyRef.current) return;
+    repairBusyRef.current = true;
+    setRepairBusy(true);
+    try {
+      await runAction(
+        onRepairMissingTiles ??
+          (async () => {
+            const resp = await repairMissingXyzTiles(task.task_id);
+            if (resp?.progress) seedXyzTileProgress(resp.progress);
+          }),
+      );
+    } finally {
+      repairBusyRef.current = false;
+      setRepairBusy(false);
+    }
+  };
 
   const openFolder = async (open: (task: TaskOutputRef) => void | Promise<void>) => {
     setActionError(null);
@@ -2473,17 +2496,12 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
               <button
                 type="button"
                 data-testid="task-repair-missing-tiles-btn"
+                disabled={repairBusy}
                 onClick={(e) => {
                   e.stopPropagation();
-                  void runAction(
-                    onRepairMissingTiles ??
-                      (async () => {
-                        const resp = await repairMissingXyzTiles(task.task_id);
-                        if (resp?.progress) seedXyzTileProgress(resp.progress);
-                      }),
-                  );
+                  void handleRepairMissingClick();
                 }}
-                className="sp-row-action-btn inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-accent/40 px-2 text-xs font-semibold text-sp-accent hover:bg-sp-accent/10 transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent whitespace-nowrap shrink-0"
+                className="sp-row-action-btn inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-accent/40 px-2 text-xs font-semibold text-sp-accent hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent whitespace-nowrap shrink-0"
                 aria-label={t("downloads.row.repairMissingTilesAria")}
                 title={t("downloads.row.repairMissingTilesAria")}
               >

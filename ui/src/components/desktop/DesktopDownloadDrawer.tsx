@@ -911,12 +911,19 @@ export function DesktopDownloadDrawer({
     await onHistoricalMutationAppliedRef.current?.();
   }, []);
 
+  const repairingTaskIdsRef = useRef<Set<string>>(new Set());
   const handleRepairMissingTiles = useCallback(async (taskId: string) => {
-    const resp = await repairMissingXyzTiles(taskId);
-    if (resp?.progress) {
-      seedXyzTileProgress(resp.progress);
+    if (repairingTaskIdsRef.current.has(taskId)) return;
+    repairingTaskIdsRef.current.add(taskId);
+    try {
+      const resp = await repairMissingXyzTiles(taskId);
+      if (resp?.progress) {
+        seedXyzTileProgress(resp.progress);
+      }
+      await reloadTasksRef.current();
+    } finally {
+      repairingTaskIdsRef.current.delete(taskId);
     }
-    await reloadTasksRef.current();
   }, []);
 
   const rowDispatchRef = useRef({
@@ -1249,6 +1256,7 @@ export function DesktopDownloadDrawer({
               showTimestamps={isPage}
               onOpenFolder={onOpenFolder}
               onResume={() => handleResume(selectedTaskDetail.task_id)}
+              onRepairMissingTiles={() => handleRepairMissingTiles(selectedTaskDetail.task_id)}
               onConfigureAccount={onConfigureAccount}
               onInstallRuntimeComponents={onInstallRuntimeComponents}
               newTaskPolicy={newTaskPolicy}
@@ -1848,6 +1856,8 @@ export function TaskCard({
 }: TaskCardProps) {
   const { t, locale } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
+  const repairBusyRef = useRef(false);
+  const [repairBusy, setRepairBusy] = useState(false);
   const eta = useTaskEta(task);
   const liveTileProgress = useXyzTileProgress(task.task_id);
   const tileProgressVm = useMemo(
@@ -1857,7 +1867,27 @@ export function TaskCard({
 
   useEffect(() => {
     setActionError(null);
+    repairBusyRef.current = false;
+    setRepairBusy(false);
   }, [task.task_id]);
+
+  const handleRepairClick = async () => {
+    if (repairBusyRef.current) return;
+    repairBusyRef.current = true;
+    setRepairBusy(true);
+    try {
+      await runAction(
+        onRepairMissingTiles ??
+          (async () => {
+            const resp = await repairMissingXyzTiles(task.task_id);
+            if (resp?.progress) seedXyzTileProgress(resp.progress);
+          }),
+      );
+    } finally {
+      repairBusyRef.current = false;
+      setRepairBusy(false);
+    }
+  };
 
   const runAction = async (fn?: () => void | Promise<void>) => {
     if (!fn) return;
@@ -2242,16 +2272,9 @@ export function TaskCard({
               <button
                 type="button"
                 data-testid="task-repair-missing-tiles-btn"
-                onClick={() =>
-                  void runAction(
-                    onRepairMissingTiles ??
-                      (async () => {
-                        const resp = await repairMissingXyzTiles(task.task_id);
-                        if (resp?.progress) seedXyzTileProgress(resp.progress);
-                      }),
-                  )
-                }
-                className="flex h-7 items-center gap-1 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent border border-sp-accent/40 hover:bg-sp-accent/10 transition-colors duration-fast ease-sp cursor-pointer"
+                disabled={repairBusy}
+                onClick={() => void handleRepairClick()}
+                className="flex h-7 items-center gap-1 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent border border-sp-accent/40 hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer"
                 aria-label={t("downloads.row.repairMissingTilesAria")}
                 title={t("downloads.row.repairMissingTilesAria")}
               >
@@ -2404,6 +2427,7 @@ export function TaskDetailView({
   onBack,
   onOpenFolder,
   onResume,
+  onRepairMissingTiles,
   onConfigureAccount,
   onInstallRuntimeComponents,
   onHistoricalMutationApplied,
@@ -2416,6 +2440,7 @@ export function TaskDetailView({
   onBack?: () => void;
   onOpenFolder?: (task: TaskOutputRef) => void | Promise<void>;
   onResume?: () => void | Promise<void>;
+  onRepairMissingTiles?: () => void | Promise<void>;
   onConfigureAccount?: (accountId?: AccountId) => void;
   onInstallRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
@@ -2427,6 +2452,17 @@ export function TaskDetailView({
 }) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
+  const detailRepairBusyRef = useRef(false);
+  const [detailRepairBusy, setDetailRepairBusy] = useState(false);
+  const liveDetailTileProgress = useXyzTileProgress(task.task_id);
+  const detailTileProgressVm = useMemo(
+    () => resolveTileProgressViewModel(liveDetailTileProgress, task.status),
+    [liveDetailTileProgress, task.status],
+  );
+  useEffect(() => {
+    detailRepairBusyRef.current = false;
+    setDetailRepairBusy(false);
+  }, [task.task_id]);
   const outputDir = taskOutputDir(task);
   const [techOpen, setTechOpen] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -2706,6 +2742,26 @@ export function TaskDetailView({
       await onResume();
     } catch (err: unknown) {
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
+    }
+  };
+
+  const handleDetailRepairMissingClick = async () => {
+    if (detailRepairBusyRef.current) return;
+    detailRepairBusyRef.current = true;
+    setDetailRepairBusy(true);
+    setActionError(null);
+    try {
+      if (onRepairMissingTiles) {
+        await onRepairMissingTiles();
+      } else {
+        const resp = await repairMissingXyzTiles(task.task_id);
+        if (resp?.progress) seedXyzTileProgress(resp.progress);
+      }
+    } catch (err: unknown) {
+      setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
+    } finally {
+      detailRepairBusyRef.current = false;
+      setDetailRepairBusy(false);
     }
   };
 
@@ -3768,19 +3824,43 @@ export function TaskDetailView({
           );
         })()}
 
-        {task.status === "paused" && !isGacos && onResume && (
-          <div className="pt-2 border-t border-sp-divider flex justify-end">
-            <button
-              type="button"
-              onClick={handleResumeClick}
-              className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent-strong border border-sp-line hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer"
-              aria-label={t("downloads.task.resumeTask")}
-            >
-              <Play className="h-3.5 w-3.5" />
-              <span>{t("downloads.task.resume")}</span>
-            </button>
-          </div>
-        )}
+        {(() => {
+          const showDetailResume = task.status === "paused" && !isGacos && Boolean(onResume);
+          const showDetailRepair =
+            (task.status === "paused" || task.status === "failed") &&
+            !isGacos &&
+            Boolean(detailTileProgressVm && detailTileProgressVm.failedTiles > 0);
+          if (!showDetailResume && !showDetailRepair) return null;
+          return (
+            <div className="pt-2 border-t border-sp-divider flex items-center justify-end gap-2 flex-wrap">
+              {showDetailRepair && (
+                <button
+                  type="button"
+                  data-testid="task-repair-missing-tiles-btn"
+                  disabled={detailRepairBusy}
+                  onClick={() => void handleDetailRepairMissingClick()}
+                  className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent border border-sp-accent/40 hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer"
+                  aria-label={t("downloads.row.repairMissingTilesAria")}
+                  title={t("downloads.row.repairMissingTilesAria")}
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  <span>{t("downloads.row.repairMissingTilesBtn")}</span>
+                </button>
+              )}
+              {showDetailResume && (
+                <button
+                  type="button"
+                  onClick={handleResumeClick}
+                  className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent-strong border border-sp-line hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer"
+                  aria-label={t("downloads.task.resumeTask")}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{t("downloads.task.resume")}</span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* 按任务类型定制主体内容 */}
