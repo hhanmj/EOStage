@@ -6283,23 +6283,24 @@ fn validate_agent_xyz_tile_request(
         .unwrap_or(first_token)
         .trim()
         .to_ascii_lowercase();
-    let allowed_builtin = matches!(
-        source_key.as_str(),
-        "arcgis_satellite"
-            | "arcgis_topo"
-            | "arcgis_street"
-            | "google_satellite"
-            | "google_hybrid"
-            | "google_map"
-            | "gaode_satellite"
-            | "gaode_map"
-            | "tianditu_satellite"
-            | "tianditu_vector"
-            | "osm"
-            | "opentopomap"
-            | "carto_light"
-            | "carto_dark"
-    ) || crate::xyz_tile_task::spec::scientific_basemap_url_template(&source_key).is_some();
+    let allowed_builtin =
+        matches!(
+            source_key.as_str(),
+            "arcgis_satellite"
+                | "arcgis_topo"
+                | "arcgis_street"
+                | "google_satellite"
+                | "google_hybrid"
+                | "google_map"
+                | "gaode_satellite"
+                | "gaode_map"
+                | "tianditu_satellite"
+                | "tianditu_vector"
+                | "osm"
+                | "opentopomap"
+                | "carto_light"
+                | "carto_dark"
+        ) || crate::xyz_tile_task::spec::scientific_basemap_url_template(&source_key).is_some();
     let allowed_wayback =
         crate::geodata_tools::wayback::parse_wayback_version_id(&source_key).is_some();
     if !allowed_builtin && !allowed_wayback {
