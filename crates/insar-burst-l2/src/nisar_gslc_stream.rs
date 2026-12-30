@@ -7,7 +7,7 @@
 //! (`FileSeekComplexReader`) or chunk-aligned HDF5 binary strip pipes
 //! (`Hdf5StripStreamReader`), keeping Stage 1 resident memory strictly `O(W)`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::PI as PI_F32;
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs::{self, File};
@@ -41,6 +41,10 @@ pub const MAX_STREAM_STRIP_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_STAGE1_STRIP_BYTES_PER_READER: usize = 16 * 1024 * 1024;
 /// Maximum preview edge for decimated WebMercator PNG overlays (`<= 2048 px`).
 pub const MAX_DECIMATED_PREVIEW_EDGE: usize = 2048;
+/// Strict upper bound on combined RAM for the 3 f32 preview raster slabs (LOS, phase, coherence).
+pub const PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_BYTES_PER_PIXEL_3_RASTERS: usize = 3 * std::mem::size_of::<f32>();
+const PREVIEW_STRIPE_ROWS: usize = 256;
 
 const SMOOTH_KERNEL: [f64; 5] = [0.2, 0.4, 0.6, 0.4, 0.2];
 const SMOOTH_SUM: f64 = 2.0;
@@ -1405,6 +1409,128 @@ pub fn stream_stage1_ifg_and_goldstein(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PreviewGridGeometry {
+    epsg: u32,
+    origin_x: f64,
+    origin_y: f64,
+    pixel_scale_m: [f64; 2],
+    w: usize,
+    h: usize,
+    pw: usize,
+    ph: usize,
+    west: f64,
+    lon_span: f64,
+    y_max: f64,
+    y_span: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewBandBucket {
+    min_r0: usize,
+    max_r1: usize,
+    pixels: Vec<(u16, u16)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PreviewCacheStats {
+    max_band_rows_loaded: usize,
+    max_cache_bytes: usize,
+    band_reads: usize,
+}
+
+/// Computes the strict maximum source-row slab height allowed under `max_cache_bytes`
+/// across all 3 `f32` preview rasters (LOS, phase, coherence = 12 bytes/pixel).
+///
+/// Never expands to a skewed preview row's `need_r1 - need_r0` span; bilinear sampling
+/// only requires `>= 2` adjacent source rows `(r0, r1 = r0 + 1)`.
+pub(crate) fn compute_preview_band_rows(
+    width: usize,
+    height: usize,
+    max_cache_bytes: usize,
+) -> usize {
+    if height <= 1 {
+        return height.max(1);
+    }
+    let row_bytes = width
+        .saturating_mul(PREVIEW_BYTES_PER_PIXEL_3_RASTERS)
+        .max(1);
+    let budget_rows = max_cache_bytes / row_bytes;
+    budget_rows.max(2).min(height)
+}
+
+#[inline]
+fn preview_pixel_bilinear_coord(
+    geom: &PreviewGridGeometry,
+    lat: f64,
+    px: usize,
+) -> Option<BilinearCoord> {
+    let lon = geom.west + ((px as f64) + 0.5) / (geom.pw as f64) * geom.lon_span;
+    let (e, n_m) = wgs84_to_utm(geom.epsg, lat, lon).ok()?;
+    let max_c = (geom.w.saturating_sub(1)) as f64;
+    let max_r = (geom.h.saturating_sub(1)) as f64;
+    let fc = (e - geom.origin_x) / geom.pixel_scale_m[0] - 0.5;
+    let fr = (geom.origin_y - n_m) / geom.pixel_scale_m[1] - 0.5;
+    if fc < 0.0 || fr < 0.0 || fc > max_c || fr > max_r {
+        return None;
+    }
+    let c0 = (fc.floor() as usize).min(geom.w - 1);
+    let r0 = (fr.floor() as usize).min(geom.h - 1);
+    let c1 = (c0 + 1).min(geom.w - 1);
+    let r1 = (r0 + 1).min(geom.h - 1);
+    let tx = (fc - c0 as f64).clamp(0.0, 1.0);
+    let ty = (fr - r0 as f64).clamp(0.0, 1.0);
+    let wt = [
+        (1.0 - tx) * (1.0 - ty),
+        tx * (1.0 - ty),
+        (1.0 - tx) * ty,
+        tx * ty,
+    ];
+    Some(BilinearCoord { r0, r1, c0, c1, wt })
+}
+
+/// Buckets preview pixels in `py0..py1` by source-row band of height `<= band_rows` so
+/// every loaded GeoTIFF window stays strictly within the cache budget even under extreme
+/// high-latitude UTM->WebMercator projection skew.
+fn plan_preview_stripe_bands(
+    geom: &PreviewGridGeometry,
+    py0: usize,
+    py1: usize,
+    band_rows: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f64>, BTreeMap<usize, PreviewBandBucket>), BurstL2Error> {
+    let band_step = if geom.h <= band_rows {
+        geom.h.max(1)
+    } else {
+        (band_rows - 1).max(1)
+    };
+    let mut lats = Vec::with_capacity(py1.saturating_sub(py0));
+    let mut buckets: BTreeMap<usize, PreviewBandBucket> = BTreeMap::new();
+    for py in py0..py1 {
+        if py % 32 == 0 {
+            check_cancelled(cancel)?;
+        }
+        let ym = geom.y_max - ((py as f64) + 0.5) / (geom.ph as f64) * geom.y_span;
+        let lat = (2.0 * ym.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees();
+        lats.push(lat);
+        for px in 0..geom.pw {
+            let Some(coord) = preview_pixel_bilinear_coord(geom, lat, px) else {
+                continue;
+            };
+            let b = coord.r0 / band_step;
+            let entry = buckets.entry(b).or_insert_with(|| PreviewBandBucket {
+                min_r0: coord.r0,
+                max_r1: coord.r1,
+                pixels: Vec::new(),
+            });
+            entry.min_r0 = entry.min_r0.min(coord.r0);
+            entry.max_r1 = entry.max_r1.max(coord.r1);
+            entry.pixels.push((py as u16, px as u16));
+        }
+    }
+    Ok((lats, buckets))
+}
+
 /// Renders decimated (`<= 2048 px` max edge) transparent WebMercator RGBA PNG overlays
 /// (`los_displacement_map_3857.png`, `wrapped_phase_map_3857.png`, `coherence_map_3857.png`)
 /// directly from on-disk UTM GeoTIFF/BigTIFF rasters without allocating any full-resolution
@@ -1423,6 +1549,38 @@ pub fn write_decimated_utm_mercator_pngs(
     los_clip_abs_mm: f64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), BurstL2Error> {
+    let _ = write_decimated_utm_mercator_pngs_with_budget(
+        out_dir,
+        epsg,
+        origin_x,
+        origin_y,
+        pixel_scale_m,
+        wgs84_bbox,
+        los_utm_tif,
+        phase_utm_tif,
+        coh_utm_tif,
+        los_clip_abs_mm,
+        PREVIEW_CACHE_MAX_BYTES,
+        cancel,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_decimated_utm_mercator_pngs_with_budget(
+    out_dir: &Path,
+    epsg: u32,
+    origin_x: f64,
+    origin_y: f64,
+    pixel_scale_m: [f64; 2],
+    wgs84_bbox: [f64; 4],
+    los_utm_tif: &Path,
+    phase_utm_tif: &Path,
+    coh_utm_tif: &Path,
+    los_clip_abs_mm: f64,
+    max_cache_bytes: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<PreviewCacheStats, BurstL2Error> {
     let mut r_los = ProjectedGeoTiffReader::open(los_utm_tif)?;
     let mut r_phase = ProjectedGeoTiffReader::open(phase_utm_tif)?;
     let mut r_coh = ProjectedGeoTiffReader::open(coh_utm_tif)?;
@@ -1439,8 +1597,20 @@ pub fn write_decimated_utm_mercator_pngs(
     let y_max = mercator_y(north);
     let y_span = (y_max - y_min).max(1e-12);
     let lon_span = (east - west).max(1e-12);
-    let max_c = (w.saturating_sub(1)) as f64;
-    let max_r = (h.saturating_sub(1)) as f64;
+    let geom = PreviewGridGeometry {
+        epsg,
+        origin_x,
+        origin_y,
+        pixel_scale_m,
+        w,
+        h,
+        pw,
+        ph,
+        west,
+        lon_span,
+        y_max,
+        y_span,
+    };
 
     let bound = if los_clip_abs_mm.is_finite() && los_clip_abs_mm > 1e-6 {
         los_clip_abs_mm
@@ -1453,109 +1623,92 @@ pub fn write_decimated_utm_mercator_pngs(
     let mut rgba_phase = vec![0u8; pw * ph * 4];
     let mut rgba_coh = vec![0u8; pw * ph * 4];
 
-    // Bounded sliding row window cache (reads only the small band of UTM rows needed per preview row).
+    let band_rows = compute_preview_band_rows(w, h, max_cache_bytes);
     let mut cache_r0 = usize::MAX;
     let mut cache_r1 = 0usize;
     let mut cache_los: Vec<f32> = Vec::new();
     let mut cache_phase: Vec<f32> = Vec::new();
     let mut cache_coh: Vec<f32> = Vec::new();
-    let mut coords: Vec<Option<BilinearCoord>> = Vec::with_capacity(pw);
+    let mut stats = PreviewCacheStats::default();
 
-    for py in 0..ph {
-        if py % 32 == 0 {
+    let mut py0 = 0usize;
+    while py0 < ph {
+        let py1 = (py0 + PREVIEW_STRIPE_ROWS).min(ph);
+        let (lats, buckets) = plan_preview_stripe_bands(&geom, py0, py1, band_rows, cancel)?;
+
+        for bucket in buckets.into_values() {
             check_cancelled(cancel)?;
-        }
-        let ym = y_max - ((py as f64) + 0.5) / (ph as f64) * y_span;
-        let lat = (2.0 * ym.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees();
-
-        coords.clear();
-        let mut need_r0 = usize::MAX;
-        let mut need_r1 = 0usize;
-        for px in 0..pw {
-            let lon = west + ((px as f64) + 0.5) / (pw as f64) * lon_span;
-            let Ok((e, n_m)) = wgs84_to_utm(epsg, lat, lon) else {
-                coords.push(None);
-                continue;
-            };
-            let fc = (e - origin_x) / pixel_scale_m[0] - 0.5;
-            let fr = (origin_y - n_m) / pixel_scale_m[1] - 0.5;
-            if fc < 0.0 || fr < 0.0 || fc > max_c || fr > max_r {
-                coords.push(None);
+            let load_r0 = bucket.min_r0;
+            let load_r1 = (bucket.max_r1 + 1).min(h);
+            if load_r0 >= load_r1 {
                 continue;
             }
-            let c0 = (fc.floor() as usize).min(w - 1);
-            let r0 = (fr.floor() as usize).min(h - 1);
-            let c1 = (c0 + 1).min(w - 1);
-            let r1 = (r0 + 1).min(h - 1);
-            let tx = (fc - c0 as f64).clamp(0.0, 1.0);
-            let ty = (fr - r0 as f64).clamp(0.0, 1.0);
-            let wt = [
-                (1.0 - tx) * (1.0 - ty),
-                tx * (1.0 - ty),
-                (1.0 - tx) * ty,
-                tx * ty,
-            ];
-            need_r0 = need_r0.min(r0);
-            need_r1 = need_r1.max(r1 + 1);
-            coords.push(Some(BilinearCoord { r0, r1, c0, c1, wt }));
-        }
-
-        if need_r0 >= need_r1 {
-            continue;
-        }
-        // Load a bounded window covering [need_r0..need_r1); if a single preview row spans a huge
-        // range (extreme polar skew), clamp strip reload safely to exact needed rows.
-        if need_r0 < cache_r0 || need_r1 > cache_r1 {
-            let extra = 64usize;
-            let load_r0 = need_r0;
-            let load_r1 = (need_r1 + extra).min(h);
-            // Cap cache size to <= 32 MiB across the 3 rasters (~2.6M pixels).
-            let max_rows = (2_600_000 / w.max(1)).max(need_r1 - need_r0).max(2);
-            let load_r1 = load_r1.min((load_r0 + max_rows).min(h)).max(need_r1);
-            cache_los = r_los.read_f32_window(load_r0, load_r1, 0, w)?;
-            cache_phase = r_phase.read_f32_window(load_r0, load_r1, 0, w)?;
-            cache_coh = r_coh.read_f32_window(load_r0, load_r1, 0, w)?;
-            cache_r0 = load_r0;
-            cache_r1 = load_r1;
-        }
-
-        for (px, entry) in coords.iter().enumerate() {
-            let Some(&BilinearCoord { r0, r1, c0, c1, wt }) = entry.as_ref() else {
-                continue;
-            };
-            let lr0 = r0 - cache_r0;
-            let lr1 = r1 - cache_r0;
-            let idx = (py * pw + px) * 4;
-
-            let v_los = bilinear_scalar_local(&cache_los, w, lr0, lr1, c0, c1, wt);
-            if v_los.is_finite() {
-                let u = los_stretch.normalize(f64::from(v_los));
-                let [r, g, b] = insar_colormap::sample_rgb("roma", u);
-                rgba_los[idx] = r;
-                rgba_los[idx + 1] = g;
-                rgba_los[idx + 2] = b;
-                rgba_los[idx + 3] = 255;
+            if load_r0 < cache_r0 || load_r1 > cache_r1 {
+                // Release old slabs before reading the new band so peak slab RAM never doubles.
+                cache_los.clear();
+                cache_los.shrink_to_fit();
+                cache_phase.clear();
+                cache_phase.shrink_to_fit();
+                cache_coh.clear();
+                cache_coh.shrink_to_fit();
+                cache_los = r_los.read_f32_window(load_r0, load_r1, 0, w)?;
+                cache_phase = r_phase.read_f32_window(load_r0, load_r1, 0, w)?;
+                cache_coh = r_coh.read_f32_window(load_r0, load_r1, 0, w)?;
+                cache_r0 = load_r0;
+                cache_r1 = load_r1;
+                let n_rows = load_r1 - load_r0;
+                stats.max_band_rows_loaded = stats.max_band_rows_loaded.max(n_rows);
+                stats.max_cache_bytes = stats.max_cache_bytes.max(
+                    n_rows
+                        .saturating_mul(w)
+                        .saturating_mul(PREVIEW_BYTES_PER_PIXEL_3_RASTERS),
+                );
+                stats.band_reads += 1;
             }
 
-            let v_phase = bilinear_phase_local(&cache_phase, w, lr0, lr1, c0, c1, wt);
-            if v_phase.is_finite() {
-                let t = ((v_phase + PI_F32) / (2.0 * PI_F32)).rem_euclid(1.0);
-                let [r, g, b] = twilight_shifted_rgb(t);
-                rgba_phase[idx] = r;
-                rgba_phase[idx + 1] = g;
-                rgba_phase[idx + 2] = b;
-                rgba_phase[idx + 3] = 255;
-            }
+            for (py_u16, px_u16) in bucket.pixels {
+                let py = py_u16 as usize;
+                let px = px_u16 as usize;
+                let Some(BilinearCoord { r0, r1, c0, c1, wt }) =
+                    preview_pixel_bilinear_coord(&geom, lats[py - py0], px)
+                else {
+                    continue;
+                };
+                let lr0 = r0 - cache_r0;
+                let lr1 = r1 - cache_r0;
+                let idx = (py * pw + px) * 4;
 
-            let v_coh = bilinear_scalar_local(&cache_coh, w, lr0, lr1, c0, c1, wt);
-            if v_coh.is_finite() {
-                let [r, g, b] = oslo_rgb(v_coh.clamp(0.0, 1.0));
-                rgba_coh[idx] = r;
-                rgba_coh[idx + 1] = g;
-                rgba_coh[idx + 2] = b;
-                rgba_coh[idx + 3] = 255;
+                let v_los = bilinear_scalar_local(&cache_los, w, lr0, lr1, c0, c1, wt);
+                if v_los.is_finite() {
+                    let u = los_stretch.normalize(f64::from(v_los));
+                    let [r, g, b] = insar_colormap::sample_rgb("roma", u);
+                    rgba_los[idx] = r;
+                    rgba_los[idx + 1] = g;
+                    rgba_los[idx + 2] = b;
+                    rgba_los[idx + 3] = 255;
+                }
+
+                let v_phase = bilinear_phase_local(&cache_phase, w, lr0, lr1, c0, c1, wt);
+                if v_phase.is_finite() {
+                    let t = ((v_phase + PI_F32) / (2.0 * PI_F32)).rem_euclid(1.0);
+                    let [r, g, b] = twilight_shifted_rgb(t);
+                    rgba_phase[idx] = r;
+                    rgba_phase[idx + 1] = g;
+                    rgba_phase[idx + 2] = b;
+                    rgba_phase[idx + 3] = 255;
+                }
+
+                let v_coh = bilinear_scalar_local(&cache_coh, w, lr0, lr1, c0, c1, wt);
+                if v_coh.is_finite() {
+                    let [r, g, b] = oslo_rgb(v_coh.clamp(0.0, 1.0));
+                    rgba_coh[idx] = r;
+                    rgba_coh[idx + 1] = g;
+                    rgba_coh[idx + 2] = b;
+                    rgba_coh[idx + 3] = 255;
+                }
             }
         }
+        py0 = py1;
     }
 
     encode_rgba_png(
@@ -1571,7 +1724,7 @@ pub fn write_decimated_utm_mercator_pngs(
         &rgba_phase,
     )?;
     encode_rgba_png(&out_dir.join("coherence_map_3857.png"), pw, ph, &rgba_coh)?;
-    Ok(())
+    Ok(stats)
 }
 
 fn bilinear_scalar_local(
@@ -1941,6 +2094,186 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("NISAR_GSLC_CRS_MISMATCH"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preview_cache_enforces_32mib_budget_on_skewed_40k_epsg32633_and_matches_unbounded_pixels() {
+        use crate::nisar_gslc::compute_utm_wgs84_bbox;
+        use crate::tiff_out::write_projected_float32_geotiff;
+
+        // Part 1: High-latitude 40,000 x 40,000 EPSG:32633 scene (10 m spacing, east of central
+        // meridian at ~68N-71N) where a single WebMercator preview row spans >1,000 UTM source rows
+        // (~600+ MiB if uncapped).
+        let (w_big, h_big) = (40_000usize, 40_000usize);
+        let (epsg, ox, oy, dx, dy) = (32633u32, 500_000.0f64, 7_900_000.0f64, 10.0f64, 10.0f64);
+        let bbox_big = compute_utm_wgs84_bbox(
+            epsg,
+            ox,
+            ox + (w_big as f64) * dx,
+            oy,
+            oy - (h_big as f64) * dy,
+        )
+        .unwrap();
+        let (pw_big, ph_big) = overlay_dims(w_big, h_big, MAX_DECIMATED_PREVIEW_EDGE);
+        let y_min = mercator_y(bbox_big[1]);
+        let y_max = mercator_y(bbox_big[3]);
+        let geom_big = PreviewGridGeometry {
+            epsg,
+            origin_x: ox,
+            origin_y: oy,
+            pixel_scale_m: [dx, dy],
+            w: w_big,
+            h: h_big,
+            pw: pw_big,
+            ph: ph_big,
+            west: bbox_big[0],
+            lon_span: (bbox_big[2] - bbox_big[0]).max(1e-12),
+            y_max,
+            y_span: (y_max - y_min).max(1e-12),
+        };
+        // Confirm real single-row projection skew exceeds 1,000 source rows on a middle preview row.
+        let mid_py = ph_big / 2;
+        let ym = geom_big.y_max - ((mid_py as f64) + 0.5) / (ph_big as f64) * geom_big.y_span;
+        let lat = (2.0 * ym.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees();
+        let (mut raw_r0, mut raw_r1) = (usize::MAX, 0usize);
+        for px in 0..pw_big {
+            if let Some(c) = preview_pixel_bilinear_coord(&geom_big, lat, px) {
+                raw_r0 = raw_r0.min(c.r0);
+                raw_r1 = raw_r1.max(c.r1 + 1);
+            }
+        }
+        let single_row_skew = raw_r1.saturating_sub(raw_r0);
+        assert!(
+            single_row_skew > 1_000,
+            "expected >1000-row UTM->WebMercator skew at 40k EPSG:32633, got {single_row_skew}"
+        );
+
+        let band_rows = compute_preview_band_rows(w_big, h_big, PREVIEW_CACHE_MAX_BYTES);
+        assert_eq!(band_rows, 69);
+        assert!(
+            band_rows * w_big * PREVIEW_BYTES_PER_PIXEL_3_RASTERS <= PREVIEW_CACHE_MAX_BYTES,
+            "band_rows must stay strictly within 32 MiB cache budget"
+        );
+        let (_lats, buckets) =
+            plan_preview_stripe_bands(&geom_big, mid_py, mid_py + 4, band_rows, None).unwrap();
+        assert!(
+            buckets.len() > 10,
+            "skewed 40k preview rows must be split across multiple bounded bands"
+        );
+        for bucket in buckets.values() {
+            let span = (bucket.max_r1 + 1) - bucket.min_r0;
+            assert!(
+                span <= band_rows,
+                "band span {span} exceeded strict cap {band_rows}"
+            );
+            assert!(
+                span * w_big * PREVIEW_BYTES_PER_PIXEL_3_RASTERS <= PREVIEW_CACHE_MAX_BYTES,
+                "band slab exceeded 32 MiB cache budget"
+            );
+        }
+
+        // Part 2: End-to-end GeoTIFF preview rendering on a skewed high-latitude EPSG:32633
+        // raster with tight cache budget (band_rows = 3 < single-row skew) vs unbounded full read
+        // MUST produce byte-for-byte identical PNGs for all 3 overlays.
+        let tmp = std::env::temp_dir().join(format!(
+            "insar_preview_skew_parity_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let (w, h) = (160usize, 160usize);
+        let (sx, sy) = (2_500.0f64, 2_500.0f64); // 400 km x 400 km at ~68N-71N
+        let bbox = compute_utm_wgs84_bbox(epsg, ox, ox + (w as f64) * sx, oy, oy - (h as f64) * sy)
+            .unwrap();
+        let mut los = vec![0.0f32; w * h];
+        let mut phs = vec![0.0f32; w * h];
+        let mut coh = vec![0.0f32; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                if r == 7 && c == 11 {
+                    los[idx] = f32::NAN;
+                    phs[idx] = f32::NAN;
+                    coh[idx] = f32::NAN;
+                } else {
+                    los[idx] = ((r as f32) * 0.15 - (c as f32) * 0.12) * 2.5;
+                    let ang = (r as f32) * 0.09 + (c as f32) * 0.07;
+                    phs[idx] = ang.sin().atan2(ang.cos());
+                    coh[idx] = (0.1 + 0.85 * ((r + c) as f32) / ((w + h) as f32)).clamp(0.0, 1.0);
+                }
+            }
+        }
+        let los_tif = tmp.join("los.tif");
+        let phs_tif = tmp.join("phase.tif");
+        let coh_tif = tmp.join("coh.tif");
+        write_projected_float32_geotiff(&los_tif, w, h, &los, epsg, ox, oy, sx, sy).unwrap();
+        write_projected_float32_geotiff(&phs_tif, w, h, &phs, epsg, ox, oy, sx, sy).unwrap();
+        write_projected_float32_geotiff(&coh_tif, w, h, &coh, epsg, ox, oy, sx, sy).unwrap();
+
+        let dir_tight = tmp.join("out_tight");
+        let dir_full = tmp.join("out_full");
+        fs::create_dir_all(&dir_tight).unwrap();
+        fs::create_dir_all(&dir_full).unwrap();
+
+        let tight_budget = 3 * w * PREVIEW_BYTES_PER_PIXEL_3_RASTERS;
+        let stats_tight = write_decimated_utm_mercator_pngs_with_budget(
+            &dir_tight,
+            epsg,
+            ox,
+            oy,
+            [sx, sy],
+            bbox,
+            &los_tif,
+            &phs_tif,
+            &coh_tif,
+            25.0,
+            tight_budget,
+            None,
+        )
+        .unwrap();
+        let stats_full = write_decimated_utm_mercator_pngs_with_budget(
+            &dir_full,
+            epsg,
+            ox,
+            oy,
+            [sx, sy],
+            bbox,
+            &los_tif,
+            &phs_tif,
+            &coh_tif,
+            25.0,
+            usize::MAX,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            stats_tight.max_band_rows_loaded <= 3,
+            "tight budget loaded {} rows > 3",
+            stats_tight.max_band_rows_loaded
+        );
+        assert!(
+            stats_tight.max_cache_bytes <= tight_budget,
+            "tight budget {} exceeded cap {tight_budget}",
+            stats_tight.max_cache_bytes
+        );
+        assert!(stats_tight.band_reads > 10);
+        assert_eq!(stats_full.band_reads, 1);
+
+        for name in [
+            "los_displacement_map_3857.png",
+            "wrapped_phase_map_3857.png",
+            "coherence_map_3857.png",
+        ] {
+            let a = fs::read(dir_tight.join(name)).unwrap();
+            let b = fs::read(dir_full.join(name)).unwrap();
+            assert_eq!(a, b, "pixel-identical PNG mismatch for {name}");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -759,6 +759,7 @@ fn compute_sbas_signature(
     p: &ValidatedRunParams,
     max_dt: f64,
     k_nearest: usize,
+    effective_streaming: bool,
 ) -> String {
     let mut entries: Vec<String> = h5s
         .iter()
@@ -781,7 +782,7 @@ fn compute_sbas_signature(
         .collect();
     entries.sort();
     let mut hasher = Sha256::new();
-    hasher.update(b"eostage-nisar-gslc-sbas-sig-v1|");
+    hasher.update(b"eostage-nisar-gslc-sbas-sig-v2|");
     for e in &entries {
         hasher.update(e.as_bytes());
         hasher.update(b";");
@@ -790,8 +791,24 @@ fn compute_sbas_signature(
         .aoi_bbox
         .map(|[w, s, e, n]| format!("{w:.6},{s:.6},{e:.6},{n:.6}"))
         .unwrap_or_else(|| "none".to_owned());
+    let tiled_str = if effective_streaming {
+        let mut tc = p.tiled_unwrap.clone();
+        tc.unwrap = p.unwrap;
+        tc.resume_skip_valid = true;
+        tc.ram_budget_mb = insar_burst_l2::tiled_unwrap::DEFAULT_RAM_BUDGET_MB;
+        serde_json::to_string(&tc).unwrap_or_else(|_| {
+            format!(
+                "{}x{}|{}",
+                tc.tile_size,
+                tc.tile_overlap,
+                tc.backend.as_str()
+            )
+        })
+    } else {
+        "none".to_owned()
+    };
     let params = format!(
-        "f={}|pol={}|aoi={aoi_str}|ml={}x{}|g={}|u={}|coh={:.6}|dt={:.6}|k={k_nearest}|st={:?}|t={}x{}|b={}",
+        "f={}|pol={}|aoi={aoi_str}|ml={}x{}|g={}|u={}|coh={:.6}|dt={:.6}|k={k_nearest}|st={effective_streaming}|tiled={tiled_str}",
         p.freq,
         p.pol,
         p.ml_x,
@@ -800,10 +817,6 @@ fn compute_sbas_signature(
         p.unwrap.method.as_str(),
         p.unwrap.coherence_threshold,
         max_dt,
-        p.streaming_mode,
-        p.tiled_unwrap.tile_size,
-        p.tiled_unwrap.tile_overlap,
-        p.tiled_unwrap.backend.as_str(),
     );
     hasher.update(params.as_bytes());
     hasher
@@ -2088,7 +2101,6 @@ pub async fn run_nisar_gslc_sbas(
             ));
         }
         let resume = request.resume_skip_valid.unwrap_or(true);
-        let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest);
         let rt = JobRuntime::open(&proj, &data_dir, &common, "sbas")?;
         let ctx = rt.ctx(&p);
         let mut inspected = Vec::with_capacity(h5s.len());
@@ -2109,6 +2121,7 @@ pub async fn run_nisar_gslc_sbas(
             inspected.push((h5.clone(), info, secs));
         }
         let use_streaming = p.streaming_mode.unwrap_or(false) || any_exceeds_64m;
+        let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest, use_streaming);
         let slug = format!("nisar_gslc_sbas_{}_{}", p.freq, p.pol);
         let out_dir = rt.out_dir(&slug)?;
         let effective_resume = prepare_sbas_output_dir(&out_dir, &sig, resume)?;
@@ -3227,6 +3240,51 @@ time.sleep(60)
         assert!(
             !out_dir.exists(),
             "orphaned timestamped out_dir with .tile_checkpoints must be removed on non-cancel error"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sbas_signature_tracks_effective_streaming_and_full_tiled_unwrap_config() {
+        let base = temp_test_dir("sbas_sig_tiled");
+        let h5_a = base.join("a.h5");
+        let h5_b = base.join("b.h5");
+        fs::write(&h5_a, b"h5a").expect("w a");
+        fs::write(&h5_b, b"h5b").expect("w b");
+        let h5s = [h5_a, h5_b];
+
+        let mut p = ValidatedRunParams {
+            freq: "A",
+            pol: "HH",
+            aoi_bbox: None,
+            ml_x: 2,
+            ml_y: 2,
+            goldstein: GoldsteinConfig::default(),
+            unwrap: UnwrapConfig::default(),
+            streaming_mode: None,
+            tiled_unwrap: TiledUnwrapConfig::default(),
+        };
+        let sig_mono = compute_sbas_signature(&h5s, &p, 36.0, 3, false);
+        let sig_stream = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_mono, sig_stream,
+            "effective_streaming flip must change SBAS signature"
+        );
+
+        p.tiled_unwrap.seam_coherence_min = 0.55;
+        let sig_seam = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_stream, sig_seam,
+            "seam_coherence_min change must change SBAS signature"
+        );
+
+        p.tiled_unwrap.seam_coherence_min = TiledUnwrapConfig::default().seam_coherence_min;
+        p.tiled_unwrap.tile_size = 1024;
+        let sig_tile = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_stream, sig_tile,
+            "tile_size change must change SBAS signature"
         );
 
         let _ = fs::remove_dir_all(&base);

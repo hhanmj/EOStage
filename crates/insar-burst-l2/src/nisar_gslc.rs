@@ -2064,7 +2064,7 @@ fn mintpy_stem(m: &GslcGridMeta, s: &GslcGridMeta, dt: f64) -> Result<String, Bu
 
 /// Strictly read-only preflight planning for a NISAR L2 GSLC SBAS stack.
 pub fn preflight_nisar_gslc_sbas(req: &NisarGslcSbasRequest) -> Res<NisarGslcSbasPlan> {
-    Ok(build_sbas_plan(req)?.1)
+    Ok(build_sbas_plan_impl(req, false)?.1)
 }
 
 /// Runs multi-pair NISAR L2 GSLC SBAS interferometry with deterministic resume-skip support.
@@ -2165,6 +2165,28 @@ pub fn write_atomic_file_synced(path: &Path, bytes: &[u8]) -> Res {
     write_atomic_file(path, bytes)
 }
 
+fn format_effective_sbas_mode_sig(
+    streaming_mode: bool,
+    tiled_unwrap: Option<&TiledUnwrapConfig>,
+    unwrap: UnwrapConfig,
+) -> Res<String> {
+    let effective_streaming = streaming_mode || tiled_unwrap.is_some();
+    if !effective_streaming {
+        return Ok("stream=false|tiled=none".to_owned());
+    }
+    let mut tc = tiled_unwrap.cloned().unwrap_or_else(|| TiledUnwrapConfig {
+        unwrap,
+        ..Default::default()
+    });
+    tc.unwrap = unwrap;
+    // `resume_skip_valid` and `ram_budget_mb` do not alter mathematical outputs.
+    tc.resume_skip_valid = true;
+    tc.ram_budget_mb = crate::tiled_unwrap::DEFAULT_RAM_BUDGET_MB;
+    let cfg_json = serde_json::to_string(&tc)
+        .map_err(|e| inv(format!("serialize tiled_unwrap config: {e}")))?;
+    Ok(format!("stream=true|tiled={cfg_json}"))
+}
+
 /// Runs multi-pair NISAR L2 GSLC SBAS interferometry with cooperative cancellation.
 pub fn run_nisar_gslc_sbas_cancellable(
     req: &NisarGslcSbasRequest,
@@ -2179,7 +2201,7 @@ pub fn run_nisar_gslc_sbas_cancellable(
         .flat_map(|ep| [ep.meta_json.as_path(), ep.complex_bin.as_path()])
         .collect();
     check_safe_output_dir(&req.output_dir, &input_paths, req.overwrite, true)?;
-    let (epochs, plan) = build_sbas_plan(req)?;
+    let (epochs, plan) = build_sbas_plan_impl(req, true)?;
     check_cancelled(cancel)?;
     fs::create_dir_all(&req.output_dir).map_err(ioe("create SBAS dir"))?;
     let mp_root = req.output_dir.join("mintpy_ready");
@@ -2199,8 +2221,10 @@ pub fn run_nisar_gslc_sbas_cancellable(
         req.export_mintpy_compat,
     );
     let g = plan.global_overlap;
+    let mode_sig =
+        format_effective_sbas_mode_sig(req.streaming_mode, req.tiled_unwrap.as_ref(), req.unwrap)?;
     let base_cfg = format!(
-        "{mx}x{my}|{cw:?}|{:?}|{:?}|{mp_on}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}",
+        "{mx}x{my}|{cw:?}|{:?}|{:?}|{mp_on}|{mode_sig}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}",
         req.goldstein,
         req.unwrap,
         g.epsg,
@@ -2425,7 +2449,10 @@ fn canonical_epoch_meta_sha256(raw_meta: &str) -> Res<String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGslcSbasPlan)> {
+fn build_sbas_plan_impl(
+    req: &NisarGslcSbasRequest,
+    hash_bins: bool,
+) -> Res<(Vec<SortedEpoch>, NisarGslcSbasPlan)> {
     let dt_max = req.max_temporal_baseline_days;
     let ok = req.epochs.len() >= 2
         && req.multilook_x > 0
@@ -2439,33 +2466,51 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
     validate_coherence_window(req.coherence_window)?;
     req.goldstein.validate()?;
     req.unwrap.validate()?;
+    let use_stream = req.streaming_mode || req.tiled_unwrap.is_some();
+    if let Some(ref tc) = req.tiled_unwrap {
+        tc.validate()?;
+    }
     let mut loaded = Vec::with_capacity(req.epochs.len());
     for ep in &req.epochs {
         let raw_meta =
             read_bounded_regular_file_string(&ep.meta_json, "GSLC meta JSON", MAX_GSLC_JSON_BYTES)?;
         let m: GslcGridMeta =
             serde_json::from_str(&raw_meta).map_err(|e| inv(format!("parse GSLC meta: {e}")))?;
-        let n = checked_pixels(m.width, m.height, "SBAS epoch")?;
-        let exp = n
-            .checked_mul(8)
-            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("SBAS epoch bytes".into()))?;
-        let bin_len = validate_complex_bin_file(&ep.complex_bin, exp as u64, "epoch complex_bin")?;
-        let bin_art = compute_file_artifact(&ep.complex_bin, "complex_bin")?;
-        if bin_art.bytes != bin_len {
-            return Err(inv(format!(
-                "epoch complex_bin '{}' size changed during hashing (expected {bin_len}, got {})",
-                ep.complex_bin.display(),
-                bin_art.bytes
-            )));
-        }
-        let meta_sha = canonical_epoch_meta_sha256(&raw_meta)?;
-        let epoch_fp = format!("{meta_sha}:{}", bin_art.sha256);
+        let exp_bytes: u64 = if use_stream {
+            if m.width == 0 || m.height == 0 {
+                return Err(inv("SBAS epoch dimensions must be non-zero"));
+            }
+            (m.width as u64)
+                .checked_mul(m.height as u64)
+                .and_then(|n| n.checked_mul(8))
+                .ok_or_else(|| BurstL2Error::ArithmeticOverflow("SBAS epoch bytes".into()))?
+        } else {
+            checked_pixels(m.width, m.height, "SBAS epoch")?
+                .checked_mul(8)
+                .ok_or_else(|| BurstL2Error::ArithmeticOverflow("SBAS epoch bytes".into()))?
+                as u64
+        };
+        let bin_len = validate_complex_bin_file(&ep.complex_bin, exp_bytes, "epoch complex_bin")?;
+        let epoch_fp = if hash_bins {
+            let bin_art = compute_file_artifact(&ep.complex_bin, "complex_bin")?;
+            if bin_art.bytes != bin_len {
+                return Err(inv(format!(
+                    "epoch complex_bin '{}' size changed during hashing (expected {bin_len}, got {})",
+                    ep.complex_bin.display(),
+                    bin_art.bytes
+                )));
+            }
+            let meta_sha = canonical_epoch_meta_sha256(&raw_meta)?;
+            format!("{meta_sha}:{}", bin_art.sha256)
+        } else {
+            String::new()
+        };
         let (date, _, secs, _) = parse_iso8601_utc(&m.acq_time_utc)?;
         loaded.push((ep.clone(), m, secs, date, bin_len, epoch_fp));
     }
     loaded.sort_by_key(|e| e.2);
     for ep in loaded.iter().skip(1) {
-        validate_gslc_grid_pair(&loaded[0].1, &ep.1)?;
+        validate_gslc_grid_pair_impl(&loaded[0].1, &ep.1, !use_stream)?;
     }
     let global_overlap = compute_global_overlap_window(&loaded, req.multilook_x, req.multilook_y)?;
     let mut pairs = Vec::new();
@@ -2475,7 +2520,7 @@ fn build_sbas_plan(req: &NisarGslcSbasRequest) -> Res<(Vec<SortedEpoch>, NisarGs
         for j in (i + 1)..loaded.len() {
             let dt = (loaded[j].2 - loaded[i].2) as f64 / 86_400.0;
             if conn < req.k_nearest && dt > 0.0 && dt <= dt_max {
-                validate_gslc_grid_pair(&loaded[i].1, &loaded[j].1)?;
+                validate_gslc_grid_pair_impl(&loaded[i].1, &loaded[j].1, !use_stream)?;
                 let pair_stem = mintpy_stem(&loaded[i].1, &loaded[j].1, dt)?;
                 if !seen_stems.insert(pair_stem.clone()) {
                     return Err(inv(format!(
@@ -2635,7 +2680,13 @@ fn wrap_lon_180(lon_deg: f64) -> f64 {
 /// Computes continuous WGS84 `[west, south, east, north]` bounds for a UTM rectangle,
 /// unwrapping across the antimeridian relative to the zone central meridian and sampling
 /// the `E = 500,000 m` central-meridian arch whenever the frame straddles it.
-fn compute_utm_wgs84_bbox(epsg: u32, x0: f64, x1: f64, y_top: f64, y_bot: f64) -> Res<[f64; 4]> {
+pub(crate) fn compute_utm_wgs84_bbox(
+    epsg: u32,
+    x0: f64,
+    x1: f64,
+    y_top: f64,
+    y_bot: f64,
+) -> Res<[f64; 4]> {
     let zone = match epsg {
         32_601..=32_660 => (epsg - 32_600) as i32,
         32_701..=32_760 => (epsg - 32_700) as i32,
@@ -4073,5 +4124,165 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbas_resume_invalidates_when_streaming_mode_or_tiled_config_changes() {
+        let d = tmp_dir("sbas_stream_fp");
+        let (w, h) = (64usize, 64usize);
+        let dates = ["2026-01-12T06:15:00Z", "2026-01-24T06:15:00Z"];
+        let mut epochs = Vec::new();
+        for (i, t) in dates.iter().enumerate() {
+            let mut data = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    let ph = (i as f32) * (0.04 * (c as f32) + 0.03 * (r as f32));
+                    data.push(Complex32::new(ph.cos(), -ph.sin()));
+                }
+            }
+            epochs.push(stage(&d, &format!("ep{i}"), &meta(w, h, t), &data));
+        }
+        let out = d.join("sbas_out");
+        let base_req = NisarGslcSbasRequest {
+            epochs,
+            output_dir: out.clone(),
+            max_temporal_baseline_days: 30.0,
+            k_nearest: 2,
+            multilook_x: 1,
+            multilook_y: 1,
+            coherence_window: [5, 5],
+            goldstein: GoldsteinConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            unwrap: UnwrapConfig {
+                min_component_pixels: 32,
+                ..Default::default()
+            },
+            export_mintpy_compat: true,
+            resume_skip_valid: true,
+            overwrite: false,
+            streaming_mode: false,
+            tiled_unwrap: None,
+        };
+
+        // 1. Initial monolithic run computes pair.
+        let r1 = run_nisar_gslc_sbas(&base_req, None).unwrap();
+        assert_eq!((r1.completed_pairs, r1.resumed_pairs), (1, 0));
+
+        // 2. Identical monolithic run resumes cleanly.
+        let r2 = run_nisar_gslc_sbas(&base_req, None).unwrap();
+        assert_eq!((r2.completed_pairs, r2.resumed_pairs), (0, 1));
+
+        // 3. Switching to streaming_mode + tiled_unwrap MUST invalidate stale monolithic cache.
+        let mut tiled_a = TiledUnwrapConfig::for_small_grid_test(32, 8);
+        tiled_a.unwrap.min_component_pixels = 32;
+        let mut req_tiled_a = base_req.clone();
+        req_tiled_a.streaming_mode = true;
+        req_tiled_a.tiled_unwrap = Some(tiled_a.clone());
+        let r3 = run_nisar_gslc_sbas(&req_tiled_a, None).unwrap();
+        assert_eq!(
+            (r3.completed_pairs, r3.resumed_pairs),
+            (1, 0),
+            "switching from monolithic to streaming/tiled must invalidate SBAS cache"
+        );
+        let pair_qc: NisarGslcQcReport = serde_json::from_str(
+            &fs::read_to_string(Path::new(&r3.pairs[0].pair_dir).join(NISAR_GSLC_QC_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(pair_qc.streaming_mode);
+        assert_eq!(pair_qc.tile_size, Some(32));
+
+        // 4. Identical tiled config resumes cleanly.
+        let r4 = run_nisar_gslc_sbas(&req_tiled_a, None).unwrap();
+        assert_eq!((r4.completed_pairs, r4.resumed_pairs), (0, 1));
+
+        // 5. Changing tile_size invalidates cached tiled pair.
+        let mut tiled_b = tiled_a.clone();
+        tiled_b.tile_size = 48;
+        let mut req_tiled_b = req_tiled_a.clone();
+        req_tiled_b.tiled_unwrap = Some(tiled_b.clone());
+        let r5 = run_nisar_gslc_sbas(&req_tiled_b, None).unwrap();
+        assert_eq!(
+            (r5.completed_pairs, r5.resumed_pairs),
+            (1, 0),
+            "changing tile_size must invalidate SBAS cache"
+        );
+
+        // 6. Changing a seam threshold invalidates cached tiled pair.
+        let mut tiled_c = tiled_b;
+        tiled_c.seam_coherence_min = 0.55;
+        let mut req_tiled_c = req_tiled_b;
+        req_tiled_c.tiled_unwrap = Some(tiled_c);
+        let r6 = run_nisar_gslc_sbas(&req_tiled_c, None).unwrap();
+        assert_eq!(
+            (r6.completed_pairs, r6.resumed_pairs),
+            (1, 0),
+            "changing seam_coherence_min must invalidate SBAS cache"
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sbas_preflight_allows_over_64m_pixels_in_streaming_mode_and_rejects_in_monolithic() {
+        let d = tmp_dir("sbas_over_64m");
+        let (w, h) = (10_000usize, 10_000usize); // 100M pixels > 64M monolithic cap
+        let exp_bytes = (w as u64) * (h as u64) * 8;
+        let dates = ["2026-01-12T06:15:00Z", "2026-01-24T06:15:00Z"];
+        let mut epochs = Vec::new();
+        for (i, t) in dates.iter().enumerate() {
+            let mp = d.join(format!("ep{i}.json"));
+            let bp = d.join(format!("ep{i}.bin"));
+            fs::write(&mp, serde_json::to_vec(&meta(w, h, t)).unwrap()).unwrap();
+            let f = fs::File::create(&bp).unwrap();
+            f.set_len(exp_bytes).unwrap();
+            epochs.push(NisarGslcEpochInput {
+                meta_json: mp,
+                complex_bin: bp,
+            });
+        }
+
+        let mut req = NisarGslcSbasRequest {
+            epochs,
+            output_dir: d.join("out"),
+            max_temporal_baseline_days: 30.0,
+            k_nearest: 2,
+            multilook_x: 2,
+            multilook_y: 2,
+            coherence_window: [5, 5],
+            goldstein: GoldsteinConfig::default(),
+            unwrap: UnwrapConfig::default(),
+            export_mintpy_compat: true,
+            resume_skip_valid: true,
+            overwrite: false,
+            streaming_mode: false,
+            tiled_unwrap: None,
+        };
+
+        // Monolithic mode MUST still reject >64M pixels.
+        let mono_err = preflight_nisar_gslc_sbas(&req).unwrap_err().to_string();
+        assert!(
+            mono_err.contains("exceeds 64000000"),
+            "expected 64M pixel cap error in monolithic mode, got: {mono_err}"
+        );
+
+        // Streaming mode MUST accept >64M pixels.
+        req.streaming_mode = true;
+        let plan_stream = preflight_nisar_gslc_sbas(&req).unwrap();
+        assert!(plan_stream.ok);
+        assert_eq!(plan_stream.global_overlap.width, w);
+        assert_eq!(plan_stream.global_overlap.height, h);
+        assert_eq!(plan_stream.pair_count, 1);
+
+        // Explicit tiled_unwrap selection (even with streaming_mode=false) MUST also accept >64M pixels.
+        req.streaming_mode = false;
+        req.tiled_unwrap = Some(TiledUnwrapConfig::default());
+        let plan_tiled = preflight_nisar_gslc_sbas(&req).unwrap();
+        assert!(plan_tiled.ok);
+        assert_eq!(plan_tiled.pair_count, 1);
+
+        let _ = fs::remove_dir_all(&d);
     }
 }
