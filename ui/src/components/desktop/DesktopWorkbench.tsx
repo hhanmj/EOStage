@@ -2510,11 +2510,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (activeResourceId === "auxiliary.xyz-tiles.v1" || scientificMode === "dem") {
       return;
     }
+    const isStaleDemOverlay = (ov: GeodataRasterOverlaySpec | null) =>
+      Boolean(
+        ov &&
+          (/(?:^|[:_-])dem(?:$|[:_-])/i.test(ov.id) ||
+            /\b(?:dem|cop30|cop90|fabdem|srtm|nasadem|aw3d30|aster[\s_-]*gdem|gem[-_]?15|nisar_dem)\b|高程/i.test(
+              ov.label || "",
+            )),
+      );
     const activeScene =
       (selectedSceneId ? scenes.find((s) => s.scene_id === selectedSceneId) : undefined) ??
       scenes[0];
     if (!activeScene) {
-      setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
+      setGeodataRasterOverlay((prev) =>
+        prev?.tileUrlTemplate && !isStaleDemOverlay(prev) ? prev : null,
+      );
       return;
     }
     // SWOT L2 browse PNGs are opaque non-georeferenced Matplotlib charts; never auto-mount them
@@ -2523,7 +2533,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       activeResourceId === SWOT_L2_HYDROLOGY_RESOURCE_ID ||
       isNonGeoreferencedChartPreview(activeScene)
     ) {
-      setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
+      setGeodataRasterOverlay((prev) =>
+        prev?.tileUrlTemplate && !isStaleDemOverlay(prev) ? prev : null,
+      );
       return;
     }
     if (
@@ -2532,11 +2544,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       !activeScene.scene_id.startsWith("wayback::") &&
       canSceneShowMapPreview(activeScene)
     ) {
-      setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
+      setGeodataRasterOverlay((prev) =>
+        prev?.tileUrlTemplate && !isStaleDemOverlay(prev) ? prev : null,
+      );
       return;
     }
     if (!activeScene.footprint_bbox) {
-      setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
+      setGeodataRasterOverlay((prev) =>
+        prev?.tileUrlTemplate && !isStaleDemOverlay(prev) ? prev : null,
+      );
       return;
     }
     const meta = (activeScene.native_metadata || {}) as Record<string, unknown>;
@@ -8500,8 +8516,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ? `GEE (${effectiveGeeAssetId})`
                   : localizedActiveSourceName,
               );
-              if (overlay) {
+              const hasRowLevelPreview =
+                effectiveResourceId !== "science.gee.catalog.v1" &&
+                mapped.some(
+                  (s) =>
+                    !s.scene_id.startsWith("gee-composite::") &&
+                    !s.scene_id.startsWith("gee-scene::") &&
+                    !s.scene_id.startsWith("wayback::") &&
+                    canSceneShowMapPreview(s),
+                );
+              if (
+                overlay &&
+                effectiveResourceId !== SWOT_L2_HYDROLOGY_RESOURCE_ID &&
+                (!hasRowLevelPreview || Boolean(overlay.tileUrlTemplate))
+              ) {
                 setGeodataRasterOverlay(overlay);
+              } else if (hasRowLevelPreview) {
+                setGeodataRasterOverlay(null);
               }
               const authHint =
                 mapped.length > 0 &&
@@ -17100,6 +17131,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
               <DesktopAgentWorkbench
                 sidebarWidth={sidebarExpanded ? sidebarWidth : 52}
+                suppressReadinessCallout={welcomeOnboardingOpen || guidedTourPromptOpen || guidedTourOpen}
                 defaultDownloadDir={nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) || nonTemporaryOutputDir(storageRootPath)}
                 sourceNames={agentSourceNames}
                 workbenchAoi={agentEffectiveAoi}

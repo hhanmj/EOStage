@@ -633,6 +633,8 @@ export interface DesktopAgentWorkbenchProps {
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
   tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
+  /** Defer the bottom-right credential readiness toast while Welcome Onboarding or Guided Tour overlays occupy the same corner. */
+  suppressReadinessCallout?: boolean;
   forcedSubscene?:
     | "plan-pending"
     | "confirm-pending"
@@ -1694,6 +1696,7 @@ export function DesktopAgentWorkbench({
   downloadBusy = false,
   workingGeometry = null,
   geodataRasterOverlay = null,
+  suppressReadinessCallout = false,
   batchId = null,
   sessionBatches,
   activeBatchFilter,
@@ -10449,7 +10452,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
               </div>
 
               {/* Bottom-Right Readiness Callout Card: ONLY shown when core data accounts are missing */}
-              {showOnboardingCallout &&
+              {!suppressReadinessCallout &&
+                showOnboardingCallout &&
                 credentialStatusLoaded &&
                 channelReadiness.ready &&
                 missingDataAccounts.length > 0 && (
@@ -11827,7 +11831,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
-                        isRunning={Boolean(activeRunId)}
+                        isRunning={composerActivelyBusy}
+                        awaitingUserResponse={Boolean(activeRunId && activeRunParked)}
                         steerQueue={visibleSteerQueue}
                         onEnqueueSteer={handleEnqueueSteer}
                         onWithdrawSteer={handleWithdrawSteer}

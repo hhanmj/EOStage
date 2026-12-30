@@ -351,7 +351,10 @@ function resolveLayerSwatchColor(layer: MapLayerRecord): string {
   return "#94a3b8";
 }
 
-function originLabelKey(origin: MapLayerOrigin) {
+const DEM_GEODATA_LABEL_RE =
+  /(?:^|[:_\s-])dem(?:$|[:_\s-])|\b(?:cop30|cop90|fabdem|srtm|nasadem|aw3d30|aster[\s_-]*gdem|gem[-_]?15|nisar_dem|elevation)\b|高程/i;
+
+function originLabelKey(origin: MapLayerOrigin, layer?: Pick<MapLayerRecord, "id" | "title"> | null) {
   switch (origin) {
     case "aoi":
       return "panels.map.layerManagerOriginAoi" as const;
@@ -359,8 +362,13 @@ function originLabelKey(origin: MapLayerOrigin) {
       return "panels.map.layerManagerOriginWorkbench" as const;
     case "preview":
       return "panels.map.layerManagerOriginPreview" as const;
-    case "geodata":
+    case "geodata": {
+      const hint = `${layer?.id ?? ""} ${layer?.title ?? ""}`.trim();
+      if (hint && !DEM_GEODATA_LABEL_RE.test(hint)) {
+        return "panels.map.layerManagerOriginRaster" as const;
+      }
       return "panels.map.layerManagerOriginGeodata" as const;
+    }
     case "local":
       return "panels.map.layerManagerOriginLocal" as const;
     case "agent":
@@ -443,7 +451,7 @@ function formatLayerSubtitle(
   }
   if (RAW_SNAKE_ENUM_RE.test(raw)) {
     const kindKey = resolveLayerKindLabelKey(layer.kind);
-    return t(kindKey ?? originLabelKey(layer.origin));
+    return t(kindKey ?? originLabelKey(layer.origin, layer));
   }
   return raw;
 }
@@ -1868,7 +1876,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 originBadgeToneClass(layer.origin),
               )}
             >
-              {t(originLabelKey(layer.origin))}
+              {t(originLabelKey(layer.origin, layer))}
             </span>
 
             <div className="flex shrink-0 items-center gap-1">

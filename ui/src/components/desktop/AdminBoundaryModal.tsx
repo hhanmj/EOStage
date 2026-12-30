@@ -480,6 +480,10 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
                 </div>
               ) : loading ? (
                 <div className="h-[78px]" aria-busy="true" />
+              ) : errorMessage ? (
+                <div className="py-5 text-center text-xs text-sp-text-muted" data-testid="admin-modal-no-matches">
+                  {t("mapWorkbench.admin.noMatches")}
+                </div>
               ) : (
                 <div className="py-5 text-center text-xs text-sp-text-disabled">
                   {t("mapWorkbench.admin.empty")}
