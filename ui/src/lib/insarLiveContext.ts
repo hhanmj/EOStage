@@ -122,6 +122,26 @@ export interface InsarOverviewMetricsContextInput {
   min_spatial_coh?: number | null;
 }
 
+/** Optional single-pair D-InSAR metrics encoded strictly into existing v3 summary fields. */
+export interface InsarDinsarPairContextInput {
+  pairId?: string | null;
+  referenceDate?: string | null;
+  secondaryDate?: string | null;
+  passDirection?: string | null;
+  baselineM?: number | null;
+  activeLayerKind?: string | null;
+  wrappedSource?: string | null;
+  fringeScale?: number | null;
+  fringeMm?: number | null;
+  minMm?: number | null;
+  maxMm?: number | null;
+  p98Mm?: number | null;
+  medianCoherence?: number | null;
+  validRatio?: number | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+}
+
 /** One captured diagnostic; the four fields are encoded into a bounded string. */
 export interface InsarRecentErrorInput {
   module?: string | null;
@@ -168,6 +188,8 @@ export interface InsarLiveContextInput {
   activeProjectId?: string | null;
   /** Real scientific velocity/coherence stats (encoded into existing v3 summary fields). */
   overviewMetrics?: InsarOverviewMetricsContextInput | null;
+  /** Optional single-pair HyP3 D-InSAR summary encoded strictly into existing v3 summary fields. */
+  dinsarPair?: InsarDinsarPairContextInput | null;
   resultMetrics?: Readonly<Record<string, unknown>> | null;
   /** Canonical correction verdict shown by the UI; never inferred from status. */
   modeQuality?: InsarModeQualityContextInput | null;
@@ -297,10 +319,16 @@ export function buildInsarLiveContextSnapshot(
   const capturedAt = normalizeTimestamp(input.capturedAt);
   const activeModule = text(input.activeModule, MANDATORY_FIELD_MAX.active_module, flags);
   const stage = text(
-    input.stage ?? STAGE_BY_MODULE[input.activeModule] ?? "unknown",
+    input.stage ??
+      (input.dinsarPair
+        ? "dinsar_single_pair_analysis"
+        : (STAGE_BY_MODULE[input.activeModule] ?? "unknown")),
     MANDATORY_FIELD_MAX.stage,
     flags,
   );
+  const stageLabelText =
+    input.stageLabel?.trim() ||
+    (input.dinsarPair ? "Cloud HyP3 Single-Pair D-InSAR" : "");
 
   const snapshot: InternalSnapshot = {
     schema_version: INSAR_LIVE_CONTEXT_SCHEMA_VERSION,
@@ -308,7 +336,7 @@ export function buildInsarLiveContextSnapshot(
     workflow: {
       active_module: activeModule,
       stage,
-      stage_label: text(input.stageLabel, MANDATORY_FIELD_MAX.stage_label, flags),
+      stage_label: text(stageLabelText, MANDATORY_FIELD_MAX.stage_label, flags),
     },
     readiness: {
       earthdata_ready: Boolean(input.earthdataReady),
@@ -351,6 +379,7 @@ export function buildInsarLiveContextSnapshot(
         input.activeProjectId,
         input.overviewMetrics,
         input.modeQuality,
+        input.dinsarPair,
         flags,
       ),
       pipeline_status: text(
@@ -364,6 +393,7 @@ export function buildInsarLiveContextSnapshot(
         input.modeQuality,
         input.activeProjectId,
         input.overviewMetrics,
+        input.dinsarPair,
         flags,
       ),
     },
@@ -601,16 +631,57 @@ function formatSafeProjectSegment(
   return `proj=${cleaned}`;
 }
 
+function buildDinsarDigestParts(
+  pair: InsarDinsarPairContextInput | null | undefined,
+  flags: TrimFlags,
+): string[] {
+  if (!pair) return [];
+  const parts: string[] = [];
+  const refDate = pair.referenceDate?.trim();
+  const secDate = pair.secondaryDate?.trim();
+  if (refDate && secDate) {
+    parts.push(`dinsar=${text(`${refDate}->${secDate}`, 32, flags)}`);
+  } else if (pair.pairId?.trim()) {
+    parts.push(`dinsar=${text(pair.pairId, 48, flags)}`);
+  }
+  if (pair.passDirection?.trim()) {
+    parts.push(`pass=${text(pair.passDirection, 16, flags)}`);
+  }
+  const bperp = fmtMetricNum(pair.baselineM, 1);
+  if (bperp !== null) parts.push(`bperp=${bperp}m`);
+  const minStr = fmtMetricNum(pair.minMm, 1);
+  const maxStr = fmtMetricNum(pair.maxMm, 1);
+  if (minStr !== null && maxStr !== null) {
+    parts.push(`los=${minStr}..${maxStr}mm`);
+  }
+  const coh = fmtMetricNum(pair.medianCoherence, 2);
+  if (coh !== null) parts.push(`coh=${coh}`);
+  if (typeof pair.validRatio === "number" && Number.isFinite(pair.validRatio)) {
+    parts.push(`valid=${(pair.validRatio * 100).toFixed(1)}%`);
+  }
+  if (pair.wrappedSource?.trim()) {
+    parts.push(`wrap=${text(pair.wrappedSource, 24, flags)}`);
+  }
+  const lat = fmtMetricNum(pair.referenceLat, 3);
+  const lon = fmtMetricNum(pair.referenceLon, 3);
+  if (lat !== null && lon !== null) {
+    parts.push(`ref=${lat},${lon}`);
+  }
+  return parts;
+}
+
 function buildNetworkSummary(
   rawNetworkSummary: string | null | undefined,
   activeProjectId: string | null | undefined,
   overview: InsarOverviewMetricsContextInput | null | undefined,
   modeQuality: InsarModeQualityContextInput | null | undefined,
+  dinsarPair: InsarDinsarPairContextInput | null | undefined,
   flags: TrimFlags,
 ): string | null {
   const digestParts: string[] = [];
   const projSeg = formatSafeProjectSegment(activeProjectId, flags);
   if (projSeg) digestParts.push(projSeg);
+  digestParts.push(...buildDinsarDigestParts(dinsarPair, flags));
   digestParts.push(...buildOverviewDigestParts(overview));
   digestParts.push(...buildModeQualityMetricParts(modeQuality));
   const cleanedBase =
@@ -631,6 +702,7 @@ function buildResultMetrics(
   modeQuality: InsarModeQualityContextInput | null | undefined,
   activeProjectId: string | null | undefined,
   overview: InsarOverviewMetricsContextInput | null | undefined,
+  dinsarPair: InsarDinsarPairContextInput | null | undefined,
   flags: TrimFlags,
 ): AgentInsarResultMetrics | null {
   const out: AgentInsarResultMetrics = {};
@@ -650,6 +722,11 @@ function buildResultMetrics(
         if (cleaned) out[key] = cleaned;
       }
     }
+  }
+  if (dinsarPair) {
+    if (out.pairs === undefined) out.pairs = 1;
+    if (out.epochs === undefined) out.epochs = 2;
+    if (out.units === undefined) out.units = "mm";
   }
   const existingSummary = typeof out.summary === "string" && out.summary ? out.summary : null;
   if (modeQuality) {
@@ -672,6 +749,7 @@ function buildResultMetrics(
     const projSeg = formatSafeProjectSegment(activeProjectId, flags);
     if (projSeg) digestParts.push(projSeg);
     if (existingSummary) digestParts.push(existingSummary);
+    digestParts.push(...buildDinsarDigestParts(dinsarPair, flags));
     digestParts.push(...buildOverviewDigestParts(overview));
     if (digestParts.length > 0) {
       out.summary = text(digestParts.join("; "), INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);

@@ -34,16 +34,42 @@ export interface InsarMapOverlayProvenance {
 
 export type InsarLocalBurstLayerKind = "los_displacement" | "wrapped_phase" | "coherence";
 
+export interface InsarDinsarOverlayStats {
+  min_mm?: number | null;
+  max_mm?: number | null;
+  mean_mm?: number | null;
+  p2_mm?: number | null;
+  p98_mm?: number | null;
+  display_vabs_mm?: number | null;
+  median_coherence?: number | null;
+  valid_pixels?: number | null;
+  total_pixels?: number | null;
+  valid_ratio?: number | null;
+}
+
+export interface InsarDinsarPairMeta {
+  pairId?: string | null;
+  passDirection?: string | null;
+  baselineM?: number | null;
+  resolutionM?: number | null;
+  referenceDate?: string | null;
+  secondaryDate?: string | null;
+  demTifPath?: string | null;
+}
+
 export interface InsarMapOverlayLayer {
   id: string;
   stackId: string | null;
   title: string;
   workspaceDir: string;
+  dinsarWorkspaceDir?: string | null;
   condaEnvPath: string | null;
   deformationTifPath?: string | null;
+  wrappedPhaseTifPath?: string | null;
   coherenceTifPath?: string | null;
   pngDataUrl: string;
   boundsWgs84: Bbox;
+  cornersWgs84?: readonly [number, number][] | null;
   nativeCrsEpsg: number | null;
   overlayCrs: string;
   alignmentMode: string;
@@ -52,8 +78,14 @@ export interface InsarMapOverlayLayer {
   opacity: number;
   unit: string;
   layerKind?: InsarLocalBurstLayerKind | "velocity";
+  dinsarActiveLayerKind?: InsarLocalBurstLayerKind | null;
   colormap?: InsarVelocityColormap;
   minSpatialCoh?: number | null;
+  dinsarMinCoherence?: number | null;
+  dinsarApplyWaterMask?: boolean | null;
+  fringeScale?: number | null;
+  fringeMm?: number | null;
+  wrappedSource?: string | null;
   maxVelocityStdMmYr?: number | null;
   vabsOverrideMmYr?: number | null;
   stretchMode?: "auto" | "symmetric" | "asymmetric";
@@ -69,7 +101,43 @@ export interface InsarMapOverlayLayer {
   referenceLon: number | null;
   referenceDate: string | null;
   dates: string[];
+  dinsarStats?: InsarDinsarOverlayStats | null;
+  dinsarPairMeta?: InsarDinsarPairMeta | null;
   provenance: InsarMapOverlayProvenance;
+}
+
+export interface InsarOverlayCapabilities {
+  isSinglePair: boolean;
+  isHyp3Dinsar: boolean;
+  isLocalBurstDinsar: boolean;
+  supportsTimeSeriesChart: boolean;
+  supportsPixelQuery: boolean;
+  supportsDisplayControls: boolean;
+  supportsRefRepick: boolean;
+}
+
+/**
+ * Capability predicates separating single-pair D-InSAR families (`hyp3_dinsar`
+ * vs `local_burst_dinsar` / `rust_local`) from multi-epoch MintPy SBAS layers.
+ * Never infers capabilities blindly from `layer.unit === "mm"`.
+ */
+export function getInsarOverlayCapabilities(
+  layer: InsarMapOverlayLayer | null | undefined,
+): InsarOverlayCapabilities {
+  const kind = layer?.provenance?.sourceKind ?? "";
+  const isHyp3Dinsar = kind === "hyp3_dinsar";
+  const isLocalBurstDinsar =
+    kind === "local_burst_dinsar" || kind === "rust_local";
+  const isSinglePair = isHyp3Dinsar || isLocalBurstDinsar;
+  return {
+    isSinglePair,
+    isHyp3Dinsar,
+    isLocalBurstDinsar,
+    supportsTimeSeriesChart: !isSinglePair,
+    supportsPixelQuery: !isLocalBurstDinsar,
+    supportsDisplayControls: !isLocalBurstDinsar,
+    supportsRefRepick: !isLocalBurstDinsar,
+  };
 }
 
 export function normalizeSignedZero(value: number): number {

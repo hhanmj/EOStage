@@ -780,7 +780,7 @@ pub fn merge_geocoded_subswath_inputs(
             }
         }
 
-        // [Carbon M-1] On low-overlap seams (< min_overlap_pixels), do NOT mark aligned_ok,
+        // On low-overlap seams (< min_overlap_pixels), do NOT mark aligned_ok,
         // keep target primary component separate (>= 2), and disable linear feathering across
         // the seam so untrusted integer-cycle offsets cannot corrupt neighboring pixels.
         if low_overlap {
@@ -1525,7 +1525,7 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
                 all_warnings.push(w);
             }
         }
-        // Carbon Major-2: never let an unapplied IW2 overwrite an applied IW1/IW3 ESD report.
+        // Never let an unapplied IW2 overwrite an applied IW1/IW3 ESD report.
         if let Some(eqc) = solved.esd_qc {
             let should_take = match rep_esd_qc.as_ref() {
                 None => true,

@@ -36,7 +36,7 @@ pub struct AssembleOptions {
 impl Default for AssembleOptions {
     fn default() -> Self {
         Self {
-            software: "EOStage insar-s1-safe 0.1.0".to_string(),
+            software: concat!("EOStage insar-s1-safe ", env!("CARGO_PKG_VERSION")).to_string(),
             max_reader_buffer_bytes: MAX_TIFF_BUFFER_BYTES,
             fallback_ipf_version: "003.71".to_string(),
         }

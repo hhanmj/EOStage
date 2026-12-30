@@ -38,6 +38,7 @@ mod ifg_manifest;
 mod insar_assistant_tools;
 mod insar_burst_l2_cmd;
 mod insar_burst_safe;
+mod insar_dinsar;
 mod insar_mintpy;
 pub mod insar_presets;
 mod insar_project;
@@ -3060,6 +3061,9 @@ fn run_desktop_with_application_service(
             commands::insar_mintpy_query_result,
             commands::insar_mintpy_query_pixel,
             commands::insar_mintpy_export,
+            insar_dinsar::insar_dinsar_prepare_hyp3_pair,
+            insar_dinsar::insar_dinsar_render_overlay,
+            insar_dinsar::insar_dinsar_query_pixel,
             commands::insar_burst_safe_probe,
             commands::insar_burst_safe_export,
             commands::insar_burst_safe_validate,

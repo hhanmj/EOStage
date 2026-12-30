@@ -98,7 +98,15 @@ import {
   type InsarModuleKey,
 } from "./InsarWorkflowStepper";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
-import type { InsarWorkbenchViewMode } from "./InsarWorkbenchTopbar";
+import type {
+  InsarWorkbenchViewMode,
+  InsarWorkflowFamily,
+} from "./InsarWorkbenchTopbar";
+import {
+  buildHyp3DinsarOverlayLayer,
+  insarDinsarPrepareHyp3Pair,
+  type Hyp3DinsarPairResult,
+} from "@/shell/api/insarDinsar";
 import { InsarMapPreview } from "./InsarMapPreview";
 import {
   InsarAssistantDrawer,
@@ -235,6 +243,11 @@ export function InsarProcessingPage({
   const [viewMode, setViewMode] = useState<InsarWorkbenchViewMode>(() =>
     focusTabRequest?.tab ? "classic_steps" : initialViewMode
   );
+  const [workflowFamily, setWorkflowFamily] = useState<InsarWorkflowFamily>("sbas");
+  const [activeDinsarPair, setActiveDinsarPair] = useState<Hyp3DinsarPairResult | null>(null);
+  const [openingDinsarJobId, setOpeningDinsarJobId] = useState<string | null>(null);
+  const [openingLocalHyp3Pair, setOpeningLocalHyp3Pair] = useState<boolean>(false);
+  const lastTwoSceneAutoPresetSigRef = useRef<string | null>(null);
   const [activeModule, setActiveModule] = useState<InsarModuleKey>(() =>
     resolveModuleFromFocus(focusTabRequest)
   );
@@ -1195,6 +1208,81 @@ export function InsarProcessingPage({
     [computedPairStats.multiBurstPairs, excludedPairIds]
   );
 
+  // Detect clean single differential pair (same track/direction, exactly 1 pair).
+  const isTwoSceneSinglePair = useMemo(() => {
+    if (jobType === "RTC_GAMMA") return false;
+    if (jobType === "INSAR_ISCE_MULTI_BURST") {
+      return groupReport.groups.length === 1 && activeMultiBurstPairs.length === 1;
+    }
+    return scenes.length === 2 && groupReport.groups.length === 1 && activePairs.length === 1;
+  }, [
+    activeMultiBurstPairs.length,
+    activePairs.length,
+    groupReport.groups.length,
+    jobType,
+    scenes.length,
+  ]);
+
+  // Auto-enable wrapped phase, DEM, and LOS displacement (0 extra HyP3 credits)
+  // once per unique 2-scene differential pair without overriding subsequent manual toggles.
+  useEffect(() => {
+    if (!isTwoSceneSinglePair) {
+      lastTwoSceneAutoPresetSigRef.current = null;
+      return;
+    }
+    const pairSig = scenes.map((s) => s.scene_id).sort().join("|");
+    if (lastTwoSceneAutoPresetSigRef.current === pairSig) return;
+    lastTwoSceneAutoPresetSigRef.current = pairSig;
+    setWorkflowFamily("dinsar");
+    if (jobType === "INSAR_GAMMA") {
+      setInsarIncludeWrappedPhase(true);
+      setInsarIncludeDem(true);
+      setInsarIncludeDisplacement(true);
+    }
+  }, [isTwoSceneSinglePair, jobType, scenes]);
+
+  const handleOpenHyp3DinsarPair = useCallback(
+    async (inputPath: string, sourceJobId?: string) => {
+      const cleaned = inputPath.trim();
+      if (!cleaned) return;
+      if (sourceJobId) {
+        setOpeningDinsarJobId(sourceJobId);
+      } else {
+        setOpeningLocalHyp3Pair(true);
+      }
+      try {
+        const result = await insarDinsarPrepareHyp3Pair({
+          input_path: cleaned,
+          layer_kind: "los_displacement",
+          min_coherence: 0.25,
+          apply_water_mask: true,
+          fringe_scale: 1.0,
+        });
+        setActiveDinsarPair(result);
+        setWorkflowFamily("dinsar");
+        const layer = buildHyp3DinsarOverlayLayer(result);
+        onPushToMap?.(layer);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: extractHyp3ErrorMessage(err),
+        });
+      } finally {
+        if (sourceJobId) {
+          setOpeningDinsarJobId((cur) => (cur === sourceJobId ? null : cur));
+        } else {
+          setOpeningLocalHyp3Pair(false);
+        }
+      }
+    },
+    [onPushToMap],
+  );
+
+  const handleReopenActiveDinsarMap = useCallback(() => {
+    if (!activeDinsarPair || !onPushToMap) return;
+    onPushToMap(buildHyp3DinsarOverlayLayer(activeDinsarPair));
+  }, [activeDinsarPair, onPushToMap]);
+
   const temporalFilteredCount = computedPairStats.temporalFilteredCount;
   const perpFilteredCount = computedPairStats.perpFilteredCount;
 
@@ -2010,7 +2098,8 @@ export function InsarProcessingPage({
 
     return buildInsarLiveContextSnapshot({
       activeModule,
-      stageLabel: stepHeaderTitle,
+      stage: activeDinsarPair ? "dinsar_single_pair_analysis" : undefined,
+      stageLabel: activeDinsarPair ? "Cloud HyP3 Single-Pair D-InSAR" : stepHeaderTitle,
       earthdataReady,
       earthdataStatus: readiness,
       mintpyReady: effectiveMintpyReady,
@@ -2027,12 +2116,32 @@ export function InsarProcessingPage({
       recentJobs,
       // Real stack readiness / network identity from InsarInversionTab, never
       // a stack name or the staged scene list.
-      stackReady: inversionRuntime?.stackReady ?? false,
+      stackReady: inversionRuntime?.stackReady ?? Boolean(activeDinsarPair),
       networkSummary: summaryParts.join("; "),
-      pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
+      pipelineStatus: inversionRuntime?.pipelineState ?? (activeDinsarPair ? "completed" : "idle"),
       completedSteps,
       activeProjectId: effectiveProjectId,
       overviewMetrics,
+      dinsarPair: activeDinsarPair
+        ? {
+            pairId: activeDinsarPair.pair_id,
+            referenceDate: activeDinsarPair.reference_date,
+            secondaryDate: activeDinsarPair.secondary_date,
+            passDirection: activeDinsarPair.pass_direction,
+            baselineM: activeDinsarPair.baseline_m,
+            activeLayerKind: activeDinsarPair.active_layer_kind,
+            wrappedSource: activeDinsarPair.wrapped_source,
+            fringeScale: activeDinsarPair.fringe_scale,
+            fringeMm: activeDinsarPair.fringe_mm,
+            minMm: activeDinsarPair.stats?.min_mm,
+            maxMm: activeDinsarPair.stats?.max_mm,
+            p98Mm: activeDinsarPair.stats?.p98_mm,
+            medianCoherence: activeDinsarPair.stats?.median_coherence,
+            validRatio: activeDinsarPair.stats?.valid_ratio,
+            referenceLat: activeDinsarPair.reference_lat,
+            referenceLon: activeDinsarPair.reference_lon,
+          }
+        : null,
       resultMetrics,
       modeQuality: inversionRuntime?.modeQuality ?? null,
       recentErrors: insarErrorLog,
@@ -2146,6 +2255,10 @@ export function InsarProcessingPage({
                 setActiveModule("03");
                 setViewMode("classic_steps");
               }}
+              onOpenDinsarMap={(tracked, savedPath) =>
+                void handleOpenHyp3DinsarPair(savedPath, tracked.job.job_id)
+              }
+              openingDinsarJobId={openingDinsarJobId}
             />
           }
           pipelineState={inversionRuntime?.pipelineState ?? null}
@@ -2310,6 +2423,14 @@ export function InsarProcessingPage({
               : undefined
           }
           onPushLocalBurstToMap={onPushToMap}
+          onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
+          openingLocalHyp3Pair={openingLocalHyp3Pair}
+          activeDinsarPair={activeDinsarPair}
+          onReopenActiveDinsarMap={
+            activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
+          }
+          workflowFamily={workflowFamily}
+          onChangeWorkflowFamily={setWorkflowFamily}
         />
         </div>
       )}
@@ -2336,7 +2457,8 @@ export function InsarProcessingPage({
           activeCloudJobCount={activeCloudJobCount}
           stackCount={effectiveStackCount}
           pipelineState={inversionRuntime?.pipelineState ?? null}
-          hasResults={Boolean(inversionRuntime?.hasResults)}
+          hasResults={Boolean(inversionRuntime?.hasResults || activeDinsarPair)}
+          dinsarSinglePairMode={workflowFamily === "dinsar" || Boolean(activeDinsarPair)}
         />
 
         <header className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas/70 px-3 flex items-center justify-between gap-2">
@@ -2403,6 +2525,43 @@ export function InsarProcessingPage({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <div
+              role="tablist"
+              aria-label={t("panels.hyp3.workflowFamilyAriaLabel")}
+              data-testid="insar-classic-workflow-family-switch"
+              className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="insar-classic-family-dinsar-btn"
+                aria-selected={workflowFamily === "dinsar"}
+                onClick={() => setWorkflowFamily("dinsar")}
+                className={cn(
+                  "h-6 rounded-sp-sm px-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+                  workflowFamily === "dinsar"
+                    ? "bg-sp-surface text-sp-text shadow-xs"
+                    : "text-sp-text-secondary hover:text-sp-text",
+                )}
+              >
+                {t("panels.hyp3.workflowFamilyDinsar")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="insar-classic-family-sbas-btn"
+                aria-selected={workflowFamily === "sbas"}
+                onClick={() => setWorkflowFamily("sbas")}
+                className={cn(
+                  "h-6 rounded-sp-sm px-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+                  workflowFamily === "sbas"
+                    ? "bg-sp-surface text-sp-text shadow-xs"
+                    : "text-sp-text-secondary hover:text-sp-text",
+                )}
+              >
+                {t("panels.hyp3.workflowFamilySbas")}
+              </button>
+            </div>
             {activeModule === "01" || activeModule === "02" ? (
               <>
                 <div className="w-auto min-w-[260px] shrink-0 whitespace-nowrap">
@@ -2556,6 +2715,12 @@ export function InsarProcessingPage({
             onPipelineSettled={handlePipelineSettled}
             onStackOrWorkspaceBound={handleStackOrWorkspaceBound}
             onManifestChanged={handleManifestChanged}
+            onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
+            openingLocalHyp3Pair={openingLocalHyp3Pair}
+            activeDinsarPair={activeDinsarPair}
+            onReopenActiveDinsarMap={
+              activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
+            }
           />
         </div>
         {activeTab === "compose" &&
@@ -2586,6 +2751,10 @@ export function InsarProcessingPage({
                 setSelectedInversionBatch(batchName);
                 setActiveModule("03");
               }}
+              onOpenDinsarMap={(tracked, savedPath) =>
+                void handleOpenHyp3DinsarPair(savedPath, tracked.job.job_id)
+              }
+              openingDinsarJobId={openingDinsarJobId}
             />
           </div>
           ) : (
@@ -2720,6 +2889,17 @@ export function InsarProcessingPage({
               {/* Left/Center Main Canvas: Staged Strip -> Synchronized Pairing Controls & Network Plot -> Compact Pair Ledger */}
               <div className="flex-1 min-w-0 overflow-y-auto p-3.5 space-y-3">
                 {/* 1. Compact Staged Scenes Strip */}
+                {isTwoSceneSinglePair && (
+                  <div
+                    role="status"
+                    data-testid="insar-step01-two-scene-dinsar-banner"
+                    className="rounded-sp-md border border-sp-accent/35 bg-sp-accent/10 px-3 py-2 text-xs text-sp-text flex items-center gap-2"
+                  >
+                    <Info className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
+                    <span>{t("panels.hyp3.step01TwoSceneDinsarBanner")}</span>
+                  </div>
+                )}
+
                 <section
                   data-testid="hyp3-staged-scenes-card"
                   className="rounded-sp-md border border-sp-line bg-sp-card px-3 py-2.5 space-y-2"

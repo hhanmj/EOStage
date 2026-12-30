@@ -140,9 +140,17 @@ import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
+  getInsarOverlayCapabilities,
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import {
+  buildHyp3DinsarOverlayLayer,
+  insarDinsarQueryPixel,
+  insarDinsarRenderOverlay,
+  type Hyp3DinsarLayerKind,
+  type Hyp3DinsarPixelQueryResult,
+} from "@/shell/api/insarDinsar";
 import { inspectLocalGisFile, pushLocalGisResultToMapLayer } from "@/lib/localGisDrop";
 import {
   insarMintpyApplyCorrections,
@@ -2157,6 +2165,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapOverlay, setInsarMapOverlay] = useState<InsarMapOverlayLayer | null>(null);
   const [insarMapInspectMode, setInsarMapInspectMode] = useState<InsarMapInspectMode>("off");
   const [insarMapPixelData, setInsarMapPixelData] = useState<MintpyPixelData | null>(null);
+  const [insarMapDinsarPixelData, setInsarMapDinsarPixelData] =
+    useState<Hyp3DinsarPixelQueryResult | null>(null);
+  const insarMapDinsarPixelRef = useRef<Hyp3DinsarPixelQueryResult | null>(null);
+  insarMapDinsarPixelRef.current = insarMapDinsarPixelData;
   const [insarMapQueryingPixel, setInsarMapQueryingPixel] = useState<boolean>(false);
   const [insarMapInspectError, setInsarMapInspectError] = useState<string | null>(null);
   const [insarMapCompareRefLalo, setInsarMapCompareRefLalo] = useState<string | null>(null);
@@ -5154,16 +5166,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       fitOverride?: "linear" | "linear_seasonal",
       compareRefOverride?: string | null,
     ) => {
-      if (
-        layer.provenance.sourceKind === "rust_local" ||
-        layer.provenance.sourceKind === "local_burst_dinsar" ||
-        layer.unit === "mm"
-      ) {
+      const caps = getInsarOverlayCapabilities(layer);
+      if (!caps.supportsPixelQuery) {
         return null;
       }
       const token = insarMapGenTrackerRef.current.beginPixelQuery();
       setInsarMapQueryingPixel(true);
       setInsarMapInspectError(null);
+      if (caps.isHyp3Dinsar) {
+        try {
+          const px = await insarDinsarQueryPixel({
+            workspace_dir: layer.dinsarWorkspaceDir || layer.workspaceDir,
+            lat,
+            lon,
+            min_coherence: layer.dinsarMinCoherence ?? layer.minSpatialCoh ?? 0.25,
+            apply_water_mask: layer.dinsarApplyWaterMask ?? true,
+          });
+          if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
+          setInsarMapPixelData(null);
+          setInsarMapDinsarPixelData(px);
+          return px;
+        } catch (err) {
+          if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
+          setInsarMapInspectError(extractHyp3ErrorMessage(err));
+          return null;
+        } finally {
+          if (insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) {
+            setInsarMapQueryingPixel(false);
+          }
+        }
+      }
       const effectiveRef =
         compareRefOverride !== undefined ? compareRefOverride : insarMapCompareRefLalo;
       try {
@@ -5176,6 +5208,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           compare_reference_lalo: effectiveRef,
         })) as unknown as MintpyPixelData;
         if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
+        setInsarMapDinsarPixelData(null);
         setInsarMapPixelData(px);
         return px;
       } catch (err) {
@@ -5231,10 +5264,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handlePushInsarToMap = useCallback(
     (layer: InsarMapOverlayLayer) => {
-      const isSinglePairLocal =
-        layer.provenance.sourceKind === "rust_local" ||
-        layer.provenance.sourceKind === "local_burst_dinsar" ||
-        layer.unit === "mm";
+      const caps = getInsarOverlayCapabilities(layer);
       insarMapGenTrackerRef.current.resetOverlay();
       insarMapDisplayGenRef.current += 1;
       cancelInsarMapDisplayDebounce();
@@ -5246,8 +5276,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       insarMapOverlayActiveIdRef.current = layer.id;
       insarMapOverlayRegisteredRef.current = true;
       requestedMapDisplayRef.current = {
-        colormap: normalizeVelocityColormap(layer.colormap),
-        minSpatialCoh: layer.minSpatialCoh ?? 0.4,
+        colormap: caps.isHyp3Dinsar
+          ? layer.colormap || "vik"
+          : normalizeVelocityColormap(layer.colormap),
+        minSpatialCoh: layer.dinsarMinCoherence ?? layer.minSpatialCoh ?? (caps.isHyp3Dinsar ? 0.25 : 0.4),
         maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 0.0,
         vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
         stretchMode: layer.stretchMode ?? (layer.vabsOverrideMmYr != null ? "symmetric" : "auto"),
@@ -5262,7 +5294,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? `${layer.provenance.engine} · ${layer.unit || "mm/yr"}`
           : layer.unit || "mm/yr",
         insarProjectId: layer.stackId || layer.workspaceDir || layer.id,
-        productKind: isSinglePairLocal
+        productKind: caps.isSinglePair
           ? (layer.layerKind ?? "los_displacement")
           : "los_velocity",
         workspaceDir: layer.workspaceDir,
@@ -5272,14 +5304,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           layer.boundsWgs84.east,
           layer.boundsWgs84.north,
         ],
-        unit: layer.unit || "mm/yr",
+        unit: layer.unit || (caps.isSinglePair ? "mm" : "mm/yr"),
         visible: layer.visible,
         opacity: layer.opacity,
         sourceKind: layer.provenance.sourceKind,
         referenceLat: layer.referenceLat,
         referenceLon: layer.referenceLon,
-        operation: isSinglePairLocal ? "local_burst_dinsar" : layer.provenance.sourceKind,
-        colormap: normalizeVelocityColormap(layer.colormap),
+        operation: caps.isHyp3Dinsar
+          ? "hyp3_dinsar"
+          : caps.isLocalBurstDinsar
+            ? "local_burst_dinsar"
+            : layer.provenance.sourceKind,
+        colormap: caps.isHyp3Dinsar
+          ? layer.colormap || "vik"
+          : normalizeVelocityColormap(layer.colormap),
         stretchMode: layer.stretchMode,
         vabsOverrideMmYr: layer.vabsOverrideMmYr,
         p98AbsMmYr: layer.p98AbsMmYr,
@@ -5287,8 +5325,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         vmaxMmYr: layer.vmaxMmYr,
         managedByInsarMapBinding: true,
       });
-      setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
+      setInsarMapInspectMode(caps.supportsPixelQuery ? "query" : "off");
       setInsarMapPixelData(null);
+      setInsarMapDinsarPixelData(null);
       setInsarMapInspectError(null);
       setInsarMapCompareRefLalo(null);
       setInsarMapQueryingPixel(false);
@@ -5303,7 +5342,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       emitTopToast({
         tone: "success",
         text: translate(
-          isSinglePairLocal
+          caps.isSinglePair
             ? "panels.hyp3.pushToMapDoneToastLocal"
             : "panels.hyp3.pushToMapDoneToast",
           { name: layer.title },
@@ -5313,78 +5352,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [navigate, translate],
   );
 
-  const handleInsarMapInspectClick = useCallback(
-    async (wgsLat: number, wgsLon: number) => {
-      if (!insarMapOverlay) return;
-      if (
-        insarMapOverlay.provenance.sourceKind === "rust_local" ||
-        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
-        insarMapOverlay.unit === "mm"
-      ) {
-        return;
-      }
-      if (insarMapInspectMode === "pick_reference") {
-        const candRef = `${wgsLat.toFixed(6)},${wgsLon.toFixed(6)}`;
-        const px = await queryInsarMapPixel(
-          insarMapOverlay,
-          wgsLat,
-          wgsLon,
-          insarMapFitModel,
-          candRef,
-        );
-        if (px && px.status === "ok") {
-          setInsarMapCompareRefLalo(candRef);
-          setInsarMapInspectMode("query");
-        }
-        return;
-      }
-      await queryInsarMapPixel(insarMapOverlay, wgsLat, wgsLon);
-    },
-    [insarMapFitModel, insarMapInspectMode, insarMapOverlay, queryInsarMapPixel],
-  );
-
-  const handleInsarMapSetCompareRef = useCallback(
-    (lat: number, lon: number) => {
-      if (!insarMapOverlay) return;
-      if (
-        insarMapOverlay.provenance.sourceKind === "rust_local" ||
-        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
-        insarMapOverlay.unit === "mm"
-      ) {
-        return;
-      }
-      const nextRef = `${lat.toFixed(6)},${lon.toFixed(6)}`;
-      setInsarMapCompareRefLalo(nextRef);
-      void queryInsarMapPixel(insarMapOverlay, lat, lon, insarMapFitModel, nextRef);
-    },
-    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
-  );
-
-  const handleInsarMapResetRef = useCallback(() => {
-    setInsarMapCompareRefLalo(null);
-    if (
-      insarMapOverlay &&
-      insarMapPixelData?.lat != null &&
-      insarMapPixelData?.lon != null
-    ) {
-      void queryInsarMapPixel(
-        insarMapOverlay,
-        insarMapPixelData.lat,
-        insarMapPixelData.lon,
-        insarMapFitModel,
-        null,
-      );
-    }
-  }, [insarMapFitModel, insarMapOverlay, insarMapPixelData, queryInsarMapPixel]);
-
   const handleInsarMapApplyFullRef = useCallback(
     async (lat: number, lon: number) => {
       if (!insarMapOverlay) return;
-      if (
-        insarMapOverlay.provenance.sourceKind === "rust_local" ||
-        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
-        insarMapOverlay.unit === "mm"
-      ) {
+      const caps = getInsarOverlayCapabilities(insarMapOverlay);
+      if (!caps.supportsRefRepick) {
         return;
       }
       const refToken = insarMapGenTrackerRef.current.beginRefApply();
@@ -5393,6 +5365,73 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setInsarMapApplyingRef(true);
       setInsarMapInspectError(null);
       try {
+        if (caps.isHyp3Dinsar) {
+          const activeKind: Hyp3DinsarLayerKind =
+            snapshotLayer.dinsarActiveLayerKind === "wrapped_phase" ||
+            snapshotLayer.dinsarActiveLayerKind === "coherence"
+              ? snapshotLayer.dinsarActiveLayerKind
+              : snapshotLayer.layerKind === "wrapped_phase" ||
+                  snapshotLayer.layerKind === "coherence"
+                ? snapshotLayer.layerKind
+                : "los_displacement";
+          const res = await insarDinsarRenderOverlay({
+            workspace_dir: snapshotLayer.dinsarWorkspaceDir || snapshotLayer.workspaceDir,
+            layer_kind: activeKind,
+            colormap: snapshotLayer.colormap ?? undefined,
+            min_coherence: snapshotLayer.dinsarMinCoherence ?? snapshotLayer.minSpatialCoh ?? 0.25,
+            apply_water_mask: snapshotLayer.dinsarApplyWaterMask ?? true,
+            fringe_scale: snapshotLayer.fringeScale ?? 1.0,
+            stretch_vabs_mm: snapshotLayer.vabsOverrideMmYr ?? null,
+            ref_lat: lat,
+            ref_lon: lon,
+          });
+          if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
+          const rebuilt = buildHyp3DinsarOverlayLayer(res);
+          const mergedRefOverlay: InsarMapOverlayLayer = {
+            ...rebuilt,
+            id: snapshotLayer.id,
+            visible: snapshotLayer.visible,
+            opacity: snapshotLayer.opacity,
+            vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
+            stretchMode: snapshotLayer.stretchMode ?? "auto",
+          };
+          setInsarMapOverlay((prev) =>
+            prev && prev.id === snapshotLayer.id
+              ? { ...mergedRefOverlay, visible: prev.visible, opacity: prev.opacity }
+              : prev,
+          );
+          if (insarMapOverlayActiveIdRef.current === snapshotLayer.id) {
+            upsertInsarOverlayInMapLayerRegistry("manual", {
+              id: mergedRefOverlay.id,
+              title: mergedRefOverlay.title,
+              subtitle: `${mergedRefOverlay.provenance.engine} · ${mergedRefOverlay.unit || "mm"}`,
+              insarProjectId: mergedRefOverlay.stackId || mergedRefOverlay.workspaceDir || mergedRefOverlay.id,
+              productKind: mergedRefOverlay.layerKind ?? "los_displacement",
+              workspaceDir: mergedRefOverlay.workspaceDir,
+              boundsWgs84: [
+                mergedRefOverlay.boundsWgs84.west,
+                mergedRefOverlay.boundsWgs84.south,
+                mergedRefOverlay.boundsWgs84.east,
+                mergedRefOverlay.boundsWgs84.north,
+              ],
+              unit: mergedRefOverlay.unit || "mm",
+              visible: mergedRefOverlay.visible,
+              opacity: mergedRefOverlay.opacity,
+              sourceKind: mergedRefOverlay.provenance.sourceKind,
+              referenceLat: mergedRefOverlay.referenceLat,
+              referenceLon: mergedRefOverlay.referenceLon,
+              operation: "hyp3_dinsar",
+              colormap: mergedRefOverlay.colormap || "vik",
+              stretchMode: mergedRefOverlay.stretchMode,
+              vabsOverrideMmYr: mergedRefOverlay.vabsOverrideMmYr,
+              p98AbsMmYr: mergedRefOverlay.p98AbsMmYr,
+              managedByInsarMapBinding: true,
+            });
+          }
+          setInsarMapInspectMode("query");
+          await queryInsarMapPixel(mergedRefOverlay, lat, lon);
+          return;
+        }
         await insarMintpyApplyCorrections({
           workspace_dir: snapshotLayer.workspaceDir,
           conda_env_path: snapshotLayer.condaEnvPath,
@@ -5498,6 +5537,78 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
   );
 
+  const handleInsarMapInspectClick = useCallback(
+    async (wgsLat: number, wgsLon: number) => {
+      if (!insarMapOverlay) return;
+      const caps = getInsarOverlayCapabilities(insarMapOverlay);
+      if (!caps.supportsPixelQuery) {
+        return;
+      }
+      if (caps.isHyp3Dinsar) {
+        if (insarMapInspectMode === "pick_reference") {
+          await handleInsarMapApplyFullRef(wgsLat, wgsLon);
+          return;
+        }
+        await queryInsarMapPixel(insarMapOverlay, wgsLat, wgsLon);
+        return;
+      }
+      if (insarMapInspectMode === "pick_reference") {
+        const candRef = `${wgsLat.toFixed(6)},${wgsLon.toFixed(6)}`;
+        const px = await queryInsarMapPixel(
+          insarMapOverlay,
+          wgsLat,
+          wgsLon,
+          insarMapFitModel,
+          candRef,
+        );
+        if (px && px.status === "ok") {
+          setInsarMapCompareRefLalo(candRef);
+          setInsarMapInspectMode("query");
+        }
+        return;
+      }
+      await queryInsarMapPixel(insarMapOverlay, wgsLat, wgsLon);
+    },
+    [
+      handleInsarMapApplyFullRef,
+      insarMapFitModel,
+      insarMapInspectMode,
+      insarMapOverlay,
+      queryInsarMapPixel,
+    ],
+  );
+
+  const handleInsarMapSetCompareRef = useCallback(
+    (lat: number, lon: number) => {
+      if (!insarMapOverlay) return;
+      const caps = getInsarOverlayCapabilities(insarMapOverlay);
+      if (!caps.supportsTimeSeriesChart) {
+        return;
+      }
+      const nextRef = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      setInsarMapCompareRefLalo(nextRef);
+      void queryInsarMapPixel(insarMapOverlay, lat, lon, insarMapFitModel, nextRef);
+    },
+    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapResetRef = useCallback(() => {
+    setInsarMapCompareRefLalo(null);
+    if (
+      insarMapOverlay &&
+      insarMapPixelData?.lat != null &&
+      insarMapPixelData?.lon != null
+    ) {
+      void queryInsarMapPixel(
+        insarMapOverlay,
+        insarMapPixelData.lat,
+        insarMapPixelData.lon,
+        insarMapFitModel,
+        null,
+      );
+    }
+  }, [insarMapFitModel, insarMapOverlay, insarMapPixelData, queryInsarMapPixel]);
+
   const handleInsarMapDisplayOptions = useCallback(
     async (patch: {
       colormap?: InsarVelocityColormap;
@@ -5506,9 +5617,148 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       stretchMode?: InsarStretchMode;
       vminOverrideMmYr?: number | null;
       vmaxOverrideMmYr?: number | null;
+      layerKind?: Hyp3DinsarLayerKind;
+      applyWaterMask?: boolean;
+      fringeScale?: number;
     }) => {
       if (!insarMapOverlay) return;
       const snapshot = insarMapOverlay;
+      const caps = getInsarOverlayCapabilities(snapshot);
+      if (!caps.supportsDisplayControls) return;
+
+      if (caps.isHyp3Dinsar) {
+        const currentLayerKind: Hyp3DinsarLayerKind =
+          snapshot.dinsarActiveLayerKind === "wrapped_phase" ||
+          snapshot.dinsarActiveLayerKind === "coherence"
+            ? snapshot.dinsarActiveLayerKind
+            : snapshot.layerKind === "wrapped_phase" || snapshot.layerKind === "coherence"
+              ? snapshot.layerKind
+              : "los_displacement";
+        const nextLayerKind = patch.layerKind ?? currentLayerKind;
+        const layerKindChanged = nextLayerKind !== currentLayerKind;
+        const nextColormap =
+          patch.colormap !== undefined
+            ? patch.colormap
+            : layerKindChanged
+              ? null
+              : (snapshot.colormap ?? null);
+        const nextMinCoh =
+          patch.minSpatialCoh !== undefined
+            ? patch.minSpatialCoh
+            : (snapshot.dinsarMinCoherence ?? snapshot.minSpatialCoh ?? 0.25);
+        const nextWaterMask =
+          patch.applyWaterMask !== undefined
+            ? patch.applyWaterMask
+            : (snapshot.dinsarApplyWaterMask ?? true);
+        const nextFringeScale =
+          patch.fringeScale !== undefined
+            ? patch.fringeScale
+            : (snapshot.fringeScale ?? 1.0);
+        const nextStretchVabs =
+          patch.vabsOverrideMmYr !== undefined
+            ? patch.vabsOverrideMmYr
+            : patch.stretchMode === "auto"
+              ? null
+              : (snapshot.vabsOverrideMmYr ?? null);
+
+        cancelInsarMapDisplayDebounce();
+        const gen = ++insarMapDisplayGenRef.current;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            insarMapDisplayDebounceRef.current = null;
+            resolve();
+          }, 150);
+          insarMapDisplayDebounceRef.current = {
+            timer,
+            flushCancel: resolve,
+          };
+        });
+        if (
+          insarMapDisplayGenRef.current !== gen ||
+          insarMapOverlayActiveIdRef.current !== snapshot.id
+        ) {
+          return;
+        }
+        try {
+          const res = await insarDinsarRenderOverlay({
+            workspace_dir: snapshot.dinsarWorkspaceDir || snapshot.workspaceDir,
+            layer_kind: nextLayerKind,
+            colormap: nextColormap,
+            min_coherence: nextMinCoh,
+            apply_water_mask: nextWaterMask,
+            fringe_scale: nextFringeScale,
+            stretch_vabs_mm: nextStretchVabs,
+            ref_lat: snapshot.referenceLat ?? null,
+            ref_lon: snapshot.referenceLon ?? null,
+          });
+          if (
+            insarMapDisplayGenRef.current !== gen ||
+            insarMapOverlayActiveIdRef.current !== snapshot.id
+          ) {
+            return;
+          }
+          const rebuilt = buildHyp3DinsarOverlayLayer(res);
+          const mergedOverlay: InsarMapOverlayLayer = {
+            ...rebuilt,
+            id: snapshot.id,
+            visible: snapshot.visible,
+            opacity: snapshot.opacity,
+            vabsOverrideMmYr: nextStretchVabs,
+            stretchMode: nextStretchVabs != null ? "symmetric" : "auto",
+          };
+          setInsarMapOverlay((prev) =>
+            prev && prev.id === snapshot.id
+              ? { ...mergedOverlay, visible: prev.visible, opacity: prev.opacity }
+              : prev,
+          );
+          upsertInsarOverlayInMapLayerRegistry("manual", {
+            id: mergedOverlay.id,
+            title: mergedOverlay.title,
+            subtitle: `${mergedOverlay.provenance.engine} · ${mergedOverlay.unit || "mm"}`,
+            insarProjectId: mergedOverlay.stackId || mergedOverlay.workspaceDir || mergedOverlay.id,
+            productKind: mergedOverlay.layerKind ?? "los_displacement",
+            workspaceDir: mergedOverlay.workspaceDir,
+            boundsWgs84: [
+              mergedOverlay.boundsWgs84.west,
+              mergedOverlay.boundsWgs84.south,
+              mergedOverlay.boundsWgs84.east,
+              mergedOverlay.boundsWgs84.north,
+            ],
+            unit: mergedOverlay.unit || "mm",
+            visible: mergedOverlay.visible,
+            opacity: mergedOverlay.opacity,
+            sourceKind: mergedOverlay.provenance.sourceKind,
+            referenceLat: mergedOverlay.referenceLat,
+            referenceLon: mergedOverlay.referenceLon,
+            operation: "hyp3_dinsar",
+            colormap: mergedOverlay.colormap || "vik",
+            stretchMode: mergedOverlay.stretchMode,
+            vabsOverrideMmYr: mergedOverlay.vabsOverrideMmYr,
+            p98AbsMmYr: mergedOverlay.p98AbsMmYr,
+            managedByInsarMapBinding: true,
+          });
+          const maskOrFringeChanged =
+            patch.minSpatialCoh !== undefined ||
+            patch.applyWaterMask !== undefined ||
+            patch.fringeScale !== undefined;
+          const openDinsarPixel = insarMapDinsarPixelRef.current;
+          if (
+            maskOrFringeChanged &&
+            openDinsarPixel?.lat != null &&
+            openDinsarPixel?.lon != null
+          ) {
+            void queryInsarMapPixel(
+              mergedOverlay,
+              openDinsarPixel.lat,
+              openDinsarPixel.lon,
+            );
+          }
+        } catch {
+          // Keep previous rendered overlay & legend in lockstep on worker failure.
+        }
+        return;
+      }
+
       const baseReq = requestedMapDisplayRef.current ?? {
         colormap: normalizeVelocityColormap(snapshot.colormap),
         minSpatialCoh: snapshot.minSpatialCoh ?? 0.4,
@@ -5640,7 +5890,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         // Keep previous rendered overlay & legend in lockstep on worker failure.
       }
     },
-    [cancelInsarMapDisplayDebounce, insarMapOverlay],
+    [cancelInsarMapDisplayDebounce, insarMapOverlay, queryInsarMapPixel],
   );
 
   useEffect(() => {
@@ -5662,6 +5912,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
+        setInsarMapDinsarPixelData(null);
         setInsarMapInspectError(null);
         setInsarMapCompareRefLalo(null);
         setInsarMapQueryingPixel(false);
@@ -5684,6 +5935,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       layer: insarMapOverlay,
       inspectMode: insarMapInspectMode,
       pixelData: insarMapPixelData,
+      dinsarPixelData: insarMapDinsarPixelData,
       queryingPixel: insarMapQueryingPixel,
       inspectError: insarMapInspectError,
       compareReferenceLalo: insarMapCompareRefLalo,
@@ -5724,6 +5976,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
+        setInsarMapDinsarPixelData(null);
         setInsarMapInspectError(null);
         setInsarMapCompareRefLalo(null);
         setInsarMapQueryingPixel(false);
@@ -5753,6 +6006,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       onCloseInspector: () => {
         insarMapGenTrackerRef.current.cancelPixelQuery();
         setInsarMapPixelData(null);
+        setInsarMapDinsarPixelData(null);
         setInsarMapInspectError(null);
         setInsarMapQueryingPixel(false);
       },
@@ -5765,6 +6019,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     handleInsarMapSetCompareRef,
     insarMapApplyingRef,
     insarMapCompareRefLalo,
+    insarMapDinsarPixelData,
     insarMapFitModel,
     insarMapInspectError,
     insarMapInspectMode,
@@ -13421,6 +13676,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
+        setInsarMapDinsarPixelData(null);
         setInsarMapInspectError(null);
         setInsarMapCompareRefLalo(null);
         setInsarMapQueryingPixel(false);
