@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, LazyLock, Mutex,
+    Arc, LazyLock, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -987,9 +987,98 @@ fn find_host_python3() -> Result<PathBuf, String> {
     Err("GEE_PYTHON_NOT_FOUND: 未在系统中检测到可用的 Python 3，无法初始化自定义脚本环境（内置 GEE 云算子无需 Python 仍可正常使用）".to_owned())
 }
 
+static GEE_VENV_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const GEE_VENV_BOOTSTRAP_TIMEOUT_SECS: u64 = 180;
+
+fn run_bootstrap_command_cancellable(
+    cmd: &mut Command,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    deadline: Instant,
+    spawn_err_prefix: &str,
+    timeout_err_msg: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err("GEE_SCRIPT_CANCELLED: 用户已取消 GEE Python 环境初始化".to_owned());
+    }
+    insar_gis::apply_no_window(cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{spawn_err_prefix}: {e}"))?;
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
+                if cancelled || Instant::now() >= deadline {
+                    crate::compute_local::terminate_child_with_grace(
+                        &mut child,
+                        Duration::from_millis(500),
+                    );
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(if cancelled {
+                        "GEE_SCRIPT_CANCELLED: 用户已取消 GEE Python 环境初始化".to_owned()
+                    } else {
+                        timeout_err_msg.to_owned()
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                crate::compute_local::terminate_child_with_grace(
+                    &mut child,
+                    Duration::from_millis(500),
+                );
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("{spawn_err_prefix}: {e}"));
+            }
+        }
+    };
+
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stderr))
+}
+
 pub fn ensure_gee_python_env(
     app_data_dir: &Path,
     proxy_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    ensure_gee_python_env_cancellable(
+        app_data_dir,
+        proxy_url,
+        None,
+        Duration::from_secs(GEE_VENV_BOOTSTRAP_TIMEOUT_SECS),
+    )
+}
+
+pub fn ensure_gee_python_env_cancellable(
+    app_data_dir: &Path,
+    proxy_url: Option<&str>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    timeout: Duration,
 ) -> Result<PathBuf, String> {
     let venv_dir = app_data_dir.join("gee_python_env");
     let py = venv_python_path(app_data_dir);
@@ -998,24 +1087,47 @@ pub fn ensure_gee_python_env(
         return Ok(py);
     }
 
+    let _init_guard = GEE_VENV_INIT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Double-check after acquiring the mutex so concurrent GEE runs do not
+    // recreate or corrupt `gee_python_env` simultaneously.
+    if py.is_file() && marker.is_file() {
+        return Ok(py);
+    }
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err("GEE_SCRIPT_CANCELLED: 用户已取消 GEE Python 环境初始化".to_owned());
+    }
+
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
     let base_py = find_host_python3()?;
     if !py.is_file() {
         fs::create_dir_all(app_data_dir).map_err(|e| format!("GEE_VENV_DIR_FAILED: {e}"))?;
         let mut venv_cmd = Command::new(&base_py);
-        insar_gis::apply_no_window(&mut venv_cmd);
-        let status = venv_cmd
-            .arg("-m")
-            .arg("venv")
-            .arg(&venv_dir)
-            .status()
-            .map_err(|e| format!("GEE_VENV_CREATE_FAILED: {e}"))?;
+        venv_cmd.arg("-m").arg("venv").arg(&venv_dir);
+        let (status, stderr) = run_bootstrap_command_cancellable(
+            &mut venv_cmd,
+            cancel_flag,
+            deadline,
+            "GEE_VENV_CREATE_FAILED",
+            "GEE_VENV_CREATE_TIMEOUT: 创建独立 Python 虚拟环境超时",
+        )?;
         if !status.success() {
-            return Err("GEE_VENV_CREATE_NONZERO: 创建独立 Python 虚拟环境失败".to_owned());
+            let detail = String::from_utf8_lossy(&stderr);
+            let detail_trimmed = detail.trim();
+            return Err(if detail_trimmed.is_empty() {
+                "GEE_VENV_CREATE_NONZERO: 创建独立 Python 虚拟环境失败".to_owned()
+            } else {
+                format!(
+                    "GEE_VENV_CREATE_NONZERO: 创建独立 Python 虚拟环境失败: {}",
+                    detail_trimmed.chars().take(300).collect::<String>()
+                )
+            });
         }
     }
 
     let mut pip_cmd = Command::new(&py);
-    insar_gis::apply_no_window(&mut pip_cmd);
     pip_cmd.args([
         "-m",
         "pip",
@@ -1032,14 +1144,18 @@ pub fn ensure_gee_python_env(
         pip_cmd.env("HTTPS_PROXY", px);
         pip_cmd.env("HTTP_PROXY", px);
     }
-    let out = pip_cmd
-        .output()
-        .map_err(|e| format!("GEE_PIP_INSTALL_FAILED: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let (status, stderr) = run_bootstrap_command_cancellable(
+        &mut pip_cmd,
+        cancel_flag,
+        deadline,
+        "GEE_PIP_INSTALL_FAILED",
+        "GEE_PIP_INSTALL_TIMEOUT: 安装 earthengine-api 超时，请检查网络或代理设置",
+    )?;
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr);
         return Err(format!(
             "GEE_PIP_INSTALL_ERROR: 安装 earthengine-api 失败: {}",
-            stderr.chars().take(400).collect::<String>()
+            stderr_str.chars().take(400).collect::<String>()
         ));
     }
 
@@ -1143,8 +1259,13 @@ pub fn execute_approved_gee_script_with_options(
         ));
     }
 
-    // 2. Ensure venv is bootstrapped
-    let py = ensure_gee_python_env(app_data_dir, proxy_url)?;
+    // 2. Ensure venv is bootstrapped (serialized, cancellable, bounded timeout)
+    let py = ensure_gee_python_env_cancellable(
+        app_data_dir,
+        proxy_url,
+        cancel_flag.as_ref(),
+        Duration::from_secs(GEE_VENV_BOOTSTRAP_TIMEOUT_SECS),
+    )?;
 
     // 3. Execute with at most 1 whitelisted computational retry (`tileScale`), sharing one total deadline
     let secs = timeout_secs.unwrap_or(SCRIPT_TIMEOUT_SECS).clamp(5, 600);
@@ -2006,5 +2127,45 @@ Export.image.toDrive(image=avg_cls, description='out')
             "geometry": null
         });
         assert!(validate_bounded_vector_geojson(&oversized).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_command_aborts_promptly_on_cancel_and_timeout() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let err = run_bootstrap_command_cancellable(
+            &mut cmd,
+            Some(&cancel),
+            Instant::now() + Duration::from_secs(10),
+            "TEST_SPAWN",
+            "TEST_TIMEOUT",
+        )
+        .expect_err("cancelled bootstrap command must abort");
+        t.join().unwrap();
+        assert!(err.starts_with("GEE_SCRIPT_CANCELLED"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let mut timeout_cmd = Command::new("sh");
+        timeout_cmd.args(["-c", "sleep 30"]);
+        let timeout_err = run_bootstrap_command_cancellable(
+            &mut timeout_cmd,
+            None,
+            Instant::now() + Duration::from_millis(120),
+            "TEST_SPAWN",
+            "GEE_PIP_INSTALL_TIMEOUT: timeout",
+        )
+        .expect_err("timed-out bootstrap command must abort");
+        assert!(
+            timeout_err.starts_with("GEE_PIP_INSTALL_TIMEOUT"),
+            "{timeout_err}"
+        );
     }
 }

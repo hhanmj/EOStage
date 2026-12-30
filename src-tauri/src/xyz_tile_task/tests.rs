@@ -2380,3 +2380,64 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
         .expect("valid");
     assert_eq!(gee_zooms_spec.zoom_levels, vec![15, 16]);
 }
+
+#[test]
+fn xyz_blocks_literal_tun_fake_ip_allows_https_domain_tun_and_handles_exiting_rearm_race() {
+    use crate::xyz_tile_task::registry::{ResumeOrRearmAction, XyzTileTaskRegistry};
+    use crate::xyz_tile_task::spec::is_blocked_ip;
+    use crate::xyz_tile_task::worker::verify_dns_ssrf_with_resolver;
+    use std::net::SocketAddr;
+
+    // 1. Literal 198.18.0.0/15 is blocked by is_blocked_ip and verify_dns_ssrf_with_resolver
+    assert!(is_blocked_ip("198.18.0.1".parse().unwrap(), false));
+    assert!(is_blocked_ip("198.19.255.1".parse().unwrap(), false));
+    let literal_tun = reqwest::Url::parse("https://198.18.0.1/0/0/0.png").unwrap();
+    assert!(
+        verify_dns_ssrf_with_resolver(&literal_tun, false, |_, _| Ok(vec![])).is_err(),
+        "literal 198.18.0.1 URL must remain blocked"
+    );
+
+    // 2. Validated HTTPS domain resolving to TUN Fake-IP 198.18.0.0/15 is allowed
+    let domain_https = reqwest::Url::parse("https://tile.openstreetmap.org/0/0/0.png").unwrap();
+    let tun_addr = SocketAddr::from(([198, 18, 0, 77], 443));
+    let resolved = verify_dns_ssrf_with_resolver(&domain_https, false, |_, _| Ok(vec![tun_addr]))
+        .expect("HTTPS domain resolving to TUN Fake-IP must be allowed");
+    assert_eq!(resolved, vec![tun_addr]);
+
+    // 3. Plain HTTP domain resolving to TUN Fake-IP stays blocked
+    let domain_http = reqwest::Url::parse("http://tile.openstreetmap.org/0/0/0.png").unwrap();
+    assert!(
+        verify_dns_ssrf_with_resolver(&domain_http, false, |_, _| Ok(vec![SocketAddr::from((
+            [198, 18, 0, 77],
+            80
+        ))]))
+        .is_err()
+    );
+
+    // 4. Pause/Resume teardown race: once mark_exiting is set, Resume schedules re-arm
+    let reg = XyzTileTaskRegistry::new();
+    let (gen, ctrl) = reg.try_register("xyz-race-task").expect("register");
+    ctrl.request_pause();
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::Resumed
+    );
+    reg.mark_exiting("xyz-race-task", gen);
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::ScheduledAfterExit,
+        "Resume during exiting teardown must schedule a fresh coordinator re-arm"
+    );
+    assert!(
+        ctrl.is_rearm_pending(),
+        "rearm_pending flag must be visible before Paused teardown mutates SQLite"
+    );
+    assert!(
+        reg.mark_finished("xyz-race-task", gen),
+        "mark_finished must report should_rearm=true"
+    );
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::SpawnNow
+    );
+}

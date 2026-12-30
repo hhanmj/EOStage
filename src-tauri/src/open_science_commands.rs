@@ -25,7 +25,7 @@ use crate::error::ShellError;
 const DOWNLOAD_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_REDIRECT_HOPS: usize = 5;
 const MAX_OPEN_SCIENCE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-const DEFAULT_OPEN_SCIENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_OPEN_SCIENCE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FILENAME_BYTES: usize = 180;
@@ -362,6 +362,39 @@ fn is_public_ip(ip: IpAddr) -> bool {
     insar_provider::declarative_catalog::security::is_public_ip(ip)
 }
 
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    insar_provider::declarative_catalog::security::is_tun_fake_ip(ip)
+}
+
+fn validate_resolved_addrs_for_hop(
+    url: &reqwest::Url,
+    host: &str,
+    resolved: &[SocketAddr],
+) -> Result<(), ShellError> {
+    if resolved.is_empty() {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_UPSTREAM_ERROR",
+            "open_science.upstream_error",
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    let is_literal_ip = host.parse::<IpAddr>().is_ok();
+    let allow_tun_fake_ip = !is_literal_ip && url.scheme() == "https";
+    for addr in resolved {
+        if !(is_public_ip(addr.ip()) || (allow_tun_fake_ip && is_tun_fake_ip(addr.ip()))) {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_BLOCKED_URL",
+                "open_science.blocked_url",
+                format!(
+                    "resolved IP '{}' for host '{host}' is not publicly routable",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_loopback_url(url: &reqwest::Url) -> bool {
     let Some(raw_host) = url.host_str() else {
         return false;
@@ -500,7 +533,7 @@ fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellE
 #[derive(Debug, Clone)]
 struct DownloadLimits {
     max_bytes: u64,
-    total_timeout: Duration,
+    idle_timeout: Duration,
     allow_loopback: bool,
 }
 
@@ -508,7 +541,7 @@ impl Default for DownloadLimits {
     fn default() -> Self {
         Self {
             max_bytes: MAX_OPEN_SCIENCE_DOWNLOAD_BYTES,
-            total_timeout: DEFAULT_OPEN_SCIENCE_DOWNLOAD_TIMEOUT,
+            idle_timeout: DEFAULT_OPEN_SCIENCE_IDLE_TIMEOUT,
             allow_loopback: false,
         }
     }
@@ -517,7 +550,7 @@ impl Default for DownloadLimits {
 fn build_hop_client(
     url: &reqwest::Url,
     proxy_policy: ProxyPolicy,
-    remaining_timeout: Duration,
+    idle_timeout: Duration,
     allow_loopback: bool,
 ) -> Result<
     (
@@ -526,9 +559,11 @@ fn build_hop_client(
     ),
     ShellError,
 > {
+    // Omit total wall-clock `.timeout(...)` so 512 MiB science archives do not
+    // get killed mid-stream on slower connections; per-chunk idle stalls are
+    // enforced by the streaming watchdog channel below.
     let builder = reqwest::blocking::Client::builder()
-        .timeout(remaining_timeout)
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(remaining_timeout))
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(idle_timeout.max(Duration::from_secs(1))))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(DOWNLOAD_USER_AGENT);
@@ -549,9 +584,9 @@ fn build_hop_client(
             .unwrap_or(raw_host);
         let port = url.port_or_known_default().unwrap_or(443);
 
-        // Always resolve and validate public IPs fail-closed across Direct,
-        // System, and Manual proxy policies so direct/NO_PROXY fallbacks and
-        // upstream HTTP proxies cannot bypass SSRF IP pinning.
+        // Always resolve and validate IPs fail-closed across Direct, System,
+        // and Manual proxy policies (permitting 198.18.0.0/15 TUN Fake-IP for
+        // validated non-literal HTTPS domain names, never literal IP URLs).
         let resolved: Vec<SocketAddr> = (host, port)
             .to_socket_addrs()
             .map_err(|err| {
@@ -562,25 +597,7 @@ fn build_hop_client(
                 )
             })?
             .collect();
-        if resolved.is_empty() {
-            return Err(open_science_err(
-                "OPEN_SCIENCE_UPSTREAM_ERROR",
-                "open_science.upstream_error",
-                format!("DNS resolution returned no addresses for '{host}'"),
-            ));
-        }
-        for addr in &resolved {
-            if !is_public_ip(addr.ip()) {
-                return Err(open_science_err(
-                    "OPEN_SCIENCE_BLOCKED_URL",
-                    "open_science.blocked_url",
-                    format!(
-                        "resolved IP '{}' for host '{host}' is not publicly routable",
-                        addr.ip()
-                    ),
-                ));
-            }
-        }
+        validate_resolved_addrs_for_hop(url, host, &resolved)?;
 
         if let Some(upstream_proxy) =
             insar_download::resolve_effective_http_proxy_for_url(proxy_policy, url)
@@ -590,7 +607,7 @@ fn build_hop_client(
                 host,
                 port,
                 &resolved,
-                remaining_timeout.as_secs().max(5),
+                idle_timeout.as_secs().max(5),
             )
             .map_err(|err| {
                 open_science_err(
@@ -616,17 +633,22 @@ fn build_hop_client(
             return Ok((client, Some(guard)));
         }
 
-        let client = builder
-            .resolve_to_addrs(host, &resolved)
-            .no_proxy()
-            .build()
-            .map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("failed to build download HTTP client: {err}"),
-                )
-            })?;
+        // Only call `.no_proxy()` when `ProxyPolicy::Direct` is selected.
+        // Under `ProxyPolicy::System`, omitting `.no_proxy()` preserves OS
+        // system proxy discovery (Windows Registry / macOS SCDynamicStore).
+        let pinned_builder = builder.resolve_to_addrs(host, &resolved);
+        let client = match proxy_policy {
+            ProxyPolicy::Direct => pinned_builder.no_proxy(),
+            ProxyPolicy::System | ProxyPolicy::Manual(_) => pinned_builder,
+        }
+        .build()
+        .map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_UPSTREAM_ERROR",
+                "open_science.upstream_error",
+                format!("failed to build download HTTP client: {err}"),
+            )
+        })?;
         return Ok((client, None));
     }
 
@@ -814,21 +836,15 @@ fn download_open_science_file_core(
         ));
     }
 
-    let started = Instant::now();
     let mut response = None;
     let mut _active_proxy_guard: Option<insar_download::IpPinnedConnectProxyGuard> = None;
     for hop in 0..=MAX_DOWNLOAD_REDIRECT_HOPS {
-        let elapsed = started.elapsed();
-        if elapsed >= limits.total_timeout {
-            return Err(open_science_err(
-                "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
-                "open_science.upstream_error",
-                "download timed out before receiving response",
-            ));
-        }
-        let remaining = limits.total_timeout.saturating_sub(elapsed);
-        let (client, hop_proxy_guard) =
-            build_hop_client(&current_url, proxy_policy, remaining, limits.allow_loopback)?;
+        let (client, hop_proxy_guard) = build_hop_client(
+            &current_url,
+            proxy_policy,
+            limits.idle_timeout,
+            limits.allow_loopback,
+        )?;
         _active_proxy_guard = hop_proxy_guard;
         let resp = client.get(current_url.clone()).send().map_err(|err| {
             open_science_err(
@@ -940,26 +956,60 @@ fn download_open_science_file_core(
             None
         };
         let mut total_bytes: u64 = 0;
-        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        let (chunk_tx, chunk_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let _reader_thread = std::thread::spawn(move || {
+            let mut local_buf = vec![0u8; STREAM_CHUNK_BYTES];
+            loop {
+                match resp.read(&mut local_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if chunk_tx.send(Ok(local_buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = chunk_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut last_chunk_at = Instant::now();
+        let poll_slice = limits.idle_timeout.min(Duration::from_millis(50));
 
         loop {
-            if started.elapsed() > limits.total_timeout {
-                return Err(open_science_err(
-                    "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
-                    "open_science.upstream_error",
-                    "download exceeded maximum transfer timeout",
-                ));
-            }
-            let n = resp.read(&mut buf).map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("error reading download stream: {err}"),
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
+            let chunk = match chunk_rx.recv_timeout(poll_slice) {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) => {
+                    return Err(if err.kind() == std::io::ErrorKind::TimedOut {
+                        open_science_err(
+                            "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
+                            "open_science.upstream_error",
+                            format!("download stream idle read timeout: {err}"),
+                        )
+                    } else {
+                        open_science_err(
+                            "OPEN_SCIENCE_UPSTREAM_ERROR",
+                            "open_science.upstream_error",
+                            format!("error reading download stream: {err}"),
+                        )
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_chunk_at.elapsed() > limits.idle_timeout {
+                        return Err(open_science_err(
+                            "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
+                            "open_science.upstream_error",
+                            "download stream stalled past idle timeout",
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let n = chunk.len();
+            last_chunk_at = Instant::now();
             total_bytes = total_bytes.checked_add(n as u64).ok_or_else(|| {
                 open_science_err(
                     "OPEN_SCIENCE_FILE_TOO_LARGE",
@@ -977,17 +1027,16 @@ fn download_open_science_file_core(
                     ),
                 ));
             }
-            let chunk = &buf[..n];
-            writer.write_all(chunk).map_err(|err| {
+            writer.write_all(&chunk).map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_IO_ERROR",
                     "open_science.invalid_request",
                     format!("failed writing download chunk: {err}"),
                 )
             })?;
-            sha256.update(chunk);
+            sha256.update(&chunk);
             if let Some(ref mut md5_hasher) = md5 {
-                md5_hasher.update(chunk);
+                md5_hasher.update(&chunk);
             }
         }
 
@@ -1495,7 +1544,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1569,7 +1618,7 @@ mod tests {
         let (url4, h4) = spawn_http_once(make_ok_resp(payload));
         let tiny_limits = DownloadLimits {
             max_bytes: 12,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
         let err4 = download_open_science_file_core(
@@ -1767,7 +1816,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1888,7 +1937,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1946,6 +1995,78 @@ mod tests {
             "leftover .partial files: {leftovers:?}"
         );
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_science_allows_tun_fake_ip_for_https_domains_blocks_literals_and_uses_idle_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let domain_url = reqwest::Url::parse("https://zenodo.org/records/1/files/a.tif").unwrap();
+        let tun_addr = SocketAddr::from(([198, 18, 0, 42], 443));
+        assert!(
+            validate_resolved_addrs_for_hop(&domain_url, "zenodo.org", &[tun_addr]).is_ok(),
+            "TUN Fake-IP 198.18.0.0/15 must be allowed for validated HTTPS domain names"
+        );
+
+        let literal_tun_url = reqwest::Url::parse("https://198.18.0.42/files/a.tif").unwrap();
+        let err_lit = validate_resolved_addrs_for_hop(&literal_tun_url, "198.18.0.42", &[tun_addr])
+            .expect_err("literal 198.18.0.0/15 URL must remain blocked");
+        assert_eq!(err_lit.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        let loopback_addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let err_priv = validate_resolved_addrs_for_hop(&domain_url, "zenodo.org", &[loopback_addr])
+            .expect_err("loopback/private resolved IP must remain blocked");
+        assert_eq!(err_priv.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // Slow-but-steady streaming exceeding idle_timeout total time must succeed.
+        let ws =
+            std::env::temp_dir().join(format!("eostage_open_science_idle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+                for chunk in [b"ABCDEF", b"GHIJKL", b"MNOPQR", b"STUVWX"] {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = s.write_all(chunk);
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            idle_timeout: Duration::from_millis(200),
+            allow_loopback: true,
+        };
+        let res = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: format!("http://{addr}/slow.bin"),
+                filename: "slow.bin".into(),
+                checksum: None,
+                expected_size_bytes: Some(24),
+                workspace_id: None,
+                dataset_id: None,
+            },
+            "ws-idle",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .expect("steady chunked download exceeding idle_timeout total time must succeed");
+        server.join().unwrap();
+        assert_eq!(res.bytes_written, 24);
         let _ = fs::remove_dir_all(&ws);
     }
 }

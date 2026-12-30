@@ -1059,7 +1059,7 @@ fn write_atomic_next_log(
                 if matches!(
                     err.kind(),
                     io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                ) =>
+                ) || err.raw_os_error() == Some(1) =>
             {
                 match OpenOptions::new()
                     .create_new(true)

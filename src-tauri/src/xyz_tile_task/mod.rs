@@ -273,10 +273,14 @@ fn spawn_coordinator_for_task(
             let outcome = run_tile_download_pipeline(
                 &resolved,
                 &app_data_dir,
-                control,
+                Arc::clone(&control),
                 tracker,
                 min_free_disk_bytes,
             );
+            // Mark exiting immediately under the registry lock before touching
+            // SQLite so any Resume arriving during teardown schedules a re-arm
+            // instead of no-oping against this exiting coordinator.
+            registry.mark_exiting(&tid_for_thread, generation);
             let elapsed_millis = started.elapsed().as_millis() as u64;
             match outcome {
                 WorkerRunOutcome::Completed(summary) => {
@@ -289,18 +293,20 @@ fn spawn_coordinator_for_task(
                     );
                 }
                 WorkerRunOutcome::Paused(_reason) => {
-                    if let Ok(Some((status, revision))) =
-                        service.task_lifecycle_status_and_revision(&tid_for_thread)
-                    {
-                        if matches!(
-                            status,
-                            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
-                        ) {
-                            let _ = service.task_action(
-                                tid_for_thread.clone(),
-                                revision,
-                                UnifiedTaskAction::Pause,
-                            );
+                    if !control.is_rearm_pending() {
+                        if let Ok(Some((status, revision))) =
+                            service.task_lifecycle_status_and_revision(&tid_for_thread)
+                        {
+                            if matches!(
+                                status,
+                                TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+                            ) {
+                                let _ = service.task_action(
+                                    tid_for_thread.clone(),
+                                    revision,
+                                    UnifiedTaskAction::Pause,
+                                );
+                            }
                         }
                     }
                 }

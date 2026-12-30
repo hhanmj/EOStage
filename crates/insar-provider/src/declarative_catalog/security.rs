@@ -128,6 +128,30 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when `ip` falls in RFC 2544 (`198.18.0.0/15`, or IPv4-mapped
+/// IPv6 equivalent), widely used by Clash/Mihomo/Sing-box TUN Fake-IP DNS.
+/// Permitted ONLY for DNS answers of validated non-literal HTTPS domain names —
+/// never for literal IP URLs.
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }),
+    }
+}
+
+/// Whether local DNS resolution & pinning should be enforced for `config`.
+/// When an explicit `ProxyPolicy::Manual` HTTP proxy is configured, the proxy
+/// resolves the remote hostname itself (local DNS may be unavailable or split).
+pub fn should_resolve_local_dns(config: &SecurityConfig) -> bool {
+    config.resolve_dns && !matches!(config.proxy_policy, ProxyPolicy::Manual(_))
+}
+
 /// Computes the effective host allowlist for a manifest endpoint.
 /// When `allowed_hosts` is empty, pins to the `base_url` host so redirects
 /// cannot escape to arbitrary third-party hosts.
@@ -305,7 +329,7 @@ pub fn validate_url_with_addrs(
                         ))
                     })?;
                 for addr in addrs {
-                    if !is_public_ip(addr.ip()) {
+                    if !(is_public_ip(addr.ip()) || is_tun_fake_ip(addr.ip())) {
                         return Err(DeclarativeCatalogError::SecurityViolation(format!(
                             "host '{domain_lc}' resolved to non-public IP '{}'",
                             addr.ip()
@@ -408,10 +432,12 @@ pub fn build_pinned_hop_client(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT);
 
-    if let Some(Host::Domain(domain)) = validated.url.host() {
-        if !validated.resolved_addrs.is_empty() {
-            let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
-            builder = builder.resolve_to_addrs(&domain_lc, &validated.resolved_addrs);
+    if !matches!(config.proxy_policy, ProxyPolicy::Manual(_)) {
+        if let Some(Host::Domain(domain)) = validated.url.host() {
+            if !validated.resolved_addrs.is_empty() {
+                let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
+                builder = builder.resolve_to_addrs(&domain_lc, &validated.resolved_addrs);
+            }
         }
     }
 
@@ -605,4 +631,27 @@ fn open_verified_manifest_file(
     }
 
     Ok(file)
+}
+
+#[cfg(test)]
+mod tun_and_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn tun_fake_ip_helper_and_manual_proxy_local_dns_policy() {
+        assert!(is_tun_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_tun_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_tun_fake_ip("198.20.0.1".parse().unwrap()));
+        assert!(!is_tun_fake_ip("127.0.0.1".parse().unwrap()));
+
+        // Literal IP 198.18.0.1 URL MUST remain blocked
+        assert!(validate_url("https://198.18.0.1/stac", false, &[], false).is_err());
+
+        // Manual proxy skips local DNS resolution; System/Direct keeps it
+        let mut cfg = SecurityConfig::default();
+        assert!(should_resolve_local_dns(&cfg));
+        cfg.proxy_policy =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
+        assert!(!should_resolve_local_dns(&cfg));
+    }
 }

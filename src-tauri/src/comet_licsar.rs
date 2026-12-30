@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use insar_gis::RasterProcessRequest;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::{
     atomic_replace_verified_file, attach_raster_preview_fields, bbox_cache_tag,
@@ -55,6 +56,26 @@ impl LicsarProductKind {
             Self::All => "all",
         }
     }
+}
+
+pub(crate) fn deterministic_licsar_raw_download_path(
+    out_dir: &Path,
+    safe_frame: &str,
+    bbox_tag: &str,
+    safe_tif_fn: &str,
+) -> std::path::PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(safe_frame.as_bytes());
+    hasher.update(b"|");
+    hasher.update(bbox_tag.as_bytes());
+    hasher.update(b"|");
+    hasher.update(safe_tif_fn.as_bytes());
+    let digest = hasher.finalize();
+    let tag = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    );
+    out_dir.join(format!(".licsar_raw_{safe_frame}_{tag}.tif"))
 }
 
 pub(crate) fn parse_licsar_product_kind(raw: Option<&str>) -> LicsarProductKind {
@@ -1415,10 +1436,14 @@ pub(crate) fn execute_comet_licsar_query(
             downloaded_bytes = existing_len;
             downloaded_file = Some(out_file.to_string_lossy().to_string());
         } else {
-            let raw_dl_file = make_unique_tmp_path(
+            // Use a deterministic per-item raw path (no pid/nanos/seq) so Pause/Resume
+            // and Retry reuse the exact same `.eostage-stage.part` instead of restarting
+            // from byte 0 and orphaning partial files.
+            let raw_dl_file = deterministic_licsar_raw_download_path(
                 params.out_dir,
-                &format!("{safe_frame}_{safe_tif_fn}"),
-                "licsar_raw.tif",
+                &safe_frame,
+                &licsar_bbox_tag,
+                &safe_tif_fn,
             );
             let done = crate::direct_download_bridge::download_direct_validated(
                 crate::direct_download_bridge::DirectBridgeParams {
@@ -2639,5 +2664,30 @@ mod tests {
             .expect_err("application/pdf must be rejected");
         assert!(pdf_err.contains("UNEXPECTED_CONTENT_TYPE"), "{pdf_err}");
         assert!(!is_retryable_fetch_error(&pdf_err));
+    }
+
+    #[test]
+    fn deterministic_licsar_raw_download_path_is_stable_across_retries() {
+        let dir = Path::new("/tmp/licsar_out");
+        let p1 = deterministic_licsar_raw_download_path(
+            dir,
+            "062D_05831_131313",
+            "102_30_105_32",
+            "20240101_20240113.geo.cc.tif",
+        );
+        let p2 = deterministic_licsar_raw_download_path(
+            dir,
+            "062D_05831_131313",
+            "102_30_105_32",
+            "20240101_20240113.geo.cc.tif",
+        );
+        let p3 = deterministic_licsar_raw_download_path(
+            dir,
+            "062D_05831_131313",
+            "102_30_105_32",
+            "20240113_20240125.geo.cc.tif",
+        );
+        assert_eq!(p1, p2, "raw download path must be deterministic for resume");
+        assert_ne!(p1, p3, "distinct products must map to distinct raw paths");
     }
 }

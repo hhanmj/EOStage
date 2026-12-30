@@ -747,18 +747,27 @@ where
     let last_observed_bytes = Arc::new(AtomicU64::new(0));
     let verify_cancelled = Arc::new(AtomicBool::new(false));
     let retry_paused = Arc::new(AtomicBool::new(false));
-    // Fold `retry_paused` into `effective_cancelled` (never into `paused`) so a
-    // post-EnterVerifying retry paused during `acquire_network_slot` unwinds
-    // `HttpTransfer` cleanly with `.part` flushed/preserved instead of wedging in
-    // `HttpTransfer`'s `while paused()` spin loop.
+    let in_verifying = Arc::new(AtomicBool::new(false));
+    // Fold mid-stream pause (`!in_verifying && paused()`) and `retry_paused`
+    // into `effective_cancelled`, and pass `&never_spin_paused` to
+    // `HttpTransfer`. That way:
+    // 1. Mid-stream Pause immediately unwinds `HttpTransfer` (preserving `.part`
+    //    on disk) and releases `DirectBridgeSlotGate` network slots + file
+    //    handles instead of wedging in `HttpTransfer`'s `while paused()` loop.
+    // 2. Once `EnterVerifying` / `wrapped_validator` starts (`in_verifying ==
+    //    true`), Pause no longer interrupts local verification/promotion, while
+    //    explicit Cancel still aborts immediately.
     let effective_cancelled = {
         let verify_cancelled = Arc::clone(&verify_cancelled);
         let retry_paused = Arc::clone(&retry_paused);
+        let in_verifying = Arc::clone(&in_verifying);
         let cancelled_ref = &cancelled;
+        let paused_ref = &paused;
         move || {
             cancelled_ref()
                 || verify_cancelled.load(Ordering::Acquire)
                 || retry_paused.load(Ordering::Acquire)
+                || (!in_verifying.load(Ordering::Acquire) && paused_ref())
         }
     };
 
@@ -767,9 +776,11 @@ where
     let slot_gate_for_progress = Arc::clone(slot_gate);
     let verify_cancelled_for_progress = Arc::clone(&verify_cancelled);
     let retry_paused_for_progress = Arc::clone(&retry_paused);
+    let in_verifying_for_progress = Arc::clone(&in_verifying);
     let mut last_progress_push = Instant::now() - Duration::from_secs(1);
     let mut progress_cb = |p: insar_download::DirectTransferProgress| {
         if p.entering_verifying {
+            in_verifying_for_progress.store(true, Ordering::Release);
             last_observed_for_progress.store(p.bytes_completed, Ordering::Relaxed);
             let (net_guard, already_verifying_guard, should_emit_verifying) = {
                 let mut holders = slot_holders_for_progress
@@ -819,6 +830,7 @@ where
         }
 
         if p.preparing_retry {
+            in_verifying_for_progress.store(false, Ordering::Release);
             // Retry handoff emitted strictly BEFORE `HttpTransfer` acquires any
             // HTTP domain permit or builds a request. Drop the verify permit
             // first and reacquire the bridge network slot here so global lock
@@ -879,8 +891,10 @@ where
     let slot_gate_for_verify = Arc::clone(slot_gate);
     let slot_holders_for_verify = Arc::clone(&slot_holders);
     let verify_cancelled_flag = Arc::clone(&verify_cancelled);
+    let in_verifying_for_verify = Arc::clone(&in_verifying);
     let cancelled_ref: &dyn Fn() -> bool = &cancelled;
     let wrapped_validator = move |staging_file_path: &Path| -> Result<(), String> {
+        in_verifying_for_verify.store(true, Ordering::Release);
         // 1. Hand off the network concurrency slot if not already released on
         //    `TransferUpdate::EnterVerifying` (for example `DownloadOutcome::Skipped`).
         let (net_guard, already_verifying_guard, should_emit_verifying) = {
@@ -943,13 +957,14 @@ where
         validator(&mut f, staging_file_path)
     };
 
+    let never_spin_paused = || false;
     let res = match resign_url {
         Some(resign_fn) => facade.transfer_validated_with_resign(
             &req,
             auth,
             resign_fn,
             &effective_cancelled,
-            &paused,
+            &never_spin_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
@@ -957,7 +972,7 @@ where
             &req,
             auth,
             &effective_cancelled,
-            &paused,
+            &never_spin_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
@@ -972,22 +987,20 @@ where
         drop(net_guard);
         drop(verify_guard);
     }
+    let unwound_for_pause = (retry_paused.load(Ordering::Acquire)
+        || (!in_verifying.load(Ordering::Acquire) && paused()))
+        && !verify_cancelled.load(Ordering::Acquire)
+        && !cancelled();
     let res = match res {
-        Err(err)
-            if retry_paused.load(Ordering::Acquire)
-                && !verify_cancelled.load(Ordering::Acquire)
-                && !cancelled() =>
-        {
-            Err(DirectTransferError {
-                code: "PAUSED".to_owned(),
-                reason_zh: "下载已暂停".to_owned(),
-                retryable: true,
-                cancelled: false,
-                paused: true,
-                http_status: None,
-                bytes_written: err.bytes_written,
-            })
-        }
+        Err(err) if unwound_for_pause => Err(DirectTransferError {
+            code: "PAUSED".to_owned(),
+            reason_zh: "下载已暂停".to_owned(),
+            retryable: true,
+            cancelled: false,
+            paused: true,
+            http_status: None,
+            bytes_written: err.bytes_written,
+        }),
         Err(err) if verify_cancelled.load(Ordering::Acquire) && !err.cancelled => {
             Err(DirectTransferError {
                 code: "CANCELLED".to_owned(),
@@ -1019,15 +1032,58 @@ where
                 cleanup_external_part_meta_dirs(mp);
             }
         }
-        Err(err) if err.paused => {}
+        Err(err) if err.paused || err.retryable => {}
         Err(_) => {
-            if let Some(mp) = meta_path.as_deref() {
-                let _ = fs::remove_file(mp);
-                cleanup_external_part_meta_dirs(mp);
+            let part_still_present =
+                staging_path.exists() || insar_download::part_path(&staging_path).exists();
+            if !part_still_present {
+                if let Some(mp) = meta_path.as_deref() {
+                    let _ = fs::remove_file(mp);
+                    cleanup_external_part_meta_dirs(mp);
+                }
             }
         }
     }
     res
+}
+
+/// Safe backup-rename + rollback fallback used when direct `fs::rename` over an
+/// existing destination fails on Windows (e.g. destination exists, EXDEV, or
+/// transient AV lock on `staging`). Preserves `dest` if moving `staging` fails.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn replace_with_backup_and_rollback(
+    staging: &Path,
+    dest: &Path,
+    context_tag: &str,
+) -> Result<(), String> {
+    let dest_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("target");
+    let backup = dest.with_file_name(format!(
+        ".{dest_name}.{}.eostage-replace-bak",
+        std::process::id()
+    ));
+    if let Ok(meta) = fs::symlink_metadata(&backup) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{context_tag}: 备份路径为符号链接，拒绝覆盖"));
+        }
+        let _ = fs::remove_file(&backup);
+    }
+    fs::rename(dest, &backup)
+        .map_err(|e| format!("{context_tag}: 备份目标文件失败，原文件未修改 ({e})"))?;
+    match fs::rename(staging, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(rename_err) => {
+            let _ = fs::rename(&backup, dest);
+            Err(format!(
+                "{context_tag}: 原子替换目标文件失败，已回滚原文件 ({rename_err})"
+            ))
+        }
+    }
 }
 
 /// Cross-platform atomic replace helper that refuses symlinks and falls back
@@ -1051,13 +1107,9 @@ pub(crate) fn atomic_replace_cross_platform(
         #[cfg(windows)]
         {
             if dest.exists() {
-                let _ = fs::remove_file(dest);
-                if fs::rename(staging, dest).is_ok() {
-                    return Ok(());
-                }
+                return replace_with_backup_and_rollback(staging, dest, context_tag);
             }
         }
-        let _ = fs::remove_file(staging);
         return Err(format!("{context_tag}: 原子替换目标文件失败 ({err})"));
     }
     #[cfg(unix)]
@@ -2274,6 +2326,216 @@ mod tests {
             0,
             "all HTTP domain permits must be released"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mid_stream_pause_immediately_unwinds_and_releases_bridge_network_slot() {
+        use std::sync::mpsc;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bridge_midstream_pause_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("tasks.sqlite3");
+        let service = Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&db_path),
+        ));
+
+        let req = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: "swot_l2_hr_pixc".to_owned(),
+            provider_label: "NASA PO.DAAC".to_owned(),
+            item_id: "SWOT_PAUSE_1".to_owned(),
+            display_name: "SWOT_PAUSE_1.nc".to_owned(),
+            acquisition_datetime: None,
+            bbox: None,
+            output_root: tmp.clone(),
+            estimated_bytes: 65536,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
+            band: None,
+            product_level: None,
+            cache_key: None,
+            mosaic_adjacent_frames: false,
+        };
+        let recorded = service
+            .record_pending_external_download_batch(std::slice::from_ref(&req))
+            .expect("record pause test task");
+        let task_id = recorded.task_id;
+
+        // Single-slot gate: if paused item 1 traps its network slot in a spin loop,
+        // item 2 will starve forever at 0 B/s.
+        let gate = DirectBridgeSlotGate::new(1, 1);
+        let facade = DirectTransferFacade::new();
+
+        let (sent_first_chunk_tx, sent_first_chunk_rx) = mpsc::channel::<()>();
+        let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_server = thread::spawn(move || {
+            for stream_res in slow_listener.incoming().take(3) {
+                let Ok(mut s) = stream_res else { break };
+                let mut req_buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut s, &mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.write_all(&vec![b'A'; 4096]);
+                let _ = s.flush();
+                let _ = sent_first_chunk_tx.send(());
+                let _ = release_server_rx.recv_timeout(Duration::from_secs(5));
+                break;
+            }
+        });
+
+        let fast_addr = spawn_single_response_http_server(b"FASTDATA".to_vec());
+
+        let tmp_1 = tmp.clone();
+        let gate_1 = Arc::clone(&gate);
+        let facade_1 = DirectTransferFacade::new();
+        let svc_1 = Arc::clone(&service);
+        let tid_1 = task_id.clone();
+        let t1 = thread::spawn(move || {
+            let _guard = ActiveExternalTransferGuard::enter(
+                Arc::clone(&svc_1),
+                "swot_l2_hr_pixc".to_owned(),
+                tid_1,
+                "SWOT_PAUSE_1".to_owned(),
+                tmp_1.clone(),
+            );
+            let dest1 = tmp_1.join("scene1.bin");
+            download_direct_validated_with_slot_gate_and_facade(
+                DirectBridgeParams {
+                    app_data_dir: &tmp_1,
+                    url: &format!("http://{slow_addr}/scene1.bin"),
+                    dest: &dest1,
+                    domain_profile: DomainProfile::Generic,
+                    max_bytes: 1024 * 1024,
+                    expected_size: Some(65536),
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: true,
+                    timeout_secs: 30,
+                    context_tag: "PAUSE_SLOT_TEST",
+                    host_allowlist_fn: None,
+                    cancel_flag: None,
+                },
+                &TransferAuth::None,
+                None,
+                None,
+                None,
+                &gate_1,
+                &facade_1,
+                &|_| {},
+                |_, _| Ok(()),
+            )
+        });
+
+        sent_first_chunk_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("item 1 must start streaming");
+        // Trigger real mid-stream Pause through ApplicationService while item 1 streams!
+        let (_status, rev) = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .expect("load rev")
+            .expect("task exists");
+        service
+            .task_action(
+                task_id.clone(),
+                rev,
+                insar_application_service::UnifiedTaskAction::Pause,
+            )
+            .expect("pause task");
+        let _ = release_server_tx.send(());
+
+        let err1 = t1
+            .join()
+            .expect("item 1 thread must not panic")
+            .expect_err("mid-stream pause must unwind and return PAUSED error");
+        assert!(err1.paused, "expected paused=true, got {err1:?}");
+        assert!(!err1.cancelled, "expected cancelled=false, got {err1:?}");
+        assert_eq!(err1.code, "PAUSED");
+        assert_eq!(
+            gate.snapshot(),
+            (0, 0),
+            "network slot MUST be released immediately upon mid-stream pause"
+        );
+
+        // Now item 2 must immediately acquire the sole network slot and finish!
+        let dest2 = tmp.join("scene2.bin");
+        let done2 = download_direct_validated_with_slot_gate_and_facade(
+            DirectBridgeParams {
+                app_data_dir: &tmp,
+                url: &format!("http://{fast_addr}/scene2.bin"),
+                dest: &dest2,
+                domain_profile: DomainProfile::Generic,
+                max_bytes: 1024 * 1024,
+                expected_size: Some(8),
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: true,
+                timeout_secs: 30,
+                context_tag: "PAUSE_SLOT_TEST",
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
+            &TransferAuth::None,
+            None,
+            None,
+            None,
+            &gate,
+            &facade,
+            &|_| {},
+            |_, _| Ok(()),
+        )
+        .expect("item 2 must succeed without starvation while item 1 is paused");
+        assert_eq!(done2.bytes_written, 8);
+        assert_eq!(fs::read(&dest2).unwrap(), b"FASTDATA");
+
+        let _ = slow_server.join();
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replace_with_backup_and_rollback_preserves_existing_dest_on_failure() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage_bridge_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dest = tmp.join("existing.tif");
+        fs::write(&dest, b"ORIGINAL_DATA").unwrap();
+        let missing_staging = tmp.join("does_not_exist.stage");
+
+        let err = replace_with_backup_and_rollback(&missing_staging, &dest, "ROLLBACK_TEST")
+            .expect_err("missing staging must fail and roll back original dest");
+        assert!(err.contains("已回滚原文件"), "unexpected err: {err}");
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"ORIGINAL_DATA",
+            "original destination file must be preserved after failed rename"
+        );
+
+        let valid_staging = tmp.join("valid.stage");
+        fs::write(&valid_staging, b"NEW_DATA").unwrap();
+        replace_with_backup_and_rollback(&valid_staging, &dest, "ROLLBACK_TEST")
+            .expect("valid staging must replace dest cleanly");
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW_DATA");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

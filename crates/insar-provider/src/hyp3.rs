@@ -1206,8 +1206,40 @@ pub fn sanitize_hyp3_segment(raw: &str) -> Result<String, Hyp3Error> {
 }
 
 /// Verified Amazon CloudFront distribution host(s) serving official ASF HyP3 Basic products.
-/// Unknown `*.cloudfront.net` hosts remain fail-closed.
+/// Other single-label `*.cloudfront.net` distributions are admitted only when backed by
+/// an authenticated HyP3 `hyp3-*` S3 bucket hint (e.g. HyP3 Plus) or CloudFront signature
+/// query parameters; arbitrary unsigned `*.cloudfront.net` hosts remain fail-closed.
 const HYP3_VERIFIED_CLOUDFRONT_HOSTS: &[&str] = &["d3gm2hf49xd6jj.cloudfront.net"];
+
+fn is_single_label_cloudfront_host(host: &str) -> bool {
+    let Some(dist) = host.strip_suffix(".cloudfront.net") else {
+        return false;
+    };
+    !dist.is_empty()
+        && !dist.contains('.')
+        && dist.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !dist.starts_with('-')
+        && !dist.ends_with('-')
+}
+
+fn has_cloudfront_signature_params(url: &Url) -> bool {
+    let mut has_signature = false;
+    let mut has_signer_or_expiry = false;
+    for (k, v) in url.query_pairs() {
+        if v.trim().is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("Signature") {
+            has_signature = true;
+        } else if k.eq_ignore_ascii_case("Key-Pair-Id")
+            || k.eq_ignore_ascii_case("Policy")
+            || k.eq_ignore_ascii_case("Expires")
+        {
+            has_signer_or_expiry = true;
+        }
+    }
+    has_signature && has_signer_or_expiry
+}
 
 /// Validate a HyP3 output file download URL against the closed S3/ASF/CloudFront allowlist.
 pub fn validate_hyp3_download_url(
@@ -1272,7 +1304,10 @@ pub fn validate_hyp3_download_url(
         return Ok(url);
     }
 
-    if HYP3_VERIFIED_CLOUDFRONT_HOSTS.contains(&host.as_str()) {
+    if HYP3_VERIFIED_CLOUDFRONT_HOSTS.contains(&host.as_str())
+        || (is_single_label_cloudfront_host(&host)
+            && (s3_bucket_hint.is_some() || has_cloudfront_signature_params(&url)))
+    {
         if !url.path().trim_matches('/').is_empty() {
             return Ok(url);
         }
@@ -1626,6 +1661,26 @@ impl Hyp3Client {
             jobs: all_jobs,
             truncated,
         })
+    }
+
+    /// Fetch a single HyP3 job by ID (`GET /jobs/{job_id}`) to refresh short-lived
+    /// presigned S3/CloudFront download URLs without re-listing all jobs.
+    pub fn get_job_by_id(
+        &self,
+        bearer_token: &str,
+        job_id: &str,
+    ) -> Result<Hyp3JobRecord, Hyp3Error> {
+        let token = validate_bearer_arg(bearer_token)?;
+        let safe_id = sanitize_hyp3_segment(job_id)?;
+        let url = self.endpoint(&format!("jobs/{safe_id}"))?;
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .map_err(map_reqwest_error)?;
+        let body = read_json_response(resp)?;
+        serde_json::from_value(body).map_err(|e| Hyp3Error::Decode(e.to_string()))
     }
 }
 
@@ -2557,6 +2612,34 @@ mod tests {
             validate_hyp3_download_url("https://evil12345.cloudfront.net/job/file.zip", None)
                 .is_err()
         );
+        // HyP3 Plus CloudFront distribution backed by authenticated hyp3-* bucket hint
+        assert!(validate_hyp3_download_url(
+            "https://d2plusdist999.cloudfront.net/2485cda2-5c4e-4a29-8782-2392075a7327/S1_product.zip",
+            Some("hyp3-plus-prod-contentbucket-abc123")
+        )
+        .is_ok());
+        // Signed *.cloudfront.net URL with CloudFront signature params
+        assert!(validate_hyp3_download_url(
+            "https://d2plusdist999.cloudfront.net/job/file.zip?Expires=1900000000&Signature=abc123&Key-Pair-Id=K12345",
+            None
+        )
+        .is_ok());
+        // Even with hyp3-* bucket hint, empty path, non-443, fragment, and userinfo stay blocked
+        assert!(validate_hyp3_download_url(
+            "https://d2plusdist999.cloudfront.net/",
+            Some("hyp3-plus-prod-contentbucket-abc123")
+        )
+        .is_err());
+        assert!(validate_hyp3_download_url(
+            "https://d2plusdist999.cloudfront.net:8443/job/file.zip?Signature=a&Key-Pair-Id=b",
+            None
+        )
+        .is_err());
+        assert!(validate_hyp3_download_url(
+            "https://d2plusdist999.cloudfront.net/job/file.zip?Signature=a&Key-Pair-Id=b#frag",
+            None
+        )
+        .is_err());
         assert!(validate_hyp3_download_url(
             "https://d3gm2hf49xd6jj.cloudfront.net./job/file.zip",
             None

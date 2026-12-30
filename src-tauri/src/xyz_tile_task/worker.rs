@@ -11,15 +11,18 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use insar_core::ProxyPolicy;
 use insar_download::disk_guard::{default_free_space_probe, FreeSpaceProbe};
+use insar_provider::network_proxy::blocking_builder_with_proxy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
+use crate::direct_download_bridge::proxy_policy_for_app_dir;
 use crate::geodata_tools::{
     inspect_xyz_tile_header, is_valid_tile_image_bytes, redact_tile_url_secrets,
     resolve_tianditu_tokens, TiandituTokenPool, EOSTAGE_TILE_USER_AGENT,
@@ -28,8 +31,8 @@ use crate::xyz_tile_task::cursor::XyzTileCursor;
 use crate::xyz_tile_task::pmtiles_v2::MAX_PMTILES_TILE_BYTES;
 use crate::xyz_tile_task::registry::XyzTileControl;
 use crate::xyz_tile_task::spec::{
-    build_async_xyz_tile_url, is_blocked_ip, is_tianditu_source_spec, validate_url_ssrf,
-    ResolvedXyzTileSpec, XyzExportFormat,
+    build_async_xyz_tile_url, is_blocked_ip, is_tianditu_source_spec, is_tun_fake_ip,
+    validate_url_ssrf, ResolvedXyzTileSpec, XyzExportFormat,
 };
 use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
 use crate::xyz_tile_task::writers::{FinalizeOutcome, WriterFinalizeSummary, XyzTileWriterSession};
@@ -66,19 +69,38 @@ enum WorkerEvent {
 }
 
 type PinnedClientEntry = (Vec<SocketAddr>, Arc<reqwest::blocking::Client>);
-type PinnedClientMap = HashMap<(String, u16), PinnedClientEntry>;
+type PinnedClientMap = HashMap<(String, u16, String), PinnedClientEntry>;
 
-/// Bounded per-`(host, port)` cache of DNS-pinned `reqwest::blocking::Client`
+fn proxy_policy_cache_key(policy: ProxyPolicy) -> String {
+    match policy {
+        ProxyPolicy::Direct => "direct".to_owned(),
+        ProxyPolicy::System => "system".to_owned(),
+        ProxyPolicy::Manual(manual) => format!("manual:{}", manual.url()),
+    }
+}
+
+/// Bounded per-`(host, port, proxy_policy)` cache of DNS-pinned `reqwest::blocking::Client`
 /// instances so the TCP connection is strictly bound to the SSRF-validated
-/// `SocketAddr`s (preventing TOCTOU DNS-rebinding attacks).
+/// `SocketAddr`s (preventing TOCTOU DNS-rebinding attacks) while honoring
+/// `network-settings.json` (`Direct` / `System` / `Manual` proxy policies).
 struct PinnedClientCache {
+    app_data_dir: PathBuf,
     entries: Mutex<PinnedClientMap>,
 }
 
 impl PinnedClientCache {
-    fn new() -> Self {
+    fn new(app_data_dir: PathBuf) -> Self {
         Self {
+            app_data_dir,
             entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn effective_proxy_policy(&self, url: &str, allow_loopback: bool) -> ProxyPolicy {
+        if allow_loopback {
+            ProxyPolicy::Direct
+        } else {
+            proxy_policy_for_app_dir(&self.app_data_dir, url)
         }
     }
 
@@ -87,9 +109,14 @@ impl PinnedClientCache {
         host: &str,
         port: u16,
         addrs: &[SocketAddr],
+        proxy_policy: ProxyPolicy,
         allow_loopback: bool,
     ) -> Result<Arc<reqwest::blocking::Client>, String> {
-        let key = (host.to_ascii_lowercase(), port);
+        let key = (
+            host.to_ascii_lowercase(),
+            port,
+            proxy_policy_cache_key(proxy_policy),
+        );
         {
             let guard = match self.entries.lock() {
                 Ok(g) => g,
@@ -106,11 +133,15 @@ impl PinnedClientCache {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .user_agent(EOSTAGE_TILE_USER_AGENT)
-            .resolve_to_addrs(host, addrs);
-        if allow_loopback {
-            builder = builder.no_proxy();
+            .user_agent(EOSTAGE_TILE_USER_AGENT);
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
         }
+        builder = if allow_loopback {
+            builder.no_proxy()
+        } else {
+            blocking_builder_with_proxy(builder, proxy_policy)
+        };
         let built = Arc::new(
             builder
                 .build()
@@ -237,7 +268,7 @@ pub fn run_tile_download_pipeline(
     let (res_tx, res_rx) = mpsc::sync_channel::<WorkerEvent>(channel_cap);
     let shared_job_rx = Arc::new(Mutex::new(job_rx));
     let rate_limiter = Arc::new(QpsRateLimiter::new(spec.max_qps));
-    let client_cache = Arc::new(PinnedClientCache::new());
+    let client_cache = Arc::new(PinnedClientCache::new(app_data_dir.to_path_buf()));
     let max_tile_bytes = if spec.export_format == XyzExportFormat::Pmtiles {
         MAX_PMTILES_TILE_BYTES
     } else {
@@ -733,14 +764,19 @@ fn fetch_tile_ssrf_guarded(
 
     for _hop in 0..=MAX_REDIRECT_HOPS {
         validate_url_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
-        let pinned_addrs =
-            verify_dns_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
+        let proxy_policy =
+            client_cache.effective_proxy_policy(current_url.as_str(), allow_loopback);
+        let pinned_addrs = if matches!(proxy_policy, ProxyPolicy::Manual(_)) {
+            Vec::new()
+        } else {
+            verify_dns_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?
+        };
         let host = current_url
             .host_str()
             .ok_or_else(|| FetchError::Permanent("XYZ_SSRF_MISSING_HOST".to_owned()))?;
         let port = current_url.port_or_known_default().unwrap_or(443);
         let client = client_cache
-            .get_or_build(host, port, &pinned_addrs, allow_loopback)
+            .get_or_build(host, port, &pinned_addrs, proxy_policy, allow_loopback)
             .map_err(FetchError::Permanent)?;
 
         let req_headers = if cross_origin_redirected {
@@ -878,8 +914,11 @@ where
             "XYZ_SSRF_DNS_RESOLUTION_FAILED: host '{host}' resolved to zero addresses"
         ));
     }
+    let allow_tun_fake_ip = url.scheme() == "https";
     for addr in &addrs {
-        if is_blocked_ip(addr.ip(), allow_loopback) {
+        if is_blocked_ip(addr.ip(), allow_loopback)
+            && !(allow_tun_fake_ip && is_tun_fake_ip(addr.ip()))
+        {
             return Err(format!(
                 "XYZ_SSRF_DNS_BLOCKED: host '{host}' resolved to blocked IP '{}'",
                 addr.ip()

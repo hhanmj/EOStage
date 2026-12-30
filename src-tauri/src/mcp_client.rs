@@ -520,10 +520,77 @@ fn parse_shell_command_words(cmd: &str) -> Vec<String> {
     words
 }
 
+#[cfg(windows)]
+struct McpWindowsJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl McpWindowsJobGuard {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate_and_close(mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for McpWindowsJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 struct StdioSession {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    #[cfg(unix)]
+    child_pgid: i32,
+    #[cfg(windows)]
+    job_guard: Option<McpWindowsJobGuard>,
+    stdin: Option<std::process::ChildStdin>,
     rx: mpsc::Receiver<Result<String, String>>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl StdioSession {
@@ -534,6 +601,11 @@ impl StdioSession {
         };
         let mut cmd = Command::new(program);
         insar_gis::apply_no_window(&mut cmd);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
@@ -543,6 +615,10 @@ impl StdioSession {
             .map_err(|e| {
                 insar_agent::history::outbound_text(&format!("MCP_STDIO_SPAWN_FAILED: {e}"))
             })?;
+        #[cfg(unix)]
+        let child_pgid = i32::try_from(child.id()).unwrap_or(0);
+        #[cfg(windows)]
+        let job_guard = McpWindowsJobGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -552,7 +628,7 @@ impl StdioSession {
             .take()
             .ok_or_else(|| "MCP_STDIO_NO_STDOUT".to_owned())?;
         let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(STDIO_CHANNEL_BOUND);
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 match read_bounded_line(&mut reader, MAX_MCP_RPC_WIRE_BYTES) {
@@ -569,13 +645,26 @@ impl StdioSession {
                 }
             }
         });
-        Ok(Self { child, stdin, rx })
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            child_pgid,
+            #[cfg(windows)]
+            job_guard,
+            stdin: Some(stdin),
+            rx,
+            reader_handle: Some(reader_handle),
+        })
     }
 
     fn send_notification(&mut self, method: &str, params: Value) -> Result<(), String> {
         let msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        writeln!(self.stdin, "{msg}")
-            .and_then(|_| self.stdin.flush())
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "MCP_STDIO_NO_STDIN".to_owned())?;
+        writeln!(stdin, "{msg}")
+            .and_then(|_| stdin.flush())
             .map_err(|e| format!("MCP_STDIO_WRITE_ERROR: {e}"))
     }
 
@@ -587,8 +676,12 @@ impl StdioSession {
         timeout: Duration,
     ) -> Result<Value, String> {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{msg}")
-            .and_then(|_| self.stdin.flush())
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "MCP_STDIO_NO_STDIN".to_owned())?;
+        writeln!(stdin, "{msg}")
+            .and_then(|_| stdin.flush())
             .map_err(|e| format!("MCP_STDIO_WRITE_ERROR: {e}"))?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -624,8 +717,27 @@ impl StdioSession {
 
 impl Drop for StdioSession {
     fn drop(&mut self) {
+        // Close stdin first so well-behaved servers exit cleanly, then kill the
+        // entire process group / Windows Job Object so grandchildren cannot keep
+        // stdout open and leak the BufReader thread.
+        drop(self.stdin.take());
+        #[cfg(unix)]
+        if self.child_pgid > 0 {
+            // SAFETY: `child_pgid` was spawned with `process_group(0)` and validated > 0.
+            unsafe {
+                libc::kill(-(self.child_pgid as libc::pid_t), libc::SIGTERM);
+                libc::kill(-(self.child_pgid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job_guard.take() {
+            job.terminate_and_close();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1901,5 +2013,21 @@ mod tests {
         );
         assert!(out.get("connector_id").is_none());
         assert!(out.get("result").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_session_drop_kills_grandchild_process_group_without_hanging() {
+        let started = Instant::now();
+        {
+            let _session = StdioSession::spawn("sh -c 'sleep 30 & wait'")
+                .expect("spawn sh with background grandchild");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "dropping StdioSession must kill grandchild holding stdout and join reader thread promptly (elapsed={:?})",
+            started.elapsed()
+        );
     }
 }

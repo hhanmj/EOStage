@@ -490,11 +490,12 @@ impl DeclarativeCatalogEngine {
             cursor,
         )?;
 
+        let resolve_dns = security::should_resolve_local_dns(&self.security);
         let mut current_validated = security::validate_url_with_addrs(
             initial_url.as_str(),
             self.security.allow_loopback_http,
             &effective_hosts,
-            self.security.resolve_dns,
+            resolve_dns,
         )
         .map_err(|err| scrub_catalog_error(err, &scrubber))?;
         let mut current_method = initial_method;
@@ -592,7 +593,7 @@ impl DeclarativeCatalogEngine {
                     &next_url,
                     self.security.allow_loopback_http,
                     &effective_hosts,
-                    self.security.resolve_dns,
+                    resolve_dns,
                 )
                 .map_err(|err| scrub_catalog_error(err, &scrubber))?;
 

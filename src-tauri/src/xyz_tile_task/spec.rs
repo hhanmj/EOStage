@@ -499,6 +499,19 @@ pub fn validate_host_ssrf(host: &str, allow_loopback: bool) -> Result<(), String
     Ok(())
 }
 
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }),
+    }
+}
+
 pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -514,6 +527,10 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 || v4.is_multicast()
                 // CGNAT 100.64.0.0/10
                 || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                // RFC 2544 benchmarking / TUN Fake-IP 198.18.0.0/15 (blocked for literal IP URLs)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                // Reserved 240.0.0.0/4
+                || octets[0] >= 240
                 // Cloud metadata 169.254.169.254 (already link-local) & 0.0.0.0/8
                 || octets[0] == 0
         }
